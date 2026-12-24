@@ -1,0 +1,1 @@
+{ "extends": "./.takten/tsconfig.json" }

@@ -1228,7 +1228,7 @@ const createBuildService = (
                 batchModMap.set("prefabs", documents.prefabTypes);
                 batchModMap.set(
                   "documents",
-                  documentsModule(documentsInCode(project, documents.data), documents),
+                  documentsModule(documentsInCode(project, documents.data), documents, target),
                 );
                 warnings.push(
                   ...documents.warnings.map((issue) => documentProblem(issue, "warning")),
@@ -1257,10 +1257,11 @@ const createBuildService = (
                 for (const [path, text] of effects.compiled) batchCompiled.set(path, text);
                 batchModMap.set(
                   "documents",
-                  documentsModule(documentsInCode(project, scenesData), {
-                    ...compiledDocuments,
-                    playedByCode: effects.playedByCode,
-                  }),
+                  documentsModule(
+                    documentsInCode(project, scenesData),
+                    { ...compiledDocuments, playedByCode: effects.playedByCode },
+                    target,
+                  ),
                 );
                 return effects;
               };

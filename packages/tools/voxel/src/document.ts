@@ -1,6 +1,6 @@
 import { jsonPointer, sortedKeys } from "@takten/scene";
 import { Result, Schema, SchemaIssue } from "effect";
-import { axes, boxCheck, identity, invalid } from "./geometry";
+import { axes, boxCheck, identity, invalid, maxVoxelAxis, volume } from "./geometry";
 import { plan } from "./grid";
 import {
   voxelDocumentSchema,
@@ -147,8 +147,8 @@ export function readVoxel(raw: unknown, file = "voxel"): VoxelDocument {
   const input = decode(voxelDocumentSchema, raw, file);
   const { size, pivot, order, cellSize } = input;
   for (const i of axes) {
-    if (size[i] < 1 || size[i] > 128)
-      invalid(file, "/size/" + i, `expected 1..128, got ${size[i]}`);
+    if (size[i] < 1 || size[i] > maxVoxelAxis)
+      invalid(file, "/size/" + i, `expected 1..${maxVoxelAxis}, got ${size[i]}`);
     if (pivot[i] < 0 || pivot[i] > size[i] || !Number.isInteger(pivot[i] * 2))
       invalid(file, "/pivot/" + i, `expected half-cell within 0..${size[i]}, got ${pivot[i]}`);
     let previous = -Infinity;
@@ -163,6 +163,7 @@ export function readVoxel(raw: unknown, file = "voxel"): VoxelDocument {
       previous = x;
     }
   }
+  if (volume(size) > 2 ** 21) invalid(file, "/size", `grid of ${size} exceeds 2097152 cells`);
   const keys = sortedKeys(input.parts);
   if (keys.length > 512) invalid(file, "/parts", `${keys.length} parts exceed 512`);
   const listed = new Set<string>();
@@ -174,12 +175,20 @@ export function readVoxel(raw: unknown, file = "voxel"): VoxelDocument {
   for (const id of keys) if (!listed.has(id)) invalid(file, "/order", `missing part ${id}`);
   const parts = Object.fromEntries(
     keys.map((id) => {
-      const { label, parent, offset, basis, locked, ops } = input.parts[id]!;
+      const { label, parent, offset, basis, creases, locked, ops } = input.parts[id]!;
+      const planes = new Set<string>();
+      for (const [index, crease] of (creases ?? []).entries()) {
+        const plane = crease.axis + crease.plane;
+        if (planes.has(plane))
+          invalid(file, `/parts/${id}/creases/${index}`, `duplicate crease plane ${plane}`);
+        planes.add(plane);
+      }
       return [
         id,
         {
           ...(label !== undefined && label !== id && { label }),
           ...(parent && { parent }),
+          ...(creases?.length && { creases }),
           ...(offset?.some((n) => n !== 0) && { offset }),
           ...(basis?.some((n, i) => n !== identity[i]) && { basis }),
           ...(locked && { locked }),

@@ -16,6 +16,16 @@ const expectedDependencies = Schema.optionalKey(
     Schema.NullOr(Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))),
   ),
 );
+
+/** Include bindings to parts that were removed while their motion is being edited. */
+export function* voxelRigs(data: ReadonlyMap<string, unknown>, model: string) {
+  for (const [path, value] of data) {
+    if (!path.endsWith(motionKind.suffix)) continue;
+    const motion = value as MotionDocument;
+    if (motion.model === model && motion.rig.kind !== "imported") yield { path, rig: motion.rig };
+  }
+}
+
 const command = defineCommand(
   "voxel.edit",
   "Creates a voxel model or applies guarded changes to its ordered parts and palette.",
@@ -33,21 +43,32 @@ const command = defineCommand(
       draft.replaceData(file, input.create);
     } else {
       const doc = draft.dataFile(file) as VoxelDocument;
-      const { document, shift } = applyVoxel(doc, input, file);
+      const { document, shift, splitSources } = applyVoxel(doc, input, file);
       draft.replaceData(file, document);
       // Joint pivots use absolute grid coordinates. Socket and key translations use local meters.
-      if (shift.some((n) => n !== 0)) {
-        for (const [path, data] of draft.data) {
-          if (!path.endsWith(motionKind.suffix)) continue;
-          const { model, rig } = data as MotionDocument;
-          if (file !== draft.assetsDir + "/" + model || rig.kind === "imported") continue;
-          const joints = Object.fromEntries(
-            Object.entries(rig.joints).map(([id, joint]) => [
-              id,
-              { ...joint, pivot: add(joint.pivot, shift) },
-            ]),
-          );
-          draft.setData(path, ["rig", "joints"], joints);
+      const shifted = shift.some((n) => n !== 0);
+      if ((shifted || splitSources.size) && file.startsWith(draft.assetsDir + "/")) {
+        const model = file.slice(draft.assetsDir.length + 1);
+        for (const { path, rig } of voxelRigs(draft.data, model)) {
+          if (shifted) {
+            const joints = Object.fromEntries(
+              Object.entries(rig.joints).map(([id, joint]) => [
+                id,
+                { ...joint, pivot: add(joint.pivot, shift) },
+              ]),
+            );
+            draft.setData(path, ["rig", "joints"], joints);
+          }
+          for (const [piece, source] of splitSources) {
+            if (Object.hasOwn(rig.bindings, piece))
+              invalid(
+                path,
+                "/rig/bindings/" + piece,
+                `split part ${piece} already has a binding to ${rig.bindings[piece]}`,
+              );
+            if (Object.hasOwn(rig.bindings, source))
+              draft.setData(path, ["rig", "bindings", piece], rig.bindings[source]!);
+          }
         }
       }
     }

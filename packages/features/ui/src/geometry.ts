@@ -78,10 +78,16 @@ export function writeLinearTransform(
  * Writes the 2D local-to-parent affine `[a, b, c, d, tx, ty]` of `node` into `out` (zero allocation).
  * Returns `false` when the transform is a pure translation (`a=1, b=0, c=0, d=1`), `true` otherwise.
  */
-export function writeLocalAffine(node: UiNode, out: Float64Array): boolean {
+export function writeLocalAffine(
+  node: UiNode,
+  out: Float64Array,
+  snap?: (v: number) => number,
+): boolean {
   const { box, paint, parent } = node;
   const ox = box.x + paint.x + paint.dx + paint.shakeX - (parent?.scrollX ?? 0);
   const oy = box.y + paint.y + paint.dy + paint.shakeY - (parent?.scrollY ?? 0);
+  const x = snap ? snap(ox) : ox;
+  const y = snap ? snap(oy) : oy;
   const sx = drawnScaleX(node);
   const sy = drawnScaleY(node);
   const rotate = drawnRotation(node);
@@ -91,8 +97,8 @@ export function writeLocalAffine(node: UiNode, out: Float64Array): boolean {
     out[1] = 0;
     out[2] = 0;
     out[3] = 1;
-    out[4] = ox;
-    out[5] = oy;
+    out[4] = x;
+    out[5] = y;
     return false;
   }
   writeLinearTransform(sx, sy, rotate, skew, out);
@@ -100,10 +106,10 @@ export function writeLocalAffine(node: UiNode, out: Float64Array): boolean {
   const b = out[1]!;
   const c = out[2]!;
   const d = out[3]!;
-  const cx = drawnWidth(node) * 0.5;
-  const cy = drawnHeight(node) * 0.5;
-  out[4] = ox + cx - a * cx - c * cy;
-  out[5] = oy + cy - b * cx - d * cy;
+  const cx = (snap ? snap(ox + drawnWidth(node)) - x : drawnWidth(node)) * 0.5;
+  const cy = (snap ? snap(oy + drawnHeight(node)) - y : drawnHeight(node)) * 0.5;
+  out[4] = x + cx - a * cx - c * cy;
+  out[5] = y + cy - b * cx - d * cy;
   return true;
 }
 

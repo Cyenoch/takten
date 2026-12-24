@@ -62,12 +62,24 @@ export function useStrokes(file: string, doc: VoxelDocument, revision: number) {
   }, [current, revision]);
   const grid = strokes?.next;
   const position = current ? current.base + current.inputs.length : revision;
+  // Strokes and reviewed edits both have an evaluated grid. Keep it through the
+  // matching session update, and discard it if the project refuses the edit.
+  async function submit(next: VoxelGrid, request: Promise<boolean>) {
+    if (!current) return false;
+    const input = current.next.doc;
+    setStrokes({ base: current.base, inputs: [...current.inputs, input], next });
+    const ok = await request;
+    if (!ok) {
+      setStrokes((pending) => {
+        if (!pending?.inputs.includes(input)) return pending;
+        return pending.base === current.base ? current : undefined;
+      });
+    }
+    return ok;
+  }
   function draw({ next, changes }: Proposal) {
     if (!current) return;
     const input = current.next.doc;
-    const inputs = [...current.inputs, input];
-    const base = current.base;
-    setStrokes({ base, inputs, next });
     const work = connection.requestOrdered(async () => {
       if (connection.state.status.revision !== position) throw new Error(words.changed);
       const expectedDependencies = { [file]: await digest(input) };
@@ -77,9 +89,7 @@ export function useStrokes(file: string, doc: VoxelDocument, revision: number) {
         input: { file, changes, expectedDependencies },
       };
     });
-    void editor.attempt(work).then((ok) => {
-      if (!ok) setStrokes((pending) => (pending?.inputs.includes(input) ? undefined : pending));
-    });
+    void submit(next, editor.attempt(work));
   }
   function acceptDraft(next: VoxelGrid) {
     setStrokes({ base: revision, inputs: [], next });
@@ -89,6 +99,7 @@ export function useStrokes(file: string, doc: VoxelDocument, revision: number) {
     position,
     pending: position !== revision,
     draw,
+    submit,
     acceptDraft,
     loading: !current,
     error: error?.doc === doc ? error.message : undefined,

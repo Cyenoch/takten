@@ -957,7 +957,7 @@ const configSchema = Schema.Struct({
   orientation: Schema.Literals(["landscape", "portrait"]).pipe(
     Schema.withDecodingDefaultKey(Effect.succeed("landscape" as const)),
   ),
-  /** Logical pixels of the view that the editor draws the frame of a camera for. Games do not read it. */
+  /** Editor camera frame in logical pixels. Web containment also uses this aspect ratio. */
   viewSize: Schema.Struct({
     width: Schema.Finite.check(Schema.isGreaterThan(0)),
     height: Schema.Finite.check(Schema.isGreaterThan(0)),
@@ -973,7 +973,11 @@ const configSchema = Schema.Struct({
   ),
   startScreen: startScreen.pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
   targets: Schema.Struct({
-    web: Schema.optionalKey(Schema.Record(Schema.String, Schema.Never)),
+    web: Schema.optionalKey(
+      Schema.Struct({
+        fit: Schema.optionalKey(Schema.Literals(["fill", "contain"])),
+      }),
+    ),
     wechat: Schema.optionalKey(wechat),
     douyin: Schema.optionalKey(miniGame),
     native: Schema.optionalKey(Schema.Record(Schema.String, Schema.Never)),

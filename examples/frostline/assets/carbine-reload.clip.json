@@ -1,0 +1,7 @@
+{
+  "model": {
+    "source": "ranger.voxel",
+    "clip": "CarbineReload"
+  },
+  "loop": "none"
+}

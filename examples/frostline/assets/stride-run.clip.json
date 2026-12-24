@@ -1,0 +1,7 @@
+{
+  "model": {
+    "source": "stride.voxel",
+    "clip": "Run"
+  },
+  "loop": "loop"
+}

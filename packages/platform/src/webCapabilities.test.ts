@@ -56,7 +56,13 @@ function withMockBrowserDom<T>(
       parentElement: container,
       appendChild: () => {},
       remove: () => {},
-      setPointerCapture: () => {},
+      captured: new Set<number>(),
+      setPointerCapture(id: number) {
+        this.captured.add(id);
+      },
+      hasPointerCapture(id: number) {
+        return this.captured.has(id);
+      },
       getBoundingClientRect: () => ({
         left: 0,
         top: 0,
@@ -131,6 +137,52 @@ function withMockBrowserDom<T>(
 }
 
 describe("web platform input capabilities", () => {
+  test("rotation and tab visibility jointly suspend the game and release held input", () => {
+    withMockBrowserDom({ coarsePointer: true }, ({ windowTarget }) => {
+      const scope = Scope.makeUnsafe();
+      const query = Object.assign(new EventTarget(), { matches: true });
+      const setOrientation = (matches: boolean) => {
+        query.matches = matches;
+        query.dispatchEvent(new Event("change"));
+      };
+      const setHidden = (hidden: boolean) => {
+        Object.assign(document, { hidden });
+        document.dispatchEvent(new Event("visibilitychange"));
+      };
+      const down = () =>
+        windowTarget.dispatchEvent(Object.assign(new Event("keydown"), { code: "KeyW" }));
+      const seen: string[] = [];
+      try {
+        const layer = webPlatform({
+          container: document.createElement("div"),
+          suspendWhen: query as MediaQueryList,
+        });
+        const host = Context.get(Effect.runSync(Layer.buildWithScope(layer, scope)), Platform);
+        host.input.onEvent((e) => seen.push(e.type));
+        host.lifecycle.onShow(() => seen.push("show"));
+        host.lifecycle.onHide(() => seen.push("hide"));
+        expect(host.lifecycle.hidden).toBe(true);
+        down();
+        setOrientation(false);
+        down();
+        setOrientation(true);
+        setHidden(true);
+        setOrientation(false);
+        expect(host.lifecycle.hidden).toBe(true);
+        expect(seen).toEqual(["show", "keydown", "blur", "hide"]);
+        down();
+        setHidden(false);
+        down();
+        expect(host.lifecycle.hidden).toBe(false);
+        expect(seen).toEqual(["show", "keydown", "blur", "hide", "show", "keydown"]);
+      } finally {
+        Effect.runSync(Scope.close(scope, Exit.void));
+      }
+      setOrientation(true);
+      expect(seen.at(-1)).toBe("keydown");
+    });
+  });
+
   test("reacts to gamepadconnected and gamepaddisconnected hot-plug events and keyboard observation on tablet", () => {
     let pads: (Gamepad | null)[] = [];
     withMockBrowserDom(
@@ -387,6 +439,23 @@ describe("web platform input capabilities", () => {
 
         const events: unknown[] = [];
         platform.input.onEvent((e) => events.push(e));
+
+        // Hover, press in a black bar, then drag back in with the same pointer.
+        for (const buttons of [0, 1, 2]) {
+          canvas.dispatchEvent(
+            Object.assign(new Event("pointermove"), {
+              pointerId: 1,
+              pointerType: "mouse",
+              clientX: 540,
+              clientY: 367.5,
+              movementX: 0,
+              movementY: 0,
+              buttons,
+            }),
+          );
+        }
+        expect(events).toMatchObject([{ type: "pointermove", buttons: 0 }]);
+        events.length = 0;
 
         canvas.dispatchEvent(
           Object.assign(new Event("pointerdown"), {

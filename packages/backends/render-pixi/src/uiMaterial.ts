@@ -75,7 +75,6 @@ export interface UiMaterialView {
   materialSourceRect: [number, number, number, number] | undefined;
   materialCustom: MaterialCustomState | undefined;
   imageBoxLocalUv: boolean;
-  drawingBounds: [number, number, number, number] | undefined;
 }
 
 export interface UiSdfView {
@@ -500,34 +499,6 @@ export function paintDrawing(
   if (!drawing) return;
   const part = (view.parts.drawing ??= new MeshNode());
   part.mesh.visible = part.update([drawing.version], () => drawing.mesh);
-  if (drawing.mesh) {
-    const pos = drawing.mesh.positions;
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (let i = 0; i < pos.length; i += 2) {
-      const px = pos[i]!;
-      const py = pos[i + 1]!;
-      if (px < minX) minX = px;
-      if (px > maxX) maxX = px;
-      if (py < minY) minY = py;
-      if (py > maxY) maxY = py;
-    }
-    if (maxX > minX && maxY > minY) {
-      const b = view.drawingBounds;
-      if (b) {
-        b[0] = minX;
-        b[1] = minY;
-        b[2] = maxX;
-        b[3] = maxY;
-      } else {
-        view.drawingBounds = [minX, minY, maxX, maxY];
-      }
-    } else {
-      view.drawingBounds = undefined;
-    }
-  }
   if (!part.mesh.visible) return;
   part.smooth(density, density);
   const { Clamp } = TextureWrap;

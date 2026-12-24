@@ -34,7 +34,7 @@ export function Constraints({
                   key={key}
                   label={words[key]}
                   min={0}
-                  max={cells ? 128 : 1}
+                  max={cells ? Math.max(...doc.size) : 1}
                   step={cells ? 1 : 0.01}
                   value={profile[key] ?? thresholds[key]}
                   onChange={(value) => change({ ...profile, [key]: value })}

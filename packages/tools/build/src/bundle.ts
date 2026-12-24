@@ -182,6 +182,20 @@ await runWebReplay(
 `;
 }
 
+/** The page prompt and game suspension must always follow the same device query. */
+export function rotationQuery({ config }: Project): string | undefined {
+  if (config.targets.web?.fit !== "contain") return;
+  const { width, height } = config.viewSize;
+  if (width === height) return;
+  return `(pointer: coarse) and (orientation: ${width > height ? "portrait" : "landscape"})`;
+}
+
+function webHost(project: Project): string {
+  const query = rotationQuery(project);
+  const suspend = query ? `, suspendWhen: matchMedia(${JSON.stringify(query)})` : "";
+  return `webPlatform({ container: document.getElementById("game")${suspend} })`;
+}
+
 /** The generated entry of each target. It owns the platform and the loop; the game module only describes the game. */
 export function gameEntry(
   project: Project,
@@ -212,7 +226,7 @@ export function gameEntry(
 import { webPlatform } from "@takten/platform/web";
 import { runWeb } from ${JSON.stringify(START_RUN)};${imports}
 await runWeb(
-  webPlatform({ container: document.getElementById("game") }),
+  ${webHost(project)},
   (platform${wrapScope}) => withAssetPaths(platform, published${wrapScope}),
   startGame(game, start, globalThis.engineStart),
 );
@@ -223,7 +237,7 @@ import { webPlatform } from "@takten/platform/web";
 import { runWeb } from ${JSON.stringify(START_RUN)};${imports}
 import { runDev, withFreshPictures } from ${JSON.stringify(DEV)};
 await runWeb(
-  webPlatform({ container: document.getElementById("game") }),
+  ${webHost(project)},
   (platform${wrapScope}) => withAssetPaths(withFreshPictures(platform), published${wrapScope}),
   runDev(game, start, ${JSON.stringify(hashes)}, globalThis.engineStart, ${JSON.stringify(entrySubpackages(assetPaths))}),
 );

@@ -708,3 +708,36 @@ Startup SHALL verify the actual selected device, limits, texture formats and req
 
 - **WHEN** a device is lost with two live hits, a visible plume and an inspection in progress, then a newer asset revision completes
 - **THEN** pending evidence from the lost device is stale, the new frame uses one complete compatible generation, the shield resumes at its correct age, and the recorded field recovery policy and simulation hashes are verifiable
+
+### Requirement: Lossless baked navigation delivery for mini games
+
+The build SHALL reduce the size of large repeated main-package scene, prefab and baked 3D navigation data in WeChat and Douyin release modules. Each game SHALL receive the original documents, map keys, digests and serialized surfaces before configuration. The release representation SHALL work with the mini-game runtime and the host size report SHALL include the code and data needed to read it.
+
+#### Scenario: A game configures navigation on startup
+
+- **WHEN** a game ships a large navigation mesh with Unicode names to a mini-game host
+- **THEN** the map opened during configuration has the same surface data and identity as the one used in the editor and in headless play
+
+#### Scenario: Main scenes with repeated props
+
+- **WHEN** a game ships a large main scene and additional scenes in subpackages
+- **THEN** the main scene retains the same entities and references and the additional scenes are delivered through their assigned packages
+
+#### Scenario: Games with small documents
+
+- **WHEN** the savings on the combined data fall below the cost of a decoder
+- **THEN** its generated documents can be loaded without a decoder
+
+### Requirement: Contained interactive web game surface
+
+The project SHALL be able to set `targets.web.fit` to `contain` to center the largest game surface matching the aspect ratio of `viewSize` in the generated Web development, Web release and Cloudflare game pages. The default SHALL fill the viewport. Camera, UI, safe insets and input SHALL use the same surface.
+
+#### Scenario: Window changes shape
+
+- **WHEN** the player resizes a contained game to a wider or taller window
+- **THEN** the entire game remains visible with black bars where needed and pressing a bar cannot begin an in-game gesture
+
+#### Scenario: Touch device rotates away from the authored orientation
+
+- **WHEN** a contained non-square game on a touch-primary Web device faces the wrong orientation
+- **THEN** the player sees a rotation hint, inputs release and the host suspends the game until both the orientation matches and the page is visible, without accumulating play time while suspended

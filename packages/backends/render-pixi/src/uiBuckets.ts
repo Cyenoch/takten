@@ -5,6 +5,7 @@ import {
   drawnWidth,
   textLayoutOf,
   writeNodeRadii,
+  type ClipRaster,
   type UiClipMode,
   type UiNode,
 } from "@takten/ui";
@@ -165,19 +166,32 @@ export interface UiCutView {
   window: Cut | undefined;
 }
 
-export interface UiMaskView {
-  readonly container: Container;
-  clip: Graphics | undefined;
-  maskW: number;
-  maskH: number;
-  maskRTL: number;
-  maskRTR: number;
-  maskRBR: number;
-  maskRBL: number;
+export class UiMask {
+  readonly container = new Container({ label: "clippedContent" });
+  readonly shape = this.container.addChild(new Graphics({ label: "clip" }));
+  readonly scope = new UiScope();
+  width = -1;
+  height = -1;
+  rTL = -1;
+  rTR = -1;
+  rBR = -1;
+  rBL = -1;
+
+  constructor() {
+    this.container.mask = this.shape;
+  }
+
+  destroy(): void {
+    this.container.mask = null;
+    this.shape.destroy();
+    this.scope.destroy();
+    this.container.destroy();
+  }
 }
 
 export interface UiBucketView {
   readonly container: Container;
+  clip: UiMask | undefined;
   readonly dropShadows: UiSdfNode[];
   readonly insetShadows: UiSdfNode[];
   backdropBlur: UiBackdropBlurNode | undefined;
@@ -185,7 +199,6 @@ export interface UiBucketView {
   outline: UiSdfNode | undefined;
   icon: UiSdfNode | undefined;
   readonly parts: Partial<Record<MeshPart, MeshNode>>;
-  drawingBounds: [number, number, number, number] | undefined;
   text: UiTextView | undefined;
   readonly inlineBgSdfs: UiSdfNode[];
   readonly inlineFgSdfs: UiSdfNode[];
@@ -442,10 +455,11 @@ export function clipping(
   nodeContainer: Container,
   rootContainer: Container,
   outerClip: UiClipState | undefined,
+  raster: ClipRaster,
 ): "nothing" | "cut" | "sdf" | "mask" {
   if (node.labels || selfRotated) return "mask";
-  const width = drawnWidth(node);
-  const height = drawnHeight(node);
+  const width = raster.snap(drawnWidth(node));
+  const height = raster.snap(drawnHeight(node));
   writeNodeRadii(node, width, height, clipRadiiScratch);
   const rTL = clipRadiiScratch[0];
   const rTR = clipRadiiScratch[1];
@@ -454,7 +468,7 @@ export function clipping(
   if (!canMergeClip(nodeContainer, rootContainer, width, height, rTL, rTR, rBR, rBL, outerClip)) {
     return "mask";
   }
-  return classifyClipSubtree(node, width, height, rTL, rTR, rBR, rBL);
+  return classifyClipSubtree(node, width, height, rTL, rTR, rBR, rBL, raster);
 }
 
 export interface ClipOwnershipResult {
@@ -644,18 +658,13 @@ export function updateCut(
 
 export function updateMask(
   node: UiNode,
-  view: UiMaskView,
+  view: Pick<UiBucketView, "clip">,
   needed: boolean,
   snap: (v: number) => number,
 ): void {
-  const { container } = view;
   if (!needed) {
-    if (!view.clip) return;
-    container.mask = null;
-    view.clip.destroy();
+    view.clip?.destroy();
     view.clip = undefined;
-    view.maskW = -1;
-    view.maskH = -1;
     return;
   }
   const width = snap(drawnWidth(node));
@@ -665,28 +674,24 @@ export function updateMask(
   const rTR = clipRadiiScratch[1];
   const rBR = clipRadiiScratch[2];
   const rBL = clipRadiiScratch[3];
+  const clip = (view.clip ??= new UiMask());
   if (
-    view.maskW === width &&
-    view.maskH === height &&
-    view.maskRTL === rTL &&
-    view.maskRTR === rTR &&
-    view.maskRBR === rBR &&
-    view.maskRBL === rBL
+    clip.width === width &&
+    clip.height === height &&
+    clip.rTL === rTL &&
+    clip.rTR === rTR &&
+    clip.rBR === rBR &&
+    clip.rBL === rBL
   ) {
     return;
   }
-  view.maskW = width;
-  view.maskH = height;
-  view.maskRTL = rTL;
-  view.maskRTR = rTR;
-  view.maskRBR = rBR;
-  view.maskRBL = rBL;
-  if (!view.clip) {
-    view.clip = new Graphics({ label: "clip" });
-    container.addChild(view.clip);
-    container.mask = view.clip;
-  }
-  const g = view.clip;
+  clip.width = width;
+  clip.height = height;
+  clip.rTL = rTL;
+  clip.rTR = rTR;
+  clip.rBR = rBR;
+  clip.rBL = rBL;
+  const g = clip.shape;
   g.clear();
   if (rTL > 0 || rTR > 0 || rBR > 0 || rBL > 0) {
     g.moveTo(rTL, 0);
@@ -905,7 +910,7 @@ function bucketTraverse(
 
   const drawPart = view.parts.drawing;
   if (drawPart?.mesh.visible) {
-    const db = view.drawingBounds;
+    const db = node.drawing?.bounds;
     const b = db
       ? transformedBoundsInto(mat, db[0], db[1], db[2], db[3], boundsScratch)
       : transformedBoundsInto(mat, 0, 0, drawnWidth(node), drawnHeight(node), boundsScratch);
@@ -977,6 +982,9 @@ function bucketTraverse(
     scope.emit(s, "sdf", "normal", b.minX, b.minY, b.maxX, b.maxY);
   }
 
+  // RenderLayers draw at their own position. Only descendant layers belong inside the stencil.
+  const content = view.clip?.scope ?? scope;
+  if (view.clip) content.begin();
   const labels = view.labels;
   if (labels && node.labels) {
     let lx0 = 0;
@@ -996,13 +1004,28 @@ function bucketTraverse(
       if (it.y + fontSize * 2 > ly1) ly1 = it.y + fontSize * 2;
     }
     const b = transformedBoundsInto(mat, lx0, ly0, lx1, ly1, boundsScratch);
-    scope.emit(labels.container, "barrier", "normal", b.minX, b.minY, b.maxX, b.maxY);
+    content.emit(labels.container, "barrier", "normal", b.minX, b.minY, b.maxX, b.maxY);
   }
 
   for (let i = 0; i < node.painted.length; i++) {
     const child = node.painted[i]!;
     if (!flying.has(child))
-      bucketTraverse(child, scope, flying, views, dirtyScopes, depth + 1, false);
+      bucketTraverse(child, content, flying, views, dirtyScopes, depth + 1, false);
+  }
+  if (view.clip) {
+    syncScopeChildren(view.clip);
+    if (content.maxX > content.minX) {
+      const pad = content.maxBlurPad;
+      scope.emit(
+        view.clip.container,
+        "barrier",
+        "normal",
+        content.minX - pad,
+        content.minY - pad,
+        content.maxX + pad,
+        content.maxY + pad,
+      );
+    }
   }
 
   const outline = view.outline;

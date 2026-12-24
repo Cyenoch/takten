@@ -1,5 +1,13 @@
 import { isDeepStrictEqual } from "node:util";
-import { pickVoxel, voxelBounds, voxelIndex, type VoxelGrid, type VoxelBox } from "@takten/voxel";
+import {
+  pickVoxel,
+  voxelBounds,
+  voxelIndex,
+  voxelCrease,
+  voxelCreases,
+  type VoxelGrid,
+  type VoxelBox,
+} from "@takten/voxel";
 import type { FaceSample } from "@takten/voxel/mesh";
 import { fitFrame, tileSize, modelViews } from "./frame";
 import { putPixel, sheet } from "./image";
@@ -17,7 +25,13 @@ function bounds(grids: VoxelGrid[]) {
 }
 
 // Rays start one cell in front of the common near plane, including on grid-aligned faces.
-function camera(grid: VoxelGrid, frame: ModelFrame, sample?: FaceSample, clip?: VoxelBox) {
+function camera(
+  grid: VoxelGrid,
+  frame: ModelFrame,
+  sample?: FaceSample,
+  clip?: VoxelBox,
+  contacts?: Uint8Array,
+) {
   const { pivot, cellSize } = grid.doc;
   const { width, height, center, right, up, towardCamera, depth, pixelsPerMeter } = frame;
   const direction = vector((i) => -towardCamera[i]);
@@ -36,13 +50,10 @@ function camera(grid: VoxelGrid, frame: ModelFrame, sample?: FaceSample, clip?: 
     }
     return hit;
   }
-  // All pixels in an axis-aligned column share a single surface sample.
+  // Orthographic columns share the cell, normal and distance. A contact line covers only some pixels.
   const cache = new Map<number, Hit | undefined>();
   const size = grid.doc.size;
-  return (x: number, y: number) => {
-    const dx = (x + 0.5 - width / 2) * scale,
-      dy = (height / 2 - y - 0.5) * scale;
-    const point = vector((i) => origin[i] + right[i] * dx + up[i] * dy);
+  function surface(point: Vector) {
     if (frame.view === "iso") return trace(point);
     let key = 0;
     for (let i = 0; i < 3; i++) {
@@ -53,10 +64,28 @@ function camera(grid: VoxelGrid, frame: ModelFrame, sample?: FaceSample, clip?: 
     }
     if (!cache.has(key)) cache.set(key, trace(point));
     return cache.get(key);
+  }
+  return (x: number, y: number): Hit | undefined => {
+    const dx = (x + 0.5 - width / 2) * scale,
+      dy = (height / 2 - y - 0.5) * scale;
+    const point = vector((i) => origin[i] + right[i] * dx + up[i] * dy);
+    const hit = surface(point);
+    if (!hit || !contacts) return hit;
+    const edges = contacts[voxelIndex(size, hit.cell)]!;
+    if (!edges) return hit;
+    const inset = 1 / voxelCrease.resolution;
+    for (let axis = 0; axis < 3; axis++) {
+      if (hit.normal[axis]) continue;
+      const uv = point[axis]! + hit.t * direction[axis]! - hit.cell[axis]!;
+      const contact = edges >> (axis * 2);
+      if ((contact & 1 && uv > 1 - inset) || (contact & 2 && uv < inset))
+        return { ...hit, crease: true };
+    }
+    return hit;
   };
 }
 
-type Hit = NonNullable<ReturnType<typeof pickVoxel>>;
+type Hit = NonNullable<ReturnType<typeof pickVoxel>> & { crease?: true };
 function paint(
   hit: Hit,
   pass: EvidencePass,
@@ -65,8 +94,6 @@ function paint(
   parts: Map<string, number>,
 ) {
   switch (pass) {
-    case "albedo":
-      return Number.parseInt(hit.color.slice(1), 16);
     case "silhouette":
       return 0xffffff;
     case "part":
@@ -76,14 +103,16 @@ function paint(
       const level = 1 + Math.round(254 * Math.min(1, Math.max(0, distance / frame.depth.range[1])));
       return level * 0x010101;
     }
+    case "albedo":
     case "shaded": {
       const rgb = Number.parseInt(hit.color.slice(1), 16);
-      const light = 0.75 - 0.12 * hit.normal[0] + 0.22 * hit.normal[1] + 0.08 * hit.normal[2];
-      return (
-        (Math.round((rgb >>> 16) * light) << 16) |
-        (Math.round(((rgb >>> 8) & 255) * light) << 8) |
-        Math.round((rgb & 255) * light)
-      );
+      const light =
+        pass === "albedo"
+          ? 1
+          : 0.75 - 0.12 * hit.normal[0] + 0.22 * hit.normal[1] + 0.08 * hit.normal[2];
+      const shade = hit.crease ? voxelCrease.shade : 1;
+      const channel = (v: number) => Math.round(Math.floor((v & 255) * shade) * light);
+      return (channel(rgb >>> 16) << 16) | (channel(rgb >>> 8) << 8) | channel(rgb);
     }
   }
 }
@@ -95,12 +124,13 @@ function renderer(
   sample?: FaceSample,
 ) {
   let clip: VoxelBox | null | undefined;
+  const contacts = pass === "albedo" || pass === "shaded" ? voxelCreases(grid) : undefined;
   return (frame: ModelFrame) => {
     if (clip === undefined) clip = voxelBounds(grid.doc.size, grid.cells) ?? null;
     const { width, height } = frame;
     const pixels = new Uint8Array(width * height * 4);
     if (!clip) return pixels;
-    const ray = camera(grid, frame, sample, clip);
+    const ray = camera(grid, frame, sample, clip, contacts);
     for (let y = 0; y < height; y++)
       for (let x = 0; x < width; x++) {
         const hit = ray(x, y);

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { Assets, assetsPlugin } from "@takten/assets";
 import { buildApp, createApp } from "@takten/core";
 import { buildTestApp, runTest } from "@takten/core/testing";
-import { BlendMode, defineShader } from "@takten/render";
+import { BlendMode, MeshWriter, defineShader } from "@takten/render";
 import { spritePlugin } from "@takten/sprite";
 import { fixedGlyphs, Text, textPlugin } from "@takten/text";
 import { transformPlugin } from "@takten/transform";
@@ -87,6 +87,34 @@ import {
   makeTestMsdfFont,
   withHeadlessDom,
 } from "./uiTestHarness";
+
+test("a changing drawing skips empty and collapsed frames and resumes with its next triangles", () => {
+  withHeadlessDom(() => {
+    const node = new MeshNode();
+    function draw(version: number, width?: number) {
+      const ready = node.update([version], () => {
+        const writer = new MeshWriter();
+        if (width !== undefined) writer.rect(0, 0, width, 10, 0, 0, 1, 1);
+        return writer.build();
+      });
+      node.mesh.visible = ready;
+      if (ready) {
+        node.smooth(1, 1);
+        node.draw(undefined, 0, 0, 0xffffff, 1);
+      }
+      return { ready, visible: node.mesh.visible };
+    }
+    try {
+      expect(draw(1, 20)).toEqual({ ready: true, visible: true });
+      expect(draw(2)).toEqual({ ready: false, visible: false });
+      expect(draw(2)).toEqual({ ready: false, visible: false });
+      expect(draw(3, 0)).toEqual({ ready: true, visible: false });
+      expect(draw(4, 30)).toEqual({ ready: true, visible: true });
+    } finally {
+      node.destroy();
+    }
+  });
+});
 
 describe("Phase U1 GPU Analytic SDF, Batched MSDF Text, Blur, and Zero-GC", () => {
   test("all U1 GLSL & WGSL shaders pass highp, derivative_uniformity, and UBO layout parity", async () => {
@@ -1074,17 +1102,18 @@ describe("Phase U1 GPU Analytic SDF, Batched MSDF Text, Blur, and Zero-GC", () =
           const outerCircle = col.children[0]!;
           const innerSquare = outerCircle.children.find((c) => c.label === "Box")!;
           const childBoxNode = findByLabel(innerSquare, "box") as UiSdfNode;
-          expect(innerSquare.mask).toBeTruthy();
+          const contentMask = (box: Container) => box.children.find((child) => child.mask)?.mask;
+          expect(contentMask(innerSquare)).toBeTruthy();
           expect(childBoxNode.activeClip).toBeDefined();
           const resolvedOuter = resolveUiClip(childBoxNode.activeClip!, 1);
           expect(resolvedOuter.rTL).toBe(50);
           expect(resolvedOuter.rTR).toBe(50);
 
           const matClip = col.children[1]!;
-          expect(matClip.mask).toBeTruthy();
+          expect(contentMask(matClip)).toBeTruthy();
 
           const rotClip = col.children[2]!;
-          const clipGraphics = rotClip.mask as Container | null;
+          const clipGraphics = contentMask(rotClip);
           expect(clipGraphics).toBeTruthy();
           const polyCount =
             (clipGraphics as unknown as { context?: { instructions?: unknown[] } })?.context
@@ -1094,7 +1123,7 @@ describe("Phase U1 GPU Analytic SDF, Batched MSDF Text, Blur, and Zero-GC", () =
           const perCornerOuter = col.children[3]!;
           const perCornerInner = perCornerOuter.children.find((c) => c.label === "Box")!;
           const perCornerChild = findByLabel(perCornerInner, "box") as UiSdfNode;
-          expect(perCornerInner.mask).toBeTruthy();
+          expect(contentMask(perCornerInner)).toBeTruthy();
           expect(perCornerChild.activeClip).toBeDefined();
           const resolvedPerCorner = resolveUiClip(perCornerChild.activeClip!, 1);
           expect([

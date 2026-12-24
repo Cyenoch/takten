@@ -25,6 +25,7 @@ import {
   type Transform,
   type Vector,
 } from "./geometry";
+import { creaseIds } from "./creases";
 import { voxelRuns } from "./selection";
 import { plan } from "./grid";
 import type {
@@ -343,6 +344,8 @@ export function changePart(
     }
     case "duplicate": {
       const copies = new Map([[c.part, c.id]]);
+      const nextCrease = creaseIds(doc);
+      const creaseCopies = new Map<string, string>();
       for (const id of doc.order) {
         const src = doc.parts[id]!;
         if (src.parent && copies.has(src.parent)) copies.set(id, c.id + "." + id);
@@ -351,8 +354,14 @@ export function changePart(
         const ops = src.ops.map((op) =>
           op.target && copies.has(op.target) ? { ...op, target: copies.get(op.target)! } : op,
         );
+        const creases = src.creases?.map((crease) => {
+          const id = creaseCopies.get(crease.id) ?? nextCrease();
+          creaseCopies.set(crease.id, id);
+          return { ...crease, id };
+        });
         insert(key, {
           ...src,
+          ...(creases && { creases }),
           ops,
           ...(src.parent && { parent: copies.get(src.parent) ?? src.parent }),
         });

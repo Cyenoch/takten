@@ -9,6 +9,7 @@ import {
   type VoxelDocument,
   type VoxelGrid,
 } from "@takten/voxel";
+import { voxelRigs } from "@takten/voxel/authoring";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   assetNames,
@@ -171,6 +172,7 @@ type Review =
       cleanup?: Cleanup | "pending";
       dependencies?: Readonly<Record<string, string>> | undefined;
     }
+  | { kind: "applying"; proposal: Proposal }
   | { kind: "message"; text: string }
   | { kind: "error"; text: string }
   | { kind: "idle" };
@@ -255,8 +257,8 @@ function ModelView({
     session: typeof session;
     doc: VoxelDocument;
   }>();
-  const [sending, setSending] = useState(false);
   const [review, setReview] = useState<Review>({ kind: "idle" });
+  const applying = review.kind === "applying";
   const [panel, setPanel] = useState<(typeof panels)[number]>("tools");
   const [partId, setPart] = useState(doc.order[0] ?? "");
   const [operation, setOp] = useState<string>();
@@ -359,9 +361,10 @@ function ModelView({
       ? authority.revision
       : undefined;
   useLayoutEffect(() => {
-    setReview((prior) =>
-      prior.kind === "preview" ? { kind: "message", text: words.changed } : { kind: "idle" },
-    );
+    setReview((prior) => {
+      if (prior.kind === "applying") return prior;
+      return prior.kind === "preview" ? { kind: "message", text: words.changed } : { kind: "idle" };
+    });
   }, [connection, session, doc]);
   useLayoutEffect(() => {
     if (!needRevision || revision || connection !== "open") return;
@@ -387,12 +390,13 @@ function ModelView({
   function previewChanges(
     changes: readonly VoxelChange[],
     dependencies?: Readonly<Record<string, string>>,
+    inlineError = false,
   ) {
     try {
       const proposal = propose(grid, changes);
       if (JSON.stringify(proposal.next.doc) === JSON.stringify(doc)) {
         measure(words.noChange);
-        return;
+        return words.noChange;
       }
       const cleanup = changes.some((change) =>
         ["clean", "shrink", "shell", "grow", "fill"].includes(change.kind),
@@ -403,8 +407,11 @@ function ModelView({
         dependencies,
         ...(cleanup && { cleanup: "pending" }),
       });
+      return proposal;
     } catch (reason) {
-      report(reason);
+      if (inlineError) setReview({ kind: "idle" });
+      else report(reason);
+      return errorMessage(reason);
     }
   }
   const stampDependency = (changes: readonly VoxelChange[]) =>
@@ -416,8 +423,18 @@ function ModelView({
     proposal: Proposal,
     expectedDependencies?: Readonly<Record<string, string>>,
   ) {
-    setReview({ kind: "idle" });
+    const created = proposal.changes.find((c) => c.kind === "split" || c.kind === "insertPart");
+    function selectNewPart() {
+      if (!created) return;
+      setPart(created.kind === "split" ? created.pieces[0]! : created.part);
+      setOp(undefined);
+      setSolo(false);
+      setSelection(undefined);
+      if (plane.slice) setPlane({ ...plane, slice: false });
+    }
     if (draft) {
+      setReview({ kind: "idle" });
+      selectNewPart();
       strokes.acceptDraft(proposal.next);
       draft(proposal.next.doc);
       return;
@@ -426,16 +443,20 @@ function ModelView({
       measure(words.changed);
       return;
     }
-    setSending(true);
+    setReview({ kind: "applying", proposal });
     try {
       const input = {
         file,
         changes: proposal.changes,
         ...(expectedDependencies && { expectedDependencies }),
       };
-      await editor.sendAll(words.title, [{ name: "voxel.edit", input }], revision);
+      const applied = await strokes.submit(
+        proposal.next,
+        editor.sendAll(words.title, [{ name: "voxel.edit", input }], revision),
+      );
+      if (applied) selectNewPart();
     } finally {
-      setSending(false);
+      setReview({ kind: "idle" });
     }
   }
   const current = review.kind === "preview" ? review.proposal.next : grid;
@@ -512,12 +533,27 @@ function ModelView({
             : "brush",
     });
   }
-  const activePart = solo ? part : undefined;
+  const creation =
+    review.kind === "preview" || applying
+      ? review.proposal.changes.find((c) => c.kind === "split" || c.kind === "insertPart")
+      : undefined;
+  const activePart = solo && !creation ? part : undefined;
+  const previewSelection = useMemo(() => {
+    if (!creation) return selected;
+    const mask = new Uint8Array(current.cells.length);
+    if (creation.kind === "split" && creation.crease === false) {
+      // Mark alternate bands only in the preview so a flush, unshaded split is visible.
+      const marked = new Set(creation.pieces.filter((_, i) => i % 2 === 0));
+      const refs = current.operations.map((op) => marked.has(op.part));
+      for (let i = 0; i < mask.length; i++) mask[i] = refs[current.owners[i]! - 1] ? 1 : 0;
+    }
+    return mask;
+  }, [creation, selected, current]);
   return (
     <div
       data-voxel-workspace
-      inert={strokes.loading}
-      aria-busy={strokes.loading}
+      inert={strokes.loading || applying}
+      aria-busy={strokes.loading || applying}
       {...stylex.props(layout.root)}
       onKeyDown={(event) => {
         if (event.defaultPrevented || !event.currentTarget.contains(event.target as Node)) return;
@@ -657,9 +693,10 @@ function ModelView({
           }}
         >
           <Canvas
-            {...{ sceneRef, plane, brush, fg, part, finish, remember, pick, focus, measure }}
+            {...{ sceneRef, brush, fg, part, finish, remember, pick, focus, measure }}
+            plane={creation && plane.slice ? { ...plane, slice: false } : plane}
             grid={current}
-            selection={selected}
+            selection={previewSelection}
             solo={activePart}
             soloOp={solo ? op : undefined}
             initial={saved?.camera}
@@ -674,14 +711,18 @@ function ModelView({
             readOnly={
               strokes.loading ||
               (!draft && (connection !== "open" || (!singleSource && !revision))) ||
-              sending ||
+              applying ||
               review.kind === "preview"
             }
           />
           {review.kind !== "idle" && (
             <div role="status" {...stylex.props(layout.overlay)}>
               <span {...stylex.props(styles.grow, review.kind === "error" && styles.error)}>
-                {review.kind === "preview" ? review.proposal.summary : review.text}
+                {applying
+                  ? words.pending
+                  : review.kind === "preview"
+                    ? review.proposal.summary
+                    : review.text}
                 {review.kind === "preview" && review.cleanup && (
                   <CleanupReport result={review.cleanup} />
                 )}
@@ -689,33 +730,40 @@ function ModelView({
               {review.kind === "preview" && (
                 <Button
                   look="primary"
-                  disabled={sending || (!draft && !revision) || review.cleanup === "pending"}
+                  disabled={(!draft && !revision) || review.cleanup === "pending"}
                   onClick={() => void apply(review.proposal, review.dependencies)}
                 >
                   {words.apply}
                 </Button>
               )}
-              <Button onClick={() => setReview({ kind: "idle" })}>{words.cancel}</Button>
+              {!applying && (
+                <Button onClick={() => setReview({ kind: "idle" })}>{words.cancel}</Button>
+              )}
             </div>
           )}
         </div>
         <aside {...stylex.props(layout.tools)}>
-          <div {...stylex.props(styles.pair)}>
+          <div {...stylex.props(panel !== "parts" && styles.pair)}>
             <Options
               label={words.panel}
               value={panel}
               items={draft ? panels.slice(0, -1) : panels}
               onChange={setPanel}
             />
-            <Select
-              label={words.part}
-              value={part}
-              items={doc.order.map((value) => ({ value, title: doc.parts[value]!.label ?? value }))}
-              onChange={(id) => {
-                setPart(id);
-                setOp(undefined);
-              }}
-            />
+            {panel !== "parts" && (
+              <Select
+                label={words.part}
+                value={part}
+                items={doc.order.map((value) => ({
+                  value,
+                  title: doc.parts[value]!.label ?? value,
+                }))}
+                onChange={(id) => {
+                  setPart(id);
+                  setOp(undefined);
+                }}
+              />
+            )}
           </div>
           <div {...stylex.props(layout.scroll, styles.column)}>
             {panel === "tools" && (
@@ -748,8 +796,28 @@ function ModelView({
             )}
             {panel === "parts" && (
               <Parts
-                key={part + "." + status}
-                {...{ doc, part, op, focus, solo, fg, preview }}
+                {...{ doc, grid, status, scope, part, op, focus, solo, fg, preview }}
+                boundParts={() => {
+                  const ids = new Set<string>();
+                  const model = file && editor.assetPathOf(file);
+                  if (model) {
+                    for (const { rig } of voxelRigs(editor.connection.state.data, model))
+                      for (const id of Object.keys(rig.bindings)) ids.add(id);
+                  }
+                  return ids;
+                }}
+                previewParts={(result) => {
+                  if ("error" in result) {
+                    setReview({ kind: "idle" });
+                    return result.error;
+                  }
+                  const proposal = previewChanges(result.changes, undefined, true);
+                  if (typeof proposal === "string") return proposal;
+                  showCanvas();
+                  if (result.changes[0]?.kind !== "split")
+                    sceneRef.current?.frame(projection, proposal.diff.changedBounds);
+                  return undefined;
+                }}
                 toggleSolo={() => setSolo(!solo)}
                 frame={() => frame(partMask())}
                 select={() => setMask(partMask())}

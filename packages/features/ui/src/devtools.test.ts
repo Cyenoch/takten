@@ -4,7 +4,7 @@ import { createApp, type Plugin } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { defineBinaryResource, f32 } from "@takten/ecs";
 import { headlessForTests } from "@takten/platform/testing";
-import { headlessRender, Render, type DebugShape } from "@takten/render";
+import { headlessRender, MeshWriter, Render, type DebugShape } from "@takten/render";
 import { computed, onCleanup, watch } from "@takten/signals";
 import { textPlugin } from "@takten/text";
 import { transformPlugin } from "@takten/transform";
@@ -14,6 +14,7 @@ import {
   Box,
   clearDebugStyleOverride,
   Column,
+  Drawing,
   FocusScope,
   Grid,
   inspect,
@@ -902,6 +903,125 @@ describe("Deliverable 3: Stateful UI HMR runtime", () => {
     unmount();
     expect(ctrl.selected).toBeUndefined();
     expect(ctrl.hovered).toBeUndefined();
+  });
+
+  test("overflow follows drawing geometry inside a fixed, translated layout", () => {
+    const { ui, frames } = setupUi();
+    const extent = signal(0);
+    const radius = signal(0);
+    let window!: UiNode;
+    ui.mount(
+      () =>
+        (window = Box(
+          { width: 100, height: 100, overflow: "hidden", radius, scale: 4 },
+          Box(
+            { x: 20, y: 20, width: 20, height: 20 },
+            Drawing({
+              width: 20,
+              height: 20,
+              draw() {
+                if (!extent()) return;
+                const mesh = new MeshWriter();
+                mesh.rect(-extent(), -extent(), 10, 10, 0, 0, 1, 1);
+                return mesh.build();
+              },
+            }),
+          ),
+        )),
+      { safeArea: false },
+    );
+    frames();
+    expect(resolveClipMode(window)).toBe("nothing");
+    extent.set(19);
+    frames();
+    expect(resolveClipMode(window)).toBe("nothing");
+    extent.set(20);
+    frames();
+    expect(resolveClipMode(window)).toBe("nothing");
+    extent.set(20.5);
+    frames();
+    expect(resolveClipMode(window)).toBe("mask");
+    extent.set(0);
+    frames();
+    expect(resolveClipMode(window)).toBe("nothing");
+    radius.set(15);
+    extent.set(15.75);
+    frames();
+    expect(resolveClipMode(window)).toBe("mask");
+    extent.set(4);
+    frames();
+    expect(resolveClipMode(window)).toBe("sdf");
+  });
+
+  test("a fractional overhang of a nested clip still checks the drawing against its ancestor", () => {
+    const { ui, frames } = setupUi();
+    const offset = signal(-0.5);
+    const radius = signal(0);
+    let outer!: UiNode;
+    ui.mount(
+      () =>
+        (outer = Box(
+          { width: 100, height: 100, overflow: "hidden", radius, scale: 4 },
+          Box(
+            { x: offset, y: offset, width: 20, height: 20, overflow: "hidden" },
+            Drawing({
+              width: 20,
+              height: 20,
+              draw() {
+                const mesh = new MeshWriter();
+                mesh.rect(0, 0, 10, 10, 0, 0, 1, 1);
+                return mesh.build();
+              },
+            }),
+          ),
+        )),
+      { safeArea: false },
+    );
+    frames();
+    expect(resolveClipMode(outer)).toBe("mask");
+    radius.set(15);
+    offset.set(4.25);
+    frames();
+    expect(resolveClipMode(outer)).toBe("mask");
+    offset.set(4.5);
+    frames();
+    expect(resolveClipMode(outer)).toBe("sdf");
+  });
+
+  test("a mirrored inner window exposes the opposite corner to the outer clip", () => {
+    const { ui, frames } = setupUi();
+    const scaleX = signal(1);
+    const windowStyle = {
+      width: 100,
+      height: 100,
+      overflow: "hidden",
+      radius: [30, 0, 0, 0],
+    } as const;
+    let outer!: UiNode;
+    ui.mount(
+      () =>
+        (outer = Box(
+          windowStyle,
+          Box(
+            { ...windowStyle, scaleX },
+            Drawing({
+              width: 25,
+              height: 20,
+              draw() {
+                const mesh = new MeshWriter();
+                mesh.rect(75, 0, 100, 20, 0, 0, 1, 1);
+                return mesh.build();
+              },
+            }),
+          ),
+        )),
+      { safeArea: false },
+    );
+    frames();
+    expect(resolveClipMode(outer)).toBe("sdf");
+    scaleX.set(-1);
+    frames();
+    expect(resolveClipMode(outer)).toBe("mask");
   });
 
   test("MF-6: headless resolveClipMode classifies square overflow as sdf, contained as nothing, rotated as mask", () => {

@@ -42,6 +42,9 @@ function weld(positions: Float32Array): Uint32Array {
  * side gets a rim.
  */
 export class SmoothMesh {
+  /** Maximum rim offset in pixels. The sum of the two unit normals has length sqrt(2 * spread). */
+  static readonly maxOutset = 1 / Math.sqrt(2 * SHARPEST);
+
   /** The same object all the time; `resize` writes into its `positions`. */
   readonly data: MeshData;
   private readonly base: Float32Array;

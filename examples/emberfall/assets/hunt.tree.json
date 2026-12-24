@@ -1,0 +1,8 @@
+{
+  "brain": "hunt",
+  "root": {
+    "type": "guard",
+    "name": "hunting",
+    "child": { "type": "act", "name": "pursue", "with": { "reach": 40 } }
+  }
+}

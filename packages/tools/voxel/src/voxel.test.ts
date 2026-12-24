@@ -190,11 +190,29 @@ test("generic writes and indirect edits observe locked recipes, support and appe
   expect(readVoxel(s.data.get(file)).palette.shell).toBe("#FFFFFF");
 });
 
+test("wide grids support full-span strokes and retain the total cell budget", () => {
+  const size = [192, 100, 84] as const;
+  const end = [191, 0, 0] as const;
+  const runs = voxelStroke(size, [zero, end]);
+  expect(runs).toEqual([[0, 0, 0, 192]]);
+  const body = prop(
+    [{ id: "arms", action: "add", color: "shell", shape: { kind: "runs", runs } }],
+    size,
+  );
+  const reopened = evaluateVoxel(readVoxel(JSON.parse(JSON.stringify(body))));
+  expect(voxelCell(reopened, zero)?.owner.id).toBe("arms");
+  expect(voxelCell(reopened, end)?.owner.id).toBe("arms");
+  const cleared = replayVoxel(reopened, change(body, { kind: "remove", part: "head", op: "arms" }));
+  expect(voxelCell(cleared, end)).toBeUndefined();
+  expect(cleared.dirty.some((box) => box.max[0] === 192)).toBeTrue();
+  expect(() => change(body, { kind: "grid", size: [256, 128, 65] })).toThrow(/size/);
+});
+
 test("schema and expansion failures locate file and field and preserve the source", () => {
   const base = head();
   for (const [raw, pattern] of [
     [{ ...base, version: 2 }, /version/],
-    [{ ...base, size: [129, 1, 1] }, /size/],
+    [{ ...base, size: [257, 10, 10] }, /size/],
     [{ ...base, pivot: [1.1, 0, 0] }, /pivot/],
     [{ ...base, cellSize: 1e-52 }, /cellSize/],
     [{ ...base, parts: { ...base.parts, head: { parent: "eye.left" } } }, /parent/],

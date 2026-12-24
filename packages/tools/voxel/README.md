@@ -51,8 +51,57 @@ The [schemas](src/schema.ts) describe the command inputs. Use `voxel.inspect` wi
 - Use `swatch` for all users of one role, `remap` for a selected patch and `merge` to rewrite hidden uses too. `ramp` creates 2–16 new roles with channel-wise sRGB interpolation. `voxelPalette` exports the versioned palette subset. `voxelColors` returns display order for image exchange. The media host owns PNG decoding and encoding.
 - `within` checks all edits including removals, ownership and writer changes. `protectParts` checks recipes, resolved transforms, colors and exposed faces. `contacts` measures shared faces and `clearances` requires empty boxes. `preserveSilhouette` checks axis masks. Unlock a part or swatch in a separate edit.
 
+## Split a panel
+
+Cut a painted panel into four touching sections. Each cut is a grid corner along the chosen axis, in model coordinates. For example, the following cuts divide a panel covering X = 4 through 27 into four six-cell sections.
+
+```ts
+import { createVoxel, editVoxel } from "@takten/voxel";
+
+const panel = editVoxel(createVoxel(), {
+  changes: [
+    {
+      kind: "brush",
+      part: "body",
+      action: "add",
+      color: "sand",
+      shape: { kind: "box", min: [4, 6, 9], max: [28, 11, 23] },
+    },
+    {
+      kind: "split",
+      part: "body",
+      axis: "x",
+      cuts: [10, 16, 22],
+      pieces: ["door1", "door2", "door3", "door4"],
+    },
+  ],
+});
+```
+
+The original part groups the four children. Moving `body` moves them together. Move `door2` to open just one section. Supply `select` to divide a region and leave its frame on the source. Only cells owned by the chosen part move to the children. Each piece takes its current paint and inherits the source's joint assignment in a project edit. Assign different joints to animate the pieces independently.
+
+Provide one fresh ID per section and strictly increasing integer positions. Each section must contain at least one selected cell. In a project, each section inherits the original part’s joint. IDs claimed by a motion binding, including bindings to a removed part, are reserved. An invalid edit leaves the model and its rig intact.
+
+A fine contact line marks matching cut faces where they touch. Set `crease: false` for a continuous surface. Both options keep the same silhouette and cell count. The shaded and albedo previews and PNGs include the lines. A pick returns the original cell color. Moving or reflecting a neighbor can remove visible marks, so the edit must respect locks and bounds on both sides.
+
+## Pose a hand
+
+```ts
+import { createVoxel, editVoxel, evaluateVoxel, voxelHand, voxelHandConflict } from "@takten/voxel";
+
+const doc = { ...createVoxel(), cellSize: 0.01 };
+const hand = voxelHand({ side: "right", wrist: [8, 8, 16], color: "sand", accent: "clay" });
+const conflict = voxelHandConflict(evaluateVoxel(doc), hand);
+if (conflict) throw new Error(JSON.stringify(conflict));
+const model = editVoxel(doc, { changes: hand.changes });
+```
+
+The wrist is a grid corner. The template faces −Z with +Y up, palms down and thumbs forward. Its right hand reaches 19 cells along +X and its left hand along −X. For a +Z-facing biped, rotate the hand and its joint pivots half a turn around the wrist’s Y axis. The four fingers span ten cells across Z and meet along marked contact faces. At 0.01 m per cell the reach is 19 cm. Check placement before applying the batch to an existing model because regular adds skip occupied cells.
+
+Use `hand.joints` in parent order to bind the palm, three segments for each finger and two for the thumb. Each entry provides a part ID, its parent ID when present and a pivot in absolute grid coordinates. The palm ID defaults to `rightHand` or `leftHand`. Supply `prefix` to name another hand. Moving `rightHand.index.proximal` also moves `rightHand.index.intermediate` and `rightHand.index.distal` through the ordinary part hierarchy.
+
 ## Limits and ownership
 
-Source input is limited to 2 MiB of UTF-8, 1–128 cells per axis, 255 swatches, 512 parts and 4,096 operations. Replay charges all repetitions, reflections and bounding boxes before expansion, up to 2²¹ instances and 2²⁵ cell tests. Requests accept up to 64 guards. Exact delivery is the default. Set `mode: "fit"` with an explicit triangle, geometry or texture ceiling to permit constrained reduction.
+Source input is limited to 2 MiB of UTF-8, 1–256 cells per axis and at most 2²¹ cells across the grid, 255 swatches, 512 parts and 4,096 operations. Replay charges all repetitions, reflections and bounding boxes before expansion, up to 2²¹ instances and 2²⁵ cell tests. Requests accept up to 64 guards. Exact delivery is the default. Set `mode: "fit"` with an explicit triangle, geometry or texture ceiling to permit constrained reduction.
 
-The bounded 128³ lattice takes 10 MiB for the three primary arrays. Direct indexing lets the editor replay ownership, cuts and paint and pick the original cell after surface merging. Sparse volume libraries such as OpenVDB address large, sparsely populated volumes. VOX stores indexed colors and positions. Takten also needs the ordered recipe, stable operation IDs, geometric ownership and last writer to restore a covered layer. The package uses Effect Schema at input boundaries, the command session for history, the tween color mixer for ramps and the math package for selection fingerprints. Surface generation has its own `@takten/voxel/mesh` entry. The media host owns encoded model files and publication.
+A 256 × 128 × 64 grid holds as many cells as a 128³ cube. Each takes 10 MiB for the three primary arrays. Direct indexing lets the editor replay ownership, cuts and paint and pick the original cell after surface merging. Sparse volume libraries such as OpenVDB address large, sparsely populated volumes. VOX stores indexed colors and positions. Takten also needs the ordered recipe, stable operation IDs, geometric ownership and last writer to restore a covered layer. The package uses Effect Schema at input boundaries, the command session for history, the tween color mixer for ramps and the math package for selection fingerprints. Surface generation has its own `@takten/voxel/mesh` entry. The media host owns encoded model files and publication.

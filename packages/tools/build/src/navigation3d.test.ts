@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { runInNewContext } from "node:vm";
 import { Effect } from "effect";
 import { assetsPlugin } from "@takten/assets";
 import { aiPlugin, SquadMember } from "@takten/ai";
@@ -27,6 +28,7 @@ import {
   resolveDocument,
 } from "@takten/scene";
 import { addTransform3D, transformPlugin, Transform3D } from "@takten/transform";
+import { SCENE_DATA_VERSION, type SceneData } from "@takten/scene/runtime";
 import { authoring as transforms } from "@takten/transform/authoring";
 import { fixedOccurrences3D, physics3dAuthoring } from "@takten/physics3d/authoring";
 import {
@@ -40,6 +42,8 @@ import {
 } from "@takten/navigation/spatial";
 import { openSurface, routeFilter, project } from "@takten/navigation/spatial/map";
 import { bakeNavigation3D } from "./navigation3d";
+import { documentsModule, NO_PREFABS } from "./projectTypes";
+import { getMiniGameUtf8Prelude } from "./miniGame";
 
 const scene = "harbor.scene";
 const profile = { cellSize: 0.2, cellHeight: 0.1, radius: 0.4, height: 1.8, climb: 0.3, slope: 45 };
@@ -93,6 +97,54 @@ function game(
   }
   return { app, nav, world, request };
 }
+
+test("mini games deliver large scenes and navigable maps losslessly on a bare host", async () => {
+  const asset = bake({ links: [{ ...link, name: "升降梯 🚡" }] });
+  const navigation3D = Object.fromEntries(
+    Array.from({ length: 24 }, (_, i) => [`雪谷 ${i}`, asset]),
+  );
+  const harbor: SceneData = {
+    file: scene,
+    formatVersion: SCENE_DATA_VERSION,
+    fields: {},
+    entities: Array.from({ length: 1024 }, (_, i) => ({
+      id: `loading-bay-${i}`,
+      parent: i - 1,
+      components: {},
+    })),
+  };
+  const documents = { [scene]: harbor };
+  for (const target of ["wechat", "douyin"] as const) {
+    const source = documentsModule(
+      documents,
+      { navigation3D, names: {}, playedByCode: [] },
+      target,
+    );
+    const entry = `${import.meta.dir}/loadMaps.ts`;
+    const result = await Bun.build({
+      entrypoints: [entry],
+      files: {
+        [entry]: `import { documents, navigation3D } from "./documents.ts";
+          globalThis.snapshot = JSON.stringify({ documents, navigation3D });`,
+        [`${import.meta.dir}/documents.ts`]: source,
+        [`${import.meta.dir}/prefabs`]: NO_PREFABS,
+      },
+      target: "browser",
+      format: "iife",
+      minify: true,
+      define: { "process.env.NODE_ENV": '"production"' },
+    });
+    const bundle = result.outputs[0]!;
+    const original = JSON.stringify({ documents, navigation3D });
+    expect(bundle.size).toBeLessThan(Buffer.byteLength(original) / 2);
+    const context = { TextDecoder: undefined, Buffer: undefined, snapshot: "" };
+    runInNewContext(`${await getMiniGameUtf8Prelude()}\n${await bundle.text()}`, context);
+    expect(context.snapshot).toBe(original);
+    const restored = JSON.parse(context.snapshot).navigation3D["雪谷 0"];
+    expect(openSurface(restored, profile).links[0]!.name).toBe("升降梯 🚡");
+    expect(game(restored).nav.route({ from, to }, 256).status).toBe("complete");
+  }
+});
 
 test("stacked decks preserve both directions, explicit partial progress and a bounded floor hint", () => {
   const { nav, world } = game();

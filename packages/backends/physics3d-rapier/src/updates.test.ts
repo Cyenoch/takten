@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { buildApp, createApp, type App } from "@takten/core";
 import { runTest } from "@takten/core/testing";
-import type { ComponentInit } from "@takten/ecs";
+import { entitySlot, type ComponentInit } from "@takten/ecs";
 import {
   CharacterController3D,
   Collider3D,
@@ -43,6 +43,87 @@ function body(
   if (collider) world.add(entity, Collider3D, collider);
   return entity;
 }
+
+test("child collider queries follow pending column writes, restore and the complete hierarchy", () =>
+  scenario((app, physics) => {
+    const { world } = app;
+    const owner = body(app, "fixed", 0, null);
+    const child = world.spawn();
+    world.relate(child, ChildOf, owner);
+    addTransform3D(world, child, { x: 2 });
+    world.add(child, Collider3D, { x: 0.5 });
+    const distance = () => physics.ray({ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }, 20)[0]!.distance;
+    app.stepN(2);
+    world.columns(Transform3D).x[entitySlot(child)] = 4;
+    const pending = world.snapshot();
+    expect(distance()).toBeCloseTo(2);
+    app.step();
+    expect(distance()).toBeCloseTo(4);
+    world.restore(pending);
+    expect(distance()).toBeCloseTo(2);
+    app.step();
+    expect(distance()).toBeCloseTo(4);
+    const pivot = world.spawn();
+    addTransform3D(world, pivot, { x: 1 });
+    world.relate(pivot, ChildOf, owner);
+    world.relate(child, ChildOf, pivot);
+    app.step();
+    expect(distance()).toBeCloseTo(5);
+    world.setField(pivot, Transform3D, "x", 2);
+    app.step();
+    expect(distance()).toBeCloseTo(6);
+    world.relate(child, ChildOf, owner);
+    app.step();
+    expect(distance()).toBeCloseTo(4);
+    world.columns(Transform3D).scaleZ[entitySlot(child)] = 1 + Number.EPSILON;
+    expect(() => app.step()).toThrow(/unit scale/);
+  }));
+
+test("rebuilding a nested fixed body preserves world placement on the first solve and replay", () =>
+  scenario((app, physics) => {
+    const { world } = app;
+    const parent = world.spawn();
+    addTransform3D(world, parent, { x: 10 });
+    const owner = body(app, "fixed", 0, null);
+    world.relate(owner, ChildOf, parent);
+    world.setField(owner, Transform3D, "x", 2);
+    const child = world.spawn();
+    world.relate(child, ChildOf, owner);
+    addTransform3D(world, child, { x: 1 });
+    world.add(child, Collider3D);
+    const distance = () => physics.ray({ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }, 20)[0]!.distance;
+    app.stepN(2);
+    expect(distance()).toBeCloseTo(12.5);
+    world.setField(owner, RigidBody3D, "canSleep", false);
+    const pending = world.snapshot();
+    const checkRebuild = () => {
+      expect(distance()).toBeCloseTo(12.5);
+      app.step();
+      expect(distance()).toBeCloseTo(12.5);
+      app.step();
+      expect(distance()).toBeCloseTo(12.5);
+    };
+    checkRebuild();
+    world.restore(pending);
+    checkRebuild();
+  }));
+
+test("a child sensor becoming solid invalidates the character until a valid restore", () =>
+  scenario((app, physics) => {
+    const player = body(app, "kinematic", 0, { shape: "capsule" });
+    app.world.add(player, CharacterController3D);
+    const child = app.world.spawn();
+    app.world.relate(child, ChildOf, player);
+    app.world.add(child, Collider3D, { sensor: true });
+    app.stepN(2);
+    const valid = app.world.snapshot();
+    app.world.setField(child, Collider3D, "sensor", false);
+    expect(() => app.step()).toThrow(/one solid capsule/);
+    app.world.restore(valid);
+    physics.move(player, { x: 6, y: 0, z: 0 });
+    app.step();
+    expect(physics.character(player)?.achieved.x).toBeCloseTo(0.1, 5);
+  }));
 
 test("material edits preserve a placed character's movement for this step", () =>
   scenario((app, physics) => {

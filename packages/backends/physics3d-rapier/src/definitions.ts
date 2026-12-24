@@ -83,15 +83,25 @@ export class Definitions<S extends Fields> {
     return rows;
   }
 
+  matches(row: Definition<ComponentSnapshot<S>>) {
+    const slot = entitySlot(row.id);
+    const columns = this.columns;
+    for (let i = 0; i < columns.length; i++) if (columns[i]![slot] !== row.values[i]) return false;
+    return true;
+  }
+
   resolve(id: EntityId, a = NULL_ENTITY, b = NULL_ENTITY, local?: Pose3D) {
     const previous = this.rows.get(id);
+    if (
+      previous &&
+      previous.a === a &&
+      previous.b === b &&
+      sameFrame(previous.local, local) &&
+      this.matches(previous)
+    )
+      return previous;
     const slot = entitySlot(id);
     const columns = this.columns;
-    if (previous && previous.a === a && previous.b === b && sameFrame(previous.local, local)) {
-      let index = 0;
-      while (index < columns.length && columns[index]![slot] === previous.values[index]) index++;
-      if (index === columns.length) return previous;
-    }
     const values = new Float32Array(this.width);
     for (let i = 0; i < columns.length; i++) values[i] = columns[i]![slot]!;
     if (local) {

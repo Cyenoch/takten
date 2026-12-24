@@ -1,0 +1,69 @@
+import { button, defineActions, floatingJoystick, look, swipe, vector } from "@takten/input";
+import { uiKey } from "@takten/ui";
+
+function stick(x: number, follow: boolean) {
+  return floatingJoystick({
+    radius: follow ? 36 : 42,
+    deadzone: 0.13,
+    follow,
+    region: { x, y: 0, width: 0.5, height: 1 },
+  });
+}
+
+export const moveStick = stick(0, true);
+// An aimed throw and its release use the same origin. Pulling back cancels it.
+export const aimStick = stick(0.5, false);
+export const aimPull = 0.1;
+// The thumb crosses the outer edge to fire and the inner edge to stop.
+export const fireBand = 10;
+export const firePull = 0.99;
+export const stopPull = 1 - fireBand / (aimStick.radius * (1 - aimStick.deadzone));
+const throwDistance = aimStick.radius * (aimStick.deadzone + aimPull * (1 - aimStick.deadzone));
+export const controls = defineActions({
+  move: vector({
+    left: ["KeyA"],
+    right: ["KeyD"],
+    up: ["KeyW"],
+    down: ["KeyS"],
+    joystick: moveStick,
+    gamepadStick: "left",
+  }),
+  aim: vector({
+    left: ["ArrowLeft"],
+    right: ["ArrowRight"],
+    up: ["ArrowUp"],
+    down: ["ArrowDown"],
+    gamepadStick: "right",
+  }),
+  touchAim: vector({ joystick: aimStick }),
+  mouse: look(),
+  throw: swipe({ on: aimStick, minDistance: throwDistance, maxSteps: 3600 }),
+  fire: button({ pointerButtons: ["primary"], keys: ["Space"], gamepadButtons: [7] }),
+  dash: button({
+    keys: ["ShiftLeft", "ShiftRight", uiKey("dash")],
+    pointerButtons: ["secondary"],
+    gamepadButtons: [0],
+  }),
+  reload: button({ keys: ["KeyR", uiKey("reload")], gamepadButtons: [2] }),
+  wheel: button({ keys: ["KeyV"], gamepadButtons: [3] }),
+  swap: button({ keys: [uiKey("swap")] }),
+  inspect: button({ keys: [uiKey("inspect")] }),
+  turnLeft: button({ keys: ["KeyQ", uiKey("turnLeft")], gamepadButtons: [4] }),
+  turnRight: button({ keys: ["KeyE", uiKey("turnRight")], gamepadButtons: [5] }),
+  map: button({ keys: ["KeyM", uiKey("map")], gamepadButtons: [12], fixed: true }),
+  bag: button({ keys: ["Tab", uiKey("bag")], gamepadButtons: [13], fixed: true }),
+  rifle: button({ keys: ["Digit1", uiKey("rifle")] }),
+  scatter: button({ keys: ["Digit2", uiKey("scatter")] }),
+  marksman: button({ keys: ["Digit3", uiKey("marksman")] }),
+  grenade: button({ keys: ["Digit4", uiKey("grenade")] }),
+  medic: button({ keys: ["Digit5", uiKey("medic")] }),
+  plate: button({ keys: ["Digit6", uiKey("plate")] }),
+  take: button({ keys: ["KeyF", uiKey("take")], gamepadButtons: [14] }),
+  takeMedic: button({ keys: [uiKey("takeMedic")] }),
+  takePlate: button({ keys: [uiKey("takePlate")] }),
+  takeGrenade: button({ keys: [uiKey("takeGrenade")] }),
+  use: button({ keys: [uiKey("use")] }),
+  drop: button({ keys: ["KeyX", uiKey("drop")], gamepadButtons: [15] }),
+  begin: button({ keys: ["Enter", uiKey("begin")], gamepadButtons: [9] }),
+  pause: button({ keys: ["Escape", "KeyP"], gamepadButtons: [8], fixed: true }),
+});

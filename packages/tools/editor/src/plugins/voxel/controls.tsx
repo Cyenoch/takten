@@ -1,5 +1,5 @@
 import * as stylex from "@stylexjs/stylex";
-import type { VoxelAxis, VoxelPoint } from "@takten/voxel";
+import { maxVoxelAxis, type VoxelAxis, type VoxelPoint } from "@takten/voxel";
 import { t } from "../../client/api";
 import { Button, AxisField, FieldLabel, FieldRow, NumberField, Select } from "../../ui";
 import { color, radius, size, space } from "../../ui/tokens.stylex";
@@ -60,8 +60,8 @@ export function NumberControl({
   label,
   value,
   onChange,
-  min = -128,
-  max = 128,
+  min = -maxVoxelAxis,
+  max = maxVoxelAxis,
   step = 1,
 }: {
   label: string;
@@ -90,7 +90,7 @@ export function Coordinates({
   label,
   value,
   onChange,
-  min = -128,
+  min = -maxVoxelAxis,
   step = 1,
 }: {
   label: string;
@@ -112,7 +112,7 @@ export function Coordinates({
               axis={axis.toUpperCase()}
               value={value[i]}
               min={min}
-              max={128}
+              max={maxVoxelAxis}
               step={step}
               integer={step === 1}
               onChange={change}

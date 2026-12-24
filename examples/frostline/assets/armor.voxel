@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "size": [
+    16,
+    10,
+    12
+  ],
+  "cellSize": 0.061,
+  "pivot": [
+    8.0,
+    0,
+    6.0
+  ],
+  "palette": {
+    "iron": "#2c4055",
+    "signal": "#14a6dd",
+    "shadow": "#23334f",
+    "snow": "#f0f8ff",
+    "turq": "#53f6ea",
+    "deep": "#283f56"
+  },
+  "order": [
+    "body"
+  ],
+  "parts": {
+    "body": {
+      "ops": [
+        {"id": "deep.8", "action": "add", "color": "deep", "shape": {"kind": "box", "min": [6, 9, 3], "max": [10, 10, 7]}},
+        {"id": "turq.7", "action": "add", "color": "turq", "shape": {"kind": "box", "min": [6, 9, 8], "max": [10, 10, 10]}},
+        {"id": "turq.6", "action": "add", "color": "turq", "shape": {"kind": "box", "min": [4, 9, 2], "max": [12, 10, 8]}},
+        {"id": "snow.5", "action": "add", "color": "snow", "shape": {"kind": "box", "min": [3, 4, 11], "max": [13, 5, 12]}},
+        {"id": "shadow.4", "action": "add", "color": "shadow", "shape": {"kind": "box", "min": [13, 0, 0], "max": [15, 9, 12]}},
+        {"id": "shadow.3", "action": "add", "color": "shadow", "shape": {"kind": "box", "min": [1, 0, 0], "max": [3, 9, 12]}},
+        {"id": "signal.2", "action": "add", "color": "signal", "shape": {"kind": "box", "min": [0, 4, 0], "max": [16, 9, 12]}},
+        {"id": "iron.1", "action": "add", "color": "iron", "shape": {"kind": "box", "min": [0, 0, 0], "max": [16, 7, 12]}}
+      ]
+    }
+  },
+  "delivery": {"mode": "exact", "maxTriangles": 8200}
+}

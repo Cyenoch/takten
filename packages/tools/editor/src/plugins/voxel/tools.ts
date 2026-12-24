@@ -9,19 +9,22 @@ import {
   voxelCell,
   voxelDiff,
   voxelExtrusion,
+  voxelHand,
+  voxelHandConflict,
   voxelRuns,
   voxelStroke,
   voxelUsage,
   type VoxelAxis,
   type VoxelChange,
   type VoxelGrid,
+  type VoxelHandOptions,
   type VoxelDocument,
   type VoxelPoint,
   type VoxelSelector,
   type VoxelShape,
   type VoxelStamp,
 } from "@takten/voxel";
-import { voxel as words } from "../../client/messages/voxel";
+import { handWords, splitWords, voxel as words } from "../../client/messages/voxel";
 import { axes, dimensions, point, zero, uniqueId } from "./model";
 import type { Pick, Plane } from "./scene";
 
@@ -282,6 +285,32 @@ function spacing(doc: VoxelDocument, change: Extract<VoxelChange, { kind: "distr
   return ordered.slice(1).map((span, index) => span.min - ordered[index]!.max);
 }
 
+export function handPlacement(grid: VoxelGrid, options: VoxelHandOptions) {
+  if (!options.color) return { error: handWords.colors };
+  const hand = voxelHand(options);
+  const conflict = voxelHandConflict(grid, hand);
+  switch (conflict?.kind) {
+    case "duplicate":
+      return { error: handWords.duplicate + " " + conflict.part };
+    case "outside":
+      return { error: handWords.outside + " [" + conflict.cell.join(", ") + "]" };
+    case "occupied":
+      return {
+        error: handWords.occupied + " " + conflict.owner + " [" + conflict.cell.join(", ") + "]",
+      };
+  }
+  const side = options.prefix ?? handWords.side[options.side];
+  const changes = hand.changes.map((change, i) => {
+    const { digit, segment } = hand.joints[i]!;
+    const label =
+      digit && segment
+        ? [side, handWords[digit], handWords[segment]].join(handWords.separator)
+        : (options.prefix ?? side + handWords.separator + handWords.palm);
+    return { ...change, value: { ...change.value, label } };
+  });
+  return { changes };
+}
+
 export function propose(grid: VoxelGrid, changes: readonly VoxelChange[]) {
   const doc = editVoxel(grid.doc, { changes });
   const next = replayVoxel(grid, doc);
@@ -309,6 +338,15 @@ export function propose(grid: VoxelGrid, changes: readonly VoxelChange[]) {
         " · " + hidden + " " + (hidden === 1 ? words.hiddenOperation : words.hiddenOperations);
   }
   for (const change of changes) {
+    if (change.kind === "split")
+      summary =
+        change.pieces.length +
+        " " +
+        splitWords.pieces +
+        " · " +
+        diff.ownershipChanged +
+        " " +
+        splitWords.reassigned;
     if (change.kind === "distribute")
       summary += " · " + words.gap + " " + spacing(doc, change).join(", ");
     if (change.kind === "grid" || change.kind === "trim")

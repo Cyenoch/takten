@@ -37,6 +37,7 @@ function change(
     case "stamp":
     case "paint":
     case "cut":
+    case "split":
     case "grow":
     case "clean":
     case "shrink":
@@ -58,6 +59,7 @@ function change(
 export function applyVoxel(doc: VoxelDocument, input: VoxelEdit, file: string) {
   let draft = doc;
   let shift = zero;
+  const splitSources = new Map<string, string>();
   let visits = 0;
   function charge(n: number) {
     visits += n;
@@ -70,12 +72,17 @@ export function applyVoxel(doc: VoxelDocument, input: VoxelEdit, file: string) {
       shift = add(shift, result.by);
       draft = result.document;
     } else draft = change(draft, c, file, path, charge);
+    if (c.kind === "split") {
+      const source = splitSources.get(c.part) ?? c.part;
+      for (const piece of c.pieces) splitSources.set(piece, source);
+    }
+    if (c.kind === "remove" && !c.op) splitSources.delete(c.part);
     if (c.kind === "duplicate" || c.kind === "detach") checkBytes(JSON.stringify(draft), file);
     if (draft.order.length > 512) invalid(file, "/changes/" + index, "exceeds 512 parts");
   }
   const result = readVoxel(draft, file);
   checkTransition(doc, result, input.guards ?? {}, file);
-  return { document: result, shift };
+  return { document: result, shift, splitSources };
 }
 export function editVoxel(doc: VoxelDocument, input: unknown): VoxelDocument {
   return applyVoxel(doc, decode(voxelEditSchema, input, "voxel"), "voxel").document;

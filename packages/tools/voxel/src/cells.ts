@@ -1,5 +1,7 @@
+import { bandCreases, creaseIds } from "./creases";
 import { readVoxel } from "./document";
 import {
+  axes,
   axisIndex,
   basisCheck,
   boxCheck,
@@ -13,6 +15,8 @@ import {
   subtract,
   transform,
   transforms,
+  transformedBounds,
+  volume,
   visitMask,
   voxelBounds,
   voxelIndex,
@@ -20,6 +24,7 @@ import {
   zero,
   type Mask,
   type Transform,
+  type Vector,
 } from "./geometry";
 import { localMask, reflection, rotation } from "./parts";
 import { replay, plan } from "./grid";
@@ -35,6 +40,7 @@ type CellChange = Extract<
       | "stamp"
       | "paint"
       | "cut"
+      | "split"
       | "grow"
       | "clean"
       | "shell"
@@ -51,8 +57,49 @@ type CellChange = Extract<
   }
 >;
 type Action = VoxelOperation["action"];
-type Stroke = { part: string; target: string; action: Action; color?: string; runs: VoxelRun[] };
+type Stroke = {
+  part: string;
+  target: string;
+  action: Action;
+  color?: string;
+  count: number;
+  min: Vector;
+  max: Vector;
+  runs: VoxelRun[];
+  mask?: Mask;
+};
 type Charge = (n: number) => void;
+
+function splitParts(
+  doc: VoxelDocument,
+  { part, axis, cuts, pieces, crease = true }: Extract<CellChange, { kind: "split" }>,
+  file: string,
+  path: string,
+) {
+  const a = axisIndex[axis];
+  if (pieces.length !== cuts.length + 1)
+    invalid(file, path + "/pieces", "expected one more piece than cuts");
+  if (cuts.some((n, i) => n <= (cuts[i - 1] ?? 0) || n >= doc.size[a]))
+    invalid(file, path + "/cuts", "expected increasing cut planes inside the grid");
+  const parts = { ...doc.parts };
+  const order = [...doc.order];
+  // Replay the pieces immediately after the source so later adds cannot refill the cut.
+  order.splice(order.indexOf(part) + 1, 0, ...pieces);
+  const frame = transforms(doc, file).get(part)!;
+  const bands = crease ? bandCreases(axis, cuts, creaseIds(doc), frame) : undefined;
+  const local = Math.abs(frame.basis[a]) - 1;
+  for (const [i, id] of pieces.entries()) {
+    if (Object.hasOwn(parts, id)) invalid(file, path + "/pieces", `duplicate part ${id}`);
+    const creases = (parts[part]!.creases ?? []).filter((mark) => {
+      if (axisIndex[mark.axis] !== local) return true;
+      const at = frame.offset[a] + Math.sign(frame.basis[a]) * mark.plane;
+      return (i === 0 || at > cuts[i - 1]!) && (i === cuts.length || at < cuts[i]!);
+    });
+    if (bands) creases.push(...bands[i]!);
+    parts[id] = { parent: part, ...(creases.length && { creases }), ops: [] };
+  }
+  return { ...doc, parts, order };
+}
 
 export function changeCells(
   doc: VoxelDocument,
@@ -62,6 +109,7 @@ export function changeCells(
   charge: Charge,
 ): VoxelDocument {
   const { size } = doc;
+  if (c.kind === "split") doc = splitParts(doc, c, file, path);
   const source = plan(doc, file);
   charge(source.tests);
   const grid = replay(doc, source.steps);
@@ -147,8 +195,27 @@ export function changeCells(
       swatch = color(c.color);
     for (let i = 0; i < cells.length; i++) if (mask[i]) place(i, c.part, swatch);
   } else {
-    const selected = selectVoxel(grid, c.select, file, path + "/select");
+    const selected = selectVoxel(grid, c.select ?? {}, file, path + "/select");
     switch (c.kind) {
+      case "split": {
+        const axis = axisIndex[c.axis];
+        const stride = [1, size[0], size[0] * size[1]][axis]!;
+        const bands = new Uint16Array(size[axis]);
+        const used = new Set<number>();
+        for (const [index, piece] of c.pieces.entries()) {
+          bands.fill(ids.get(piece)!, c.cuts[index - 1] ?? 0, c.cuts[index] ?? bands.length);
+        }
+        const source = ids.get(c.part)!;
+        for (let i = 0; i < cells.length; i++) {
+          if (!selected[i] || owners[i] !== source) continue;
+          const band = bands[Math.floor(i / stride) % bands.length]!;
+          owners[i] = band;
+          used.add(band);
+        }
+        for (const piece of c.pieces)
+          if (!used.has(ids.get(piece)!)) invalid(file, path + "/cuts", `empty band for ${piece}`);
+        break;
+      }
       case "moveSelection":
       case "rotateSelection":
       case "reflectSelection": {
@@ -273,7 +340,16 @@ function record(
       const key = [part, target, action, color].join("/");
       let label = indices.get(key);
       if (!label) {
-        const stroke = { part, target, action, color, runs: [] };
+        const stroke: Stroke = {
+          part,
+          target,
+          action,
+          color,
+          runs: [],
+          count: 0,
+          min: [...doc.size],
+          max: [...zero],
+        };
         strokes.set(key, stroke);
         label = groups.push(stroke);
         indices.set(key, label);
@@ -281,12 +357,30 @@ function record(
           invalid(file, path, "generated strokes exceed 4096 operations");
       }
       labels[i] = label;
+      const stroke = groups[label - 1]!;
+      const p = voxelPoint(doc.size, i);
+      stroke.count++;
+      for (const a of axes) {
+        stroke.min[a] = Math.min(stroke.min[a], p[a]);
+        stroke.max[a] = Math.max(stroke.max[a], p[a] + 1);
+      }
     }
-    if (!groups.length || (action === "add" && additions.size)) continue;
+    // A full box needs one shape even if its cross-section contains 65,536 rows.
+    for (const stroke of groups) {
+      const { part, color, min, max, count } = stroke;
+      const original = action === "add" && color ? additions.get(color) : undefined;
+      if (original) stroke.mask = original;
+      else if (count === volume(subtract(max, min))) {
+        const bounds = transformedBounds(local.get(part)!, { min, max });
+        stroke.mask = { shape: { kind: "box", ...bounds } };
+      }
+    }
+    if (groups.every((group) => group.mask)) continue;
     for (let i = 0; i < labels.length; i++)
       if (labels[i]) {
-        const group = groups[labels[i]! - 1]!,
-          frame = local.get(group.part)!;
+        const group = groups[labels[i]! - 1]!;
+        if (group.mask) continue;
+        const frame = local.get(group.part)!;
         const axis = (Math.abs(frame.basis[0]) - 1) as 0 | 1 | 2;
         const sign = Math.sign(frame.basis[0]);
         if (labels[neighbor(doc.size, i, axis, -sign)] === labels[i]) continue;
@@ -304,14 +398,13 @@ function record(
   }
   if (!strokes.size) return doc;
   const parts = { ...doc.parts };
-  for (const { part, target, action, color, runs } of strokes.values()) {
+  for (const { part, target, action, color, runs, mask } of strokes.values()) {
     runs.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
     const value = parts[part]!,
       ops = value.ops;
     const used = new Set(ops.map((op) => op.id));
     let n = ops.length + 1;
     while (used.has("stroke." + n)) n++;
-    const mask = action === "add" && color ? additions.get(color) : undefined;
     const op: VoxelOperation = {
       id: "stroke." + n,
       action,

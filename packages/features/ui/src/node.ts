@@ -255,6 +255,8 @@ export interface LabelContent {
 export interface DrawingContent {
   mesh: MeshData | undefined;
   version: number;
+  /** Local ink extent shared by clipping and render ordering. */
+  bounds: readonly [minX: number, minY: number, maxX: number, maxY: number] | undefined;
 }
 
 /** Styles by where they come from, weakest first. */

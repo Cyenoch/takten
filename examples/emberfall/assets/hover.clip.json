@@ -1,0 +1,11 @@
+{
+  "loop": "loop",
+  "length": 1.2,
+  "tracks": {
+    "art:Transform2D.y": { "keys": { "0": -8, "0.6": -19, "1.2": -8 }, "ease": "sineInOut" },
+    "art:Transform2D.rotation": {
+      "keys": { "0": -0.055, "0.6": 0.055, "1.2": -0.055 },
+      "ease": "sineInOut"
+    }
+  }
+}

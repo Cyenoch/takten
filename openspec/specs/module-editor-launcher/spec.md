@@ -681,6 +681,34 @@ The editor SHALL provide silent playback, pause, stepping, scrubbing, a locked s
 - **WHEN** an author rapidly seeks twice, changes the asset and closes the panel while a rebuild is pending
 - **THEN** only the latest requested sample can replace the displayed picture, pending state identifies the actual displayed time and closing releases the preview and its jobs
 
+### Requirement: Voxel hand placement
+
+The Parts panel SHALL preview either hand at an editable wrist using the current palette selections. Acceptance SHALL create one history entry with independently selectable parts. Invalid placements SHALL identify the conflict and preserve the accepted model and history.
+
+#### Scenario: Place a hand and revisit its thumb
+
+- **WHEN** the author previews a hand, accepts, undoes, redoes, saves and reopens it
+- **THEN** undo removes the full hand and the reopened thumb segments and fingers can each be selected and edited
+
+#### Scenario: Block an incomplete insertion
+
+- **WHEN** a hand extends outside the grid, intersects an occupied cell or reuses an existing part ID
+- **THEN** the editor reports the offending extent, occupied location or duplicate ID, keeps the form available for correction and applies none of the proposed parts
+
+### Requirement: Preview voxel splits
+
+The Parts panel SHALL support equal divisions and custom grid positions for the active part or its selected cells. A preview SHALL identify the pieces and changed cells and display the optional contact lines. Confirmation SHALL record one history entry.
+
+#### Scenario: Adjust a split
+
+- **WHEN** an artist previews four touching pieces, cancels, changes a cut, applies and undoes
+- **THEN** the cancelled split never enters history and undo restores the original part, placement and surface
+
+#### Scenario: Correct an invalid position
+
+- **WHEN** an artist enters a repeated or out-of-range plane
+- **THEN** the editor identifies the invalid positions and keeps the original part available for correction
+
 ### Requirement: Author programmable effects in the particle workspace
 
 The existing workspace SHALL expose system parameters, emitter stacks, simulation passes, event routes, renderers and a shared timeline. Authors SHALL be able to add, reorder, disable, duplicate, extract and reuse modules, choose bindings and navigate to their source. Changes SHALL participate in project undo, revision checks and save. A pending gesture SHALL remain reversible.

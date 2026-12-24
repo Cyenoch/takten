@@ -553,6 +553,67 @@ The tools SHALL locate invalid content by document, layer and field. Checks SHAL
 - **WHEN** a new edit fails while a previous texture load is still pending and that older load then finishes
 - **THEN** the last complete generation stays visible, the current failure remains identifiable and the late result cannot overwrite current content
 
+### Requirement: Articulated voxel hand recipe
+
+The voxel tools SHALL generate editable parts for either hand from an integer wrist, side and palette choices. Each hand SHALL expose stable part IDs, parent relationships and grid joint pivots for a palm, three independent segments per finger and two segments for the thumb.
+
+#### Scenario: Mirror a resting hand
+
+- **WHEN** the author generates hands facing along opposite X directions with palms down
+- **THEN** both thumbs extend toward negative Z, the longest finger reaches nineteen cells from the wrist and the four fingers touch along faces with staggered knuckles, tapered tips and distinct owners
+
+#### Scenario: Pose a single finger
+
+- **WHEN** an author moves the proximal part of one finger after reopening the model
+- **THEN** its intermediate and distal parts follow while the palm and neighboring fingers keep their placement and colors
+
+### Requirement: Elongated voxel grids
+
+The voxel document and editing tools SHALL support one to 256 cells per dimension with at most 2²¹ cells in total.
+
+#### Scenario: Author a full arm span
+
+- **WHEN** an author edits a 192 × 100 × 84 grid and draws a line from the first to the last column
+- **THEN** the line covers all 192 columns and a round trip preserves both endpoints
+
+#### Scenario: Bound memory before replay
+
+- **WHEN** the grid dimensions exceed the axis or total cell budget
+- **THEN** the document reports a size error before replay
+
+### Requirement: Split touching voxel parts
+
+The voxel edit command SHALL divide one part or a selected region of it at ordered whole-cell planes on X, Y or Z. Each band SHALL become an independently addressable child. The edit SHALL preserve occupancy, swatches, placement and existing joint assignments. An empty band, duplicate ID, invalid plane or protected edit SHALL fail atomically.
+
+#### Scenario: Split a painted panel
+
+- **WHEN** an author divides a region of a rotated panel at three planes
+- **THEN** the four pieces touch, the frame keeps its previous owner and the new pieces can be moved independently after saving and reopening
+
+#### Scenario: Split an animated object
+
+- **WHEN** an author splits a bound part, splits a child again and saves the project
+- **THEN** every resulting piece follows the original joint until reassigned, and undo restores the model and rig together
+
+### Requirement: Contact shading for voxel cuts
+
+Authors SHALL be able to mark cuts with fine contact shading. The editor and delivered texture SHALL shade matching cut surfaces only where they touch in the authored pose. The marked edges SHALL preserve swatch colors at cell centers, occupied volume, silhouette and the geometry of an unmarked split.
+
+#### Scenario: Separate and rejoin
+
+- **WHEN** an author slides one piece away, places an unrelated or copied piece against the old cut and then restores the original
+- **THEN** the line disappears at separation, stays absent on incidental contact and returns along the reunited faces
+
+#### Scenario: Subdivide a touching piece
+
+- **WHEN** an author divides an adjacent piece again with shading off
+- **THEN** the new cut has no line and the existing marked boundary continues across the new pieces
+
+#### Scenario: Export a rectangular solid
+
+- **WHEN** an artist exports a solid cuboid cut into four bands
+- **THEN** the static result uses twelve triangles, while four separate joint assignments retain both side walls at each cut
+
 ### Requirement: Reusable typed effect sources
 
 An author SHALL be able to expose named inputs, defaults and bounds, reuse modules and material graphs, and bind values from instance parameters, events, curves and particle attributes. Each declaration SHALL have one editable owner. Serialized graphs SHALL identify nodes and ports independently of canvas layout. Generated output SHALL identify its originating revision and source paths.

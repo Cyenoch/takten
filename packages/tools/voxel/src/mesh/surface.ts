@@ -1,4 +1,5 @@
 import type { VoxelGrid, VoxelPoint } from "../index";
+import { maxVoxelAxis } from "../geometry";
 import type { VoxelMeshOptions } from "./index";
 
 export class VoxelLimitError extends Error {
@@ -121,9 +122,12 @@ function corners(r: Rectangle) {
   return out;
 }
 
-// Every corner can split a perpendicular patch too. Integer grid edges have at most 129 positions.
+// Include both ends of each grid edge in the key.
+const cornerCount = maxVoxelAxis + 1;
 function lineKey(partition: number, p: VoxelPoint, axis: number) {
-  return ((partition * 3 + axis) * 129 + p[(axis + 1) % 3]!) * 129 + p[(axis + 2) % 3]!;
+  return (
+    ((partition * 3 + axis) * cornerCount + p[(axis + 1) % 3]!) * cornerCount + p[(axis + 2) % 3]!
+  );
 }
 
 function collectLines(rects: Rectangle[]) {
@@ -246,7 +250,7 @@ function nonManifold(grid: VoxelGrid, options: VoxelMeshOptions, rects: Rectangl
   let count = 0;
   for (const r of rects)
     for (const [x, y, z] of corners(r)) {
-      const key = ((r.partition * 129 + z) * 129 + y) * 129 + x;
+      const key = ((r.partition * cornerCount + z) * cornerCount + y) * cornerCount + x;
       if (seen.has(key)) continue;
       seen.add(key);
       let mask = 0;

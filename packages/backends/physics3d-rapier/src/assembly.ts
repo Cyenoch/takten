@@ -83,6 +83,12 @@ export function colliderOwner(world: World, id: EntityId) {
   throw new Error(`[physics3d] ${id} Collider3D has no RigidBody3D ancestor`);
 }
 
+const poseFields = Object.keys(Transform3D.schema) as (keyof Pose3D)[];
+function samePose(a: Pose3D, b: Pose3D) {
+  for (const key of poseFields) if (a[key] !== b[key]) return false;
+  return true;
+}
+
 export class Assembly {
   readonly tables;
   readonly controllers: Controller[] = [];
@@ -98,6 +104,9 @@ export class Assembly {
   };
   private readonly characters;
   private readonly transforms;
+  private readonly directPoses = new WeakMap<Definition<Collider>, Pose3D>();
+  private indexedColliders: Map<EntityId, Definition<Collider>> | undefined;
+  private readonly solids = new Map<EntityId, Definition<Collider> | null>();
   private readonly local: Pose3D = {
     x: 0,
     y: 0,
@@ -119,10 +128,8 @@ export class Assembly {
     this.characters = world.query(With(CharacterController3D));
   }
 
-  // Only placements and kinematic targets retain a pose beyond the current iteration.
-  private readPose(id: EntityId, body: Body) {
-    if (!this.world.has(id, Transform3D))
-      throw new Error(`[physics3d] ${id} RigidBody3D needs Transform3D`);
+  // The scratch pose is valid until the next read.
+  private readLocal(id: EntityId) {
     const slot = entitySlot(id);
     const p = this.local,
       columns = this.transforms;
@@ -136,7 +143,36 @@ export class Assembly {
     p.scaleX = columns.scaleX[slot]!;
     p.scaleY = columns.scaleY[slot]!;
     p.scaleZ = columns.scaleZ[slot]!;
-    return bodyPose(this.world, id, body, p);
+    return p;
+  }
+
+  private readPose(id: EntityId, body: Body) {
+    if (!this.world.has(id, Transform3D))
+      throw new Error(`[physics3d] ${id} RigidBody3D needs Transform3D`);
+    return bodyPose(this.world, id, body, this.readLocal(id));
+  }
+
+  private resolveCollider(id: EntityId, body: EntityId) {
+    const {
+      world,
+      tables: { colliders },
+    } = this;
+    if (id === body) return colliders.resolve(id, body);
+    // A direct child has exactly one transform between its shape and its owner.
+    // Compare the f64 inputs, not the rounded Rapier frame. Restored rows start cold.
+    const child =
+      world.getTarget(id, ChildOf) === body && world.has(id, Transform3D)
+        ? this.readLocal(id)
+        : undefined;
+    const previous = colliders.rows.get(id);
+    if (child && previous?.a === body) {
+      const pose = this.directPoses.get(previous);
+      if (pose && samePose(pose, child) && colliders.matches(previous)) return previous;
+    }
+    const frame = colliderFrame(world, id, body, world.get(id, Collider3D));
+    const row = colliders.resolve(id, body, NULL_ENTITY, frame);
+    if (child) this.directPoses.set(row, { ...child });
+    return row;
   }
 
   reconcile(
@@ -205,9 +241,7 @@ export class Assembly {
     }
     for (const id of colliders.collect()) {
       const body = colliderOwner(world, id);
-      const frame =
-        id === body ? undefined : colliderFrame(world, id, body, world.get(id, Collider3D));
-      const row = colliders.resolve(id, body, NULL_ENTITY, frame);
+      const row = this.resolveCollider(id, body);
       const type = nextBodies.get(body)!.data.type;
       if (row !== colliders.rows.get(id) || type !== bodies.rows.get(body)?.data.type)
         validateCollider3D(row.data, type, catalog, id);
@@ -339,18 +373,23 @@ export class Assembly {
     const ids = this.characterIds;
     ids.length = 0;
     this.characters.each(this.collectCharacter);
-    if (!ids.length) return;
+    if (!ids.length) {
+      if (this.indexedColliders) {
+        this.indexedColliders = undefined;
+        this.solids.clear();
+      }
+      return;
+    }
+    if (this.indexedColliders !== colliders) {
+      this.solids.clear();
+      for (const row of colliders.values()) {
+        if (!row.data.sensor) this.solids.set(row.a, this.solids.has(row.a) ? null : row);
+      }
+      this.indexedColliders = colliders;
+    }
     for (const entity of ids.sort((a, b) => a - b)) {
       const motion = this.motions.get(entity);
-      let solid: Definition<Collider> | undefined;
-      for (const row of colliders.values()) {
-        if (row.a !== entity || row.data.sensor) continue;
-        if (solid) {
-          solid = undefined;
-          break;
-        }
-        solid = row;
-      }
+      const solid = this.solids.get(entity);
       if (!motion || solid?.data.shape !== "capsule")
         throw new Error(
           `[physics3d] ${entity} CharacterController3D needs a kinematic body and one solid capsule`,

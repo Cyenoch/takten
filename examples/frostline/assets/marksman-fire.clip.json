@@ -1,0 +1,7 @@
+{
+  "model": {
+    "source": "ranger.voxel",
+    "clip": "MarksmanFire"
+  },
+  "loop": "none"
+}

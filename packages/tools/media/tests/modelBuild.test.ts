@@ -157,6 +157,92 @@ test("registered model commands check canonical in-session dependencies before a
   expect(docs.session.data.has(actions)).toBeTrue();
 });
 
+test("a nested split keeps the rig and model together through preview, history and delivery", async () => {
+  const panel = {
+    ...flag,
+    size: [7, 1, 1],
+    parts: {
+      ...flag.parts,
+      flag: {
+        ops: [
+          {
+            id: "panel",
+            action: "add",
+            color: "red",
+            shape: { kind: "box", min: [1, 0, 0], max: [7, 1, 1] },
+          },
+        ],
+      },
+    },
+  };
+  const { project: opened } = await project("split", plugin, {
+    ...files,
+    [file]: JSON.stringify(panel),
+  });
+  const authoring = await loadAuthoring(opened);
+  const open = () => ProjectDocuments.open(opened, authoring, () => undefined);
+  const docs = await open();
+  const source = "user:artist";
+  const remove = { kind: "remove", part: "mast" };
+  const split = { kind: "split", part: "flag", axis: "x", cuts: [3], pieces: ["mast", "outer"] };
+  const run = (...changes: unknown[]) => docs.run("voxel.edit", { file, changes }, source);
+  await expect(run(remove, split)).rejects.toThrow(/mast.*binding/);
+  expect(docs.session.data.get(file)).toMatchObject({ order: flag.order });
+  await run(remove);
+  await expect(run(split)).rejects.toThrow(/mast.*binding/);
+  expect(docs.session.data.get(actions)).toMatchObject({ rig: motion.rig });
+  await docs.run(
+    "data.set",
+    { file: actions, path: ["rig", "bindings"], value: { mast: "base" } },
+    source,
+  );
+  await expect(run(split)).rejects.toThrow(/mast.*binding/);
+  await docs.undo(source);
+  await docs.undo(source);
+  const command = {
+    name: "voxel.edit",
+    input: {
+      file,
+      changes: [
+        { kind: "split", part: "flag", axis: "x", cuts: [3], pieces: ["hinge", "outer"] },
+        { kind: "split", part: "outer", axis: "x", cuts: [5], pieces: ["center", "end"] },
+      ],
+    },
+  };
+  const preview = await docs.edit(
+    { type: "preview", label: "Divide", commands: [command] },
+    source,
+  );
+  if (!("dryRun" in preview)) throw new Error("expected preview");
+  expect(new Set(preview.ops.map((op) => op.file))).toEqual(new Set([file, actions]));
+  expect(docs.session.data.get(actions)).toMatchObject({ rig: motion.rig });
+  const bindings = {
+    mast: "base",
+    flag: "tip",
+    hinge: "tip",
+    outer: "tip",
+    center: "tip",
+    end: "tip",
+  };
+  await docs.run(command.name, command.input, source);
+  expect(docs.session.data.get(actions)).toMatchObject({
+    rig: { bindings },
+    sockets: motion.sockets,
+  });
+  await docs.undo(source);
+  expect(docs.session.data.get(file)).toMatchObject({ order: flag.order });
+  expect((docs.session.data.get(actions) as MotionDocument).rig).toEqual(motion.rig);
+  await docs.redo(source);
+  await docs.save();
+  const restored = await open();
+  const asset = restored.session.data.get(file) as VoxelDocument;
+  const animation = restored.session.data.get(actions) as MotionDocument;
+  expect(asset.order).toEqual(["mast", "flag", "hinge", "outer", "center", "end"]);
+  expect(animation.rig).toMatchObject({ bindings });
+  const delivered = await deliverModel(model, asset, animation);
+  expect(delivered.bytes.length).toBeGreaterThan(0);
+});
+
 test("trim rebases the skeleton and model in one edit across preview, save, reopen and undo", async () => {
   const padded = {
     ...flag,

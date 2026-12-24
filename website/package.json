@@ -1,0 +1,16 @@
+{
+  "name": "@takten/website",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@stylexjs/stylex": "0.19.2",
+    "@takten/math": "workspace:*",
+    "pixi.js": "8.23.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0"
+  }
+}

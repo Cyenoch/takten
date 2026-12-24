@@ -128,3 +128,17 @@ Because `UiNode`s live outside ECS snapshots, `Ui` SHALL provide an explicit, de
 - **GIVEN** TSX-mounted UI nodes with `sourceId`/`focusId` targeted by a unified timeline through `createUiNodeTimelineAdapter` and `UnifiedTimelinePlayer` with continuous transforms/colors, discrete `reveal`/`visible` tracks, and named markers
 - **WHEN** `UnifiedTimelinePlayer` advances across 60 frames, scrubs via `seek(time, { scrub: true })`, unmounts a target node mid-playback, and crosses a marker callback that invokes `seek` or `reset`
 - **THEN** zero reactive signals or `watch` observers run, `ui.lastPlacements` remains zero, zero dev-mode signal-write warnings are emitted, unmounted targets retire without throwing, `seek(..., { scrub: true })` updates visual state without invoking `onMarker`, and an epoch guard prevents outer marker continuation or state overwrite after re-entrant `seek`/`reset`/`advance`.
+
+### Requirement: Overflow clips include custom drawing geometry
+
+The UI SHALL clip the transformed triangles of a descendant `Drawing` to each ancestor with `overflow: "hidden"`, including geometry outside the drawing's layout box. Inspection and rendering SHALL use the current geometry after a reactive change.
+
+#### Scenario: A changing drawing inside a fixed window
+
+- **WHEN** a drawing inside a square clipping window changes from an inset shape to a shape that crosses the window edge while its layout rectangle stays inside
+- **THEN** the crossing shape is clipped on that frame and returns to normal when the shape fits again
+
+#### Scenario: A translated mesh reaches a rounded corner
+
+- **WHEN** a nested drawing with a small layout box emits triangles into a rounded corner of an ancestor clip
+- **THEN** the clipped corner stays clear after the nested transform is applied

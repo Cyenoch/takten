@@ -1,0 +1,33 @@
+{
+  "name": "frostline",
+  "orientation": "landscape",
+  "targets": {
+    "web": {
+      "fit": "contain"
+    }
+  },
+  "startScene": "scenes/relay.scene",
+  "subpackages": {
+    "valley": ["*.jpg", "landing.png"],
+    "models": ["*.voxel", "*.clip.json", "*.machine.json"],
+    "audio": ["*.wav"]
+  },
+  "plugins": [
+    {
+      "use": "@takten/media/models"
+    },
+    {
+      "use": "@takten/build/subpackages",
+      "config": {
+        "wasm": {
+          "wechat": {
+            "physics": ["wasm/rapier_wasm3d_bg.wasm"]
+          },
+          "douyin": {
+            "physics": ["wasm/rapier_wasm3d_bg.wasm"]
+          }
+        }
+      }
+    }
+  ]
+}

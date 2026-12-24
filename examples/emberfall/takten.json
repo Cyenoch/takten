@@ -1,0 +1,7 @@
+{
+  "name": "emberfall",
+  "orientation": "landscape",
+  "viewSize": { "width": 1280, "height": 800 },
+  "targets": { "web": { "fit": "contain" } },
+  "startScene": "scenes/summit.scene"
+}

@@ -1,0 +1,53 @@
+{
+  "parameters": {
+    "movement": 0,
+    "lateral": 0,
+    "slide": 0,
+    "runTime": 0,
+    "strafeTime": 0
+  },
+  "start": "move",
+  "states": {
+    "move": {
+      "blend": {
+        "x": "slide",
+        "points": {
+          "low": {
+            "x": 0,
+            "blend": {
+              "x": "movement",
+              "points": {
+                "low": {
+                  "x": 0,
+                  "clip": "stride-stand.clip.json"
+                },
+                "high": {
+                  "x": 1,
+                  "blend": {
+                    "x": "lateral",
+                    "points": {
+                      "low": {
+                        "x": 0,
+                        "clip": "stride-run.clip.json",
+                        "at": "runTime"
+                      },
+                      "high": {
+                        "x": 1,
+                        "clip": "stride-strafe.clip.json",
+                        "at": "strafeTime"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "high": {
+            "x": 1,
+            "clip": "stride-slide.clip.json"
+          }
+        }
+      }
+    }
+  }
+}

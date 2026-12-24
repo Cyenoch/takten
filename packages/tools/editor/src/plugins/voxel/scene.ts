@@ -1,5 +1,7 @@
 import {
   pickVoxel,
+  voxelCrease,
+  voxelCreases,
   voxelPlane,
   type VoxelAxis,
   type VoxelBox,
@@ -14,6 +16,7 @@ import {
   Color,
   DirectionalLight,
   EdgesGeometry,
+  InstancedBufferAttribute,
   InstancedMesh,
   LineBasicMaterial,
   LineSegments,
@@ -147,6 +150,41 @@ function exposed(grid: VoxelGrid) {
   return indices;
 }
 
+// Work in the box's local coordinates. Ignoring the normal component leaves
+// the same four edges as the two texture axes of a delivered surface.
+const shadeContacts: MeshBasicMaterial["onBeforeCompile"] = (shader) => {
+  shader.vertexShader =
+    `attribute float contactMask;
+varying vec3 vCell;
+flat varying int vContact;
+` +
+    shader.vertexShader.replace(
+      "#include <begin_vertex>",
+      `#include <begin_vertex>
+  vCell = position * (1.0 - abs(normal));
+  vContact = int(contactMask);`,
+    );
+  shader.fragmentShader =
+    `precision highp float;
+varying vec3 vCell;
+flat varying int vContact;
+` +
+    shader.fragmentShader.replace(
+      "#include <color_fragment>",
+      `#include <color_fragment>
+  if (vContact != 0) {
+    const float limit = 0.5 - 1.0 / ${voxelCrease.resolution}.0;
+    ivec3 mask = ivec3(vContact) >> ivec3(0, 2, 4);
+    ivec3 edge = ivec3(greaterThan(vCell, vec3(limit))) + 2 * ivec3(lessThan(vCell, vec3(-limit)));
+    if (any(notEqual(mask & edge, ivec3(0)))) {
+      vec4 texel = sRGBTransferOETF(diffuseColor);
+      texel.rgb = floor(texel.rgb * (255.0 * ${voxelCrease.shade})) / 255.0;
+      diffuseColor = sRGBTransferEOTF(texel);
+    }
+  }`,
+    );
+};
+
 export function createScene(
   canvas: HTMLCanvasElement,
   source: VoxelGrid,
@@ -170,6 +208,8 @@ export function createScene(
   const box = new BoxGeometry();
   const basic = new MeshBasicMaterial();
   const lit = new MeshLambertMaterial();
+  basic.onBeforeCompile = lit.onBeforeCompile = shadeContacts;
+  let contacts: InstancedBufferAttribute;
   const marker = new LineSegments(
     new EdgesGeometry(box),
     new LineBasicMaterial({ color: canvasColor.mark, depthTest: false }),
@@ -352,11 +392,14 @@ export function createScene(
         if (model) {
           scene.remove(model);
           model.dispose();
+          box.dispose();
         }
         const capacity = Math.min(
           source.cells.length,
           Math.max(64, Math.ceil(indices.length * 1.25)),
         );
+        contacts = new InstancedBufferAttribute(new Uint8Array(capacity), 1);
+        box.setAttribute("contactMask", contacts);
         model = new InstancedMesh(box, material, capacity);
         // The entire editable grid is a single draw. Picking uses the lattice directly.
         model.frustumCulled = false;
@@ -365,6 +408,7 @@ export function createScene(
       model.material = material;
       model.count = indices.length;
       const [width, height] = source.doc.size;
+      const mask = finish === "shaded" || finish === "raw" ? voxelCreases(source) : undefined;
       const colors = source.swatches.map((id) => new Color(source.doc.palette[id]!));
       const matrix = new Matrix4(),
         color = new Color();
@@ -380,9 +424,11 @@ export function createScene(
         if (highlight?.[i]) color.setHSL((highlight[i]! * 0.618) % 1, 0.67, 0.58);
         if (selection?.[i]) color.lerp(accent, 0.65);
         model.setColorAt(slot, color);
+        contacts.setX(slot, mask?.[i] ?? 0);
       }
       model.instanceMatrix.needsUpdate = true;
       if (model.instanceColor) model.instanceColor.needsUpdate = true;
+      contacts.needsUpdate = true;
       draw();
     },
     dispose() {

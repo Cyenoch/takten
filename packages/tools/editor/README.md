@@ -303,6 +303,12 @@ Register `graphics3D()` before the renderer and include the authoring definition
 
 Open `assets/head.voxel` in [Foxfire](../../../examples/spatial/README.md#edit-one-eye). Select the part to edit and a palette swatch. Drag to draw, Alt-drag to orbit, right-drag to pan and scroll to zoom. On an empty grid, choose a plane and layer for the first stroke. Use a slice to reach a covered cell. Select a color role to change every use, or remap only the selected cells. The [voxel recipes](../voxel/README.md#edit-recipes) cover repeated parts, stamps, extrusion and protected regions.
 
+In **Parts**, use the arrow keys to move between parts and fold branches. Press **F2** to edit a label. Scroll the tree horizontally to inspect long names. The controls below stay in place.
+
+Use **Split part** to [divide a solid](../voxel/README.md#split-a-panel) along X, Y or Z. Set the number of sections or enter the grid positions of the cuts. For a frame with moving panels, select the cells inside the frame first. Preview the result and choose **Apply** to record one undo step. The cut lines follow the touching faces. Turn them off for a smooth surface.
+
+To [add a hand](../voxel/README.md#pose-a-hand), open **New part** and choose **Left hand** (−X) or **Right hand** (+X). Set the wrist, accent color and an optional **Palm ID**, then choose **Preview**. At 1 cm per cell the hand reaches 19 cm from the wrist. **Apply** adds all fifteen parts together. Select a finger base to move its three segments, or select just the tip.
+
 Choose **Delivery** to compare the drawing with the mesh, inspect changed cells and check triangles, geometry and texture bytes. The default exact profile preserves every cell. For a fitted copy, set a ceiling and review the differences before export. A failed fit leaves the drawing available for edits. Save the model and drag it from Assets into the scene.
 
 #### Key a model action

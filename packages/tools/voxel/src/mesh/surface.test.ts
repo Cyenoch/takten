@@ -23,6 +23,15 @@ function sample(size: [number, number, number], cells: Uint8Array): VoxelGrid {
   };
 }
 
+test("distant corners in a wide lattice do not subdivide each other's edges", () => {
+  const width = 256;
+  const cells = new Uint8Array(width * 3 * 2);
+  for (let y = 0; y < 3; y++) cells[129 + width * y] = 1;
+  cells[width * (1 + 3)] = 1;
+  const mesh = meshVoxel(sample([width, 3, 2], cells));
+  expect(mesh.indices.length).toBe(24 * 3);
+});
+
 test("a checker-painted solid spans edit regions with six rectangles and one shared chart", () => {
   const grid = sample(
     [32, 32, 32],

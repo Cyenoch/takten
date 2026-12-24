@@ -152,6 +152,7 @@ export function ToolOptions({
         <NumberControl
           label={words.diameter}
           min={1}
+          max={Math.min(...size)}
           value={brush.diameter}
           onChange={(diameter) => update({ diameter })}
         />

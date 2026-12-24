@@ -14,6 +14,12 @@ Builds, serves, runs, tests, and audits Takten projects.
 | `@takten/build/atlas`, `@takten/build/audit`, `@takten/build/images`, `@takten/build/messages`, `@takten/build/navigation`, `@takten/build/overrides`, `@takten/build/subpackages`, `@takten/build/tables` | Built-in project build/audit plugins configured in `takten.json`.                                                                                                                                                                                                                |
 | `@takten/build/content`                                                                                                                                                                                    | Content-hash helper for generated run metadata.                                                                                                                                                                                                                                  |
 
+## Web game frame
+
+Set `"targets": { "web": { "fit": "contain" } }` in `takten.json` to center the game at the aspect ratio of `viewSize` (default 1280 × 720) in development, Web and Cloudflare builds. The camera, screen UI and pointers share that frame. Black bars absorb the extra space. The default `fill` uses the entire window.
+
+On a touch screen, a contained landscape or portrait game pauses and asks the player to rotate when the viewport faces the other way. Returning to the matching orientation resumes the same session once the tab is visible. For WeChat and Douyin set the project’s `orientation` to match the frame.
+
 ## Project snapshots
 
 `captureBuildInputs(root, select)` in `@takten/build` returns a private project host and a receipt in the caller's Effect `Scope`. Supply the authenticated session snapshot as an effect, or omit `select` to capture saved files. Capture verifies the input paths and bytes around selection, applies accepted text and deletions, and keeps generated files and lazy asset reads in that scope. The receipt carries `source`, `revision`, `codeHash`, `contentHash` and `assetHash`.
@@ -71,6 +77,8 @@ To ship an imported WASM in a dedicated local package, add this plugin to `takte
 ```
 
 Each key is `wasm/` followed by the exact imported filename. Use a separate package name from code, assets and remote packages. Each target must use every module assigned to it. Unassigned imports ship in the main package. The first `platform.loadWasm` waits for its package, and concurrent calls share the download. Douyin adds the Brotli suffix during publication. Set `config.budgets.physics` for a warning or `config.limits.physics` for a hard limit in bytes.
+
+WeChat and Douyin builds compress large, repetitive main-package scene, prefab and navigation data when the savings cover the decoder. The generated module restores the snapshot before `configure`. Scenes assigned to subpackages load through their own packages. [Frostline](../../../examples/frostline/takten.json) also splits its terrain, models, sound and physics into local packages.
 
 The WeChat package reader treats a directory containing a dot as a file. For local WeChat assets with such a directory, the published file table maps the logical key to `packed/<directory hash>/<file>` inside the original package. The descriptor and subpackage lookup use the logical keys on every target.
 

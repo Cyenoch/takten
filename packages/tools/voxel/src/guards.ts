@@ -1,5 +1,6 @@
 import { dataEqual as same } from "@takten/commands";
 import { own } from "@takten/scene";
+import { voxelCreases } from "./creases";
 import { validateGuards } from "./document";
 import {
   axes,
@@ -36,6 +37,22 @@ function changedMask(a: VoxelGrid, b: VoxelGrid, size: VoxelPoint, axis: number)
     right = masks(b, size, axis);
   return left.reduce((count, value, i) => count + Number(value !== right[i]), 0);
 }
+
+/** A contact paints the adjacent exposed faces, never a face parallel to the cut. */
+function visibleCreases(grid: VoxelGrid, i: number, contacts: Uint8Array | undefined) {
+  const edges = contacts?.[i];
+  if (!edges) return 0;
+  const faces = faceMask(grid, i);
+  let pattern = 0;
+  for (const axis of axes) {
+    const pair = 3 << (2 * axis);
+    const exposed = faces & pair;
+    const marks = edges & ~pair;
+    if (exposed && marks) pattern |= (exposed << 6) | marks;
+  }
+  return pattern;
+}
+
 function diff(a: VoxelGrid, b: VoxelGrid, guards: VoxelGuards, protect: Set<string>) {
   const size = vector((i) => Math.max(a.doc.size[i], b.doc.size[i]));
   const equal = same(a.doc.size, b.doc.size);
@@ -54,6 +71,7 @@ function diff(a: VoxelGrid, b: VoxelGrid, guards: VoxelGuards, protect: Set<stri
     added: 0,
     removed: 0,
     recolored: 0,
+    creaseChanged: 0,
     ownershipChanged: 0,
     writerChanged: 0,
     outsideAllowed: 0,
@@ -66,6 +84,8 @@ function diff(a: VoxelGrid, b: VoxelGrid, guards: VoxelGuards, protect: Set<stri
   ];
   const pa = protectedRefs(a),
     pb = protectedRefs(b);
+  const before = voxelCreases(a);
+  const after = voxelCreases(b);
   for (let i = 0; i < size[0] * size[1] * size[2]; i++) {
     const p = equal ? undefined : voxelPoint(size, i);
     const x = p ? (inside(p, a.doc.size) ? voxelIndex(a.doc.size, p) : -1) : i;
@@ -80,7 +100,9 @@ function diff(a: VoxelGrid, b: VoxelGrid, guards: VoxelGuards, protect: Set<stri
     const recolored = !!ca && !!cb && equivalentColor[ca] !== cb;
     const changedOwner = equivalentOp[oa] !== ob,
       changedWriter = equivalentOp[wa] !== wb;
-    const changed = !ca || !cb || recolored || changedOwner || changedWriter;
+    const creaseChanged =
+      !!ca && !!cb && visibleCreases(a, x, before) !== visibleCreases(b, y, after);
+    const changed = !ca || !cb || recolored || changedOwner || changedWriter || creaseChanged;
     if (protect.size && (pa[oa] || pa[wa] || pb[ob] || pb[wb])) {
       if (changed || faceMask(a, x) !== faceMask(b, y)) {
         edits.protectedChanges++;
@@ -92,6 +114,7 @@ function diff(a: VoxelGrid, b: VoxelGrid, guards: VoxelGuards, protect: Set<stri
     else if (!cb) edits.removed++;
     else {
       if (recolored) edits.recolored++;
+      if (creaseChanged) edits.creaseChanged++;
       if (changedOwner) edits.ownershipChanged++;
       if (changedWriter) edits.writerChanged++;
     }

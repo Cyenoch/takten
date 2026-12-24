@@ -1,6 +1,6 @@
 import type { App, Plugin } from "@takten/core";
 import { v2 } from "@takten/math";
-import { Render, type QualityTier } from "@takten/render";
+import { Render, SmoothMesh, type QualityTier } from "@takten/render";
 import type { TypewriterRevealEffect } from "@takten/text";
 import {
   drawnHeight,
@@ -20,14 +20,14 @@ import {
   type PaintKey,
   type UiNode,
 } from "@takten/ui";
-import { Container, type Graphics, Matrix, type Renderer } from "pixi.js";
+import { Container, Matrix, type Renderer } from "pixi.js";
 
 import { PixiRender, type PixiSync, type PixiSyncContext } from "./backend";
 import { setCut, setFlash } from "./batchNodes";
 import type { Cut } from "./cut";
 import { activeDiagnostic } from "./diagnostics";
 import { CanvasGroup } from "./groupFade";
-import type { MeshNode } from "./meshNode";
+import { rimScale, type MeshNode } from "./meshNode";
 import { PixiText, type PixiTextApi } from "./text";
 import { UiBackdropBlurNode } from "./uiBackdropBlur";
 import {
@@ -35,6 +35,7 @@ import {
   clipping,
   markEnclosingScopeDirty,
   resolveClipOwnership,
+  type UiMask,
   UiScope,
   updateCut,
   updateMask,
@@ -93,7 +94,6 @@ interface View {
   materialSourceRect: [number, number, number, number] | undefined;
   materialCustom: MaterialCustomState | undefined;
   imageBoxLocalUv: boolean;
-  drawingBounds: [number, number, number, number] | undefined;
   text: UiTextView | undefined;
   readonly inlineBgSdfs: UiSdfNode[];
   readonly inlineFgSdfs: UiSdfNode[];
@@ -105,13 +105,7 @@ interface View {
   /** In use while it is partly transparent and has several parts. */
   fade: CanvasGroup | undefined;
   scope: UiScope | undefined;
-  clip: Graphics | undefined;
-  maskW: number;
-  maskH: number;
-  maskRTL: number;
-  maskRTR: number;
-  maskRBR: number;
-  maskRBL: number;
+  clip: UiMask | undefined;
   wasVisible: boolean;
   hasSkew: boolean;
   /** Active analytic clip state produced by this box when `overflow: "hidden"` and upright. */
@@ -125,6 +119,10 @@ interface View {
   reveal: Cut | undefined;
   window: Cut | undefined;
   children: readonly UiNode[];
+}
+
+function moving(node: UiNode): boolean {
+  return node.drifting || node.tracks.some((track) => MOVING.has(track.key));
 }
 
 const originScratch = { x: 0, y: 0 };
@@ -301,6 +299,7 @@ class UiSync implements PixiSync {
     const tier = render.quality;
     const everything = density !== this.density || tier !== this.lastTier;
     this.density = density;
+    if (everything) this.clipRaster.drawingOutset = SmoothMesh.maxOutset / rimScale(density);
     this.lastTier = tier;
     this.root.scale.set(scale);
 
@@ -475,7 +474,6 @@ class UiSync implements PixiSync {
         materialSourceRect: undefined,
         materialCustom: undefined,
         imageBoxLocalUv: false,
-        drawingBounds: undefined,
         text: undefined,
         inlineBgSdfs: [],
         inlineFgSdfs: [],
@@ -487,12 +485,6 @@ class UiSync implements PixiSync {
         fade: undefined,
         scope: undefined,
         clip: undefined,
-        maskW: -1,
-        maskH: -1,
-        maskRTL: -1,
-        maskRTR: -1,
-        maskRBR: -1,
-        maskRBL: -1,
         wasVisible: false,
         hasSkew: false,
         clipState: undefined,
@@ -605,7 +597,7 @@ class UiSync implements PixiSync {
 
     const clips =
       node.clip && container.visible
-        ? clipping(node, selfRotated, container, this.root, withinClip)
+        ? clipping(node, selfRotated, container, this.root, withinClip, this.clipRaster)
         : "nothing";
     node.clipMode = clips;
     // Images are cut to the window in both modes: in "sdf" only boxes and text clip analytically, and a mesh sticking
@@ -808,7 +800,6 @@ class UiSync implements PixiSync {
       view.scope = undefined;
     }
     view.labels?.destroy();
-    view.container.mask = null;
     view.clip?.destroy();
     if (view.fade) {
       view.container.removeEffect(view.fade);
@@ -819,6 +810,7 @@ class UiSync implements PixiSync {
   }
 
   private readonly snap = (v: number): number => Math.round(v * this.density) / this.density;
+  private readonly clipRaster = { snap: this.snap, moving, drawingOutset: 0 };
 
   private paint(node: UiNode, view: View): void {
     const { paint } = node;
@@ -836,19 +828,11 @@ class UiSync implements PixiSync {
     writeOriginInParent(node, originScratch);
     const ox = originScratch.x;
     const oy = originScratch.y;
-    let moving = node.drifting;
-    if (!moving) {
-      for (let i = 0; i < node.tracks.length; i++) {
-        if (MOVING.has(node.tracks[i]!.key)) {
-          moving = true;
-          break;
-        }
-      }
-    }
-    const x = moving ? ox : this.snap(ox);
-    const y = moving ? oy : this.snap(oy);
-    const width = moving ? drawnWidth(node) : this.snap(ox + drawnWidth(node)) - x;
-    const height = moving ? drawnHeight(node) : this.snap(oy + drawnHeight(node)) - y;
+    const inMotion = moving(node);
+    const x = inMotion ? ox : this.snap(ox);
+    const y = inMotion ? oy : this.snap(oy);
+    const width = inMotion ? drawnWidth(node) : this.snap(ox + drawnWidth(node)) - x;
+    const height = inMotion ? drawnHeight(node) : this.snap(oy + drawnHeight(node)) - y;
     container.pivot.set(width / 2, height / 2);
     container.position.set(x + width / 2, y + height / 2);
     container.scale.set(sx, sy);
@@ -967,8 +951,8 @@ class UiSync implements PixiSync {
         order.push(childView.container);
       }
     }
+    if (view.clip) order.push(view.clip.container);
     if (view.outline?.visible) order.push(view.outline);
-    if (view.clip) order.push(view.clip);
     if (view.scope) {
       const { buckets } = view.scope;
       for (let i = 0; i < buckets.length; i++) {

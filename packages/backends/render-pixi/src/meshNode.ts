@@ -305,7 +305,7 @@ function leavesTrimmedFrame(uvs: Float32Array, texture: Texture): boolean {
 }
 
 /** Scales closer together than this share a rim, so that a slow zoom does not move vertices every frame. */
-const rimScale = (scale: number): number => 2 ** (Math.round(Math.log2(scale) * 4) / 4);
+export const rimScale = (scale: number): number => 2 ** (Math.round(Math.log2(scale) * 4) / 4);
 
 /**
  * Draws `MeshData`. It is batched with the sprites around it unless it is large, repeats its texture or has a custom
@@ -355,14 +355,14 @@ export class MeshNode {
   update(inputs: readonly number[], build: () => MeshData | undefined): boolean {
     const last = this.inputs;
     if (last?.length === inputs.length && inputs.every((v, i) => Object.is(v, last[i])))
-      return true;
+      return this.data !== undefined;
     const data = build();
     // Something is still loading, so the same inputs can give a mesh next time.
     this.inputs = data && [...inputs];
-    this.data = data;
-    this.reach = data ? reachOf(data.positions) : 0;
+    this.data = data?.indices.length ? data : undefined;
+    this.reach = this.data ? reachOf(this.data.positions) : 0;
     this.soft = undefined;
-    return data !== undefined;
+    return this.data !== undefined;
   }
 
   /** Call after writing new values into the `positions` of the mesh that `update` was given. */
@@ -420,7 +420,12 @@ export class MeshNode {
   ): void {
     const { mesh } = this;
     const data = this.soft?.mesh.data ?? this.data;
-    if (!data) return;
+    // Smoothing can discard every triangle. A zero-size WebGL batch would
+    // make Pixi draw the entire shared index buffer at this batch's offset.
+    if (!data?.indices.length) {
+      mesh.visible = false;
+      return;
+    }
     if (data !== this.shown) this.show(data);
     this.drawTexture = texture;
     this.drawCustom = custom;

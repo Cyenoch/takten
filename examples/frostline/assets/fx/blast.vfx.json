@@ -1,0 +1,233 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "layers": [
+    {
+      "id": "pressure",
+      "source": {
+        "plane": "pulse.png",
+        "alphaMode": "blend"
+      },
+      "start": 0,
+      "duration": 0.38,
+      "keys": {
+        "pitch": {
+          "0": -1.5707963
+        },
+        "scale": {
+          "0": {
+            "value": 1.2,
+            "ease": "cubicOut"
+          },
+          "0.38": 11.4
+        },
+        "opacity": {
+          "0": 0.99,
+          "0.11": 0.87,
+          "0.38": 0
+        },
+        "tint": {
+          "0": "#fff8c5",
+          "0.19": "#ffb550",
+          "0.38": "#c1eaff"
+        }
+      }
+    },
+    {
+      "id": "heat",
+      "source": {
+        "plane": "glow.png",
+        "alphaMode": "blend"
+      },
+      "start": 0,
+      "duration": 0.72,
+      "keys": {
+        "pitch": {
+          "0": -1.5707963
+        },
+        "scale": {
+          "0": 4.8,
+          "0.14": 9.1,
+          "0.72": 4.8
+        },
+        "opacity": {
+          "0": 1,
+          "0.22": 0.96,
+          "0.72": 0
+        },
+        "tint": {
+          "0": "#fff594",
+          "0.09": "#ff8d21",
+          "0.72": "#fc3c0a"
+        }
+      }
+    },
+    {
+      "id": "ignition",
+      "source": {
+        "billboard": "flare.png"
+      },
+      "start": 0,
+      "duration": 0.2,
+      "keys": {
+        "y": {
+          "0": 0.22,
+          "0.2": 1.04
+        },
+        "scale": {
+          "0": 4.5,
+          "0.04": 7.7,
+          "0.2": 1.4
+        },
+        "opacity": {
+          "0": 0.82,
+          "0.07": 0.98,
+          "0.2": 0
+        }
+      }
+    },
+    {
+      "id": "plume",
+      "source": {
+        "billboard": "mist.png"
+      },
+      "start": 0.014,
+      "duration": 0.87,
+      "placement": {
+        "kind": "ring",
+        "count": 5,
+        "radii": [0.28, 0.28],
+        "radial": true,
+        "phase": 0.33,
+        "jitter": 0.35,
+        "stagger": 0.018
+      },
+      "keys": {
+        "x": {
+          "0": {
+            "value": 0,
+            "ease": "quadOut"
+          },
+          "0.87": 1.27
+        },
+        "y": {
+          "0": 0.13,
+          "0.18": 0.85,
+          "0.87": 2.2
+        },
+        "scale": {
+          "0": 0.8,
+          "0.14": 3.5,
+          "0.7": 4.75,
+          "0.87": 5.1
+        },
+        "opacity": {
+          "0": 0.98,
+          "0.19": 0.86,
+          "0.87": 0
+        },
+        "tint": {
+          "0": "#fff89a",
+          "0.08": "#ffae26",
+          "0.21": "#ed5318",
+          "0.42": "#4a4355",
+          "0.87": "#657796"
+        }
+      }
+    },
+    {
+      "id": "powder",
+      "source": {
+        "billboard": "mist.png"
+      },
+      "start": 0.025,
+      "duration": 0.68,
+      "placement": {
+        "kind": "ring",
+        "count": 8,
+        "radii": [0.3, 0.3],
+        "radial": true,
+        "phase": 0.48,
+        "jitter": 0.26,
+        "stagger": 0.007
+      },
+      "keys": {
+        "x": {
+          "0": {
+            "value": 0,
+            "ease": "cubicOut"
+          },
+          "0.68": 3.68
+        },
+        "y": {
+          "0": 0.05,
+          "0.2": 0.35,
+          "0.68": 0.67
+        },
+        "scale": {
+          "0": 0.72,
+          "0.19": 2.05,
+          "0.68": 3.1
+        },
+        "opacity": {
+          "0": 0,
+          "0.12": 0.84,
+          "0.68": 0
+        },
+        "tint": {
+          "0": "#f8c68a",
+          "0.16": "#fff6e7",
+          "0.68": "#aedaf9"
+        }
+      }
+    },
+    {
+      "id": "embers",
+      "source": {
+        "billboard": "flare.png"
+      },
+      "start": 0.012,
+      "duration": 0.55,
+      "placement": {
+        "kind": "ring",
+        "count": 9,
+        "radii": [0.43, 0.43],
+        "radial": true,
+        "phase": 0.16,
+        "jitter": 0.26,
+        "stagger": 0.01
+      },
+      "keys": {
+        "x": {
+          "0": {
+            "value": 0,
+            "ease": "quadOut"
+          },
+          "0.55": 3.4
+        },
+        "y": {
+          "0": {
+            "value": 0.21,
+            "ease": "quadOut"
+          },
+          "0.22": {
+            "value": 1.89,
+            "ease": "quadIn"
+          },
+          "0.55": -0.15
+        },
+        "scale": {
+          "0": 0.47,
+          "0.11": 0.97,
+          "0.38": 0.33,
+          "0.55": 0.11
+        },
+        "opacity": {
+          "0": 1,
+          "0.44": 0.9,
+          "0.55": 0
+        }
+      }
+    }
+  ]
+}

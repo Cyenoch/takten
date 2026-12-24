@@ -1,0 +1,144 @@
+import { makeNoise3D } from "@takten/ai/spatial";
+import { Assets } from "@takten/assets";
+import { mix } from "./mix";
+import { emitSound3D } from "@takten/audio/spatial3d";
+import type { App } from "@takten/core";
+import { Read, type EntityId } from "@takten/ecs";
+import { detHypot, type Vec3 } from "@takten/math";
+import { Physics3D, type Physics3DApi } from "@takten/physics3d";
+import { markSceneOwned } from "@takten/scene/runtime";
+import { addTransform3D, Transform3D } from "@takten/transform";
+import {
+  Detonated,
+  Frag,
+  Soldier,
+  fuseTicks,
+  relayEntity,
+  type Fighter,
+  type Match,
+} from "./state";
+
+const shell = { shape: "sphere", radius: 0.12 } as const;
+const cover = { layers: 1 };
+export const blastRadius = 4.8;
+export const releaseTick = 16;
+
+type Velocity = { vx: number; vy: number; vz: number };
+
+function release(physics: Physics3DApi, at: Vec3, hero: Fighter) {
+  const aim = { x: hero.aimX, y: 0, z: hero.aimZ };
+  const origin = { x: at.x, y: 1.58, z: at.z };
+  const obstacle = physics.sweep(shell, origin, aim, 0.64, cover)[0];
+  const offset = obstacle ? Math.max(0, obstacle.distance - 0.025) : 0.64;
+  origin.x += aim.x * offset;
+  origin.z += aim.z * offset;
+  // With the fixed-step gravity below the shell reaches snow level after 0.852 seconds.
+  const speed = (hero.throwRange - offset) / 0.852;
+  return { origin, velocity: { vx: aim.x * speed, vy: 6.1, vz: aim.z * speed } };
+}
+
+// Only static cover influences the arc, so the UI can replay the exact same fixed steps.
+function fly(physics: Physics3DApi, at: Vec3, v: Velocity, snow: EntityId) {
+  if (!v.vx && !v.vy && !v.vz) return;
+  v.vy -= 18 / 60;
+  const speed = detHypot(detHypot(v.vx, v.vz), v.vy);
+  if (!speed) return;
+  // Snow absorbs the impact. Resolve its flat surface exactly, and sweep for hard cover
+  // up to the same point. This also avoids a grazing cast against a 320 m box.
+  const toSnow = v.vy < 0 ? (shell.radius - at.y) / v.vy : Infinity;
+  const travelTime = Math.min(1 / 60, toSnow);
+  const hit = physics.sweep(shell, at, { x: v.vx, y: v.vy, z: v.vz }, speed * travelTime, {
+    layers: 1,
+    exclude: snow,
+  })[0];
+  const dt = hit ? Math.max(0, hit.distance - 0.002) / speed : travelTime;
+  at.x += v.vx * dt;
+  at.y += v.vy * dt;
+  at.z += v.vz * dt;
+  if (!hit && toSnow > dt) return;
+  const n = hit?.normal;
+  if (!n || (n.y > 0.7 && Math.abs(v.vy) < 1.15)) {
+    v.vx = v.vy = v.vz = 0;
+    return;
+  }
+  const normalSpeed = v.vx * n.x + v.vy * n.y + v.vz * n.z;
+  v.vx = (v.vx - 1.72 * normalSpeed * n.x) * 0.45;
+  v.vy = (v.vy - 1.72 * normalSpeed * n.y) * 0.45;
+  v.vz = (v.vz - 1.72 * normalSpeed * n.z) * 0.45;
+}
+
+export function trajectory(app: App, at: Vec3, hero: Fighter) {
+  const physics = app.get(Physics3D);
+  const snow = relayEntity(app.world, "snow");
+  const { origin, velocity } = release(physics, at, hero);
+  const path = [{ ...origin }];
+  for (let tick = 1; tick < fuseTicks; tick++) {
+    fly(physics, origin, velocity, snow);
+    if (!velocity.vx && !velocity.vy && !velocity.vz) break;
+    if (tick % 4 === 0) path.push({ ...origin });
+  }
+  path.push(origin);
+  return path;
+}
+
+export function grenades(
+  app: App,
+  hurt: (round: Match, victim: EntityId, points: number, source: EntityId, from: Vec3) => void,
+) {
+  const { world } = app;
+  const physics = app.get(Physics3D);
+  const boom = app.get(Assets).asset("sound", "burst.wav");
+  const fragments = world.query(Frag, Transform3D);
+  const targets = world.query(Read(Soldier), Read(Transform3D));
+  function launch(at: Vec3, hero: Fighter) {
+    const id = world.spawn();
+    markSceneOwned(world, id);
+    const { origin, velocity } = release(physics, at, hero);
+    addTransform3D(world, id, origin);
+    world.add(id, Frag, velocity);
+    hero.grenade--;
+  }
+
+  function explode(id: EntityId, at: Vec3, source: EntityId, round: Match) {
+    const epicenter = { x: at.x, y: Math.max(0.36, at.y), z: at.z };
+    makeNoise3D(world, epicenter, 36, source);
+    emitSound3D(world, boom, {
+      at: epicenter,
+      minDistance: 6,
+      maxDistance: 40,
+      priority: 2,
+      bus: mix.weapons,
+      volume: 0.62,
+    });
+    world.events.emit(Detonated, (event) => {
+      event.id = id;
+      event.x = at.x;
+      event.y = epicenter.y;
+      event.z = at.z;
+    });
+    // Resolve all opponents before the thrower's own damage to make ties independent of query order.
+    let selfDamage = 0;
+    targets.each((victim, actor, target) => {
+      if (!actor.health) return;
+      const direction = { x: target.x - at.x, y: 1.06 - epicenter.y, z: target.z - at.z };
+      const distance = detHypot(detHypot(direction.x, direction.z), direction.y);
+      if (distance >= blastRadius) return;
+      if (distance > 0.01 && physics.ray(epicenter, direction, distance, cover).length) return;
+      const points = Math.round(188 * Math.min(1, (blastRadius - distance) / 3.55));
+      if (victim === source) selfDamage = points;
+      else if (points) hurt(round, victim, points, source, epicenter);
+    });
+    if (selfDamage) hurt(round, source, selfDamage, source, epicenter);
+    world.commands.destroy(id);
+  }
+
+  function advance(round: Match, owner: EntityId) {
+    if (physics.stepIndex === undefined) return;
+    fragments.each((id, frag, at) => {
+      if (round.phase !== "active") return;
+      if (!--frag.fuse) return explode(id, at, owner, round);
+      fly(physics, at, frag, relayEntity(world, "snow"));
+    });
+  }
+  return { launch, advance };
+}

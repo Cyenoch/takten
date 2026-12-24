@@ -1,0 +1,30 @@
+{
+  "max": 1,
+  "loop": false,
+  "lifetime": 0.34,
+  "bursts": [{ "at": 0, "count": 1 }],
+  "speed": 0,
+  "scale": {
+    "min": 1.14,
+    "curve": [
+      { "t": 0, "v": 0.2 },
+      { "t": 0.38, "v": 0.93 },
+      { "t": 1, "v": 1 }
+    ]
+  },
+  "alpha": {
+    "min": 0.92,
+    "curve": [
+      { "t": 0, "v": 1 },
+      { "t": 0.35, "v": 0.86 },
+      { "t": 1, "v": 0 }
+    ]
+  },
+  "color": [
+    { "t": 0, "color": "#fffbe3" },
+    { "t": 1, "color": "#ff8e42" }
+  ],
+  "blend": "add",
+  "textures": ["ring.png"],
+  "priority": "impact"
+}

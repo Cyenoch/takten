@@ -1,0 +1,7 @@
+{
+  "model": {
+    "source": "warden.voxel",
+    "clip": "CarbineAim"
+  },
+  "loop": "loop"
+}

@@ -30,9 +30,11 @@ const operation = S.Struct({
   target: optional(id),
   ...pattern,
 });
+const crease = S.Struct({ id, axis, plane: coordinate, normal: S.Literals([-1, 1]) });
 const part = S.Struct({
   label: optional(S.String),
   parent: optional(id),
+  creases: optional(S.Array(crease)),
   offset: optional(point),
   basis: optional(point),
   locked: optional(S.Boolean),
@@ -148,6 +150,15 @@ export const voxelChangeSchema = S.Union([
   S.Struct({ kind: S.Literal("extrude"), ...face.fields, depth: S.Int }),
   S.Struct({ kind: S.Literal("paint"), select, color: id }),
   S.Struct({ kind: S.Literal("cut"), select }),
+  S.Struct({
+    kind: S.Literal("split"),
+    part: id,
+    select: optional(select),
+    axis,
+    cuts: S.Array(coordinate).check(S.isBetweenLength(1, 255)),
+    pieces: ids.check(S.isBetweenLength(2, 256)),
+    crease: optional(S.Boolean),
+  }),
   S.Struct({ kind: S.Literal("intersect"), select, shape }),
   S.Struct({ kind: S.Literal("moveSelection"), select, by: point, copy: optional(S.Boolean) }),
   S.Struct({
@@ -192,6 +203,7 @@ export type VoxelAxis = typeof axis.Type;
 export type VoxelRun = typeof run.Type;
 export type VoxelShape = typeof shape.Type;
 export type VoxelOperation = typeof operation.Type;
+export type VoxelCrease = typeof crease.Type;
 export type VoxelPart = Omit<typeof part.Type, "ops"> & { readonly ops: readonly VoxelOperation[] };
 export type VoxelProfile = typeof voxelProfileSchema.Type;
 export type VoxelPalette = typeof voxelPaletteSchema.Type;

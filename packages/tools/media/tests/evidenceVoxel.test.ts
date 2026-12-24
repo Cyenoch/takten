@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { evaluateVoxel, readVoxel } from "@takten/voxel";
+import { editVoxel, evaluateVoxel, readVoxel } from "@takten/voxel";
 import sharp from "sharp";
 import { renderVoxelEvidence } from "../src/models/evidence";
 import { compileVoxel } from "../src/models/voxel";
@@ -42,6 +42,46 @@ function head(y = 4) {
   );
 }
 const front = { width: 120, height: 100, padding: 0, views: ["front"] } as const;
+
+test("the PNG shows the two contact edges in source and delivery while picking still reads the palette", async () => {
+  const doc = head().doc;
+  const part = readVoxel({ ...doc, order: ["head"], parts: { head: doc.parts.head } });
+  const split = (crease: boolean) =>
+    evaluateVoxel(
+      editVoxel(part, {
+        changes: [
+          { kind: "split", part: "head", axis: "x", cuts: [6], pieces: ["a", "b"], crease },
+        ],
+      }),
+    );
+  const source = split(true);
+  const plain = split(false);
+  const image = await renderVoxelEvidence(source, {
+    ...front,
+    images: "sheet",
+    stage: "delivery",
+    delivery: source,
+  });
+  const raw = await sharp(image.png!).raw().toBuffer();
+  const red = (x: number) => raw[(50 * front.width + x) * 4];
+  expect([red(58), red(59), red(60), red(61)]).toEqual([224, 116, 116, 224]);
+  const { pick } = await renderVoxelEvidence(source, {
+    pick: { stage: "source", frame: image.frames[0]!, pixel: [59, 50] },
+  });
+  expect(pick).toMatchObject({ swatch: "shell", owner: { part: "a" } });
+  for (const pass of ["shaded", "albedo", "depth", "part", "silhouette"] as const) {
+    const { differences } = await renderVoxelEvidence(source, {
+      ...front,
+      base: plain,
+      views: ["front", "iso"],
+      pass,
+    });
+    expect(differences.map((diff) => diff.recolored > 0)).toEqual(
+      pass === "shaded" || pass === "albedo" ? [true, true] : [false, false],
+    );
+  }
+});
+
 test("a replayed front pixel returns the operation that owns the solid and the one that wrote the ink", async () => {
   const source = head();
   const { frames, png } = await renderVoxelEvidence(source, { ...front, images: "sheet" });

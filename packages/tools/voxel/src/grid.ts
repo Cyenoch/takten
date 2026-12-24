@@ -5,6 +5,7 @@ import {
   invalid,
   inverse,
   maskInfo,
+  maxVoxelAxis,
   transforms,
   transformedBounds,
   vector,
@@ -183,11 +184,14 @@ export function inspectVoxelOperations(doc: VoxelDocument): VoxelOperationInfo[]
 export function evaluateVoxel(doc: VoxelDocument): VoxelGrid {
   return replay(doc, plan(doc, "voxel").steps);
 }
+const regionsPerAxis = maxVoxelAxis / 16;
+const regionGrid: VoxelPoint = [regionsPerAxis, regionsPerAxis, regionsPerAxis];
+const regionStride = [1, regionsPerAxis, regionsPerAxis ** 2];
 function region(x: number, y: number, z: number) {
-  return (x >> 4) + 8 * ((y >> 4) + 8 * (z >> 4));
+  return (x >> 4) + regionsPerAxis * ((y >> 4) + regionsPerAxis * (z >> 4));
 }
 function regionBox(key: number, size: VoxelPoint): VoxelBox {
-  const p = voxelPoint([8, 8, 8], key);
+  const p = voxelPoint(regionGrid, key);
   const min = vector((i) => p[i] * 16);
   return { min, max: vector((i) => Math.min(size[i], min[i] + 16)) };
 }
@@ -219,17 +223,24 @@ export function replayVoxel(
   if (!full) {
     const old = plan(previous.doc, "voxel").steps;
     for (let i = 0; i < Math.max(old.length, steps.length); i++) {
-      if (JSON.stringify(old[i]) === JSON.stringify(steps[i])) continue;
+      const part = steps[i]?.part;
+      if (
+        part &&
+        JSON.stringify(previous.doc.parts[part]?.creases) ===
+          JSON.stringify(doc.parts[part]?.creases) &&
+        JSON.stringify(old[i]) === JSON.stringify(steps[i])
+      )
+        continue;
       for (const step of [old[i], steps[i]])
         if (step)
           for (const key of regionsOf(step.bounds)) {
             changed.add(key);
             render.add(key);
-            const p = voxelPoint([8, 8, 8], key);
+            const p = voxelPoint(regionGrid, key);
             for (const a of axes)
               for (const sign of [-1, 1])
                 if (p[a] + sign >= 0 && (p[a] + sign) * 16 < doc.size[a])
-                  render.add(key + sign * [1, 8, 64][a]!);
+                  render.add(key + sign * regionStride[a]!);
           }
     }
   }

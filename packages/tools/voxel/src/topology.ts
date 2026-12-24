@@ -101,6 +101,7 @@ function componentRows(grid: VoxelGrid, air: boolean, start: number, limit: numb
 export function ownerAt(grid: VoxelGrid, i: number) {
   return grid.operations[grid.owners[i]! - 1]?.part;
 }
+
 export function voxelFaces(grid: VoxelGrid) {
   const {
     cells,

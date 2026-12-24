@@ -7,13 +7,28 @@ import { buildApp, createApp, CurrentApp, type App, type Plugin } from "@takten/
 import { runTest } from "@takten/core/testing";
 import { Platform, type PlatformApi } from "@takten/platform";
 import { headlessForTests } from "@takten/platform/testing";
-import { DEFAULT_LAYERS, FRAME_ORDER, registerRenderComponents, Render } from "@takten/render";
+import {
+  DEFAULT_LAYERS,
+  FRAME_ORDER,
+  MeshWriter,
+  registerRenderComponents,
+  Render,
+} from "@takten/render";
 import { spritePlugin } from "@takten/sprite";
 import { fixedGlyphs, textPlugin } from "@takten/text";
 import { transformPlugin } from "@takten/transform";
-import { Box, icons, signal, Text as UiText, UiApi, uiPlugin, type IconShape } from "@takten/ui";
+import {
+  Box,
+  Drawing,
+  icons,
+  signal,
+  Text as UiText,
+  UiApi,
+  uiPlugin,
+  type IconShape,
+} from "@takten/ui";
 import { Effect, Layer } from "effect";
-import { Container, DOMAdapter, type Renderer, type Texture } from "pixi.js";
+import { Container, DOMAdapter, InstructionSet, type Renderer, type Texture } from "pixi.js";
 
 import { PixiRender, type PixiPlatform } from "./backend";
 import { pixiText } from "./text";
@@ -24,6 +39,7 @@ import type { UiTextView } from "./uiTextPipe";
 function withRenderApp(
   uiOptions: PixiUiOptions | undefined,
   body: (ctx: { readonly app: App; readonly pixiRender: PixiRender }) => void,
+  scale = 1,
 ) {
   const prevAdapter = DOMAdapter.get();
   DOMAdapter.set({
@@ -120,7 +136,7 @@ function withRenderApp(
           .use(textPlugin({ platform: basePlatform }))
           .use(testRenderPlugin)
           .use(pixiText())
-          .use(uiPlugin({ platform: basePlatform }))
+          .use(uiPlugin({ platform: basePlatform, scale: () => scale }))
           .use(pixiUi(uiOptions)),
       );
       body({ app, pixiRender });
@@ -196,6 +212,110 @@ describe("pixiUi", () => {
       app.frame(1 / 60);
       expect(container.visible).toBe(false);
     });
+  });
+
+  test("a drawing crossing its window clips between the shadow and focus ring, inside group opacity", async () => {
+    await withRenderApp(undefined, ({ app, pixiRender }) => {
+      const left = signal(10);
+      const origin = signal(20);
+      const opacity = signal(1);
+      app.get(UiApi).mount(
+        () =>
+          Box(
+            {
+              width: 100,
+              height: 100,
+              overflow: "hidden",
+              scale: 4,
+              opacity,
+              shadow: { color: "#00000080", y: 2, blur: 6 },
+              outlineColor: "#ffffff",
+              outlineWidth: 3,
+              outlineOffset: 2,
+            },
+            Drawing({
+              x: origin,
+              y: 20,
+              width: 20,
+              height: 20,
+              draw() {
+                const mesh = new MeshWriter();
+                mesh.rect(left(), 0, 20, 10, 0, 0, 1, 1);
+                return mesh.build();
+              },
+            }),
+          ),
+        { safeArea: false },
+      );
+      // Let Pixi collect the actual RenderLayers and effects, recording only the draw calls.
+      const calls: string[] = [];
+      const recorder = {
+        renderPipes: {
+          blendMode: { pushBlendMode() {}, popBlendMode() {} },
+          uiSdf: { addRenderable: (node: Container) => calls.push(node.label) },
+          mesh: { addRenderable: () => calls.push("drawing") },
+          stencilMask: { push: () => calls.push("clip"), pop: () => calls.push("end clip") },
+          canvasGroup: {
+            push: ({ alpha }: { alpha: number }) => calls.push(`opacity ${alpha}`),
+            pop: () => calls.push("composite"),
+          },
+        },
+      } as unknown as Renderer;
+      function frame() {
+        app.frame(1 / 60);
+        calls.length = 0;
+        uiLayer(pixiRender).collectRenderables(new InstructionSet(), recorder, null!);
+        return calls;
+      }
+      expect(frame()).toEqual(["shadow", "drawing", "outline"]);
+      left.set(-20);
+      const clipped = ["shadow", "clip", "drawing", "end clip", "outline"];
+      expect(frame()).toEqual(clipped);
+      origin.set(20.375);
+      left.set(-20.25);
+      expect(frame()).toEqual(clipped);
+      opacity.set(0.5);
+      expect(frame()).toEqual(["opacity 0.5", ...clipped, "composite"]);
+      left.set(10);
+      expect(frame()).toEqual(["opacity 0.5", "shadow", "drawing", "outline", "composite"]);
+      left.set(-20.5);
+      expect(frame()).toEqual(["opacity 0.5", ...clipped, "composite"]);
+    });
+  });
+
+  test("the smoothed tip of a triangle stays clipped at fractional pixel density", async () => {
+    await withRenderApp(
+      undefined,
+      ({ app, pixiRender }) => {
+        app.get(UiApi).mount(
+          () =>
+            Box(
+              { width: 100, height: 100, scale: 4, overflow: "hidden" },
+              Drawing({
+                x: 30,
+                y: 40,
+                width: 19,
+                height: 20,
+                scale: 4,
+                draw() {
+                  const mesh = new MeshWriter();
+                  mesh.triangle(
+                    mesh.vertex(1.2, 10.2, 0, 0),
+                    mesh.vertex(17.2, 4.1, 0, 0),
+                    mesh.vertex(17.2, 16.3, 0, 0),
+                  );
+                  return mesh.build();
+                },
+              }),
+            ),
+          { safeArea: false },
+        );
+        app.frame(1 / 60);
+        const window = findContainer(uiLayer(pixiRender), "View")!.children[0]!;
+        expect(window.children.some((child) => child.mask)).toBe(true);
+      },
+      1.08,
+    );
   });
 
   test("selects analytic SDF clip for mirrored Box and mask for rotated anisotropic Material overflow", async () => {
@@ -282,13 +402,13 @@ describe("pixiUi", () => {
       const rotatedMaterialClip = view.children[2]!;
 
       // Mirrored axis-aligned Box and rotated SDF Box stay mask-free via analytic SDF clipping.
-      expect(mirroredClip.mask).toBeUndefined();
-      expect(rotatedSdfClip.mask).toBeUndefined();
+      expect(mirroredClip.children.some((child) => child.mask)).toBe(false);
+      expect(rotatedSdfClip.children.some((child) => child.mask)).toBe(false);
       const sdfChild = mirroredClip.children[0]!.children[0] as { activeClip?: unknown };
       expect(sdfChild.activeClip).toBeDefined();
 
       // Rotated anisotropic Mesh/Material child sticking out switches to a stencil mask.
-      expect(rotatedMaterialClip.mask).toBeDefined();
+      expect(rotatedMaterialClip.children.some((child) => child.mask)).toBe(true);
     });
   });
 
@@ -325,7 +445,7 @@ describe("pixiUi", () => {
       app.frame(1 / 60);
       const view = findContainer(uiLayer(pixiRender), "View")!;
       const clip = view.children[0]!;
-      expect(clip.mask).toBeUndefined();
+      expect(clip.children.some((child) => child.mask)).toBe(false);
       const childSdf = clip.children[0]!.children[0] as { activeClip?: { rTL: number } };
       expect(childSdf.activeClip?.rTL).toBe(30);
     });

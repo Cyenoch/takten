@@ -157,8 +157,12 @@ const drawsNode = (node: UiNode): boolean =>
 const inClipCorner = (x: number, y: number, own: number, radius: number): boolean => {
   const dx = Math.max(0, radius - x - own);
   const dy = Math.max(0, radius - y - own);
-  return (dx === 0 && dy === 0) || Math.hypot(dx, dy) + own <= radius + 0.5;
+  return (dx === 0 && dy === 0) || Math.hypot(dx, dy) + own <= radius;
 };
+
+// A local-space tolerance would grow with every enclosing scale.
+const insideClipBounds = (bounds: typeof clipBoundsScratch, width: number, height: number) =>
+  bounds.minX >= 0 && bounds.minY >= 0 && bounds.maxX <= width && bounds.maxY <= height;
 
 const cornerFitsClip = (
   cx: number,
@@ -193,6 +197,27 @@ export function writeNodeRadii(
   out[1] = clamped[1];
   out[2] = clamped[2];
   out[3] = clamped[3];
+}
+
+/** Only axis-aligned uniform scale preserves circular corners. Mirrors swap their positions. */
+function childClipRadii(child: UiNode, w: number, h: number, m: Float64Array, useRadius: boolean) {
+  const radii = childClipRadiiScratch;
+  const sx = m[0]!;
+  const sy = m[3]!;
+  const scale = Math.abs(sx);
+  if (!useRadius || m[1] !== 0 || m[2] !== 0 || scale !== Math.abs(sy)) {
+    return radii.fill(0);
+  }
+  writeNodeRadii(child, w, h, radii);
+  const topLeft = sy < 0 ? radii[3] : radii[0];
+  const topRight = sy < 0 ? radii[2] : radii[1];
+  const bottomRight = sy < 0 ? radii[1] : radii[2];
+  const bottomLeft = sy < 0 ? radii[0] : radii[3];
+  radii[0] = (sx < 0 ? topRight : topLeft) * scale;
+  radii[1] = (sx < 0 ? topLeft : topRight) * scale;
+  radii[2] = (sx < 0 ? bottomLeft : bottomRight) * scale;
+  radii[3] = (sx < 0 ? bottomRight : bottomLeft) * scale;
+  return radii;
 }
 
 function concatAffineInto(parent: Float64Array, local: Float64Array, out: Float64Array): void {
@@ -245,6 +270,12 @@ function transformedAffineBoundsInto(
   return out;
 }
 
+export interface ClipRaster {
+  readonly snap: (v: number) => number;
+  readonly moving: (node: UiNode) => boolean;
+  readonly drawingOutset: number;
+}
+
 function visitClipSubtree(
   parent: UiNode,
   parentToClip: Float64Array,
@@ -256,6 +287,7 @@ function visitClipSubtree(
   rBR: number,
   rBL: number,
   maxRadius: number,
+  raster: ClipRaster | undefined,
 ): boolean {
   for (let i = 0; i < parent.painted.length; i++) {
     const child = parent.painted[i]!;
@@ -271,7 +303,11 @@ function visitClipSubtree(
       m = new Float64Array(6);
       clipAffineStack[depth] = m;
     }
-    writeLocalAffine(child, localAffineScratch);
+    writeLocalAffine(
+      child,
+      localAffineScratch,
+      raster && !raster.moving(child) ? raster.snap : undefined,
+    );
     concatAffineInto(parentToClip, localAffineScratch, m);
     const w = drawnWidth(child);
     const h = drawnHeight(child);
@@ -296,48 +332,36 @@ function visitClipSubtree(
         shadowPad,
         paint.outlineColor[3] > 0 ? paint.outlineWidth + paint.outlineOffset : 0,
       );
+      // Drawing coordinates are local to the box and may extend through any edge.
+      const ink = child.drawing?.bounds;
+      const rim = raster?.drawingOutset ?? 0;
+      const left = ink ? Math.min(0, ink[0] - rim) : 0;
+      const top = ink ? Math.min(0, ink[1] - rim) : 0;
+      const right = ink ? Math.max(inked, ink[2] + rim) : inked;
+      const bottom = ink ? Math.max(h, ink[3] + rim) : h;
       const padded = transformedAffineBoundsInto(
         m,
-        -pad,
-        -pad,
-        inked + pad,
-        h + pad,
+        left - pad,
+        top - pad,
+        right + pad,
+        bottom + pad,
         clipBoundsScratch,
       );
-      const sticksOut =
-        padded.minX < -0.5 ||
-        padded.minY < -0.5 ||
-        padded.maxX > width + 0.5 ||
-        padded.maxY > height + 0.5;
-
       const hasMeshContent = Boolean(child.image || child.drawing || child.material);
-      if (sticksOut) {
+      if (!insideClipBounds(padded, width, height)) {
         if (child.drawing || child.material) return true;
         if (hasMeshContent && (rotatedOrSkewed || child.image?.fit === "tile")) return true;
         if (hasMeshContent && clipResultMode === "nothing") clipResultMode = "cut";
         else if (!hasMeshContent) clipResultMode = "sdf";
       }
       if (maxRadius > 0 && hasMeshContent) {
-        const raw = transformedAffineBoundsInto(m, 0, 0, inked, h, clipBoundsScratch);
-        const sticksRaw =
-          raw.minX < -0.5 || raw.minY < -0.5 || raw.maxX > width + 0.5 || raw.maxY > height + 0.5;
+        const raw = transformedAffineBoundsInto(m, left, top, right, bottom, clipBoundsScratch);
+        const sticksRaw = !insideClipBounds(raw, width, height);
         const x0 = Math.max(0, raw.minX);
         const y0 = Math.max(0, raw.minY);
         const x1 = Math.max(0, width - raw.maxX);
         const y1 = Math.max(0, height - raw.maxY);
-        const anisotropic = Math.abs(Math.abs(m[0]!) - Math.abs(m[3]!)) > 1e-4;
-        let ownTL = 0;
-        let ownTR = 0;
-        let ownBR = 0;
-        let ownBL = 0;
-        if (!rotatedOrSkewed && !anisotropic) {
-          writeNodeRadii(child, w, h, childClipRadiiScratch);
-          const scaleXY = Math.abs(m[0]!);
-          ownTL = childClipRadiiScratch[0] * scaleXY;
-          ownTR = childClipRadiiScratch[1] * scaleXY;
-          ownBR = childClipRadiiScratch[2] * scaleXY;
-          ownBL = childClipRadiiScratch[3] * scaleXY;
-        }
+        const [ownTL, ownTR, ownBR, ownBL] = childClipRadii(child, w, h, m, !ink);
         const visible = raw.minX < width && raw.minY < height && raw.maxX > 0 && raw.maxY > 0;
         if (visible) {
           if (!(
@@ -352,39 +376,34 @@ function visitClipSubtree(
       }
     }
 
-    const boxBounds = transformedAffineBoundsInto(m, 0, 0, w, h, clipBoundsScratch);
-    let inside =
-      boxBounds.minX >= -0.5 &&
-      boxBounds.minY >= -0.5 &&
-      boxBounds.maxX <= width + 0.5 &&
-      boxBounds.maxY <= height + 0.5;
-    if (inside && child.clip && maxRadius > 0) {
-      const anisotropic = Math.abs(Math.abs(m[0]!) - Math.abs(m[3]!)) > 1e-4;
-      let ownTL = 0;
-      let ownTR = 0;
-      let ownBR = 0;
-      let ownBL = 0;
-      if (!rotatedOrSkewed && !anisotropic) {
-        writeNodeRadii(child, w, h, childClipRadiiScratch);
-        const scaleXY = Math.abs(m[0]!);
-        ownTL = childClipRadiiScratch[0] * scaleXY;
-        ownTR = childClipRadiiScratch[1] * scaleXY;
-        ownBL = childClipRadiiScratch[3] * scaleXY;
-        ownBR = childClipRadiiScratch[2] * scaleXY;
+    if (child.clip) {
+      const clipWidth = raster ? raster.snap(w) : w;
+      const clipHeight = raster ? raster.snap(h) : h;
+      const boxBounds = transformedAffineBoundsInto(
+        m,
+        0,
+        0,
+        clipWidth,
+        clipHeight,
+        clipBoundsScratch,
+      );
+      let inside = insideClipBounds(boxBounds, width, height);
+      if (inside && maxRadius > 0) {
+        const [ownTL, ownTR, ownBR, ownBL] = childClipRadii(child, clipWidth, clipHeight, m, true);
+        const x0 = Math.max(0, boxBounds.minX);
+        const y0 = Math.max(0, boxBounds.minY);
+        const x1 = Math.max(0, width - boxBounds.maxX);
+        const y1 = Math.max(0, height - boxBounds.maxY);
+        inside =
+          inClipCorner(x0, y0, ownTL, rTL) &&
+          inClipCorner(x1, y0, ownTR, rTR) &&
+          inClipCorner(x0, y1, ownBL, rBL) &&
+          inClipCorner(x1, y1, ownBR, rBR);
       }
-      const x0 = Math.max(0, boxBounds.minX);
-      const y0 = Math.max(0, boxBounds.minY);
-      const x1 = Math.max(0, width - boxBounds.maxX);
-      const y1 = Math.max(0, height - boxBounds.maxY);
-      inside =
-        inClipCorner(x0, y0, ownTL, rTL) &&
-        inClipCorner(x1, y0, ownTR, rTR) &&
-        inClipCorner(x0, y1, ownBL, rBL) &&
-        inClipCorner(x1, y1, ownBR, rBR);
+      if (inside) continue;
     }
     if (
-      !(child.clip && inside) &&
-      visitClipSubtree(child, m, depth + 1, width, height, rTL, rTR, rBR, rBL, maxRadius)
+      visitClipSubtree(child, m, depth + 1, width, height, rTL, rTR, rBR, rBL, maxRadius, raster)
     ) {
       return true;
     }
@@ -404,10 +423,23 @@ export function classifyClipSubtree(
   rTR: number,
   rBR: number,
   rBL: number,
+  raster?: ClipRaster,
 ): UiClipMode {
   const maxRadius = Math.max(rTL, rTR, rBR, rBL);
   clipResultMode = maxRadius > 0 ? "sdf" : "nothing";
-  return visitClipSubtree(node, IDENTITY_AFFINE, 0, width, height, rTL, rTR, rBR, rBL, maxRadius)
+  return visitClipSubtree(
+    node,
+    IDENTITY_AFFINE,
+    0,
+    width,
+    height,
+    rTL,
+    rTR,
+    rBR,
+    rBL,
+    maxRadius,
+    raster,
+  )
     ? "mask"
     : clipResultMode;
 }

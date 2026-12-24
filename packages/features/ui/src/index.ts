@@ -68,6 +68,7 @@ export {
 } from "./image";
 export {
   classifyClipSubtree,
+  type ClipRaster,
   clearDebugStyleOverride,
   inspect,
   nodeAt,

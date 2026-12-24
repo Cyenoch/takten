@@ -1,0 +1,19 @@
+# Frostline
+
+Survive a shrinking snowfield against 31 bots. Fresh tracks fade over 12 seconds. Watch the edges of your field of view, listen for gunfire and use the map to plan the next crossing.
+
+Run `bun packages/tools/cli/src/main.ts dev examples/frostline` from the repository root. Web play uses a centered 16:9 frame in landscape.
+
+| Action                                   | Keyboard and mouse                  |
+| ---------------------------------------- | ----------------------------------- |
+| Move and aim independently               | WASD and mouse                      |
+| Shoot, dash, reload                      | Left click, right click or Shift, R |
+| Rotate camera                            | Q / E                               |
+| Select weapons, grenade, medkit or armor | 1–6 or hold V for the wheel         |
+| Open equipment or map                    | Tab / M                             |
+| Take or drop                             | F / X                               |
+| Pause                                    | Escape or P                         |
+
+The terrain bake uses [USGS 3DEP elevation](https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer) near 39.484° N, 106.175° W in Colorado. The snow surface, contour lines and placement of outer vegetation use the sampled relief. Roads, cover and compounds are authored for a 320 m arena. Movement and collision use a level playing surface.
+
+Run `bun test examples/frostline/src` for gameplay checks. [The effects scenario](scripts/vfx.ts) uses seed 42 for repeatable combat and pickups.

@@ -6,6 +6,7 @@ import {
   buildIdOf,
   bundleCode,
   gameEntry,
+  rotationQuery,
   type Bundle,
   type BundleOptions,
   type ReleaseInputs,
@@ -28,6 +29,46 @@ export function bundleStart(
   return bundleCode(project, "web", webStart(project, dev), { ...options, splitting: false });
 }
 
+function gameFrame(project: Project) {
+  const { targets, viewSize } = project.config;
+  if (targets.web?.fit !== "contain") return { css: "", prompt: "" };
+  const { width, height } = viewSize;
+  const frame = `
+      body { background: #000; }
+      #game {
+        position: absolute; inset: 0; margin: auto;
+        max-width: calc(100vh * ${width} / ${height});
+        max-width: calc(100dvh * ${width} / ${height});
+        max-height: calc(100vw * ${height} / ${width});
+      }`;
+  const query = rotationQuery(project);
+  if (!query) return { css: frame, prompt: "" };
+  const landscape = width > height;
+  return {
+    css: `${frame}
+      #rotate { display: none; }
+      @media ${query} {
+        #game { visibility: hidden; }
+        #rotate {
+          display: flex; flex-direction: column; align-items: center; justify-content: center;
+          height: 100%; gap: 24px; color: #eef4fb; font: 600 17px system-ui, sans-serif;
+        }
+        #rotate::before {
+          content: ""; width: ${landscape ? 56 : 28}px; height: ${landscape ? 28 : 56}px;
+          border: 3px solid currentColor; border-radius: 8px;
+          background: radial-gradient(circle at ${landscape ? "12% 50%" : "50% 12%"}, currentColor 1.5px, transparent 2px);
+        }
+      }`,
+    prompt: `
+    <div id="rotate" role="status"></div>
+    <script>
+      document.getElementById("rotate").textContent = /^zh/i.test(navigator.language)
+        ? "${landscape ? "请横屏游玩" : "请竖屏游玩"}"
+        : "Rotate to ${landscape ? "landscape" : "portrait"} to play";
+    </script>`,
+  };
+}
+
 /** `start` is what `bundleStart` made. */
 export async function webPage(
   project: Project,
@@ -38,6 +79,7 @@ export async function webPage(
   // The only way for a script to end early.
   const startCode = (await start.entry.text()).replaceAll(/<\/(?=script)/gi, "<\\/");
   const faviconHref = resolveWebFaviconHref(project);
+  const frame = gameFrame(project);
   return `<!doctype html>
 <html>
   <head>
@@ -48,12 +90,12 @@ export async function webPage(
     <link rel="icon" href="${faviconHref}" />
     <title>${Bun.escapeHTML(project.config.name)}</title>
     <style>
-      html, body, #game { width: 100%; height: 100%; margin: 0; overflow: hidden; background: ${project.config.startScreen.background}; }
+      html, body, #game { width: 100%; height: 100%; margin: 0; overflow: hidden; background: ${project.config.startScreen.background}; }${frame.css}
     </style>
     ${head}
   </head>
   <body>
-    <div id="game"></div>
+    <div id="game"></div>${frame.prompt}
     ${START_SCRIPT}${startCode}</script>
     <script type="module" src="${scriptUrl}" id="${GAME_SCRIPT}"></script>
   </body>

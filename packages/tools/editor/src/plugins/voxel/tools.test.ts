@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { EditSession, parseData, projectCommands } from "@takten/commands";
+import { ComponentRegistry } from "@takten/scene";
 import {
   evaluateVoxel,
   readVoxel,
@@ -10,13 +12,90 @@ import {
   type VoxelGrid,
   type VoxelPoint,
 } from "@takten/voxel";
+import { voxelKind } from "@takten/voxel/authoring";
 import { recipeDocument } from "./model";
-import { initialBrush, propose, strokeIntent, targetCell, type Brush } from "./tools";
+import {
+  handPlacement,
+  initialBrush,
+  propose,
+  strokeIntent,
+  targetCell,
+  type Brush,
+} from "./tools";
 
 const size: VoxelPoint = [9, 9, 9];
 const pivot: VoxelPoint = [4.5, 0, 4.5];
 const blank = () => evaluateVoxel(recipeDocument("blank", size, pivot, 0.05));
 const plane = { axis: "y", layer: 0, slice: false, lock: false, grid: true } as const;
+
+test("a hand preview commits as one reversible edit and its thumb tip can be repainted after reopening", () => {
+  const file = "assets/glove.voxel";
+  const registry = new ComponentRegistry();
+  const kinds = [voxelKind];
+  const session = new EditSession({
+    registry,
+    documents: new Map(),
+    kinds,
+    commands: projectCommands({ registry, dataKinds: kinds }),
+  });
+  const create = recipeDocument("blank", [32, 8, 16], [0, 0, 0], 0.01);
+  const author = "user:artist";
+  session.run("voxel.edit", { file, create }, author);
+  const grid = evaluateVoxel(readVoxel(session.data.get(file)));
+  const placement = handPlacement(grid, {
+    side: "right",
+    wrist: [8, 4, 10],
+    color: "gold",
+    accent: "ink",
+    prefix: "glove",
+  });
+  if ("error" in placement) throw new Error(placement.error);
+  const preview = propose(grid, placement.changes);
+  expect(session.history.length).toBe(1);
+  session.run("voxel.edit", { file, changes: preview.changes }, author);
+  expect(session.history.length).toBe(2);
+  session.undo(author);
+  expect(session.data.get(file)).toEqual(create);
+  session.redo(author);
+  const saved = voxelKind.serialize(session.data.get(file)!);
+  const reopened = evaluateVoxel(readVoxel(parseData(voxelKind, saved, file)));
+  expect(reopened.doc).toEqual(preview.next.doc);
+  const { next } = propose(reopened, [
+    { kind: "paint", select: { owners: ["glove.thumb.distal"] }, color: "sea" },
+  ]);
+  expect(voxelCell(next, [17, 2, 2])?.swatch).toBe("sea");
+  expect(voxelCell(next, [12, 3, 4])?.swatch).toBe("gold");
+  expect(voxelCell(next, [8, 4, 10])?.swatch).toBe("ink");
+});
+
+test("hand preview rejects partial placement and leaves every segment individually selectable", () => {
+  const grid = evaluateVoxel(recipeDocument("blank", [19, 5, 14], [0, 0, 0], 0.01));
+  const options = { side: "left", wrist: [19, 3, 9], color: "gold", accent: "ink" } as const;
+  const outside = handPlacement(grid, { ...options, wrist: [18, 3, 9] });
+  expect(outside).toMatchObject({ error: expect.stringContaining("-1") });
+  const occupied = draw(grid, [0, 2, 8], [0, 2, 8]).next;
+  expect(handPlacement(occupied, options)).toMatchObject({
+    error: expect.stringContaining("body"),
+  });
+  const corner = draw(grid, [0, 0, 0], [0, 0, 0]).next;
+  const hand = handPlacement(corner, options);
+  if ("error" in hand) throw new Error(hand.error);
+  const { next } = propose(corner, hand.changes);
+  expect(corner.doc.order).toEqual(["body"]);
+  expect(voxelCell(next, [0, 0, 0])?.owner.part).toBe("body");
+  expect(handPlacement(next, options)).toMatchObject({
+    error: expect.stringContaining("leftHand"),
+  });
+  for (const digit of ["thumb", "index", "middle", "ring", "little"]) {
+    const segments =
+      digit === "thumb" ? ["proximal", "distal"] : ["proximal", "intermediate", "distal"];
+    for (const segment of segments) {
+      const part = "leftHand." + digit + "." + segment;
+      expect(selectVoxel(next, { owners: [part] }).some(Boolean)).toBe(true);
+    }
+  }
+});
+
 function draw(grid: VoxelGrid, from: VoxelPoint, to: VoxelPoint, patch: Partial<Brush> = {}) {
   const intent = strokeIntent(
     grid,

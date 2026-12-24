@@ -67,6 +67,8 @@ export interface WebPlatformOptions {
   readonly container: HTMLElement;
   /** Use this canvas instead of creating one. It is moved into the container if it is elsewhere. */
   readonly canvas?: HTMLCanvasElement;
+  /** Suspend the game while this media query matches, even when the tab is visible. */
+  readonly suspendWhen?: MediaQueryList;
 }
 
 /** Keys whose browser default (scrolling, moving focus, quick find) would fight with a game. */
@@ -250,13 +252,17 @@ const readKeyNames = Effect.fn("Platform.input.getKeyNames")(function* () {
 });
 
 /** Forwards keyboard and focus events of the page to `emit` until `signal` aborts, and pointer events once there is a canvas. */
-function listenInput(emit: (event: RawInputEvent) => void, signal: AbortSignal) {
+function listenInput(
+  emit: (event: RawInputEvent) => void,
+  signal: AbortSignal,
+  hidden: () => boolean,
+) {
   const heldKeys = new Set<string>();
 
   window.addEventListener(
     "keydown",
     (e) => {
-      if (isEditable(e.target)) return;
+      if (hidden() || isEditable(e.target)) return;
       const captured = CAPTURED_KEYS.has(e.code) && !e.ctrlKey && !e.metaKey && !e.altKey;
       if (e.repeat || heldKeys.has(e.code)) {
         if (captured) e.preventDefault();
@@ -288,7 +294,6 @@ function listenInput(emit: (event: RawInputEvent) => void, signal: AbortSignal) 
     emit({ type: "blur" });
   };
   window.addEventListener("blur", blur, { signal });
-  document.addEventListener("visibilitychange", () => document.hidden && blur(), { signal });
 
   return {
     /** What is held now will not send its release. */
@@ -314,6 +319,14 @@ function listenPointers(
   signal: AbortSignal,
 ): void {
   const pointer = (e: PointerEvent) => {
+    // A held mouse can enter from the letterbox after hovering over the canvas.
+    if (
+      e.type === "pointermove" &&
+      e.buttons !== 0 &&
+      document.pointerLockElement !== canvas &&
+      !canvas.hasPointerCapture(e.pointerId)
+    )
+      return;
     const rect = canvas.getBoundingClientRect();
     const { scaleX, scaleY } = canvasPointScale(canvas, rect);
     emit({
@@ -334,7 +347,7 @@ function listenPointers(
     "pointerdown",
     (e) => {
       // Keeps moves and the release coming when the pointer leaves the canvas.
-      canvas.setPointerCapture(e.pointerId);
+      if (document.pointerLockElement !== canvas) canvas.setPointerCapture(e.pointerId);
       pointer(e);
     },
     { signal },
@@ -526,7 +539,8 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
     Platform,
     Effect.gen(function* () {
       yield* Effect.annotateLogsScoped({ category: "platform" });
-      const hiddenRef = yield* SubscriptionRef.make(document.hidden);
+      const isHidden = () => document.hidden || !!options.suspendWhen?.matches;
+      const hiddenRef = yield* SubscriptionRef.make(isHidden());
       const onlineRef = yield* SubscriptionRef.make(navigator.onLine);
       const runBg = yield* FiberSet.makeRuntime();
 
@@ -571,6 +585,7 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
         connectedGamepads: connectedFromSnapshots(initialPads),
       });
       const emit = (event: RawInputEvent) => {
+        if (hiddenRef.value && event.type !== "blur") return;
         capabilities.observeEvent(event);
         events.emit(event);
       };
@@ -582,22 +597,24 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
       };
       window.addEventListener("gamepadconnected", pollGamepads, { signal });
       window.addEventListener("gamepaddisconnected", pollGamepads, { signal });
-      const input = listenInput(emit, signal);
+      const input = listenInput(emit, signal, isHidden);
       input.listenTo(canvas);
       const getCanvas = () => canvas;
       const pointerCapture = createPointerCapture(getCanvas, emit, signal);
       const motion = createMotion(webMotionSensors, emit);
-      document.addEventListener(
-        "visibilitychange",
-        () => {
-          const isHidden = document.hidden;
-          if (isHidden) motion.pause();
-          else runBg(motion.resume());
-          setSubscriptionRefUnsafe(hiddenRef, isHidden);
-          (isHidden ? hides : shows).emit();
-        },
-        { signal },
-      );
+      const visibilityChanged = () => {
+        const hidden = isHidden();
+        if (hidden === hiddenRef.value) return;
+        if (hidden) {
+          input.blur();
+          motion.pause();
+        } else {
+          refresh();
+          runBg(motion.resume());
+        }
+        setSubscriptionRefUnsafe(hiddenRef, hidden);
+        (hidden ? hides : shows).emit();
+      };
 
       /** The window's insets, reduced by how far the container is from each window edge. */
       const readSafeArea = (): SafeArea => {
@@ -628,6 +645,8 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
       };
       const observer = new ResizeObserver(refresh);
       observer.observe(container);
+      document.addEventListener("visibilitychange", visibilityChanged, { signal });
+      options.suspendWhen?.addEventListener("change", visibilityChanged, { signal });
       window.addEventListener("resize", refresh, { signal });
       document.addEventListener("fullscreenchange", refresh, { signal });
       // Flipping a phone by 180 degrees swaps the side insets without a resize, and iOS updates them a frame late.
@@ -763,7 +782,7 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
         },
         lifecycle: {
           get hidden() {
-            return document.hidden;
+            return hiddenRef.value;
           },
           onHide: (listener) => hides.on(listener),
           onShow: (listener) => shows.on(listener),

@@ -13,11 +13,12 @@
   "type": "module",
   "scripts": {
     "takten": "bun packages/tools/cli/src/main.ts",
+    "website": "bun website/src/build.ts",
     "editor:desktop": "bun --no-install packages/tools/desktop/scripts/editorDesktop.ts launch",
     "editor:desktop:build": "bun --no-install packages/tools/desktop/scripts/editorDesktop.ts build",
     "docs": "bun packages/commands/scripts/docs.ts",
     "docs:check": "bun packages/commands/scripts/docs.ts --check",
-    "typecheck": "bun check --no-script && bun run --cwd packages/atlas typecheck && bun run --cwd packages/ecs typecheck && bun check --no-script -p packages/ecs/effect-check/tsconfig.json && bun check --no-script -p tsconfig.games.json && bun check --no-script -p packages/tools/editor/tsconfig.json && bun run --cwd packages/tools/desktop typecheck",
+    "typecheck": "bun check --no-script && bun run --cwd packages/atlas typecheck && bun run --cwd packages/ecs typecheck && bun check --no-script -p packages/ecs/effect-check/tsconfig.json && bun check --no-script -p tsconfig.games.json && bun check --no-script -p packages/tools/editor/tsconfig.json && bun check --no-script -p website/tsconfig.json && bun run --cwd packages/tools/desktop typecheck",
     "lint": "bun lint --no-script --deny-warnings .",
     "format": "bun fmt",
     "format:check": "bun fmt --check",
@@ -50,6 +51,7 @@
     "packages/features/*",
     "packages/backends/*",
     "packages/tools/*",
-    "examples/*"
+    "examples/*",
+    "website"
   ]
 }

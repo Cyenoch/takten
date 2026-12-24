@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "size": [
+    24,
+    15,
+    21
+  ],
+  "cellSize": 0.12,
+  "pivot": [
+    12.0,
+    0,
+    10.5
+  ],
+  "palette": {
+    "slate": "#445b75",
+    "rock": "#4f6b89",
+    "blueice": "#95b7df",
+    "ice": "#c8dff7",
+    "snow": "#f0f8ff"
+  },
+  "order": [
+    "body"
+  ],
+  "parts": {
+    "body": {
+      "ops": [
+        {"id": "snow.20", "action": "add", "color": "snow", "shape": {"kind": "box", "min": [14, 7, 1], "max": [18, 8, 8]}},
+        {"id": "ice.19", "action": "add", "color": "ice", "shape": {"kind": "box", "min": [13, 6, 0], "max": [19, 7, 9]}},
+        {"id": "blueice.18", "action": "add", "color": "blueice", "shape": {"kind": "box", "min": [13, 4, 0], "max": [19, 6, 9]}},
+        {"id": "rock.17", "action": "add", "color": "rock", "shape": {"kind": "box", "min": [14, 1, 1], "max": [18, 6, 8]}},
+        {"id": "slate.16", "action": "add", "color": "slate", "shape": {"kind": "box", "min": [13, 0, 0], "max": [19, 5, 9]}},
+        {"id": "snow.15", "action": "add", "color": "snow", "shape": {"kind": "box", "min": [1, 8, 9], "max": [8, 9, 20]}},
+        {"id": "ice.14", "action": "add", "color": "ice", "shape": {"kind": "box", "min": [0, 7, 8], "max": [9, 8, 21]}},
+        {"id": "blueice.13", "action": "add", "color": "blueice", "shape": {"kind": "box", "min": [0, 5, 8], "max": [9, 7, 21]}},
+        {"id": "rock.12", "action": "add", "color": "rock", "shape": {"kind": "box", "min": [1, 2, 9], "max": [8, 7, 20]}},
+        {"id": "slate.11", "action": "add", "color": "slate", "shape": {"kind": "box", "min": [0, 0, 8], "max": [9, 6, 21]}},
+        {"id": "snow.10", "action": "add", "color": "snow", "shape": {"kind": "box", "min": [13, 9, 8], "max": [23, 10, 20]}},
+        {"id": "ice.9", "action": "add", "color": "ice", "shape": {"kind": "box", "min": [12, 8, 7], "max": [24, 9, 21]}},
+        {"id": "blueice.8", "action": "add", "color": "blueice", "shape": {"kind": "box", "min": [12, 6, 7], "max": [24, 8, 21]}},
+        {"id": "rock.7", "action": "add", "color": "rock", "shape": {"kind": "box", "min": [13, 3, 8], "max": [23, 8, 20]}},
+        {"id": "slate.6", "action": "add", "color": "slate", "shape": {"kind": "box", "min": [12, 0, 7], "max": [24, 7, 21]}},
+        {"id": "snow.5", "action": "add", "color": "snow", "shape": {"kind": "box", "min": [2, 13, 2], "max": [15, 14, 16]}},
+        {"id": "ice.4", "action": "add", "color": "ice", "shape": {"kind": "box", "min": [1, 12, 1], "max": [16, 13, 17]}},
+        {"id": "blueice.3", "action": "add", "color": "blueice", "shape": {"kind": "box", "min": [1, 10, 1], "max": [16, 12, 17]}},
+        {"id": "rock.2", "action": "add", "color": "rock", "shape": {"kind": "box", "min": [2, 7, 2], "max": [15, 12, 16]}},
+        {"id": "slate.1", "action": "add", "color": "slate", "shape": {"kind": "box", "min": [1, 0, 1], "max": [16, 11, 17]}}
+      ]
+    }
+  },
+  "delivery": {"mode": "exact", "maxTriangles": 8200}
+}

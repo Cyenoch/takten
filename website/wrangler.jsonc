@@ -1,0 +1,7 @@
+{
+  "name": "takten-dev",
+  "compatibility_date": "2026-12-23",
+  "workers_dev": false,
+  "routes": [{ "pattern": "takten.dev", "custom_domain": true }],
+  "assets": { "directory": "./dist" },
+}

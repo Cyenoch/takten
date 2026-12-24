@@ -2,6 +2,7 @@ import { DocumentError } from "@takten/scene";
 import type { VoxelBox, VoxelDocument, VoxelPoint, VoxelShape, VoxelOperation } from "./schema";
 
 export const axes = [0, 1, 2] as const;
+export const maxVoxelAxis = 256;
 export const axisIndex = { x: 0, y: 1, z: 2 } as const;
 export const zero: VoxelPoint = [0, 0, 0];
 export const identity: VoxelPoint = [1, 2, 3];
@@ -109,9 +110,9 @@ export function voxelLine(from: VoxelPoint, to: VoxelPoint): VoxelPoint[] {
   if (
     !from.every(Number.isSafeInteger) ||
     !to.every(Number.isSafeInteger) ||
-    steps.some((n) => n >= 128)
+    steps.some((n) => n >= maxVoxelAxis)
   )
-    invalid("voxel", "/line", `endpoints ${from}..${to} exceed 128 cells per axis`);
+    invalid("voxel", "/line", `endpoints ${from}..${to} exceed ${maxVoxelAxis} cells per axis`);
   while (true) {
     let next: number | undefined;
     for (const i of axes) {
@@ -164,8 +165,15 @@ export function shapeInfo(shape: VoxelShape, file: string, path: string) {
       box = { min: shape.min, max: shape.max };
       tests = volume(subtract(shape.max, shape.min));
   }
-  if (!box || axes.some((i) => box!.max[i] <= box!.min[i] || box!.max[i] - box!.min[i] > 128))
-    invalid(file, path, `expected extents of 1..128 cells, got ${box?.min}..${box?.max}`);
+  if (
+    !box ||
+    axes.some((i) => box!.max[i] <= box!.min[i] || box!.max[i] - box!.min[i] > maxVoxelAxis)
+  )
+    invalid(
+      file,
+      path,
+      `expected extents of 1..${maxVoxelAxis} cells, got ${box?.min}..${box?.max}`,
+    );
   return { box, tests };
 }
 type Visit = (x: number, y: number, z: number) => void;

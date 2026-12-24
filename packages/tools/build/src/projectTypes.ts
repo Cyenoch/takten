@@ -1,15 +1,18 @@
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { deflateSync } from "node:zlib";
 import { machineTypes } from "@takten/animation/documents";
 import { wfcTypes } from "@takten/procgen/documents";
 import {
   engineTypePackages,
   generateProjectTaktenSchema,
+  isMiniGameTarget,
   PLATFORM_TARGETS,
   writeIfChanged,
   type FileChange,
   type Project,
+  type Target,
 } from "@takten/tools-host";
 import { Effect } from "effect";
 
@@ -20,7 +23,7 @@ import { compileProjectMigrations } from "./migrations";
 import type { NamedAsset } from "./runtime/createGameApp";
 import type { CompiledDocuments } from "./sceneCompiler";
 import { compileProjectShaders, type CompiledProjectShaders } from "./shaders";
-import { resolveBuildTypeEntry } from "./sibling";
+import { resolveBuildSibling, resolveBuildTypeEntry } from "./sibling";
 import { resolveCodeSubpackages } from "./subpackages";
 
 /** Project input categories that generated `.takten/` outputs can depend on. */
@@ -274,6 +277,32 @@ export function documentsInCode(project: Project, data: CompiledDocuments["data"
   );
 }
 
+function documentExports(
+  documents: CompiledDocuments["data"],
+  navigation3D: CompiledDocuments["navigation3D"],
+  target?: Target,
+): string {
+  if (target && isMiniGameTarget(target)) {
+    // Budget for the decoder and for keys the minifier can shorten in a plain literal.
+    const decoderBudget = 12 * 1024;
+    const data = JSON.stringify({ documents, navigation3D });
+    const bytes = Buffer.byteLength(data);
+    if (bytes > decoderBudget) {
+      const packed = deflateSync(data, { level: 9 }).toString("base64");
+      if (packed.length + decoderBudget < bytes * 0.85) {
+        const runtime = resolveBuildSibling(import.meta.dir, "runtime/packedDocuments.ts");
+        return `import { unpackDocuments } from ${JSON.stringify(runtime)};
+export const { documents, navigation3D } = unpackDocuments("${packed}", ${bytes});`;
+      }
+    }
+  }
+  const files = Object.keys(documents).map((file) => JSON.stringify(file));
+  return `export const navigation3D = ${JSON.stringify(navigation3D)};
+export const documents = ${JSON.stringify(documents)} as unknown as Readonly<
+  Record<${files.join(" | ") || "never"}, SceneData>
+>;`;
+}
+
 export function documentsModule(
   data: CompiledDocuments["data"],
   {
@@ -281,17 +310,14 @@ export function documentsModule(
     playedByCode,
     navigation3D,
   }: Pick<GeneratedDocuments, "names" | "playedByCode" | "navigation3D">,
+  target?: Target,
 ): string {
-  const names = Object.keys(data).map((file) => JSON.stringify(file));
   return `// Generated from *.scene and *.prefab; do not edit.
 import type { NameList, SceneData } from "@takten/scene/runtime";
 
 export { prefabFiles, type PrefabShapes } from "./prefabs";
 
-export const navigation3D = ${JSON.stringify(navigation3D)};
-export const documents = ${JSON.stringify(data)} as unknown as Readonly<
-  Record<${names.join(" | ") || "never"}, SceneData>
->;
+${documentExports(data, navigation3D, target)}
 
 /** For the option \`names\` of \`loadScene\` and \`loadPrefabs\`. */
 export const names: Readonly<Record<string, NameList>> = ${JSON.stringify(lists)};

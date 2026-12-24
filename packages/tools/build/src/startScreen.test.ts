@@ -209,6 +209,8 @@ test("default webStart renders Takten emblem, custom options, minDisplayMs, and 
 
   const customRoot = await makeProject(
     {
+      targets: { web: { fit: "contain" } },
+      viewSize: { width: 1280, height: 800 },
       startScreen: {
         background: "#14100d",
         foreground: "#f5e6c8",
@@ -259,6 +261,11 @@ test("default webStart renders Takten emblem, custom options, minDisplayMs, and 
 
     // 1. Default zero-config splash + progress + error recovery
     await view.navigate(`${server.url}default`);
+    const frame = `(() => {
+      const { x, y, width, height } = document.getElementById("game").getBoundingClientRect();
+      return [x, y, width, height];
+    })()`;
+    expect(await view.evaluate(frame)).toEqual([0, 0, 640, 480]);
     const defaultCheck = (await view.evaluate(`(() => {
       const s = globalThis.engineStart;
       s.show({ status: "loading", progress: 0.42 });
@@ -313,6 +320,7 @@ test("default webStart renders Takten emblem, custom options, minDisplayMs, and 
 
     // 2. Custom splash options + minDisplayMs hold before fade/removal
     await view.navigate(`${server.url}custom`);
+    expect(await view.evaluate(frame)).toEqual([0, 40, 640, 400]);
     const customCheck = (await view.evaluate(`(async () => {
       const s = globalThis.engineStart;
       s.show({ status: "loading", progress: 0.65 });
