@@ -228,26 +228,43 @@ export class GestureRecognizer {
     this.dy = 0;
   }
 
-  /** Call once per step. */
-  sample(out: GestureSample): void {
+  /** Both readers evaluate the next gesture step. Only a fixed sample commits it. */
+  sample(out: GestureSample, consume = true): void {
+    let { progress, held, began, ended, zooming, x, y } = this;
     const { def } = this;
-    if (def.gesture === "longPress" && !this.held && this.fingers.size === 1) {
-      if (!this.moved && this.mostFingers === 1 && this.progress < def.steps) {
-        this.progress++;
-        this.follow();
-        if (this.progress === def.steps) this.begin();
-      } else this.progress = 0;
+    const counting = def.gesture === "longPress" && !held && this.fingers.size === 1;
+    if (counting) {
+      if (!this.moved && this.mostFingers === 1 && progress < def.steps) {
+        if (++progress === def.steps) held = began = true;
+      } else progress = 0;
     }
-    if (this.zooming > 0 && --this.zooming === 0) this.end();
-    if (this.held) this.follow();
-    out.held = this.held;
-    out.began = this.began;
-    out.ended = this.ended;
-    out.x = this.x;
-    out.y = this.y;
+    if (zooming > 0 && --zooming === 0) {
+      held = false;
+      ended = true;
+      progress = 0;
+    }
+    if (held || (counting && progress)) {
+      const [first, second] = this.fingers.values();
+      if (first) {
+        const other = this.twoFingers && second ? second : first;
+        x = (first.x + other.x) / 2;
+        y = (first.y + other.y) / 2;
+      }
+    }
+    out.held = held;
+    out.began = began;
+    out.ended = ended;
+    out.x = x;
+    out.y = y;
     out.dx = this.dx;
     out.dy = this.dy;
-    out.progress = this.fingers.size === 1 ? this.progress : 0;
+    out.progress = this.fingers.size === 1 ? progress : 0;
+    if (!consume) return;
+    this.progress = progress;
+    this.held = held;
+    this.zooming = zooming;
+    this.x = x;
+    this.y = y;
     this.began = false;
     this.ended = false;
     this.dx = this.rest;
@@ -281,14 +298,6 @@ export class GestureRecognizer {
     this.ended = true;
     this.x = x;
     this.y = y;
-  }
-
-  private follow(): void {
-    const [a, b] = this.fingers.values();
-    if (!a) return;
-    const other = this.twoFingers && b ? b : a;
-    this.x = (a.x + other.x) / 2;
-    this.y = (a.y + other.y) / 2;
   }
 
   private lift(finger: Finger, step: number): void {

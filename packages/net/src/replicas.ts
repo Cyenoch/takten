@@ -492,27 +492,6 @@ export class Replicas {
     };
   }
 
-  sample(id: number, tick: number) {
-    const replica = this.byId.get(id);
-    if (!replica) return undefined;
-    const slots = replica.samples.map((samples, i) => {
-      let index = samples.length - 1;
-      while (index >= 0 && samples[index]!.time > tick) index--;
-      const a = samples[index],
-        b = samples[index + 1];
-      if (!a || !b) return a?.values;
-      const t = (tick - a.time) / (b.time - a.time);
-      const values = { ...a.values };
-      for (const [name, how] of this.components[i]!.interpolate) {
-        const from = a.values[name] as number,
-          to = b.values[name] as number;
-        values[name] = from + t * (how === "angle" ? angleDelta(from, to) : to - from);
-      }
-      return values;
-    });
-    return { slots, jump: replica.jumps };
-  }
-
   /** Reads one packet of a client, about the entities it owns. */
   readFromClient(
     r: ByteReader,

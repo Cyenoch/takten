@@ -164,7 +164,15 @@ bindings.reset("touch"); // "bindings" for the rest, nothing for both
 
 `monitorInput(app, actions, { player: 0 })` keeps the last device events and, per action, its value, the bindings that move it and the last 60 steps. `text()` is all of it as lines for an overlay, with the last 8 events; `stop()` ends it. `inputDebug(actions)` from `@takten/input/debug` shows the same in the overlay of `@takten/debug`.
 
+## Previewing between fixed steps
+
+After UI routing and `input.poll`, read `app.get(LiveInput).preview(actions, player)` from a frame callback. The reader borrows one scratch block until the next preview of that seat. It includes mapped levels, presses, analog strengths, vectors, deltas and release gestures. Copy any values needed later. Repeated reads leave the next fixed sample and its history intact.
+
+Keep `readInput(app, actions, player)` in the fixed input phase. The predicted stepper uses `deferUntil(step)` to hold earlier intent for catch-up and let the eligible step consume new transitions. Use `cancellationGeneration(player)` to cancel pending feedback after blur, pointer cancellation, device reassignment or gamepad disconnection and reconnection. Suppress actions until buttons and sticks return to neutral. Exclusive callers of `samplePlayer` must suspend the normal sampling hook and restore it on exit.
+
 ## Bytes, replays and netcode
+
+The v4 planar and optional v5 spatial pointer blocks are local recording formats. For a predicted world, convert the routed point or ray to game intent and submit the independent protocol 5 command layout.
 
 The layout is in [src/layout.ts](src/layout.ts): one self-contained block per player. Record `inputResource(actions)` with `@takten/replay`. When presses happened, for buffers and combos, is computed from the bytes inside the step and also lives in the Arena.
 

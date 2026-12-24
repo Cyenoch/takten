@@ -1,10 +1,11 @@
 import type { App, Plugin } from "@takten/core";
 import type { EntityId } from "@takten/ecs";
-import { hashString, type Vec3 } from "@takten/math";
+import { angleDelta, hashString, type Vec3 } from "@takten/math";
 import { checkedInteger } from "./plugin";
 import { compileReplication, type NetMessage, type ReplicatedComponent } from "./replicationPlugin";
 import type { WorldClient, WorldHost } from "./replication";
-import { encodeFixed, type FixedLayout, type Values } from "./schemaCodec";
+import type { Replica } from "./replicas";
+import { encodeFixed, type FixedLayout } from "./schemaCodec";
 import { PredictionHost } from "./predictionHost";
 import { PredictionClient } from "./predictionClient";
 import { authorityInputs, type AuthorityInputs } from "./authorityInput";
@@ -62,7 +63,12 @@ export interface HostProjection<C, S> {
 export interface PredictionModel<C, S, Cue> {
   /** Spatial distance of a correction when the model has a position. */
   distance?(from: S, to: S): number;
-  advance(state: S, frame: InputFrame<C>, dt: number, emit: (cue: Cue) => void): S;
+  advance(
+    state: S,
+    frame: InputFrame<C>,
+    dt: number,
+    emit: (cue: Cue, originatingSeq?: number) => void,
+  ): S;
 }
 
 export type MotionField = readonly [component: ReplicatedComponent, field: string];
@@ -107,19 +113,50 @@ export interface PredictionStats {
   readonly jitterMs: number;
   readonly stateAgeMs: number;
   readonly inputDepth: number;
+  readonly inputSpeed: number;
+  readonly bufferMs: number;
+  readonly serverTick: number;
+  readonly displayTick: number;
+  readonly offsetMs: number | undefined;
   readonly lateFraction: number;
   readonly replayedSteps: number;
+  readonly replayRemaining: number;
+  readonly corrections: number;
+  readonly recoveryCause: "overrun" | "gap" | "stalled" | undefined;
   readonly correctionMetres: number;
   readonly bufferedBytes: number | undefined;
 }
 
+export type CueResult = "accepted" | "rejected" | "cancelled" | "expired";
+
+export type CueResultListener<C, Cue> = (
+  cue: Cue,
+  status: CueResult,
+  frame: InputFrame<C>,
+  objectId?: number,
+  preview?: InputFrame<C>,
+) => void;
+
 export interface ClientPrediction<C, S, Cue> {
-  submit(command: C, displayedTick: number, suppressed?: boolean): InputFrame<C>;
+  /** A single non-committing step. Use stable action kinds for cues. */
+  preview(command: C): S | undefined;
+  cancelPreview(): void;
+  resolveCue(id: EventIdentity, cue: Cue, status: "accepted" | "rejected", objectId?: number): void;
+  /** A promoted cue also supplies the original frame passed to onCue before commitment. */
+  onResult(consume: CueResultListener<C, Cue>): () => void;
+  onCorrection(
+    consume: (before: S, after: S, reason: SelfFrame<S>["correction"]) => void,
+  ): () => void;
+  readonly displayTick: number;
+  /** Call from the successful view's onPresented callback. */
+  presented(tick: number): void;
+  submit(command: C, displayedTick?: number, suppressed?: boolean): InputFrame<C>;
   state(): S | undefined;
   checkpoint(): SelfFrame<S> | undefined;
   readonly firstTick: number | undefined;
   resync(reason: number): void;
-  sampleRemote(id: number, displayedTick: number): MotionSample3D | undefined;
+  /** Borrowed until this client samples another actor. */
+  sampleRemote(id: number, displayedTick?: number): MotionSample3D | undefined;
   onCue(consume: (cue: Cue, frame: InputFrame<C>) => void): () => void;
   stats(): PredictionStats;
 }
@@ -158,10 +195,10 @@ export interface PredictionProfile {
 
 const phases = ["placement", "supported", "rising", "falling"] as const;
 export type MotionReader = (
-  slots: readonly (Values | undefined)[],
-  actorId: number,
-  jump: number,
+  replica: Replica,
   tick: number,
+  stepRate: number,
+  latestTick: number,
 ) => MotionSample3D | undefined;
 
 function compileMotion(components: readonly ReplicatedComponent[], motion: RemoteMotion3D) {
@@ -210,40 +247,74 @@ function compileMotion(components: readonly ReplicatedComponent[], motion: Remot
     )
       throw fail();
     mapping.push([slot, index, mask ?? 0]);
-    return (values: readonly (Values | undefined)[]) => {
-      const n = values[slot]![name] as number;
-      return width ? (n & bits) >>> shift : n;
+    const how = component.interpolate.find(([field]) => field === name)?.[1];
+    return (replica: Replica, tick: number, rate: number, velocity = 0, latestTick = 0) => {
+      const samples = replica.samples[slot]!;
+      let i = samples.length - 1;
+      while (i >= 0 && samples[i]!.time > tick) i--;
+      const a = samples[i],
+        b = samples[i + 1];
+      if (!a) return NaN;
+      const n = a.values[name] as number;
+      if (width) return (n & bits) >>> shift;
+      if (!b) {
+        // A new lifetime or jump needs a second observation before extrapolating.
+        return i > 0 && a.time === latestTick
+          ? n + velocity * Math.min(0.1, (tick - a.time) / rate)
+          : n;
+      }
+      if (!how) return n;
+      const to = b.values[name] as number;
+      return (
+        n + ((tick - a.time) / (b.time - a.time)) * (how === "angle" ? angleDelta(n, to) : to - n)
+      );
     };
   }
   function vector(name: "center" | "velocity") {
     if (motion[name]?.length !== 3)
       throw new Error("[net] remoteMotion." + name + " requires three public fields");
-    const [x, y, z] = motion[name].map((field, i) => resolve(name + "[" + i + "]", field));
-    return (slots: readonly (Values | undefined)[]) => ({
-      x: x!(slots),
-      y: y!(slots),
-      z: z!(slots),
-    });
+    return motion[name].map((field, i) => resolve(name + "[" + i + "]", field));
   }
-  const center = vector("center"),
-    velocity = vector("velocity");
+  const [x, y, z] = vector("center");
+  const [vx, vy, vz] = vector("velocity");
   const yaw = resolve("yaw", motion.yaw),
     phase = resolve("phase", motion.phase, 2),
     grounded = resolve("grounded", motion.grounded, 1);
-  const read: MotionReader = (slots, actorId, jump, tick) => {
-    if (mapping.some(([slot]) => !slots[slot!])) return undefined;
-    return {
-      actorId,
-      jump,
-      tick,
-      center: center(slots),
-      velocity: velocity(slots),
-      yaw: yaw(slots),
-      phase: phases[phase(slots)]!,
-      grounded: grounded(slots) === 1,
+  function reader(): MotionReader {
+    const out = {
+      actorId: 0,
+      jump: 0,
+      tick: 0,
+      center: { x: 0, y: 0, z: 0 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      phase: phases[0] as MotionSample3D["phase"],
+      grounded: false,
     };
-  };
-  return { read, signature: [mapping, phases] };
+    return (replica, tick, rate, latestTick) => {
+      for (const [slot] of mapping) {
+        const first = replica.samples[slot!]![0];
+        if (!first || tick < first.time) return undefined;
+      }
+      const dx = vx!(replica, tick, rate),
+        dy = vy!(replica, tick, rate),
+        dz = vz!(replica, tick, rate);
+      out.actorId = replica.id;
+      out.jump = replica.jumps;
+      out.tick = tick;
+      out.center.x = x!(replica, tick, rate, dx, latestTick);
+      out.center.y = y!(replica, tick, rate, dy, latestTick);
+      out.center.z = z!(replica, tick, rate, dz, latestTick);
+      out.velocity.x = dx;
+      out.velocity.y = dy;
+      out.velocity.z = dz;
+      out.yaw = yaw(replica, tick, rate);
+      out.phase = phases[phase(replica, tick, rate)]!;
+      out.grounded = grounded(replica, tick, rate) === 1;
+      return out;
+    };
+  }
+  return { reader, signature: [mapping, phases] };
 }
 
 function checkNames(path: string, names: readonly string[], limit: number) {
@@ -374,7 +445,8 @@ export function definePredictedWorld<C, S, Cue>(
       return client.bindPrediction(
         "client",
         profile,
-        (context) => new PredictionClient(context, command, self, model(context.app), motion?.read),
+        (context) =>
+          new PredictionClient(context, command, self, model(context.app), motion?.reader()),
       );
     },
   });

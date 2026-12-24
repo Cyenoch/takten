@@ -359,13 +359,27 @@ export function reparent3D(
 }
 
 /** A presentation root consumes the full affine basis of its source, including shear. */
-export function setPresentationBasis3D(world: World, entity: EntityId, basis: Affine3D) {
+export function setPresentationBasis3D(
+  world: World,
+  entity: EntityId,
+  basis: Affine3D,
+  discontinuity = false,
+) {
   const state = worlds.get(world);
   if (!state?.presentation) invalid(entity, "a display basis requires presentation storage");
   const prior = state.bases.get(entity);
-  if (prior && matrixFields.every((key) => Object.is(prior[key], basis[key]))) return;
-  state.bases.set(entity, { ...basis });
-  state.invalidated[entitySlot(entity)] = 1;
+  const slot = entitySlot(entity);
+  if (discontinuity) state.invalidated[slot] = 2;
+  if (prior) {
+    let changed = false;
+    for (const key of matrixFields) {
+      if (Object.is(prior[key], basis[key])) continue;
+      prior[key] = basis[key];
+      changed = true;
+    }
+    if (!changed) return;
+  } else state.bases.set(entity, { ...basis });
+  if (!state.invalidated[slot]) state.invalidated[slot] = 1;
 }
 
 const spatialComponents = [
@@ -501,6 +515,7 @@ function propagation(world: World, state: SpatialWorld) {
         changed && (!world.has(entity, GlobalTransform3D) || !world.has(entity, PrevTransform3D));
       const inherited = dirty[parentSlot] === 1;
       const snap =
+        invalidated[slot] === 2 ||
         reparented ||
         missing ||
         reset[parentSlot] === 1 ||

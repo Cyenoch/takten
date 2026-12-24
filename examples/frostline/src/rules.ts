@@ -27,6 +27,7 @@ import { markSceneOwned, requestScene } from "@takten/scene/runtime";
 import { addTransform3D, Transform3D } from "@takten/transform";
 import { reloadSounds } from "./royale/soundscape";
 import { mix } from "./mix";
+import { ActionOutcome, Control } from "./control";
 import { squad } from "./bots";
 import { grenades, releaseTick } from "./grenades";
 import { bindTargets, coverLayer, shotView, ShotViews, Targets } from "./hits";
@@ -74,7 +75,11 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
   const input = readInput(app, controls);
   const assets = app.tryGet(Assets);
   const players = world.query(Round, Soldier, Read(Transform3D));
-  const squadStep = squad(app, controller && ((id) => controller(app, id) === "human"));
+  const networked = app.components.has(Control.name);
+  const controlled = (id: EntityId) =>
+    controller?.(app, id) === "human" ||
+    (networked && world.has(id, Control) && world.getField(id, Control, "generation") !== 0);
+  const squadStep = squad(app, controlled);
   const assist = aimAssist(app);
   const tracks = world.resource(Tracks);
   const combatants = world.query(Soldier, Read(Transform3D), Read(CharacterMotor3D));
@@ -240,13 +245,13 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
         event.x = hereX;
         event.z = hereZ;
       });
-      if (victimSlot === 0) {
+      if (!networked && victimSlot === 0) {
         round.phase = "defeat";
         round.eliminatedBy =
           source === undefined ? entrants : world.getField(source, Soldier, "slot");
       } else {
         dropLoot(round, victimSlot, hereX, hereZ);
-        world.commands.destroy(id);
+        if (!networked) world.commands.destroy(id);
         round.alive--;
         if (round.alive === 1) round.phase = "victory";
       }
@@ -257,15 +262,17 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
   function volley(round: Match, id: EntityId, actor: Fighter, at: Vec3, weapon: Gun) {
     const gun = weapons[weapon];
     const view = shotView(app, targets, id, actor.slot);
-    const hero = actor.slot === 0;
+    const hero = actor.slot === 0 || controlled(id);
     const heavy = weapon === "scatter";
     const precision = weapon === "marksman";
     shotOrigin.x = at.x;
     shotOrigin.z = at.z;
     makeNoise3D(world, at, precision ? 27 : heavy ? 21 : 17, id);
-    actor[weapon]--;
-    actor.cooldown = hero ? gun.interval : heavy ? 42 : precision ? 40 : 10;
-    actor.recoil = heavy ? 1.6 : precision ? 1.4 : 1;
+    if (!controlled(id)) {
+      actor[weapon]--;
+      actor.cooldown = hero ? gun.interval : heavy ? 42 : precision ? 40 : 10;
+      actor.recoil = heavy ? 1.6 : precision ? 1.4 : 1;
+    }
     if (hero) round.shots++;
     shotLayers.exclude = id;
     const shotDamage = hero ? gun.damage : heavy ? 7 : precision ? 36 : 10;
@@ -317,7 +324,7 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
         if (round.phase !== "active") break;
       }
     }
-    actor.heat = Math.min(1, actor.heat + 0.24);
+    if (!controlled(id)) actor.heat = Math.min(1, actor.heat + 0.24);
   }
 
   function orient(round: Match) {
@@ -488,7 +495,9 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
       if (sound && status !== round.ring && round.ring === "closing")
         emitSound(world, sound.storm, { bus: mix.feedback, volume: 0.34, priority: 3 });
       const trigger =
-        controller?.(app, player) === undefined && playerInput(player, hero, here, round);
+        controller?.(app, player) === undefined &&
+        !controlled(player) &&
+        playerInput(player, hero, here, round);
       squadStep(round, dt);
       explosives.advance(round, player, dt);
       const stormCadence = Math.max(1, Math.round(0.5 / dt));
@@ -527,6 +536,33 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
               step.weight = 0.55 + 0.45 * Math.min(1, motor.gait / 4);
             });
           }
+        }
+        if (controlled(id)) {
+          const generation = world.getField(id, Control, "generation");
+          const launch = world.getField(id, Control, "launch");
+          if (world.getField(id, Control, "fire") && isGun(actor.weapon)) {
+            volley(round, id, actor, at, actor.weapon);
+            world.events.emit(ActionOutcome, (e) => {
+              e.seat = actor.slot + 1;
+              e.controlGen = generation;
+              e.inputSeq = world.getField(id, Control, "sequence");
+              e.action = 1;
+              e.accepted = true;
+              e.projectile = false;
+            });
+          }
+          if (launch) {
+            const projectile = explosives.launch(id, at, actor, false);
+            world.events.emit(ActionOutcome, (e) => {
+              e.seat = actor.slot + 1;
+              e.controlGen = generation;
+              e.inputSeq = launch;
+              e.action = 2;
+              e.accepted = projectile !== undefined;
+              e.projectile = projectile !== undefined;
+            });
+          }
+          return;
         }
         actor.heat = Math.max(0, actor.heat - 0.018);
         actor.recoil = Math.max(0, actor.recoil - 0.165);
@@ -611,7 +647,7 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
     });
 }
 
-export function battle(start: "menu" | "match", controller?: Controller): Plugin {
+export function battle(start: "menu" | "match" | "client", controller?: Controller): Plugin {
   return {
     name: "frostline",
     requires: ["navigation3d", "perception3d", "physics3d"],
@@ -619,7 +655,8 @@ export function battle(start: "menu" | "match", controller?: Controller): Plugin
       b.component(Round, Soldier, Tactics, Supply, Frag, AcousticFloor)
         .resource(Matches, Tracks, Targets, ShotViews)
         .event(Shot, Eliminated, Collected, Detonated, Footstep);
-      b.system("update", "frostline.battle", (app) => matchStep(app, start, controller));
+      if (start !== "client")
+        b.system("update", "frostline.battle", (app) => matchStep(app, start, controller));
     },
   };
 }

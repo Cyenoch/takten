@@ -117,7 +117,8 @@ export type WorldEvent =
 type Handler = (values: Values, from: number, identity?: EventIdentity) => void;
 
 export class Peer implements Source {
-  readonly inbound: Uint8Array[] = [];
+  readonly inbound: { bytes: Uint8Array; at: number }[] = [];
+  receivedAt = 0;
   inboundBytes = 0;
   clockOffset: number | undefined;
   interval = 50;
@@ -262,6 +263,7 @@ export abstract class WorldSession {
         replicas: this.replicas,
         transport: () => this.transport,
         now: () => this.clock.now(),
+        drain: () => this.drain(),
         drop: (peer, reason) => this.drop(peer, reason),
         spawn: (eid, kind) => this.spawn(eid, kind),
         scan: (now) => {
@@ -468,7 +470,7 @@ export abstract class WorldSession {
         this.drop(peer, "inbound queue exceeds 64 frames or 65536 bytes");
         return;
       }
-      peer.inbound.push(new Uint8Array(bytes));
+      peer.inbound.push({ bytes: new Uint8Array(bytes), at: this.clock.now() });
       peer.inboundBytes += bytes.length;
       return;
     }
@@ -479,7 +481,8 @@ export abstract class WorldSession {
     for (const peer of this.peers) {
       const batch = peer.inbound.splice(0);
       peer.inboundBytes = 0;
-      for (const bytes of batch) {
+      for (const { bytes, at } of batch) {
+        peer.receivedAt = at;
         if (peer.isGone || !this.session) break;
         this.parse(peer, bytes);
       }
@@ -512,7 +515,7 @@ export abstract class WorldSession {
 
   private beforeStep(): void {
     if (this.predicted) {
-      this.drain();
+      if (this.role === "host") this.drain();
       this.prediction?.beforeStep?.();
       for (const listener of this.stepListeners) listener();
       return;
@@ -527,7 +530,9 @@ export abstract class WorldSession {
 
   /** Service a waiting room without advancing simulation or running presentation callbacks. */
   pumpPrediction(): void {
-    if (this.prediction && this.session) this.frame();
+    if (!this.prediction || !this.session) return;
+    this.prediction.beginFrame?.();
+    this.frame();
   }
 
   private expired(peer: Peer, now: number) {
@@ -543,7 +548,7 @@ export abstract class WorldSession {
     const now = this.clock.now();
     this.beforeFrame(now);
     if (this.predicted) {
-      this.drain();
+      if (this.role === "host") this.drain();
       this.prediction?.frame();
       return;
     }

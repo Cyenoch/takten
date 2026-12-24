@@ -8,6 +8,7 @@ import type { NetMessage, ReplicationConfig } from "./replicationPlugin";
 import type { Values } from "./schemaCodec";
 import type { Transport } from "./transport";
 import {
+  WorldMessage,
   controlBytes,
   requireWire,
   type Outcome,
@@ -23,6 +24,7 @@ export interface PredictionContext {
   readonly replicas: Replicas;
   transport(): Transport;
   now(): number;
+  drain(): void;
   scan(now: number): void;
   drop(peer: Peer, reason: string): void;
   dispatch(event: Outcome): void;
@@ -35,6 +37,7 @@ export interface PredictionSession {
   setSeatLife?(seat: number, life: "observing" | "active" | "retired"): boolean;
   retainsReplica?(id: number): boolean;
   beforeStep?(): void;
+  beginFrame?(): void;
   commit?(): void;
   frame(): void;
   outcome?(message: NetMessage, values: Values, to: number, action: ActionIdentity): void;
@@ -46,6 +49,7 @@ export class PredictionLink {
   private received: number;
   private sent: number;
   private probe: number | undefined;
+  private headerTime = 0;
   jitter = 0;
   constructor(
     readonly context: PredictionContext,
@@ -56,8 +60,9 @@ export class PredictionLink {
     this.received = this.sent = context.now();
   }
   header(tick: number): PacketHeader {
+    this.headerTime = this.context.now();
     return {
-      ...this.peer.link.timing(tick, this.context.now()),
+      ...this.peer.link.timing(tick, this.headerTime),
       rate: this.sendingRate,
       ...this.peer.delivery.outgoing(),
     };
@@ -68,6 +73,7 @@ export class PredictionLink {
     if (result === "closed" && !this.peer.isGone)
       this.context.drop(this.peer, "prediction connection closed");
     if (result === "dropped" || result === "closed") return false;
+    if (bytes[0] !== WorldMessage.messages) this.peer.link.sentTiming(this.headerTime);
     this.sent = this.context.now();
     return true;
   }
@@ -85,11 +91,11 @@ export class PredictionLink {
     return this.peer.delivery.validate(h);
   }
   accept(h: PacketHeader) {
-    this.received = this.context.now();
+    this.received = this.peer.receivedAt;
     const { delivery, link } = this.peer;
     delivery.receive(h);
     const old = link.rtt;
-    link.receiveTiming(h, this.received);
+    link.receiveTiming(h, this.received, true);
     if (old !== undefined && link.rtt !== undefined)
       this.jitter += 0.1 * (Math.abs(link.rtt - old) - this.jitter);
   }

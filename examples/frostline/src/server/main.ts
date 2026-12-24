@@ -1,8 +1,32 @@
+import { buildApp } from "@takten/core";
+import { provideScenes, enterScene } from "@takten/scene/runtime";
+import { documents, names } from "@project/documents";
+import { Soldier, relay } from "../state";
+import type { EntityId } from "@takten/ecs";
+import { hostWorld, type WorldHostOptions } from "@takten/net";
 import { createBundledServer, createRoomManager } from "@takten/server";
 import { Config, Effect, Latch, Redacted } from "effect";
+import { host, remotePlayers, world } from "../online";
+import { bindPlayers } from "./players";
 import { relayProjection } from "./projection";
-import { relayRooms } from "./rooms";
+import { headlessPlatform } from "@takten/platform/headless";
+import { relayRooms, warmRelay } from "./rooms";
 
+/** Headless projection for an authenticated room transport. The room owner drives the fixed steps. */
+export const openRoom = Effect.fn("Frostline.openRoom")(function* (
+  seed: number,
+  options: WorldHostOptions,
+) {
+  const builder = host(seed);
+  const app = yield* buildApp(builder).pipe(Effect.provide(headlessPlatform(yield* warmRelay())));
+  const session = hostWorld(app, { ...options, maxPlayers: remotePlayers + 1, maxSpectators: 0 });
+  provideScenes(app, Object.values(documents), { names, resolveAsset: () => 0 });
+  enterScene(app, relay);
+  const slots = new Map<number, EntityId>();
+  app.world.query(Soldier).each((id, actor) => slots.set(actor.slot, id));
+  bindPlayers(app, session, slots);
+  return { app, session, fingerprint: world.fingerprint };
+});
 const program = Effect.gen(function* () {
   const verify = process.argv.includes("--verify");
   const ticketSecret = verify

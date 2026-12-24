@@ -1,5 +1,5 @@
 import { button, defineActions, floatingJoystick, look, swipe, vector } from "@takten/input";
-import { uiKey } from "@takten/ui";
+import { uiKey } from "@takten/ui/key";
 
 function stick(x: number, follow: boolean) {
   return floatingJoystick({

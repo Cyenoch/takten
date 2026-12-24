@@ -143,6 +143,7 @@ export function inputPlugin(
               devices,
               toWorld,
               syncBoundary,
+              app,
             );
             app.onExecutionPhaseChange(() => sampler.discardPending());
             yield* listenScoped(

@@ -19,7 +19,7 @@ import { entrants, Frag, Soldier, fuseTicks, packs, type Shot } from "./state";
 
 type Bullet = ReturnType<typeof Shot.factory>;
 
-function along(x: number, z: number) {
+export function along(x: number, z: number) {
   const half = detAtan2(-x, -z) * 0.5;
   const c = detCos(half) * Math.SQRT1_2;
   const s = detSin(half) * Math.SQRT1_2;

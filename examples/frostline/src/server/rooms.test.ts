@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
+import { documents, names } from "@project/documents";
 import { createTestGame } from "@takten/build/testing";
 import { buildApp, type App } from "@takten/core";
 import { joinWorld, MemoryNetwork } from "@takten/net";
+import { headlessPlatform } from "@takten/platform/headless";
+import { enterScene, provideScenes } from "@takten/scene/runtime";
 import { createInMemoryRoomTransport } from "@takten/server/testing";
 import { Member } from "../royale/match";
 import { command } from "../prediction";
@@ -10,7 +13,7 @@ import { CharacterMotor3D, Physics3D } from "@takten/physics3d";
 import { createRoomManager } from "@takten/server";
 import { Effect, Redacted } from "effect";
 import { TestClock } from "effect/testing";
-import { relayEntity, Soldier } from "../state";
+import { relay, relayEntity, Soldier } from "../state";
 import { relayProjection } from "./projection";
 
 async function offline(seed: number, steps: number) {
@@ -120,7 +123,12 @@ test("ready relay seats use their placed soldiers and one motor writer until gra
         const ticket = yield* manager.issueJoinTicket({ playerId, roomId });
         const admitted = manager.acceptWsUpgrade(roomId, ticket.token);
         if (!admitted.ok) throw admitted.error;
-        const local = yield* buildApp(client(room.seed));
+        const local = yield* buildApp(client(room.seed)).pipe(
+          Effect.provide(headlessPlatform(options.headless)),
+        );
+        provideScenes(local, Object.values(documents), { names, resolveAsset: () => 0 });
+        enterScene(local, relay);
+        local.step();
         const session = joinWorld(local, {
           transport: transport.prepareClient(admitted.auth).client,
           clock: room.platform.clock,
@@ -162,12 +170,14 @@ test("ready relay seats use their placed soldiers and one motor writer until gra
       expect(origin).toBeGreaterThan(app.stepIndex);
       expect(two.view.submit(move, app.stepIndex)).toMatchObject({ controlGen: 1, inputSeq: 1 });
       pump();
-      yield* TestClock.adjust("17 millis");
-      expect(app.world.getField(second, Soldier, "rifle")).toBe(ammo);
+      while (app.stepIndex < origin - 1) {
+        yield* TestClock.adjust("17 millis");
+        expect(app.world.getField(second, Soldier, "rifle")).toBe(ammo);
+      }
       yield* TestClock.adjust("17 millis");
       expect(app.stepIndex).toBe(origin);
       expect(app.world.getField(second, Soldier, "rifle")).toBe(ammo - 1);
-      expect(app.world.get(second, CharacterMotor3D)).toMatchObject({ desiredX: 6, owner: 4 });
+      expect(app.world.get(second, CharacterMotor3D)).toMatchObject({ desiredX: 4.65, owner: 4 });
       two.session.close();
       pump();
       yield* TestClock.adjust("17 millis");

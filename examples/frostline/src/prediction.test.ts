@@ -12,7 +12,7 @@ import {
   readSnapshot,
   snapshotBytes,
 } from "@takten/net/testing";
-import { advance, command, checkpoint, components, Pose, spatialWorld } from "./prediction";
+import { transition, command, checkpoint, components, Pose, spatialWorld } from "./prediction";
 
 function hex(s: string) {
   return new Uint8Array(Buffer.from(s.replaceAll(/\s/g, ""), "hex"));
@@ -80,12 +80,11 @@ test("reference command, canonical overlap sizes and application traffic", () =>
     bytes[offset] = bad;
     expect(() => readInput(new ByteReader(bytes.subarray(28)), command)).toThrow();
   }
-  const diagonal = advance(
-    checkpoint.substitute(),
-    { ...group[0]!.frame, command: { ...value, moveZ: 127 } },
-    1 / 60,
-  );
-  expect(diagonal.x * diagonal.x + diagonal.z * diagonal.z).toBeCloseTo(0.01, 8);
+  const diagonal = transition(checkpoint.substitute(), {
+    ...group[0]!.frame,
+    command: { ...value, moveZ: 127 },
+  });
+  expect(diagonal.x * diagonal.x + diagonal.z * diagonal.z).toBeCloseTo(36, 8);
 });
 
 test("a real component delta reproduces the 189-byte reference, including the signed coordinate and duration", () => {
@@ -157,4 +156,35 @@ test("a real component delta reproduces the 189-byte reference, including the si
   expect(() => components[0]!.codec.encode({ ...first.slots[0]!.values, x: -328 }, "pose")).toThrow(
     "x",
   );
+});
+
+test("automatic shots and a delayed grenade keep their own originating input through replay", () => {
+  let state = checkpoint.substitute();
+  state.stock = [30, 6, 8, 2, 1, 1];
+  const heard: string[] = [];
+  const run = (seq: number, buttons: number, equip = 0) => {
+    const frame = commandRecord(
+      command,
+      { ...command.substitute(), buttons, equip },
+      5,
+      seq,
+      9,
+    ).frame;
+    state = transition(state, frame, (cue, origin) => heard.push(cue + "/" + origin)).next;
+  };
+  for (let i = 1; i <= 13; i++) run(i, i === 1 ? 3 : 1);
+  expect(heard).toEqual(["fire/1", "fire/7", "fire/13"]);
+  expect(state.stock[0]).toBe(27);
+  run(14, 0, 4);
+  run(15, 64);
+  expect(state.activeThrowSeq).toBe(15);
+  for (let i = 16; i <= 31; i++) run(i, 0);
+  expect(heard.slice(3)).toEqual(["throw/15", "launch/15"]);
+  expect(state.stock[3]).toBe(1);
+  for (let i = 32; i <= 65; i++) run(i, 1);
+  expect(state.weapon).toBe(1);
+  expect(heard).toHaveLength(5);
+  run(66, 0);
+  run(67, 3);
+  expect(heard.at(-1)).toBe("fire/67");
 });

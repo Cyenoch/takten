@@ -209,7 +209,9 @@ export class PredictionHost<C, S> implements PredictionSession {
           s.phase = { kind: this.lives.get(s.seat) === "retired" ? "retired" : "ended" };
           return;
         }
-        const firstTick = this.tick + 2;
+        const roundTrip = Math.ceil(((peer.link.rtt ?? 0) * this.ctx.profile.stepRate) / 1000);
+        // Leave room for one 30 Hz display cycle between start receipt and production.
+        const firstTick = this.tick + (roundTrip ? roundTrip + 3 : 2);
         s.phase = { kind: "playing", firstTick };
         s.link.control(this.tick, s.gen, { op: "start", firstTick });
         this.due = true;

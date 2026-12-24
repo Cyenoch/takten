@@ -9,6 +9,7 @@ import {
   type Viewport,
 } from "@takten/platform";
 
+import { uiKey } from "./key";
 import { PAD_DIRECTIONS } from "./focus";
 import type { Ui } from "./ui";
 
@@ -16,16 +17,6 @@ type KeyDown = Extract<RawInputEvent, { readonly code: string }>;
 
 /** Like a stick they count as soon as the menu is gone. */
 const CROSS = new Set(PAD_DIRECTIONS.map(([button]) => button));
-
-const VIRTUAL_PREFIX = "Ui:";
-
-/**
- * The control that on-screen buttons press: bind it next to the physical ones, then `action="jump"` on a
- * `Button` drives the same action.
- *
- *     jump: button({ keys: ["Space", uiKey("jump")], gamepadButtons: [0] })
- */
-export const uiKey = (action: string): string => VIRTUAL_PREFIX + action;
 
 /**
  * The devices as the game may see them: without what the interface used, plus what its buttons press.

@@ -9,6 +9,8 @@ import type {
 import { Context } from "effect";
 
 import type { ActionDefs, Actions } from "./actions";
+import { readInputBlock, type InputReader } from "./reader";
+import { holdInput } from "./hold";
 import type { Bindings } from "./bindings";
 import { bindingDevice, isKeyboardZoneKey, toBinding, type DeviceId } from "./controls";
 import type { JoystickState } from "./joystick";
@@ -43,6 +45,15 @@ export type VirtualControl =
 
 /** The players' devices as they are right now. For presentation and menus only; systems use `readInput`. */
 export interface LiveInput {
+  /** Borrowed until the next preview of this seat. Reads routed input after polling. */
+  preview<D extends ActionDefs, C extends string>(
+    actions: Actions<D, C>,
+    player: number,
+  ): Omit<InputReader<D, C>, "consume" | "buffered" | "combo">;
+  /** Changes when an input source is cancelled, reassigned or detached. */
+  cancellationGeneration(player: number): number;
+  /** A network stepper can reserve older steps for the last available intent. */
+  deferUntil(step: number): void;
   /** Current state of a virtual stick, for drawing it. */
   joystick(def: JoystickDef, player?: number): JoystickState;
   virtualButton(def: VirtualButtonDef, player?: number): VirtualButtonState;
@@ -114,10 +125,14 @@ function firstDevices({ defaults }: Actions, player: number): readonly DeviceId[
 export class Sampler implements LiveInput {
   readonly virtualControls: readonly VirtualControl[];
   private readonly players: readonly PlayerInput[];
+  private eligible = 0;
+  private readonly cancelled: Uint32Array;
+  private readonly previews;
   private readonly active: (ActiveDevice | undefined)[];
   private readonly listeners = new Set<(player: number, device: ActiveDevice) => void>();
   private readonly watchers = new Set<(event: RawInputEvent) => void>();
   private readonly pressedPads = new Set<number>();
+  private readonly detached = new Set<number>();
   private connectedPads: readonly GamepadSnapshot[] = [];
   /** Where the mouse is, and how far that is from where it last counted as used. */
   private readonly mouse = { x: NaN, y: NaN, fromX: 0, fromY: 0 };
@@ -132,10 +147,20 @@ export class Sampler implements LiveInput {
     private readonly devices: PlatformInput,
     toWorld: ToWorld,
     readonly syncBoundary: () => void,
+    private readonly app: App,
   ) {
     this.players = Array.from({ length: actions.players }, (_, i) => {
       const own = actions.players === 1 ? "all" : firstDevices(actions, i);
       return new PlayerInput(actions, platform, own, i, toWorld);
+    });
+    this.cancelled = new Uint32Array(actions.players);
+    this.previews = this.players.map((_, index) => {
+      const bytes = new Uint8Array(actions.layout.stride);
+      const start = index * bytes.length;
+      const previous = app.world
+        .readRawResource(actions.resource)
+        .subarray(start, start + bytes.length);
+      return { bytes, previous, reader: readInputBlock(actions, bytes) };
     });
     this.active = this.players.map(() => undefined);
     this.virtualControls = Object.entries(actions.defs).flatMap(
@@ -195,6 +220,7 @@ export class Sampler implements LiveInput {
   assignDevices(player: number, devices: readonly DeviceId[] | "all"): void {
     const owner = this.player(player);
     owner.assign(devices);
+    this.cancelled[player]!++;
     const last = this.active[player];
     const kept =
       last?.kind === "gamepad"
@@ -266,7 +292,10 @@ export class Sampler implements LiveInput {
         return;
       }
       case "blur":
-        for (const player of this.players) player.blur();
+        for (let i = 0; i < this.players.length; i++) {
+          this.cancelled[i]!++;
+          this.players[i]!.blur();
+        }
         return;
       case "wheel":
         for (const player of this.players) if (player.has("mouse")) player.handleWheel(e.dx, e.dy);
@@ -283,7 +312,12 @@ export class Sampler implements LiveInput {
       case "pointercancel": {
         this.lastRoutedPointer = e;
         const device = e.pointerType === "touch" ? "touch" : "mouse";
-        for (const player of this.players) if (player.has(device)) player.handlePointer(e);
+        for (let i = 0; i < this.players.length; i++) {
+          const player = this.players[i]!;
+          if (!player.has(device)) continue;
+          if (e.type === "pointercancel") this.cancelled[i]!++;
+          player.handlePointer(e);
+        }
       }
     }
   }
@@ -358,13 +392,19 @@ export class Sampler implements LiveInput {
       }
       if (stillConnected) continue;
       this.pressedPads.delete(before.index);
+      this.detached.add(before.index);
       for (let i = 0; i < this.active.length; i++) {
+        if (this.players[i]!.has(`pad:${before.index}`)) this.cancelled[i]!++;
         const device = this.active[i];
         if (device?.kind === "gamepad" && device.index === before.index) this.active[i] = undefined;
       }
     }
     this.connectedPads = connected;
     for (const pad of connected) {
+      if (this.detached.delete(pad.index)) {
+        for (let i = 0; i < this.players.length; i++)
+          if (this.players[i]!.has(`pad:${pad.index}`)) this.cancelled[i]!++;
+      }
       const used = pad.buttons.some((b) => b.pressed) || pad.axes.some((v) => Math.abs(v) > 0.5);
       if (used && !this.pressedPads.has(pad.index)) {
         const { index } = pad;
@@ -378,8 +418,33 @@ export class Sampler implements LiveInput {
     }
   }
 
+  preview<D extends ActionDefs, C extends string>(actions: Actions<D, C>, player: number) {
+    if (actions !== this.actions)
+      throw new Error("[input] preview requires the registered actions");
+    this.syncBoundary();
+    const seat = this.player(player);
+    const { bytes, previous, reader } = this.previews[player]!;
+    bytes.set(previous);
+    if (this.app.executionPhase === "playing" && this.app.stepHookEnabled("input.sample"))
+      seat.sample(bytes, this.app.stepIndex, false);
+    return reader;
+  }
+
+  cancellationGeneration(player: number) {
+    this.player(player);
+    return this.cancelled[player]!;
+  }
+
+  deferUntil(step: number) {
+    this.eligible = step;
+  }
+
   /** Writes the input of step `step` of every player. */
   sample(bytes: Uint8Array, step: number): void {
+    if (step < this.eligible) {
+      holdInput(this.actions, bytes, bytes);
+      return;
+    }
     this.poll();
     const { stride } = this.actions.layout;
     this.players.forEach((player, i) =>

@@ -39,6 +39,37 @@ export class Link {
   private readonly messages: RateLimit;
   private lastSentAt: number | undefined;
   private lastReceivedAt = 0;
+  private echoes?: Float64Array;
+  measurement?: { rtt: number; offset: number };
+  private nextEcho = 0;
+  private matched = -Infinity;
+
+  /** Only accepted predicted packets participate in the four-timestamp estimator. */
+  sentTiming(now: number) {
+    this.echoes ??= new Float64Array(64).fill(NaN);
+    this.echoes[this.nextEcho++ & 63] = Math.floor(now);
+  }
+  resetTiming() {
+    this.echoes?.fill(NaN);
+    this.measurement = undefined;
+    this.matched = -Infinity;
+    this.lastSentAt = this.rtt = undefined;
+  }
+  matchTiming(timing: Timing, received: number) {
+    if (!this.echoes || timing.echoAge >= 0xffff) return;
+    const c3 = Math.floor(received);
+    const elapsed = (c3 - timing.echo) | 0;
+    const c0 = c3 - elapsed;
+    if (elapsed < timing.echoAge || elapsed >= 60000 || c0 <= this.matched) return;
+    const index = this.echoes.indexOf(c0);
+    if (index < 0 || this.echoes.indexOf(c0, index + 1) >= 0) return;
+    const fromClient = (timing.sentAt - timing.echoAge - c0) | 0;
+    const toClient = (timing.sentAt - c3) | 0;
+    const rtt = elapsed - timing.echoAge;
+    if (fromClient - toClient !== rtt || toClient === -0x80000000) return;
+    this.matched = c0;
+    return { rtt, offset: (fromClient + toClient) / 2 };
+  }
 
   constructor(seats: number, messagesPerSecond: number, now: number) {
     this.acked = Array.from({ length: seats }, () => 0);
@@ -78,11 +109,15 @@ export class Link {
   }
 
   /** Returns false for a message that a newer one has overtaken. */
-  receiveTiming(timing: Timing, now: number): boolean {
+  receiveTiming(timing: Timing, now: number, matchedOnly = false): boolean {
+    this.measurement = undefined;
     if (this.lastSentAt !== undefined && ((timing.sentAt - this.lastSentAt) | 0) < 0) return false;
     this.lastSentAt = timing.sentAt;
     this.lastReceivedAt = now;
-    const sample = ((now & CLOCK_MASK) - timing.echo - timing.echoAge) | 0;
+    this.measurement = matchedOnly ? this.matchTiming(timing, now) : undefined;
+    const sample = matchedOnly
+      ? (this.measurement?.rtt ?? -1)
+      : ((now & CLOCK_MASK) - timing.echo - timing.echoAge) | 0;
     if (timing.echoAge < 0xffff && sample >= 0 && sample < 60_000) {
       this.rtt = this.rtt === undefined ? sample : this.rtt + (sample - this.rtt) * SMOOTHING;
     }

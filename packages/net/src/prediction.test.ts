@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { button, defineActions, inputPlugin, LiveInput, readInput } from "@takten/input";
+import { headlessRender, Render } from "@takten/render";
+import { headlessForTests } from "@takten/platform/testing";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import {
@@ -37,6 +40,7 @@ import {
   netPlugin,
   type EventIdentity,
   type SeatInput,
+  type InputFrame,
   type Transport,
 } from "./index";
 import { ByteReader, ByteWriter } from "./bytes";
@@ -50,6 +54,7 @@ import {
 } from "./predictionWire";
 import { writeHello } from "./protocol";
 import { Link } from "./link";
+import { PredictionHistory } from "./predictionHistory";
 import { Delivery } from "./delivery";
 
 const Mode = enumField(["low", "high"]);
@@ -1128,8 +1133,15 @@ test("equal input acknowledgment publishes changed private state and late result
   r.end();
   r.pump(2);
   const ack = r.one.view.checkpoint()?.ackInputSeq;
+  const corrections: number[] = [];
+  r.one.view.onCorrection((_, state) => corrections.push(state.private));
+  r.a.state.private = 18;
+  r.hostApp.frame(2 / 60);
   r.a.state.private = 2;
-  r.pump(2);
+  r.hostApp.frame(2 / 60);
+  r.net.advance(0);
+  r.one.app.frame(0);
+  expect(corrections).toEqual([2]);
   expect(r.one.view.checkpoint()).toMatchObject({
     ackInputSeq: ack,
     correction: "death",
@@ -1208,4 +1220,357 @@ test("a frozen quota stops after one committed step and a changed outcome tail n
   r.one.app.frame(0);
   expect(r.one.events).toEqual([]);
   expect(r.one.session.status).toBe("lost");
+});
+
+test("overlapping checkpoints replay the latest suffix once before sampling, keeping every outcome", () => {
+  const r = room();
+  r.load();
+  const { one } = r;
+  const cues: string[] = [];
+  one.view.onCue((c) => cues.push(c));
+  for (let i = 0; i < 6; i++) one.view.submit(intent, 0);
+  r.net.advance(0);
+  r.a.state.private = 41;
+  r.hostApp.frame(2 / 60);
+  r.a.state.private = 52;
+  r.hostApp.frame(2 / 60);
+  r.net.advance(0);
+  const before = one.sent.length;
+  const corrections = one.view.stats().corrections;
+  one.app.frame(0);
+  expect(one.view.state()).toEqual({ value: 12, private: 52 });
+  expect(one.view.stats()).toMatchObject({ replayedSteps: 3, corrections: corrections + 1 });
+  expect(one.events.map((e) => e.eventSeq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  expect(cues).toHaveLength(6);
+  expect(one.sent).toHaveLength(before);
+});
+
+test("a pending suffix stages eight records per frame without exposing partial state or duplicating effects", () => {
+  for (const count of [12, 16, 17, 32, 33]) {
+    const r = room(0, definePredictedWorld({ ...options, snapshotRate: 60 }));
+    r.load();
+    const { one } = r;
+    let cues = 0;
+    one.view.onCue(() => cues++);
+    // Queue an earlier authoritative delta before new input leaves this client.
+    r.a.state.private = 99;
+    r.hostApp.frame(1 / 60);
+    r.net.advance(0);
+    for (let i = 0; i < Math.min(count, 32); i++) one.view.submit(intent, 1);
+    if (count === 33) {
+      expect(() => one.view.submit(intent, 1)).toThrow("overrun");
+      expect(one.view.firstTick).toBeUndefined();
+      expect(one.view.stats().recoveryCause).toBe("overrun");
+      continue;
+    }
+    one.app.frame(0);
+    let total = count;
+    if (count > 16) {
+      expect(one.view.state()).toEqual({ value: count * 2, private: 10 });
+      expect(one.view.stats().replayedSteps).toBe(8);
+      if (count === 17) {
+        one.view.submit(intent, 2);
+        expect(one.view.state()).toEqual({ value: 34, private: 10 });
+        total++;
+      }
+      for (let frame = 0; frame < 3 && one.view.stats().replayRemaining; frame++) {
+        one.app.frame(0);
+        expect(one.view.stats().replayedSteps).toBeLessThanOrEqual(8);
+      }
+    } else expect(one.view.stats().replayedSteps).toBe(count);
+    expect(one.view.state()).toEqual({ value: total * 2, private: 99 });
+    expect(cues).toBe(total);
+    expect(one.sent.filter((packet) => packet[0] === 5)).toHaveLength(total);
+  }
+});
+
+test("a zero-step preview retains the successful view, emits once and resolves only the originating action", () => {
+  const r = room();
+  r.load();
+  const { view, session, sent } = r.one;
+  const heard: string[] = [],
+    resolved: string[] = [];
+  view.onCue((c) => heard.push(c));
+  view.onResult((cue, status) => resolved.push(cue + "/" + status));
+  session.onMessage(Result, (_, __, id) => view.resolveCue(id, "pulse", "accepted"));
+  view.presented(83.5);
+  const before = sent.length;
+  expect(view.preview(intent)?.value).toBe(2);
+  expect(view.preview(intent)?.value).toBe(2);
+  expect(view.state()?.value).toBe(0);
+  expect(sent).toHaveLength(before);
+  view.presented(90);
+  const first = view.submit(intent);
+  expect(first).toMatchObject({ viewTick: 83, viewFraction: 128, inputSeq: 1 });
+  r.pump(2);
+  expect(heard).toEqual(["pulse"]);
+  expect(resolved).toEqual(["pulse/accepted"]);
+  view.preview(intent);
+  view.cancelPreview();
+  expect(resolved.at(-1)).toBe("pulse/cancelled");
+  expect(view.submit(intent).viewTick).toBe(90);
+  expect(heard).toHaveLength(3);
+  r.pump(2);
+  expect(resolved.at(-1)).toBe("pulse/accepted");
+});
+
+test("remote motion interpolates a bracket and caps extrapolation to 100 ms after confirmed motion", () => {
+  const r = room();
+  r.load();
+  r.hostApp.world.setField(r.b.eid, Marker, "x", 0.87);
+  r.one.view.submit(intent, 0);
+  r.pump(2);
+  expect(r.one.view.sampleRemote(2, 1)?.center.x).toBeCloseTo(-0.13);
+  expect(r.one.view.sampleRemote(2, 5)?.center.x).toBeCloseTo(0.92);
+  expect(r.one.view.sampleRemote(2, 100)?.center.x).toBeCloseTo(0.97);
+  expect(r.one.view.sampleRemote(1, 2)).toBeUndefined();
+  r.host.jump(r.b.eid);
+  r.pump(2);
+  expect(r.one.view.sampleRemote(2, 3)).toBeUndefined();
+  expect(r.one.view.sampleRemote(2, 9)?.center.x).toBeCloseTo(0.87);
+});
+
+test("a history hole or three rebases without progress cancels the staged suffix", () => {
+  const history = new PredictionHistory(options.model(), 1 / 60);
+  history.reset({ value: 0, private: 10 });
+  const silent = () => {};
+  expect(history.predict(commandRecord(layout, intent, 1, 2, 0), silent)).toBe("gap");
+  for (let seq = 1; seq <= 24; seq++)
+    history.predict(commandRecord(layout, intent, 1, seq, 0), silent);
+  const checkpoint = {
+    controlGen: 1,
+    ackInputSeq: 0,
+    actorId: 1,
+    queuedTicks: 0,
+    skippedMask: 0,
+    correction: "normal",
+    eventWatermark: 0,
+  } as const;
+  for (let tick = 1; tick <= 4; tick++) {
+    expect(history.reconcile({ ...checkpoint, tick, state: { value: 100, private: tick } })).toBe(
+      tick === 4 ? "stalled" : undefined,
+    );
+    expect(history.state?.value).toBe(48);
+    expect(history.replayed).toBe(8);
+  }
+});
+
+test("unresolved actions expire under pressure and silence, independently of the event watermark", () => {
+  const r = room();
+  r.load();
+  const expired: number[] = [];
+  const { view } = r.one;
+  view.onResult((_, status, frame) => {
+    if (status === "expired") expired.push(frame.inputSeq);
+  });
+  for (let i = 0; i < 130; i++) {
+    view.submit(intent, 0);
+    view.submit(intent, 0);
+    r.pump(2);
+  }
+  expect(expired).toEqual([1, 2, 3, 4]);
+  r.net.advance(3000);
+  r.one.app.frame(0);
+  expect(expired).toHaveLength(260);
+  expect(r.one.events.at(-1)?.eventSeq).toBe(259 * 3);
+});
+
+test("cancelling a preview leaves older and reused command numbers eligible for confirmation", () => {
+  const r = room();
+  r.load();
+  const { view, session } = r.one;
+  const resolved: string[] = [];
+  const heard: number[] = [];
+  view.onCue((_, frame) => heard.push(frame.inputSeq));
+  view.onResult((_, status, frame) => resolved.push(status + frame.inputSeq));
+  session.onMessage(Result, (_, __, id) => view.resolveCue(id, "pulse", "accepted"));
+  view.submit({ axis: 0, pulse: false });
+  view.preview(intent);
+  view.cancelPreview();
+  view.submit({ axis: 0, pulse: false });
+  for (const inputSeq of [1, 2])
+    r.host.send(Result, { kind: 1, value: 1 }, 1, { actorId: 1, controlGen: 1, inputSeq });
+  r.pump();
+  expect(resolved).toEqual(["cancelled2", "accepted1", "accepted2"]);
+  expect(heard).toEqual([2, 1, 2]);
+});
+
+test("a substituted action cancels only its own cue and preserves an earlier delayed result", () => {
+  const r = room(0, definePredictedWorld({ ...options, snapshotRate: 60 }));
+  r.load();
+  const { view, session } = r.one;
+  const resolved: string[] = [];
+  view.onResult((_, status, frame) => resolved.push(status + frame.inputSeq));
+  session.onMessage(Result, (_, __, id) => view.resolveCue(id, "pulse", "accepted"));
+  view.submit({ axis: 0, pulse: false });
+  r.pump(2);
+  // The host consumes slot two before the client's second command arrives.
+  r.hostApp.frame(1 / 60);
+  view.submit(intent);
+  r.net.advance(0);
+  r.one.app.frame(0);
+  expect(view.checkpoint()).toMatchObject({ ackInputSeq: 2, skippedMask: 1 });
+  for (const inputSeq of [1, 2])
+    r.host.send(Result, { kind: 1, value: 1 }, 1, { actorId: 1, controlGen: 1, inputSeq });
+  r.pump();
+  expect(resolved).toEqual(["cancelled2", "accepted1"]);
+});
+
+test("a fresh missed cue plays once and an old or rejected result only settles", () => {
+  const r = room();
+  r.load();
+  const { view, session } = r.one;
+  const heard: number[] = [];
+  const resolved: string[] = [];
+  view.onCue((_, frame) => heard.push(frame.inputSeq));
+  view.onResult((_, status, frame) => resolved.push(status + frame.inputSeq));
+  session.onMessage(Result, ({ value }, _, id) => {
+    view.resolveCue(id, "pulse", value ? "accepted" : "rejected");
+    view.resolveCue(id, "pulse", "accepted");
+  });
+  for (let seq = 1; seq <= 3; seq++) {
+    view.submit({ axis: 0, pulse: false }, 0);
+    r.host.send(Result, { kind: 1, value: seq === 2 ? 0 : 1 }, 1, {
+      actorId: 1,
+      controlGen: 1,
+      inputSeq: seq,
+    });
+    if (seq === 3) r.net.advance(200);
+    r.pump();
+  }
+  expect(heard).toEqual([1]);
+  expect(resolved).toEqual(["accepted1", "rejected2", "accepted3"]);
+});
+
+test("the first eligible fixed sample consumes a previewed tap after two older steps", () => {
+  const r = room();
+  const platform = headlessForTests();
+  const actions = defineActions({ tap: button({ keys: ["Space"] }) });
+  const client = buildTestApp(
+    createApp(online)
+      .use(headlessRender({ platform }))
+      .use(inputPlugin(actions, platform.input))
+      .use(profile.plugin),
+  );
+  const session = joinWorld(client, { transport: r.net.join(), clock: { now: () => r.net.now } });
+  const view = profile.bindClient(session);
+  const reader = readInput(client, actions);
+  const frames: InputFrame<Command>[] = [];
+  client.registerStepHook("submit", () => {
+    frames.push(view.submit({ axis: 1, pulse: reader.justPressed("tap") }));
+  });
+  for (let i = 0; i < 10 && !view.firstTick; i++) {
+    r.pump();
+    client.frame(0);
+  }
+  expect(view.firstTick).toBeDefined();
+  const render = client.get(Render);
+  render.onPresented(render.views[0]!, () => view.presented(83.5));
+  client.frame(0);
+  render.resize(0, 0, 1);
+  render.onPresented(render.views[0]!, () => view.presented(83.75));
+  platform.input.emit({ type: "keydown", code: "Space" });
+  platform.input.emit({ type: "keyup", code: "Space" });
+  client.frame(0);
+  const heard: string[] = [];
+  let preview: InputFrame<Command> | undefined;
+  const settled: number[] = [];
+  view.onCue((cue, frame) => {
+    preview = frame;
+    heard.push(cue);
+  });
+  view.onResult((_, status, frame, __, original) => {
+    if (status === "accepted" && original === preview) settled.push(frame.inputSeq);
+  });
+  session.onMessage(Result, (_, __, id) => view.resolveCue(id, "pulse", "accepted"));
+  view.preview({ axis: 1, pulse: client.get(LiveInput).preview(actions, 0).justPressed("tap") });
+  expect(render.lastFramePresents).toBe(0);
+  render.resize(800, 600, 1);
+  render.onPresented(render.views[0]!, () => view.presented(84));
+  client.frame(0);
+  expect(render.lastFramePresents).toBe(1);
+  client.frame(3 / 60);
+  expect(frames.map((f) => f.command.pulse)).toEqual([false, false, true]);
+  expect(frames[2]).toMatchObject({ viewTick: 83, viewFraction: 128 });
+  expect(heard).toEqual(["pulse"]);
+  expect(preview?.inputSeq).toBe(1);
+  r.pump(4);
+  client.frame(0);
+  expect(settled).toEqual([3]);
+  expect(heard).toEqual(["pulse"]);
+  expect(client.frame(5).steps).toBe(0);
+  expect(view.firstTick).toBeUndefined();
+  expect(view.stats().offsetMs).toBeUndefined();
+});
+
+test("a seek and an unacknowledged 33rd step recover outside the simulation", () => {
+  for (const seek of [false, true]) {
+    const r = room();
+    r.load();
+    const { view, app } = r.one;
+    let submitted = 0;
+    app.registerStepHook("sample", () => {
+      if (view.firstTick === undefined) return;
+      view.submit(intent);
+      submitted++;
+    });
+    const frames = seek ? 1 : 32;
+    for (let i = 0; i < frames; i++) app.frame(1 / 60);
+    if (seek) app.notifyTimelineSeek(-1);
+    app.frame(1 / 60);
+    expect(submitted).toBe(frames);
+    expect(view.firstTick).toBeUndefined();
+    if (!seek) expect(view.stats().recoveryCause).toBe("overrun");
+  }
+});
+
+test("two input rates maintain ordered playback across jitter and reliable packet loss", () => {
+  for (const latency of [25, 50]) {
+    const r = room(1);
+    r.net.conditions = { ...r.net.conditions, latency, jitter: 20, loss: 0.01 };
+    const peers = [r.one, r.two];
+    for (const peer of peers)
+      peer.app.registerStepHook("command", () => {
+        if (peer.view.firstTick !== undefined) peer.view.submit({ axis: 1, pulse: false });
+      });
+    const last = [0, 0];
+    const frozen = [0, 0];
+    const visible = [0, 0];
+    const priorGen = [0, 0];
+    let substituted = 0,
+      consumed = 0;
+    for (let frame = 1; frame <= 1440; frame++) {
+      r.net.advance(1000 / 120);
+      if (frame % 2 === 0) {
+        r.hostApp.world.setField(r.b.eid, Marker, "x", frame / 120);
+        r.hostApp.world.setField(r.others[0]!.eid, Marker, "x", frame / 120);
+        r.hostApp.frame(1 / 60);
+      }
+      for (const [i, peer] of peers.entries()) {
+        if (i === 0 && frame % 4) continue;
+        peer.app.frame(i ? 1 / 120 : 1 / 30);
+        if (frame < 240 || !peer.view.firstTick) continue;
+        const gen = peer.view.checkpoint()!.controlGen;
+        const remote = peer.view.sampleRemote(i ? 3 : 2);
+        if (remote && priorGen[i] === gen) {
+          visible[i] = visible[i]! + 1;
+          if (remote.center.x === last[i]) frozen[i] = frozen[i]! + 1;
+        }
+        priorGen[i] = gen;
+        last[i] = remote?.center.x ?? 0;
+      }
+    }
+    for (const entry of r.trace) {
+      if (entry.tick < 120 || entry.input.kind === "inactive") continue;
+      consumed++;
+      if (entry.input.kind === "substitute") substituted++;
+    }
+    expect(consumed).toBeGreaterThan(1000);
+    expect(substituted / consumed).toBeLessThan(0.05);
+    for (const [i, peer] of peers.entries()) {
+      expect(peer.session.status).toBe("playing");
+      expect(visible[i]).toBeGreaterThan(i ? 1000 : 250);
+      expect(frozen[i]! / visible[i]!).toBeLessThan(0.03);
+    }
+  }
 });

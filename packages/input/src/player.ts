@@ -505,15 +505,15 @@ export class PlayerInput {
   }
 
   /** Writes the input of step `step` into the player's block, which still holds the previous step's input. */
-  sample(block: Uint8Array, step: number): void {
-    this.lastStep = step;
+  sample(block: Uint8Array, step: number, consume = true): void {
+    if (consume) this.lastStep = step;
 
     const { bitBytes } = this.actions.layout;
     const { wasHeld, plan } = this;
     wasHeld.set(block.subarray(OFFSET.bits, OFFSET.bits + bitBytes));
     block.fill(0);
     if (this.platform.isEnabled?.() === false) {
-      this.discardPending();
+      if (consume) this.discardPending();
       return;
     }
     const view = viewOf(block);
@@ -573,7 +573,7 @@ export class PlayerInput {
 
     const g = this.gesture;
     for (const { offset, bit, def, recognizer } of plan.gestures) {
-      recognizer.sample(g);
+      recognizer.sample(g, consume);
       this.writeBit(block, bit, g.held, g.began, g.ended);
       view.setInt32(offset, Math.round(g.x * PIXEL_SCALE), true);
       view.setInt32(offset + 4, Math.round(g.y * PIXEL_SCALE), true);
@@ -594,6 +594,7 @@ export class PlayerInput {
       const y = Math.trunc(pending.y * fit * PIXEL_SCALE);
       view.setInt32(offset, x, true);
       view.setInt32(offset + 4, y, true);
+      if (!consume) continue;
       // The rest of a fast flick, and what was rounded off, counts for the next step: at most one step's worth.
       pending.x -= x / PIXEL_SCALE;
       pending.y -= y / PIXEL_SCALE;
@@ -601,6 +602,7 @@ export class PlayerInput {
       pending.x *= left;
       pending.y *= left;
     }
+    if (!consume) return;
     this.lastTapped = this.tapped;
     this.tapped = [];
     // Gestures have cleared theirs, and keep what spans steps: the first tap of a double tap.

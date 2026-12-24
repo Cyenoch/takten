@@ -37,6 +37,9 @@ import { speakers } from "./speakers";
 import { Cover3D, OperatorAim } from "./models";
 import { operatorControls } from "./operators";
 import { subpackages } from "@project/subpackages";
+import { roomClient, type RelayClient } from "./roomClient";
+import { world as predicted } from "./online";
+import type { WorldJoinOptions } from "@takten/net";
 
 export { client, world as predictedWorld } from "./online";
 export const inputs = [controls.resource, ShotViews];
@@ -45,6 +48,7 @@ export const startupSubpackages = ["valley", "models", "audio"];
 export const configure = Effect.fn("Frostline.configure")(function* (
   options: AppOptions,
   start: GameStart,
+  room?: { options: WorldJoinOptions; ready?: (view: RelayClient) => void },
 ) {
   const platform = yield* Platform;
   const headless = platform.name === "headless";
@@ -66,6 +70,7 @@ export const configure = Effect.fn("Frostline.configure")(function* (
     deterministic: true,
     rollback: true,
     ...options,
+    ...(room && { deterministic: false, rollback: false, stepRate: predicted.profile.stepRate }),
   })
     .use(scenesPlugin)
     .use(transformPlugin)
@@ -86,7 +91,7 @@ export const configure = Effect.fn("Frostline.configure")(function* (
         obstruction: { spatial: Physics3D },
       }),
     )
-    .use(battle("menu"))
+    .use(battle(room ? "client" : "menu"))
     .use(graphics3D({ storage: "presentation" }))
     .presentationComponent(Cover3D, OperatorAim)
     .use(visualEffectsPlugin({ platform, spatial: spatialEffects }))
@@ -108,6 +113,8 @@ export const configure = Effect.fn("Frostline.configure")(function* (
     .use(ui)
     .use(inputPlugin(controls, ui.input));
   if (!headless) builder.use(pixiText()).use(pixiUi());
+  if (room)
+    return builder.use(predicted.plugin).use(roomClient(platform, room.options, room.ready));
   let scene: ReturnType<typeof subpackages.models.stage> | undefined;
   let concussion: MixerSnapshot | undefined;
   let concussionLeft = 0;
@@ -191,3 +198,8 @@ export const configure = Effect.fn("Frostline.configure")(function* (
   );
   return builder;
 });
+
+/** Use with the authenticated transport returned by the room admission flow. */
+export function configureRoom(options: WorldJoinOptions, ready?: (view: RelayClient) => void) {
+  return (app: AppOptions, start: GameStart) => configure(app, start, { options, ready });
+}

@@ -49,7 +49,7 @@ export function squad(app: App, controlled?: (id: EntityId) => boolean) {
     const hasFrags = !frags.isEmpty();
     const stepsPerSecond = 1 / dt;
     bots.each((id, mind, bot, at, eyes, agent) => {
-      if (controlled?.(id)) return;
+      if (controlled?.(id) || !bot.health) return;
       if (round.elapsed === 1) {
         const gun = archetypeGun(bot.slot);
         bot.weapon = gun;

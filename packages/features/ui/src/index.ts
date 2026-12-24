@@ -127,7 +127,7 @@ export {
   type Signal,
   type Store,
 } from "@takten/signals";
-export { uiKey } from "./router";
+export { uiKey } from "./key";
 export { animate, type AnimatedKey, type AnimateOptions, type AnimateTo } from "./motion/animate";
 export {
   animated,

@@ -1,3 +1,4 @@
+export { SmoothCorrection3D } from "./smoothing3d";
 export type { AuthorityInputs, ResolvedInput } from "./authorityInput";
 export {
   definePredictedWorld,
@@ -8,6 +9,7 @@ export {
   type PredictionStats,
   type HostProjection,
   type ClientPrediction,
+  type CueResult,
   type ActionIdentity,
   type EventIdentity,
   type SeatInput,

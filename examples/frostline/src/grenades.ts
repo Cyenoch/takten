@@ -35,7 +35,12 @@ const flyFilter = { layers: 1, exclude: NULL_ENTITY as EntityId };
 const blastDir = { x: 0, y: 0, z: 0 };
 const blastEpicenter = { x: 0, y: 0, z: 0 };
 
-function release(physics: Physics3DApi, at: Vec3, hero: Fighter, gravityY: number) {
+export function release(
+  physics: Physics3DApi,
+  at: Vec3,
+  hero: Pick<Fighter, "aimX" | "aimZ" | "throwRange">,
+  gravityY: number,
+) {
   releaseAim.x = hero.aimX;
   releaseAim.y = 0;
   releaseAim.z = hero.aimZ;
@@ -52,7 +57,7 @@ function release(physics: Physics3DApi, at: Vec3, hero: Fighter, gravityY: numbe
 }
 
 // Only static cover influences the arc, so the UI can replay the exact same fixed steps.
-function fly(
+export function fly(
   physics: Physics3DApi,
   at: Vec3,
   v: Velocity,
@@ -114,7 +119,7 @@ export function grenades(
   const physics = app.get(Physics3D);
   const fragments = world.query(Frag, Transform3D);
   const targets = world.query(Read(Soldier), Read(Transform3D));
-  function launch(owner: EntityId, at: Vec3, hero: Fighter) {
+  function launch(owner: EntityId, at: Vec3, hero: Fighter, consume = true) {
     if (physics.stepIndex === undefined) return;
     const id = world.spawn();
     markSceneOwned(world, id);
@@ -122,7 +127,8 @@ export function grenades(
     const { origin, velocity } = release(physics, at, hero, gravityY);
     addTransform3D(world, id, origin);
     world.add(id, Frag, { owner, ...velocity });
-    hero.grenade--;
+    if (consume) hero.grenade--;
+    return id;
   }
 
   function explode(id: EntityId, at: Vec3, source: EntityId, round: Match, dealDamage: boolean) {
