@@ -1,6 +1,6 @@
 id,stack,duration,health,shield,model
-cell,4,150,none,add25,medic.voxel
-battery,2,270,none,fill,medic.voxel
-syringe,4,240,add25,none,medic.voxel
-medkit,2,420,fill,none,medic.voxel
-phoenix,1,540,fill,fill,medic.voxel
+cell,4,150,none,add25,cell.voxel
+battery,2,270,none,fill,battery.voxel
+syringe,4,240,add25,none,syringe.voxel
+medkit,2,420,fill,none,medkit.voxel
+phoenix,1,540,fill,fill,phoenix.voxel

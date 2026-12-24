@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "model": "kite.voxel",
+  "rig": {
+    "kind": "parts",
+    "joints": {
+      "body": { "pivot": [5, 10, 112] },
+      "action": { "parent": "body", "pivot": [5, 10, 112] }
+    },
+    "bindings": {
+      "grip": "body",
+      "receiver": "body",
+      "barrel": "body",
+      "forearm": "body",
+      "action": "action"
+    }
+  },
+  "clips": {
+    "Cycle": {
+      "name": "Cycle",
+      "scene": "Model",
+      "duration": 0.26667,
+      "tracks": [
+        {
+          "target": "action",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            { "time": 0.0, "value": [0, 0, 0] },
+            { "time": 0.12, "value": [0, 0, 0.04] },
+            { "time": 0.26667, "value": [0, 0, 0] }
+          ]
+        }
+      ]
+    }
+  },
+  "sockets": {
+    "grip": { "target": "body", "translation": [0.0, 0.0, 0.0] },
+    "muzzle": { "target": "body", "translation": [0.0, 0.15, -1.12] },
+    "magazine": { "target": "body", "translation": [0.0, 0.06, -0.16] },
+    "optic": { "target": "body", "translation": [0.0, 0.23, -0.14] },
+    "eject": { "target": "body", "translation": [0.06, 0.16, -0.17] },
+    "light-mag": { "target": "body", "translation": [0.0, 0.06, -0.16] },
+    "stabilizer": { "target": "body", "translation": [0.0, 0.15, -1.12] },
+    "stock": { "target": "body", "translation": [0.0, 0.14, 0.13] },
+    "optic-1x": { "target": "body", "translation": [0.0, 0.23, -0.14] },
+    "optic-2x": { "target": "body", "translation": [0.0, 0.23, -0.14] },
+    "optic-3x": { "target": "body", "translation": [0.0, 0.23, -0.14] },
+    "optic-4x-8x": { "target": "body", "translation": [0.0, 0.23, -0.14] }
+  }
+}

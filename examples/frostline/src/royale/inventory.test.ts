@@ -635,7 +635,9 @@ test("CSV diagnostics reject inverted zoom and mismatched optic tier", async () 
   const csv = await Bun.file(import.meta.dir + "/../../tables/attachments.csv").text();
   const parse = (text: string) =>
     parseTableCsvToData(db.tables.attachments, text, "attachments.csv");
-  expect(() => parse(csv.replace(",4,8,insert", ",8,4,insert"))).toThrow(/minZoom/);
+  expect(() => parse(csv.replace(",4,8,optic-4x-8x.voxel", ",8,4,optic-4x-8x.voxel"))).toThrow(
+    /minZoom/,
+  );
   expect(() => parse(csv.replace("optic-2x,optic-2x,2", "optic-2x,optic-2x,3"))).toThrow(/level/);
 });
 

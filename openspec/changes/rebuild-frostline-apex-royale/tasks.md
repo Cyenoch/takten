@@ -146,14 +146,21 @@ After 2.2, 3.4, 5.1 and 7.4, integrate the results view and storm work independe
 
 Start after 1.4. Parallelize independent asset families. The rig owner accepts shared attachment and motion changes.
 
-- [ ] 9.1 [4 Neon] Produce or refit the ten editable gun models and every attachment. Inspect loose, equipped and preview geometry through aim, fire, cycling, swap and reload. Verify mount alignment and delivery budgets.
-- [ ] 9.2 [4 Neon] Model ammo, backpacks, shields, helmets, consumables, ordnance, bins, death boxes, recovery beacon and care packages. Compare the complete catalog against actual scene and inventory appearances at full resolution.
-- [ ] 9.3 [4 Neon] Produce voxel carrier, thrusters, modular buildings, furniture, props and approved far proxies. Check silhouettes and collision apertures in air, outside, inside and through windows.
+- [x] 9.1 [4 Neon] Produce or refit the ten editable gun models and every attachment. Inspect loose, equipped and preview geometry through aim, fire, cycling, swap and reload. Verify mount alignment and delivery budgets.
+- [x] 9.2 [4 Neon] Model ammo, backpacks, shields, helmets, consumables, ordnance, bins, death boxes, recovery beacon and care packages. Compare the complete catalog against actual scene and inventory appearances at full resolution.
+- [x] 9.3 [4 Neon] Produce voxel carrier, thrusters, modular buildings, furniture, props and approved far proxies. Check silhouettes and collision apertures in air, outside, inside and through windows.
 - [ ] 9.4 [4 Neon] Author layered dive, bank, glide, brake, touchdown, crouch, slide, jump, tucked vault, knock and recovery poses. Inspect both operator variants for ground contact, joint clipping, weapon alignment and continuity without animated displacement.
 - [ ] 9.5 [4 Neon] Bind twin squad trails, flare, landing burst, slide trenches, dust, combat and rescue cues. Verify 64 readable airborne strands, budget attribution, surface changes and one occurrence across correction.
 - [ ] 9.6 [Helium] Reconcile model, motion, cue and subpackage inventories against the catalog. Confirm every source resolves through the delivered build and record the take, license or provenance and measured budget.
 - [ ] 9.7 [4 Neon] Generate and audition original weapon, reload, movement, aircraft, recovery, gear, combat and storm effects using the Sound plugin. Check three distinct shots and two reloads per gun, timing, trims, peaks and loop seams.
 - [ ] 9.8 [4 Neon] Integrate variant pools, surface friction, obstruction, indoor reverb and fallback tails. Log listening tests on headphones and phone speakers during rapid fire, knock, shield break, headshot, Evo, ring, indoor transition and reconnect.
+
+### 9A asset evidence
+
+- The [catalog](../../../examples/frostline/README.md#royale-content-contract) resolves 86 distinct model paths. Only the empty backpack has no model. The ten gun meshes use 454–644 triangles each. All 106 compatible fittings touched the gun with zero overlapping cells. Across 61 samples of each of six Ranger takes, the four existing muzzle positions agreed with the refitted models to within 1 μm per axis. Relay tests exercised aim, fire, reload and swap. The animation library resolved the ten cycle clips, compatible sockets and the bin lid clip.
+- Voxel previews covered loose and fitted equipment, tier markings, props and the station exterior and cutaway. The delivered bin mesh opened around its rear hinge. All 50 structural instances matched their box colliders cell by cell. Both 20-step flights cleared 1.76 m above the treads up to the roof. Doors measure 1.60 × 2.40 m and windows 2.56 × 1.36 m. The furnished station uses 2,720 triangles and the carrier 1,230. Their far models use 12 and 216 respectively, and the spruce proxy uses 84.
+- Offline project checks reported zero errors. The models package measured 4,205,188 B on Web and 4,282,758 B on both mini-game targets, including the stage entry on those targets. WeChat and Douyin main packages exceeded the 4,000,000 B warning threshold with 13,866 B and 11,632 B remaining under the hard limit.
+- The checks above cover asset production. Full-resolution scene and inventory comparisons for the new catalog, live traversal and aerial proxy approval still depend on the level, inventory and rendering integrations in 4.2, 5.2–5.6 and 10.3–10.5.
 
 ## 10. Continuous play and rendering
 

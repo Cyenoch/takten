@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "model": "rime.voxel",
+  "rig": {
+    "kind": "parts",
+    "joints": {
+      "body": { "pivot": [6, 10, 71] },
+      "action": { "parent": "body", "pivot": [6, 10, 71] }
+    },
+    "bindings": {
+      "grip": "body",
+      "receiver": "body",
+      "barrel": "body",
+      "forearm": "body",
+      "action": "action"
+    }
+  },
+  "clips": {
+    "Cycle": {
+      "name": "Cycle",
+      "scene": "Model",
+      "duration": 0.4,
+      "tracks": [
+        {
+          "target": "action",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            { "time": 0.0, "value": [0, 0, 0] },
+            { "time": 0.18, "value": [0, 0, 0.04] },
+            { "time": 0.4, "value": [0, 0, 0] }
+          ]
+        }
+      ]
+    }
+  },
+  "sockets": {
+    "grip": { "target": "body", "translation": [0.0, 0.0, 0.0] },
+    "muzzle": { "target": "body", "translation": [0.0, 0.15, -0.71] },
+    "magazine": { "target": "body", "translation": [0.0, 0.06, -0.16] },
+    "optic": { "target": "body", "translation": [0.0, 0.23, -0.14] },
+    "eject": { "target": "body", "translation": [0.06, 0.16, -0.17] },
+    "bolt": { "target": "body", "translation": [-0.05, 0.15, -0.16] },
+    "optic-1x": { "target": "body", "translation": [0.0, 0.23, -0.14] }
+  }
+}

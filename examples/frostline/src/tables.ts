@@ -30,7 +30,16 @@ const audio = defineTable("audio", {
 const effects = defineTable("effects", {
   columns: { id, audio: col.ref(() => audio, { optional: true }) },
 });
-const props = defineTable("props", { columns: { id, model } });
+const props = defineTable("props", {
+  columns: {
+    id,
+    model,
+    open: col.string({
+      optional: true,
+      onlyFor: { column: "id", values: ["supply-bin"], required: true },
+    }),
+  },
+});
 const ammo = defineTable("ammo", { columns: { id, stack: count, model } });
 const weapons = defineTable("weapons", {
   columns: {
@@ -60,6 +69,7 @@ const weapons = defineTable("weapons", {
     shotCue: col.ref(() => audio),
     reloadCue: col.ref(() => audio),
     muzzle: col.ref(() => effects),
+    cycle: col.string(),
   },
   checkRow(gun, ctx) {
     if (

@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "model": "supply-bin.voxel",
+  "rig": {
+    "kind": "parts",
+    "joints": {
+      "body": { "pivot": [32, 0, 13] },
+      "lid": { "parent": "body", "pivot": [32, 13, 0] }
+    },
+    "bindings": { "tray": "body", "lid": "lid" }
+  },
+  "clips": {
+    "Open": {
+      "name": "Open",
+      "scene": "Model",
+      "duration": 0.48,
+      "tracks": [
+        {
+          "target": "lid",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            { "time": 0.0, "value": [-0.0, 0, 0, 1.0] },
+            { "time": 0.1056, "value": [-0.089879, 0, 0, 0.995953] },
+            { "time": 0.384, "value": [-0.770739, 0, 0, 0.637151] },
+            { "time": 0.48, "value": [-0.754571, 0, 0, 0.656219] }
+          ]
+        }
+      ]
+    }
+  },
+  "sockets": {}
+}

@@ -1,0 +1,24 @@
+{
+  "root": "box",
+  "entities": {
+    "box": { "domain": "presentation", "Transform3D": {} },
+    "case": {
+      "parent": "box",
+      "domain": "presentation",
+      "Transform3D": {},
+      "Model3D": { "source": "death-box.voxel", "castShadow": true, "receiveShadow": true }
+    },
+    "tier": {
+      "parent": "box",
+      "domain": "presentation",
+      "Transform3D": {},
+      "Model3D": { "source": "death-box-trim.voxel" },
+      "Surface3D": {
+        "slot": "Surface",
+        "color": "#AD60FF",
+        "emissive": "#AD60FF",
+        "emissiveIntensity": 1.8
+      }
+    }
+  }
+}

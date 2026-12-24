@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
+import { presentationAnimation } from "@takten/animation";
+import { Assets } from "@takten/assets";
 import { createTestGame } from "@takten/build/testing";
+import { Surface3D } from "@takten/graphics3d";
+import { loadPrefab, prepareSceneAssets, spawnPrefab } from "@takten/scene/runtime";
 import { Tables } from "@takten/tables";
 import { parseTableCsvToData, validateDatabase } from "@takten/tables/schema";
+import { Transform3D } from "@takten/transform";
+import { Effect } from "effect";
 import database from "./tables";
 import { fittedStats } from "./royale/handling";
 
@@ -27,7 +33,7 @@ test("CSV diagnostics identify mismatched mounts, duplicate sites and absent mod
       database.tableList.map(async (table) => {
         const source = await csv(table.name);
         const changed =
-          table === weapons ? source.replace("carbine.voxel", "missing.voxel") : source;
+          table === weapons ? source.replace("flurry.voxel", "missing.voxel") : source;
         return [
           table.name,
           parseTableCsvToData(table, changed, "tables/" + table.name + ".csv"),
@@ -46,6 +52,34 @@ test("CSV diagnostics identify mismatched mounts, duplicate sites and absent mod
   ]);
 });
 
+test("the death box spawns at its drop position with the selected tier glow", async () => {
+  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  try {
+    const { app } = game;
+    const { documents, names } = await import("@project/documents");
+    const data = documents["prefabs/death-box.prefab"]!;
+    await Effect.runPromise(prepareSceneAssets(app, [data]));
+    const prefab = loadPrefab(data, {
+      components: app.presentationComponents,
+      relations: app.relations,
+      resolveAsset: app.get(Assets).byPath,
+      names,
+    });
+    const world = app.presentation;
+    const position = { x: 3, y: 2, z: -5 };
+    const trim = { color: 0xffcc39, emissive: 0xffad20 };
+    const box = spawnPrefab({ world }, prefab, {
+      box: { Transform3D: position },
+      tier: { Surface3D: trim },
+    });
+    world.flush();
+    expect(world.get(box.root, Transform3D)).toMatchObject(position);
+    expect(world.get(box.entities.get("tier")!, Surface3D)).toMatchObject(trim);
+  } finally {
+    await game.close();
+  }
+}, 30_000);
+
 test("the Relay app loads all Royale profiles and each compatible tier improves its rounded stats", async () => {
   const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
   try {
@@ -63,6 +97,7 @@ test("the Relay app loads all Royale profiles and each compatible tier improves 
       flight,
       healing,
       ordnance,
+      props,
     } = await import("@project/tables");
     const tables = game.app.get(Tables);
     expect(tables.all(ammo).map((row) => row.stack)).toEqual([60, 60, 16, 24]);
@@ -90,6 +125,12 @@ test("the Relay app loads all Royale profiles and each compatible tier improves 
     expect(Math.ceil((60 * profile.holstered) / profile.holsteredAcceleration)).toBe(4);
     const guns = tables.all(weapons);
     expect(guns).toHaveLength(10);
+    const { library } = presentationAnimation(game.app);
+    const bin = tables.get(props, "supply-bin");
+    const open = library.clip(bin.open!);
+    const cycles = guns.map((gun) => library.clip(gun.cycle));
+    await Effect.runPromise(game.app.get(Assets).whenLoaded([open, ...cycles]));
+    expect(library.clipOf(open).model?.source).toBe(bin.model);
     const parts = tables.all(attachments);
     expect(parts).toHaveLength(25);
     expect(
@@ -112,6 +153,12 @@ test("the Relay app loads all Royale profiles and each compatible tier improves 
       [5, 135],
     ]);
     for (const gun of guns) {
+      const cycle = library.clipOf(library.clip(gun.cycle)).model;
+      expect(cycle?.source).toBe(gun.model);
+      const mounts = cycle?.scene.sockets?.map((socket) => socket.id);
+      expect(mounts).toEqual(
+        expect.arrayContaining(["grip", "muzzle", "magazine", "optic", ...gun.sockets]),
+      );
       expect(tables.get(audio, gun.shotCue).takes).toBeGreaterThanOrEqual(3);
       expect(tables.get(audio, gun.reloadCue).takes).toBeGreaterThanOrEqual(2);
       for (const socket of gun.sockets) {

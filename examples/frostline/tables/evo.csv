@@ -1,5 +1,5 @@
 id,level,threshold,hp,model
-evo-1,1,0,50,armor.voxel
-evo-2,2,150,75,armor.voxel
-evo-3,3,400,100,armor.voxel
-evo-4,4,750,125,armor.voxel
+evo-1,1,0,50,evo-1.voxel
+evo-2,2,150,75,evo-2.voxel
+evo-3,3,400,100,evo-3.voxel
+evo-4,4,750,125,evo-4.voxel

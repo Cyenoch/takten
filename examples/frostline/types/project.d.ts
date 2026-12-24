@@ -15,6 +15,10 @@ declare module "@project/documents" {
 }
 
 // Workspace checks can run before the project bindings have been generated.
+declare module "@project/subpackages" {
+  export const subpackages: { readonly models: typeof import("../src/stage") };
+}
+
 declare module "@project/tables" {
   type Definitions = typeof import("../src/tables").default.tables;
   type Row<K extends keyof Definitions> = import("@takten/tables/schema").DecodedTableRow<

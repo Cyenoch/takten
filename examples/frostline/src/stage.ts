@@ -12,7 +12,7 @@ import { effects, flight } from "./effects";
 import { cutaway } from "./cutaway";
 import { models } from "./models";
 import { fieldMask, foregroundLayer } from "./layers";
-import type { Panel } from "./wheel";
+import { hud } from "./hud";
 import { operators } from "./operators";
 import { outpost } from "./outpost";
 import { spotted } from "./sight";
@@ -32,13 +32,9 @@ import { createEffects } from "./vfx";
 import { weather } from "./weather";
 import { snowTracks } from "./tracks";
 
-export function stage(
-  app: App,
-  context: SceneContext,
-  platform: PlatformApi,
-  panel: () => Panel["kind"],
-  portrait: number,
-) {
+export function stage(app: App, context: SceneContext, platform: PlatformApi, portrait: number) {
+  const { unmount, panel } = hud(app, platform, portrait);
+  context.onCleanup(unmount);
   const view = models(app, context);
   const { node, world } = view;
   const render = app.get(Render);

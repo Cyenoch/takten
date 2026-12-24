@@ -24,7 +24,7 @@ Run `bun test examples/frostline/src` for gameplay checks. [The effects scenario
 
 The [shared layout](src/royale/layout.ts) registers a separate match entity, roster, actor and item data for the upcoming rules. Relay already reads the [districts](tables/sites.csv) through `app.get(Tables)` and `@project/tables`. Coordinates still refer to the 320 m Relay map. The new carrier routes and forecasts target the 512 m valley.
 
-Use the [CSV primary keys](tables/) as stable source IDs. The [schema](src/tables.ts) checks the current `model` paths, which include temporary Relay models. For section 9, use these paths relative to `assets/` and replace each temporary path when the source lands.
+Use the [CSV primary keys](tables/) as stable source IDs. The [schema](src/tables.ts) checks model paths relative to `assets/`.
 
 | Source                                                                                        | Path                                                                                |
 | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
@@ -32,6 +32,10 @@ Use the [CSV primary keys](tables/) as stable source IDs. The [schema](src/table
 | Ammunition                                                                                    | `ammo-<id>.voxel`                                                                   |
 | [Audio](tables/audio.csv)                                                                     | `<id>.wav` for one take, `<id>-a.wav` through the requested take count for variants |
 | [Effects](tables/effects.csv)                                                                 | `<id>.vfx.json`                                                                     |
+
+Each gun faces −Z with its origin at the operator's grip. Its `cycle` clip links the [motion rig](motions/) to the editable model. Fit an attachment at the socket named by its table row, with no extra rotation or translation. Optics share the same rail. The [supply bin](assets/supply-bin.voxel) uses the `open` clip. The [death box prefab](prefabs/death-box.prefab) gives its tier trim a separate emissive surface.
+
+The [station prefab](prefabs/station.prefab) uses 4.8 m floor tiles, 3.2 m storeys and two flights to the roof. Place its origin on the ground floor. The carrier, station and spruce have corresponding `-far.voxel` models for distant views. The `models` startup package also supplies [stage](src/stage.ts) and its HUD before scene entry.
 
 Weapon intervals, reloads, recovery and transitions use 60 Hz steps. RPM equals `3600 / interval`. Spread and kick use degrees and start with provisional tuning. Attachment multipliers use integer percentages. Apply each once to the base value before rounding. Motion uses metres, seconds, degrees and fixed steps. The physics checkpoint owns achieved velocity, support, posture height and jump windows.
 

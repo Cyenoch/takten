@@ -24,7 +24,6 @@ import { uiPlugin } from "@takten/ui";
 import { Effect } from "effect";
 import { Detonated, entrants, relay, relayEntity } from "./state";
 import { icons } from "./equipment";
-import { hud } from "./hud";
 import { theme } from "./menus";
 import { controls } from "./input";
 import { ShotViews } from "./hits";
@@ -34,7 +33,7 @@ import { battle } from "./rules";
 import { speakers } from "./speakers";
 import { Cover3D, OperatorAim } from "./models";
 import { operatorControls } from "./operators";
-import { stage } from "./stage";
+import { subpackages } from "@project/subpackages";
 
 export { client, world as predictedWorld } from "./online";
 export const inputs = [controls.resource, ShotViews];
@@ -135,7 +134,7 @@ export const configure = Effect.fn("Frostline.configure")(function* (
     .use(ui)
     .use(inputPlugin(controls, ui.input));
   if (!headless) builder.use(pixiText()).use(pixiUi());
-  let scene: ReturnType<typeof stage> | undefined;
+  let scene: ReturnType<typeof subpackages.models.stage> | undefined;
   let concussion: MixerSnapshot | undefined;
   let concussionLeft = 0;
   builder.startup((app) => {
@@ -185,9 +184,7 @@ export const configure = Effect.fn("Frostline.configure")(function* (
       if (file !== relay) return;
       clearConcussion(0.05);
       const portrait = targetTexture(app.get(Assets), "loadout");
-      const overlay = hud(app, platform, portrait);
-      context.onCleanup(overlay.unmount);
-      scene = stage(app, context, platform, overlay.panel, portrait);
+      scene = subpackages.models.stage(app, context, platform, portrait);
       context.onCleanup(() => {
         clearConcussion(0.05);
         scene = undefined;

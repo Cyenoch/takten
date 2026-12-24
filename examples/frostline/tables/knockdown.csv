@@ -1,4 +1,4 @@
 id,level,hp,model
-knockdown-1,1,100,armor.voxel
-knockdown-2,2,200,armor.voxel
-knockdown-3,3,300,armor.voxel
+knockdown-1,1,100,knockdown-1.voxel
+knockdown-2,2,200,knockdown-2.voxel
+knockdown-3,3,300,knockdown-3.voxel

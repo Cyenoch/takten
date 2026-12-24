@@ -1,4 +1,4 @@
 id,level,bonusReduction,model
-helmet-1,1,0.2,armor.voxel
-helmet-2,2,0.4,armor.voxel
-helmet-3,3,0.6,armor.voxel
+helmet-1,1,0.2,helmet-1.voxel
+helmet-2,2,0.4,helmet-2.voxel
+helmet-3,3,0.6,helmet-3.voxel
