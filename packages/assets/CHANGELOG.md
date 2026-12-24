@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/assets@0.1.0-alpha.4...@takten/assets@0.1.0-alpha.5) (2026-12-24)
+
+
+### Features
+
+* add layered particle and spatial visual effects to the engine and editor ([bc9c165](https://github.com/Cyenoch/takten/commit/bc9c16532a35486df7f7047cb5dba1ed710f1fd4))
+
 ## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/assets@0.1.0-alpha.3...@takten/assets@0.1.0-alpha.4) (2026-12-23)
 
 

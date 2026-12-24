@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/animation@0.1.0-alpha.5...@takten/animation@0.1.0-alpha.6) (2026-12-24)
+
+
+### Features
+
+* add layered particle and spatial visual effects to the engine and editor ([bc9c165](https://github.com/Cyenoch/takten/commit/bc9c16532a35486df7f7047cb5dba1ed710f1fd4))
+* integrate spatial gameplay, collision baking and 2D platform motion ([9d2a4aa](https://github.com/Cyenoch/takten/commit/9d2a4aa3c38ac3931d8c330427c13cbf5307918b))
+* **vfx:** ship programmable particle systems and Glass Guardian ([791427e](https://github.com/Cyenoch/takten/commit/791427e14de9e8a408cb051f081b73770ef45b5d))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/animation@0.1.0-alpha.4...@takten/animation@0.1.0-alpha.5) (2026-12-23)
 
 

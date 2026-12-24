@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/media@0.1.0-alpha.5...@takten/media@0.1.0-alpha.6) (2026-12-24)
+
+
+### Features
+
+* integrate spatial gameplay, collision baking and 2D platform motion ([9d2a4aa](https://github.com/Cyenoch/takten/commit/9d2a4aa3c38ac3931d8c330427c13cbf5307918b))
+* ship Frostline, Emberfall, the Takten website and voxel editing tools ([f534b1d](https://github.com/Cyenoch/takten/commit/f534b1de3834f69fda491df38de0ebf47bc3ab0c))
+* **vfx:** ship programmable particle systems and Glass Guardian ([791427e](https://github.com/Cyenoch/takten/commit/791427e14de9e8a408cb051f081b73770ef45b5d))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/media@0.1.0-alpha.4...@takten/media@0.1.0-alpha.5) (2026-12-23)
 
 

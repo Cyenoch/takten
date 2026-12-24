@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/platform@0.1.0-alpha.7...@takten/platform@0.1.0-alpha.8) (2026-12-24)
+
+
+### Features
+
+* integrate spatial gameplay, collision baking and 2D platform motion ([9d2a4aa](https://github.com/Cyenoch/takten/commit/9d2a4aa3c38ac3931d8c330427c13cbf5307918b))
+* ship Frostline, Emberfall, the Takten website and voxel editing tools ([f534b1d](https://github.com/Cyenoch/takten/commit/f534b1de3834f69fda491df38de0ebf47bc3ab0c))
+
 ## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/platform@0.1.0-alpha.6...@takten/platform@0.1.0-alpha.7) (2026-12-23)
 
 
