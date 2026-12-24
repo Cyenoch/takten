@@ -375,6 +375,11 @@ export function checkProjectReport(
               }
               ensureTypesFailed = true;
               for (const problem of problemsOf(error)) {
+                if (
+                  problem.code === "room-region" &&
+                  problems.some((p) => p.code === problem.code && p.path === problem.path)
+                )
+                  continue;
                 if (problem.code === "document") documentSchemaHadErrors = true;
                 if (problem.code === "document" || problem.code === "bundle") {
                   documentCompileFailed = true;

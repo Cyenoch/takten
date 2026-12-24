@@ -652,7 +652,9 @@ describe("@takten/server real Bun.serve integration (HTTP + chunked 413 + native
       }
 
       // Wait for drain to finish settling & closing.
-      await Effect.runPromise(Fiber.join(drainFiber));
+      expect(await Effect.runPromise(Effect.flip(Fiber.join(drainFiber)))).toMatchObject({
+        reason: "drain_deadline",
+      });
       const closedNotice = await wsClosed;
       expect(snapshots.length).toBe(1);
       expect(snapshots[0]!.roomId).toBe("drain-room");

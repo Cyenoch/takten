@@ -12,7 +12,7 @@ import {
   readSnapshot,
   snapshotBytes,
 } from "@takten/net/testing";
-import { transition, command, checkpoint, components, Pose, spatialWorld } from "./prediction";
+import { transition, command, checkpoint, components, Pose, spatialWorld, yaw } from "./prediction";
 
 function hex(s: string) {
   return new Uint8Array(Buffer.from(s.replaceAll(/\s/g, ""), "hex"));
@@ -157,7 +157,6 @@ test("a real component delta reproduces the 189-byte reference, including the si
     "x",
   );
 });
-
 test("automatic shots and a delayed grenade keep their own originating input through replay", () => {
   let state = checkpoint.substitute();
   state.stock = [30, 6, 8, 2, 1, 1];
@@ -187,4 +186,11 @@ test("automatic shots and a delayed grenade keep their own originating input thr
   run(66, 0);
   run(67, 3);
   expect(heard.at(-1)).toBe("fire/67");
+});
+
+test("aim just west of north wraps through zero in a private checkpoint", () => {
+  const state = { ...checkpoint.substitute(), yaw: yaw({ aimX: -0.000001, aimZ: -1 }) };
+  const bytes = new Uint8Array(checkpoint.byteLength);
+  checkpoint.encode(state, bytes);
+  expect(state.yaw).toBe(0);
 });

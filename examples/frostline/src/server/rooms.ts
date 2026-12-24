@@ -11,7 +11,7 @@ import { rapier3dIdentity } from "@takten/physics3d-rapier/identity";
 import { RoomLoadFailure, warmServerInputs, type PreparedRoomOptions } from "@takten/server";
 import { Effect, type Redacted } from "effect";
 import { controls } from "../input";
-import { entrants, relay, Soldier } from "../state";
+import { entrants, relay, relayEntity, Round, Soldier } from "../state";
 
 export const warmRelay = () =>
   warmServerInputs({
@@ -25,7 +25,6 @@ export const warmRelay = () =>
 export const relayRooms = Effect.fn("Frostline.rooms")(function* (
   ticketSecret: Redacted.Redacted<string>,
   afterStep?: (app: App) => void,
-  ready?: () => void,
 ) {
   const build = import.meta.env.BUILD_ID ?? "dev";
   const headless = yield* warmRelay();
@@ -81,15 +80,22 @@ export const relayRooms = Effect.fn("Frostline.rooms")(function* (
             });
         }
         yield* Effect.acquireRelease(
-          Effect.sync(() => bindPlayers(app, room.host, slots, room, ready)),
+          Effect.sync(() => bindPlayers(app, room.host, slots, room)),
           (dispose) => Effect.sync(dispose),
         );
-        if (afterStep) {
-          yield* Effect.acquireRelease(
-            Effect.sync(() => app.onAfterStep(() => afterStep(app), { committed: true })),
-            (unsubscribe) => Effect.sync(unsubscribe),
-          );
-        }
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            app.onAfterStep(
+              () => {
+                const phase = app.world.getField(relayEntity(app.world, "player"), Round, "phase");
+                if (phase === "victory" || phase === "defeat") room.finishMatch();
+                afterStep?.(app);
+              },
+              { committed: true },
+            ),
+          ),
+          (unsubscribe) => Effect.sync(unsubscribe),
+        );
       }),
   };
   return options;

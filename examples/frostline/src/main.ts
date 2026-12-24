@@ -41,6 +41,11 @@ import { world as predicted } from "./online";
 import type { WorldJoinOptions } from "@takten/net";
 
 export { client, world as predictedWorld } from "./online";
+export const multiplayer = Effect.fn("Frostline.multiplayer")(function* () {
+  const platform = yield* Platform;
+  yield* platform.loadSubpackage("multiplayer");
+  return subpackages.multiplayer;
+});
 export const inputs = [controls.resource, ShotViews];
 export const startupSubpackages = ["valley", "models", "audio"];
 

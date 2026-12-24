@@ -45,7 +45,11 @@ Weapon intervals, reloads, recovery and transitions use 60 Hz steps. RPM equals 
 
 Build from the repository root with `bun run takten build examples/frostline --target server`. Run `bun examples/frostline/dist/server/server.js --verify` to enter the relay layout with seed 42, start through the room manager and print the third step's navigation, collision and gameplay projection. For a standalone executable, add `--aot` to the build and run the script named by `server.json` with `--verify`.
 
-The development host supplies `TICKET_SECRET` and receives the loopback URL over IPC. A standalone host reads `TICKET_SECRET`, `HOST` and `PORT` from its environment. The server prepares one waiting room with 32 authored slots and starts it when its first authenticated player confirms the loaded content. Ticket issuance belongs to the hosting application.
+For local play, `takten dev` supplies a loopback proxy, ephemeral credentials and guest access. The [multiplayer module](src/multiplayer.ts) is available through `multiplayer()` from the game entry. In a player Scope, yield `login({ provider: "guest" })` and `join(directory, requestId)`. A join completes after baseline installation and the scheduled start. Yield `recover` on connection loss and `result()` after closure. Close the Scope on leave.
+
+For standalone hosting, replace the sample HTTPS and WSS domains in [takten.json](takten.json) and rebuild. Set `REGION=cn`, `API_ORIGIN` and `ROOM_ORIGIN` to match the build. Supply the allowed HTTPS `CLIENT_ORIGIN`, listener `HOST` and `PORT`, a writable `DATABASE_URL`, an `ACCESS_KEY_ID` and two distinct high-entropy keys of at least 32 bytes in `TICKET_SECRET` and `ACCESS_TOKEN_SECRET`. Enable guests explicitly with `ALLOW_GUEST=true` or configure a provider with both `WECHAT_APP_ID` and `WECHAT_APP_SECRET` or both `DOUYIN_APP_ID` and `DOUYIN_APP_SECRET`. HTTPS and WSS registration, host Origin behavior and binary negotiation of `takten.v1` still need verification on each mini-game host.
+
+The server prepares one room with 32 authored slots. Two authenticated, ready players start the simulation. Seat grace lasts 30 seconds and the idle limit is 60 seconds. Allow 240 seconds for shutdown, including up to 210 seconds of play and 5 seconds of settlement. The server records each player's survival status at the committed terminal step, or an interrupted outcome on early shutdown. Restart with the same database and signing configuration to read committed results.
 
 ## Predicted spatial profile
 

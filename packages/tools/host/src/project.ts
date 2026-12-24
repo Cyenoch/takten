@@ -879,7 +879,26 @@ const cloudflareTarget = Schema.Struct({
 
 const DEFAULT_SERVER_WATCH_DIRS = ["src/server", "src/api", "src/shared"] as const;
 
+const registration = Schema.Struct({
+  https: Schema.optionalKey(Schema.Array(Schema.String)),
+  wss: Schema.optionalKey(Schema.Array(Schema.String)),
+});
 const serverConfig = Schema.Struct({
+  regions: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        region: Schema.String,
+        apiOrigin: Schema.optionalKey(Schema.String),
+        allowedRoomOrigins: Schema.optionalKey(Schema.Array(Schema.String)),
+        registration: Schema.optionalKey(
+          Schema.Struct({
+            wechat: Schema.optionalKey(registration),
+            douyin: Schema.optionalKey(registration),
+          }),
+        ),
+      }),
+    ),
+  ),
   /** Portable module exporting the host and client configuration for predicted replication. */
   prediction: Schema.optionalKey(projectRelPath),
   entry: projectRelPath.pipe(Schema.withDecodingDefaultKey(Effect.succeed("src/server/main.ts"))),

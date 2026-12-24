@@ -229,6 +229,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     this.minimumGen = this.gen = this.eventSeq = 0;
     this.dispositionKeys.clear();
     this.wait();
+    this.ctx.clientPhase("loading");
     this.link.control(0, 0, { op: "ready", versionCode });
   }
   private wait() {
@@ -400,6 +401,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
           // The initial batch has no overlap, so all six wire slots are available.
           this.flush(lead);
         }
+        this.ctx.clientPhase("playing");
       } else {
         requireWire(op === "resync" && gen !== 0, "invalid client-only control");
         link.accept(h);
@@ -561,6 +563,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     }
     notify();
     if (baseline) {
+      this.ctx.clientPhase("ready");
       link.control(self.tick, this.gen, { op: "baselineApplied", tick: self.tick });
       this.dispatch(events);
     }

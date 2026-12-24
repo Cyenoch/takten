@@ -11,6 +11,8 @@ export type PlatformHttpMethod = "GET" | "POST" | "PUT" | "DELETE";
 
 export interface PlatformHttpRequestBase {
   readonly url: string;
+  /** Reject redirects for origin-bound requests on fetch hosts. */
+  readonly redirect?: "error";
   readonly header?: Readonly<Record<string, string>>;
   readonly timeout?: number;
   readonly responseType?: "arraybuffer" | "text";

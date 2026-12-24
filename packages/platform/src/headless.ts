@@ -41,6 +41,7 @@ import {
 } from "./types";
 
 export type { ManualClock };
+export { createSocket };
 
 export interface HeadlessInput extends PlatformInput {
   /** Delivers an event as if the player had produced it. */

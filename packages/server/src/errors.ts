@@ -51,6 +51,10 @@ export class RoomCapacityError extends Schema.TaggedError<RoomCapacityError>()(
   { httpApiStatus: 409 },
 ) {}
 
+export class RoomDrainError extends Schema.TaggedError<RoomDrainError>()("RoomDrainError", {
+  reason: Schema.Literals(["settle_failed", "settle_timeout", "drain_deadline", "drain_failed"]),
+}) {}
+
 export class ServerDrainError extends Schema.TaggedError<ServerDrainError>()(
   "ServerDrainError",
   { detail: Schema.String },

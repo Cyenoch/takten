@@ -72,6 +72,7 @@ export interface IssueTicketInput {
   readonly role: "player" | "spectator";
   readonly seat?: number;
   readonly ttlMs?: number;
+  readonly expiresAtMs?: number;
 }
 
 export interface ExpectedTicketFence {
@@ -378,7 +379,7 @@ export function createTicketAuthority(options: TicketAuthorityOptions): TicketAu
         role: input.role,
         ...(input.seat !== undefined && { seat: input.seat }),
         iat: nowMs,
-        exp: nowMs + ttl,
+        exp: Math.min(nowMs + ttl, input.expiresAtMs ?? Infinity),
       };
 
       const payload: JoinTicketPayload = {

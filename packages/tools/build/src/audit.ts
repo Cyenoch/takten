@@ -1,3 +1,4 @@
+import { compileRoomManifest } from "./roomManifest";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -236,6 +237,9 @@ export const auditServicePlugin = definePlugin({
                 );
                 if (staged._tag === "Success") {
                   builds.push(staged.value);
+                  const regional: Problem[] = [];
+                  compileRoomManifest(project, target, regional);
+                  add(regional.map((p) => ({ ...p, currentRevision: revision })));
                   const { prediction } = staged.value.configured;
                   if (prediction) {
                     for (const role of ["host", "client"] as const) {
@@ -297,7 +301,9 @@ export const auditServicePlugin = definePlugin({
                   );
                   add(
                     targetProblems.map((p) =>
-                      project.config.server?.prediction ? { ...p, currentRevision: revision } : p,
+                      project.config.server?.prediction || p.code === "room-region"
+                        ? { ...p, currentRevision: revision }
+                        : p,
                     ),
                   );
                   incomplete.push({

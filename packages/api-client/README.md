@@ -10,6 +10,15 @@ Typed Effect `HttpApi` client over `@takten/platform`'s `httpSend` abstraction, 
 - `@takten/api-client/rpc` — Typed RPC endpoint helpers.
 - `@takten/api-client/rpc/virtual` — Virtual/in-memory transport helpers for tests and local runs.
 - `@takten/api-client/split` — Client/server split contract helpers.
+- `@takten/api-client/rooms` — Regional discovery, sessions, tickets, recovery and results.
+
+## Connect to a regional room
+
+Declare `server.regions` in `takten.json`. Each entry supplies a unique `region`, one HTTPS `apiOrigin` and a nonempty list of WSS `allowedRoomOrigins`. Use bare origins without paths, credentials, queries or fragments. Record the approved HTTPS and WSS origins separately in `registration.wechat` and `registration.douyin` using the `https` and `wss` arrays. Each host needs its own approval and a device check for binary frames and subprotocol selection.
+
+Import `roomManifest` from `@project/rooms` and yield `makeRoomDirectory(roomManifest, region)` with the current Platform. Call `discover()` for capacity, `login(credentials)` for a session and `open(request, active)` inside the player's Scope. Keep the same request ID for retries. On resume, pass the last accepted ticket as the active fence. The client uses Effect's host codec and exact encoded paths on hosts without URL globals. The Web development host supplies its bound loopback origin.
+
+Construct `roomRecovery(attempt, deadlineMs)` once per intent. The attempt opens a candidate, sends Hello and waits for an installed baseline and scheduled start. The returned Effect shares concurrent attempts and applies one retry schedule until the absolute deadline. Close the owning Scope on leave or region change. Use `result(matchId)` to retrieve the authenticated player's outcome after closure.
 
 ## Choose an admin contract
 

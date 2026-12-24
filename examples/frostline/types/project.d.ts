@@ -16,7 +16,10 @@ declare module "@project/documents" {
 
 // Workspace checks can run before the project bindings have been generated.
 declare module "@project/subpackages" {
-  export const subpackages: { readonly models: typeof import("../src/stage") };
+  export const subpackages: {
+    readonly models: typeof import("../src/stage");
+    readonly multiplayer: typeof import("../src/multiplayer");
+  };
 }
 
 declare module "@project/sounds" {
@@ -59,4 +62,12 @@ declare module "@project/tables" {
   export const routes: Ref<"routes">;
   export const props: Ref<"props">;
   export const sights: Ref<"sights">;
+}
+
+declare module "@project/rooms" {
+  export const roomManifest: import("@takten/api-client/rooms").RoomManifest;
+}
+
+declare module "@project/migrations.gen" {
+  export const migrations: readonly import("@takten/server/db").MigrationDefinition[];
 }

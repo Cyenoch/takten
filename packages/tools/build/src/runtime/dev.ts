@@ -112,7 +112,10 @@ export function withRoomObservation(platform: PlatformApi): PlatformApi {
       };
     }
   ).__taktenRoomView;
-  if (!room) return platform;
+  const development = Object.assign(Object.create(platform) as PlatformApi, {
+    developmentOrigin: location.origin,
+  });
+  if (!room) return development;
   const connectSocket: PlatformApi["connectSocket"] = (url, options) =>
     Effect.gen(function* () {
       const view = room.open(url);
@@ -131,5 +134,5 @@ export function withRoomObservation(platform: PlatformApi): PlatformApi {
       Effect.tapError(() => Effect.sync(() => room.admission(request.url, 0))),
     );
   };
-  return Object.assign(Object.create(platform) as PlatformApi, { connectSocket, httpSend });
+  return Object.assign(development, { connectSocket, httpSend });
 }

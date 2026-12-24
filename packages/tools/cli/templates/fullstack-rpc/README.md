@@ -17,7 +17,7 @@ Starter combining a cross-platform Takten client with a shared Effect 4.2 `HttpA
 - `src/client/main.ts` — client `configure`, `inputs`, `API_ORIGINS`, `makeApiClient`, and `playerPlugin`.
 - `src/client/api.ts` — `resolveApiBaseUrl`, `createGameApiClient`, and `makeGameApiClient`.
 - `src/server/api.ts` — `makeGameApiLayer`, `createApiWebHandler`, and server-only code (`SERVER_ONLY_BANNER`).
-- `src/server/main.ts` — `startServer`, `validateTicketSecret`, and the standalone Bun entry point.
+- `src/server/main.ts` — `startServer`, `runRoomServer`, and the standalone Bun entry point.
 - `src/authoring.ts` — editor and CLI `registry` using `DEFAULT_LAYERS` and `Player`.
 - `scenes/main.scene` — editable layout placing the `player` entity.
 - `.env.example` — environment template (`TICKET_SECRET`, `HOST`, `PORT`).
@@ -33,7 +33,7 @@ Starter combining a cross-platform Takten client with a shared Effect 4.2 `HttpA
 ## API Origins & Environment
 
 - `web`: defaults to `""` (same-origin `/api`, proxied to `src/server/main.ts` by `takten dev`).
-- `wechat` / `douyin`: requires an explicit `https://host[:port]` origin in `API_ORIGINS.miniGame`.
+- `wechat` / `douyin`: requires an explicit `https://host[:port]` origin in `API_ORIGINS.miniGame`. Register HTTPS request and WSS socket domains separately on each host. Verify binary frames and the negotiated protocol on each device.
 - `headless`: requires an explicit `http(s)://host[:port]` origin passed via `makeApiClient({ headless: url })`.
 - `takten dev` generates an ephemeral per-session `TICKET_SECRET` when unset. Running `src/server/main.ts` directly requires a high-entropy `TICKET_SECRET` of at least 32 bytes (for example, `openssl rand -hex 32`).
 

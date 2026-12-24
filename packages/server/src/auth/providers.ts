@@ -28,6 +28,7 @@ const defaultUpstreamFetch: UpstreamAuthHttpFetch = (req) =>
     try: async () => {
       const init: RequestInit = {
         method: req.method,
+        redirect: "error",
         signal: AbortSignal.timeout(req.timeoutMs),
         ...(req.headers !== undefined && { headers: req.headers }),
         ...(req.body !== undefined && { body: req.body }),

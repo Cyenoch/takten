@@ -8,6 +8,7 @@
   "dependencies": {
     "@takten/ai": "workspace:*",
     "@takten/animation": "workspace:*",
+    "@takten/api-client": "workspace:*",
     "@takten/assets": "workspace:*",
     "@takten/audio": "workspace:*",
     "@takten/audio-minigame": "workspace:*",
@@ -19,6 +20,7 @@
     "@takten/ecs": "workspace:*",
     "@takten/graphics3d": "workspace:*",
     "@takten/input": "workspace:*",
+    "@takten/log": "workspace:*",
     "@takten/math": "workspace:*",
     "@takten/navigation": "workspace:*",
     "@takten/net": "workspace:*",

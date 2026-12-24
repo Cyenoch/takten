@@ -11,7 +11,7 @@ import {
   u16,
   u32,
 } from "@takten/ecs";
-import { detCos, detSin, detHypot } from "@takten/math";
+import { detAtan2, detCos, detSin, detHypot } from "@takten/math";
 import {
   defineNetMessage,
   definePredictedWorld,
@@ -38,6 +38,12 @@ const buttons = [
   "touchFire",
 ];
 const turn = 65536 / (2 * Math.PI);
+/** Rounding either side of north must wrap into the same unsigned wire cell. */
+export function yaw(actor: { aimX: number; aimZ: number }) {
+  const angle = detAtan2(actor.aimX, -actor.aimZ);
+  const positive = angle < 0 ? angle + 2 * Math.PI : angle;
+  return Math.round(positive * turn) === 65536 ? 0 : positive;
+}
 const range = { origin: 2.5, scale: 255 / 9.5 };
 export const phases = ["placement", "supported", "rising", "falling"] as const;
 const equipment = { codes: slots, min: 1 };

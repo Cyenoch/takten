@@ -70,6 +70,8 @@ export interface SessionLifecycleHooks {
 }
 
 export interface DbSessionAuthorityOptions {
+  /** Isolate refresh and access sessions even when regional services share storage. */
+  readonly region?: string;
   readonly accessTokenAuthority: AccessTokenAuthority;
   readonly accessTokenTtlMs?: number;
   readonly refreshTokenTtlMs?: number;
@@ -157,11 +159,15 @@ export const makeDbSessionAuthority = (
     const refreshTtlMs = options.refreshTokenTtlMs ?? 30 * 24 * 60 * 60 * 1_000;
     const rotationGraceMs = options.rotationGraceMs ?? 10_000;
 
+    const sessionPrefix = options.region === undefined ? "ses_" : "ses_" + options.region + "_";
+    const ownsSession = (id: string) =>
+      options.region === undefined ||
+      (id.startsWith(sessionPrefix) && id.length === sessionPrefix.length + 22);
     const issueSession: SessionAuthorityService["issueSession"] = (input) =>
       sql.withTransaction(
         Effect.gen(function* () {
           const nowMs = yield* selectDbNowMs(sql, meta);
-          const sessionId = `ses_${toBase64Url(randomBytes(16))}`;
+          const sessionId = sessionPrefix + toBase64Url(randomBytes(16));
           const refreshToken = generateRefreshToken(sessionId);
           const refreshHash = yield* sha256HexEffect(refreshToken);
           const refreshExpiresAtMs = nowMs + refreshTtlMs;
@@ -204,7 +210,7 @@ export const makeDbSessionAuthority = (
     const refreshSession: SessionAuthorityService["refreshSession"] = (rawRefreshToken) =>
       Effect.gen(function* () {
         const parsed = parseRefreshToken(rawRefreshToken);
-        if (parsed === undefined) {
+        if (parsed === undefined || !ownsSession(parsed.sessionId)) {
           return yield* new Unauthorized({ reason: "malformed" });
         }
         const presentedHash = yield* sha256HexEffect(rawRefreshToken);
@@ -531,6 +537,8 @@ export const makeDbSessionAuthority = (
         }
 
         const { principal } = verified;
+        if (!ownsSession(principal.sessionId))
+          return yield* new Unauthorized({ reason: "malformed" });
         const rows = yield* sql<{
           readonly player_id: string;
           readonly session_epoch: unknown;

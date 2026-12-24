@@ -70,6 +70,7 @@ export function createFetchHttpSend(
 
       const init: RequestInit = {
         ...policy,
+        ...(req.redirect && { redirect: req.redirect }),
         method,
         signal: controller.signal,
         ...(req.header !== undefined && { headers: req.header }),

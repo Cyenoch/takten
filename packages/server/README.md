@@ -8,6 +8,14 @@ Standalone authoritative game server and bundled Effect `HttpApi` server for Tak
 - `@takten/server/admin` — Opt-in operator routes, project group integration, role resolution and migrations for roles and credits.
 - `@takten/server/auth`, `@takten/server/cache`, `@takten/server/db`, `@takten/server/redis`, `@takten/server/rpc`, `@takten/server/split`, `@takten/server/storage`, `@takten/server/testing` — Server subsystems and test helpers.
 
+## Run a bundled room process
+
+Use `runRoomServer` in a scoped Bun entry. For ordinary rollback rooms, yield `roomListenerConfig()` for the validated listener and redacted ticket key, then supply the room builder and API layer. The runner owns the startup hook, listener, development IPC and both stop signals. Custom hosts can use `createBundledServer` and await `drain()` or `stopped` to observe cleanup and settlement errors.
+
+For a prepared game, yield `regionalConfig(roomManifest)`. Set `REGION`, `API_ORIGIN` and `ROOM_ORIGIN` to a compiled region and its exact HTTPS and WSS origins. Set `CLIENT_ORIGIN` to the allowed HTTPS Web application. Supply independent high-entropy `TICKET_SECRET` and `ACCESS_TOKEN_SECRET` values of at least 32 bytes, an `ACCESS_KEY_ID`, and either `ALLOW_GUEST=true` or complete provider credentials. Keep all credentials in the process environment. Provide Effect's environment ConfigProvider with `preserveEmptyStrings: true` at the entry.
+
+Run migrations in `startup` using the same scoped database as the session authority, result handler and settlement callback. Build `matchDirectoryLayer(manager, options)` from the manager supplied to `directory`. Use the compiled API prefix for `roomApiLayer` and the WS prefix for both the listener and directory. The directory reserves through the manager's seat ledger. Once the minimum number of authorized players are ready, the owner freezes the roster. A full host can still return 200 on `/readyz`. Private maintenance, shutdown and unhealthy storage make readiness return 503. Liveness uses `/healthz`.
+
 ## Scene-backed rooms
 
 Use `createRoomManager`, `roomManagerLayer` or the `rooms` option of `createBundledServer`. Supply `buildApp` for code-only rollback or replication. For an authored replication game, supply `mode: "replication"`, a redacted `ticketSecret`, `headless`, `prepareApp` and `bindRoom`.

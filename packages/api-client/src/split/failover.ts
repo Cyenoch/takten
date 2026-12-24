@@ -127,6 +127,8 @@ export function createPlatformSocketNetTransport(
   const unsub = socket.onEvent((ev: SocketEvent) => {
     if (closed) return;
     if (ev.type === "open") {
+      // An admission callback can bind this transport during delivery of the same open event.
+      if (opened) return;
       opened = true;
       emit({ type: "connect", peer: HOST_PEER_ID });
       while (pendingOutbound.length > 0 && !closed) {

@@ -69,7 +69,6 @@ export const WS_CLOSE_GOING_AWAY = 1001;
  */
 export class ServerWsTransport implements ServerRoomTransport {
   readonly lossy = false;
-  private readonly roomId: string;
   private readonly messagesPerSecond: number;
   private readonly burst: number;
   private readonly now: () => number;
@@ -79,8 +78,7 @@ export class ServerWsTransport implements ServerRoomTransport {
   private readonly listeners = new Set<(event: TransportEvent) => void>();
   private closed = false;
 
-  constructor(roomId: string, rateLimit: WsRateLimitOptions = {}) {
-    this.roomId = roomId;
+  constructor(_roomId: string, rateLimit: WsRateLimitOptions = {}) {
     this.messagesPerSecond = rateLimit.messagesPerSecond ?? DEFAULT_MESSAGES_PER_SECOND;
     this.burst = rateLimit.burst ?? DEFAULT_BURST;
     this.now = rateLimit.now ?? Date.now;
@@ -115,20 +113,14 @@ export class ServerWsTransport implements ServerRoomTransport {
     if (!entry) return;
 
     if (!this.consumeToken(entry.bucket)) {
-      log.warn("ws peer exceeded inbound rate limit", {
-        roomId: this.roomId,
-        peer: entry.peer,
-      });
+      log.warn("ws peer exceeded inbound rate limit");
       this.dropPeer(entry, WS_CLOSE_POLICY_VIOLATION, "rate limit exceeded");
       return;
     }
 
     if (typeof data === "string") {
       // Game wire frames are binary; reject unexpected text frames politely as policy violation.
-      log.warn("ws peer sent unexpected text frame", {
-        roomId: this.roomId,
-        peer: entry.peer,
-      });
+      log.warn("ws peer sent unexpected text frame");
       this.dropPeer(entry, WS_CLOSE_POLICY_VIOLATION, "binary frames required");
       return;
     }
@@ -214,12 +206,8 @@ export class ServerWsTransport implements ServerRoomTransport {
         for (const listener of listenerSnapshot) {
           try {
             listener(event);
-          } catch (err) {
-            log.error("wsTransport broadcastClose listener threw", {
-              roomId: this.roomId,
-              peer: entry.peer,
-              error: err instanceof Error ? err.message : String(err),
-            });
+          } catch {
+            log.error("wsTransport broadcastClose listener threw");
           }
         }
       }

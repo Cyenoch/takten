@@ -1771,8 +1771,7 @@ function deriveActiveEnvSpecs(input: RoomContainerTemplateInput): readonly Activ
       required: "Required for regional room servers",
       defaultValue: "None",
       composeValue: '"${REGION:-}"',
-      description:
-        "Active region identifier (e.g. `cn` or `global`). Must match the compiled region manifest.",
+      description: "Active region identifier. Must match the compiled region manifest.",
     },
     {
       include: isActive("CLIENT_ORIGIN"),

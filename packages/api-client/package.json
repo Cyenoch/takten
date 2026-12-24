@@ -26,6 +26,10 @@
       "types": "./src/rpc/virtual.ts",
       "default": "./src/rpc/virtual.ts"
     },
+    "./rooms": {
+      "types": "./src/rooms.ts",
+      "default": "./src/rooms.ts"
+    },
     "./split": {
       "types": "./src/split/index.ts",
       "default": "./src/split/index.ts"

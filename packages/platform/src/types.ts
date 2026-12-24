@@ -468,6 +468,8 @@ export type DeviceTier = "low" | "mid" | "high" | "unknown";
  * `wx.createCanvas`, `wx.onTouchStart`, `wx.getWindowInfo`, `WXWebAssembly.instantiate` and so on.
  */
 export interface PlatformApi {
+  /** Public loopback listener supplied only by the Web development host. */
+  readonly developmentOrigin?: string;
   readonly name: string;
   readonly clock: FrameClock;
   readonly input: PlatformInput;

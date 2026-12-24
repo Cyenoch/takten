@@ -14,6 +14,7 @@ export {
   InvalidRoomTransitionError,
   PayloadTooLargeError,
   RoomCapacityError,
+  RoomDrainError,
   RoomLoadFailure,
   RoomNotFoundError,
   RoomPolicyError,
@@ -138,3 +139,18 @@ export type {
   RoomStartPolicy,
   SeatChange,
 } from "./roomAdmission";
+export { runRoomServer, type RoomServerConfig, type StarterServerConfig } from "./roomServer";
+export {
+  roomListenerConfig,
+  regionalConfig,
+  RoomServerError,
+  type RoomServerFailure,
+  validateSigningSecret,
+} from "./roomConfig";
+export {
+  MatchDirectory,
+  matchDirectoryLayer,
+  type DirectoryOptions,
+  type MatchDirectoryApi,
+} from "./matchDirectory";
+export { roomApiLayer, type RoomApiOptions } from "./roomApi";

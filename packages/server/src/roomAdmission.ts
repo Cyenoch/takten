@@ -26,6 +26,8 @@ export type RoomStartPolicy =
   | {
       readonly start: "ready";
       readonly minimumPlayers: number;
+      /** The owner authorizes automatic freeze as soon as enough complete groups are ready. */
+      readonly startWhenReady?: boolean;
       readonly autoStartAtPlayers?: never;
     };
 
@@ -123,7 +125,7 @@ export class RoomAdmissionController implements WorldAdmission {
   private readonly generations = new Map<string, number>();
   private readonly controls = new Map<number, number>();
   private readonly readyPeers = new Set<PeerId>();
-  private readonly grants = new Map<string, string>();
+  private readonly grants = new Map<string, Set<string>>();
   private readonly groups = new Map<string, Group>();
   private readonly members = new Map<string, Group>();
   private readonly listeners = new Set<(event: SeatChange) => void>();
@@ -221,7 +223,16 @@ export class RoomAdmissionController implements WorldAdmission {
     if (state.phase === "closed" || state.phase === "settling") return false;
     for (const seat of state.seats.values()) {
       if (seat.status === "connected" && seat.peer === peer) {
-        if (state.phase === "waiting") this.readyPeers.add(peer);
+        if (state.phase === "waiting") {
+          this.readyPeers.add(peer);
+          const policy = this.options.startPolicy;
+          if (
+            policy.start === "ready" &&
+            policy.startWhenReady &&
+            this.readyPeers.size >= policy.minimumPlayers
+          )
+            this.start(state.policy.ownerId);
+        }
         return true;
       }
     }
@@ -246,6 +257,29 @@ export class RoomAdmissionController implements WorldAdmission {
     for (const { auth } of this.pending.values())
       if (auth.playerId !== except && auth.seat !== undefined) seats.add(auth.seat);
     return seats;
+  }
+
+  hasVacancy(allocation: RoomAllocation) {
+    const own = this.options.allocation;
+    if (
+      this.state.phase !== "waiting" ||
+      !own ||
+      own.region !== allocation.region ||
+      own.build !== allocation.build ||
+      own.compatibility !== allocation.compatibility
+    )
+      return false;
+    const occupied = this.occupied();
+    return findFirstFreeSeat(this.state, (seat) => occupied.has(seat)) !== undefined;
+  }
+
+  ticketDeadline(playerId: string) {
+    const seat = findPlayerSeat(this.state, playerId);
+    return Math.min(
+      this.members.get(playerId)?.expiresAtMs ?? Infinity,
+      seat?.status === "disconnected" ? seat.graceUntilMs : Infinity,
+      this.state.phase === "draining" ? this.state.drainDeadlineMs : Infinity,
+    );
   }
 
   group(requestId: string) {
@@ -321,8 +355,12 @@ export class RoomAdmissionController implements WorldAdmission {
   }
 
   recordGrant(payload: JoinTicketPayload) {
-    if (this.frozen || this.members.has(payload.playerId))
-      this.grants.set(payload.playerId, payload.jti);
+    if (!this.frozen && !this.members.has(payload.playerId)) return;
+    const grants = this.grants.get(payload.playerId) ?? new Set<string>();
+    // Limit outstanding retries for a seat. Promotion retires competing grants.
+    if (grants.size >= 8) grants.delete(grants.values().next().value!);
+    grants.add(payload.jti);
+    this.grants.set(payload.playerId, grants);
   }
 
   previewAdmission(payload: JoinTicketPayload, now: number): AdmissionResult {
@@ -357,7 +395,7 @@ export class RoomAdmissionController implements WorldAdmission {
     if (
       (this.frozen || this.options.allocation) &&
       (role !== "player" ||
-        (this.grants.get(playerId) !== payload.jti &&
+        (!this.grants.get(playerId)?.has(payload.jti) &&
           this.pending.get(playerId)?.ticket !== payload) ||
         (this.frozen
           ? !existing || existing.seat !== payload.seat
@@ -465,6 +503,7 @@ export class RoomAdmissionController implements WorldAdmission {
     );
     if (!joined.ok) return;
     this.pending.delete(playerId);
+    this.grants.delete(playerId);
     this.state = joined.state;
     if (prior?.status === "connected") this.readyPeers.delete(prior.peer);
     let change: SeatChange | undefined;

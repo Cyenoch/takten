@@ -393,7 +393,8 @@ export const createBunSqlClient = (
           return config.driverOverride;
         }
         if (dialect === "sqlite") {
-          const filename = rawUrl ?? ":memory:";
+          // Bun's SQLite adapter takes a filename. Strip the scheme of absolute SQLite URLs.
+          const filename = rawUrl?.replace(/^sqlite:\/\/(?=\/)/i, "") ?? ":memory:";
           const instance = new SQL({
             adapter: "sqlite",
             filename,

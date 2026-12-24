@@ -23,6 +23,7 @@ export interface PredictionContext {
   readonly config: ReplicationConfig;
   readonly replicas: Replicas;
   transport(): Transport;
+  clientPhase(phase: "loading" | "ready" | "playing"): void;
   now(): number;
   drain(): void;
   scan(now: number): void;

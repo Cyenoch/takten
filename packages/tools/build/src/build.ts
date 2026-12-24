@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { compileRoomManifest } from "./roomManifest";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, posix, resolve } from "node:path";
@@ -751,6 +752,8 @@ const createBuildService = (
       mode: ImportMode = "project",
     ) => {
       const modMap = new Map<string, string>();
+      const manifest = compileRoomManifest(project, target);
+      if (manifest) modMap.set("rooms", manifest);
       const compiledData = new Map<string, string>();
       const i18n = await compileProjectI18n(project, target);
       if (i18n) {
@@ -1784,7 +1787,10 @@ const createBuildService = (
       ownerOfEffect: (file) => Effect.map(currentProject(), (project) => ownerOf(file, project)),
       module: (name, mod, owner = "build") =>
         Effect.suspend(() => {
-          if (!/^[a-z][\w-]*$/.test(name) || ["documents", "prefabs", "main"].includes(name)) {
+          if (
+            !/^[a-z][\w-]*$/.test(name) ||
+            ["documents", "prefabs", "main", "rooms"].includes(name)
+          ) {
             return Effect.die(
               new Error(`[build] "${name}" cannot be the name of a generated module`),
             );
@@ -2041,6 +2047,8 @@ const createBuildService = (
                     const modMap = new Map<string, string>([
                       ["migrations.gen", compiledMigrations.code],
                     ]);
+                    const manifest = compileRoomManifest(project, target);
+                    if (manifest) modMap.set("rooms", manifest);
                     const i18n = await compileProjectI18n(project, "web");
                     if (i18n) modMap.set("messages", i18n.messagesTs);
                     const tables = await compileProjectTables(project, {

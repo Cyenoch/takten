@@ -1,9 +1,14 @@
 import { Schema, SchemaTransformation } from "effect";
 
-export const MAX_UINT64 = 18_446_744_073_709_551_615n;
+import {
+  MAX_UINT64,
+  PositiveUint64StringFromBigInt,
+  decodePositiveUint64String as tryDecodePositiveUint64String,
+  encodePositiveUint64String as encodeUint64,
+} from "@takten/api-client/split";
+export { MAX_UINT64, PositiveUint64StringFromBigInt, tryDecodePositiveUint64String };
 export const MAX_PG_BIGINT = 9_223_372_036_854_775_807n;
 
-const CANONICAL_UINT64_RE = /^[1-9][0-9]{0,19}$/;
 const CANONICAL_PG_BIGINT_RE = /^[1-9][0-9]{0,18}$/;
 
 export class Uint64WireCodecError extends Schema.TaggedError<Uint64WireCodecError>()(
@@ -17,25 +22,6 @@ export class Uint64WireCodecError extends Schema.TaggedError<Uint64WireCodecErro
     return `[server/u64] invalid ${this.field}: ${this.reason}`;
   }
 }
-
-/**
- * Canonical decimal wire string <-> `bigint` in `[1n, 2^64 - 1]`.
- * Rejects `"0"`, leading zeros (`"01"`), signs (`"+1"`, `"-1"`), whitespace,
- * hex/scientific notation, and values exceeding `MAX_UINT64`.
- */
-export const PositiveUint64StringFromBigInt = Schema.String.check(
-  Schema.isPattern(CANONICAL_UINT64_RE),
-).pipe(
-  Schema.decodeTo(
-    Schema.BigInt.check(
-      Schema.isBetweenBigInt({
-        minimum: 1n,
-        maximum: MAX_UINT64,
-      }),
-    ),
-    SchemaTransformation.bigintFromString,
-  ),
-);
 
 /**
  * Canonical decimal wire string <-> `bigint` in `[1n, 2^63 - 1]` (PostgreSQL positive `BIGINT`).
@@ -53,17 +39,6 @@ export const PositivePgBigIntStringFromBigInt = Schema.String.check(
     SchemaTransformation.bigintFromString,
   ),
 );
-
-export function tryDecodePositiveUint64String(raw: unknown): bigint | undefined {
-  if (typeof raw !== "string" || !CANONICAL_UINT64_RE.test(raw)) {
-    return undefined;
-  }
-  const parsed = BigInt(raw);
-  if (parsed < 1n || parsed > MAX_UINT64) {
-    return undefined;
-  }
-  return parsed;
-}
 
 export function decodePositiveUint64String(raw: unknown, field = "u64"): bigint {
   const parsed = tryDecodePositiveUint64String(raw);
@@ -83,7 +58,7 @@ export function encodePositiveUint64String(value: bigint, field = "u64"): string
       reason: "expected bigint in [1n, 18446744073709551615n]",
     });
   }
-  return value.toString(10);
+  return encodeUint64(value);
 }
 
 export function tryDecodePositivePgBigIntString(raw: unknown): bigint | undefined {

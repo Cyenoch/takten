@@ -262,6 +262,9 @@ export abstract class WorldSession {
         admission: this.admission,
         replicas: this.replicas,
         transport: () => this.transport,
+        clientPhase: (phase) => {
+          if (this.player !== undefined) this.transport.onClientPhase?.(phase, this.player);
+        },
         now: () => this.clock.now(),
         drain: () => this.drain(),
         drop: (peer, reason) => this.drop(peer, reason),

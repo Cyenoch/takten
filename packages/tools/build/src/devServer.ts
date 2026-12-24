@@ -1285,7 +1285,16 @@ export async function spawnProjectBackend(
               (message as { readonly type?: unknown }).type === "takten:server-ready" &&
               typeof (message as { readonly url?: unknown }).url === "string"
             ) {
-              acceptCandidateUrl((message as { readonly url: string }).url);
+              if (
+                !acceptCandidateUrl((message as { readonly url: string }).url) &&
+                project.config.server?.regions
+              ) {
+                rejectOrigin?.(
+                  new Error(
+                    "[dev] invalid loopback readiness IPC from " + project.config.server.entry,
+                  ),
+                );
+              }
             }
           },
         }
@@ -1616,13 +1625,14 @@ function registerServerProxyRoutes(
         generation,
         ...(room && { roomPeers: 2 as const }),
       });
+      const regional = !!project.config.server?.regions;
       let acknowledge: ((message: unknown) => void) | undefined;
       const { child, origin } = await spawnProjectBackend(project, entry, env, {
         signal,
-        ...(room && { onIpc: (message: unknown) => acknowledge?.(message) }),
+        ...((room || regional) && { onIpc: (message: unknown) => acknowledge?.(message) }),
       });
       const pair = async (outer: string, signal: AbortSignal) => {
-        if (!room) return;
+        if (!room && !regional) return;
         const failure = new Error(
           "[dev] server.entry did not acknowledge takten:dev-origin for the current generation. Enable pairedDevelopment on the bundled room server.",
         );
@@ -1667,7 +1677,7 @@ function registerServerProxyRoutes(
         room,
       ).pipe(Scope.provide(scope));
       const outer = publicOrigin;
-      if (room && outer) {
+      if ((room || backend.project.config.server?.regions) && outer) {
         yield* runCancellablePromise(
           (signal) => backend.pair(outer, signal),
           (error) => error,
@@ -1676,11 +1686,11 @@ function registerServerProxyRoutes(
         if (
           closed ||
           backend.child.exitCode !== null ||
-          !room.activateGeneration(backend.generation)
+          (room && !room.activateGeneration(backend.generation))
         )
           return yield* Effect.fail(new Error("[dev] paired generation ended during startup"));
         void backend.child.exited.then((code) => {
-          if (!closed && backend.generation === room.generation) {
+          if (!closed && room && backend.generation === room.generation) {
             const error = new Error("[dev] paired backend exited with code " + code);
             room.failGeneration(backend.generation, error.message);
             options.onError(error);
@@ -1702,7 +1712,9 @@ function registerServerProxyRoutes(
     const setPublicOrigin = (origin: string) => {
       publicOrigin = origin;
       room?.setPublicOrigin(origin);
-      return room && activeBackend ? install(activeBackend) : Effect.void;
+      return activeBackend && (room || activeBackend.project.config.server?.regions)
+        ? install(activeBackend)
+        : Effect.void;
     };
     yield* Effect.addFinalizer(() =>
       Effect.promise(async () => {
@@ -1726,7 +1738,7 @@ function registerServerProxyRoutes(
       }).pipe(Effect.ignore),
     );
 
-    if (!room) yield* install(activeBackend);
+    if (!room && !initialProject.config.server?.regions) yield* install(activeBackend);
     const performRestart = async (
       nextProject: Project,
       migrationsChanged: boolean,
@@ -1773,7 +1785,7 @@ function registerServerProxyRoutes(
           await runPromise(
             services.build.ensureTypes(
               undefined,
-              new Set(configChanged ? ["configs", "migrations"] : ["migrations"]),
+              new Set(configChanged ? ["configs", "migrations", "modules"] : ["migrations"]),
             ),
           );
         }
@@ -1937,10 +1949,10 @@ export function startDevServer(
     );
     if (boundOrigin !== undefined) {
       if (backendController) yield* backendController.setPublicOrigin(boundOrigin);
-    } else if (roomDev !== undefined) {
+    } else if (roomDev !== undefined || (backendController && project.config.server?.regions)) {
       return yield* Effect.fail(
         new Error(
-          `[dev] --room-peers 2 requires a validated loopback listener origin, got "${listening.url}"`,
+          `[dev] room development requires a validated loopback listener origin, got "${listening.url}"`,
         ),
       );
     }

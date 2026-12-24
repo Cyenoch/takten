@@ -1,12 +1,31 @@
-import { buildApp } from "@takten/core";
-import { provideScenes, enterScene } from "@takten/scene/runtime";
 import { documents, names } from "@project/documents";
-import { Soldier, relay } from "../state";
+import { migrations } from "@project/migrations.gen";
+import { roomManifest } from "@project/rooms";
+import { Closed, Unavailable } from "@takten/api-client/rooms";
+import { buildApp } from "@takten/core";
 import type { EntityId } from "@takten/ecs";
+import { configureLogging } from "@takten/log";
 import { hostWorld, type WorldHostOptions } from "@takten/net";
-import { createBundledServer, createRoomManager } from "@takten/server";
-import { Config, Effect, Latch, Redacted } from "effect";
-import { host, remotePlayers, world } from "../online";
+import { enterScene, provideScenes } from "@takten/scene/runtime";
+import {
+  createRoomManager,
+  matchDirectoryLayer,
+  regionalConfig,
+  roomApiLayer,
+  RoomServerError,
+  runRoomServer,
+} from "@takten/server";
+import {
+  authSessionsMigration,
+  createAccessTokenAuthority,
+  makeDbSessionAuthority,
+} from "@takten/server/auth";
+import { composeMigrations, DbPoolHealth, runMigrations } from "@takten/server/db";
+import { bunSqlClientLayer } from "@takten/server/db/bun";
+import { Config, ConfigProvider, Effect, Redacted } from "effect";
+import { SqlClient } from "effect/sql";
+import { host, remotePlayers, world as network } from "../online";
+import { relay, Soldier } from "../state";
 import { bindPlayers } from "./players";
 import { relayProjection } from "./projection";
 import { headlessPlatform } from "@takten/platform/headless";
@@ -25,61 +44,142 @@ export const openRoom = Effect.fn("Frostline.openRoom")(function* (
   const slots = new Map<number, EntityId>();
   app.world.query(Soldier).each((id, actor) => slots.set(actor.slot, id));
   bindPlayers(app, session, slots);
-  return { app, session, fingerprint: world.fingerprint };
+  return { app, session, fingerprint: network.fingerprint };
+});
+
+const verify = Effect.gen(function* () {
+  const trace = Promise.withResolvers<ReturnType<typeof relayProjection>>();
+  const options = yield* relayRooms(Redacted.make(crypto.randomUUID()), (app) => {
+    if (app.stepIndex === 3) trace.resolve(relayProjection(app));
+  });
+  const rooms = yield* createRoomManager(options);
+  const room = yield* rooms.createRoom({ roomId: "relay", ownerId: "server", seed: 42 });
+  yield* rooms.startRoom(room.roomId, "server");
+  const projection = yield* Effect.raceFirst(
+    Effect.promise(() => trace.promise),
+    room.closed.pipe(Effect.flatMap((state) => Effect.fail(new Error(state.closeReason)))),
+  );
+  yield* rooms.drain();
+  process.stdout.write(JSON.stringify(projection) + "\n");
 });
 const program = Effect.gen(function* () {
-  const verify = process.argv.includes("--verify");
-  const ticketSecret = verify
-    ? Redacted.make(crypto.randomUUID())
-    : yield* Config.Redacted("TICKET_SECRET");
-  const ready = yield* Latch.make();
-  const trace = Promise.withResolvers<ReturnType<typeof relayProjection>>();
-  const options = yield* relayRooms(
-    ticketSecret,
-    verify
-      ? (app) => {
-          if (app.stepIndex === 3) trace.resolve(relayProjection(app));
-        }
-      : undefined,
-    () => ready.openUnsafe(),
+  const config = yield* regionalConfig(roomManifest);
+  const database = Config.Redacted("DATABASE_URL");
+  const url = yield* (
+    config.development ? database.pipe(Config.withDefault(Redacted.make(":memory:"))) : database
+  ).pipe(Effect.mapError(() => new RoomServerError({ stage: "config", detail: "DATABASE_URL" })));
+  if (!Redacted.value(url).trim())
+    return yield* new RoomServerError({ stage: "config", detail: "DATABASE_URL" });
+  const { apiPrefix, wsPrefix } = roomManifest;
+  const region = config.region.region;
+  let publicRoomOrigin = config.development ? "" : config.roomOrigin;
+  const rooms = yield* relayRooms(config.ticketSecret).pipe(
+    Effect.mapError(
+      () => new RoomServerError({ stage: "preflight", detail: "relay simulation inputs" }),
+    ),
   );
-  const rooms = yield* createRoomManager({ ...options, idleTimeoutMs: Infinity });
-  const room = yield* rooms.createRoom({
-    roomId: "relay",
-    ownerId: "server",
-    ...(verify ? { seed: 42 } : { start: "ready", minimumPlayers: 1 }),
-  });
-  if (verify) {
-    yield* rooms.startRoom(room.roomId, "server");
-    const projection = yield* Effect.raceFirst(
-      Effect.promise(() => trace.promise),
-      room.closed.pipe(Effect.flatMap((state) => Effect.fail(new Error(state.closeReason)))),
-    );
-    yield* rooms.drain();
-    process.stdout.write(JSON.stringify(projection) + "\n");
-    return;
-  }
-  const server = yield* createBundledServer({
-    rooms,
-    hostname: yield* Config.String("HOST").pipe(Config.withDefault("127.0.0.1")),
-    port: yield* Config.Int("PORT").pipe(Config.withDefault(0)),
-    installSignalHandlers: true,
-  });
-  process.send?.({ type: "takten:server-ready", url: server.url });
-  const start = Effect.gen(function* () {
-    while (room.state.phase === "waiting") {
-      yield* ready.await;
-      ready.closeUnsafe();
-      // A disconnect between readiness and the owner's decision leaves the room waiting.
-      yield* rooms
-        .startRoom(room.roomId, "server")
-        .pipe(Effect.catchTag("RoomCapacityError", () => Effect.void));
-    }
-  });
-  yield* Effect.raceFirst(start, room.closed);
-  yield* room.closed;
+  yield* Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const dbPoolHealth = yield* DbPoolHealth;
+    const db = yield* Effect.context<
+      SqlClient.SqlClient | import("@takten/server/db").TaktenDbMeta
+    >();
+    const sessions = yield* makeDbSessionAuthority({
+      region,
+      accessTokenAuthority: createAccessTokenAuthority({ signingKeys: config.signingKeys }),
+    });
+    yield* runRoomServer({
+      ...(config.development && {
+        onDevelopmentOrigin: (origin: string) => {
+          publicRoomOrigin = origin.replace(/^http:/, "ws:");
+        },
+      }),
+      region: config.region,
+      clientOrigin: config.clientOrigin,
+      listen: {
+        ...config.listen,
+        apiPathPrefixes: [apiPrefix],
+        wsPathPrefix: wsPrefix,
+        dbPoolHealth,
+      },
+      startup: () =>
+        runMigrations(composeMigrations(authSessionsMigration, migrations)).pipe(
+          Effect.provide(db),
+          Effect.asVoid,
+          Effect.mapError(
+            () => new RoomServerError({ stage: "migration", detail: "session and result tables" }),
+          ),
+        ),
+      rooms: {
+        ...rooms,
+        maxRooms: 1,
+        gracePeriodMs: 30000,
+        idleTimeoutMs: 60000,
+        drainTimeoutMs: 210000,
+        settleTimeoutMs: 5000,
+        onDrainSnapshot: ({ matchId, roster, reason, app }) => {
+          if (!roster) return Effect.void;
+          const survivors = new Set<number>();
+          app.world.query(Soldier).each((_id, soldier) => {
+            if (soldier.health > 0) survivors.add(soldier.slot + 1);
+          });
+          return sql.withTransaction(
+            Effect.forEach(
+              roster.players,
+              ({ playerId, seat }) => {
+                const outcome =
+                  reason !== "match_ended"
+                    ? "interrupted"
+                    : survivors.has(seat)
+                      ? "survived"
+                      : "eliminated";
+                return sql`INSERT INTO relay_results (match_id,player_id,outcome) VALUES (${matchId},${playerId},${outcome}) ON CONFLICT (match_id,player_id) DO NOTHING`;
+              },
+              { discard: true },
+            ),
+          );
+        },
+      },
+      directory: (rooms) =>
+        matchDirectoryLayer(rooms, {
+          region,
+          build: network.fingerprint,
+          minimumPlayers: 2,
+          wsPrefix,
+          roomOrigin: () => publicRoomOrigin,
+          healthy: () => dbPoolHealth.isHealthy(),
+        }),
+      apiLayer: (directory) =>
+        roomApiLayer({
+          prefix: apiPrefix,
+          directory,
+          sessions,
+          auth: config.auth,
+          result: ({ playerId }, matchId) =>
+            Effect.gen(function* () {
+              const [row] = yield* sql<{
+                outcome: string;
+              }>`SELECT outcome FROM relay_results WHERE match_id=${matchId} AND player_id=${playerId}`.pipe(
+                Effect.mapError(() => new Unavailable({ retryAfterMs: 1000 })),
+              );
+              if (row) return { state: "complete" as const, result: { outcome: row.outcome } };
+              return yield* new Closed({ roomId: "" });
+            }),
+        }),
+    });
+  }).pipe(
+    Effect.provide(bunSqlClientLayer({ url })),
+    Effect.catchTag("SqlError", () =>
+      Effect.fail(new RoomServerError({ stage: "preflight", detail: "DATABASE_URL" })),
+    ),
+  );
 });
 
 if (import.meta.main) {
-  await Effect.runPromise(Effect.scoped(program));
+  configureLogging({ level: "info" });
+  await Effect.runPromise(
+    Effect.scoped(process.argv.includes("--verify") ? verify : program).pipe(
+      Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ preserveEmptyStrings: true }))),
+    ),
+  );
 }

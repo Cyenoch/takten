@@ -31,6 +31,7 @@ import {
   RoomNotFoundError,
   RoomPolicyError,
   ServerDrainError,
+  RoomDrainError,
   TicketError,
 } from "./errors";
 import {
@@ -91,6 +92,8 @@ export interface RoomDrainSnapshotContext {
   readonly roomId: string;
   readonly app: App;
   readonly reason: SettleReason;
+  readonly matchId: string;
+  readonly roster: ReturnType<MatchSeats["roster"]>;
 }
 
 export interface RoomManagerBaseOptions {
@@ -294,6 +297,10 @@ export interface RoomManagerApi<M extends RoomHostMode = RoomHostMode> {
   readonly getRoom: (roomId: string) => ManagedRoomHandle<M> | undefined;
   readonly getRoomState: (roomId: string) => RoomState | undefined;
   readonly listRooms: () => readonly ManagedRoomHandle<M>[];
+  readonly capacity: (
+    allocation: RoomAllocation,
+    playerId?: string,
+  ) => "waiting" | "create" | "full" | "held";
   /** Trusted server operation. Resolve and authorize every member before reserving. */
   readonly reserveGroup: (
     request: AuthorizedGroup,
@@ -330,7 +337,7 @@ export interface RoomManagerApi<M extends RoomHostMode = RoomHostMode> {
   /** Releases a seat reserved during `acceptWsUpgrade` if the underlying WS upgrade handshake fails. */
   readonly releasePendingUpgrade: (roomId: string, auth: PeerAuth) => void;
   /** Marks server draining, stops new rooms, aborts pending builds, drains active rooms, and waits for all to reach `closed`. */
-  readonly drain: (reason?: SettleReason) => Effect.Effect<void>;
+  readonly drain: (reason?: SettleReason) => Effect.Effect<void, RoomDrainError>;
 }
 
 /** Effect service managing authoritative game rooms on a server instance. */
@@ -407,7 +414,8 @@ export function createRoomManager(
     const creatingRooms = new Map<string, CreatingRoomEntry>();
     const activeRooms = new Map<string, InternalRoom>();
     const closedStates = new Map<string, Extract<RoomState, { readonly phase: "closed" }>>();
-    const drainDeferred = yield* Deferred.make<void>();
+    const drainDeferred = yield* Deferred.make<void, RoomDrainError>();
+    let failure: RoomDrainError | undefined;
     const drainStarted = yield* Deferred.make<SettleReason>();
     const abortSetup = Deferred.await(drainStarted).pipe(
       Effect.flatMap(
@@ -422,6 +430,15 @@ export function createRoomManager(
       roomId: string,
       closedState: Extract<RoomState, { readonly phase: "closed" }>,
     ) => {
+      const reason = closedState.closeReason;
+      if (
+        reason === "settle_failed" ||
+        reason === "settle_timeout" ||
+        reason === "drain_deadline"
+      ) {
+        failure ??= new RoomDrainError({ reason });
+        if (options.prepareApp && !isDraining()) runBg(Effect.exit(drain()));
+      }
       closedStates.set(roomId, closedState);
       if (closedStates.size > 1024) {
         const oldest = closedStates.keys().next().value;
@@ -497,10 +514,16 @@ export function createRoomManager(
         ) {
           const snapshotEffect = Effect.exit(
             Effect.suspend(() =>
-              options.onDrainSnapshot!({ roomId: room.roomId, app: room.app, reason }),
+              options.onDrainSnapshot!({
+                roomId: room.roomId,
+                app: room.app,
+                reason,
+                matchId: room.roomInstanceId,
+                roster: room.admission.seats.roster(),
+              }),
             ),
           );
-          const snapFiber = yield* Effect.forkDetach(snapshotEffect);
+          const snapFiber = runBg(snapshotEffect);
 
           // Hard-bounded race: if an uninterruptible snapshot hangs, sleep wins at `settleTimeoutMs`
           // and we interrupt the snapshot fiber in the background without blocking room closure.
@@ -517,24 +540,19 @@ export function createRoomManager(
             timedOut = true;
             settleError = `drain snapshot timed out after ${settleTimeoutMs} ms`;
             log.error("room settle snapshot timed out", {
-              roomId: room.roomId,
               reason,
               settleTimeoutMs,
             });
-            yield* Effect.forkDetach(Fiber.interrupt(snapFiber));
+            runBg(Fiber.interrupt(snapFiber));
           } else if (Exit.isFailure(raceResult.fiberExit)) {
             settleError = Cause.pretty(raceResult.fiberExit.cause);
             log.error("room settle snapshot failed", {
-              roomId: room.roomId,
               reason,
-              error: settleError,
             });
           } else if (Exit.isFailure(raceResult.fiberExit.value)) {
             settleError = Cause.pretty(raceResult.fiberExit.value.cause);
             log.error("room settle snapshot failed", {
-              roomId: room.roomId,
               reason,
-              error: settleError,
             });
           }
         }
@@ -583,9 +601,7 @@ export function createRoomManager(
               Exit.isFailure(cleanup) ? Cause.combine(cause, cleanup.cause) : cause,
             );
             log.error("unexpected failure during room settle", {
-              roomId: room.roomId,
               reason,
-              error: errText,
             });
             const fallbackClosed: Extract<RoomState, { readonly phase: "closed" }> = {
               phase: "closed",
@@ -617,7 +633,14 @@ export function createRoomManager(
             beginSettlement(room, reason);
             if (room.mode === "replication") room.ticks.stop();
             room.settlingStarted = true;
-            yield* Effect.forkDetach(executeSettle(room, reason));
+            runBg(
+              executeSettle(
+                room,
+                room.admission.state.phase === "settling"
+                  ? room.admission.state.settleReason
+                  : reason,
+              ),
+            );
           }
           return yield* restore(Deferred.await(room.closedDeferred));
         }),
@@ -670,7 +693,6 @@ export function createRoomManager(
               }
               if (room.ticks.overloaded && !isDraining()) {
                 log.error("room.overload", {
-                  roomId: room.roomId,
                   debt: String(room.ticks.diagnostics.debt),
                 });
                 runBg(drain("overload"));
@@ -679,15 +701,13 @@ export function createRoomManager(
               room.platform.clock.advance(stepMs);
               if (room.app.lastStepMs > stepMs)
                 log.warn("room.step_overrun", {
-                  roomId: room.roomId,
                   lastStepMs: room.app.lastStepMs,
                   budgetMs: stepMs,
                 });
             }
           } catch (error) {
             log.error("room simulation threw exception; isolating and closing room", {
-              roomId: room.roomId,
-              error: error instanceof Error ? error.message : String(error),
+              error: error instanceof Error ? error.name : "unknown",
             });
             runBg(settleRoom(room, "simulation_error"));
             break;
@@ -1060,6 +1080,12 @@ export function createRoomManager(
         else yield* canAcceptSpectatorJoin(room.admission.state, input.playerId);
         const seat = room.admission.ticketSeat(input.playerId, role, input.requestId);
         if (seat instanceof RoomCapacityError) return yield* seat;
+        const deadline = room.admission.ticketDeadline(input.playerId);
+        if (deadline <= clock.currentTimeMillisUnsafe())
+          return yield* new RoomCapacityError({
+            roomId: room.roomId,
+            reason: "admission deadline reached",
+          });
         const ticket = tickets.issue({
           roomId: room.roomId,
           roomInstanceId: room.roomInstanceId,
@@ -1069,6 +1095,7 @@ export function createRoomManager(
           ownerGen: 1n,
           matchId: room.roomInstanceId,
           connectionGen: room.admission.nextGeneration(input.playerId),
+          expiresAtMs: deadline,
           playerId: input.playerId,
           role,
           ...(seat !== undefined && { seat }),
@@ -1149,7 +1176,7 @@ export function createRoomManager(
       };
     };
 
-    const executeDrain = (reason: SettleReason): Effect.Effect<void> =>
+    const executeDrain = (reason: SettleReason) =>
       Effect.gen(function* () {
         const nowMs = yield* Clock.currentTimeMillis;
 
@@ -1190,13 +1217,9 @@ export function createRoomManager(
         if (roomWaiters.length > 0) {
           yield* Effect.all(roomWaiters, { concurrency: "unbounded" });
         }
+        if (failure) return yield* failure;
       }).pipe(
-        Effect.ensuring(Deferred.succeed(drainDeferred, undefined)),
-        Effect.catchCause((cause) =>
-          Effect.sync(() => {
-            log.error("room manager drain failed", { error: Cause.pretty(cause) });
-          }),
-        ),
+        Effect.catchDefect(() => Effect.fail(new RoomDrainError({ reason: "drain_failed" }))),
       );
 
     const drain: RoomManagerApi["drain"] = (reason = "server_drain") =>
@@ -1204,7 +1227,7 @@ export function createRoomManager(
         Effect.gen(function* () {
           if (!isDraining()) {
             Deferred.doneUnsafe(drainStarted, Effect.succeed(reason));
-            yield* Effect.forkDetach(executeDrain(reason));
+            runBg(Deferred.complete(drainDeferred, executeDrain(reason)));
           }
           return yield* restore(Deferred.await(drainDeferred));
         }),
@@ -1212,6 +1235,7 @@ export function createRoomManager(
 
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
+        if (isDraining()) return yield* Effect.asVoid(Effect.exit(Deferred.await(drainDeferred)));
         Deferred.doneUnsafe(drainStarted, Effect.succeed("server_drain"));
         const creating = Array.from(creatingRooms.values());
         const rooms = Array.from(activeRooms.values());
@@ -1224,12 +1248,8 @@ export function createRoomManager(
         }
         yield* Deferred.succeed(drainDeferred, undefined);
       }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.sync(() => {
-            log.error("room manager finalizer settle failed", {
-              error: Cause.pretty(cause),
-            });
-          }),
+        Effect.tapDefect(() =>
+          Effect.sync(() => log.error("room manager finalizer settle failed")),
         ),
       ),
     );
@@ -1248,6 +1268,18 @@ export function createRoomManager(
         creatingRooms.get(roomId)?.state ??
         closedStates.get(roomId),
       listRooms: () => Array.from(activeRooms.values(), toHandle),
+      capacity(allocation, playerId) {
+        if (isDraining()) return "full";
+        let waiting = false;
+        const now = clock.currentTimeMillisUnsafe();
+        for (const { admission } of activeRooms.values()) {
+          admission.sweep(now);
+          if (playerId && admission.holds(playerId)) return "held";
+          waiting ||= admission.hasVacancy(allocation);
+        }
+        if (waiting) return "waiting";
+        return activeRooms.size + creatingRooms.size < maxRooms ? "create" : "full";
+      },
       reserveGroup,
       cancelGroup,
       issueJoinTicket,
