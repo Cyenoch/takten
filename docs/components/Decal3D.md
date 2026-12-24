@@ -11,17 +11,17 @@ A box projecting toward local −Z onto opaque receivers on selected layers.
 - `texture`: path of a texture, or "" for none. Default: `""`.
 - `width`: number of at least 1e-9. Default: `1`.
 - `height`: number of at least 1e-9. Default: `1`.
-- `depth`: number of at least 1e-9. Default: `0.25`.
-- `receiverMask`: names from the project's `layer` list, separated by spaces. Default: all. Bit i selects receiving render layer i.
-- `normalCos`: number from -1 to 1. Default: `0.2`.
-- `order`: integer. Default: `0`.
+- `depth` (Projection depth): number of at least 1e-9. Default: `0.25`.
+- `receiverMask` (Receiver layer mask): names from the project's `layer` list, separated by spaces. Default: all. Bit i selects receiving render layer i.
+- `normalCos` (Normal angle cosine threshold): number from -1 to 1. Default: `0.2`.
+- `order` (Draw order): integer. Default: `0`.
 - `tint`: color as "#rrggbb". Default: `"#ffffff"`.
 - `opacity`: number from 0 to 1. Default: `1`.
-- `blend`: one of `"add"`, `"erase"`, `"multiply"`, `"normal"`, `"screen"`, `"subtract"`. Default: `"normal"`.
+- `blend` (Blend mode): one of `"add"`, `"erase"`, `"multiply"`, `"normal"`, `"screen"`, `"subtract"`. Default: `"normal"`.
 - `alphaCutoff`: number from 0 to 1. Default: `0`.
 - `normalMap`: path of a texture, or "" for none. Default: `""`.
-- `fallback`: one of `"color"`, `"require"`. Default: `"require"`. Explicit permission to omit normals on a color-only receiver.
-- `bias`: number. Default: `0`. Comparison tolerance in normalized depth units.
+- `fallback` (Color-only receivers): one of `"color"` (Project color only), `"require"` (Require normal support). Default: `"require"`. Explicit permission to omit normals on a color-only receiver.
+- `bias` (Depth tolerance): number. Default: `0`. Comparison tolerance in normalized depth units.
 
 ## Example
 

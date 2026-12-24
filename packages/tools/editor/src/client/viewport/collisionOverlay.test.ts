@@ -9,12 +9,22 @@ import { SpatialView } from "./spatialView";
 import { attachColliders, Collider2D, polygon } from "@takten/physics2d";
 import { Scene } from "@takten/physics2d/testing";
 import { DebugDraw } from "@takten/render";
-import { addTransform, ChildOf, Transform2D, Transform3D } from "@takten/transform";
+import {
+  addTransform,
+  ChildOf,
+  GlobalTransform3D,
+  PrevTransform3D,
+  Transform2D,
+  Transform3D,
+} from "@takten/transform";
 import { box2dForTests } from "@takten/physics2d-box2d/testing";
 import { planarOverlay } from "./collisionOverlay";
 
 test("collision review follows each existing collider while the source and new parts follow the body", () => {
-  const world = createWorld({ components: [Transform3D, Collider3D], relations: [ChildOf] });
+  const world = createWorld({
+    components: [Transform3D, PrevTransform3D, GlobalTransform3D, Collider3D],
+    relations: [ChildOf],
+  });
   const owner = world.spawn();
   world.add(owner, Transform3D, { x: 10, qz: Math.SQRT1_2, qw: Math.SQRT1_2 });
   const child = world.spawn();

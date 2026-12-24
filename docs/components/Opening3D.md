@@ -6,11 +6,11 @@ A rectangular opening on a unit interior face. A null destination leads outside.
 
 ## Fields
 
-- `from`: id of an entity, or null. Default: `null`.
-- `to`: id of an entity, or null. Default: `null`.
-- `face`: one of `"back"`, `"bottom"`, `"front"`, `"left"`, `"right"`, `"top"`. Default: `"left"`.
-- `u`: number. Default: `0`. Coordinates on the two remaining axes in XYZ order, relative to the zone center.
-- `v`: number. Default: `0`.
+- `from` (Source zone): id of an entity, or null. Default: `null`.
+- `to` (Destination zone): id of an entity, or null. Default: `null`.
+- `face` (Boundary face): one of `"back"`, `"bottom"`, `"front"`, `"left"`, `"right"`, `"top"`. Default: `"left"`.
+- `u` (Center U): number. Default: `0`. Coordinates on the two remaining axes in XYZ order, relative to the zone center.
+- `v` (Center V): number. Default: `0`.
 - `width`: number from 1e-9 to 1. Default: `1`.
 - `height`: number from 1e-9 to 1. Default: `1`.
 

@@ -1030,8 +1030,8 @@ createRoot(document.getElementById("root")!).render(<Harness />);
           })()`);
           await waitFor(
             toastView,
-            `window.__getRunEnvMode() === "live-dev"`,
-            "switched to live-dev",
+            `window.__getRunEnvMode() === "live-dev" && !document.querySelector('[role=menuitem]')`,
+            "switched to live-dev and closed the sandbox menu",
           );
 
           // 2. Duplicate editor.report calls deduplicate into a single active toast card

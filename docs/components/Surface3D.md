@@ -22,13 +22,13 @@ Material for a primitive or a local replacement for one material slot on a model
 - `alphaMode`: one of `"blend"`, `"mask"`, `"opaque"`. Default: `"opaque"`.
 - `opacity`: number from 0 to 1. Default: `1`.
 - `alphaCutoff`: number from 0 to 1. Default: `0.5`. Only has an effect if `alphaMode` is `"mask"`.
-- `uvScaleX`: number. Default: `1`.
-- `uvScaleY`: number. Default: `1`.
-- `uvOffsetX`: number. Default: `0`.
-- `uvOffsetY`: number. Default: `0`.
-- `wrapU`: one of `"clamp"`, `"mirror"`, `"repeat"`. Default: `"clamp"`.
-- `wrapV`: one of `"clamp"`, `"mirror"`, `"repeat"`. Default: `"clamp"`.
-- `blend`: one of `"add"`, `"erase"`, `"multiply"`, `"normal"`, `"screen"`, `"subtract"`. Default: `"normal"`. A BlendMode for blended fragments.
+- `uvScaleX` (U scale): number. Default: `1`.
+- `uvScaleY` (V scale): number. Default: `1`.
+- `uvOffsetX` (U offset): number. Default: `0`.
+- `uvOffsetY` (V offset): number. Default: `0`.
+- `wrapU` (U wrapping): one of `"clamp"`, `"mirror"`, `"repeat"`. Default: `"clamp"`.
+- `wrapV` (V wrapping): one of `"clamp"`, `"mirror"`, `"repeat"`. Default: `"clamp"`.
+- `blend` (Blend mode): one of `"add"`, `"erase"`, `"multiply"`, `"normal"`, `"screen"`, `"subtract"`. Default: `"normal"`. A BlendMode for blended fragments.
 - `sourceAlpha`: one of `"premultiplied"`, `"straight"`. Default: `"straight"`.
 - `polygonOffsetFactor`: number. Default: `0`.
 - `polygonOffsetUnits`: number. Default: `0`.

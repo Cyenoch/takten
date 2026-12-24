@@ -56,6 +56,27 @@ const shadowVolume = {
 };
 const intensity = { min: 0, title: { "zh-CN": "强度" } };
 
+const opacity = { ...share, title: { en: "Opacity", "zh-CN": "不透明度" } };
+const blend = {
+  enum: blendModes,
+  title: { en: "Blend mode", "zh-CN": "混合模式" },
+  enumTitles: {
+    normal: { en: "Normal", "zh-CN": "正常" },
+    multiply: { en: "Multiply", "zh-CN": "正片叠底" },
+    screen: { en: "Screen", "zh-CN": "滤色" },
+    erase: { en: "Erase", "zh-CN": "擦除" },
+  },
+};
+const slot = { title: { en: "Material slot", "zh-CN": "材质槽" } };
+const faces = {
+  left: { en: "Left", "zh-CN": "左侧" },
+  right: { en: "Right", "zh-CN": "右侧" },
+  bottom: { en: "Bottom", "zh-CN": "底部" },
+  top: { en: "Top", "zh-CN": "顶部" },
+  back: { en: "Back", "zh-CN": "后侧" },
+  front: { en: "Front", "zh-CN": "前侧" },
+};
+
 export const authoring = defineBuiltinAuthoring({
   internal: ["ModelClock3D"],
   validateResolved(entities, _registry, report) {
@@ -103,24 +124,82 @@ export const authoring = defineBuiltinAuthoring({
       {
         domain: "presentation",
         fields: {
-          near: length,
-          far: length,
-          shadowFar: length,
-          base: { asset: "model3d", inSteps: false },
-          minimumDistance: length,
-          deviation: length,
-          tolerance: { min: 1e-9, unit: "px" },
-          hysteresis: { min: 0, max: 0.99999994 },
+          residence: {
+            title: { en: "Refreshes before detail reduction", "zh-CN": "降低细节前的刷新次数" },
+          },
+          zone: { title: { en: "Interior zone", "zh-CN": "室内区域" } },
+          chunk: { title: { en: "Visibility group", "zh-CN": "可见性分组" } },
+          near: { ...length, title: { en: "Near distance", "zh-CN": "近端距离" } },
+          far: { ...length, title: { en: "Far distance", "zh-CN": "远端距离" } },
+          shadowFar: { ...length, title: { en: "Shadow distance", "zh-CN": "阴影距离" } },
+          base: {
+            asset: "model3d",
+            inSteps: false,
+            title: { en: "Base model", "zh-CN": "基础模型" },
+          },
+          minimumDistance: {
+            ...length,
+            title: { en: "Minimum detail switch distance", "zh-CN": "最小细节切换距离" },
+          },
+          deviation: {
+            ...length,
+            title: { en: "Maximum geometric deviation", "zh-CN": "最大几何偏差" },
+          },
+          tolerance: {
+            min: 1e-9,
+            unit: "px",
+            title: { en: "Screen error tolerance", "zh-CN": "屏幕误差容限" },
+          },
+          hysteresis: {
+            min: 0,
+            max: 0.99999994,
+            title: { en: "Switching hysteresis", "zh-CN": "切换滞回比例" },
+          },
         },
       },
     ],
-    [Terrain3D, { domain: "presentation", fields: { ...drawable, stride: { min: 1 } } }],
-    [Interior3D, { domain: "presentation" }],
+    [
+      Terrain3D,
+      {
+        domain: "presentation",
+        fields: {
+          source: { title: { en: "Heightfield", "zh-CN": "高度场" } },
+          x: { title: { en: "Start X", "zh-CN": "起始列" } },
+          z: { title: { en: "Start Z", "zh-CN": "起始行" } },
+          endX: { title: { en: "End X (exclusive)", "zh-CN": "结束列（不含）" } },
+          endZ: { title: { en: "End Z (exclusive)", "zh-CN": "结束行（不含）" } },
+          ...drawable,
+          stride: { min: 1, title: { en: "Sampling stride", "zh-CN": "采样步长" } },
+        },
+      },
+    ],
+    [
+      Interior3D,
+      {
+        domain: "presentation",
+        fields: {
+          left: { title: faces.left },
+          right: { title: faces.right },
+          bottom: { title: faces.bottom },
+          top: { title: faces.top },
+          back: { title: faces.back },
+          front: { title: faces.front },
+        },
+      },
+    ],
     [
       Opening3D,
       {
         domain: "presentation",
-        fields: { width: { min: 1e-9, max: 1 }, height: { min: 1e-9, max: 1 } },
+        fields: {
+          from: { title: { en: "Source zone", "zh-CN": "起始区域" } },
+          to: { title: { en: "Destination zone", "zh-CN": "目标区域" } },
+          face: { title: { en: "Boundary face", "zh-CN": "边界面" }, enumTitles: faces },
+          u: { title: { en: "Center U", "zh-CN": "中心 U 坐标" } },
+          v: { title: { en: "Center V", "zh-CN": "中心 V 坐标" } },
+          width: { min: 1e-9, max: 1 },
+          height: { min: 1e-9, max: 1 },
+        },
       },
     ],
     [
@@ -128,17 +207,32 @@ export const authoring = defineBuiltinAuthoring({
       {
         domain: "presentation",
         fields: {
+          mode: {
+            title: { en: "Fog mode", "zh-CN": "雾效模式" },
+            enumTitles: {
+              distance: { en: "Distance", "zh-CN": "距离雾" },
+              height: { en: "Height", "zh-CN": "高度雾" },
+              combined: { en: "Distance and height", "zh-CN": "距离与高度叠加" },
+            },
+          },
           color: { color: true },
-          density: { min: 0 },
-          start: length,
-          baseY: { unit: "m" },
-          falloff: { min: 0 },
+          density: { min: 0, title: { en: "Density", "zh-CN": "密度" } },
+          start: { ...length, title: { en: "Start distance", "zh-CN": "起雾距离" } },
+          baseY: { unit: "m", title: { en: "Base height", "zh-CN": "基准高度" } },
+          falloff: { min: 0, title: { en: "Height falloff", "zh-CN": "高度衰减" } },
         },
       },
     ],
     [
       Sky3D,
-      { domain: "presentation", fields: { image: texture, yaw: { angle: true }, intensity } },
+      {
+        domain: "presentation",
+        fields: {
+          image: { ...texture, title: { en: "Sky texture", "zh-CN": "天空贴图" } },
+          yaw: { angle: true, title: { en: "Yaw angle", "zh-CN": "偏航角" } },
+          intensity,
+        },
+      },
     ],
     [
       Primitive3D,
@@ -168,23 +262,71 @@ export const authoring = defineBuiltinAuthoring({
         },
       },
     ],
-    [Cutaway3D, { fields: { feather: share, minCoverage: share } }],
+    [
+      Cutaway3D,
+      {
+        fields: {
+          group: { title: { en: "Cutaway group", "zh-CN": "剖切分组" } },
+          mode: {
+            title: { en: "Cutaway mode", "zh-CN": "剖切模式" },
+            enumTitles: {
+              dither: { en: "Dither", "zh-CN": "抖动" },
+              clip: { en: "Clip", "zh-CN": "裁切" },
+              stencil: { en: "Stencil", "zh-CN": "模板缓冲" },
+            },
+          },
+          shadow: {
+            title: { en: "Shadow behavior", "zh-CN": "阴影处理" },
+            enumTitles: {
+              keep: { en: "Keep full shadow", "zh-CN": "保留完整阴影" },
+              match: { en: "Match cutaway", "zh-CN": "跟随剖切" },
+            },
+          },
+          fallback: {
+            title: { en: "Without stencil support", "zh-CN": "不支持模板缓冲时" },
+            enumTitles: {
+              require: { en: "Require stencil", "zh-CN": "必须支持模板缓冲" },
+              dither: { en: "Use dithering", "zh-CN": "使用抖动" },
+            },
+          },
+          feather: { ...share, title: { en: "Edge feathering", "zh-CN": "边缘羽化" } },
+          minCoverage: { ...share, title: { en: "Minimum coverage", "zh-CN": "最小覆盖率" } },
+        },
+      },
+    ],
     [
       Decal3D,
       {
         fields: {
+          bias: { title: { en: "Depth tolerance", "zh-CN": "深度容差" } },
+          fallback: {
+            title: { en: "Color-only receivers", "zh-CN": "仅支持颜色的接收面" },
+            enumTitles: {
+              require: { en: "Require normal support", "zh-CN": "必须支持法线" },
+              color: { en: "Project color only", "zh-CN": "仅投射颜色" },
+            },
+          },
+          order: { title: { en: "Draw order", "zh-CN": "绘制顺序" } },
           texture,
           layer,
-          normalMap: texture,
-          receiverMask: { ...layer, bits: true },
+          normalMap: { ...texture, title: { en: "Normal map", "zh-CN": "法线贴图" } },
+          receiverMask: {
+            ...layer,
+            bits: true,
+            title: { en: "Receiver layer mask", "zh-CN": "接收层掩码" },
+          },
           width: { min: 1e-9 },
           height: { min: 1e-9 },
-          depth: { min: 1e-9 },
-          normalCos: { min: -1, max: 1 },
-          opacity: share,
-          alphaCutoff: share,
+          depth: { min: 1e-9, title: { en: "Projection depth", "zh-CN": "投射深度" } },
+          normalCos: {
+            min: -1,
+            max: 1,
+            title: { en: "Normal angle cosine threshold", "zh-CN": "法线夹角余弦阈值" },
+          },
+          opacity,
+          alphaCutoff: { ...share, title: { en: "Alpha cutoff", "zh-CN": "透明度裁切阈值" } },
           tint: { color: true },
-          blend: { enum: blendModes },
+          blend,
         },
       },
     ],
@@ -192,13 +334,14 @@ export const authoring = defineBuiltinAuthoring({
       SurfaceOverride3D,
       {
         fields: {
-          fields: { max: 63 },
+          slot,
+          fields: { max: 63, title: { en: "Override mask", "zh-CN": "覆盖字段掩码" } },
           tint: { color: true },
-          opacity: share,
-          roughness: share,
-          metalness: share,
-          emission: { min: 0 },
-          cutoff: share,
+          opacity,
+          roughness: { ...share, title: { en: "Roughness", "zh-CN": "粗糙度" } },
+          metalness: { ...share, title: { en: "Metalness", "zh-CN": "金属度" } },
+          emission: { min: 0, title: { en: "Emission intensity", "zh-CN": "自发光强度" } },
+          cutoff: { ...share, title: { en: "Alpha cutoff", "zh-CN": "透明度裁切阈值" } },
         },
       },
     ],
@@ -209,8 +352,26 @@ export const authoring = defineBuiltinAuthoring({
         migrations: { 1: (fields) => fields },
         title: { "zh-CN": "三维材质" },
         fields: {
-          blend: { enum: blendModes },
-          slot: { title: { en: "Material slot", "zh-CN": "材质槽" } },
+          uvScaleX: { title: { en: "U scale", "zh-CN": "U 缩放" } },
+          uvScaleY: { title: { en: "V scale", "zh-CN": "V 缩放" } },
+          uvOffsetX: { title: { en: "U offset", "zh-CN": "U 偏移" } },
+          uvOffsetY: { title: { en: "V offset", "zh-CN": "V 偏移" } },
+          wrapU: { title: { en: "U wrapping", "zh-CN": "U 寻址模式" } },
+          wrapV: { title: { en: "V wrapping", "zh-CN": "V 寻址模式" } },
+          sourceAlpha: {
+            title: { en: "Source alpha", "zh-CN": "源透明度格式" },
+            enumTitles: {
+              straight: { en: "Straight", "zh-CN": "非预乘" },
+              premultiplied: { en: "Premultiplied", "zh-CN": "预乘" },
+            },
+          },
+          polygonOffsetFactor: {
+            title: { en: "Polygon offset factor", "zh-CN": "多边形偏移因子" },
+          },
+          polygonOffsetUnits: { title: { en: "Polygon offset units", "zh-CN": "多边形偏移单位" } },
+          shader: { title: { en: "Shader", "zh-CN": "着色器" } },
+          blend,
+          slot,
           kind: {
             title: { "zh-CN": "材质类型" },
             enumTitles: {
@@ -245,7 +406,7 @@ export const authoring = defineBuiltinAuthoring({
               blend: { "zh-CN": "混合" },
             },
           },
-          opacity: { ...share, title: { "zh-CN": "不透明度" } },
+          opacity,
           alphaCutoff: {
             ...share,
             title: { "zh-CN": "裁切阈值" },
@@ -261,9 +422,18 @@ export const authoring = defineBuiltinAuthoring({
         migrations: { 1: (fields) => fields },
         title: { "zh-CN": "三维光源" },
         fields: {
+          lowShadow: { title: { en: "Shadows on low quality", "zh-CN": "低画质下启用阴影" } },
+          shadowBias: { title: { en: "Shadow depth bias", "zh-CN": "阴影深度偏移" } },
           kind: { title: { "zh-CN": "光源类型" }, enumTitles: lights },
-          groundColor: { color: true, onlyFor: { field: "kind", values: ["hemisphere"] } },
-          shadowNormalBias: shadowVolume,
+          groundColor: {
+            title: { en: "Ground color", "zh-CN": "地面颜色" },
+            color: true,
+            onlyFor: { field: "kind", values: ["hemisphere"] },
+          },
+          shadowNormalBias: {
+            ...shadowVolume,
+            title: { en: "Shadow normal bias", "zh-CN": "阴影法线偏移" },
+          },
           layer,
           color: { color: true },
           intensity,

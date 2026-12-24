@@ -696,6 +696,7 @@ export const navigation3D = [
       }),
     );
 
+    const clientOrigin = "https://game.example.org";
     // Real bundled room server with SQLite persistence, migrations, Rapier3D WASM + scene colliders +
     // baked nav3D running INSIDE the authoritative room's buildApp, authenticated WS room admission,
     // SIGTERM drain, and configurable settlement timeout test hook.
@@ -896,6 +897,7 @@ const main = Effect.scoped(
 
     const server = yield* createBundledServer({
       hostname,
+      clientOrigin: ${JSON.stringify(clientOrigin)},
       port,
       apiLayer,
       rooms: {
@@ -990,10 +992,14 @@ process.exit(0);
           replicationPlugin({ version: "spatial-room-1", components: [] }),
         ),
       );
-      const ws = new WebSocket(`ws://127.0.0.1:${basePort}/rooms/${roomId}/ws`, [
-        "takten.v1",
-        `ticket.${token}`,
-      ]);
+      // With lib.dom enabled, Bun's global declaration omits the options overload.
+      const BunWebSocket = WebSocket as typeof WebSocket & {
+        new (url: string, options: Bun.WebSocketOptions): WebSocket;
+      };
+      const ws = new BunWebSocket(`ws://127.0.0.1:${basePort}/rooms/${roomId}/ws`, {
+        protocols: ["takten.v1", `ticket.${token}`],
+        headers: { Origin: clientOrigin },
+      });
       const session = joinWorld(app, {
         clock: performance,
         transport: testSocketTransport(ws),

@@ -123,7 +123,8 @@ test.each(["web", "wechat"] as const)(
       readManifest(dir).pipe(Effect.provide(releaseLayer)),
     );
     expect(files.find(({ path }) => path === "licenses.txt")?.bytes).toBe(notice(target).size);
-    expect(packages.main).toBe(files.reduce((sum, { bytes }) => sum + bytes, 0));
+    const packagedBytes = Object.values(packages).reduce((sum, bytes) => sum + bytes, 0);
+    expect(packagedBytes).toBe(files.reduce((sum, { bytes }) => sum + bytes, 0));
   },
 );
 

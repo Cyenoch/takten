@@ -6,12 +6,12 @@ Foreground fragments eligible for a view's cutaway focus.
 
 ## Fields
 
-- `group`: integer of at least 0. Default: `1`.
-- `mode`: one of `"clip"`, `"dither"`, `"stencil"`. Default: `"dither"`.
-- `feather`: number from 0 to 1. Default: `0.1`.
-- `minCoverage`: number from 0 to 1. Default: `0`.
-- `shadow`: one of `"keep"`, `"match"`. Default: `"keep"`.
-- `fallback`: one of `"dither"`, `"require"`. Default: `"require"`.
+- `group` (Cutaway group): integer of at least 0. Default: `1`.
+- `mode` (Cutaway mode): one of `"clip"`, `"dither"`, `"stencil"`. Default: `"dither"`.
+- `feather` (Edge feathering): number from 0 to 1. Default: `0.1`.
+- `minCoverage` (Minimum coverage): number from 0 to 1. Default: `0`.
+- `shadow` (Shadow behavior): one of `"keep"` (Keep full shadow), `"match"` (Match cutaway). Default: `"keep"`.
+- `fallback` (Without stencil support): one of `"dither"` (Use dithering), `"require"` (Require stencil). Default: `"require"`.
 
 ## Example
 

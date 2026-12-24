@@ -6,8 +6,8 @@ Camera background independent of Environment3D.image lighting.
 
 ## Fields
 
-- `image`: path of a texture, or "" for none. Default: `""`.
-- `yaw`: angle in radians. Default: `0`.
+- `image` (Sky texture): path of a texture, or "" for none. Default: `""`.
+- `yaw` (Yaw angle): angle in radians. Default: `0`.
 - `intensity`: number of at least 0. Default: `1`.
 
 ## Example
