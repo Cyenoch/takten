@@ -108,12 +108,12 @@ function shouldAutoRestore(player: Fighter, kind: "medic" | "plate") {
 export function inventory(app: App) {
   const { world } = app;
   const physics = app.get(Physics3D);
-  const assets = app.get(Assets);
+  const assets = app.tryGet(Assets);
   const input = readInput(app, controls);
-  const pickup = assets.asset("sound", "supply.wav");
-  const kit = assets.asset("sound", "kit.wav");
-  const pin = assets.asset("sound", "pin.wav");
-  const swap = assets.asset("sound", "swap.wav");
+  const pickup = assets?.asset("sound", "supply.wav");
+  const kit = assets?.asset("sound", "kit.wav");
+  const pin = assets?.asset("sound", "pin.wav");
+  const swap = assets?.asset("sound", "swap.wav");
   const nearby = nearbyLoot(app);
   const dropOrigin = { x: 0, y: 0.46, z: 0 };
   const dropDir = { x: 0, y: 0, z: 0 };
@@ -130,7 +130,7 @@ export function inventory(app: App) {
     else actor.armor = Math.min(75, actor.armor + 45);
     if (actor.slot === 0) {
       report(round, item, "restored");
-      emitSound(world, pickup, { bus: mix.gear, volume: 0.31 });
+      if (pickup !== undefined) emitSound(world, pickup, { bus: mix.gear, volume: 0.31 });
     }
   }
 
@@ -146,7 +146,8 @@ export function inventory(app: App) {
     actor.cooldown = Math.max(10, actor.cooldown);
     actor.heat = 0;
     actor.recoil = 0;
-    if (actor.slot === 0) emitSound(world, swap, { bus: mix.gear, volume: 0.24, priority: 1 });
+    if (swap !== undefined && actor.slot === 0)
+      emitSound(world, swap, { bus: mix.gear, volume: 0.24, priority: 1 });
   }
 
   function collect(round: Match, player: Fighter, at: Vec3) {
@@ -172,7 +173,7 @@ export function inventory(app: App) {
       if (player[kind] >= packs[kind].limit) return report(round, kind, "full");
       player[kind]++;
       report(round, kind, "stowed");
-      emitSound(world, pickup, { bus: mix.gear, volume: 0.23 });
+      if (pickup !== undefined) emitSound(world, pickup, { bus: mix.gear, volume: 0.23 });
     }
     world.events.emit(Collected, (event) => {
       event.item = id;
@@ -232,8 +233,9 @@ export function inventory(app: App) {
       return false;
     }
     actor.busy = packs[item].duration;
-    if (actor.slot === 0)
-      emitSound(world, item === "grenade" ? pin : kit, {
+    const sound = item === "grenade" ? pin : kit;
+    if (sound !== undefined && actor.slot === 0)
+      emitSound(world, sound, {
         bus: mix.gear,
         volume: 0.29,
         priority: 1,

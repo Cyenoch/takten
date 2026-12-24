@@ -1,6 +1,7 @@
 {
   "name": "frostline",
   "orientation": "landscape",
+  "server": { "entry": "src/server/main.ts" },
   "targets": {
     "web": {
       "fit": "contain"

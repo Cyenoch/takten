@@ -783,3 +783,104 @@ test("same-name platform binaries cannot exchange bytes under the same replay ve
   await Bun.write(headless, WASM);
   expect((await hashCode(project)).hash).not.toBe(before.hash);
 });
+
+test("development, JS and AOT rooms use the selected layout and verified server inputs", async () => {
+  const entry = "src/server/main.ts";
+  const { host, build } = await newProject("prepared", USES, undefined, {
+    server: { entry },
+    subpackages: { rooms: { scenes: ["rooms/cave.scene"] } },
+  });
+  const { root } = await Effect.runPromise(host.project.current);
+  await Bun.write(
+    join(root, "tsconfig.json"),
+    JSON.stringify({ extends: "./.takten/tsconfig.json" }),
+  );
+  const solver = join(root, "src/server/solver.wasm");
+  const layout = join(root, "src/server/layout.dat");
+  await Bun.write(solver, WASM);
+  await Bun.write(layout, "entrance");
+  await Bun.write(join(root, "rooms/cave.scene"), JSON.stringify({ entities: { entrance: {} } }));
+  await Bun.write(
+    join(root, entry),
+    `
+import solver from "./solver.wasm";
+import layout from "./layout.dat" with { type: "file" };
+import { documents, names } from "@project/documents";
+import { createGameApp } from "@takten/build/runtime";
+import { createApp } from "@takten/core";
+import { replicationPlugin } from "@takten/net";
+import { createRoomManager, RoomLoadFailure, warmServerInputs } from "@takten/server";
+import { Effect, Redacted } from "effect";
+
+await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+  const headless = yield* warmServerInputs({
+    "cave.dat": { kind: "file", path: layout },
+    "solver.wasm": { kind: "wasm", path: solver },
+  });
+  const replace = process.argv[2];
+  if (replace) yield* Effect.promise(() => Bun.write(replace, "replaced"));
+  const trace: unknown[] = [];
+  const manager = yield* createRoomManager({
+    mode: "replication", headless, ticketSecret: Redacted.make(crypto.randomUUID()),
+    prepareApp: ({ roomId, seed, stepRate, platform }) => Effect.gen(function* () {
+      const bytes = yield* platform.fetchBytes("cave.dat");
+      const id = new TextDecoder().decode(bytes);
+      bytes.fill(0);
+      const wasm = yield* platform.loadWasm(solver);
+      const { app, scene } = yield* createGameApp({
+        inputs: [],
+        configure: options => Effect.succeed(createApp(options).use(replicationPlugin({ version: "1", components: [] }))),
+      }, { app: {seed, stepRate}, documents, names, startScene: "rooms/cave.scene" });
+      trace.push([scene.file, scene.entities.has(id), (wasm.exports.eggs as () => number)(), app.stepIndex]);
+      return app;
+    }).pipe(Effect.mapError(() => new RoomLoadFailure({ roomId, stage: "scene", detail: "rooms/cave.scene" }))),
+    bindRoom: () => Effect.void,
+  });
+  yield* manager.createRoom({ ownerId: "a" });
+  yield* manager.createRoom({ ownerId: "b" });
+  yield* manager.drain();
+  process.stdout.write(JSON.stringify(trace));
+})));
+`,
+  );
+  await Effect.runPromise(build.ensureTypes());
+  const expected = (value: number) => Array(2).fill(["rooms/cave.scene", true, value, 0]);
+  const directory = await mkdtemp(join(temp, "isolated-"));
+  const launch = (args: string[], value: number) => {
+    const run = Bun.spawnSync(args, { cwd: directory });
+    expect([run.exitCode, run.stderr.toString()]).toEqual([0, ""]);
+    expect(JSON.parse(run.stdout.toString())).toEqual(expected(value));
+  };
+  launch([process.execPath, join(root, entry)], 12);
+  const js = await Effect.runPromise(build.runServer("server", join(temp, "js")));
+  const aot = await Effect.runPromise(build.runServer("server", join(temp, "aot"), { aot: true }));
+  expect(aot.buildId).toBe(js.buildId);
+  expect(aot.warnings).toEqual([]);
+  const script = async (out: string) =>
+    join(out, (await Bun.file(join(out, "server.json")).json()).script);
+  const jsArgs = [process.execPath, await script(js.outDir)];
+  const modulePath = join(js.outDir, js.files.find((file) => file.path.endsWith(".wasm"))!.path);
+  const dataPath = join(js.outDir, js.files.find((file) => file.path.endsWith(".dat"))!.path);
+  const changed = WASM.slice();
+  changed[changed.length - 2] = 13;
+  await Bun.write(solver, changed);
+  launch([...jsArgs, modulePath], 12);
+  const invalid = Bun.spawnSync(jsArgs, { cwd: directory });
+  expect(invalid.exitCode).not.toBe(0);
+  expect(invalid.stderr.toString()).toContain(
+    "build " + js.buildId + ", solver.wasm: content digest mismatch",
+  );
+  await Bun.write(modulePath, WASM);
+  await rm(dataPath);
+  const missing = Bun.spawnSync(jsArgs, { cwd: directory });
+  expect(missing.exitCode).not.toBe(0);
+  expect(missing.stderr.toString()).toContain(
+    "build " + js.buildId + ", cave.dat: cannot read input",
+  );
+  const next = await Effect.runPromise(build.runServer("server", join(temp, "next")));
+  expect(next.buildId).not.toBe(js.buildId);
+  launch([process.execPath, await script(next.outDir)], 13);
+  await rm(solver);
+  await rm(layout);
+  launch([await script(aot.outDir)], 12);
+});

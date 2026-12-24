@@ -15,6 +15,9 @@ import { requests } from "./requests";
 import { rapier3dIdentity } from "./identity";
 import { bindRapier } from "./bind";
 
+/** Imported path, including the bundler's final name, for hosts that precompile the solver. */
+export { path as rapier3dWasm };
+
 const { version, sha256 } = rapier3dIdentity;
 // Generated classes share the module's binding. Rebinding would invalidate every live World.
 let memory: WebAssembly.Memory | undefined;

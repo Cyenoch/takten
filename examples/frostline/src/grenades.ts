@@ -115,7 +115,7 @@ export function grenades(
 ) {
   const { world } = app;
   const physics = app.get(Physics3D);
-  const boom = app.get(Assets).asset("sound", "burst.wav");
+  const boom = app.tryGet(Assets)?.asset("sound", "burst.wav");
   const fragments = world.query(Frag, Transform3D);
   const targets = world.query(Read(Soldier), Read(Transform3D));
   function launch(owner: EntityId, at: Vec3, hero: Fighter) {
@@ -134,15 +134,16 @@ export function grenades(
     blastEpicenter.y = Math.max(0.36, at.y);
     blastEpicenter.z = at.z;
     if (dealDamage) makeNoise3D(world, blastEpicenter, 36, source);
-    emitSound3D(world, boom, {
-      at: blastEpicenter,
-      minDistance: 6,
-      maxDistance: 40,
-      priority: 2,
-      bus: mix.weapons,
-      volume: 0.62,
-      obstruction: { layers: 1, occludedGain: 0.42 },
-    });
+    if (boom !== undefined)
+      emitSound3D(world, boom, {
+        at: blastEpicenter,
+        minDistance: 6,
+        maxDistance: 40,
+        priority: 2,
+        bus: mix.weapons,
+        volume: 0.62,
+        obstruction: { layers: 1, occludedGain: 0.42 },
+      });
     world.events.emit(Detonated, (event) => {
       event.id = id;
       event.x = at.x;

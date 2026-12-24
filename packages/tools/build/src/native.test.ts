@@ -309,33 +309,22 @@ test("macosInfoPlist escapes XML, sets high-DPI metadata, and optionally emits C
   expect(withIcon).toContain("<string>AppIcon</string>");
 });
 
-test("CLI rejects --aot for web/wechat/douyin and accepts --aot for native", async () => {
+test.each(["web", "wechat", "douyin", "native"])("CLI checks --aot for %s", async (target) => {
   const cliMain = join(import.meta.dir, "../../cli/src/main.ts");
   const project = await createMinimalProject({
     "src/main.ts": `export function configure() {}\n`,
   });
-
-  for (const target of ["web", "wechat", "douyin"] as const) {
-    const proc = Bun.spawnSync(
-      [process.execPath, cliMain, "build", project.root, "--target", target, "--aot"],
-      {
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
-    expect(proc.exitCode).toBe(2);
-    expect(proc.stderr.toString()).toContain(
-      "--aot is only valid for server, api, game-server, or native targets",
-    );
-  }
-
-  // On `--target native --aot`, the CLI must NOT emit the `--aot` usage error.
-  const nativeProc = Bun.spawnSync(
-    [process.execPath, cliMain, "build", project.root, "--target", "native", "--aot"],
+  const proc = Bun.spawnSync(
+    [process.execPath, cliMain, "build", project.root, "--target", target, "--aot"],
     { stdout: "pipe", stderr: "pipe" },
   );
-  const nativeStderr = nativeProc.stderr.toString();
-  expect(nativeStderr).not.toContain("--aot is only valid");
+  const stderr = proc.stderr.toString();
+  if (target === "native") {
+    expect(stderr).not.toContain("--aot is only valid");
+  } else {
+    expect(proc.exitCode).toBe(2);
+    expect(stderr).toContain("--aot is only valid for server, api, game-server, or native targets");
+  }
 });
 
 test("packageNative supports non-macOS flat layout for Linux and Windows manifests", async () => {

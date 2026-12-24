@@ -8,6 +8,15 @@ Standalone authoritative game server and bundled Effect `HttpApi` server for Tak
 - `@takten/server/admin` — Opt-in operator routes, project group integration, role resolution and migrations for roles and credits.
 - `@takten/server/auth`, `@takten/server/cache`, `@takten/server/db`, `@takten/server/redis`, `@takten/server/rpc`, `@takten/server/split`, `@takten/server/storage`, `@takten/server/testing` — Server subsystems and test helpers.
 
+## Scene-backed rooms
+
+Use `createRoomManager`, `roomManagerLayer` or the `rooms` option of `createBundledServer`. Supply `buildApp` for code-only rollback or replication. For an authored replication game, supply `mode: "replication"`, a redacted `ticketSecret`, `headless`, `prepareApp` and `bindRoom`.
+
+1. Call `warmServerInputs` before accepting work. Map each logical name to `{ kind: "file", path }` or `{ kind: "wasm", path }`, using a static file import for `path`. Add `sha256` for a separately pinned solver. The server verifies the emitted bytes against the build, compiles WASM once and copies file bytes on read. Pass the result in `headless`. Each reservation gets a fresh Platform, storage, manual clock and Scope.
+2. In `prepareApp({ roomId, seed, stepRate, platform })`, yield `createGameApp` from `@takten/build/runtime` with the compiled documents, names, navigation and launch selection. Forward the seed and rate, turn off deterministic and rollback requirements, register `replicationPlugin` and return the resulting `app` at step zero. The Effect environment provides the same Platform as the argument.
+3. In `bindRoom(room)`, use `room.host.share` and register subscriptions with `Effect.acquireRelease`. The private room is still creating. Return a `RoomLoadFailure` with its room ID, stage and a safe logical input name and build revision for expected failures. Keep paths and secrets out of diagnostics.
+4. Successful binding publishes a waiting room. Start it with `startRoom` or the player threshold. The manager drives its clock. Cancellation and drain interrupt outstanding setup and wait for scoped cleanup. On close, subscriptions release before the host, transport and App.
+
 ## Typed server queries with Drizzle
 
 Install the optional peer in the game project with `bun add drizzle-orm@1.0.0-rc.6 --exact`. Keep tables and queries under `src/server/`. Use the same Drizzle version for schema declarations and the server adapter. The ordinary SQL, API and game runtime entry points work without this peer.

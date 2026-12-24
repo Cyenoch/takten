@@ -481,12 +481,6 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
           policy,
         });
 
-        const transport = new ServerWsTransport(roomId, {
-          ...options.rateLimit,
-          ...(options.maxInboundQueue !== undefined && { burst: options.maxInboundQueue }),
-          now,
-        });
-
         const roomRef: { current?: ActiveDoRoom } = {};
         let booted:
           | {
@@ -502,7 +496,7 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
           Effect.gen(function* () {
             const selectedPlatformLayer: Layer.Layer<Platform> =
               options.platformLayer ?? headlessPlatform(options.platformOptions);
-            const result = yield* bootRoomHost<RoomDurableObjectPlatform>({
+            const result = yield* bootRoomHost<RoomDurableObjectPlatform, ServerWsTransport>({
               roomId,
               roomIncarnation,
               fenceEpoch,
@@ -516,7 +510,12 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
               ...(options.worldOptions !== undefined && { worldOptions: options.worldOptions }),
               platformLayer: selectedPlatformLayer,
               buildApp: options.buildApp,
-              transport,
+              createTransport: () =>
+                new ServerWsTransport(roomId, {
+                  ...options.rateLimit,
+                  ...(options.maxInboundQueue !== undefined && { burst: options.maxInboundQueue }),
+                  now,
+                }),
               canStart: () =>
                 roomRef.current ? mayRoomStep(roomRef.current.admission.state) : false,
               closeReason: "durable object room closed",
@@ -524,7 +523,7 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
             return {
               app: result.app,
               platform: result.platform,
-              transport,
+              transport: result.transport,
               host: result.host,
             };
           }),
@@ -583,7 +582,7 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
         };
         roomRef.current = room;
 
-        admission.bindTransportEvents(transport, {
+        admission.bindTransportEvents(room.transport, {
           gracePeriodMs,
           ...(autoStart && { autoStartAtPlayers: minPlayersToStart }),
           getNowMs: now,

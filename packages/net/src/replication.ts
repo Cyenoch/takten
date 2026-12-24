@@ -187,7 +187,11 @@ export abstract class WorldSession {
     this.timeout = options.timeout ?? 5;
     this.replicas = new Replicas(app.world, config.components);
     this.lastFrameAt = this.clock.now();
-    config.session = {
+  }
+
+  /** Commit only after the subclass has validated its options and subscribed. */
+  protected attach(): void {
+    this.config.session = {
       beforeStep: () => this.beforeStep(),
       frame: () => this.frame(),
       close: () => this.close("the game was closed"),
@@ -257,9 +261,12 @@ export abstract class WorldSession {
   close(reason = "left the game"): void {
     if (!this.config.session) return;
     this.config.session = undefined;
-    for (const listener of this.closeListeners) listener();
-    for (const peer of this.peers) this.sendMessages(peer);
-    this.transport.close(reason);
+    try {
+      for (const listener of this.closeListeners) listener();
+      for (const peer of this.peers) this.sendMessages(peer);
+    } finally {
+      this.transport.close(reason);
+    }
   }
 
   protected emit(event: WorldEvent): void {
@@ -574,7 +581,8 @@ class HostWorld extends WorldSession {
       1,
       256,
     );
-    this.transport.onEvent((event) => this.receiveEvent(event));
+    this.onClose(this.transport.onEvent((event) => this.receiveEvent(event)));
+    this.attach();
   }
 
   protected get peers(): Iterable<Peer> {
@@ -1166,6 +1174,7 @@ class ClientWorld extends WorldSession {
     this.clientId = options.client ?? generateDefaultClientId(options.clock.now());
     this.host = this.newPeer(HOST);
     this.connectActive(options.transport);
+    this.attach();
   }
 
   get player(): number | undefined {

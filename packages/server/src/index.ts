@@ -1,3 +1,4 @@
+export { warmServerInputs, ServerInputError, type ServerInput } from "./serverInputs";
 export {
   createBundledServer,
   DEFAULT_WS_BACKPRESSURE_LIMIT,
@@ -13,6 +14,7 @@ export {
   InvalidRoomTransitionError,
   PayloadTooLargeError,
   RoomCapacityError,
+  RoomLoadFailure,
   RoomNotFoundError,
   RoomPolicyError,
   ServerDrainError,
@@ -49,6 +51,7 @@ export {
   type CreateRoomInput,
   type IssueRoomTicketInput,
   type ManagedRoomHandle,
+  type PreparedRoomOptions,
   type RoomDrainSnapshotContext,
   type RoomHostByMode,
   type RoomHostMode,

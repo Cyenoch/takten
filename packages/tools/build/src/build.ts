@@ -72,6 +72,7 @@ import { buildMark, markedFile, replaceOutput, runCancellablePromise } from "./o
 import {
   ALL_GENERATOR_INPUTS,
   ALL_TYPE_TARGETS,
+  developmentDocuments,
   documentsInCode,
   documentsModule,
   NO_DOCUMENTS,
@@ -854,7 +855,11 @@ const createBuildService = (
           written.add(change.file);
           onWritten(change);
         };
-        for (const [name, expected] of linked) {
+        for (const [name, source] of linked) {
+          const expected =
+            name === "documents" && project.config.server
+              ? documentsModule(developmentDocuments(project, documents), documents)
+              : source;
           const file = `.takten/${name}.ts`;
           const path = join(project.root, file);
           const previous = yield* Effect.tryPromise({
@@ -2032,9 +2037,13 @@ const createBuildService = (
                   });
                   const firstBytes = new Uint8Array(await first.entry.arrayBuffer());
                   const hasher = new Bun.CryptoHasher("sha256").update(target).update(firstBytes);
+                  const inputHashes: Record<string, string> = {};
                   for (const file of first.files) {
-                    if (file.kind === "asset" && file.path.endsWith(".wasm"))
-                      hasher.update(await file.arrayBuffer());
+                    if (file.kind !== "asset") continue;
+                    const name = file.path.replace(/^\.\//, "");
+                    const hash = Bun.SHA256.hash(await file.arrayBuffer(), "hex");
+                    inputHashes[name] = hash;
+                    hasher.update(JSON.stringify([name, hash]));
                   }
                   const buildId = hasher.digest("hex").slice(0, 16);
 
@@ -2046,6 +2055,7 @@ const createBuildService = (
                     const compiled = await compileServerAot(project, target, absEntry, {
                       outfile: join(staging, executableName),
                       files: first.read,
+                      inputHashes,
                       buildId,
                       modules: modMap,
                     });
@@ -2054,6 +2064,7 @@ const createBuildService = (
                   } else {
                     const bundled = await bundleServer(project, target, absEntry, {
                       files: first.read,
+                      inputHashes,
                       modules: modMap,
                       buildId,
                     });

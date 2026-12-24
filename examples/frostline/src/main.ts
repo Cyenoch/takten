@@ -1,4 +1,3 @@
-import { perception3DPlugin } from "@takten/ai/spatial";
 import { animationPlugin } from "@takten/animation";
 import { visualEffectsPlugin } from "@takten/animation/vfx";
 import { spatialEffects } from "@takten/animation/vfx/spatial";
@@ -12,9 +11,8 @@ import { createApp, type AppOptions, FRAME_ORDER } from "@takten/core";
 import { graphics3D } from "@takten/graphics3d";
 import { inputPlugin } from "@takten/input";
 import { detHypot } from "@takten/math";
-import { navigation3DPlugin } from "@takten/navigation/spatial";
-import { Physics3D, physics3dPlugin } from "@takten/physics3d";
-import { rapierPhysics3d } from "@takten/physics3d-rapier";
+import { Physics3D } from "@takten/physics3d";
+import { relaySimulation } from "./simulation";
 import { Platform } from "@takten/platform";
 import { headlessRender, targetTexture } from "@takten/render";
 import { pixiRender, pixiText, pixiUi } from "@takten/render-pixi";
@@ -46,8 +44,6 @@ export const configure = Effect.fn("Frostline.configure")(function* (
 ) {
   const platform = yield* Platform;
   const headless = platform.name === "headless";
-  const map = start.navigation3D?.relay;
-  if (!map) throw new Error(relay + " requires the relay navigation surface");
   const ui = uiPlugin({
     platform,
     theme,
@@ -60,7 +56,7 @@ export const configure = Effect.fn("Frostline.configure")(function* (
         Math.max(1, height) / 450,
       ),
   });
-  const builder = createApp({
+  const base = createApp({
     maxEntities: 1280,
     presentationEntities: 4096,
     deterministic: true,
@@ -71,16 +67,8 @@ export const configure = Effect.fn("Frostline.configure")(function* (
     .use(transformPlugin)
     .use(assetsPlugin)
     .use(spritePlugin)
-    .use(cameraPlugin)
-    .use(
-      physics3dPlugin({
-        backend: rapierPhysics3d(),
-        motors: true,
-        settings: { gravityY: -18, substeps: 1 },
-      }),
-    )
-    .use(navigation3DPlugin(map, { capacity: entrants, starts: 8, expansions: 224, frontier: 512 }))
-    .use(perception3DPlugin({ rays: 32, hearing: 24, queue: 64 }))
+    .use(cameraPlugin);
+  const builder = relaySimulation(base, start)
     .use(
       audioPlugin({
         backend: headless ? silentAudio() : speakers(),
@@ -123,7 +111,7 @@ export const configure = Effect.fn("Frostline.configure")(function* (
         obstruction: { spatial: Physics3D },
       }),
     )
-    .use(battle)
+    .use(battle("menu"))
     .use(graphics3D({ storage: "presentation" }))
     .presentationComponent(Cover3D)
     .use(visualEffectsPlugin({ platform, spatial: spatialEffects }))

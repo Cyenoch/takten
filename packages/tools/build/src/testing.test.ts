@@ -236,15 +236,15 @@ test("createTestGame isolates concurrent calls with different targets on the sam
     readonly "ui.keep": never;
   }
 
-  const { Texts } = (await import(join(root, "src/messages.ts"))) as {
-    readonly Texts: I18nDef<OverlayMessageParams, "zh-CN", "en">;
-  };
-
   const [wechatGame, baseGame] = await Promise.all([
     createTestGame(root, { target: "wechat", record: false }),
     createTestGame(root, { record: false }),
   ]);
   try {
+    // Each project resolves its own generated imports once createTestGame opens it.
+    const { Texts } = (await import(join(root, "src/messages.ts"))) as {
+      readonly Texts: I18nDef<OverlayMessageParams, "zh-CN", "en">;
+    };
     const wechatI18n = wechatGame.app.get(Texts);
     const baseI18n = baseGame.app.get(Texts);
 
@@ -725,4 +725,31 @@ test("a game is given Saves without adding it, and whoever runs the game may giv
       }),
     ).pipe(Effect.provide(headlessPlatform())),
   );
+});
+
+test("two test games resolve the same generated import against their own layouts", async () => {
+  const open = async (name: string) => {
+    const root = join(temp, name);
+    await Bun.write(join(root, "takten.json"), JSON.stringify({ name }));
+    await Bun.write(join(root, "src/authoring.ts"), AUTHORING);
+    await Bun.write(join(root, "scenes/main.scene"), JSON.stringify({ entities: { [name]: {} } }));
+    const entry = join(root, "src/main.ts");
+    await Bun.write(
+      entry,
+      `
+import { createApp } from "@takten/core";
+import { documents } from "@project/documents";
+import { Effect } from "effect";
+export const spawn = documents["scenes/main.scene"].entities[0].id;
+export const inputs = [];
+export const configure = (options) => Effect.succeed(createApp(options));`,
+    );
+    const game = await createTestGame(root, { record: false });
+    try {
+      return (await import(entry)).spawn;
+    } finally {
+      await game.close();
+    }
+  };
+  expect(await Promise.all([open("north"), open("south")])).toEqual(["north", "south"]);
 });

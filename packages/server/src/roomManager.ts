@@ -1,7 +1,12 @@
 import type { App, AppBuildError, AppBuilder } from "@takten/core";
 import { logger } from "@takten/log";
 import type { NetSessionError, PeerAuth } from "@takten/net";
-import { headlessPlatform, type HeadlessPlatform } from "@takten/platform/headless";
+import { Platform } from "@takten/platform";
+import {
+  headlessPlatform,
+  type HeadlessOptions,
+  type HeadlessPlatform,
+} from "@takten/platform/headless";
 import {
   Cause,
   Clock,
@@ -13,7 +18,7 @@ import {
   Fiber,
   FiberSet,
   Layer,
-  type Redacted,
+  Redacted,
   Scope,
 } from "effect";
 
@@ -21,6 +26,7 @@ import { bytesToHex, randomBytes, randomUUID } from "./crypto";
 import {
   InvalidRoomTransitionError,
   RoomCapacityError,
+  type RoomLoadFailure,
   RoomNotFoundError,
   RoomPolicyError,
   ServerDrainError,
@@ -30,6 +36,7 @@ import {
   bootRoomHost,
   createRoomAdmissionController,
   type RoomAdmissionController,
+  type RoomAppContext,
   type RoomHostByMode,
   type RoomHostMode,
   type RoomHostOptions,
@@ -71,13 +78,7 @@ export const DEFAULT_DRAIN_TIMEOUT_MS = 60_000;
 export const DEFAULT_SETTLE_TIMEOUT_MS = 5_000;
 export const DEFAULT_MAX_ROOMS = 256;
 
-export interface BuildRoomAppContext {
-  readonly roomId: string;
-  readonly seed: number;
-  readonly stepRate: number;
-  readonly maxPlayers: number;
-  readonly platform: HeadlessPlatform;
-}
+export type BuildRoomAppContext = RoomAppContext<HeadlessPlatform>;
 
 export interface RoomDrainSnapshotContext {
   readonly roomId: string;
@@ -86,8 +87,6 @@ export interface RoomDrainSnapshotContext {
 }
 
 export interface RoomManagerBaseOptions {
-  /** Constructs the room's `AppBuilder` (`netPlugin` for `"rollback"`, `replicationPlugin` for `"replication"`). */
-  readonly buildApp: (context: BuildRoomAppContext) => AppBuilder<any, any, any>;
   /** Simulation steps per second (default `30`). */
   readonly stepRate?: number;
   /** Default max players per room (default `4`; in `"replication"` mode `1..63` since `HOST = 0` reserves seat `0`). */
@@ -104,10 +103,6 @@ export interface RoomManagerBaseOptions {
   readonly settleTimeoutMs?: number;
   /** Maximum simultaneous active rooms on this process (default `256`). */
   readonly maxRooms?: number;
-  /** Optional ticket authority; when omitted, an internal authority is created using `ticketSecret` or a random secret. */
-  readonly tickets?: TicketAuthority;
-  /** HMAC signing secret used when `tickets` is not provided. */
-  readonly ticketSecret?: string | Redacted.Redacted<string>;
   /** Optional persistence hook run during `settling` (hard-bounded by `settleTimeoutMs`). */
   readonly onDrainSnapshot?: (context: RoomDrainSnapshotContext) => Effect.Effect<void, unknown>;
   /** Per-connection inbound WS rate limit config. */
@@ -130,7 +125,80 @@ export type RoomModeOptions =
       readonly worldOptions?: RoomWorldOptions;
     };
 
-export type RoomManagerOptions = RoomManagerBaseOptions & RoomModeOptions;
+interface BuilderRoomOptions {
+  /** Constructs the room's `AppBuilder` (`netPlugin` for `"rollback"`, `replicationPlugin` for `"replication"`). */
+  readonly buildApp: (context: BuildRoomAppContext) => AppBuilder<any, any, any>;
+  /** Optional ticket authority; when omitted, an internal authority is created using `ticketSecret` or a random secret. */
+  readonly tickets?: TicketAuthority;
+  /** HMAC signing secret used when `tickets` is not provided. */
+  readonly ticketSecret?: string | Redacted.Redacted<string>;
+  readonly prepareApp?: never;
+  readonly bindRoom?: never;
+  readonly headless?: never;
+}
+
+export type PreparedRoomOptions = RoomManagerBaseOptions &
+  Extract<RoomModeOptions, { readonly mode: "replication" }> & {
+    readonly buildApp?: never;
+    readonly tickets?: never;
+    readonly ticketSecret: Redacted.Redacted<string>;
+    readonly headless: Pick<HeadlessOptions, "readFile" | "wasmModules">;
+    /** Return the fully loaded, unstepped App acquired in this room's Scope. */
+    readonly prepareApp: (
+      context: BuildRoomAppContext,
+    ) => Effect.Effect<App, RoomLoadFailure, Platform | Scope.Scope>;
+    /** Install scoped subscriptions while the room is still private. */
+    readonly bindRoom: (
+      room: ManagedRoomHandle<"replication">,
+    ) => Effect.Effect<void, RoomLoadFailure, Scope.Scope>;
+  };
+
+export type RoomManagerOptions =
+  (RoomManagerBaseOptions & RoomModeOptions & BuilderRoomOptions) | PreparedRoomOptions;
+
+function validateStartup(options: RoomManagerOptions): void {
+  if (
+    options.stepRate !== undefined &&
+    (!Number.isFinite(options.stepRate) || options.stepRate <= 0)
+  )
+    throw new TypeError("[server] stepRate must be positive and finite");
+  if (options.mode !== undefined && options.mode !== "rollback" && options.mode !== "replication")
+    throw new TypeError("[server] mode must be rollback or replication");
+  if (options.prepareApp === undefined) {
+    if (typeof options.buildApp !== "function")
+      throw new TypeError("[server] supply exactly one of buildApp or prepareApp");
+    if (options.headless !== undefined || options.bindRoom !== undefined)
+      throw new TypeError("[server] headless and bindRoom require prepareApp");
+    return;
+  }
+  if (options.buildApp !== undefined || typeof options.prepareApp !== "function")
+    throw new TypeError("[server] supply exactly one of buildApp or prepareApp");
+  if (options.mode !== "replication")
+    throw new TypeError("[server] prepareApp requires replication mode");
+  if (!options.headless || typeof options.headless !== "object" || Array.isArray(options.headless))
+    throw new TypeError("[server] prepareApp requires headless options");
+  const { readFile, wasmModules } = options.headless;
+  if (readFile !== undefined && typeof readFile !== "function")
+    throw new TypeError("[server] headless.readFile must be a function");
+  if (
+    wasmModules !== undefined &&
+    (!wasmModules ||
+      typeof wasmModules !== "object" ||
+      Array.isArray(wasmModules) ||
+      Object.values(wasmModules).some((module) => !(module instanceof WebAssembly.Module)))
+  )
+    throw new TypeError("[server] headless.wasmModules must contain compiled WASM modules");
+  if (Object.keys(options.headless).some((key) => key !== "readFile" && key !== "wasmModules"))
+    throw new TypeError(
+      "[server] prepareApp accepts only headless.readFile and headless.wasmModules",
+    );
+  if (typeof options.bindRoom !== "function")
+    throw new TypeError("[server] prepareApp requires bindRoom");
+  if (options.tickets !== undefined || !Redacted.isRedacted(options.ticketSecret))
+    throw new TypeError(
+      "[server] prepareApp requires a redacted ticketSecret and excludes tickets",
+    );
+}
 
 export type RoomModeOf<O extends RoomManagerOptions> = O extends { readonly mode: "replication" }
   ? "replication"
@@ -195,6 +263,7 @@ export interface RoomManagerApi<M extends RoomHostMode = RoomHostMode> {
     ManagedRoomHandle<M>,
     | ServerDrainError
     | RoomCapacityError
+    | RoomLoadFailure
     | AppBuildError
     | NetSessionError
     | InvalidRoomTransitionError
@@ -244,11 +313,8 @@ export class RoomManager extends Context.Service<RoomManager, RoomManagerApi>()(
 interface CreatingRoomEntry {
   readonly roomId: string;
   readonly roomInstanceId: string;
-  readonly scope: Scope.Closeable;
   readonly doneDeferred: Deferred.Deferred<void>;
-  state: Extract<RoomState, { readonly phase: "creating" }>;
-  abortedByDrain: boolean;
-  setupFiber: Fiber.Fiber<unknown, unknown> | undefined;
+  readonly state: Extract<RoomState, { readonly phase: "creating" }>;
 }
 
 interface InternalRoomBase {
@@ -260,7 +326,6 @@ interface InternalRoomBase {
   readonly platform: HeadlessPlatform;
   readonly transport: ServerRoomTransport;
   readonly scope: Scope.Closeable;
-  readonly stopLoop: () => void;
   readonly closedDeferred: Deferred.Deferred<Extract<RoomState, { readonly phase: "closed" }>>;
   readonly admission: RoomAdmissionController;
   settlingStarted: boolean;
@@ -282,6 +347,7 @@ export function createRoomManager(
   options: RoomManagerOptions,
 ): Effect.Effect<RoomManagerApi<any>, never, Scope.Scope> {
   return Effect.gen(function* () {
+    validateStartup(options);
     const mode: RoomHostMode = options.mode ?? "rollback";
     const firstSeat = mode === "replication" ? 1 : 0;
     const stepRate = options.stepRate ?? DEFAULT_STEP_RATE;
@@ -305,10 +371,18 @@ export function createRoomManager(
     const activeRooms = new Map<string, InternalRoom>();
     const closedStates = new Map<string, Extract<RoomState, { readonly phase: "closed" }>>();
     const drainDeferred = yield* Deferred.make<void>();
+    const abortSetup = yield* Deferred.make<never, ServerDrainError>();
     // Single process-level O(1) monotonic u64 epoch scalar (zero per-room epoch map!)
     let nextBundledRoomEpoch = 0n;
-    let draining = false;
-    let drainStarted = false;
+    const isDraining = () => Deferred.isDoneUnsafe(abortSetup);
+    const beginDrain = () => {
+      Deferred.doneUnsafe(
+        abortSetup,
+        Effect.fail(
+          new ServerDrainError({ detail: "room creation aborted because server is draining" }),
+        ),
+      );
+    };
 
     const recordClosedState = (
       roomId: string,
@@ -369,8 +443,6 @@ export function createRoomManager(
           if (settled.ok) room.admission.state = settled.state;
         }
 
-        // Freeze simulation stepping immediately once entering `settling`.
-        room.stopLoop();
         room.admission.pendingUpgradeSeats.clear();
 
         let settleError: string | undefined;
@@ -451,26 +523,19 @@ export function createRoomManager(
           }
         }
 
-        room.admission.state = closedState;
         room.transport.broadcastClose(WS_CLOSE_GOING_AWAY, closedState.closeReason);
-        room.transport.close(closedState.closeReason);
-        if (activeRooms.get(room.roomId) === room) {
-          activeRooms.delete(room.roomId);
-        }
+        yield* Scope.close(room.scope, Exit.void);
+        room.admission.state = closedState;
+        activeRooms.delete(room.roomId);
         recordClosedState(room.roomId, closedState);
-
-        const closeExit = yield* Effect.exit(Scope.close(room.scope, Exit.void));
-        if (Exit.isFailure(closeExit)) {
-          log.error("room scope close failed during settle", {
-            roomId: room.roomId,
-            error: Cause.pretty(closeExit.cause),
-          });
-        }
         yield* Deferred.succeed(room.closedDeferred, closedState);
       }).pipe(
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
-            const errText = Cause.pretty(cause);
+            const cleanup = yield* Effect.exit(Scope.close(room.scope, Exit.failCause(cause)));
+            const errText = Cause.pretty(
+              Exit.isFailure(cleanup) ? Cause.combine(cause, cleanup.cause) : cause,
+            );
             log.error("unexpected failure during room settle", {
               roomId: room.roomId,
               reason,
@@ -509,16 +574,6 @@ export function createRoomManager(
           return yield* restore(Deferred.await(room.closedDeferred));
         }),
       );
-
-    const abortCreatingRoom = (entry: CreatingRoomEntry): Effect.Effect<void> =>
-      Effect.gen(function* () {
-        entry.abortedByDrain = true;
-        if (entry.setupFiber) {
-          yield* Effect.forkDetach(Fiber.interrupt(entry.setupFiber));
-        }
-        yield* Effect.exit(Scope.close(entry.scope, Exit.void));
-        yield* Deferred.await(entry.doneDeferred);
-      });
 
     const runRoomLoop = (room: InternalRoom): Effect.Effect<void> =>
       Effect.gen(function* () {
@@ -602,7 +657,7 @@ export function createRoomManager(
                   readonly maxSpectators: number;
                 }
               | { readonly ok: false; readonly error: ServerDrainError | RoomCapacityError } => {
-              if (draining) {
+              if (isDraining()) {
                 return {
                   ok: false,
                   error: new ServerDrainError({
@@ -659,11 +714,8 @@ export function createRoomManager(
               const entry: CreatingRoomEntry = {
                 roomId,
                 roomInstanceId: randomUUID(),
-                scope: roomScope,
                 doneDeferred,
                 state: initialState,
-                abortedByDrain: false,
-                setupFiber: undefined,
               };
               creatingRooms.set(roomId, entry);
               return { ok: true, entry, seed, maxPlayers, maxSpectators };
@@ -677,30 +729,7 @@ export function createRoomManager(
 
           const { entry, seed, maxPlayers, maxSpectators } = reservation;
           const { roomId, roomInstanceId } = entry;
-          let promoted = false;
-          let cleaned = false;
-
-          const cleanupUnpromoted = (cause?: Cause.Cause<unknown>): Effect.Effect<void> =>
-            Effect.gen(function* () {
-              if (promoted || cleaned) return;
-              cleaned = true;
-              if (entry.setupFiber) {
-                yield* Fiber.interrupt(entry.setupFiber);
-              }
-              if (creatingRooms.get(roomId) === entry) {
-                creatingRooms.delete(roomId);
-              }
-              yield* Effect.exit(Scope.close(roomScope, cause ? Exit.failCause(cause) : Exit.void));
-              yield* Deferred.succeed(doneDeferred, undefined);
-            });
-
           const setup = Effect.gen(function* () {
-            if (entry.abortedByDrain || draining) {
-              return yield* new ServerDrainError({
-                detail: "server began draining while room was being created",
-              });
-            }
-
             if (nextBundledRoomEpoch >= MAX_UINT64) {
               return yield* new RoomCapacityError({
                 roomId,
@@ -709,11 +738,19 @@ export function createRoomManager(
             }
             const fenceEpoch = ++nextBundledRoomEpoch;
 
-            const transport: ServerRoomTransport = options.transportFactory
-              ? options.transportFactory(roomId)
-              : new ServerWsTransport(roomId, options.rateLimit);
-
-            const roomRef: { current?: InternalRoom } = {};
+            const admission = createRoomAdmissionController({
+              roomId,
+              fence: {
+                roomInstanceId,
+                roomIncarnation: roomInstanceId,
+                fenceEpoch,
+                ownerServerId: "bundled",
+                ownerGen: 1n,
+                allowUnboundV1Ticket: true,
+              },
+              initialState: entry.state,
+              initialNowMs: nowMs,
+            });
 
             const booted = yield* bootRoomHost<HeadlessPlatform>({
               roomId,
@@ -726,44 +763,17 @@ export function createRoomManager(
               gracePeriodMs,
               mode,
               ...(options.mode === "replication"
-                ? options.worldOptions !== undefined
-                  ? { worldOptions: options.worldOptions }
-                  : {}
-                : options.hostOptions !== undefined
-                  ? { hostOptions: options.hostOptions }
-                  : {}),
-              platformLayer: headlessPlatform(),
-              buildApp: options.buildApp,
-              transport,
-              canStart: () =>
-                roomRef.current ? mayRoomStep(roomRef.current.admission.state) : false,
-              closeReason: "room scope closed",
-            }).pipe(Scope.provide(roomScope));
-
-            const readyNowMs = yield* Clock.currentTimeMillis;
-            const readyState = yield* transitionRoom(entry.state, {
-              type: "ready",
-              nowMs: readyNowMs,
-            });
-
-            if (entry.abortedByDrain || draining) {
-              return yield* new ServerDrainError({
-                detail: "server began draining before room became ready",
-              });
-            }
-
-            const admission = createRoomAdmissionController({
-              roomId,
-              fence: {
-                roomInstanceId,
-                roomIncarnation: roomInstanceId,
-                fenceEpoch,
-                ownerServerId: "bundled",
-                ownerGen: 1n,
-                allowUnboundV1Ticket: true,
-              },
-              initialState: readyState,
-              initialNowMs: readyNowMs,
+                ? options.worldOptions && { worldOptions: options.worldOptions }
+                : options.hostOptions && { hostOptions: options.hostOptions }),
+              platformLayer: headlessPlatform(options.headless),
+              ...(options.prepareApp
+                ? { prepareApp: options.prepareApp }
+                : { buildApp: options.buildApp }),
+              createTransport: () =>
+                options.transportFactory
+                  ? options.transportFactory(roomId)
+                  : new ServerWsTransport(roomId, options.rateLimit),
+              canStart: () => mayRoomStep(admission.state),
             });
 
             const internal: InternalRoom = {
@@ -773,9 +783,8 @@ export function createRoomManager(
               seed,
               app: booted.app,
               platform: booted.platform,
-              transport,
+              transport: booted.transport,
               scope: roomScope,
-              stopLoop: booted.stopLoop,
               closedDeferred,
               admission,
               settlingStarted: false,
@@ -783,46 +792,65 @@ export function createRoomManager(
                 ? { mode: "replication", host: booted.host }
                 : { mode: "rollback", host: booted.host }),
             };
-            roomRef.current = internal;
+            const handle = toHandle(internal);
+            if (options.bindRoom && handle.mode === "replication") {
+              yield* options
+                .bindRoom(handle)
+                .pipe(Effect.provideService(Platform, internal.platform));
+            }
+            yield* Effect.acquireRelease(
+              Effect.sync(() =>
+                admission.bindTransportEvents(internal.transport, {
+                  gracePeriodMs,
+                  ...(input.autoStartAtPlayers !== undefined && {
+                    autoStartAtPlayers: input.autoStartAtPlayers,
+                  }),
+                  getNowMs: () => admission.lastKnownNowMs,
+                  onDrainingAllLeft: () => {
+                    runBg(settleRoom(internal, "all_left"));
+                  },
+                }),
+              ),
+              (unsubscribe) => Effect.sync(unsubscribe),
+            );
+            yield* Effect.forkIn(
+              Deferred.await(doneDeferred).pipe(Effect.andThen(runRoomLoop(internal))),
+              roomScope,
+            );
+            return { internal, handle };
+          }).pipe(Scope.provide(roomScope));
 
-            const unsub = admission.bindTransportEvents(transport, {
-              gracePeriodMs,
-              ...(input.autoStartAtPlayers !== undefined && {
-                autoStartAtPlayers: input.autoStartAtPlayers,
-              }),
-              getNowMs: () => admission.lastKnownNowMs,
-              onDrainingAllLeft: () => {
-                runBg(settleRoom(internal, "all_left"));
-              },
-            });
-            yield* Scope.addFinalizer(roomScope, Effect.sync(unsub));
-
+          // The caller owns preparation. Drain interrupts it and waits for the same cleanup.
+          return yield* Effect.gen(function* () {
+            const { internal, handle } = yield* restore(
+              Effect.raceFirst(setup, Deferred.await(abortSetup)),
+            );
+            const readyNowMs = yield* restore(Clock.currentTimeMillis);
+            if (isDraining() || creatingRooms.get(roomId) !== entry) {
+              return yield* new ServerDrainError({
+                detail: "room reservation retired before publication",
+              });
+            }
+            const ready = applyRoomTransition(entry.state, { type: "ready", nowMs: readyNowMs });
+            if (!ready.ok) return yield* ready.error;
+            internal.admission.lastKnownNowMs = readyNowMs;
+            internal.admission.state = ready.state;
             creatingRooms.delete(roomId);
             activeRooms.set(roomId, internal);
-            promoted = true;
-            yield* Effect.forkIn(runRoomLoop(internal), roomScope);
-            yield* Deferred.succeed(doneDeferred, undefined);
-            return toHandle(internal);
-          });
-
-          const setupFiber = yield* Effect.forkDetach(setup);
-          entry.setupFiber = setupFiber;
-
-          const exit = yield* restore(Fiber.await(setupFiber)).pipe(
-            Effect.onInterrupt(() => cleanupUnpromoted()),
+            Deferred.doneUnsafe(doneDeferred, Effect.void);
+            return handle;
+          }).pipe(
+            Effect.onError((cause) =>
+              Scope.close(roomScope, Exit.failCause(cause)).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    if (creatingRooms.get(roomId) === entry) creatingRooms.delete(roomId);
+                    Deferred.doneUnsafe(doneDeferred, Effect.void);
+                  }),
+                ),
+              ),
+            ),
           );
-
-          if (Exit.isSuccess(exit)) {
-            return exit.value;
-          }
-
-          yield* cleanupUnpromoted(exit.cause);
-          if (entry.abortedByDrain) {
-            return yield* new ServerDrainError({
-              detail: "room creation aborted because server is draining",
-            });
-          }
-          return yield* Effect.failCause(exit.cause);
         }),
       );
 
@@ -972,11 +1000,10 @@ export function createRoomManager(
 
     const executeDrain = (reason: SettleReason): Effect.Effect<void> =>
       Effect.gen(function* () {
-        draining = true;
         const nowMs = yield* Clock.currentTimeMillis;
 
         const creating = Array.from(creatingRooms.values());
-        const creatingWaiters = creating.map((entry) => abortCreatingRoom(entry));
+        const creatingWaiters = creating.map((entry) => Deferred.await(entry.doneDeferred));
 
         const rooms = Array.from(activeRooms.values());
         const roomWaiters: Effect.Effect<unknown>[] = [...creatingWaiters];
@@ -1024,9 +1051,8 @@ export function createRoomManager(
     const drain: RoomManagerApi["drain"] = (reason = "server_drain") =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          if (!drainStarted) {
-            drainStarted = true;
-            draining = true;
+          if (!isDraining()) {
+            beginDrain();
             yield* Effect.forkDetach(executeDrain(reason));
           }
           return yield* restore(Deferred.await(drainDeferred));
@@ -1035,11 +1061,11 @@ export function createRoomManager(
 
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
-        draining = true;
+        beginDrain();
         const creating = Array.from(creatingRooms.values());
         const rooms = Array.from(activeRooms.values());
         const tasks: Effect.Effect<unknown>[] = [
-          ...creating.map((entry) => abortCreatingRoom(entry)),
+          ...creating.map((entry) => Deferred.await(entry.doneDeferred)),
           ...rooms.map((room) => settleRoom(room, "server_drain")),
         ];
         if (tasks.length > 0) {
@@ -1059,7 +1085,7 @@ export function createRoomManager(
 
     return {
       tickets,
-      isDraining: () => draining,
+      isDraining,
       createRoom,
       getRoom: (roomId) => {
         const room = activeRooms.get(roomId);

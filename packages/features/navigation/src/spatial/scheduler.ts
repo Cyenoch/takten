@@ -232,6 +232,7 @@ export function createRoutes(
   const api = {
     asset,
     digest: asset.digest,
+    geometry: surface.geometry,
     scene: surface.scene,
     limits: Object.freeze(limits),
     isLinkOpen(name: string) {

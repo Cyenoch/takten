@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readModelDescriptor3D } from "@takten/assets";
 import { createHostEffect, DockerRunner, ENGINE_ROOT, ServiceProber } from "@takten/tools-host";
-import { Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect";
+import { Deferred, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect";
 
 import {
   foldersToWatch,
@@ -70,8 +70,23 @@ async function serve(root: string, print: (error: unknown) => void = () => {}) {
     async listen(page: string) {
       const [, path] = /new EventSource\("([^"]+)"\)/.exec(page) ?? [];
       const reader = (await get(path as string)).body!.pipeThrough(new TextDecoderStream());
-      const messages = reader.getReader();
-      return async () => ((await messages.read()).value ?? "").trim();
+      // An HTTP chunk can contain a partial event or several complete events.
+      const messages = Stream.fromReadableStream({
+        evaluate: () => reader,
+        onError: (error) => error,
+      })
+        .pipe(
+          Stream.splitLines,
+          Stream.split((line) => line === ""),
+          Stream.map((lines) => lines.join("\n")),
+          Stream.toReadableStream<string>(),
+        )
+        .getReader();
+      return async () => {
+        const event = await messages.read();
+        if (event.done) throw new Error("Development event stream closed");
+        return event.value;
+      };
     },
     [Symbol.asyncDispose]: () => Effect.runPromise(Scope.close(scope, Exit.void)),
   };

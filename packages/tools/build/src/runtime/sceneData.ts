@@ -27,6 +27,7 @@ export function withSceneData<P extends PlatformApi>(
   scenes: ScenesInSubpackages,
   add: (scene: SceneData) => void,
 ): P {
+  if (Object.keys(scenes).length === 0) return platform;
   return Object.assign(Object.create(platform) as P, {
     loadSubpackage(...args: Parameters<PlatformApi["loadSubpackage"]>) {
       return Effect.gen(function* () {

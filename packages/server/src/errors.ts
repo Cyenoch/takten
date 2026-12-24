@@ -1,5 +1,16 @@
 import { Schema } from "effect";
 
+/** A safe, logical dependency name and revision belong in detail. */
+export class RoomLoadFailure extends Schema.TaggedError<RoomLoadFailure>()("RoomLoadFailure", {
+  roomId: Schema.String,
+  stage: Schema.Literals(["platform", "build", "scene", "bind"]),
+  detail: Schema.String,
+}) {
+  override get message(): string {
+    return `[server/room] "${this.roomId}" ${this.stage}: ${this.detail}`;
+  }
+}
+
 /** Raised when an illegal room lifecycle transition is attempted. */
 export class InvalidRoomTransitionError extends Schema.TaggedError<InvalidRoomTransitionError>()(
   "InvalidRoomTransitionError",

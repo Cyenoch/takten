@@ -63,12 +63,12 @@ function hitRank(kind: Match["hitKind"]) {
   return kind === "killed" ? 2 : kind === "broken" ? 1 : 0;
 }
 
-function matchStep(app: App) {
+function matchStep(app: App, start: "menu" | "match") {
   const { world } = app;
   const targets = bindTargets(app);
   const physics = app.get(Physics3D);
   const input = readInput(app, controls);
-  const assets = app.get(Assets);
+  const assets = app.tryGet(Assets);
   const players = world.query(Round, Soldier, Read(Transform3D));
   const squadStep = squad(app);
   const assist = aimAssist(app);
@@ -89,7 +89,7 @@ function matchStep(app: App) {
   const dropHit = createHitBuffer3D();
   const shooterFacing = { aimX: 0, aimZ: -1, dash: 0 };
   const motorIntent = { x: 0, z: 0, acceleration: 0 };
-  const sound = {
+  const sound = assets && {
     rifle: assets.asset("sound", "rifle-a.wav"),
     scatter: assets.asset("sound", "scatter.wav"),
     reload: assets.asset("sound", "reload.wav"),
@@ -168,7 +168,7 @@ function matchStep(app: App) {
       sourceZ: hasFrom ? fromZ - hereZ : 0,
     });
     const killed = damage === victimHealth;
-    if (victimSlot === 0 && source !== undefined)
+    if (sound && victimSlot === 0 && source !== undefined)
       emitSound(world, sound.wound, { bus: mix.feedback, volume: 0.38, priority: 4 });
     if (!killed && victimSlot !== 0 && hasFrom && world.has(id, Senses3D)) {
       if (!world.getField(id, Senses3D, "visible")) {
@@ -255,15 +255,16 @@ function matchStep(app: App) {
     const precision = weapon === "marksman";
     shotOrigin.x = at.x;
     shotOrigin.z = at.z;
-    emitSound3D(world, sound[weapon], {
-      at: shotOrigin,
-      minDistance: 3,
-      maxDistance: 25,
-      bus: mix.weapons,
-      volume: hero ? 0.56 : 0.32,
-      priority: hero ? 3 : 1,
-      obstruction: { layers: 1, occludedGain: 0.32, body: id },
-    });
+    if (sound)
+      emitSound3D(world, sound[weapon], {
+        at: shotOrigin,
+        minDistance: 3,
+        maxDistance: 25,
+        bus: mix.weapons,
+        volume: hero ? 0.56 : 0.32,
+        priority: hero ? 3 : 1,
+        obstruction: { layers: 1, occludedGain: 0.32, body: id },
+      });
     makeNoise3D(world, at, precision ? 27 : heavy ? 21 : 17, id);
     actor[weapon]--;
     actor.cooldown = hero ? gun.interval : heavy ? 42 : precision ? 40 : 10;
@@ -417,7 +418,7 @@ function matchStep(app: App) {
       player.dash = 12;
       player.dashWait = 112;
       makeNoise3D(world, at, 9, id);
-      emitSound(world, sound.slide, { bus: mix.movement, volume: 0.24 });
+      if (sound) emitSound(world, sound.slide, { bus: mix.movement, volume: 0.24 });
     }
     const shooting = firing && player.trigger !== "blocked";
     const useBuffered = input.buffered("use", 7);
@@ -452,7 +453,7 @@ function matchStep(app: App) {
         requestScene(world, relay);
         return;
       }
-      const begin = input.justPressed("begin");
+      const begin = input.justPressed("begin") || (start === "match" && app.stepIndex === 0);
       if (round.phase === "menu") {
         input.vector("move", move);
         if (!world.resource(Matches).played && !begin && !move.x && !move.y) return;
@@ -473,7 +474,7 @@ function matchStep(app: App) {
       round.elapsed++;
       const status = round.ring;
       forecast(round);
-      if (status !== round.ring && round.ring === "closing")
+      if (sound && status !== round.ring && round.ring === "closing")
         emitSound(world, sound.storm, { volume: 0.34, priority: 3 });
       const trigger = playerInput(player, hero, here, round);
       squadStep(round, dt);
@@ -505,13 +506,13 @@ function matchStep(app: App) {
             actor.stride > 0.5 ? 0.14 : -0.14,
           );
           const weight = 0.55 + 0.45 * Math.min(1, motor.gait / 4);
-          if (id === player) {
+          if (sound && id === player) {
             emitSound(world, sound.boots, {
               bus: mix.movement,
               volume: 0.135 * weight,
               priority: 0,
             });
-          } else if (detHypot(at.x - here.x, at.z - here.z) < 13) {
+          } else if (sound && detHypot(at.x - here.x, at.z - here.z) < 13) {
             emitSound3D(world, sound.foot, {
               at,
               bus: mix.movement,
@@ -549,7 +550,7 @@ function matchStep(app: App) {
         if (actor[weapon] === 0 || reloadRequested) {
           if (reloadRequested) input.consume("reload");
           actor.busy = gun.reload;
-          if (id === player)
+          if (sound && id === player)
             emitSound(world, sound.reload, { bus: mix.gear, volume: 0.32, priority: 1 });
           return;
         }
@@ -572,7 +573,7 @@ function matchStep(app: App) {
           if (burst === 1) actor.cooldown = 36 + Math.floor(world.rng.nextFloat() * 24);
         }
       });
-      if (round.hit === round.elapsed) {
+      if (sound && round.hit === round.elapsed) {
         const killed = round.lastKill === round.elapsed;
         const shattered = round.armorBreak === round.elapsed;
         emitSound(world, killed ? sound.kill : shattered ? sound.crack : sound.hit, {
@@ -582,7 +583,8 @@ function matchStep(app: App) {
         });
       }
       if (round.phase !== "active") {
-        emitSound(world, hero.health ? sound.won : sound.lost, { priority: 6, volume: 0.58 });
+        if (sound)
+          emitSound(world, hero.health ? sound.won : sound.lost, { priority: 6, volume: 0.58 });
         combatants.each((id) => {
           if (world.has(id, NavAgent3D)) stopAgent3D(world, id);
         });
@@ -590,13 +592,15 @@ function matchStep(app: App) {
     });
 }
 
-export const battle: Plugin = {
-  name: "frostline",
-  requires: ["navigation3d", "perception3d", "physics3d"],
-  build(b) {
-    b.component(Round, Soldier, Tactics, Supply, Frag)
-      .resource(Matches, Tracks, Targets, ShotViews)
-      .event(Shot, Eliminated, Collected, Detonated);
-    b.system("update", "frostline.battle", matchStep);
-  },
-};
+export function battle(start: "menu" | "match"): Plugin {
+  return {
+    name: "frostline",
+    requires: ["navigation3d", "perception3d", "physics3d"],
+    build(b) {
+      b.component(Round, Soldier, Tactics, Supply, Frag)
+        .resource(Matches, Tracks, Targets, ShotViews)
+        .event(Shot, Eliminated, Collected, Detonated);
+      b.system("update", "frostline.battle", (app) => matchStep(app, start));
+    },
+  };
+}

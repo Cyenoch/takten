@@ -1,6 +1,6 @@
 import { PlatformError, type PlatformApi } from "@takten/platform";
 import { Effect } from "effect";
-import { unzlibSync } from "fflate";
+import { unzlibSync } from "fflate/browser";
 
 /** The key in `PublishedAssets.files` of an image's ASTC form. */
 export const compressedPath = (path: string): string => `${path}.astc`;

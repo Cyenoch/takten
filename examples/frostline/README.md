@@ -17,3 +17,9 @@ Run `bun packages/tools/cli/src/main.ts dev examples/frostline` from the reposit
 The terrain bake uses [USGS 3DEP elevation](https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer) near 39.484° N, 106.175° W in Colorado. The snow surface, contour lines and placement of outer vegetation use the sampled relief. Roads, cover and compounds are authored for a 320 m arena. Movement and collision use a level playing surface.
 
 Run `bun test examples/frostline/src` for gameplay checks. [The effects scenario](scripts/vfx.ts) uses seed 42 for repeatable combat and pickups.
+
+## Relay server
+
+Build from the repository root with `bun run takten build examples/frostline --target server`. Run `bun examples/frostline/dist/server/server.js --verify` to enter the relay layout with seed 42, start through the room manager and print the third step's navigation, collision and gameplay projection. For a standalone executable, add `--aot` to the build and run the script named by `server.json` with `--verify`.
+
+The development host supplies `TICKET_SECRET` and receives the loopback URL over IPC. A standalone host reads `TICKET_SECRET`, `HOST` and `PORT` from its environment. The server prepares one waiting room with 32 authored slots and starts it when its first player connects. Ticket issuance belongs to the hosting application.

@@ -14,7 +14,13 @@ import {
   type ServerLifecycle,
   type ServerReadinessApi,
 } from "./http";
-import { createRoomManager, type RoomManagerApi, type RoomManagerOptions } from "./roomManager";
+import {
+  createRoomManager,
+  type RoomHostMode,
+  type RoomManagerApi,
+  type RoomManagerOptions,
+  type RoomModeOf,
+} from "./roomManager";
 import { matchRoomRoutePath } from "./roomRuntime";
 import type { SettleReason } from "./roomState";
 import type { BunRpcSocketLike, BunRpcWsData, TaktenRpcServerHandle } from "./rpc";
@@ -74,12 +80,15 @@ export interface BundledServerOptions {
   readonly installSignalHandlers?: boolean;
 }
 
-export interface BundledServer {
+type BundledMode<R extends BundledServerOptions["rooms"]> =
+  R extends RoomManagerApi<infer M> ? M : R extends RoomManagerOptions ? RoomModeOf<R> : never;
+
+export interface BundledServer<M extends RoomHostMode = RoomHostMode> {
   readonly url: string;
   readonly port: number;
   readonly hostname: string;
   readonly readiness: ServerReadinessApi;
-  readonly rooms: RoomManagerApi;
+  readonly rooms: RoomManagerApi<M>;
   /** Returns the WebSocket URL (`ws://...`) for a room without embedding any ticket. */
   readonly wsUrl: (roomId: string) => string;
   /** Direct web handler for `/api/*`, `/rpc`, `/healthz`, `/readyz`, and optional `staticDir` (useful for zero-port inspection). */
@@ -146,7 +155,7 @@ function jsonErrorResponse(status: number, body: Record<string, unknown>): Respo
 export function createBundledServer<O extends BundledServerOptions>(
   options: O,
 ): Effect.Effect<
-  BundledServer,
+  BundledServer<BundledMode<O["rooms"]>>,
   O["staticDir"] extends string | URL ? StaticRootInvalidError : never,
   Scope.Scope
 > {

@@ -20,7 +20,7 @@ import { codeForRun } from "./codeHash";
 import { generatedModule } from "./engineResolver";
 import { compileProjectI18n } from "./i18n";
 import { buildTools } from "./index";
-import { documentsInCode, type GeneratedDocuments } from "./projectTypes";
+import { developmentDocuments, type GeneratedDocuments } from "./projectTypes";
 import { withAssetPaths } from "./runtime/assetPaths";
 import type { GameModule } from "./runtime/createGameApp";
 import { openRun, type GameRun } from "./runtime/gameRun";
@@ -41,10 +41,10 @@ interface TestProject {
   lifecycle: Promise<void>;
 }
 
-function projectRoot(dir: string): string {
+function projectRoot(dir: string): string | undefined {
   for (let at = resolve(dir); ; at = dirname(at)) {
     if (existsSync(configFile(at))) return realpathSync(at);
-    if (at === dirname(at)) throw new Error(`[test] ${dir} is not in a project: no takten.json`);
+    if (at === dirname(at)) return undefined;
   }
 }
 
@@ -119,7 +119,7 @@ async function assertFresh(
     : undefined;
 
   const freshDocuments = JSON.parse(
-    JSON.stringify(documentsInCode(project, documents.data)),
+    JSON.stringify(developmentDocuments(project, documents)),
   ) as Record<string, unknown>;
   const freshNames = JSON.parse(JSON.stringify(documents.names)) as Record<string, unknown>;
   const freshPlayedByCode = JSON.parse(JSON.stringify(documents.playedByCode)) as unknown[];
@@ -241,35 +241,19 @@ function releaseRun(entry: TestProject): Promise<void> {
   });
 }
 
-/**
- * Exposes `.takten/*.ts` as `@project/*` inside Bun tests even on a cold checkout where
- * `.takten/tsconfig.json` did not exist when the Bun process started.
- */
-const registeredModules = new Set<string>();
-let activeProjectRoot: string | undefined;
-
-function registerGeneratedModules(root: string): void {
-  activeProjectRoot = root;
-  const dir = join(root, ".takten");
-  if (!existsSync(dir)) return;
-  for (const file of new Bun.Glob("*.ts").scanSync(dir)) {
-    if (file.endsWith(".d.ts")) continue;
-    const name = file.slice(0, -".ts".length);
-    const specifier = `@project/${name}`;
-    if (registeredModules.has(specifier)) continue;
-    registeredModules.add(specifier);
-    Bun.plugin({
-      name: `engine-test-module-${name}`,
-      setup(build) {
-        build.module(specifier, async () => {
-          const target = join(activeProjectRoot ?? root, ".takten", file);
-          const mod = await import(target);
-          return { exports: { ...mod }, loader: "object" };
-        });
-      },
+// Cold checkouts can generate tsconfig paths after Bun has already cached its
+// resolution settings. Resolve by importer so each project's module has its own URL.
+Bun.plugin({
+  name: "takten-test-project",
+  setup(build) {
+    build.onResolve({ filter: /^@project\/[\w.-]+$/ }, ({ path, importer }) => {
+      if (!isAbsolute(importer)) return;
+      const root = projectRoot(dirname(importer));
+      if (!root || !projects.has(root)) return;
+      return { path: join(root, ".takten", path.slice("@project/".length) + ".ts") };
     });
-  }
-}
+  },
+});
 
 // What builds replace with a literal.
 process.env["PLATFORM"] ??= "headless";
@@ -283,6 +267,7 @@ export async function openTestGame(dir: string, options: TestGameOptions): Promi
     );
   }
   const root = projectRoot(dir);
+  if (!root) throw new Error(`[test] ${dir} is not in a project: no takten.json`);
   const frozen = isFrozenDocumentsMode(options);
   let opening = projects.get(root);
   if (!opening) {
@@ -328,7 +313,6 @@ export async function openTestGame(dir: string, options: TestGameOptions): Promi
   };
 
   try {
-    registerGeneratedModules(project.root);
     const { startScene } = project.config;
     const compiledI18n =
       target !== undefined ? await compileProjectI18n(project, target) : undefined;

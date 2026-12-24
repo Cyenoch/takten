@@ -17,6 +17,7 @@ import { Context, Effect, Layer, Scope } from "effect";
 import {
   InvalidRoomTransitionError,
   RoomCapacityError,
+  RoomLoadFailure,
   RoomPolicyError,
   TicketError,
 } from "./errors";
@@ -571,7 +572,15 @@ function evaluateAdmission(
   };
 }
 
-export interface BootRoomHostOptions<P extends RoomRuntimePlatform = RoomRuntimePlatform> {
+export interface RoomAppContext<P> {
+  readonly roomId: string;
+  readonly seed: number;
+  readonly stepRate: number;
+  readonly maxPlayers: number;
+  readonly platform: P;
+}
+
+export type BootRoomHostOptions<P extends RoomRuntimePlatform, T extends ServerRoomTransport> = {
   readonly roomId: string;
   readonly roomIncarnation: string;
   readonly fenceEpoch: bigint;
@@ -584,37 +593,66 @@ export interface BootRoomHostOptions<P extends RoomRuntimePlatform = RoomRuntime
   readonly hostOptions?: RoomHostOptions;
   readonly worldOptions?: RoomWorldOptions;
   readonly platformLayer: Layer.Layer<Platform>;
-  readonly buildApp: (context: {
-    readonly roomId: string;
-    readonly seed: number;
-    readonly stepRate: number;
-    readonly maxPlayers: number;
-    readonly platform: P;
-  }) => AppBuilder<any, any, any>;
-  readonly transport: ServerRoomTransport;
+  readonly createTransport: () => T;
   readonly canStart: () => boolean;
   readonly closeReason?: string;
-}
+} & (
+  | {
+      readonly buildApp: (context: RoomAppContext<P>) => AppBuilder<any, any, any>;
+      readonly prepareApp?: never;
+    }
+  | {
+      readonly prepareApp: (
+        context: RoomAppContext<P>,
+      ) => Effect.Effect<App, RoomLoadFailure, Platform | Scope.Scope>;
+      readonly buildApp?: never;
+    }
+);
 
 export type BootRoomHostResult<
   P extends RoomRuntimePlatform = RoomRuntimePlatform,
-  M extends RoomHostMode = RoomHostMode,
+  T extends ServerRoomTransport = ServerRoomTransport,
 > = {
   readonly app: App;
   readonly platform: P;
-  readonly stopLoop: () => void;
-} & RoomHostByMode[M];
+  readonly transport: T;
+} & RoomHostByMode[RoomHostMode];
 
 /**
  * Shared runtime-agnostic room boot helper used by both `RoomManager` and `RoomDurableObject`.
  * Validates replication `maxPlayers` (`1..63`), builds the headless `App`, wires `hostGame` or
  * `hostWorld`, starts the fixed-step loop, and registers scoped teardown finalizers.
  */
-export const bootRoomHost = <P extends RoomRuntimePlatform = RoomRuntimePlatform>(
-  options: BootRoomHostOptions<P>,
-): Effect.Effect<BootRoomHostResult<P>, AppBuildError | NetSessionError, Scope.Scope> =>
+export const bootRoomHost = <
+  P extends RoomRuntimePlatform,
+  T extends ServerRoomTransport = ServerRoomTransport,
+>(
+  options: BootRoomHostOptions<P, T>,
+): Effect.Effect<
+  BootRoomHostResult<P, T>,
+  AppBuildError | RoomLoadFailure | NetSessionError,
+  Scope.Scope
+> =>
   Effect.gen(function* () {
     const roomScope = yield* Scope.Scope;
+    const closeReason = options.closeReason ?? "room scope closed";
+    // Both net sessions own their transport once attached. Before that, boot owns it.
+    let owner: "boot" | "session" = "boot";
+    const transport = yield* Effect.acquireRelease(
+      Effect.try({
+        try: options.createTransport,
+        catch: () =>
+          new RoomLoadFailure({
+            roomId: options.roomId,
+            stage: "platform",
+            detail: "transport acquisition failed",
+          }),
+      }),
+      (acquired) =>
+        Effect.sync(() => {
+          if (owner === "boot") acquired.close(closeReason);
+        }),
+    );
     const platformCtx = yield* Layer.buildWithScope(options.platformLayer, roomScope);
     const platform = (Context.getOrUndefined(platformCtx, Headless) ??
       Context.getOrUndefined(platformCtx, Workers)) as P | undefined;
@@ -624,86 +662,104 @@ export const bootRoomHost = <P extends RoomRuntimePlatform = RoomRuntimePlatform
       );
     }
 
-    const builder = options.buildApp({
+    const context = {
       roomId: options.roomId,
       seed: options.seed,
       stepRate: options.stepRate,
       maxPlayers: options.maxPlayers,
       platform,
-    });
-    const app = yield* buildApp(builder).pipe(
-      Effect.provide(platformCtx),
-      Scope.provide(roomScope),
-    );
+    };
+    const preparation = options.prepareApp
+      ? options.prepareApp(context)
+      : buildApp(options.buildApp(context));
+    const app = yield* preparation.pipe(Effect.provide(platformCtx));
+    if (
+      options.prepareApp &&
+      ((app.options.seed ?? 1) !== options.seed ||
+        app.stepDt !== 1 / options.stepRate ||
+        app.options.rollback ||
+        app.options.deterministic ||
+        app.stepIndex !== 0)
+    ) {
+      return yield* new RoomLoadFailure({
+        roomId: options.roomId,
+        stage: "build",
+        detail:
+          "prepareApp must return an unstepped replication App with the requested seed and stepRate",
+      });
+    }
     app.setProfiler(() => performance.now());
 
-    const closeReason = options.closeReason ?? "room scope closed";
-
-    const hostBinding: RoomHostByMode[RoomHostMode] =
-      options.mode === "replication"
-        ? {
-            mode: "replication",
-            host: yield* Effect.acquireRelease(
-              Effect.try({
-                try: () => {
-                  if (
-                    !Number.isInteger(options.maxPlayers) ||
-                    options.maxPlayers < 1 ||
-                    options.maxPlayers > 63
-                  ) {
-                    throw new RangeError(
-                      `[server] replication room maxPlayers must be an integer in 1..63 (reserving seat 0 for HOST), got ${options.maxPlayers}`,
-                    );
-                  }
-                  return hostWorld(app, {
-                    ...options.worldOptions,
-                    transport: options.transport,
-                    clock: platform.clock,
-                    // HostWorld reserves seat 0 for the dedicated headless host, so N remote players require N + 1 slots (1..N).
-                    maxPlayers: options.maxPlayers + 1,
-                    maxSpectators: options.maxSpectators,
-                    resolvePeerAuth: (peer) => options.transport.resolvePeerAuth(peer),
-                    fenceEpoch: options.fenceEpoch,
-                    roomIncarnation: options.roomIncarnation,
-                    gracePeriodMs: options.gracePeriodMs,
-                  });
-                },
-                catch: (cause) =>
-                  new NetSessionError({
-                    operation: "host",
-                    detail: cause instanceof Error ? cause.message : String(cause),
+    const attached = yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        const hostBinding: RoomHostByMode[RoomHostMode] =
+          options.mode === "replication"
+            ? {
+                mode: "replication",
+                host: yield* Effect.acquireRelease(
+                  Effect.try({
+                    try: () => {
+                      if (
+                        !Number.isInteger(options.maxPlayers) ||
+                        options.maxPlayers < 1 ||
+                        options.maxPlayers > 63
+                      ) {
+                        throw new RangeError(
+                          `[server] replication room maxPlayers must be an integer in 1..63 (reserving seat 0 for HOST), got ${options.maxPlayers}`,
+                        );
+                      }
+                      return hostWorld(app, {
+                        ...options.worldOptions,
+                        transport,
+                        clock: platform.clock,
+                        // HostWorld reserves seat 0 for the dedicated headless host, so N remote players require N + 1 slots (1..N).
+                        maxPlayers: options.maxPlayers + 1,
+                        maxSpectators: options.maxSpectators,
+                        resolvePeerAuth: (peer) => transport.resolvePeerAuth(peer),
+                        fenceEpoch: options.fenceEpoch,
+                        roomIncarnation: options.roomIncarnation,
+                        gracePeriodMs: options.gracePeriodMs,
+                      });
+                    },
+                    catch: (cause) =>
+                      new NetSessionError({
+                        operation: "host",
+                        detail: cause instanceof Error ? cause.message : String(cause),
+                      }),
                   }),
-              }),
-              (session) => Effect.sync(() => session.close(closeReason)),
-            ).pipe(Scope.provide(roomScope)),
-          }
-        : {
-            mode: "rollback",
-            host: yield* hostGame(app, {
-              ...options.hostOptions,
-              transport: options.transport,
-              clock: platform.clock,
-              plays: false,
-              minPlayers: 0,
-              maxSpectators: options.maxSpectators,
-              resolvePeerAuth: (peer) => options.transport.resolvePeerAuth(peer),
-              canStart: options.canStart,
-            }).pipe(Scope.provide(roomScope)),
-          };
+                  (session) => Effect.sync(() => session.close(closeReason)),
+                ),
+              }
+            : {
+                mode: "rollback",
+                host: yield* hostGame(app, {
+                  ...options.hostOptions,
+                  transport,
+                  clock: platform.clock,
+                  plays: false,
+                  minPlayers: 0,
+                  maxSpectators: options.maxSpectators,
+                  resolvePeerAuth: (peer) => transport.resolvePeerAuth(peer),
+                  canStart: options.canStart,
+                }),
+              };
 
-    const stopLoop = startLoop(app, platform.clock);
-    yield* Scope.addFinalizer(
-      roomScope,
-      Effect.sync(() => {
-        stopLoop();
-        options.transport.close(closeReason);
+        owner = "session";
+        return hostBinding;
       }),
     );
-
-    return {
-      app,
-      platform,
-      stopLoop,
-      ...hostBinding,
-    };
+    // A scheduled tick is already one step. Reconstructing it from floating-point
+    // clock deltas at 60 Hz can yield alternating zero and double steps.
+    if (options.prepareApp) {
+      app.setStepper(() => {
+        if (!options.canStart()) return { steps: 0, alpha: 0 };
+        app.step();
+        return { steps: 1, alpha: 0 };
+      });
+    }
+    yield* Effect.acquireRelease(
+      Effect.sync(() => startLoop(app, platform.clock)),
+      (stop) => Effect.sync(stop),
+    );
+    return { app, platform, transport, ...attached };
   });

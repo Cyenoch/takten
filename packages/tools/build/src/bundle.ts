@@ -631,9 +631,22 @@ export function keepRead(
   return {
     name: "keep-read",
     setup(build) {
+      // For an unknown extension Bun 1.5 reports "js" and drops the file
+      // attribute in onLoad. onResolve still has the original import type.
+      const explicitFiles = new Set<string>();
+      if (build.config.target === "bun") {
+        build.onResolve({ filter: /./ }, ({ path, resolveDir, with: attributes }) => {
+          if (attributes?.type !== "file") return;
+          const file = Bun.resolveSync(path, resolveDir);
+          explicitFiles.add(file);
+          return { path: file };
+        });
+      }
       build.onLoad({ filter: /./ }, async ({ path, loader: inferred, with: attributes }) => {
         // Bun reports the extension's loader separately from an explicit import type.
-        const loader = (attributes?.type ?? inferred) as Bun.Loader;
+        const loader = explicitFiles.has(path)
+          ? "file"
+          : ((attributes?.type ?? inferred) as Bun.Loader);
         const known = given[path];
         if (known !== undefined) {
           if (path.endsWith(".wasm") && typeof known !== "string") verifyWasm(path, known);
@@ -904,6 +917,7 @@ export interface ServerBundle {
 }
 
 export interface ServerAotCompileOptions {
+  readonly inputHashes?: Readonly<Record<string, string>>;
   readonly files?: Bundle["read"];
   /** Absolute path of the standalone executable to write. */
   readonly outfile: string;
@@ -1022,6 +1036,7 @@ export async function compileServerAot(
     splitting: false,
     metafile: true,
     define: {
+      TAKTEN_SERVER_INPUTS: JSON.stringify(options.inputHashes ?? {}),
       "process.env.NODE_ENV": JSON.stringify("production"),
       "import.meta.env.BUILD_ID": JSON.stringify(buildId),
     },
@@ -1194,6 +1209,7 @@ export async function bundleServer(
   target: ServerTarget,
   entryPath: string,
   options: Pick<BundleOptions, "buildId" | "modules" | "sourceMaps" | "files"> & {
+    readonly inputHashes?: Readonly<Record<string, string>>;
     readonly provideDocuments?: () => Promise<void>;
   } = {},
 ): Promise<ServerBundle> {
@@ -1217,6 +1233,7 @@ export async function bundleServer(
     splitting: false,
     metafile: true,
     define: {
+      TAKTEN_SERVER_INPUTS: JSON.stringify(options.inputHashes ?? {}),
       "process.env.NODE_ENV": JSON.stringify("production"),
       "import.meta.env.BUILD_ID": JSON.stringify(buildId),
     },

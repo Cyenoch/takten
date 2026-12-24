@@ -118,6 +118,7 @@
         "@takten/render-pixi": "workspace:*",
         "@takten/replay": "workspace:*",
         "@takten/scene": "workspace:*",
+        "@takten/server": "workspace:*",
         "@takten/sprite": "workspace:*",
         "@takten/text": "workspace:*",
         "@takten/transform": "workspace:*",

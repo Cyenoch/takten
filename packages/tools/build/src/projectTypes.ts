@@ -277,6 +277,11 @@ export function documentsInCode(project: Project, data: CompiledDocuments["data"
   );
 }
 
+/** Bun runs the development backend directly against the on-disk project modules. */
+export function developmentDocuments(project: Project, documents: GeneratedDocuments) {
+  return project.config.server ? documents.data : documentsInCode(project, documents.data);
+}
+
 function documentExports(
   documents: CompiledDocuments["data"],
   navigation3D: CompiledDocuments["navigation3D"],
@@ -877,7 +882,7 @@ export const writeGenerated = Effect.fn("Build.writeGenerated")(function* (
       writeRecorded(
         project,
         "documents.ts",
-        documentsModule(documentsInCode(project, documents.data), documents),
+        documentsModule(developmentDocuments(project, documents), documents),
         record,
       ),
     );
