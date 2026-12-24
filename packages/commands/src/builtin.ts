@@ -11,6 +11,7 @@ import {
   textOf,
   type Diagnostic,
   type FieldType,
+  type EntityDomain,
   type JsonObject,
   type JsonValue,
   type PresetType,
@@ -42,6 +43,7 @@ const entity = Schema.String.annotate({
     "Stable id in that document, e.g. door-1 or slime-a/eye; an instance stands for its root",
 });
 const component = Schema.String;
+const domain = Schema.optionalKey(Schema.Literals(["game", "presentation"]));
 const fields = Schema.Record(Schema.String, Schema.Json).annotate({
   description: "Field values as documents write them: enum names, asset paths, entity ids",
 });
@@ -134,6 +136,10 @@ const create = defineCommand(
       description: "New id; slime-a/hat adds an entity to the instance slime-a",
     }),
     parent: Schema.optionalKey(entity),
+    domain,
+    presentation: Schema.optionalKey(
+      Schema.Struct({ components: Schema.Record(Schema.String, fields) }),
+    ),
     preset: Schema.optionalKey(
       Schema.String.annotate({
         description: "Preset id, e.g. sprite/sprite; a child of it becomes <entity>-<child>",
@@ -152,15 +158,26 @@ const create = defineCommand(
     for (const [name, values] of Object.entries(given)) {
       components[name] = { ...own(components, name), ...values };
     }
-    const create = (id: string, parent: string | undefined, all: Record<string, FieldValues>) => {
-      createEntity(draft, input.file, id, parent, {});
+    const create = (
+      id: string,
+      parent: string | undefined,
+      all: Record<string, FieldValues>,
+      side?: EntityDomain,
+    ) => {
+      createEntity(draft, input.file, id, parent, side === "presentation" ? { domain: side } : {});
       for (const [name, values] of Object.entries(all)) {
         addComponent(draft, input.file, id, name, values);
       }
     };
-    create(input.entity, input.parent, components);
+    create(input.entity, input.parent, components, input.domain ?? preset?.domain);
+    for (const [name, values] of Object.entries({
+      ...preset?.presentation,
+      ...input.presentation?.components,
+    })) {
+      addComponent(draft, input.file, input.entity, name, values, "presentation");
+    }
     for (const [child, all] of Object.entries(preset?.children ?? {})) {
-      create(`${input.entity}-${child}`, input.entity, all);
+      create(`${input.entity}-${child}`, input.entity, all, preset?.childDomains?.[child]);
     }
   },
 );
@@ -177,7 +194,8 @@ const instantiate = defineCommand(
     parent: Schema.optionalKey(entity),
     overrides: Schema.optionalKey(
       Schema.Record(Schema.String, Schema.Record(Schema.String, fields)).annotate({
-        description: "Entity id inside the prefab, then component, then field",
+        description:
+          "Stable part ID, then component and field. Use presentation.components on a mixed part",
       }),
     ),
   }),
@@ -186,7 +204,25 @@ const instantiate = defineCommand(
     createEntity(draft, input.file, input.entity, input.parent, { prefab: input.prefab });
     for (const [key, components] of Object.entries(input.overrides ?? {})) {
       for (const [name, values] of Object.entries(components)) {
-        setFields(draft, input.file, `${input.entity}/${key}`, name, values);
+        const id = `${input.entity}/${key}`;
+        if (name === "presentation") {
+          const map = values.components;
+          if (!isObject(map) || Object.keys(values).length !== 1)
+            throw notAllowed(
+              input.file,
+              ["entities", input.entity, "overrides", key, name],
+              "expected presentation.components",
+            );
+          for (const [component, fields] of Object.entries(map)) {
+            if (!isObject(fields))
+              throw notAllowed(
+                input.file,
+                ["entities", input.entity, "overrides", key, name, "components", component],
+                "expected component fields",
+              );
+            setFields(draft, input.file, id, component, fields, "presentation");
+          }
+        } else setFields(draft, input.file, id, name, values);
       }
     }
   },
@@ -339,8 +375,9 @@ const reparent = defineCommand(
 const set = defineCommand(
   "component.set",
   "Sets fields of a component. On a prefab instance this stores overrides, and drops those equal to the prefab.",
-  Schema.Struct({ file, entity, component, fields }),
-  (draft, input) => setFields(draft, input.file, input.entity, input.component, input.fields),
+  Schema.Struct({ file, entity, domain, component, fields }),
+  (draft, input) =>
+    setFields(draft, input.file, input.entity, input.component, input.fields, input.domain),
 );
 
 function addComponent(
@@ -349,9 +386,10 @@ function addComponent(
   id: string,
   name: string,
   values: FieldValues,
+  side?: EntityDomain,
 ): void {
   const type = componentType(draft, name);
-  const target = targetEntity(draft, path, id);
+  const target = targetEntity(draft, path, id, side);
   const { entity: resolved, at } = target;
   if (own(resolved.components, name)) {
     throw new CommandError({
@@ -360,38 +398,45 @@ function addComponent(
     });
   }
   if (at.kind === "own") {
-    const where = [...at.path, name];
+    const where = [...at.path, ...target.prefix, name];
     draft.set(path, where, checkFields(draft, path, where, type, values));
     return;
   }
-  const removed = [...at.layer, "removed", at.key, name];
+  const removed = [...at.layer, "removed", at.key, ...target.prefix, name];
   if (draft.get(path, removed) === true) {
     // The prefab has it: bring it back, with every field as if it were newly added.
     const all = [...type.fields]
       .filter(([field]) => fieldWriteError(type, field, "source") === null)
       .map(([field, t]) => [field, own(values, field) ?? t.default]);
     draft.set(path, removed, undefined);
-    setFields(draft, path, id, name, { ...values, ...Object.fromEntries(all) });
+    setFields(draft, path, id, name, { ...values, ...Object.fromEntries(all) }, side);
     return;
   }
-  const where = [...at.layer, "added", at.key, name];
+  const where = [...at.layer, "added", at.key, ...target.prefix, name];
   draft.set(path, where, checkFields(draft, path, where, type, values));
 }
 
 const addComponentCommand = defineCommand(
   "component.add",
   "Adds a component; fields that are not given have their defaults.",
-  Schema.Struct({ file, entity, component, fields: Schema.optionalKey(fields) }),
+  Schema.Struct({ file, entity, domain, component, fields: Schema.optionalKey(fields) }),
   (draft, input) =>
-    addComponent(draft, input.file, input.entity, input.component, input.fields ?? {}),
+    addComponent(
+      draft,
+      input.file,
+      input.entity,
+      input.component,
+      input.fields ?? {},
+      input.domain,
+    ),
 );
 
 const removeComponent = defineCommand(
   "component.remove",
   "Removes a component. On a prefab instance the prefab keeps it.",
-  Schema.Struct({ file, entity, component }),
+  Schema.Struct({ file, entity, domain, component }),
   (draft, input) => {
-    const target = targetEntity(draft, input.file, input.entity);
+    const target = targetEntity(draft, input.file, input.entity, input.domain);
     const { entity: resolved, at } = target;
     const name = input.component;
     if (!own(resolved.components, name)) {
@@ -401,9 +446,9 @@ const removeComponent = defineCommand(
     const ownPath = ownComponentPath(draft, input.file, target, name);
     if (ownPath) draft.set(input.file, ownPath, undefined);
     if (at.kind === "own" || !own(resolved.inherited ?? undefined, name)) return;
-    const overrides = [...at.layer, "overrides", at.key, name];
+    const overrides = [...at.layer, "overrides", at.key, ...target.prefix, name];
     if (draft.get(input.file, overrides)) draft.set(input.file, overrides, undefined);
-    draft.set(input.file, [...at.layer, "removed", at.key, name], true);
+    draft.set(input.file, [...at.layer, "removed", at.key, ...target.prefix, name], true);
   },
 );
 
@@ -413,6 +458,7 @@ const revert = defineCommand(
   Schema.Struct({
     file,
     entity,
+    domain,
     component: Schema.optionalKey(component),
     field: Schema.optionalKey(Schema.String),
   }),
@@ -427,7 +473,8 @@ const revert = defineCommand(
     if (input.field !== undefined && input.component === undefined) {
       throw new CommandError({ code: "INVALID_INPUT", message: `"field" needs a "component"` });
     }
-    const rest = [input.component, input.field].filter((key) => key !== undefined);
+    const prefix = input.domain ? targetEntity(draft, input.file, id, input.domain).prefix : [];
+    const rest = [...prefix, input.component, input.field].filter((key) => key !== undefined);
     const sections = input.field === undefined ? ["overrides", "added", "removed"] : ["overrides"];
     const paths = sections
       .map((section) => [...at.layer, section, at.key, ...rest])
@@ -446,14 +493,14 @@ const revert = defineCommand(
 const apply = defineCommand(
   "override.apply",
   "Moves overridden fields of an instance into its prefab, so every instance gets them.",
-  Schema.Struct({ file, entity, component, field: Schema.optionalKey(Schema.String) }),
+  Schema.Struct({ file, entity, domain, component, field: Schema.optionalKey(Schema.String) }),
   (draft, input) => {
-    const target = targetEntity(draft, input.file, input.entity);
+    const target = targetEntity(draft, input.file, input.entity, input.domain);
     const { id, entity: resolved, at } = target;
     if (at.kind === "own") {
       throw notAllowed(input.file, at.path, `"${id}" does not come from a prefab`);
     }
-    const path = [...at.layer, "overrides", at.key, input.component];
+    const path = [...at.layer, "overrides", at.key, ...target.prefix, input.component];
     const overridden = draft.get(input.file, path);
     const type = componentType(draft, input.component);
     const names = isObject(overridden)
@@ -491,7 +538,7 @@ const apply = defineCommand(
       } else values[name] = value;
       draft.set(input.file, [...path, name], undefined);
     }
-    setFields(draft, prefabFile(at.prefab), at.key, input.component, values);
+    setFields(draft, prefabFile(at.prefab), at.key, input.component, values, input.domain);
   },
 );
 

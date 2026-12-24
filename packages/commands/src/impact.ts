@@ -133,53 +133,66 @@ export function compareImpact(input: Comparison): EditImpact {
       if (changedOwner) {
         add({ ...at, kind: "ownership" });
       }
-      const components = new Set([
-        ...Object.keys(left.components),
-        ...Object.keys(right.components),
-      ]);
-      for (const component of [...components].sort(compareKeys)) {
-        const a = own(left.components, component);
-        const b = own(right.components, component);
-        if (!a || !b) {
-          add({ ...at, component, kind: a ? "removed" : "added" });
-          continue;
-        }
-        const fields = new Set([...Object.keys(a), ...Object.keys(b)]);
-        // A reference that followed a renamed part still targets the same occurrence.
-        const mapped = mapComponentReferences(
-          registry,
-          component,
-          b,
-          (id) => renamed.get(id) ?? id,
-        );
-        for (const field of [...fields].sort(compareKeys)) {
-          if (!registry.get(component)?.fields.has(field)) continue;
-          const old = from.field(previousEntity, component, field);
-          const next = to.field(entity, component, field);
-          const values = { ...at, component, field, before: old.effective, after: next.effective };
-          if (!jsonEqual(old.effective, next.effective)) {
-            if (!jsonEqual(old.effective, own(mapped, field))) add({ ...values, kind: "changed" });
+      for (const domain of [undefined, "presentation"] as const) {
+        const beforeMap = domain ? left.presentation : left.components;
+        const afterMap = domain ? right.presentation : right.components;
+        if (!beforeMap && !afterMap) continue;
+        const components = new Set([
+          ...Object.keys(beforeMap ?? {}),
+          ...Object.keys(afterMap ?? {}),
+        ]);
+        for (const component of [...components].sort(compareKeys)) {
+          const a = own(beforeMap, component);
+          const b = own(afterMap, component);
+          if (!a || !b) {
+            add({ ...at, ...(domain && { domain }), component, kind: a ? "removed" : "added" });
             continue;
           }
-          if (changedOwner) continue;
-          // Only the final source supplies the value. Earlier layers can change under an override.
-          if (
-            old.declaration.file !== next.declaration.file ||
-            old.declaration.entity !== next.declaration.entity ||
-            !sameSource(old.sources.at(-1)!, next.sources.at(-1)!)
-          )
-            add({ ...values, kind: "ownership" });
-          else if (
-            (old.inherited !== undefined &&
-              next.inherited !== undefined &&
-              !jsonEqual(old.inherited, next.inherited)) ||
-            old.sources.length !== next.sources.length ||
-            old.sources.some((source, index) => {
-              const other = next.sources[index]!;
-              return !sameSource(source, other) || !jsonEqual(source.value, other.value);
-            })
-          )
-            add({ ...values, kind: "protected" });
+          const fields = new Set([...Object.keys(a), ...Object.keys(b)]);
+          // A reference that followed a renamed part still targets the same occurrence.
+          const mapped = mapComponentReferences(
+            registry,
+            component,
+            b,
+            (id) => renamed.get(id) ?? id,
+          );
+          for (const field of [...fields].sort(compareKeys)) {
+            if (!registry.get(component)?.fields.has(field)) continue;
+            const old = from.field(previousEntity, component, field, domain);
+            const next = to.field(entity, component, field, domain);
+            const values = {
+              ...at,
+              ...(domain && { domain }),
+              component,
+              field,
+              before: old.effective,
+              after: next.effective,
+            };
+            if (!jsonEqual(old.effective, next.effective)) {
+              if (!jsonEqual(old.effective, own(mapped, field)))
+                add({ ...values, kind: "changed" });
+              continue;
+            }
+            if (changedOwner) continue;
+            // Only the final source supplies the value. Earlier layers can change under an override.
+            if (
+              old.declaration.file !== next.declaration.file ||
+              old.declaration.entity !== next.declaration.entity ||
+              !sameSource(old.sources.at(-1)!, next.sources.at(-1)!)
+            )
+              add({ ...values, kind: "ownership" });
+            else if (
+              (old.inherited !== undefined &&
+                next.inherited !== undefined &&
+                !jsonEqual(old.inherited, next.inherited)) ||
+              old.sources.length !== next.sources.length ||
+              old.sources.some((source, index) => {
+                const other = next.sources[index]!;
+                return !sameSource(source, other) || !jsonEqual(source.value, other.value);
+              })
+            )
+              add({ ...values, kind: "protected" });
+          }
         }
       }
     }

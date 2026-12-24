@@ -7,7 +7,7 @@ import { Schema } from "effect";
 
 import { answerSchema } from "../src/answer";
 
-import { cliIn, configure, SCENE } from "./testbed";
+import { cliIn, configure, connectAgent, SCENE } from "./testbed";
 
 setDefaultTimeout(60_000);
 
@@ -164,4 +164,42 @@ test("takten audit: reports only the assets nothing refers to", async () => {
     .filter((line) => line.includes("[unreferenced-assets]"));
   expect(unreferenced).toHaveLength(1);
   expect(unreferenced[0]).toContain("assets/unused.png");
+});
+
+test("CLI and MCP check locate the same hot helper and preserve a retained inspection snapshot", async () => {
+  const project = await newProject("hot-paths");
+  const file = join(project, "src/main.ts");
+  const template = await Bun.file(file).text();
+  const source = [
+    'import {createApp as configureProbe} from "@takten/core";',
+    'import {Transform2D as Position} from "@takten/transform";',
+    'import type {World as GameWorld, EntityId as Id} from "@takten/ecs";',
+    "function xOf(w:GameWorld,id:Id) {return w.get(id, Position).x;}",
+    "export const inspect=(w:GameWorld,id:Id)=>{const held=w.get(id,Position);return ()=>held.x;};",
+    'export const probe=()=>configureProbe().system("update","probe",({world})=>()=>{xOf(world,world.spawn());}).frame("paint",({world})=>()=>{world.get(world.spawn(),Position).y;});',
+    template,
+  ].join("\n");
+  await Bun.write(file, source);
+  const reports = (result: { problems: Problem[] }) =>
+    result.problems.filter((problem) => problem.code === "allocating-world-get");
+  const cli = async () => reports(JSON.parse(await succeed("check", project, "--json")));
+  const before = await cli();
+  expect(before.map((p) => p.line).sort()).toEqual([4, 6]);
+  const { client, json } = await connectAgent(project);
+  try {
+    expect(reports(await json("check"))).toEqual(before);
+    await Bun.write(
+      file,
+      source
+        .replace("w.get(id, Position).x", 'w.getField(id,Position,"x")')
+        .replace(
+          "world.get(world.spawn(),Position).y",
+          'world.getField(world.spawn(),Position,"y")',
+        ),
+    );
+    expect(await cli()).toEqual([]);
+    expect(reports(await json("check"))).toEqual([]);
+  } finally {
+    await client.close();
+  }
 });

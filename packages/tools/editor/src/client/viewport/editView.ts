@@ -962,7 +962,12 @@ export class EditView implements Viewport {
     const { registry, project } = this.editor;
     const { world } = this.app;
     const { file } = next;
-    const options = { documents, registry, resolveAsset: assetResolver(project, this.app) };
+    const options = {
+      documents,
+      registry,
+      mergedPreview: true,
+      resolveAsset: assetResolver(project, this.app),
+    };
     const { instance, spawned } = this;
     const sameEntities =
       spawned?.entities.size === next.entities.size &&

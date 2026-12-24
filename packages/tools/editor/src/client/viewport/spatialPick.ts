@@ -1,3 +1,5 @@
+import type { App } from "@takten/core";
+import { currentSceneContext, presentationPartId } from "@takten/scene/runtime";
 import type { EntityId, World } from "@takten/ecs";
 import type { SpatialRender, View3D } from "@takten/render";
 
@@ -31,12 +33,14 @@ export class SpatialSelection {
     y: number,
     add: boolean,
     resolve: (entity: EntityId) => string | undefined,
+    app?: App,
   ) {
     const request = ++this.intent;
     if (spatial.kind !== "rendered") return;
     const { selection, file } = this.editor.ui.state;
     const { documents } = this.editor.connection.state;
     const restored = world.restoreCount;
+    const visit = app && currentSceneContext(app)?.instance;
     const hit = await spatial.pick(view, x, y);
     if (
       request !== this.intent ||
@@ -48,7 +52,14 @@ export class SpatialSelection {
       return;
     if (hit.kind === "unavailable") throw new Error(hit.reason);
     if (hit.kind === "miss") this.select(undefined, add);
-    if (hit.kind !== "hit" || hit.world !== world || !world.isAlive(hit.entity)) return;
+    if (hit.kind !== "hit" || hit.world.disposed || !hit.world.isActive(hit.entity)) return;
+    if (app?.hasPresentation && hit.world === app.presentation) {
+      if (!visit || currentSceneContext(app)?.instance !== visit) return;
+      const id = presentationPartId(app, visit, hit.entity);
+      if (id !== undefined) this.select(id, add);
+      return;
+    }
+    if (hit.world !== world) return;
     const id = resolve(hit.entity);
     if (id !== undefined) this.select(id, add);
   }

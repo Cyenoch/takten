@@ -1,5 +1,17 @@
 /** What a shipped game needs of `@takten/scene`: no registry, parser, migrations or editor hints. */
 export {
+  presentationRevision,
+  refreshScenePresentation,
+  presentationOf,
+  sourceOfPresentation,
+  presentationPart,
+  presentationPartId,
+  sceneEntitiesFor,
+  type SceneBinding,
+  type SceneEntities,
+} from "./bindings";
+export { configurePrefabBindings, prefabBindingDeclarations } from "./dynamic";
+export {
   SCENE_DATA_VERSION,
   loadPrefab,
   loadPrefabs,
@@ -7,6 +19,10 @@ export {
   sceneSource,
   nameIndices,
   type AssetValue,
+  type PrefabBinding,
+  type PresentationLink,
+  type PresentationData,
+  type CompiledPresentation,
   type CompiledEntity,
   type CompiledPrefab,
   type CompiledPrefabs,
@@ -92,6 +108,7 @@ export {
   SceneUiOverlayHost,
   defineSceneResource,
   providedScene,
+  findSceneData,
   type MountedUiOverlay,
   type SceneContext,
   type SceneEnterEvent,

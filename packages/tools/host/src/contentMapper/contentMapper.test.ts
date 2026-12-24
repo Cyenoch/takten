@@ -93,7 +93,7 @@ function createFixtureProject(name: string): FixtureProject {
   );
   writeFileSync(
     scene,
-    `${JSON.stringify({ entities: { player: { Transform2D: {} }, lamp: { Sprite: {} } } }, null, 2)}\n`,
+    `${JSON.stringify({ entities: { player: { Transform2D: {} }, lamp: { domain: "presentation", Transform2D: {}, Sprite: {} } } }, null, 2)}\n`,
   );
   writeFileSync(
     prefab,
@@ -200,13 +200,10 @@ interface __SceneData {
 export declare const documents: Readonly<Record<"prefabs/hero.prefab" | "scenes/main.scene", __SceneData>>;
 export declare const names: Readonly<Record<string, __NameList>>;
 export declare const playedByCode: readonly { readonly kind: string; readonly path: string }[];
-export interface SceneEntities {
-  readonly "scenes/main.scene": {
-    readonly player: { readonly Transform2D: Readonly<Record<string, unknown>> };
-    readonly lamp: { readonly Sprite: Readonly<Record<string, unknown>> };
-  };
-}
-export declare const sceneEntities: SceneEntities;
+export interface PresentationParts { "scenes/main.scene": "lamp" }
+export declare const sceneEntities: {
+  "scenes/main.scene": (instance: unknown) => { require(world: unknown, id: "player"): number };
+};
 `,
   );
 
@@ -276,7 +273,7 @@ import {
   type MessageKeyFor,
   type MessageParamsMap,
 } from "@project/messages";
-import { documents, names, prefabFiles, sceneEntities, type PrefabShapes } from "@project/documents";
+import { documents, names, prefabFiles, sceneEntities, type PrefabShapes, type PresentationParts } from "@project/documents";
 import { prefabEntities } from "@project/prefabs";
 
 declare function t<K extends MessageKey>(
@@ -302,7 +299,10 @@ export const mainDoc = documents["scenes/main.scene"];
 export const docNames = names;
 export const heroFile = prefabFiles.hero;
 export const heroShapeCheck: keyof PrefabShapes["hero"] = "root";
-export const playerRef = sceneEntities["scenes/main.scene"].player;
+export const playerRef = sceneEntities["scenes/main.scene"]({}).require({}, "player");
+export const lampRef: PresentationParts["scenes/main.scene"] = "lamp";
+// @ts-expect-error The visual has no simulation entity.
+sceneEntities["scenes/main.scene"]({}).require({}, "lamp");
 export const heroRef = prefabEntities["prefabs/hero.prefab"].root;
 `,
   );
@@ -1932,7 +1932,7 @@ describe("Phase 0 / Phase 5 real TS 7.1.1-rc gates", () => {
       // 3. Parallel unsaved `.scene` + `.prefab` renames (`player` -> `hero`, `root` -> `body`).
       lsp.didChange(
         fixture.files.scene,
-        `${JSON.stringify({ entities: { hero: { Transform2D: {} }, lamp: { Sprite: {} } } }, null, 2)}\n`,
+        `${JSON.stringify({ entities: { hero: { Transform2D: {} }, npc: { Transform2D: {} }, lamp: { domain: "presentation", Transform2D: {}, Sprite: {} } } }, null, 2)}\n`,
       );
       lsp.didChange(
         fixture.files.prefab,
@@ -1946,21 +1946,27 @@ describe("Phase 0 / Phase 5 real TS 7.1.1-rc gates", () => {
       expect(docCodes).toContain(2322);
       expect(docCodes).toContain(2339);
 
-      const game3 = game2
-        .replace('keyof PrefabShapes["hero"] = "root"', 'keyof PrefabShapes["hero"] = "body"')
-        .replace(".player", ".hero")
-        .replace(".root", ".body");
+      const game3 =
+        game2
+          .replace('keyof PrefabShapes["hero"] = "root"', 'keyof PrefabShapes["hero"] = "body"')
+          .replace('require({}, "player")', 'require({}, "hero")')
+          .replace(".root", ".body") +
+        '\nexport type Hero = import("../scenes/main.scene").Entities["hero"];';
       lsp.didChange(fixture.files.game, game3);
       expect(
         (await lsp.request("textDocument/diagnostic", { textDocument: { uri: gameUri } })).items,
       ).toEqual([]);
+      const ids = await lsp.request("textDocument/completion", {
+        textDocument: { uri: gameUri },
+        position: findPosition(game3, 'require({}, "hero")', 'require({}, "'.length),
+      });
+      expect((ids.items ?? ids).map((item: { label: string }) => item.label).sort()).toEqual([
+        "hero",
+        "npc",
+      ]);
       const defHero = await lsp.request("textDocument/definition", {
         textDocument: { uri: gameUri },
-        position: findPosition(
-          game3,
-          'sceneEntities["scenes/main.scene"].hero',
-          'sceneEntities["scenes/main.scene"].'.length + 1,
-        ),
+        position: findPosition(game3, 'Entities["hero"]', 'Entities["'.length + 1),
       });
       expect(defHero[0]).toMatchObject({
         targetUri: pathToFileURL(fixture.files.scene).href,
@@ -3213,6 +3219,20 @@ export function verify(tables: TablesApi) {
     mkdirSync(join(proj, "src"), { recursive: true });
     mkdirSync(join(proj, "data"), { recursive: true });
     mkdirSync(join(proj, "prefabs"), { recursive: true });
+    mkdirSync(join(proj, "scenes"), { recursive: true });
+    writeFileSync(
+      join(proj, "scenes/main.scene"),
+      JSON.stringify({
+        entities: {
+          arena: { prefab: "prefabs/boss" },
+          filtered: { prefab: "prefabs/boss", removed: { "boss/holder": true } },
+          beacon: { prefab: "prefabs/glow", parent: "tower" },
+          tower: { Transform3D: {} },
+          sky: { domain: "presentation", Transform3D: {} },
+          hero: { Transform3D: {}, presentation: { components: { Model3D: {} } } },
+        },
+      }),
+    );
     symlinkSync(repoNodeModules, join(proj, "node_modules"), "dir");
     writeFileSync(
       join(proj, "takten.json"),
@@ -3254,8 +3274,24 @@ export default defineDatabase({ tables: { weapons, combos } });
     );
     writeFileSync(join(proj, "data/combos.csv"), "weapon,tier\nsword,1\n");
     writeFileSync(
+      join(proj, "prefabs/glow.prefab"),
+      JSON.stringify({
+        root: "lamp",
+        entities: { lamp: { domain: "presentation", Transform3D: {} } },
+      }),
+    );
+    writeFileSync(
       join(proj, "prefabs/enemy.prefab"),
-      JSON.stringify({ entities: { sub: { Enemy: {} }, marker: {} }, root: "sub" }),
+      JSON.stringify({
+        entities: {
+          sub: { Enemy: {}, Transform3D: {} },
+          marker: {},
+          holder: { Transform3D: {} },
+          flare: { domain: "presentation", parent: "holder", Transform3D: {} },
+          light: { domain: "presentation", parent: "sub", Transform3D: {} },
+        },
+        root: "sub",
+      }),
     );
     writeFileSync(
       join(proj, "prefabs/boss.prefab"),
@@ -3276,6 +3312,22 @@ export default defineDatabase({ tables: { weapons, combos } });
       join(proj, "src/use.ts"),
       `import { COMBOS_KEYS, WEAPONS_IDS, type WeaponsRow } from "@project/tables";
 import type { PrefabShapes } from "@project/prefabs";
+import { sceneEntities, type PresentationParts } from "@project/documents";
+import type { SceneInstance, SceneEntities } from "@takten/scene/runtime";
+declare const visit: SceneInstance;
+const entities: SceneEntities<"arena/boss/sub" | "arena/boss/marker" | "hero"> = sceneEntities["scenes/main.scene"](visit);
+sceneEntities["scenes/main.scene"](visit).require(visit.world, "arena/boss/sub");
+// @ts-expect-error Pure display parts are absent from the game World.
+sceneEntities["scenes/main.scene"](visit).get(visit.world, "arena/boss/light");
+// @ts-expect-error A visual child of a mixed prefab has no simulation override.
+export const visualSpawnPart: keyof PrefabShapes["boss"] = "boss/light";
+export const art: PresentationParts["scenes/main.scene"][] = ["sky", "hero", "arena/boss/light", "arena/boss/sub"];
+export const glow: PresentationParts["prefabs/boss.prefab"] = "boss/light";
+export const beacon: PresentationParts["scenes/main.scene"][] = ["tower", "beacon/lamp"];
+// @ts-expect-error Removing the anchor also removes its visual subtree.
+export const removed: PresentationParts["scenes/main.scene"] = "filtered/boss/flare";
+// @ts-expect-error The marker is game-only.
+export const gameOnly: PresentationParts["scenes/main.scene"] = "arena/boss/marker";
 
 declare function takesNonEmpty<T extends readonly [string, ...string[]]>(ids: T): T[number];
 export const pickedId: "sword" | "axe" = takesNonEmpty(WEAPONS_IDS);

@@ -37,6 +37,7 @@ export interface ConfiguredGame {
   readonly animation?: true;
   readonly visualEffects?: NonNullable<Seen["visualEffects"]>;
   readonly includedEffects?: readonly string[];
+  readonly startupSubpackages?: readonly string[];
   readonly particles?: { readonly files: boolean; readonly recipes: ReadonlyMap<string, string> };
   readonly graphics3D?: true;
   /** Read from the same target-specific module that provided configure. */
@@ -170,6 +171,7 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
       transform3D: Schema.optionalKey(Schema.Literal(true)),
       animation: Schema.optionalKey(Schema.Literal(true)),
       includedEffects: Schema.optionalKey(Schema.Array(Schema.String)),
+      startupSubpackages: Schema.optionalKey(Schema.Array(Schema.String)),
       visualEffects: Schema.optionalKey(
         Schema.Struct({
           files: Schema.Boolean,
@@ -466,6 +468,7 @@ export { game, seen };`;
     ...(seen.animation && { animation: true }),
     ...(seen.visualEffects && { visualEffects: seen.visualEffects }),
     ...(seen.includedEffects && { includedEffects: seen.includedEffects }),
+    ...(seen.startupSubpackages && { startupSubpackages: seen.startupSubpackages }),
     ...(seen.particles && {
       particles: { files: seen.particles.files, recipes: new Map(seen.particles.recipes) },
     }),

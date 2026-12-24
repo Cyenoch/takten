@@ -207,7 +207,8 @@ export const heroPlugin: Plugin = {
         });
         world.setField(hero, Hero, "strike", phase);
         if (phase !== StrikePhase.hits) return;
-        const { faceX, faceY } = world.get(hero, Hero);
+        const faceX = world.getField(hero, Hero, "faceX");
+        const faceY = world.getField(hero, Hero, "faceY");
         strike(app, hero, faceX, faceY);
       };
     });
@@ -261,11 +262,11 @@ function aimAtPointer(pointer: PointerReader, x: number, y: number) {
 
 function strike(app: App, hero: EntityId, dx: number, dy: number): void {
   const { world } = app;
-  const { x, y } = world.get(hero, Transform2D);
+  const x = world.getField(hero, Transform2D, "x");
+  const y = world.getField(hero, Transform2D, "y");
   const id = world.resource(Run).strikes;
   for (const e of app.get(Physics2D).overlapCircle(x, y, REACH, { layers: FOES | PROPS })) {
-    const at = world.get(e, Transform2D);
-    const way = towards(x, y, at.x, at.y);
+    const way = world.read(e, Transform2D, (at) => towards(x, y, at.x, at.y));
     if (way.length > 45 && way.x * dx + way.y * dy < ARC) continue;
     if (world.has(e, Foe)) hitFoe(app, e, id, way.x || dx, way.y || dy);
     else if (world.has(e, Lamp)) lightLamp(app, e);

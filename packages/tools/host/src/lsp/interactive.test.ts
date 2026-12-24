@@ -305,7 +305,14 @@ describe("ProjectLsp interactive document lifecycle and providers", () => {
     writeFileSync(
       join(projectRoot, "scenes/intro.scene"),
       JSON.stringify(
-        { formatVersion: 1, entities: { root: { name: "Root" }, hero_spawn: { name: "Spawn" } } },
+        {
+          formatVersion: 1,
+          entities: {
+            root: { name: "Root" },
+            hero_spawn: { name: "Spawn" },
+            sky: { domain: "presentation", Transform3D: {} },
+          },
+        },
         null,
         2,
       ) + "\n",
@@ -337,7 +344,8 @@ describe("ProjectLsp interactive document lifecycle and providers", () => {
       join(projectRoot, ".takten/documents.ts"),
       [
         'export type DocumentsFile = "scenes/intro.scene";',
-        'export declare const sceneEntities: { readonly "scenes/intro.scene": { readonly root: unknown; readonly hero_spawn: unknown } };',
+        'export declare const sceneEntities: { "scenes/intro.scene": (instance: unknown) => { require(world: unknown, id: "root" | "hero_spawn"): number } };',
+        'export interface PresentationParts { "scenes/intro.scene": "sky" }',
       ].join("\n") + "\n",
     );
     writeFileSync(
@@ -352,15 +360,15 @@ describe("ProjectLsp interactive document lifecycle and providers", () => {
       [
         'import { tableRows, units, type UnitsId } from "@project/tables";',
         'import type { MessageParamsMap } from "@project/messages";',
-        'import { sceneEntities } from "@project/documents";',
+        'import { sceneEntities, type PresentationParts } from "@project/documents";',
         'import { prefabEntities } from "@project/prefabs";',
         "",
         "export const heroRow = tableRows.units.hero;",
         'export type StartMsg = MessageParamsMap["ui.start"];',
-        'export const sceneSpawn = sceneEntities["scenes/intro.scene"].hero_spawn;',
+        'export const sceneSpawn = sceneEntities["scenes/intro.scene"]({}).require({}, "hero_spawn");',
         'export const prefabBody = prefabEntities["prefabs/hero.prefab"].body;',
         'export const id: UnitsId = "hero";',
-        "export { units };",
+        'export const sky: PresentationParts["scenes/intro.scene"] = "sky";',
       ].join("\n") + "\n",
     );
 
@@ -402,16 +410,19 @@ describe("ProjectLsp interactive document lifecycle and providers", () => {
             expect(defMsg.result.some((l) => l.file === "locales/zh-CN.messages")).toBe(true);
           }
 
-          const defScene = yield* lsp.definitionInteractive(
+          const sceneIds = yield* lsp.completion(
             "src/main.ts",
             8,
-            65,
+            80,
             mainOpen.serverVersion,
             gen1,
           );
-          expect(defScene.status).toBe("ok");
-          if (defScene.status === "ok") {
-            expect(defScene.result.some((l) => l.file === "scenes/intro.scene")).toBe(true);
+          expect(sceneIds.status).toBe("ok");
+          if (sceneIds.status === "ok") {
+            expect(sceneIds.result.items.map((item) => item.label).sort()).toEqual([
+              "hero_spawn",
+              "root",
+            ]);
           }
 
           const defPrefab = yield* lsp.definitionInteractive(
@@ -489,6 +500,7 @@ describe("ProjectLsp interactive document lifecycle and providers", () => {
                       entities: {
                         root: { name: "Root" },
                         hero_spawn: { name: "Spawn" },
+                        sky: { domain: "presentation", Transform3D: {} },
                         boss_arena: { name: "Boss" },
                       },
                     },
@@ -530,16 +542,17 @@ describe("ProjectLsp interactive document lifecycle and providers", () => {
                   [
                     'import { tableRows, units, type UnitsId } from "@project/tables";',
                     'import type { MessageParamsMap } from "@project/messages";',
-                    'import { sceneEntities } from "@project/documents";',
+                    'import { sceneEntities, type PresentationParts } from "@project/documents";',
                     'import { prefabEntities } from "@project/prefabs";',
                     "",
                     "export const heroRow = tableRows.units.hero;",
                     'export type StartMsg = MessageParamsMap["ui.victory"];',
-                    'export const sceneSpawn = sceneEntities["scenes/intro.scene"].boss_arena;',
+                    'export type Spawn = import("../scenes/intro.scene").Entities["boss_arena"];',
                     'export const prefabBody = prefabEntities["prefabs/hero.prefab"].shield;',
                     'export const id: UnitsId = "drake";',
-                    "export { units };",
+                    'export const sky: PresentationParts["scenes/intro.scene"] = "sky";',
                     'export const completeUnit: UnitsId = "";',
+                    'export const sceneSpawn = sceneEntities["scenes/intro.scene"]({}).require({}, "boss_arena");',
                   ].join("\n") + "\n",
               },
             ],

@@ -589,6 +589,8 @@ export interface SparseComponentDef<
   readonly id: number;
   readonly name: TName;
   readonly storage: "sparse";
+  /** Stable meaning of numeric keys stored by this schema, when supplied by a catalog. */
+  readonly compatibility?: string;
   readonly capacity: number;
   readonly schema: TSchema;
   readonly authoring?: ComponentAuthoringMetadata;
@@ -617,6 +619,7 @@ export function defineComponent<const TName extends string, const TSchema extend
   schema: TSchema,
   options: {
     readonly storage: "sparse";
+    readonly compatibility?: string;
     readonly capacity: number;
     readonly authoring?: ComponentAuthoringMetadata;
   },
@@ -627,6 +630,7 @@ export function defineComponent<const TName extends string, const TSchema extend
   options?: {
     readonly storage?: "dense" | "sparse";
     readonly capacity?: number;
+    readonly compatibility?: string;
     readonly authoring?: ComponentAuthoringMetadata;
   },
 ): DenseComponentDef<TName, TSchema> | SparseComponentDef<TName, TSchema> {
@@ -664,6 +668,7 @@ export function defineComponent<const TName extends string, const TSchema extend
       id: allocDefId(),
       name,
       storage: "sparse",
+      ...(options?.compatibility !== undefined && { compatibility: options.compatibility }),
       capacity,
       schema: finalSchema,
       ...(authoring !== undefined && { authoring }),

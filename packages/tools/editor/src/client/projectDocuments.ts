@@ -5,6 +5,7 @@ import {
   buildScene,
   documentKind,
   prefabName,
+  sceneEntitiesFor,
   type DocumentSet,
   type SceneData,
 } from "@takten/scene";
@@ -18,6 +19,7 @@ import type { EditorService } from "./editor";
 export const documents: Record<string, SceneData> = {};
 export let navigation3D: import("@takten/build/runtime").GameStart["navigation3D"];
 export const prefabFiles: Record<string, string> = {};
+export const sceneEntities: Record<string, ReturnType<typeof sceneEntitiesFor<string>>> = {};
 
 /** A game module can still hold the catalog from when the page loaded. */
 export function collisionOptions(
@@ -52,12 +54,14 @@ export function prepareProjectDocuments(
 ) {
   const compiled: Record<string, SceneData> = {};
   const prefabs: Record<string, string> = {};
+  const entities: typeof sceneEntities = {};
   const { registry } = editor;
   for (const file of [...set.keys()].sort()) {
     const kind = documentKind(file);
     if (kind === null || isValid?.(file) === false) continue;
     compiled[file] = buildScene(file, { documents: set, registry });
-    if (kind === "prefab") prefabs[prefabName(file)] = file;
+    if (kind === "scene") entities[file] = sceneEntitiesFor(file);
+    else prefabs[prefabName(file)] = file;
   }
   const recipes = editor.project.navigation3D ?? [];
   const maps = recipes.length
@@ -75,12 +79,13 @@ export function prepareProjectDocuments(
         );
     },
     publish() {
-      for (const object of [documents, prefabFiles]) {
+      for (const object of [documents, prefabFiles, sceneEntities]) {
         for (const key of Object.keys(object)) delete object[key];
       }
       navigation3D = maps;
       Object.assign(documents, compiled);
       Object.assign(prefabFiles, prefabs);
+      Object.assign(sceneEntities, entities);
     },
   };
 }

@@ -520,6 +520,8 @@ export class World {
         }
         if (def.storage === "sparse") {
           signature += `|sparse:${JSON.stringify(def.name)}:${def.capacity}{${schemaSignature(def.schema)}}`;
+          if (def.compatibility !== undefined)
+            signature += "|keys:" + JSON.stringify(def.compatibility);
           return planSparseStore(layout, def, slots);
         }
         signature += `|tag:${JSON.stringify(def.name)}`;

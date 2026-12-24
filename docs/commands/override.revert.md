@@ -6,6 +6,7 @@ Drops what an instance changes about an entity of its prefab: one field, one com
 
 - `file`: string. Document file, e.g. scenes/room-1.scene.
 - `entity`: string. Stable id in that document, e.g. door-1 or slime-a/eye; an instance stands for its root.
+- `domain` (optional): one of `"game"`, `"presentation"`.
 - `component` (optional): string.
 - `field` (optional): string.
 

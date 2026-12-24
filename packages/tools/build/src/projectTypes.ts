@@ -315,7 +315,7 @@ export function documentsModule(
   return `// Generated from *.scene and *.prefab; do not edit.
 import type { NameList, SceneData } from "@takten/scene/runtime";
 
-export { prefabFiles, type PrefabShapes } from "./prefabs";
+export * from "./prefabs";
 
 ${documentExports(data, navigation3D, target)}
 
@@ -331,7 +331,7 @@ export const playedByCode: readonly { readonly kind: string; readonly path: stri
 export const NO_DOCUMENTS = `// The scenes of the project have errors; do not edit.
 import type { SceneData } from "@takten/scene/runtime";
 
-export { prefabFiles, type PrefabShapes } from "./prefabs";
+export * from "./prefabs";
 
 export const documents: Readonly<Record<string, SceneData>> = {};
 export const navigation3D = {}; export const names = {};
@@ -340,6 +340,8 @@ export const playedByCode = [];
 export const NO_PREFABS = `// The scenes of the project have errors; do not edit.
 export const prefabFiles: any = {};
 export type PrefabShapes = any;
+export const sceneEntities: Record<string, ReturnType<typeof import("@takten/scene/runtime").sceneEntitiesFor<string>>> = {};
+export type PresentationParts = Record<string, string>;
 `;
 
 /** Absolute, because a relative path out of a project behind a link leads somewhere else. */

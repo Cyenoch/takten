@@ -4,7 +4,16 @@ export const PREFAB_REF = /^[A-Za-z0-9_][A-Za-z0-9._-]*(\/[A-Za-z0-9_][A-Za-z0-9
 export const PREFAB_SUFFIX = ".prefab";
 export const SCENE_SUFFIX = ".scene";
 
-const RESERVED = new Set(["parent", "prefab", "overrides", "added", "removed"]);
+const RESERVED = new Set([
+  "parent",
+  "prefab",
+  "overrides",
+  "added",
+  "removed",
+  "domain",
+  "presentation",
+  "components",
+]);
 
 /** Keys of an entity that are not component names. */
 export function isReservedKey(key: string): boolean {

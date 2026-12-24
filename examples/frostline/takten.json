@@ -8,7 +8,7 @@
   },
   "startScene": "scenes/relay.scene",
   "subpackages": {
-    "valley": ["*.jpg", "landing.png"],
+    "valley": ["*.jpg", "*.png"],
     "models": ["*.voxel", "*.clip.json", "*.machine.json"],
     "audio": ["*.wav"]
   },

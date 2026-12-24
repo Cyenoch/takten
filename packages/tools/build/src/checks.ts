@@ -285,9 +285,8 @@ const SCHEME = /^[a-z][\w-]*:/;
 
 /**
  * Clips and other data files that name files which do not exist, and scenes whose assets do not exist or are not there
- * when they are entered. Those of a subpackage may use it
- * and the main package; the first scene only the latter. For the rest of the scenes it depends on what the game loads
- * before.
+ * when they are entered. The main package and startup packages are always available. Scenes in
+ * a subpackage also have their own assets. Other scenes can load further dependencies in game code.
  */
 function sceneAssetsThere(
   { project, scenes, namedByData, files, configured, target }: BuildOutput,
@@ -299,6 +298,15 @@ function sceneAssetsThere(
   const startScene = mode ? mode.layout : project.config.startScene;
   const inSubpackages = scenesInSubpackages(project);
   const startup: CheckResult[] = [];
+  const loaded = new Set(configured.startupSubpackages);
+  for (const name of loaded) {
+    if (!Object.hasOwn(project.config.subpackages, name))
+      startup.push({
+        severity: "error",
+        file: problemFile(project, project.entry),
+        message: `startupSubpackages names unknown subpackage "${name}"`,
+      });
+  }
   const entryError = (message: string) => {
     startup.push({
       severity: "error",
@@ -349,7 +357,7 @@ function sceneAssetsThere(
     const own = embedded ? undefined : inSubpackages[file];
     if (own === undefined && !embedded && (file !== startScene || mode?.embedded)) return undefined;
     const there = subpackageOf(project, path);
-    if (there === null || there === own) return undefined;
+    if (there === null || there === own || loaded.has(there)) return undefined;
     const where = own === undefined ? "starts the game" : `is in the subpackage "${own}"`;
     return `${path} of the subpackage "${there}", which may not be loaded then, because the scene ${where}`;
   };
@@ -380,8 +388,8 @@ function sceneAssetsThere(
     return [{ severity: "error", file, path, message: `it uses ${notThere(fileOf(asset))}` }];
   });
   const inScenes = Object.values(scenes).flatMap((scene) =>
-    scene.entities.flatMap((entity) =>
-      sceneAssets([{ ...scene, entities: [entity] }]).flatMap((asset) => {
+    [...scene.entities, ...(scene.presentation?.entities ?? [])].flatMap((entity) =>
+      sceneAssets([{ entities: [entity] }]).flatMap((asset) => {
         const problem = problemOf(scene.file, asset);
         if (problem === undefined) return [];
         const prefix = mode && scene.file === startScene ? `definition "${mode.id}" ` : "";

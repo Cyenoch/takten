@@ -63,6 +63,7 @@ const page = {
   cursor: Schema.optionalKey(Schema.NonEmptyString.check(Schema.isMaxLength(1024))),
 };
 export const explainInput = Schema.Struct({
+  domain: Schema.optionalKey(Schema.Literals(["game", "presentation"])),
   ...page,
   ...target.fields,
   component: Schema.NonEmptyString,

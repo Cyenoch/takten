@@ -449,6 +449,7 @@ const NO_PROBLEMS: ReadonlyMap<string, Problem> = new Map();
 const NO_BY_GAME: Readonly<Record<string, JsonValue>> = {};
 
 interface CardProps {
+  readonly visual?: boolean;
   readonly type: ComponentType;
   readonly targets: readonly Target[];
   readonly file: string;
@@ -500,6 +501,7 @@ function sameCard(a: CardProps, b: CardProps): boolean {
 }
 
 const Card = memo(function Card({
+  visual,
   type,
   targets,
   file,
@@ -538,8 +540,9 @@ const Card = memo(function Card({
     else box.current?.scrollIntoView({ block: "nearest" });
   }, [editor, type, focused, focus, open]);
 
+  const domain = visual ? { domain: "presentation" as const } : {};
   const on = (name: string, input: (entity: string) => object, of: readonly Target[] = targets) =>
-    of.map((target) => ({ name, input: { file, ...input(target.id) } }));
+    of.map((target) => ({ name, input: { file, ...domain, ...input(target.id) } }));
   const dispatch = (name: string, commands: readonly CommandCall[]) => {
     if (name === "override.apply") editor.fieldReview.set({ request: { commands } });
     else void editor.runAll(name, commands);
@@ -573,6 +576,7 @@ const Card = memo(function Card({
           name: "component.set",
           input: {
             file,
+            ...domain,
             entity: target.id,
             component: type.name,
             fields,
@@ -644,7 +648,7 @@ const Card = memo(function Card({
       if (Object.keys(next).length > 0) {
         commands.push({
           name: "component.set",
-          input: { file, entity: target.id, component: type.name, fields: next },
+          input: { file, ...domain, entity: target.id, component: type.name, fields: next },
         } as CommandCall);
       }
     }
@@ -1098,6 +1102,7 @@ const Card = memo(function Card({
           target: {
             file,
             entity: targets[0]!.id,
+            ...domain,
             component: type.name,
             field: name,
           },
@@ -1427,7 +1432,7 @@ const Card = memo(function Card({
     <Section
       ref={box}
       title={titleText(type.title, type.name)}
-      hint={type.name}
+      hint={visual ? type.name + " · presentation" : type.name}
       summary={targets.length === 1 ? summary : ""}
       open={open || search !== ""}
       changed={changed.length > 0}
@@ -1623,7 +1628,24 @@ export function ComponentsPanel({ playControls }: { readonly playControls?: Reac
   const types = [...editor.registry.list()].sort(placeFirst);
   const search = (propertySearch === "" ? "" : debouncedSearch).trim().toLowerCase();
   const common = types.filter((type) => targets.every((target) => has(target, type.name)));
-  const shown = common.filter((type) => search === "" || isMatch(type, search, live));
+  const visualTargets = targets.map((target) => {
+    const part = resolved.entities.get(target.id)!;
+    return {
+      ...target,
+      components: part.presentation ?? {},
+      inherited: part.inheritedPresentation ?? null,
+      changes: ownChanges(source, target.id, true),
+    };
+  });
+  const visual = types.filter((type) => visualTargets.every((target) => has(target, type.name)));
+  const shown = [
+    ...common.map((type) => ({
+      type,
+      targets,
+      visual: targets.every(({ id }) => resolved.entities.get(id)?.domain === "presentation"),
+    })),
+    ...visual.map((type) => ({ type, targets: visualTargets, visual: true })),
+  ].filter(({ type }) => search === "" || isMatch(type, search, live));
   const unsharedCount =
     targets.length > 1
       ? types.filter(
@@ -1925,13 +1947,14 @@ export function ComponentsPanel({ playControls }: { readonly playControls?: Reac
             <Button onClick={() => setSearch("")}>{t.app.clearSearch}</Button>
           </div>
         )}
-        {shown.map((type) => (
+        {shown.map(({ type, targets, visual }) => (
           <Card
-            key={type.name}
+            key={(visual ? "presentation." : "game.") + type.name}
+            visual={visual}
             type={type}
             targets={targets}
             file={file}
-            live={live}
+            live={live && !visual}
             search={search}
             poseKey={poseKey}
             problems={problemsByComponent.get(type.name) ?? NO_PROBLEMS}

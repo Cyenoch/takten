@@ -11,6 +11,7 @@ import {
   SandboxRegistry,
   type App,
 } from "@takten/core";
+import { buildTestApp } from "@takten/core/testing";
 import { Debug, FRAME_HISTORY } from "@takten/debug";
 import { defineComponent, i32 } from "@takten/ecs";
 import { button, defineActions, inputPlugin, vector, type Actions } from "@takten/input";
@@ -31,6 +32,7 @@ import {
   enterScene,
   parseDocument,
   provideScenes,
+  presentationPart,
   registerSceneUiHost,
   requestScene,
   resolveDocument,
@@ -39,7 +41,14 @@ import {
   type SceneData,
 } from "@takten/scene";
 import { textPlugin } from "@takten/text";
-import { DrawnOffsets, DrawnTransforms, Transform2D, transformPlugin } from "@takten/transform";
+import {
+  DrawnOffsets,
+  DrawnTransforms,
+  Transform2D,
+  Transform3D,
+  transform3D,
+  transformPlugin,
+} from "@takten/transform";
 import {
   Box,
   Show,
@@ -76,6 +85,7 @@ import { editorDebugPlugin } from "./debug";
 import { createLiveDevGuard } from "./liveDevGuard";
 import { decodeTaktenReproRecording, parseTaktenRepro } from "./reproExport";
 import { resolveEntityByKey } from "./entityRef";
+import { refreshPlayScene } from "./scenePresentation";
 import { PlaySession, transitionPlayLifecycle, type PlayRunLifecycle } from "./session";
 import { fakeServices, Login } from "./sandboxDeps";
 import { createSandboxDbBridge } from "./sandboxDevtools";
@@ -353,6 +363,31 @@ async function createHeadlessPlayHarness(
 }
 
 describe("PlayRun runtime contracts", () => {
+  test("Play removes the last visual on undo and still detects edits to the bare scene", () => {
+    const file = "level.scene";
+    const registry = new ComponentRegistry().register(Transform3D);
+    const content = (entities: object) =>
+      new Map([[file, parseDocument(JSON.stringify({ entities }), file, registry)]]);
+    const bare = content({});
+    const app = buildTestApp(
+      createApp({ maxEntities: 8, presentationEntities: 8 }).use(scenesPlugin).use(transform3D()),
+    );
+    provideScenes(app, [buildScene(file, { documents: bare, registry })]);
+    const visit = enterScene(app, file);
+    const hash = app.world.stateHash();
+    refreshPlayScene(app, content({ sky: { domain: "presentation", Transform3D: {} } }), registry);
+    app.frame(0);
+    const sky = presentationPart(app, visit, "sky")!;
+    expect(app.presentation.isActive(sky)).toBeTrue();
+    refreshPlayScene(app, bare, registry);
+    app.frame(0);
+    expect(app.presentation.isAlive(sky)).toBeFalse();
+    expect(() => refreshPlayScene(app, content({ hero: { Transform3D: {} } }), registry)).toThrow(
+      /Restart playback/,
+    );
+    expect(app.world.stateHash()).toBe(hash);
+  });
+
   test("the input track follows recorded actions through import, seek, takeover and restore", async () => {
     const actions = defineActions({
       jump: button({ keys: ["Space"] }),

@@ -151,7 +151,7 @@ export function mergeEntries(
         "explicit registrations",
       );
   }
-  for (const key of ["version", "migrations", "needs"] as const) {
+  for (const key of ["version", "migrations", "needs", "domain"] as const) {
     if (previous[key] !== undefined && next[key] !== undefined && previous[key] !== next[key]) {
       throw new Error(`[scene] ${component}: conflicting ${key} declarations`);
     }

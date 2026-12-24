@@ -93,6 +93,7 @@ import type {
 } from "./multiplayerSandbox";
 import { decodeTaktenReproRecording, type TaktenRepro } from "./reproExport";
 import { PlaySession, type PlayState, type PrepareSeekHook, type SandboxHandles } from "./session";
+import { refreshPlayScene } from "./scenePresentation";
 import { Timeline, type StepFault } from "./timeline";
 
 export {
@@ -718,6 +719,8 @@ export class PlayRun {
   private lastTickMs = nowMs();
   private frameRequest = 0;
   private readonly scenes = new Map<string, ResolvedDocument>();
+  private inspectedDocuments?: Content["documents"];
+  private restartRequired?: Error;
 
   private constructor(
     private readonly editor: EditorService,
@@ -741,6 +744,7 @@ export class PlayRun {
     uiPick?: Store<UiPickState>,
     private prepared?: PreparedImport,
   ) {
+    this.inspectedDocuments = content.documents;
     this.spatialSelection = new SpatialSelection(editor);
     this.uiDebug = uiDebug ?? createUiDebug();
     this.uiPick = uiPick ?? createUiPickStore();
@@ -1594,12 +1598,14 @@ export class PlayRun {
   }
 
   resume(): void {
+    if (this.restartRequired) return;
     this.spatialSelection.cancel();
     this.lastTickMs = nowMs();
     this.session.resume();
   }
 
   stepOnce(): StepFault | null {
+    if (this.restartRequired) return null;
     return this.session.stepOnce();
   }
 
@@ -1624,10 +1630,31 @@ export class PlayRun {
    * them are jumped over as far as they are recorded, and played from there.
    */
   stepBy(count: number): StepFault | null {
+    if (this.restartRequired) return null;
     return this.session.stepBy(count);
   }
 
+  private refreshPresentation() {
+    const { documents } = this.editor.connection.state;
+    if (!this.app.hasPresentation || documents === this.inspectedDocuments) return;
+    this.inspectedDocuments = documents;
+    try {
+      const scene = refreshPlayScene(this.app, documents, this.content.registry);
+      if (!scene) return;
+      this.scenes.set(scene.file, scene);
+      this.restartRequired = undefined;
+      this.spatialSelection.cancel();
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      this.pause();
+      this.restartRequired = error;
+      this.state.set({ drawError: error });
+    }
+  }
+
   stepFrame(dtSeconds?: number): void {
+    this.refreshPresentation();
+    if (this.restartRequired) return;
     const now = nowMs();
     const rawDt = dtSeconds ?? Math.min(0.25, Math.max(0, (now - this.lastTickMs) / 1000));
     this.lastTickMs = now;
@@ -1679,6 +1706,7 @@ export class PlayRun {
             }
             return undefined;
           },
+          this.state.state.mode === "paused" ? this.app : undefined,
         ),
       );
       return;

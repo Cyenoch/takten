@@ -40,6 +40,7 @@ import {
   type PrefabShape,
   type SpatialSpawnValidator,
 } from "./load";
+import { prepareSources } from "./dynamic";
 import { KeepOnSceneSwitch, Persistent, SceneScoped, SceneState } from "./members";
 import { parentSeenBy } from "@takten/transform";
 
@@ -504,6 +505,7 @@ type EntityOverrides<T> = { readonly [C in keyof T]?: { readonly [F in keyof T[C
 type FieldInits = Readonly<Record<string, ComponentInit<ComponentSchema>>>;
 
 export interface SpawnPrefabOptions {
+  readonly appearance?: string;
   /** Explicit ownership policy (`"scene"` by default). */
   readonly ownership?: SceneOwnership;
 }
@@ -609,6 +611,9 @@ export function preparePrefabSpawn<TShape>(
 ): () => EntityId {
   const entity = prefab.entities[prefab.root]!;
   if (
+    prefab.dynamicBinding ||
+    prefab.presentation ||
+    options?.appearance !== undefined ||
     prefab.entities.length !== 1 ||
     entity.references.length ||
     entity.relations.length ||
@@ -685,6 +690,7 @@ function spawnCompiledPrefab<TShape>(
   parent: EntityId | undefined,
   ownership: SceneOwnership,
   replace?: SceneInstance,
+  appearance?: string,
 ): PrefabInstance<Extract<keyof TShape, string>> {
   const { entities, root } = prefab;
   if (parent !== undefined && !isNullEntity(parent) && !world.isActive(parent)) {
@@ -701,6 +707,7 @@ function spawnCompiledPrefab<TShape>(
     ? prefabMatrices(entities, world, given, parent)
     : undefined;
 
+  const writeSources = prepareSources(world, prefab, appearance);
   if (replace) despawnInstance(replace);
   const trackOwnership = marksMembers(world);
   const member: BlueprintEntry[] =
@@ -744,6 +751,7 @@ function spawnCompiledPrefab<TShape>(
     if (pending) queueTransforms(world, pending, entities, ids);
     queued?.(ids);
   }
+  writeSources?.(ids, rootId);
   return new SpawnedPrefab(world, prefab.file, prefab.partIds, ids, rootId);
 }
 
@@ -807,64 +815,104 @@ export function prefabPart<TShape>(
     return inside;
   };
 
-  const remap = new Int32Array(entities.length).fill(-1);
-  const selectedIndices: number[] = [];
-  for (let i = 0; i < entities.length; i++) {
-    if (!inBranch(i)) continue;
-    remap[i] = selectedIndices.length;
-    selectedIndices.push(i);
-  }
-
-  const remapTarget = (sourceId: string, label: string, target: number): number => {
-    if (target < 0) return -1;
-    const mapped = remap[target]!;
-    if (mapped < 0) {
-      throw new Error(
-        `[scene] prefabPart(${file}): "${sourceId}" (${label}) references excluded entity "${entities[target]!.id}"`,
-      );
+  const select = (
+    entities: readonly CompiledEntity[],
+    included: (index: number) => boolean,
+    rootIndex = -1,
+  ) => {
+    const remap = new Int32Array(entities.length).fill(-1);
+    const selectedIndices: number[] = [];
+    for (let i = 0; i < entities.length; i++) {
+      if (!included(i)) continue;
+      remap[i] = selectedIndices.length;
+      selectedIndices.push(i);
     }
-    return mapped;
-  };
 
-  const handles = process.env.NODE_ENV !== "production" ? new Set<number>() : undefined;
-  const branchEntities: CompiledEntity[] = selectedIndices.map((origIndex) => {
-    const entity = entities[origIndex]!;
-    const references: CompiledReferences[] = entity.references.map((refs) => ({
-      def: refs.def,
-      fields: Object.fromEntries(
-        Object.entries(refs.fields).map(([field, value]) => {
-          const label = `${refs.def.name}.${field}`;
-          return [
-            field,
-            typeof value === "number"
-              ? remapTarget(entity.id, label, value)
-              : value.map((target) => remapTarget(entity.id, label, target)),
-          ];
-        }),
-      ),
-    }));
-    const relations: CompiledRelation[] = entity.relations.map(({ def, target }) => ({
-      def,
-      target: remapTarget(entity.id, def.name, target),
-    }));
-    const cloned: CompiledEntity = {
-      id: entity.id,
-      parent: origIndex === rootIndex ? -1 : remap[entity.parent]!,
-      blueprint: entity.blueprint,
-      references,
-      relations,
+    const remapTarget = (sourceId: string, label: string, target: number): number => {
+      if (target < 0) return -1;
+      const mapped = remap[target]!;
+      if (mapped < 0) {
+        throw new Error(
+          `[scene] prefabPart(${file}): "${sourceId}" (${label}) references excluded entity "${entities[target]!.id}"`,
+        );
+      }
+      return mapped;
     };
-    const ownHandles = entityAssetHandlesOf(entity);
-    if (ownHandles) {
-      recordEntityAssetHandles(cloned, ownHandles);
-      if (handles) for (const h of ownHandles) handles.add(h);
-    }
-    return cloned;
-  });
 
+    const handles = new Set<number>();
+    const branchEntities: CompiledEntity[] = selectedIndices.map((origIndex) => {
+      const entity = entities[origIndex]!;
+      const references: CompiledReferences[] = entity.references.map((refs) => ({
+        def: refs.def,
+        fields: Object.fromEntries(
+          Object.entries(refs.fields).map(([field, value]) => {
+            const label = `${refs.def.name}.${field}`;
+            return [
+              field,
+              typeof value === "number"
+                ? remapTarget(entity.id, label, value)
+                : value.map((target) => remapTarget(entity.id, label, target)),
+            ];
+          }),
+        ),
+      }));
+      const relations: CompiledRelation[] = entity.relations.map(({ def, target }) => ({
+        def,
+        target: remapTarget(entity.id, def.name, target),
+      }));
+      const cloned: CompiledEntity = {
+        id: entity.id,
+        parent: origIndex === rootIndex || entity.parent < 0 ? -1 : remap[entity.parent]!,
+        blueprint: entity.blueprint,
+        references,
+        relations,
+      };
+      const ownHandles = entityAssetHandlesOf(entity);
+      if (ownHandles) {
+        recordEntityAssetHandles(cloned, ownHandles);
+        for (const h of ownHandles) handles.add(h);
+      }
+      return cloned;
+    });
+
+    return { branchEntities, handles, remap, selectedIndices };
+  };
+  const { branchEntities, handles, remap } = select(entities, inBranch, rootIndex);
+  const ids = new Set(branchEntities.map((entity) => entity.id));
+  const plan = prefab.presentation;
+  const selected = new Set<string>();
+  if (plan) {
+    for (const link of plan.links)
+      if (link.kind === "anchor" && ids.has(link.source)) selected.add(link.part);
+    for (let size = -1; size !== selected.size;) {
+      size = selected.size;
+      for (const link of plan.links)
+        if (link.kind === "child" && selected.has(link.parent)) selected.add(link.part);
+    }
+  }
+  const visual =
+    plan && selected.size
+      ? select(plan.entities, (index) => selected.has(plan.entities[index]!.id))
+      : undefined;
   return {
     file,
     entities: branchEntities,
+    ...(prefab.dynamicBinding && {
+      dynamicBinding: {
+        ...prefab.dynamicBinding,
+        sources: prefab.dynamicBinding.sources.filter((part) => ids.has(part)),
+      },
+    }),
+    ...(visual &&
+      plan && {
+        originalPresentation: prefab.originalPresentation ?? plan,
+        presentation: {
+          entities: visual.branchEntities,
+          links: visual.selectedIndices.map((i) => plan.links[i]!),
+          assets: [...visual.handles],
+          revision: plan.revision,
+        },
+      }),
     ...(prefab.validateSpatialSpawn && { validateSpatialSpawn: prefab.validateSpatialSpawn }),
     root: remap[rootIndex]!,
     partIds: branchEntities.map((entity) => entity.id) as unknown as readonly Extract<
@@ -888,7 +936,15 @@ export function spawnPrefab<TShape>(
 ): PrefabInstance<Extract<keyof TShape, string>> {
   const given = checkOverrides(prefab, overrides, "spawnPrefab");
   if (process.env.NODE_ENV !== "production") checkAssets(app.world, prefab);
-  return spawnCompiledPrefab(app, prefab, given, parent, resolveOwnership(options));
+  return spawnCompiledPrefab(
+    app,
+    prefab,
+    given,
+    parent,
+    resolveOwnership(options),
+    undefined,
+    options?.appearance,
+  );
 }
 
 /**
@@ -923,7 +979,15 @@ export function spawnPrefabPart<TShape>(
     options?.ownership ??
     (parent !== undefined && !isNullEntity(parent) ? parentOwnership(world, parent) : "scene");
 
-  return spawnCompiledPrefab(app, branch, given, parent, ownership, options?.replace);
+  return spawnCompiledPrefab(
+    app,
+    branch,
+    given,
+    parent,
+    ownership,
+    options?.replace,
+    options?.appearance,
+  );
 }
 
 const MATRIX_KEYS = ["a", "b", "c", "d", "tx", "ty"] as const;

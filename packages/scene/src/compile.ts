@@ -5,7 +5,7 @@ import {
   type FieldDef,
   type ScalarLogicalValue,
 } from "@takten/ecs";
-import { parseColor } from "@takten/math";
+import { hashString, parseColor } from "@takten/math";
 
 import type { DocumentSet } from "./document";
 import { DocumentError } from "./errors";
@@ -26,6 +26,7 @@ import {
   type FieldData,
   type LoadOptions,
   type PrefabFiles,
+  type PresentationLink,
   type ResolveAsset,
   type ScalarData,
   type SceneData,
@@ -50,6 +51,7 @@ export interface BuildOptions {
 
 export interface CompileOptions extends BuildOptions {
   readonly resolveAsset: ResolveAsset;
+  readonly mergedPreview?: boolean;
 }
 
 /** Warnings only; a document with errors does not compile. */
@@ -196,15 +198,74 @@ function buildEntities(
   return { fields, entities };
 }
 
-function build(resolved: ResolvedDocument, registry: ComponentRegistry): SceneData {
-  const { file, ui } = resolved;
-  const { fields, entities } = buildEntities(resolved, [...resolved.entities.values()], registry);
-  const formatVersion = SCENE_DATA_VERSION;
-  if (documentKind(file) !== "prefab") {
-    return { formatVersion, file, fields, entities, ...(ui && ui.length > 0 && { ui }) };
+/** The editor draws both domains on the authored hierarchy in a single preview World. */
+function mergedEntity(entity: ResolvedEntity): ResolvedEntity {
+  return entity.presentation
+    ? { ...entity, components: { ...entity.components, ...entity.presentation } }
+    : entity;
+}
+
+function build(
+  resolved: ResolvedDocument,
+  registry: ComponentRegistry,
+  mergedPreview = false,
+): SceneData {
+  const { file, ui, dynamicBinding } = resolved;
+  const game = new Map<string, ResolvedEntity>();
+  const visuals = new Map<string, ResolvedEntity>();
+  const links: PresentationLink[] = [];
+  const anchors = new Set<string>();
+  for (const part of resolved.entities.values()) {
+    if (part.domain === "presentation" && part.parent !== null) anchors.add(part.parent);
   }
-  const root = entities.findIndex((e) => e.id === resolved.root);
-  return { formatVersion, file, root, fields, entities };
+  const standalone =
+    resolved.root && resolved.entities.get(resolved.root)?.domain === "presentation";
+  for (const [id, part] of resolved.entities) {
+    if (mergedPreview || standalone) {
+      game.set(id, mergedEntity(part));
+      continue;
+    }
+    if (part.domain === "presentation") {
+      visuals.set(id, part);
+      links.push(
+        part.parent === null
+          ? { kind: "scene", part: id }
+          : { kind: "child", part: id, parent: part.parent },
+      );
+      continue;
+    }
+    game.set(id, part);
+    if (part.presentation || anchors.has(id)) {
+      visuals.set(id, {
+        id,
+        parent: null,
+        components: { Transform3D: {}, ...part.presentation },
+        inherited: null,
+      });
+      links.push({ kind: "anchor", part: id, source: id });
+    }
+  }
+  const table = (entities: Map<string, ResolvedEntity>) =>
+    buildEntities({ ...resolved, entities }, [...entities.values()], registry);
+  const { fields, entities } = table(game);
+  const visual = visuals.size ? { ...table(visuals), links } : undefined;
+  const presentation = visual && {
+    ...visual,
+    revision: hashString(JSON.stringify(visual)).toString(16),
+  };
+  const formatVersion = SCENE_DATA_VERSION;
+  return {
+    formatVersion,
+    file,
+    fields,
+    entities,
+    ...(presentation && { presentation }),
+    ...(ui?.length && { ui }),
+    ...(dynamicBinding && { dynamicBinding }),
+    ...(documentKind(file) === "prefab" && {
+      root: entities.findIndex((e) => e.id === resolved.root),
+    }),
+  };
 }
 
 /**
@@ -234,7 +295,10 @@ function compile<T>(
 ): T & Checked {
   const { documents, registry, resolveAsset } = options;
   const resolved = resolveDocument(documents, registry, file);
-  const compiled = load(build(resolved, registry), loadOptions(registry, resolveAsset));
+  const compiled = load(
+    build(resolved, registry, options.mergedPreview),
+    loadOptions(registry, resolveAsset),
+  );
   const { validateSpatialSpawn } = registry;
   return {
     ...compiled,
@@ -289,7 +353,7 @@ export function compileChanges(
 ): ScenePatch {
   const { file } = after;
   const some = [...after.entities.values()].filter((e) => before.entities.get(e.id) !== e);
-  const data = { file, ...buildEntities(after, some, registry) };
+  const data = { file, ...buildEntities(after, some.map(mergedEntity), registry) };
   const options = loadOptions(registry, resolveAsset);
   return {
     file,
@@ -297,8 +361,10 @@ export function compileChanges(
     changed: data.entities.map((entity) => {
       const dropped: AnyComponentDef[] = [];
       const droppedRelations: ExclusiveRelationDef[] = [];
-      for (const name of Object.keys(before.entities.get(entity.id)?.components ?? {})) {
-        if (Object.hasOwn(after.entities.get(entity.id)?.components ?? {}, name)) continue;
+      const prior = before.entities.get(entity.id);
+      for (const name of Object.keys(prior ? mergedEntity(prior).components : {})) {
+        if (Object.hasOwn(entity.components, name) || Object.hasOwn(entity.relations ?? {}, name))
+          continue;
         const type = registry.get(name);
         if (!type) {
           throw new Error(`[scene] ${file}: entity "${entity.id}": unknown component "${name}"`);

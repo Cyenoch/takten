@@ -688,3 +688,102 @@ describe("an import that is refused until somebody changes a clip", () => {
     }
   });
 });
+
+test("CLI and MCP share one revision for nested visual edits, rejection and extraction undo", async () => {
+  const project = await newProject("mixed-domain");
+  const file = join(project, "src/authoring.ts");
+  await Bun.write(
+    file,
+    [
+      'import {defineComponent,u32,eid} from "@takten/ecs";',
+      'import {Transform3D} from "@takten/transform";',
+      'import {ComponentRegistry} from "@takten/scene";',
+      'export const registry=new ComponentRegistry().register(Transform3D).register(defineComponent("Glow",{color:u32(),target:eid()}));',
+    ].join("\n"),
+  );
+  await Bun.write(
+    join(project, "prefabs/lamp.prefab"),
+    JSON.stringify({
+      root: "base",
+      entities: {
+        base: {
+          Transform3D: {},
+          Glow: { color: 2 },
+          presentation: { components: { Glow: { color: 5 } } },
+        },
+        light: {
+          parent: "base",
+          domain: "presentation",
+          Transform3D: { y: 2 },
+          Glow: { color: 8 },
+        },
+      },
+    }),
+  );
+  await Bun.write(
+    join(project, SCENE),
+    JSON.stringify({
+      entities: { pole: { Transform3D: {} }, lamp: { parent: "pole", prefab: "prefabs/lamp" } },
+    }),
+  );
+  const tools = await openTestTools(project);
+  const authoring = await loadAuthoring(tools.project);
+  const live = await tools.serveLive({ port: 0, authoring });
+  const { client, json } = await connectAgent(project);
+  try {
+    const session = live.documents.session;
+    const bytes = () => serializeDocument(session.documents.get(SCENE)!, SCENE, authoring.registry);
+    const original = bytes();
+    const target = { file: SCENE, entity: "lamp/base", component: "Glow", domain: "presentation" };
+    const set = { name: "component.set", input: { ...target, fields: { color: 11 } } };
+    const launch = async (command: object) => {
+      const input = join(project, "ops.json");
+      await Bun.write(input, JSON.stringify({ commands: [command] }));
+      return engine("apply", input, project, "--source", "session", "--dry-run", "--json");
+    };
+    const preview = await launch(set);
+    expect([preview.code, preview.stderr]).toEqual([0, ""]);
+    const plan = await json("edit", { commands: [set], dryRun: true });
+    expect(JSON.parse(preview.stdout).result).toMatchObject({
+      operation: plan.operation,
+      revision: plan.revision,
+    });
+    const commit = async (command: object, expectedRevision?: string) => {
+      const result = await client.callTool({
+        name: "edit",
+        arguments: { commands: [command], expectedRevision },
+      });
+      expect(result.isError).not.toBeTrue();
+    };
+    await commit(set, plan.revision);
+    expect(bytes()).toContain('"color": 11');
+    const forbidden = {
+      name: "component.set",
+      input: { ...target, domain: "game", fields: { target: "lamp/light" } },
+    };
+    const refused = await launch(forbidden);
+    const rejected = await client.callTool({ name: "edit", arguments: { commands: [forbidden] } });
+    expect(refused.code).toBe(1);
+    expect(rejected.isError).toBeTrue();
+    expect(JSON.stringify(rejected.content)).toContain("lamp/light");
+    expect(refused.stdout).toContain("lamp/light");
+    expect(session.history).toHaveLength(1);
+    await commit({ name: "override.revert", input: { ...target, field: "color" } });
+    expect(bytes()).toBe(original);
+    const extract = {
+      name: "prefab.extract",
+      input: { file: SCENE, entity: "pole", prefab: "prefabs/placed" },
+    };
+    const checked = await launch(extract);
+    expect(checked.code).toBe(0);
+    await commit(extract, JSON.parse(checked.stdout).result.revision);
+    expect(session.documents.has("prefabs/placed.prefab")).toBeTrue();
+    await live.documents.undo(session.history.at(-1)!.source);
+    expect(bytes()).toBe(original);
+    expect(session.documents.has("prefabs/placed.prefab")).toBeFalse();
+  } finally {
+    await client.close();
+    await live.stop();
+    await tools.dispose();
+  }
+});

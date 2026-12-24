@@ -1,6 +1,15 @@
-// Generated from *.prefab. Do not edit.
+// Generated from scenes and prefabs. Do not edit.
+import { sceneEntitiesFor } from "@takten/scene/runtime";
 import type { EntityId } from "@takten/ecs";
 import type { PrefabFiles } from "@takten/scene";
+
+export const sceneEntities = {
+  "level.scene": sceneEntitiesFor<"p/body" | "p/eye" | "p/shell">("level.scene"),
+};
+
+export interface PresentationParts {
+  "level.scene": "sky";
+}
 
 interface Components {
   Follow: {

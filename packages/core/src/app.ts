@@ -1312,6 +1312,10 @@ const NON_PLAYING_FRAME_INFO: FrameInfo = Object.freeze({
 
 export class App implements CapacityInspection {
   /** @internal Identifies a missing component that belongs to another World of this App. */
+  static presentationSchema(components: App["components"]): App["presentationComponents"] {
+    return presentationSchemas.get(components) ?? components;
+  }
+
   static isPresentationOnly(components: App["components"], name: string): boolean {
     return presentationSchemas.get(components)?.has(name) === true && !components.has(name);
   }

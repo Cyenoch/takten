@@ -99,7 +99,8 @@ const snuffer = defineBrain({
     goToLamp: walkTo(nearestBurningLamp),
     slam: attack(SLAM.windup),
     patrol: walkTo(({ world, entity }: Body) => {
-      const { x, y } = world.get(entity, Transform2D);
+      const x = world.getField(entity, Transform2D, "x");
+      const y = world.getField(entity, Transform2D, "y");
       if (!world.getField(entity, Beat, "known")) {
         world.set(entity, Beat, { homeX: x, homeY: y, known: true });
       }
@@ -279,7 +280,6 @@ function slam(app: App, e: EntityId, x: number, y: number): void {
   });
   const hero = world.query(With(Hero)).first();
   if (hero === NULL_ENTITY) return;
-  const at = world.get(hero, Transform2D);
-  const way = towards(x, y, at.x, at.y);
+  const way = world.read(hero, Transform2D, (at) => towards(x, y, at.x, at.y));
   if (way.length < SLAM.reach) hurtHero(app, hero, way.x, way.y, SLAM.power);
 }

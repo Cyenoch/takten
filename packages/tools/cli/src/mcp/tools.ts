@@ -931,6 +931,9 @@ export function projectTools(
                   ...runReceipt(view.receipt, "web-dev", options.seed),
                   step,
                   hash: state.hash,
+                  ...(state.presentationRevision && {
+                    presentationRevision: state.presentationRevision,
+                  }),
                   cameras,
                   launch: state.launch,
                 }),
@@ -941,6 +944,7 @@ export function projectTools(
           ...runFields,
           step: Schema.Int,
           hash: Schema.String,
+          presentationRevision: Schema.optionalKey(Schema.String),
           cameras: Schema.Array(Schema.Unknown),
         }),
       ),

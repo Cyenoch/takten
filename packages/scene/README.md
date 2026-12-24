@@ -30,7 +30,7 @@ const slime = spawnPrefab(app, prefabs.slime, { body: { Health: { max: 50 } } })
 const eye = slime.entities.get("eye"); // typed stable part IDs, including nested paths
 ```
 
-- **Files are canonical.** Sorted keys, no default values, no arrays: the same content is always the same text, and two people adding entities do not conflict.
+- **Files are canonical.** Sorted keys, omitted defaults and stable IDs for component lists ensure that the same content is always the same text, and two people adding entities do not conflict.
 - **Ids are stable.** `slime-a/eye` is the entity `eye` of the instance `slime-a`. Runtime ids are never written to a file.
 - **Documents hold names, components hold numbers.** An enum is written as its name, an asset as its path, an entity as its id. Overrides in `spawnPrefab` are component values: numbers and handles.
 - **Fixed arrays can name their slots.** Use `slot-0`, `slot-1`, and so on, or `p0x`, `p0y`, `p1x`, and so on for point coordinates. Omitted slots use the element default. Lists of ordinary item IDs are still read in lexical order. Use one convention per list.
@@ -96,6 +96,37 @@ Build `stage.scene` with both documents in the map and pass the result to `provi
 
 To spawn the original actor separately, include the built prefab in the third argument to `prepareScene` and load it with `loadPrefab`. Pass numeric asset handles for runtime overrides. After the next flush, `spawnPrefab` and `spawnPrefabPart` have initialized both the current and previous poses, including through parents without transforms. A persistent actor or a presentation World still using a model keeps it through scene cleanup.
 
+## Display parts and dynamic sources
+
+A scene can place gameplay and art in one hierarchy. A game part may carry a `presentation.components` map. It inherits the sampled game transform, including shear. Put any local offset on a child with `domain: "presentation"`. Ordinary component fields and relations stay in their own World. The registry can restrict a component or relation to one domain.
+
+`prefabs/lamp.prefab`
+
+```json
+{
+  "root": "post",
+  "dynamicBinding": { "sources": ["post"], "appearances": ["night"] },
+  "entities": {
+    "post": {
+      "Transform3D": {},
+      "presentation": { "components": { "Model3D": { "source": "post.glb" } } }
+    },
+    "bulb": {
+      "domain": "presentation",
+      "parent": "post",
+      "Transform3D": { "y": 2 },
+      "Light3D": { "kind": "point", "color": "#ffa030" }
+    }
+  }
+}
+```
+
+Static placements use `SceneOrigin`. Declare `dynamicBinding` on the enclosing prefab for `spawnPrefab`, `spawnPrefabPart` and `context.spawn`. Each source is a unique resolved game part with `Transform3D`, such as `left/post`. The optional appearance is a declared name selected at spawn. The default uses key zero. The build registers the complete set before creating the World. For a manually assembled App call `configurePrefabBindings(builder, prefabs)` with all simulation prefabs, including deferred ones, before `buildApp`. Keep declarations when stripping art. Changing them requires a new checkpoint. An empty set adds no storage.
+
+Use `sceneEntities["scenes/main.scene"](instance).require(app.world, "lamp/post")` for a required game part. The generated `PresentationParts` type maps each layout or prefab file to its visual IDs. Read `presentationOf(app, source, "lamp/bulb")` after reconciliation in a frame, `sourceOfPresentation(app, displayed)` for a hit, and `presentationPart(app, instance, id)` for an independent visual. A pending or retired part returns `undefined`.
+
+In editor, CLI or MCP edits, use `domain: "presentation"` to address the displayed component on a game part. The same selection works for `component.set`, `override.apply`, `override.revert` and field inspection. Visual children carry their own domain. A visual-only refresh preserves the selected simulation step. A change to game fields or physics requires restarting playback.
+
 ## High-frequency prefab spawns
 
 For a single transformless entity with no authored relations or entity references, prepare a spawner once in the system factory. It returns the reserved `EntityId` and queues the components in blueprint order.
@@ -128,7 +159,7 @@ requestScene(world, "cave.scene");
 
 - **The switch is simulation.** The request is part of the state, and the next step starts with the switch, so recordings, snapshots and other machines switch in the same step. Call `requestScene` from systems; presentation/UI calls `requestSceneChange` so the request is pause/step-safe and captured by `SceneInput` for deterministic replay.
 - **What goes.** Only entities explicitly owned by the leaving scene (`SceneScoped`, aliased as `SceneMember` — e.g. entities spawned by a scene layout, `ctx.spawn(...)`, `markSceneOwned`, or default `spawnPrefab`), regardless of whether they have `Transform2D`, unless protected by `Persistent` (`KeepOnSceneSwitch`) or a `Persistent` `ChildOf` ancestor.
-- **What stays.** Entities marked `Persistent` (`KeepOnSceneSwitch`) and everything below them in `ChildOf`, plus all caller-spawned entities never marked `SceneScoped` (even if they carry `Transform2D`, such as cameras, HUDs, or caller-owned prefabs). They keep their IDs. If a `Persistent` entity is below a `SceneScoped` entity that goes, the switch throws. A field that holds an entity which went is not cleared; check it with `world.isAlive`, as always.
+- **What stays.** Entities marked `Persistent` (`KeepOnSceneSwitch`) and everything below them in `ChildOf`, plus all caller-spawned entities never marked `SceneScoped` (even if they carry `Transform2D`, such as cameras, HUDs, or caller-owned prefabs). They keep their IDs. A surviving subtree detaches from a departing parent before the parent is destroyed. A field that holds an entity which went is not cleared; check it with `world.isAlive`, as always.
 - **Clients of `hostWorld` (`@takten/net`).** Entities of the host have to outlive the client's own switch: one that arrived before it would be destroyed and not sent again. Tag them with `Persistent` (`KeepOnSceneSwitch`) or omit `SceneScoped`; they go when the host destroys them.
 - **Loading is not simulation.** The switch never waits for files, so load them before, e.g. while the player walks to the door. In multiplayer, request the scene once everyone is ready:
 

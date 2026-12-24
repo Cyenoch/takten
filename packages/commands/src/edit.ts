@@ -11,6 +11,7 @@ import {
   type ComponentType,
   type DocumentIssue,
   type FieldType,
+  type EntityDomain,
   type JsonObject,
   type JsonValue,
 } from "@takten/scene";
@@ -77,11 +78,11 @@ export function checkFields(
 export function ownComponentPath(
   draft: Draft,
   file: string,
-  { at }: Target,
+  { at, prefix }: Target,
   component: string,
 ): string[] | null {
-  if (at.kind === "own") return [...at.path, component];
-  const path = [...at.layer, "added", at.key, component];
+  if (at.kind === "own") return [...at.path, ...prefix, component];
+  const path = [...at.layer, "added", at.key, ...prefix, component];
   return draft.get(file, path) === undefined ? null : path;
 }
 
@@ -108,9 +109,10 @@ export function setFields(
   id: string,
   component: string,
   values: FieldValues,
+  domain?: EntityDomain,
 ): void {
   const type = componentType(draft, component);
-  const target = targetEntity(draft, file, id);
+  const target = targetEntity(draft, file, id, domain);
   const { entity, at } = target;
   if (!own(entity.components, component)) {
     throw new CommandError({
@@ -120,7 +122,10 @@ export function setFields(
   }
   const ownPath = ownComponentPath(draft, file, target, component);
   const path =
-    ownPath ?? (at.kind === "inherited" ? [...at.layer, "overrides", at.key, component] : []);
+    ownPath ??
+    (at.kind === "inherited"
+      ? [...at.layer, "overrides", at.key, ...target.prefix, component]
+      : []);
   const inherited = own(entity.inherited ?? undefined, component);
   for (const [name, value] of Object.entries(checkFields(draft, file, path, type, values))) {
     const field = type.fields.get(name) as FieldType;

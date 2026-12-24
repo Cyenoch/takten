@@ -68,7 +68,7 @@ export function runContentHash({
   const target = scene ?? startScene;
   const parts: unknown[] = [
     typeof target === "string" ? target : null,
-    files.map((file) => [file, contentHash(documents, registry, file)]),
+    files.map((file) => [file, contentHash(documents, registry, file)]).filter(([, hash]) => hash),
     Object.keys(animations)
       .sort()
       .map((path) => [path, animations[path]]),

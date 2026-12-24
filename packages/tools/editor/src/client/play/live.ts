@@ -7,6 +7,8 @@ import {
   compareKeys,
   sceneEntity,
   sceneIdOf,
+  currentSceneContext,
+  presentationPart,
   type ComponentMap,
   type ComponentRegistry,
   type ComponentType,
@@ -157,6 +159,10 @@ export function liveDocument(
       id,
       parent: isNullEntity(parent) ? null : idOf(parent),
       components,
+      ...(source.entities.get(id)?.presentation && {
+        presentation: source.entities.get(id)?.presentation,
+        inheritedPresentation: source.entities.get(id)?.inheritedPresentation,
+      }),
       inherited: source.entities.get(id)?.inherited ?? null,
     });
   };
@@ -166,6 +172,17 @@ export function liveDocument(
     for (let slot = 1; slot <= world.maxEntities; slot++) {
       inspectEntity(world.entityAtSlot(slot as SlotIndex));
     }
+  }
+  if (app.hasPresentation) {
+    const instance = currentSceneContext(app)?.instance;
+    if (instance && instance.file === source.file)
+      for (const entity of source.entities.values()) {
+        if (
+          entity.domain === "presentation" &&
+          presentationPart(app, instance, entity.id) !== undefined
+        )
+          list.push(entity);
+      }
   }
   list.sort((a, b) => compareKeys(a.id, b.id));
   const entities = new Map(list.map((entity) => [entity.id, entity]));

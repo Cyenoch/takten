@@ -485,7 +485,7 @@ async function collectTrimConstraints(
 
   if (scenes) {
     for (const scene of Object.values(scenes)) {
-      for (const entity of scene.entities) {
+      for (const entity of [...scene.entities, ...(scene.presentation?.entities ?? [])]) {
         scanComponentMap(entity.components, excluded, pairs);
       }
     }

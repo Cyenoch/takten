@@ -1,13 +1,12 @@
-import type { BlueprintDef, BlueprintEntry, EntityId, World } from "@takten/ecs";
+import type { World } from "@takten/ecs";
 import { decodeUtf8, encodeUtf8, utf8ByteLength } from "@takten/ecs";
 import type { App } from "@takten/core";
 import { hashString } from "@takten/math";
 import { Context, type Schema } from "effect";
 
-import type { CompiledPrefab, CompiledScene, SceneData } from "./load";
+import type { CompiledScene, SceneData } from "./load";
 import { MAX_SCENE_PARAM_BYTES } from "./members";
 import type { MountedUiOverlay, SceneContext, SceneResourceDef } from "./library";
-import type { PrefabInstance, PrefabOverrides } from "./spawn";
 
 /** Spatial `.scene` layout input accepted by `defineScene`. */
 export type SceneLayout = string | SceneData | CompiledScene;
@@ -30,14 +29,7 @@ export interface SceneHookContext<TParams = void> extends SceneContext {
   readonly id: string;
   /** Typed scene parameters supplied at transition/entry time. */
   readonly params: TParams;
-  /** Spawns a scene-owned (`SceneScoped`) entity, ECS blueprint, or compiled prefab. */
-  spawn(): EntityId;
-  spawn(blueprint: BlueprintDef, overrides?: readonly BlueprintEntry[]): EntityId;
-  spawn<TShape>(
-    prefab: CompiledPrefab<TShape>,
-    overrides?: PrefabOverrides<NoInfer<TShape>>,
-    parent?: EntityId,
-  ): PrefabInstance<Extract<keyof TShape, string>>;
+
   /** Reads a scene-scoped resource, or sets it when a second argument is provided. */
   resource<TValue>(def: SceneResourceDef<string, TValue>): TValue;
   resource<TValue>(def: SceneResourceDef<string, TValue>, value: TValue): TValue;

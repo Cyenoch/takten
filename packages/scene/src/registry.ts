@@ -175,6 +175,7 @@ export type Migration = (
 ) => JsonObject;
 
 export interface ComponentAuthoring<TSchema extends ComponentSchema = ComponentSchema> {
+  readonly domain?: "game" | "presentation";
   readonly title?: TitleHint;
   readonly fields?: { readonly [K in keyof TSchema]?: FieldHints };
   /** Raise it whenever a field is renamed, removed or changes meaning. Default 1. */
@@ -186,6 +187,7 @@ export interface ComponentAuthoring<TSchema extends ComponentSchema = ComponentS
 }
 
 export interface RelationAuthoring {
+  readonly domain?: "game" | "presentation";
   readonly title?: TitleHint;
   /** The target may be left out. */
   readonly optional?: true;
@@ -329,6 +331,7 @@ export function validateList(
  * only field `target`.
  */
 export type ComponentType = {
+  readonly domain?: "game" | "presentation";
   readonly name: string;
   readonly title: Title;
   readonly source: ComponentSource;
@@ -568,6 +571,9 @@ function fieldType(
 
 /** A preset with checked values: component name to fields. */
 export interface PresetType {
+  readonly domain?: "game" | "presentation";
+  readonly presentation?: Readonly<Record<string, JsonObject>>;
+  readonly childDomains?: Readonly<Record<string, "game" | "presentation">>;
   readonly id: string;
   readonly title: Title;
   readonly category: string;
@@ -704,7 +710,16 @@ export class ComponentRegistry {
     return titleOf(key, this.groups.get(key));
   }
 
-  private addPreset({ id, title, category, components, children }: Preset): void {
+  private addPreset({
+    id,
+    title,
+    category,
+    components,
+    children,
+    domain,
+    presentation,
+    childDomains,
+  }: Preset): void {
     if (this.presetTypes.has(id)) throw new Error(`[scene] preset "${id}" is already registered`);
     const check = (where: string, entries: PresetComponents) => {
       const out: Record<string, JsonObject> = {};
@@ -726,7 +741,15 @@ export class ComponentRegistry {
         throw new Error(`[scene] preset "${id}": "${child}" is not a valid id`);
       checkedChildren[child] = check(`preset "${id}", child "${child}"`, entries);
     }
+    if (
+      presentation &&
+      (domain === "presentation" || !components.some(([entry]) => entry.name === "Transform3D"))
+    )
+      throw new Error("[scene] " + id + " needs a game Transform3D for presentation");
     this.presetTypes.set(id, {
+      ...(domain && { domain }),
+      ...(childDomains && { childDomains }),
+      ...(presentation && { presentation: check(id + " presentation", presentation.components) }),
       id,
       title: titleOf(id, title),
       category,
@@ -854,7 +877,15 @@ export class ComponentRegistry {
     });
     if (!discovered) this.entries.set(name, authoring);
     if (previous?.source === "builtin") source = "builtin";
-    const own = { source, version, fields, labels, migrations, needs };
+    const own = {
+      source,
+      version,
+      fields,
+      labels,
+      migrations,
+      needs,
+      ...(authoring.domain && { domain: authoring.domain }),
+    };
     this.types.set(name, { name, title, def, relation: null, ...own });
     return this;
   }
@@ -865,7 +896,7 @@ export class ComponentRegistry {
 
   private registerRelation(
     def: ExclusiveRelationDef,
-    { optional, title }: RelationAuthoring = {},
+    { optional, title, domain }: RelationAuthoring = {},
     source: ComponentSource = "project",
   ): this {
     const { name } = def;
@@ -877,6 +908,7 @@ export class ComponentRegistry {
       source,
       def,
       relation: { optional: optional === true },
+      ...(domain && { domain }),
       version: 1,
       fields: new Map([["target", target]]),
       labels: new Map([["target", labelOf(`${name}.target`, "target", target, {})]]),

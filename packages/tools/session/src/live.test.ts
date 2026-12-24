@@ -1082,6 +1082,7 @@ test("commands with Schema.Json keep their enclosing schema and describe only th
       file: { type: "string", description: expect.any(String) },
       entity: { type: "string", description: expect.any(String) },
       component: { type: "string" },
+      domain: { type: "string", enum: ["game", "presentation"] },
       fields: { type: "object", description: expect.any(String) },
     },
     required: ["file", "entity", "component", "fields"],

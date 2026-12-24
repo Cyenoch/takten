@@ -23,6 +23,7 @@ export function capturedCameras(render: RenderApi) {
 }
 
 export interface DisplayedFrame {
+  readonly presentationRevision?: string;
   readonly step: number;
   readonly hash: string;
   readonly cameras: ReturnType<typeof capturedCameras>;

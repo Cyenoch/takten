@@ -318,7 +318,15 @@ async function play(code: string, name: "wx" | "tt", dir: string) {
     await Bun.sleep(1);
     advance();
   }
-  return { gpu, advance, draws: () => draws, loaded, hide: () => hide(), show: () => show() };
+  return {
+    globals,
+    gpu,
+    advance,
+    draws: () => draws,
+    loaded,
+    hide: () => hide(),
+    show: () => show(),
+  };
 }
 
 test.each([
@@ -497,3 +505,112 @@ ${effects && !spatial ? 'export { particleEffects } from "./recipes";' : ""}
     );
   },
 );
+
+test("WeChat and Douyin replay the same 900 game snapshots with a visual forest and with its art stripped", async () => {
+  type Sample = { bytes: Uint8Array; hash: number; input: Uint8Array; ids: number[] };
+  const baseline: Sample[] = [];
+  for (const art of [true, false]) {
+    const root = join(temp, art ? "forest" : "clearing");
+    const scene = "scenes/main.scene";
+    const source = {
+      "takten.json": JSON.stringify({
+        name: "bindings",
+        startScene: scene,
+        subpackages: { art: ["egg.png"] },
+      }),
+      "assets/egg.png": PNG,
+      [scene]: JSON.stringify({
+        entities: {
+          camera: { Camera2D: {}, Transform2D: {} },
+          trunk: { Transform3D: { x: 2 } },
+          ...(art && { fir: { domain: "presentation", parent: "trunk", Transform3D: { y: 3 } } }),
+        },
+      }),
+      "prefabs/tree.prefab": JSON.stringify({
+        root: "tree",
+        dynamicBinding: { sources: ["tree", "branch"], appearances: ["winter"] },
+        entities: {
+          tree: { Transform3D: {} },
+          branch: { parent: "tree", Transform3D: { z: 2 } },
+          ...(art && {
+            leaves: { parent: "branch", domain: "presentation", Transform3D: { y: 1 } },
+          }),
+        },
+      }),
+      "src/authoring.ts": `import {ComponentRegistry} from "@takten/scene";
+        import {Transform2D,Transform3D} from "@takten/transform";
+        import {Camera2D} from "@takten/camera";
+        export const registry=new ComponentRegistry().register(Transform2D).register(Transform3D).register(Camera2D);`,
+      "src/main.ts": `import {createApp} from "@takten/core";
+        import {Effect} from "effect";
+        import {assetsPlugin} from "@takten/assets";
+        import {cameraPlugin} from "@takten/camera";
+        import {Sprite,spritePlugin} from "@takten/sprite";
+        import {Assets} from "@takten/assets";
+        import {addTransform} from "@takten/transform";
+        import {transformPlugin,transform3D} from "@takten/transform";
+        import {pixiRender} from "@takten/render-pixi";
+        import {SceneInput,loadPrefab,spawnPrefabPart,sceneEntity,presentationOf,presentationRevision} from "@takten/scene/runtime";
+        import {documents} from "@project/documents";
+        export const inputs=[];
+        export const startupSubpackages=["art"];
+        export const configure=options=>Effect.succeed(createApp({...options,maxEntities:32,presentationEntities:16,seed:42})
+          .use(transformPlugin).use(transform3D()).use(assetsPlugin).use(spritePlugin).use(cameraPlugin).use(pixiRender())
+          .startup(app=>{
+            const world=app.world;
+            const image=world.spawn();
+            addTransform(world,image);
+            world.add(image,Sprite,{texture:app.get(Assets).texture("egg.png")});
+            app.setStepper(()=>({steps:0,alpha:1}));
+            globalThis.replay=()=>{
+              const prefab=loadPrefab(documents["prefabs/tree.prefab"],{components:app.components,relations:app.relations,resolveAsset:()=>0});
+              const tree=sceneEntity(world,"trunk");
+              const samples=[];
+              let branch;
+              for(let step=0;step<900;step++){
+                if(step===40) branch=spawnPrefabPart(app,prefab,"branch",undefined,tree,{appearance:"winter"}).root;
+                const input=world.rawResource(SceneInput);
+                input[511]=step%256;
+                const bytes=input.slice();
+                app.step();
+                samples.push({input:bytes,bytes:world.snapshot(),hash:world.stateHash(),ids:[tree,branch]});
+              }
+              app.frame(0);
+              return {samples,visible:!!presentationOf(app,branch,"leaves"),revision:presentationRevision(app)};
+            };
+          }));`,
+    };
+    for (const [path, body] of Object.entries(source)) await Bun.write(join(root, path), body);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const host = yield* createHostEffect();
+          yield* host.host.loadAll(buildTools.map((plugin) => ({ plugin })));
+          yield* host.project.open(root);
+          const build = yield* host.service(BuildServiceKey);
+          for (const [target, name] of [
+            ["wechat", "wx"],
+            ["douyin", "tt"],
+          ] as const) {
+            const { dir, problems } = yield* build.stage(target, join(temp, target + "-" + art));
+            expect(problems).toEqual([]);
+            const { globals, loaded } = yield* Effect.promise(async () =>
+              play(await Bun.file(join(dir, "game.js")).text(), name, dir),
+            );
+            expect(loaded.filter((name) => name === "art")).toEqual(["art"]);
+            const { samples, visible, revision } = globals.replay() as {
+              samples: Sample[];
+              visible: boolean;
+              revision?: string;
+            };
+            expect(visible).toBe(art);
+            expect(Boolean(revision)).toBe(art);
+            expect(samples.length).toBe(900);
+            if (!baseline.length) baseline.push(...samples);
+            else for (const [i, sample] of samples.entries()) expect(sample).toEqual(baseline[i]!);
+          }
+        }),
+      ),
+    );
+  }
+});

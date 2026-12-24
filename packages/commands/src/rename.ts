@@ -1,5 +1,7 @@
 import {
   componentsOf,
+  visualComponentsOf,
+  bindingOf,
   entitiesOf,
   jsonEqual,
   jsonPointer,
@@ -124,6 +126,14 @@ class Renamer {
       return out;
     };
 
+    const authored = (source: EntitySource) => {
+      const visual = visualComponentsOf(source);
+      return {
+        ...components(componentsOf(source)),
+        ...(source.domain && { domain: source.domain }),
+        ...(visual && { presentation: { components: components(visual) } }),
+      };
+    };
     const layer = (source: JsonObject, path: readonly string[], prefab: string) => {
       const inside =
         (use: IdUse): MapId =>
@@ -149,7 +159,7 @@ class Renamer {
         }
         out[name] = renamed;
       };
-      section("overrides", overrides, components);
+      section("overrides", overrides, authored);
       section("added", added, (value, key) =>
         entity(value, [...path, "added", key], inside("reference")),
       );
@@ -162,20 +172,29 @@ class Renamer {
       const prefab = textOf(source, "prefab");
       return {
         ...(parent === undefined ? {} : { parent: mapParent(parent) }),
-        ...(prefab === undefined
-          ? components(componentsOf(source))
-          : { prefab, ...layer(source, path, prefab) }),
+        ...(prefab === undefined ? authored(source) : { prefab, ...layer(source, path, prefab) }),
       };
     };
 
     const base = textOf(doc, "base");
-    if (base !== undefined) return { base, ...layer(doc, [], base) };
+    const declaration = bindingOf(doc);
+    const binding: JsonObject = declaration
+      ? {
+          dynamicBinding: {
+            ...declaration,
+            sources: declaration.sources.map((id) => this.idIn(file, id, "entity")),
+          },
+        }
+      : {};
+    if (base !== undefined) return { base, ...layer(doc, [], base), ...binding };
     const root = textOf(doc, "root");
     const entities = Object.entries(entitiesOf(doc)).map(([id, source]) => {
       const at = ["entities", id];
       return [this.renamed(file, at) ?? id, entity(source, at, inDoc)];
     });
     return {
+      ...binding,
+      ...(doc.ui && { ui: doc.ui }),
       entities: Object.fromEntries(entities),
       ...(root === undefined ? {} : { root: inDoc(root) }),
     };
@@ -276,6 +295,17 @@ export function moveEntities(draft: Draft, file: string, id: ChangeId, edit: () 
       const same =
         now !== undefined &&
         now.parent === (entity.parent === null ? null : moved(entity.parent)) &&
+        now.domain === entity.domain &&
+        jsonEqual(
+          now.presentation,
+          entity.presentation &&
+            Object.fromEntries(
+              Object.entries(entity.presentation).map(([name, fields]) => [
+                name,
+                mapComponentReferences(draft.registry, name, fields, moved),
+              ]),
+            ),
+        ) &&
         jsonEqual(now.components, components);
       if (same) continue;
       const becomes = to === entity.id ? "" : ` when it becomes "${to}"`;

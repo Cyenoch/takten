@@ -1,3 +1,4 @@
+import { isObject, visualComponentsOf } from "@takten/scene";
 import * as stylex from "@stylexjs/stylex";
 import type * as MonacoApi from "monaco-editor";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -1463,10 +1464,11 @@ export function CodeWorkspace({
                           continue;
                         }
                         for (const [entityId, entity] of Object.entries(entities)) {
-                          if (!entity || typeof entity !== "object" || Array.isArray(entity)) {
+                          if (!isObject(entity)) {
                             continue;
                           }
-                          const player = entity["AnimationPlayer"] as
+                          const player = (entity["AnimationPlayer"] ??
+                            visualComponentsOf(entity)?.AnimationPlayer) as
                             { readonly clip?: unknown; readonly reset?: unknown } | undefined;
                           if (player?.clip === clipPath || player?.reset === clipPath) {
                             found = { file: docFile, entity: entityId };

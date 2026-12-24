@@ -1,6 +1,9 @@
 import { affine3D } from "@takten/math";
 
 import {
+  bindingOf,
+  visualComponentsOf,
+  type EntityDomain,
   changedEntities,
   componentsOf,
   eachComponentIn,
@@ -24,7 +27,7 @@ import {
   type JsonObject,
   type JsonValue,
 } from "./json";
-import type { SceneUiRef } from "./load";
+import type { PrefabBinding, SceneUiRef } from "./load";
 import {
   componentFieldValue,
   fieldWriteError,
@@ -76,7 +79,13 @@ const ERRORS: ReadonlySet<DiagnosticCode> = new Set<DiagnosticCode>([
   "unknown-name",
 ]);
 
-export interface ResolvedEntity {
+interface Domains {
+  readonly domain?: EntityDomain;
+  readonly presentation?: ComponentMap;
+  readonly inheritedPresentation?: ComponentMap;
+}
+
+export interface ResolvedEntity extends Domains {
   /** Stable id within the document, e.g. `slime-a/eye`. */
   readonly id: string;
   readonly parent: string | null;
@@ -87,6 +96,7 @@ export interface ResolvedEntity {
 }
 
 export interface ResolvedDocument {
+  readonly dynamicBinding?: PrefabBinding;
   readonly file: string;
   /** Sorted by id. */
   readonly entities: ReadonlyMap<string, ResolvedEntity>;
@@ -100,7 +110,8 @@ export interface ResolvedDocument {
   readonly diagnostics: readonly Diagnostic[];
 }
 
-interface Node {
+interface Node extends Domains {
+  presentation?: ComponentMap;
   layers?: readonly SourceLayer[];
   spatialOverride?: readonly string[];
   planarAddition?: readonly string[];
@@ -113,6 +124,7 @@ interface Node {
 }
 
 interface Scope {
+  dynamicBinding?: PrefabBinding;
   readonly nodes: Map<string, Node>;
   readonly instances: Map<string, string>;
   root: string | null;
@@ -229,7 +241,7 @@ class Resolver implements Memo {
           normalizeField(
             fieldType,
             value,
-            path.at(-3) === "overrides" ? "override" : "full",
+            path.includes("overrides") ? "override" : "full",
             (message, item) =>
               this.report(
                 file,
@@ -313,10 +325,16 @@ class Resolver implements Memo {
       const inner = this.prefab(base, file, ["base"]);
       if (inner) {
         for (const node of inner.nodes.values()) {
-          scope.nodes.set(node.id, { ...node, inherited: node.components, source: [] });
+          scope.nodes.set(node.id, {
+            ...node,
+            inherited: node.components,
+            ...(node.presentation && { inheritedPresentation: node.presentation }),
+            source: [],
+          });
         }
         for (const [id, root] of inner.instances) scope.instances.set(id, root);
         scope.root = inner.root;
+        if (inner.dynamicBinding) scope.dynamicBinding = inner.dynamicBinding;
         this.layer(scope, file, [], doc, "", inner.root);
       }
     } else {
@@ -324,6 +342,8 @@ class Resolver implements Memo {
       const root = textOf(doc, "root");
       if (root !== undefined) scope.root = scope.instances.get(root) ?? root;
     }
+    const declaration = bindingOf(doc);
+    if (declaration) scope.dynamicBinding = declaration;
     this.link(scope, file, scope);
     this.checkHierarchy(scope, file);
     this.checkNames(file, doc);
@@ -347,9 +367,27 @@ class Resolver implements Memo {
       const ref = textOf(entity, "prefab");
       if (ref === undefined) {
         const components = componentsOf(entity);
-        const node: Node = { id, parent, components, inherited: null, source };
+        const presentation = visualComponentsOf(entity);
+        const node: Node = {
+          id,
+          parent,
+          components,
+          inherited: null,
+          source,
+          ...(entity.domain === "presentation" && { domain: "presentation" }),
+          ...(presentation && { presentation }),
+        };
         if (this.trace)
-          node.layers = [{ file, entity: id, path: source, kind: "local", components }];
+          node.layers = [
+            {
+              file,
+              entity: id,
+              path: source,
+              kind: "local",
+              components,
+              ...(presentation && { presentation }),
+            },
+          ];
         scope.nodes.set(id, node);
         continue;
       }
@@ -357,18 +395,20 @@ class Resolver implements Memo {
       if (!inner) continue;
       const inside = `${id}/`;
       for (const node of inner.nodes.values()) {
-        const components: Record<string, JsonObject> = {};
-        for (const [name, fields] of Object.entries(node.components)) {
-          components[name] = mapComponentReferences(
-            this.registry,
-            name,
-            fields,
-            (target) => inside + target,
+        const qualify = (map: ComponentMap) =>
+          Object.fromEntries(
+            Object.entries(map).map(([name, fields]) => [
+              name,
+              mapComponentReferences(this.registry, name, fields, (target) => inside + target),
+            ]),
           );
-        }
+        const components = qualify(node.components);
+        const presentation = node.presentation && qualify(node.presentation);
         scope.nodes.set(inside + node.id, {
           ...(node.layers && { layers: node.layers }),
           id: inside + node.id,
+          ...(node.domain && { domain: node.domain }),
+          ...(presentation && { presentation, inheritedPresentation: presentation }),
           parent: node.parent === null ? parent : inside + node.parent,
           components,
           inherited: components,
@@ -400,15 +440,32 @@ class Resolver implements Memo {
       if (!node) {
         this.report(file, at, "orphan-removed", `the prefab has no entity "${key}" to remove`);
       } else if (what !== true) {
-        const components: Record<string, JsonObject> = { ...node.components };
-        for (const name of sortedKeys(what)) {
-          if (Object.hasOwn(components, name)) delete components[name];
-          else {
-            const message = `the prefab's "${key}" has no component ${name} to remove`;
-            this.report(file, [...at, name], "orphan-removed", message);
+        const remove = (base: ComponentMap | undefined, names: string[], path: string[]) => {
+          const components = { ...base };
+          for (const name of names) {
+            if (Object.hasOwn(components, name)) delete components[name];
+            else {
+              const message = `the prefab's "${key}" has no component ${name} to remove`;
+              this.report(file, [...path, name], "orphan-removed", message);
+            }
           }
+          return components;
+        };
+        node.components = remove(
+          node.components,
+          sortedKeys(what).filter((name) => name !== "presentation"),
+          at,
+        );
+        const removedVisual = visualComponentsOf(what);
+        if (removedVisual) {
+          const visual = remove(node.presentation, sortedKeys(removedVisual), [
+            ...at,
+            "presentation",
+            "components",
+          ]);
+          if (Object.keys(visual).length) node.presentation = visual;
+          else delete node.presentation;
         }
-        node.components = components;
       } else if (node.id === root) {
         this.report(file, at, "removed-root", `"${key}" is the root; delete the instance instead`);
       } else {
@@ -421,39 +478,53 @@ class Resolver implements Memo {
     for (const key of sortedKeys(overrides)) {
       const at = [...path, "overrides", key];
       const node = scope.nodes.get(prefix + key);
-      const components: Record<string, JsonObject> = { ...node?.components };
-      for (const [name, fields] of Object.entries(overrides[key] ?? {})) {
-        const current = own(components, name);
-        if (!current) {
-          const missing = node ? `${name} of "${key}"` : `entity "${key}"`;
-          const message = `overrides ${missing}, which the prefab does not have`;
-          for (const field of sortedKeys(fields)) {
-            this.report(file, [...at, name, field], "orphan-override", message);
-          }
-          if (!Object.keys(fields).length)
-            this.report(file, [...at, name], "orphan-override", message);
-          continue;
-        }
-        const known: Record<string, JsonValue> = {};
-        for (const [field, value] of Object.entries(fields)) {
-          if (!this.registry.get(name)?.fields.has(field)) {
-            const message = `overrides ${name}.${field}, but ${name} has no such field`;
-            this.report(file, [...at, name, field], "orphan-override", message);
+      const writes = overrides[key]!;
+      const apply = (
+        base: ComponentMap | undefined,
+        changes: ComponentMap,
+        at: readonly string[],
+      ) => {
+        const components: Record<string, JsonObject> = { ...base };
+        for (const [name, fields] of Object.entries(changes)) {
+          const current = own(components, name);
+          if (!current) {
+            const missing = node ? `${name} of "${key}"` : `entity "${key}"`;
+            const message = `overrides ${missing}, which the prefab does not have`;
+            for (const field of sortedKeys(fields)) {
+              this.report(file, [...at, name, field], "orphan-override", message);
+            }
+            if (!Object.keys(fields).length)
+              this.report(file, [...at, name], "orphan-override", message);
             continue;
           }
-          known[field] = value;
-          if (!isObject(value)) continue;
-          const items = own(current, field);
-          for (const [item, v] of Object.entries(value)) {
-            if (v !== null || (isObject(items) && Object.hasOwn(items, item))) continue;
-            const message = `removes item "${item}" of ${name}.${field}, which the prefab does not have`;
-            this.report(file, [...at, name, field, item], "orphan-override", message);
+          const known: Record<string, JsonValue> = {};
+          for (const [field, value] of Object.entries(fields)) {
+            if (!this.registry.get(name)?.fields.has(field)) {
+              const message = `overrides ${name}.${field}, but ${name} has no such field`;
+              this.report(file, [...at, name, field], "orphan-override", message);
+              continue;
+            }
+            known[field] = value;
+            if (!isObject(value)) continue;
+            const items = own(current, field);
+            for (const [item, v] of Object.entries(value)) {
+              if (v !== null || (isObject(items) && Object.hasOwn(items, item))) continue;
+              const message = `removes item "${item}" of ${name}.${field}, which the prefab does not have`;
+              this.report(file, [...at, name, field, item], "orphan-override", message);
+            }
           }
+          components[name] = mergeFields(current, known);
         }
-        components[name] = mergeFields(current, known);
-      }
+        return components;
+      };
+      const overridesHere = componentsOf(writes);
+      const visual = visualComponentsOf(writes);
+      const components = apply(node?.components, overridesHere, at);
+      const presentation =
+        visual && apply(node?.presentation, visual, [...at, "presentation", "components"]);
       if (!node) continue;
       node.components = components;
+      if (presentation && Object.keys(presentation).length) node.presentation = presentation;
       if (
         (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) &&
         overrides[key]?.Transform3D
@@ -467,7 +538,8 @@ class Resolver implements Memo {
             entity: node.id,
             path: at,
             kind: prefix ? "override" : "variant",
-            components: overrides[key] ?? {},
+            components: overridesHere,
+            ...(visual && { presentation: visual }),
           },
         ];
     }
@@ -491,12 +563,36 @@ class Resolver implements Memo {
         continue;
       }
       const components = componentsOf(entity);
-      for (const name of Object.keys(components)) {
-        if (!Object.hasOwn(node.components, name)) continue;
-        const message = `adds ${name} to "${key}", but the prefab has it too; use an override`;
-        this.report(file, [...at, name], "shadowed-component", message);
-      }
-      node.components = { ...node.components, ...components };
+      const visual = visualComponentsOf(entity);
+      const writes = overrides[key];
+      const add = (
+        existing: ComponentMap | undefined,
+        changes: ComponentMap,
+        override: ComponentMap | undefined,
+        path: string[],
+      ) => {
+        for (const name of Object.keys(changes)) {
+          if (own(override, name))
+            this.report(
+              file,
+              [...path, name],
+              "invalid-field",
+              '"' + node.id + '" duplicate component write in one layer',
+            );
+          if (own(existing, name)) {
+            const message = `adds ${name} to "${key}", but the prefab has it too; use an override`;
+            this.report(file, [...path, name], "shadowed-component", message);
+          }
+        }
+        return { ...existing, ...changes };
+      };
+      node.components = add(node.components, components, writes, at);
+      if (visual)
+        node.presentation = add(node.presentation, visual, writes && visualComponentsOf(writes), [
+          ...at,
+          "presentation",
+          "components",
+        ]);
       if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
         if (components.Transform3D) node.spatialOverride = at;
         if (components.Transform2D) node.planarAddition = at;
@@ -509,6 +605,7 @@ class Resolver implements Memo {
             entity: node.id,
             path: at,
             kind: "local",
+            ...(visual && { presentation: visual }),
             components,
           },
         ];
@@ -535,23 +632,32 @@ class Resolver implements Memo {
         }
         node.parent = parent ?? null;
       }
-      // What comes from the prefab as it is has been checked there.
-      if (node.components !== node.inherited) this.checkComponents(file, node);
-      const components: Record<string, JsonObject> = {};
-      for (const [name, fields] of Object.entries(node.components)) {
-        const isRelation = Boolean(this.registry.get(name)?.relation);
-        components[name] = mapComponentReferences(this.registry, name, fields, (id, field) => {
-          const target = find(id);
-          const isSelf = isRelation && target === node.id;
-          if (target !== undefined && !isSelf) return target;
-          const problem = isSelf ? "which is the same entity" : "which does not exist";
-          const message = `${name}.${field} of "${node.id}" refers to "${id}", ${problem}`;
-          const code = isRelation ? "missing-relation" : "dangling-reference";
-          this.report(file, [...node.source, name, field], code, message);
-          return null;
-        });
-      }
-      node.components = components;
+      const linkComponents = (map: ComponentMap, source: readonly string[]) => {
+        if (map !== node.inherited)
+          this.checkComponents(file, { ...node, source, components: map });
+        const components: Record<string, JsonObject> = {};
+        for (const [name, fields] of Object.entries(map)) {
+          const isRelation = Boolean(this.registry.get(name)?.relation);
+          components[name] = mapComponentReferences(this.registry, name, fields, (id, field) => {
+            const target = find(id);
+            const isSelf = isRelation && target === node.id;
+            if (target !== undefined && !isSelf) return target;
+            const problem = isSelf ? "which is the same entity" : "which does not exist";
+            const message = `${name}.${field} of "${node.id}" refers to "${id}", ${problem}`;
+            const code = isRelation ? "missing-relation" : "dangling-reference";
+            this.report(file, [...source, name, field], code, message);
+            return null;
+          });
+        }
+        return components;
+      };
+      node.components = linkComponents(node.components, node.source);
+      if (node.presentation)
+        node.presentation = linkComponents(node.presentation, [
+          ...node.source,
+          "presentation",
+          "components",
+        ]);
     }
   }
 
@@ -686,13 +792,26 @@ export function prefabsUsedBy(doc: SourceDocument): string[] {
 
 /** The entity as it is now; the object from before if it is the same. */
 function resolvedEntity(node: Node, before: ResolvedEntity | undefined): ResolvedEntity {
-  const { id, parent, components, inherited } = node;
+  const { id, parent, components, inherited, domain, presentation, inheritedPresentation } = node;
   const same =
     before !== undefined &&
     before.parent === parent &&
+    before.domain === domain &&
+    jsonEqual(before.presentation, presentation) &&
+    jsonEqual(before.inheritedPresentation, inheritedPresentation) &&
     jsonEqual(before.components, components) &&
     jsonEqual(before.inherited, inherited);
-  return same ? before : { id, parent, components, inherited };
+  return same
+    ? before
+    : {
+        id,
+        parent,
+        components,
+        inherited,
+        ...(domain && { domain }),
+        ...(presentation && { presentation }),
+        ...(inheritedPresentation && { inheritedPresentation }),
+      };
 }
 
 function finish(
@@ -705,24 +824,97 @@ function finish(
   const { file, entities } = resolved;
   const diagnostics = [...memo.problems.values()].flat();
   let traced: Scope | undefined;
-  memo.registry.validateResolved(entities, (id, component, field, message) => {
+  const location = (id: string, component: string, field?: string, mixed = false) => {
     traced ??= new Resolver(documents, memo.registry, undefined, true).document(
       file,
       documents.get(file)!,
     );
     const node = traced.nodes.get(id)!;
     const layers = node.layers ?? [];
-    let source = node.source;
-    let origin = file;
     for (let i = layers.length - 1; i >= 0; i--) {
       const layer = layers[i]!;
-      const fields = own(layer.components, component);
-      if (fields && (!field || Object.hasOwn(fields, field) || layer.kind === "local")) {
-        source = layer.path;
-        origin = layer.file;
-        break;
-      }
+      const fields = own(mixed ? layer.presentation : layer.components, component);
+      if (fields && (!field || Object.hasOwn(fields, field) || layer.kind === "local"))
+        return { file: layer.file, path: layer.path };
     }
+    return { file, path: node.source };
+  };
+  const invalid = (id: string, domain: EntityDomain, path: string[], message: string) => {
+    const mixed = path[0] === "presentation" && path[1] === "components";
+    const index = mixed ? 2 : 0;
+    const source = location(id, path[index]!, path[index + 1], mixed);
+    diagnostics.push({
+      file: source.file,
+      path: jsonPointer([...source.path, ...path]),
+      severity: "error",
+      code: "invalid-field",
+      message: `${domain} part "${id}": ${message}`,
+    });
+  };
+  for (const [id, part] of entities) {
+    const domain = part.domain ?? "game";
+    const parent = part.parent === null ? undefined : entities.get(part.parent);
+    if (domain === "game" && parent?.domain === "presentation")
+      invalid(id, domain, ["parent"], "a game child cannot depend on a presentation parent");
+    if (domain === "presentation" && parent && !parent.domain && !parent.components.Transform3D)
+      invalid(id, domain, ["parent"], "anchor " + parent.id + " requires Transform3D");
+    if (part.presentation && (domain === "presentation" || !part.components.Transform3D))
+      invalid(id, domain, ["presentation"], "a mixed anchor needs a game Transform3D");
+    const check = (map: ComponentMap, side: EntityDomain, path: string[]) => {
+      for (const [name, fields] of Object.entries(map)) {
+        const type = memo.registry.get(name);
+        if (type?.domain && type.domain !== side)
+          invalid(id, side, [...path, name], name + " belongs to " + type.domain);
+        for (const [key, field] of type?.fields ?? []) {
+          const item = field.kind === "list" ? field.item : field;
+          if (side === "presentation" && item.kind === "asset" && item.inSteps)
+            invalid(
+              id,
+              side,
+              [...path, name, key],
+              "a simulation asset cannot depend on presentation",
+            );
+        }
+        mapComponentReferences(memo.registry, name, fields, (ref, field) => {
+          const other = entities.get(ref);
+          if (
+            other &&
+            (side === "game"
+              ? other.domain === "presentation"
+              : other.domain !== "presentation" && !other.presentation)
+          )
+            invalid(
+              id,
+              side,
+              [...path, name, field],
+              name + "." + field + ' references "' + ref + '" in another World',
+            );
+          return ref;
+        });
+      }
+    };
+    check(part.components, domain, []);
+    if (part.presentation) check(part.presentation, "presentation", ["presentation", "components"]);
+  }
+  if (
+    resolved.root &&
+    entities.get(resolved.root)?.domain === "presentation" &&
+    [...entities.values()].some((e) => e.domain !== "presentation")
+  )
+    invalid(resolved.root, "presentation", ["domain"], "a mixed prefab must have a game root");
+  resolved.dynamicBinding?.sources.forEach((part, index) => {
+    const source = entities.get(part);
+    if (!source || source.domain === "presentation" || !source.components.Transform3D)
+      diagnostics.push({
+        file,
+        path: jsonPointer(["dynamicBinding", "sources", String(index)]),
+        message: '"' + part + '" must name a game part with Transform3D',
+        severity: "error",
+        code: "invalid-field",
+      });
+  });
+  memo.registry.validateResolved(entities, (id, component, field, message) => {
+    const { file: origin, path: source } = location(id, component, field);
     const path = jsonPointer([...source, component, ...(field ? [field] : [])]);
     // The source check already identified an unresolved catalog name at this field.
     const type = memo.registry.get(component)?.fields.get(field);
@@ -849,8 +1041,15 @@ function updated(
     prefabs,
     problems: nextProblems,
   };
-  const { instances, root, ui } = previous;
-  return finish(next, documents, { file, entities, instances, root, ...(ui && { ui }) });
+  const { instances, root, ui, dynamicBinding } = previous;
+  return finish(next, documents, {
+    file,
+    entities,
+    instances,
+    root,
+    ...(dynamicBinding && { dynamicBinding }),
+    ...(ui && { ui }),
+  });
 }
 
 function resolveUi(doc: SourceDocument): readonly SceneUiRef[] | undefined {
@@ -904,7 +1103,7 @@ function resolve(
   }
   const resolver = new Resolver(documents, registry, memo, traces !== undefined);
   resolver.sources.set(file, doc);
-  const { nodes, instances, root } = resolver.document(file, doc);
+  const { nodes, instances, root, dynamicBinding } = resolver.document(file, doc);
   const entities = new Map<string, ResolvedEntity>();
   for (const id of [...nodes.keys()].sort(compareKeys)) {
     const before = memo && previous?.entities.get(id);
@@ -918,12 +1117,14 @@ function resolve(
     file,
     entities,
     instances,
+    ...(dynamicBinding && { dynamicBinding }),
     root,
     ...(ui && { ui }),
   });
 }
 
 interface SourceLayer {
+  readonly presentation?: ComponentMap;
   readonly file: string;
   readonly entity: string;
   readonly path: readonly string[];
@@ -932,6 +1133,7 @@ interface SourceLayer {
 }
 
 export interface FieldLocation {
+  readonly domain?: EntityDomain;
   readonly file: string;
   readonly entity: string;
   readonly component: string;
@@ -966,12 +1168,17 @@ export function resolveWithSources(
 ) {
   const layers = new Map<string, readonly SourceLayer[]>();
   const resolved = resolve(documents, registry, file, undefined, layers);
-  function field(id: string, component: string, field: string): FieldTrace {
+  function field(id: string, component: string, field: string, domain?: EntityDomain): FieldTrace {
     const entity = resolved.instances.get(id) ?? id;
     const node = resolved.entities.get(entity);
     const definition = registry.get(component);
     const type = definition?.fields.get(field);
-    const values = own(node?.components, component);
+    const mixed = domain === "presentation" && node?.domain !== "presentation";
+    const values =
+      domain === "game" && node?.domain === "presentation"
+        ? undefined
+        : own(mixed ? node?.presentation : node?.components, component);
+    const suffix = mixed ? ["presentation", "components"] : [];
     const chain = layers.get(entity);
     if (!node || !values || !definition || !type || !chain) {
       const message = !node
@@ -982,17 +1189,18 @@ export function resolveWithSources(
       throw new DocumentError({
         issues: [
           ...resolved.diagnostics,
-          { file, path: jsonPointer(["entities", entity, component, field]), message },
+          { file, path: jsonPointer(["entities", entity, ...suffix, component, field]), message },
         ],
       });
     }
-    const location = { file, entity, component, field };
+    const target = domain ?? node.domain;
+    const location = { file, entity, component, field, ...(target && { domain: target }) };
     let declaration = location;
     const sources: FieldSource[] = [{ kind: "default", component, field, value: type.default }];
     for (const layer of chain) {
-      const fields = own(layer.components, component);
+      const fields = own(mixed ? layer.presentation : layer.components, component);
       if (!fields) continue;
-      const at = { file: layer.file, entity: layer.entity, component, field };
+      const at = { ...location, file: layer.file, entity: layer.entity };
       if (layer.kind === "local") {
         declaration = at;
         sources.length = 1;
@@ -1002,11 +1210,14 @@ export function resolveWithSources(
         sources.push({
           ...at,
           kind: layer.kind,
-          path: jsonPointer([...layer.path, component, field]),
+          path: jsonPointer([...layer.path, ...suffix, component, field]),
           value,
         });
     }
-    const inherited = own(node.inherited ?? undefined, component);
+    const inherited = own(
+      mixed ? node.inheritedPresentation : (node.inherited ?? undefined),
+      component,
+    );
     const read = (fields: JsonObject) => componentFieldValue(definition, fields, field);
     return {
       ...location,

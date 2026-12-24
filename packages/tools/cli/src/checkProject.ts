@@ -28,6 +28,7 @@ import {
 } from "@takten/tools-host";
 import { Effect } from "effect";
 
+import { hotReadProblems } from "./hotReads";
 import { sortProblemsBySeverity } from "./answer";
 
 const TSC = join(dirname(Bun.resolveSync("typescript/package.json", import.meta.dir)), "bin/tsc");
@@ -444,6 +445,14 @@ export function checkProjectReport(
       // What ships is in two of them.
       const different = new Map(types.flat().map((problem) => [JSON.stringify(problem), problem]));
       problems.push(...different.values());
+      const config = join(project.root, ".takten/tsconfig.game.json");
+      if (existsSync(config))
+        problems.push(
+          ...(yield* Effect.tryPromise({
+            try: () => hotReadProblems(project.root, config),
+            catch: (error) => error,
+          })),
+        );
     }
 
     const bundleErrors = problems.filter((p) => p.severity === "error" && p.code === "bundle");

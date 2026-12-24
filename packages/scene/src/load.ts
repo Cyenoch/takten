@@ -96,8 +96,28 @@ export interface EntityData {
   readonly components: Readonly<Record<string, Readonly<Record<string, FieldData>>>>;
 }
 
-/** What `buildScene` makes of a scene or prefab: JSON with prefabs expanded and enum names replaced. */
+/** Stable game parts recorded when this prefab is spawned dynamically. */
+export interface PrefabBinding {
+  readonly sources: readonly string[];
+  readonly appearances?: readonly string[];
+}
+
+export type PresentationLink =
+  | { readonly kind: "scene"; readonly part: string }
+  | { readonly kind: "anchor"; readonly part: string; readonly source: string }
+  | { readonly kind: "child"; readonly part: string; readonly parent: string };
+
+export interface PresentationData {
+  readonly fields: SceneData["fields"];
+  readonly entities: readonly EntityData[];
+  readonly links: readonly PresentationLink[];
+  readonly revision: string;
+}
+
+/** Shipped document with each table indexed independently in stable part order. */
 export interface SceneData {
+  readonly presentation?: PresentationData;
+  readonly dynamicBinding?: PrefabBinding;
   readonly formatVersion: typeof SCENE_DATA_VERSION;
   readonly file: string;
   /** Index of the root entity; only for prefabs. */
@@ -133,7 +153,15 @@ export interface CompiledEntity {
 }
 
 /** Ready to spawn as often as needed, in any World that has the components. */
+export interface CompiledPresentation {
+  readonly entities: readonly CompiledEntity[];
+  readonly links: readonly PresentationLink[];
+  readonly assets: readonly number[];
+  readonly revision: string;
+}
+
 export interface CompiledScene {
+  readonly presentation?: CompiledPresentation;
   readonly file: string;
   /** Also validate previews compiled for a standalone World without the game plugins. */
   readonly validateSpatialSpawn?: SpatialSpawnValidator;
@@ -165,6 +193,9 @@ declare const shape: unique symbol;
 
 /** `TShape` comes from the generated types; without them every name is accepted and checked on spawning. */
 export interface CompiledPrefab<TShape = PrefabShape> extends CompiledScene {
+  readonly dynamicBinding?: PrefabBinding;
+  /** Full display plan for reconciliation across independent branch spawns. */
+  readonly originalPresentation?: CompiledPresentation;
   /** Index of the root entity. */
   readonly root: number;
   readonly partIds: readonly Extract<keyof TShape, string>[];
@@ -196,6 +227,8 @@ export function storageType(def: FieldDef): string {
 }
 
 export interface LoadOptions {
+  /** null omits visual resource acquisition on a headless host. */
+  readonly presentationComponents?: ReadonlyMap<string, AnyComponentDef> | null;
   /** The components of the App, by name. */
   readonly components: ReadonlyMap<string, AnyComponentDef>;
   /** Those of the App, by name. */
@@ -317,6 +350,41 @@ export function loadEntity(
   };
 }
 
+/** Load game fields first. Display handles never affect game field allocation order. */
+export function loadPresentation(
+  data: SceneData,
+  options: LoadOptions,
+): Pick<CompiledScene, "presentation"> {
+  const plan = data.presentation;
+  if (!plan || options.presentationComponents === null) return {};
+  const components = options.presentationComponents ?? App.presentationSchema(options.components);
+  const assets = new Set<number>();
+  const entities = plan.entities.map((entity) => {
+    const handles = new Set<number>();
+    const compiled = loadEntity(
+      { file: data.file + " (presentation)", fields: plan.fields },
+      entity,
+      {
+        ...options,
+        components,
+        resolveAsset(kind, path) {
+          const handle = options.resolveAsset(kind, path);
+          if (handle && isFileAsset(kind)) {
+            handles.add(handle);
+            assets.add(handle);
+          }
+          return handle;
+        },
+      },
+    );
+    recordEntityAssetHandles(compiled, [...handles]);
+    return compiled;
+  });
+  return {
+    presentation: { entities, links: plan.links, revision: plan.revision, assets: [...assets] },
+  };
+}
+
 /** Links the output of `buildScene` to the components and assets of this App. */
 export function loadScene(data: SceneData, options: LoadOptions): CompiledScene {
   if (data.formatVersion !== SCENE_DATA_VERSION) {
@@ -327,6 +395,7 @@ export function loadScene(data: SceneData, options: LoadOptions): CompiledScene 
   const compiled = {
     file: data.file,
     entities: data.entities.map((e) => loadEntity(data, e, options)),
+    ...loadPresentation(data, options),
     ...(data.ui && data.ui.length > 0 && { ui: data.ui }),
   };
   sources.set(compiled.entities, data);
@@ -389,9 +458,12 @@ export function loadPrefab(data: SceneData, options: LoadOptions): CompiledPrefa
       activeEntityHandles = undefined;
     }
   });
+  sources.set(entities, data);
   return {
     file: data.file,
     entities,
+    ...loadPresentation(data, options),
+    ...(data.dynamicBinding && { dynamicBinding: data.dynamicBinding }),
     ...(data.ui && data.ui.length > 0 && { ui: data.ui }),
     root: data.root,
     partIds: entities.map((entity) => entity.id),

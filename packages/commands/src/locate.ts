@@ -5,6 +5,7 @@ import {
   own,
   textOf,
   type EntitySource,
+  type EntityDomain,
   type JsonObject,
   type ResolvedEntity,
   type SourceDocument,
@@ -104,13 +105,19 @@ export function notAllowed(file: string, path: readonly string[], message: strin
 }
 
 export interface Target {
+  readonly prefix: readonly string[];
   readonly id: string;
   readonly entity: ResolvedEntity;
   readonly at: Location;
 }
 
 /** The entity that carries the components; the id of an instance stands for its root entity. */
-export function targetEntity(draft: Draft, file: string, id: string): Target {
+export function targetEntity(
+  draft: Draft,
+  file: string,
+  id: string,
+  domain?: EntityDomain,
+): Target {
   const resolved = draft.resolve(file);
   const actual = resolved.entities.has(id) ? id : resolved.instances.get(id);
   const entity = actual === undefined ? undefined : resolved.entities.get(actual);
@@ -120,5 +127,23 @@ export function targetEntity(draft: Draft, file: string, id: string): Target {
     const message = `"${entity.id}" is both in the prefab and added here; rename or delete the added one`;
     throw notAllowed(file, at.path, message);
   }
-  return { id: entity.id, entity, at };
+  if (domain === "game" && entity.domain === "presentation")
+    throw notAllowed(
+      file,
+      ["entities", entity.id, "domain"],
+      "a presentation part has no game components",
+    );
+  if (domain === "presentation" && entity.domain !== "presentation") {
+    return {
+      id: entity.id,
+      at,
+      prefix: ["presentation", "components"],
+      entity: {
+        ...entity,
+        components: entity.presentation ?? {},
+        inherited: entity.inheritedPresentation ?? null,
+      },
+    };
+  }
+  return { id: entity.id, entity, at, prefix: [] };
 }

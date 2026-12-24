@@ -1878,11 +1878,13 @@ function renderMessagesAggregator(
 
 function renderPrefabsAggregator(
   prefabs: readonly string[],
+  scenes: readonly string[],
   prefabsDir: string,
   availability: EnginePackageAvailability,
 ): string {
-  const imports = prefabs.map(
-    (rel, i) => `import type * as prefab_${i} from ${JSON.stringify(`../../${rel}`)};`,
+  const documents = [...prefabs, ...scenes];
+  const imports = documents.map(
+    (rel, i) => `import type * as doc_${i} from ${JSON.stringify(`../../${rel}`)};`,
   );
   const headerLines = availability.hasEngineScene
     ? ['import type { PrefabFiles as __PrefabFiles } from "@takten/scene";']
@@ -1893,7 +1895,7 @@ function renderPrefabsAggregator(
       ];
 
   const resolveHelpers =
-    prefabs.length === 0
+    documents.length === 0
       ? []
       : [
           "type __MergeComps<A, B> =",
@@ -1903,7 +1905,7 @@ function renderPrefabsAggregator(
           "      ? A",
           "      : {",
           "          readonly [K in keyof A | keyof B]: K extends keyof A",
-          "            ? A[K]",
+          '            ? K extends "presentation" & keyof B ? A[K] | B[K] : A[K]',
           "            : K extends keyof B",
           "              ? B[K]",
           "              : never;",
@@ -1917,30 +1919,34 @@ function renderPrefabsAggregator(
           "      ? B[K]",
           "      : never;",
           "};",
-          "type __PrefixEntities<Prefix extends string, TShape> = {",
-          "  readonly [K in keyof TShape as `${Prefix}/${K & string}`]: TShape[K];",
+          "interface __Layer {",
+          "  readonly target: string;",
+          "  readonly parent: string;",
+          "  readonly addedEntities: unknown;",
+          "  readonly addedComps: unknown;",
+          "  readonly removedEntities: PropertyKey;",
+          "  readonly removedVisual: unknown;",
+          "}",
+          "type __PrefixEntities<Prefix extends string, Parent extends string, TShape> = {",
+          "  readonly [K in keyof TShape as `${Prefix}/${K & string}`]: TShape[K] extends { parent: infer P extends string }",
+          "    ? Omit<TShape[K], 'parent'> & { parent: `${Prefix}/${P}` }",
+          "    : [Parent] extends [never] ? TShape[K] : TShape[K] & { parent: Parent };",
           "};",
           "type __U2I<U> = (U extends unknown ? (k: U) => void : never) extends (k: infer I) => void ? I : never;",
           "type __LookupRawShape<TTarget extends string, TDepth extends readonly unknown[]> =",
-          "  TTarget extends keyof __RawPrefabDefs ? __ResolveRaw<__RawPrefabDefs[TTarget], TDepth> : Record<never, never>;",
-          "type __ApplyLayer<",
-          "  TBase,",
-          "  TSpec extends { readonly addedEntities: unknown; readonly addedComps: unknown; readonly removedEntities: PropertyKey },",
-          "> = __MergeEntities<",
-          '  __MergeEntities<Omit<TBase, TSpec["removedEntities"]>, TSpec["addedEntities"]>,',
-          "  {",
-          '    readonly [K in keyof Omit<TBase, TSpec["removedEntities"]> & keyof TSpec["addedComps"]]: __MergeComps<',
-          '      Omit<TBase, TSpec["removedEntities"]>[K],',
-          '      TSpec["addedComps"][K]',
-          "    >;",
-          "  }",
+          "  TTarget extends keyof __DocumentDefs ? __ResolveRaw<__DocumentDefs[TTarget], TDepth> : Record<never, never>;",
+          'type __RemoveVisual<T, R> = T extends { presentation: infer P } ? Omit<T, "presentation"> & { presentation: Exclude<P, R> } : T;',
+          "type __Removed<T, K, Gone, Seen = never> = [Gone] extends [never] ? false : K extends Gone ? true : K extends Seen ? false :",
+          "  K extends keyof T ? T[K] extends { parent: infer P } ? __Removed<T, P, Gone, Seen | K> : false : false;",
+          "type __Remaining<T, S extends __Layer> = {",
+          '  [K in keyof T as __Removed<T, K, S["removedEntities"]> extends true ? never : K]:',
+          '    K extends keyof S["removedVisual"] ? __RemoveVisual<T[K], S["removedVisual"][K]> : T[K];',
+          "};",
+          "type __ApplyLayer<T, S extends __Layer, Base = __Remaining<T, S>> = __MergeEntities<",
+          '  __MergeEntities<Base, S["addedEntities"]>, Pick<S["addedComps"], keyof Base & keyof S["addedComps"]>',
           ">;",
-          "type __ExpandLayer<Prefix extends string, TSpec, TDepth extends readonly unknown[]> =",
-          "  TSpec extends { readonly target: infer TTarget extends string; readonly addedEntities: unknown; readonly addedComps: unknown; readonly removedEntities: PropertyKey }",
-          "    ? __PrefixEntities<",
-          "        Prefix,",
-          "        __ApplyLayer<__LookupRawShape<TTarget, readonly [unknown, ...TDepth]>, TSpec>",
-          "      >",
+          "type __ExpandLayer<Prefix extends string, S, Depth extends readonly unknown[]> =",
+          '  S extends __Layer ? __PrefixEntities<Prefix, S["parent"], __ApplyLayer<__LookupRawShape<S["target"], readonly [unknown, ...Depth]>, S>>',
           "    : Record<never, never>;",
           "type __ExpandInstances<TInsts, TDepth extends readonly unknown[]> =",
           "  keyof TInsts extends never",
@@ -1959,23 +1965,39 @@ function renderPrefabsAggregator(
           "        ? keyof TInsts extends never",
           "          ? TFallback",
           "          : __MergeEntities<TOwn, __ExpandInstances<TInsts, TDepth>>",
-          "        : TBase extends { readonly target: infer TTarget extends string; readonly addedEntities: unknown; readonly addedComps: unknown; readonly removedEntities: PropertyKey }",
-          "          ? __ApplyLayer<__LookupRawShape<TTarget, readonly [unknown, ...TDepth]>, TBase>",
+          "        : TBase extends __Layer",
+          '          ? __ApplyLayer<__LookupRawShape<TBase["target"], readonly [unknown, ...TDepth]>, TBase>',
           "          : TFallback",
           "      : Record<never, never>;",
-          "type __FinalizeShape<T> = keyof T extends never ? Record<string, never> : { readonly [K in keyof T]: T[K] };",
+          'type __Game<T> = { [K in keyof T as T[K] extends { domain: "presentation" } ? never : K]: T[K] };',
+          'type __Parent<T> = T extends { domain: "presentation"; parent: infer P } ? P : never;',
+          "type __Visual<T> = Extract<__Parent<T[keyof T]>, keyof T> | keyof {",
+          '  [K in keyof T as T[K] extends { domain: "presentation" } ? K : T[K] extends { presentation: infer P } ? [P] extends [never] ? never : K : never]: T[K];',
+          "};",
+          "type __FinalizeShape<T, Parts = keyof __Game<T> extends never ? T : __Game<T>> = keyof T extends never ? Record<string, never> : {",
+          '  readonly [K in keyof Parts]: Omit<Parts[K], "domain" | "parent" | "presentation">;',
+          "};",
         ];
 
   const rawDefs: string[] = [];
+  const sceneEntries: string[] = [];
+  const visualEntries: string[] = [];
   const seenRawKeys = new Set<string>();
   const shapeEntries: string[] = [];
   const entityEntries: string[] = [];
   const seenNames = new Set<string>();
-  for (let i = 0; i < prefabs.length; i += 1) {
-    const rel = prefabs[i]!;
+  for (let i = 0; i < documents.length; i += 1) {
+    const rel = documents[i]!;
     const noExt = rel.endsWith(".prefab") ? rel.slice(0, -".prefab".length) : rel;
     const logicalName = prefabLogicalName(rel, prefabsDir);
-    const defBody = `{ readonly own: prefab_${i}.__OwnEntities; readonly instances: prefab_${i}.__PrefabInstances; readonly base: prefab_${i}.__BaseSpec; readonly fallback: prefab_${i}.__OwnEntities }`;
+    const defBody = `{ readonly own: doc_${i}.__OwnEntities; readonly instances: doc_${i}.__PrefabInstances; readonly base: doc_${i}.__BaseSpec; readonly fallback: doc_${i}.__OwnEntities }`;
+    const resolved = `__ResolveRaw<__DocumentDefs[${JSON.stringify(noExt)}]>`;
+    visualEntries.push(`  ${JSON.stringify(rel)}: __Visual<${resolved}>;`);
+    if (i >= prefabs.length) {
+      rawDefs.push(`  readonly ${JSON.stringify(rel)}: ${defBody};`);
+      sceneEntries.push(`  ${JSON.stringify(rel)}: __SceneLookup<__Game<${resolved}>>;`);
+      continue;
+    }
     if (!seenRawKeys.has(noExt)) {
       seenRawKeys.add(noExt);
       rawDefs.push(`  readonly ${JSON.stringify(noExt)}: ${defBody};`);
@@ -1986,18 +2008,28 @@ function renderPrefabsAggregator(
     }
     if (!seenNames.has(logicalName)) {
       seenNames.add(logicalName);
-      shapeEntries.push(
-        `  readonly ${JSON.stringify(logicalName)}: __FinalizeShape<__ResolveRaw<__RawPrefabDefs[${JSON.stringify(noExt)}]>>;`,
-      );
+      shapeEntries.push(`  readonly ${JSON.stringify(logicalName)}: __FinalizeShape<${resolved}>;`);
     }
-    entityEntries.push(`  readonly ${JSON.stringify(rel)}: prefab_${i}.Entities;`);
+    entityEntries.push(`  readonly ${JSON.stringify(rel)}: doc_${i}.Entities;`);
   }
+
+  const lookup = availability.hasEngineSceneRuntime
+    ? 'type __SceneLookup<Parts> = ReturnType<typeof import("@takten/scene/runtime").sceneEntitiesFor<keyof Parts & string>>;'
+    : "type __SceneLookup<Parts> = (instance: unknown) => { readonly layout: string; get(world: unknown, id: keyof Parts): number | undefined; require(world: unknown, id: keyof Parts): number };";
 
   return [
     ...imports,
     ...headerLines,
     ...resolveHelpers,
-    ...(rawDefs.length > 0 ? ["interface __RawPrefabDefs {", ...rawDefs, "}"] : []),
+    ...(rawDefs.length > 0 ? ["interface __DocumentDefs {", ...rawDefs, "}"] : []),
+    ...(scenes.length ? [lookup] : []),
+    "export declare const sceneEntities: {",
+    ...sceneEntries,
+    "};",
+    "interface __VisualParts {",
+    ...visualEntries,
+    "}",
+    "export type PresentationParts = { [K in keyof __VisualParts as [__VisualParts[K]] extends [never] ? never : K]: __VisualParts[K] };",
     "export interface PrefabShapes {",
     ...shapeEntries,
     "}",
@@ -2015,9 +2047,6 @@ function renderDocumentsAggregator(
   prefabs: readonly string[],
   availability: EnginePackageAvailability,
 ): string {
-  const imports = scenes.map(
-    (rel, i) => `import type * as scene_${i} from ${JSON.stringify(`../../${rel}`)};`,
-  );
   const headerLines = availability.hasEngineSceneRuntime
     ? [
         'import type { NameList as __NameList, SceneData as __SceneData } from "@takten/scene/runtime";',
@@ -2036,22 +2065,13 @@ function renderDocumentsAggregator(
   const allDocFiles = [...scenes, ...prefabs].sort();
   const docKeyUnion =
     allDocFiles.length > 0 ? allDocFiles.map((f) => JSON.stringify(f)).join(" | ") : "string";
-  const sceneEntries = scenes.map(
-    (rel, i) => `  readonly ${JSON.stringify(rel)}: scene_${i}.Entities;`,
-  );
-
   return [
-    ...imports,
     ...headerLines,
-    'export { prefabFiles, type PrefabShapes } from "./prefabs.lsp";',
+    'export { prefabFiles, sceneEntities, type PrefabShapes, type PresentationParts } from "./prefabs.lsp";',
     `export declare const documents: Readonly<Record<${docKeyUnion}, __SceneData>>;`,
     "export declare const navigation3D: Readonly<Record<string, { readonly digest: string; readonly data: string }>> | undefined;",
     "export declare const names: Readonly<Record<string, __NameList>>;",
     "export declare const playedByCode: readonly { readonly kind: string; readonly path: string }[];",
-    "export interface SceneEntities {",
-    ...sceneEntries,
-    "}",
-    "export declare const sceneEntities: SceneEntities;",
     "",
   ].join("\n");
 }
@@ -2166,7 +2186,12 @@ export function ensureControlledLspConfig(
       ],
       [
         [".takten", ".lsp", "prefabs.lsp.ts"],
-        renderPrefabsAggregator(contentFiles.prefabs, prefabsDir, availability),
+        renderPrefabsAggregator(
+          contentFiles.prefabs,
+          contentFiles.scenes,
+          prefabsDir,
+          availability,
+        ),
       ],
       [
         [".takten", ".lsp", "documents.lsp.ts"],

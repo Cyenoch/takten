@@ -200,122 +200,126 @@ export function stage(
   );
 
   function draw(frame: FrameInfo) {
-    const round = app.world.get(player, Round);
-    // Skip 3D scene & shadow rendering while the opaque landing splash covers the screen.
-    if (round.phase === "menu") {
-      if (worldActive) {
-        worldActive = false;
-        world.setField(camera, Camera3D, "active", false);
-      }
-      trauma = 0;
-      kickX = 0;
-      kickZ = 0;
-      return;
-    }
-    if (!worldActive) {
-      worldActive = true;
-      world.setField(camera, Camera3D, "active", true);
-    }
-    const pose = sampleTransform3D(app.world, player, frame.alpha);
-    const x = pose.m03,
-      z = pose.m23;
-    const height = viewHeight;
-    const width = (height * render.size.width) / render.size.height;
-    const hero = app.world.get(player, Soldier);
-    const dt = Math.min(frame.dt, 0.05);
-    const canShake = shakeAllowed();
-    if (hero.hurt && hero.hurt !== lastHurt) {
-      lastHurt = hero.hurt;
-      addTrauma(0.32);
-      const srcLen = detHypot(hero.sourceX, hero.sourceZ) || 1;
-      addKick((-hero.sourceX / srcLen) * 0.16, (-hero.sourceZ / srcLen) * 0.16);
-    }
-    for (const shot of shots) {
-      if (shot.owner !== player) continue;
-      if (shot.armorBroken) addTrauma(0.16);
-      else if (shot.pellet === 0) {
-        const heavy = shot.heavy || shot.precision;
-        addTrauma(heavy ? 0.16 : 0.045);
-        const push = heavy ? 0.14 : 0.045;
-        addKick(-hero.aimX * push, -hero.aimZ * push);
-      }
-    }
-    if (canShake && (trauma > 0 || kickX !== 0 || kickZ !== 0)) {
-      shakeClock += dt;
-      trauma = Math.max(0, trauma - dt * 2.6);
-      const decay = Math.max(0, 1 - dt * 16);
-      kickX *= decay;
-      kickZ *= decay;
-      if (Math.abs(kickX) < 0.001) kickX = 0;
-      if (Math.abs(kickZ) < 0.001) kickZ = 0;
-    } else if (!canShake) {
-      trauma = 0;
-      kickX = 0;
-      kickZ = 0;
-    }
-    const c = detCos(round.heading),
-      s = detSin(round.heading);
-    const recoil = reduced() ? 0 : hero.recoil ** 2 * 0.048;
-    const shake = canShake ? trauma * trauma * 0.34 : 0;
-    const jitterR = shake * (detSin(shakeClock * 47) * 0.65 + detCos(shakeClock * 83) * 0.35);
-    const jitterF = shake * (detCos(shakeClock * 53) * 0.65 + detSin(shakeClock * 97) * 0.35);
-    const eyeX = x - hero.aimX * recoil + kickX + c * jitterR - s * jitterF,
-      eyeZ = z - hero.aimZ * recoil + kickZ + s * jitterR + c * jitterF;
-    world.set(pivot, Transform3D, {
-      x: eyeX,
-      y: 1.06 + shake * 0.2 * detSin(shakeClock * 61),
-      z: eyeZ,
-    });
-    // Snap the sun position in light space to integer shadow texels to eliminate shadow crawl.
-    const rawSunX = x - 16,
-      rawSunY = 23,
-      rawSunZ = z - 22;
-    const u = Math.round((rawSunX * sunRightX + rawSunZ * sunRightZ) / shadowTexel) * shadowTexel;
-    const v =
-      Math.round((rawSunX * sunUpX + rawSunY * sunUpY + rawSunZ * sunUpZ) / shadowTexel) *
-      shadowTexel;
-    const w = rawSunX * sunFwdX + rawSunY * sunFwdY + rawSunZ * sunFwdZ;
-    world.set(sun, Transform3D, {
-      x: sunRightX * u + sunUpX * v + sunFwdX * w,
-      y: sunUpY * v + sunFwdY * w,
-      z: sunRightZ * u + sunUpZ * v + sunFwdZ * w,
-    });
-    world.setField(camera, CameraRig3D, "yaw", -round.heading);
-    const canSee = (tx: number, tz: number, targetHeight?: number) =>
-      Math.abs(c * (tx - x) + s * (tz - z)) < width / 2 + 2 &&
-      Math.abs(c * (tz - z) - s * (tx - x)) < height * 0.62 + 2 &&
-      spotted(physics, x, z, hero, tx, tz, targetHeight);
-    landscape.draw(x, z, width, height, round.elapsed / 60, c, s, canSee);
-    reveal(
-      eyeX,
-      eyeZ,
-      width,
-      height,
-      hero,
-      round.heading,
-      c,
-      s,
-      frame.dt,
-      reduced(),
-      round.phase === "active" && panel() === "play",
-    );
-    tracks(round.elapsed, x, z, canSee);
-    team.draw(round, canSee, frame, panel() === "bag");
-    flying(frame.alpha, reduced(), frame.dt);
-    for (const shot of shots) {
-      if (shot.pellet === 0) team.recoil(shot.owner);
-      if (shot.owner !== player || reduced()) continue;
-      if (shot.armorBroken) live.rumble(0, { strong: 0.56, weak: 0.95, duration: 0.105 });
-      else if (shot.pellet === 0) {
-        const heavy = shot.heavy || shot.precision;
-        live.rumble(0, {
-          strong: heavy ? 0.48 : 0.16,
-          weak: heavy ? 0.68 : 0.41,
-          duration: heavy ? 0.083 : 0.045,
+    app.world.read(player, Round, (round) =>
+      app.world.read(player, Soldier, (hero) => {
+        // Skip 3D scene & shadow rendering while the opaque landing splash covers the screen.
+        if (round.phase === "menu") {
+          if (worldActive) {
+            worldActive = false;
+            world.setField(camera, Camera3D, "active", false);
+          }
+          trauma = 0;
+          kickX = 0;
+          kickZ = 0;
+          return;
+        }
+        if (!worldActive) {
+          worldActive = true;
+          world.setField(camera, Camera3D, "active", true);
+        }
+        const pose = sampleTransform3D(app.world, player, frame.alpha);
+        const x = pose.m03,
+          z = pose.m23;
+        const height = viewHeight;
+        const width = (height * render.size.width) / render.size.height;
+
+        const dt = Math.min(frame.dt, 0.05);
+        const canShake = shakeAllowed();
+        if (hero.hurt && hero.hurt !== lastHurt) {
+          lastHurt = hero.hurt;
+          addTrauma(0.32);
+          const srcLen = detHypot(hero.sourceX, hero.sourceZ) || 1;
+          addKick((-hero.sourceX / srcLen) * 0.16, (-hero.sourceZ / srcLen) * 0.16);
+        }
+        for (const shot of shots) {
+          if (shot.owner !== player) continue;
+          if (shot.armorBroken) addTrauma(0.16);
+          else if (shot.pellet === 0) {
+            const heavy = shot.heavy || shot.precision;
+            addTrauma(heavy ? 0.16 : 0.045);
+            const push = heavy ? 0.14 : 0.045;
+            addKick(-hero.aimX * push, -hero.aimZ * push);
+          }
+        }
+        if (canShake && (trauma > 0 || kickX !== 0 || kickZ !== 0)) {
+          shakeClock += dt;
+          trauma = Math.max(0, trauma - dt * 2.6);
+          const decay = Math.max(0, 1 - dt * 16);
+          kickX *= decay;
+          kickZ *= decay;
+          if (Math.abs(kickX) < 0.001) kickX = 0;
+          if (Math.abs(kickZ) < 0.001) kickZ = 0;
+        } else if (!canShake) {
+          trauma = 0;
+          kickX = 0;
+          kickZ = 0;
+        }
+        const c = detCos(round.heading),
+          s = detSin(round.heading);
+        const recoil = reduced() ? 0 : hero.recoil ** 2 * 0.048;
+        const shake = canShake ? trauma * trauma * 0.34 : 0;
+        const jitterR = shake * (detSin(shakeClock * 47) * 0.65 + detCos(shakeClock * 83) * 0.35);
+        const jitterF = shake * (detCos(shakeClock * 53) * 0.65 + detSin(shakeClock * 97) * 0.35);
+        const eyeX = x - hero.aimX * recoil + kickX + c * jitterR - s * jitterF,
+          eyeZ = z - hero.aimZ * recoil + kickZ + s * jitterR + c * jitterF;
+        world.set(pivot, Transform3D, {
+          x: eyeX,
+          y: 1.06 + shake * 0.2 * detSin(shakeClock * 61),
+          z: eyeZ,
         });
-      }
-    }
-    sky?.(round, hero, x, z, width, height, recoil, frame.alpha);
+        // Snap the sun position in light space to integer shadow texels to eliminate shadow crawl.
+        const rawSunX = x - 16,
+          rawSunY = 23,
+          rawSunZ = z - 22;
+        const u =
+          Math.round((rawSunX * sunRightX + rawSunZ * sunRightZ) / shadowTexel) * shadowTexel;
+        const v =
+          Math.round((rawSunX * sunUpX + rawSunY * sunUpY + rawSunZ * sunUpZ) / shadowTexel) *
+          shadowTexel;
+        const w = rawSunX * sunFwdX + rawSunY * sunFwdY + rawSunZ * sunFwdZ;
+        world.set(sun, Transform3D, {
+          x: sunRightX * u + sunUpX * v + sunFwdX * w,
+          y: sunUpY * v + sunFwdY * w,
+          z: sunRightZ * u + sunUpZ * v + sunFwdZ * w,
+        });
+        world.setField(camera, CameraRig3D, "yaw", -round.heading);
+        const canSee = (tx: number, tz: number, targetHeight?: number) =>
+          Math.abs(c * (tx - x) + s * (tz - z)) < width / 2 + 2 &&
+          Math.abs(c * (tz - z) - s * (tx - x)) < height * 0.62 + 2 &&
+          spotted(physics, x, z, hero, tx, tz, targetHeight);
+        landscape.draw(x, z, width, height, round.elapsed / 60, c, s, canSee);
+        reveal(
+          eyeX,
+          eyeZ,
+          width,
+          height,
+          hero,
+          round.heading,
+          c,
+          s,
+          frame.dt,
+          reduced(),
+          round.phase === "active" && panel() === "play",
+        );
+        tracks(round.elapsed, x, z, canSee);
+        team.draw(round, canSee, frame, panel() === "bag");
+        flying(frame.alpha, reduced(), frame.dt);
+        for (const shot of shots) {
+          if (shot.pellet === 0) team.recoil(shot.owner);
+          if (shot.owner !== player || reduced()) continue;
+          if (shot.armorBroken) live.rumble(0, { strong: 0.56, weak: 0.95, duration: 0.105 });
+          else if (shot.pellet === 0) {
+            const heavy = shot.heavy || shot.precision;
+            live.rumble(0, {
+              strong: heavy ? 0.48 : 0.16,
+              weak: heavy ? 0.68 : 0.41,
+              duration: heavy ? 0.083 : 0.045,
+            });
+          }
+        }
+        sky?.(round, hero, x, z, width, height, recoil, frame.alpha);
+      }),
+    );
   }
   function attachments(frame: FrameInfo) {
     if (!worldActive) {

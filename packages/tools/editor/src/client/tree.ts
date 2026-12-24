@@ -2,6 +2,7 @@ import { locate } from "@takten/commands";
 import {
   compareKeys,
   componentsOf,
+  visualComponentsOf,
   DocumentError,
   isObject,
   layerOf,
@@ -769,6 +770,7 @@ export function setAllFolds(
 export function ownChanges(
   document: SourceDocument,
   id: string,
+  visual = false,
 ): { readonly overrides: ComponentMap; readonly added: ComponentMap } {
   const at = locate(document, id);
   if (at?.kind !== "inherited") return { overrides: {}, added: {} };
@@ -777,8 +779,14 @@ export function ownChanges(
   if (!isObject(source)) return { overrides: {}, added: {} };
   const layer = layerOf(source);
   const added = own(layer.added, at.key);
+  const overrides = own(layer.overrides, at.key) ?? {};
+  if (visual)
+    return {
+      overrides: visualComponentsOf(overrides) ?? {},
+      added: (added && visualComponentsOf(added)) || {},
+    };
   return {
-    overrides: own(layer.overrides, at.key) ?? {},
+    overrides: componentsOf(overrides),
     added: added ? componentsOf(added) : {},
   };
 }

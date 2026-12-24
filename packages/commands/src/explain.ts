@@ -28,6 +28,7 @@ export function explainField(session: EditSession, location: FieldLocation): Fie
       location.entity,
       component,
       field,
+      location.domain,
     );
   } catch (error) {
     if (!(error instanceof DocumentError)) throw error;
@@ -51,7 +52,8 @@ export function explainField(session: EditSession, location: FieldLocation): Fie
   actions.push("component.set");
   if (at.kind === "own" || trace.inherited === undefined)
     return { ...trace, state: "local", actions, reasons };
-  const shared = { file: prefabFile(at.prefab), entity: at.key, component, field };
+  const domain = trace.domain ? { domain: trace.domain } : {};
+  const shared = { ...domain, file: prefabFile(at.prefab), entity: at.key, component, field };
   const last = trace.sources.at(-1);
   const overridden = last && last.kind !== "default" && last.file === file;
   function available(name: Action, input: unknown) {
@@ -66,7 +68,7 @@ export function explainField(session: EditSession, location: FieldLocation): Fie
     }
   }
   if (overridden) {
-    const input = { file, entity, component, field };
+    const input = { file, entity, component, field, ...domain };
     available("override.revert", input);
     available("override.apply", input);
   }

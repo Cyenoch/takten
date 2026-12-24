@@ -67,6 +67,10 @@ export {
 export {
   changedEntities,
   componentsOf,
+  visualComponentsOf,
+  bindingOf,
+  type EntityDomain,
+  type EntityDomainDoc,
   decodeDocument,
   eachComponentIn,
   entitiesOf,

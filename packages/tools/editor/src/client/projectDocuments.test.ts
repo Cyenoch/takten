@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { ComponentRegistry, parseDocument, serializeDocument } from "@takten/scene";
 import { authoring as transforms } from "@takten/transform/authoring";
 import { physics3dAuthoring } from "@takten/physics3d/authoring";
-import { prepareProjectDocuments, navigation3D } from "./projectDocuments";
+import { prepareProjectDocuments, navigation3D, sceneEntities } from "./projectDocuments";
 
 test("a draft map stays private until accepted and survives saving with identical bytes", () => {
   const registry = new ComponentRegistry({ names: { physics3d: ["world"] } }).use(
@@ -52,4 +52,43 @@ test("a draft map stays private until accepted and survives saving with identica
   } finally {
     prepareProjectDocuments({ registry, project: {} }, new Map()).publish();
   }
+});
+
+test("scene lookups publish in place only for accepted, valid layouts", () => {
+  const registry = new ComponentRegistry();
+  const editor = { registry, project: {} };
+  const scene = "scenes/room.scene";
+  const other = "scenes/hall.scene";
+  const prefab = "prefabs/lamp.prefab";
+  const room = parseDocument('{"entities":{"player":{}}}', scene, registry);
+  const hall = parseDocument('{"entities":{}}', other, registry);
+  const lamp = parseDocument('{"root":"lamp","entities":{"lamp":{}}}', prefab, registry);
+  const lookups = sceneEntities;
+  try {
+    prepareProjectDocuments(
+      editor,
+      new Map([
+        [scene, room],
+        [prefab, lamp],
+      ]),
+    ).publish();
+    expect(Object.keys(lookups)).toEqual([scene]);
+    const accepted = lookups[scene];
+    const draft = prepareProjectDocuments(
+      editor,
+      new Map([
+        [scene, room],
+        [other, hall],
+      ]),
+      (file) => file !== scene,
+    );
+    expect(lookups[scene]).toBe(accepted);
+    expect(lookups[other]).toBeUndefined();
+    draft.publish();
+    expect(Object.keys(lookups)).toEqual([other]);
+    expect(lookups[other]).toBeFunction();
+  } finally {
+    prepareProjectDocuments(editor, new Map()).publish();
+  }
+  expect(Object.keys(lookups)).toEqual([]);
 });

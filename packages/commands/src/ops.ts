@@ -29,6 +29,8 @@ type NodeKind =
   | "component"
   | "leaf"
   // The rest only exist to hold something: created on demand, dropped when empty.
+  | "presentation"
+  | "visualOverride"
   | "overrides"
   | "overriddenEntity"
   | "overriddenComponent"
@@ -53,17 +55,26 @@ function childKind(kind: NodeKind, key: string, value: JsonValue | undefined): N
       return key === "overrides" || key === "added" || key === "removed" ? key : "leaf";
     case "entities":
       return "entity";
+    case "presentation":
+      return "addedComponents";
+    case "visualOverride":
+      return "overriddenEntity";
     case "entity":
+      if (key === "presentation") return "presentation";
       if (key === "overrides" || key === "added" || key === "removed") return key;
       return isReservedKey(key) ? "leaf" : "component";
     case "added":
       return isObject(value) && Object.hasOwn(value, "parent") ? "entity" : "addedComponents";
     case "addedComponents":
+      if (key === "presentation") return "presentation";
       return "component";
     case "overrides":
       return "overriddenEntity";
     case "overriddenEntity":
+      if (key === "presentation") return "visualOverride";
       return "overriddenComponent";
+    case "removedComponents":
+      return key === "presentation" || key === "components" ? "removedComponents" : "leaf";
     case "removed":
       return value === true ? "leaf" : "removedComponents";
     case "component":

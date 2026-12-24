@@ -6,6 +6,7 @@ Sets fields of a component. On a prefab instance this stores overrides, and drop
 
 - `file`: string. Document file, e.g. scenes/room-1.scene.
 - `entity`: string. Stable id in that document, e.g. door-1 or slime-a/eye; an instance stands for its root.
+- `domain` (optional): one of `"game"`, `"presentation"`.
 - `component`: string.
 - `fields`: object of any JSON value. Field values as documents write them: enum names, asset paths, entity ids.
 

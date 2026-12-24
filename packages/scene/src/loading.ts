@@ -42,7 +42,12 @@ export const prepareSceneAssets = Effect.fn("Scene.prepareSceneAssets")(function
 ): Effect.fn.Return<void, AssetLoadError | NoLoaderError> {
   const assets = app.get(Assets);
   const resolve = resolveAsset ?? ((kind, path) => resolveFileAsset(assets, kind, path));
-  yield* assets.whenLoaded(handlesOf(documents, resolve));
+  const sources =
+    app.world.hasResource(Library) &&
+    app.world.getResource(Library).options.presentationComponents === null
+      ? [...documents].map((data) => ({ ...data, presentation: undefined }))
+      : documents;
+  yield* assets.whenLoaded(handlesOf(sources, resolve));
 });
 
 /** A scene and what code spawns in it. */
@@ -155,7 +160,9 @@ export function assertLoaded(app: App, hash: number): void {
 function keptData(world: World, library: SceneLibrary, switches: number): SceneData[] {
   const kept: SceneData[] = [];
   world.query(With(SceneOrigin)).each((entity) => {
-    const { scene, index, visit } = world.get(entity, SceneOrigin);
+    const scene = world.getField(entity, SceneOrigin, "scene");
+    const index = world.getField(entity, SceneOrigin, "index");
+    const visit = world.getField(entity, SceneOrigin, "visit");
     if (visit === switches) return;
     const data = findSceneData(library, scene);
     const own = data?.entities[index];
@@ -166,8 +173,8 @@ function keptData(world: World, library: SceneLibrary, switches: number): SceneD
     ) {
       // The live source can differ from the authored model after a runtime override.
       const { Model3D: _model, ...components } = own.components;
-      kept.push({ ...data, entities: [{ ...own, components }] });
-    } else kept.push({ ...data, entities: [own] });
+      kept.push({ ...data, presentation: undefined, entities: [{ ...own, components }] });
+    } else kept.push({ ...data, presentation: undefined, entities: [own] });
   });
   return kept;
 }
@@ -179,7 +186,7 @@ function liveModels(app: App, leaving: ReadonlySet<number>): Set<number> {
     const model = definitions.get("Model3D");
     if (!model || model.storage === "tag") return;
     world.query(With(model)).each((id) => {
-      const handle = world.get(id, model).source;
+      const handle = world.read(id, model, (data) => data.source);
       if (typeof handle === "number" && leaving.has(handle)) kept.add(handle);
     });
   };

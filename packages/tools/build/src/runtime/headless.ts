@@ -147,7 +147,7 @@ export function headlessGame(
         if (subpackages.length > 0) {
           const platform = yield* Platform;
           for (const name of subpackages) {
-            yield* platform.loadSubpackage(name);
+            if (!game.startupSubpackages?.includes(name)) yield* platform.loadSubpackage(name);
           }
         }
         const parsed = readReplaySource(bytes);

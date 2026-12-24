@@ -31,6 +31,9 @@ export type PresetComponents = readonly (readonly [
 
 /** A common combination of components for the add menu. The entities it creates do not remember it. */
 export interface Preset {
+  readonly domain?: "game" | "presentation";
+  readonly presentation?: { readonly components: PresetComponents };
+  readonly childDomains?: Readonly<Record<string, "game" | "presentation">>;
   /** `<package>/<name>`, e.g. `physics2d/character-body`. */
   readonly id: string;
   readonly title?: TitleHint;
@@ -43,12 +46,16 @@ export interface Preset {
 
 export function definePreset<
   const TDefs extends readonly AnyComponentDef[],
+  const TVisual extends readonly AnyComponentDef[] = [],
   const TChildren extends Readonly<Record<string, readonly AnyComponentDef[]>> = {},
 >(preset: {
   readonly id: string;
   readonly title?: TitleHint;
   readonly category: string;
   readonly components: PresetEntries<TDefs>;
+  readonly domain?: "game" | "presentation";
+  readonly presentation?: { readonly components: PresetEntries<TVisual> };
+  readonly childDomains?: { readonly [K in keyof TChildren]?: "game" | "presentation" };
   readonly children?: { readonly [K in keyof TChildren]: PresetEntries<TChildren[K]> };
 }): Preset {
   return { children: {}, ...preset } as unknown as Preset;
@@ -177,6 +184,6 @@ export function defineBuiltinAuthoring<
 
 export const authoring = defineBuiltinAuthoring({
   // Every entity of a scene gets them when it is spawned.
-  internal: ["SceneScoped", "SceneOrigin"],
+  internal: ["SceneScoped", "SceneOrigin", "PrefabSource"],
   components: [[KeepOnSceneSwitch, { title: { "zh-CN": "切换场景时保留" } }]],
 });

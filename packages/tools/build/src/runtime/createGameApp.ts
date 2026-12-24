@@ -11,6 +11,7 @@ import type { CompactCatalog, I18n } from "@takten/i18n";
 import { Platform } from "@takten/platform";
 import { Render } from "@takten/render";
 import {
+  configurePrefabBindings,
   enterScene,
   resolveSceneLaunch,
   type AnySceneDefinition,
@@ -47,6 +48,8 @@ export interface GameStart {
 
 /** What `src/main.ts` of a project exports. */
 export interface GameModule {
+  /** Asset packages required before building the app and entering its first scene. */
+  readonly startupSubpackages?: readonly string[];
   /** File paths selected at runtime. The game explicitly loads these after their packages arrive. */
   readonly includedEffects?: readonly string[];
   /** Public entry points. Private in-game transitions can register additional definitions. */
@@ -232,6 +235,7 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
     );
     // A game with systems in the phase `first` adds it before them, and then this does nothing.
     builder.use(scenesPlugin);
+    configurePrefabBindings(builder, Object.values(documents));
     // Fallback for `configure()` implementations that omit forwarding `options` to `createApp(options)`.
     if (!builder.has("saves")) builder.use(saves);
     if (tablesData !== undefined && !builder.has("tables")) {
@@ -245,6 +249,11 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
     for (const plugin of plugins) builder.use(plugin);
     if (validateBuilder)
       yield* Effect.try({ try: () => validateBuilder(builder), catch: (error) => error });
+    const startup = new Set(game.startupSubpackages);
+    yield* Effect.forEach(startup, (name) => platform.loadSubpackage(name), {
+      concurrency: "unbounded",
+      discard: true,
+    });
     const app = yield* buildApp(builder);
     if (i18nSourceCatalog !== undefined) {
       const i18n = app.tryGet(Context.Service<I18n>("@takten/i18n/I18n"));
@@ -259,6 +268,7 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
     const resolveAsset = (game.resolveAsset ?? resolveWithAssets)(app);
     add = provideScenes(app, [...scenes, ...(game.scenes ?? [])], {
       resolveAsset,
+      ...(host.name === "headless" && { presentationComponents: null }),
       names,
       notLoaded: notLoaded(later),
     });
@@ -267,7 +277,9 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
         ? undefined
         : later[layout];
     const before = loadAllScenes ? Object.values(later) : pack === undefined ? [] : [pack];
-    yield* Effect.forEach(new Set(before), (name) => platform.loadSubpackage(name), {
+    const pending = new Set(before);
+    for (const name of startup) pending.delete(name);
+    yield* Effect.forEach(pending, (name) => platform.loadSubpackage(name), {
       discard: true,
     });
     onSceneRequested?.();

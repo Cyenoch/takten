@@ -129,7 +129,9 @@ test("the runtime entry brings no registry, parser or editor hints into a game",
   const inputs = Object.keys(bundle.metafile?.inputs ?? {});
   const own = inputs.filter((path) => path.includes("scene/src/")).map((p) => p.split("/").at(-1));
   expect(own.sort()).toEqual([
+    "bindings.ts",
     "defineScene.ts",
+    "dynamic.ts",
     "launch.ts",
     "library.ts",
     "load.ts",

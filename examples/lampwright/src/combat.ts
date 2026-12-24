@@ -65,7 +65,8 @@ function showHit(
   sound: "hit.wav" | "hurt.wav",
 ): void {
   const { world } = app;
-  const { x, y } = world.get(e, Transform2D);
+  const x = world.getField(e, Transform2D, "x");
+  const y = world.getField(e, Transform2D, "y");
   const look = { x, y: y - 48, layer: layers.index("fx"), key: e };
   playOneShot(app, e, app.get(Animations).clip("hit.clip.json"));
   emitEffect(world, shot(app, "sparks"), { ...look, rotation: detAtan2(dy, dx) });
@@ -81,9 +82,11 @@ function push(world: World, e: EntityId, dx: number, dy: number, power: number):
 /** One strike hits a foe once, however many steps it touches it. */
 export function hitFoe(app: App, foe: EntityId, strike: number, dx: number, dy: number): void {
   const { world } = app;
-  const { hp, hitBy } = world.get(foe, Vital);
+  const hp = world.getField(foe, Vital, "hp");
+  const hitBy = world.getField(foe, Vital, "hitBy");
   if (hitBy === strike || hp === 0) return;
-  const { kind, phase } = world.get(foe, Foe);
+  const kind = world.getField(foe, Foe, "kind");
+  const phase = world.getField(foe, Foe, "phase");
   const resting = phase === FoePhase.rest;
   // A snuffer is heavy: it only stumbles, and is hurt more, while it pulls itself up after a slam.
   const damage = kind === FoeKind.snuffer && resting ? 2 : 1;
@@ -108,7 +111,8 @@ export function hitFoe(app: App, foe: EntityId, strike: number, dx: number, dy: 
 /** False when the hero was safe. */
 export function hurtHero(app: App, hero: EntityId, dx: number, dy: number, power: number): boolean {
   const { world } = app;
-  const { hp, safe } = world.get(hero, Vital);
+  const hp = world.getField(hero, Vital, "hp");
+  const safe = world.getField(hero, Vital, "safe");
   const run = world.resource(Run);
   if (safe > 0 || hp === 0 || run.stage !== Stage.playing) return false;
   world.set(hero, Vital, { hp: hp - 1, safe: HERO_SAFE_STEPS });

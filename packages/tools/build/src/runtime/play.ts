@@ -8,7 +8,7 @@ import {
   type SpatialPick,
   type View3D,
 } from "@takten/render";
-import { currentScene, type SceneLaunch } from "@takten/scene/runtime";
+import { presentationRevision, currentScene, type SceneLaunch } from "@takten/scene/runtime";
 import { Context, Effect, FiberSet, Layer, type Scope } from "effect";
 
 import { capturedCameras, displayedCameras, type DisplayedFrame } from "./capturedCameras";
@@ -70,6 +70,7 @@ export interface LogLine {
 }
 
 export interface PlayState {
+  readonly presentationRevision?: string;
   readonly step: number;
   readonly scene: string | null;
   readonly launch?: SceneLaunch;
@@ -255,12 +256,14 @@ export const play = Effect.fn("Dev.play")(function* (
   const displayed = (render: RenderApi | undefined): DisplayedFrame => ({
     step: app.stepIndex,
     hash: opened.stateHash.toString(16).padStart(8, "0"),
+    presentationRevision: presentationRevision(app),
     cameras: render ? capturedCameras(render) : [],
   });
 
   const state = (): PlayState => ({
     step: app.stepIndex,
     scene: currentScene(app.world).file,
+    presentationRevision: presentationRevision(app),
     launch: opened.launch,
     hash: opened.stateHash.toString(16).padStart(8, "0"),
     ...takeLog(),

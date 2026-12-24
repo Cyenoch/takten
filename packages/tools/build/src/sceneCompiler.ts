@@ -23,6 +23,7 @@ import {
   documentKind,
   generateJsonSchema,
   generatePrefabTypes,
+  prefabBindingDeclarations,
   jsonPointer,
   loadDocuments,
   resolveDocument,
@@ -164,10 +165,12 @@ export function compileSceneData(
   registry: ComponentRegistry,
 ): Pick<CompiledDocuments, "data" | "names" | "prefabTypes"> {
   const files = [...documents.keys()].filter((file) => documentKind(file) !== null).sort();
+  const data = Object.fromEntries(
+    files.map((file) => [file, buildScene(file, { documents, registry })]),
+  );
+  prefabBindingDeclarations(Object.values(data));
   return {
-    data: Object.fromEntries(
-      files.map((file) => [file, buildScene(file, { documents, registry })]),
-    ),
+    data,
     names: registry.nameLists,
     prefabTypes: generatePrefabTypes(documents, registry),
   };

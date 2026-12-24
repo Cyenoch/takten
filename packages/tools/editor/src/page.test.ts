@@ -1865,6 +1865,51 @@ test("Play in a planar game leaves empty model drafts editable in session and on
   }
 });
 
+test("Play resolves an active entity through the same live lookup from both project modules", async () => {
+  const dir = join(root, "scene-lookups");
+  const files = {
+    ...FILES,
+    "takten.json": JSON.stringify({ name: "scene-lookups" }),
+    "scenes/main.scene": '{"entities":{"hero":{}}}',
+    "src/main.ts": `import { createApp } from "@takten/core";
+import type { GameModule } from "@takten/build/runtime";
+import { onSceneEnter, scenesPlugin } from "@takten/scene/runtime";
+import { sceneEntities } from "@project/documents";
+import { sceneEntities as byLayout } from "@project/prefabs";
+import { Effect } from "effect";
+export const inputs = [];
+export const configure: GameModule["configure"] = options => Effect.succeed(
+  createApp(options).use(scenesPlugin).startup(app => {
+    onSceneEnter(app, ({instance, world}) => {
+      if (!instance) return;
+      const hero = sceneEntities["scenes/main.scene"](instance).require(world, "hero");
+      Object.assign(globalThis, { sceneLookup: {
+        shared: byLayout === sceneEntities,
+        active: world.isActive(hero) && hero === instance.entities.get("hero"),
+      }});
+    });
+  }),
+);
+`,
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(dir, path), text);
+  const env = await createEditorTestHost(dir);
+  try {
+    const opened = await openEditor(env.host, 0);
+    try {
+      await using view = await openWebView({ width: 1280, height: 800 });
+      await view.navigate(`${opened.url}#${opened.token}`);
+      await view.evaluate(CLICK_HELPER);
+      await waitInView(view, 'window.__clickByLabel("Play")');
+      expect(await waitInView(view, "window.sceneLookup")).toEqual({ shared: true, active: true });
+    } finally {
+      await opened.stop?.();
+    }
+  } finally {
+    await env.dispose();
+  }
+});
+
 test("editor page wires codeLoaders into Play and exposes asset/scene subpackages only in PlayRun metadata", async () => {
   const dir = join(root, "subpackages-wiring");
   const files = {

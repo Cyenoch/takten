@@ -99,7 +99,15 @@ function unitsOf(
       for (const other of set) if (other.startsWith(`${first}/`)) covered.add(other);
     } else {
       const entity = resolved.entities.get(id);
-      units.push({ id, source: { ...entity?.components }, top: id });
+      units.push({
+        id,
+        source: {
+          ...entity?.components,
+          ...(entity?.domain && { domain: entity.domain }),
+          ...(entity?.presentation && { presentation: { components: entity.presentation } }),
+        },
+        top: id,
+      });
       covered.add(id);
     }
   }
@@ -356,10 +364,15 @@ const makeLocal = defineCommand(
     moveEntities(draft, path, change, () => {
       draft.set(path, at.path, undefined);
       for (const member of members) {
-        const components: Record<string, JsonObject> = {};
-        for (const [name, fields] of Object.entries(member.components)) {
-          components[name] = mapComponentReferences(draft.registry, name, fields, change);
-        }
+        const components = mapSource(
+          draft.registry,
+          {
+            ...member.components,
+            ...(member.domain && { domain: member.domain }),
+            ...(member.presentation && { presentation: { components: member.presentation } }),
+          },
+          change,
+        );
         const memberParent =
           member.id === root ? parent : member.parent === null ? undefined : change(member.parent);
         const entity: JsonObject =

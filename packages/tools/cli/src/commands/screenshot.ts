@@ -306,15 +306,19 @@ export const screenshotCommand = definePlugin({
                       ...runReceipt(view.receipt, "web-dev", Option.getOrUndefined(seed)),
                       launch: result.state.launch,
                       hash: result.state.hash,
+                      presentationRevision: result.state.presentationRevision,
                       cameras: result.cameras,
                       step: result.step,
                       out: outFlag,
-                      checkpoints: result.checkpoints.map(({ step, path, hash, cameras }) => ({
-                        step,
-                        path,
-                        hash,
-                        cameras,
-                      })),
+                      checkpoints: result.checkpoints.map(
+                        ({ step, path, hash, cameras, presentationRevision }) => ({
+                          presentationRevision,
+                          step,
+                          path,
+                          hash,
+                          cameras,
+                        }),
+                      ),
                     },
                   }),
                 );

@@ -51,7 +51,10 @@ export const runDev = Effect.fn("Dev.run")(function* (
       if (kept) {
         // createGameApp loads scene packages. A replay can also switch to a bundled
         // layout whose maps, model actions or game code live in other packages.
-        const scenePackages = new Set(Object.values(start.scenesInSubpackages ?? {}));
+        const scenePackages = new Set([
+          ...Object.values(start.scenesInSubpackages ?? {}),
+          ...(game.startupSubpackages ?? []),
+        ]);
         const tracked = yield* Platform;
         for (const name of subpackages) {
           if (!scenePackages.has(name)) yield* tracked.loadSubpackage(name);

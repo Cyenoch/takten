@@ -1,3 +1,4 @@
+import type { PrefabBinding } from "./load";
 import { DocumentError, jsonPointer, type DocumentIssue } from "./errors";
 import { documentKind, isEntityPath, isLocalId, isPrefabRef, isReservedKey } from "./ids";
 import {
@@ -28,6 +29,28 @@ export type DocumentSet = ReadonlyMap<string, SourceDocument>;
 
 /** An entity as written: `parent` plus components, or `parent`, `prefab` and an instance layer. */
 export type EntitySource = JsonObject;
+
+export type EntityDomain = "game" | "presentation";
+export type EntityDomainDoc =
+  | {
+      readonly domain?: "game";
+      readonly components: ComponentMap;
+      readonly presentation?: { readonly components: ComponentMap };
+    }
+  | {
+      readonly domain: "presentation";
+      readonly components: ComponentMap;
+      readonly presentation?: never;
+    };
+
+export function visualComponentsOf(entity: EntitySource): ComponentMap | undefined {
+  return (own(entity, "presentation") as JsonObject | undefined)?.components as
+    ComponentMap | undefined;
+}
+
+export function bindingOf(doc: SourceDocument): PrefabBinding | undefined {
+  return own(doc, "dynamicBinding") as unknown as PrefabBinding | undefined;
+}
 
 type Fields = JsonObject;
 export type ComponentMap = Readonly<Record<string, Fields>>;
@@ -150,11 +173,45 @@ class Reader {
     return out;
   }
 
-  private components(path: readonly string[], raw: JsonObject, out: Record<string, JsonValue>) {
+  private components(
+    path: readonly string[],
+    raw: JsonObject,
+    out: Record<string, JsonValue>,
+    mode: "full" | "override" = "full",
+  ) {
+    if (Object.hasOwn(raw, "components")) {
+      const nested = this.object([...path, "components"], raw.components);
+      for (const key of sortedKeys(nested)) {
+        const at = [...path, "components", key];
+        if (Object.hasOwn(raw, key)) this.fail(at, "duplicate component in the same layer");
+        const type = this.component(at, key);
+        if (type) out[key] = this.fields(at, type, nested[key], mode);
+      }
+    }
+    if (Object.hasOwn(raw, "presentation")) {
+      const at = [...path, "presentation"];
+      const visual = this.object(at, raw.presentation);
+      for (const key of sortedKeys(visual))
+        if (key !== "components") this.fail([...at, key], "expected components");
+      const map = this.object([...at, "components"], visual.components);
+      const fields: Record<string, JsonObject> = {};
+      for (const name of sortedKeys(map)) {
+        const where = [...at, "components", name];
+        if (name === "Transform3D" || name === "Transform2D")
+          this.fail(where, "a mixed anchor inherits its game transform");
+        const type = this.component(where, name);
+        if (!type) continue;
+        const value = this.fields(where, type, map[name], mode);
+        if (mode === "full" || Object.keys(value).length) fields[name] = value;
+      }
+      if (Object.keys(fields).length) out.presentation = { components: fields };
+    }
     for (const name of sortedKeys(raw)) {
       if (isReservedKey(name)) continue;
       const type = this.component([...path, name], name);
-      if (type) out[name] = this.fields([...path, name], type, raw[name], "full");
+      if (!type) continue;
+      const value = this.fields([...path, name], type, raw[name], mode);
+      if (mode === "full" || Object.keys(value).length) out[name] = value;
     }
   }
 
@@ -175,7 +232,7 @@ class Reader {
     if (Object.hasOwn(source, "prefab")) {
       out["prefab"] = this.prefabRef([...path, "prefab"], source["prefab"]);
       for (const key of sortedKeys(source)) {
-        if (isReservedKey(key)) continue;
+        if (["parent", "prefab", "overrides", "added", "removed"].includes(key)) continue;
         this.fail([...path, key], `an instance changes components through "overrides" and "added"`);
       }
       this.layer(path, source, out);
@@ -184,6 +241,16 @@ class Reader {
     for (const key of ["overrides", "added", "removed"]) {
       if (Object.hasOwn(source, key))
         this.fail([...path, key], `only an instance can have "${key}"`);
+    }
+    if (source.domain === "presentation") {
+      out.domain = source.domain;
+      if (source.presentation !== undefined)
+        this.fail(
+          [...path, "presentation"],
+          "a presentation part cannot have another presentation layer",
+        );
+    } else if (source.domain !== undefined && source.domain !== "game") {
+      this.fail([...path, "domain"], "expected game or presentation");
     }
     this.components(path, source, out);
     return out;
@@ -231,6 +298,7 @@ class Reader {
       }
       const components: Record<string, JsonValue> = {};
       for (const reserved of sortedKeys(raw).filter(isReservedKey)) {
+        if (reserved === "presentation" || reserved === "components") continue;
         this.fail([...at, reserved], `a new entity needs a "parent"`);
       }
       this.components(at, raw, components);
@@ -240,12 +308,10 @@ class Reader {
     read("overrides", (at, _key, value) => {
       const raw = this.object(at, value);
       const components: Record<string, JsonValue> = {};
-      for (const name of sortedKeys(raw)) {
-        const type = this.component([...at, name], name);
-        if (!type) continue;
-        const fields = this.fields([...at, name], type, raw[name], "override");
-        if (Object.keys(fields).length > 0) components[name] = fields;
-      }
+      for (const key of sortedKeys(raw))
+        if (isReservedKey(key) && key !== "presentation" && key !== "components")
+          this.fail([...at, key], "expected component overrides");
+      this.components(at, raw, components, "override");
       return components;
     });
 
@@ -253,6 +319,14 @@ class Reader {
       if (value === true) return true;
       const raw = this.object(at, value);
       for (const name of sortedKeys(raw)) {
+        if (name === "presentation") {
+          const visual = this.object([...at, name], raw[name]);
+          const components = this.object([...at, name, "components"], visual.components);
+          for (const key of sortedKeys(components))
+            if (components[key] !== true)
+              this.fail([...at, name, "components", key], "expected true");
+          continue;
+        }
         if (raw[name] !== true) this.fail([...at, name], "expected true");
       }
       return raw;
@@ -345,6 +419,39 @@ class Reader {
       : isPrefab
         ? ["root", "entities"]
         : ["entities", "ui"];
+    if (isPrefab) {
+      allowed.push("dynamicBinding");
+      if (Object.hasOwn(source, "dynamicBinding")) {
+        const binding = this.object(["dynamicBinding"], source.dynamicBinding);
+        const declaration: Record<string, string[]> = {};
+        for (const key of sortedKeys(binding))
+          if (key !== "sources" && key !== "appearances")
+            this.fail(["dynamicBinding", key], "expected sources or appearances");
+        for (const key of ["sources", "appearances"]) {
+          const values = binding[key];
+          if (key === "appearances" && values === undefined) continue;
+          if (!Array.isArray(values) || (key === "sources" && !values.length)) {
+            this.fail(
+              ["dynamicBinding", key],
+              "expected a nonempty source list or an array of appearance names",
+            );
+            continue;
+          }
+          const seen = new Set<string>();
+          for (const [index, value] of values.entries()) {
+            if (
+              typeof value !== "string" ||
+              !(key === "sources" ? isEntityPath(value) : isLocalId(value)) ||
+              seen.has(value)
+            ) {
+              this.fail(["dynamicBinding", key, String(index)], "expected a unique stable id");
+            } else seen.add(value);
+          }
+          declaration[key] = [...seen];
+        }
+        out.dynamicBinding = declaration;
+      }
+    }
     for (const key of sortedKeys(source)) {
       if (key === "versions" && this.versions) continue;
       if (!allowed.includes(key))
@@ -510,16 +617,18 @@ export function eachComponentIn(
   const layer = (source: JsonObject, path: readonly string[]) => {
     const { overrides, added } = layerOf(source);
     for (const [key, components] of Object.entries(overrides)) {
-      for (const [name, fields] of Object.entries(components)) {
-        visit(name, fields, [...path, "overrides", key, name]);
-      }
+      visitComponents(components, [...path, "overrides", key]);
     }
     for (const [key, entity] of Object.entries(added)) visitEntity(entity, [...path, "added", key]);
   };
-  const visitEntity = (entity: EntitySource, path: readonly string[]) => {
-    for (const [name, fields] of Object.entries(componentsOf(entity))) {
+  const visitComponents = (entity: EntitySource, path: readonly string[]) => {
+    for (const [name, fields] of Object.entries(componentsOf(entity)))
       visit(name, fields, [...path, name]);
-    }
+    for (const [name, fields] of Object.entries(visualComponentsOf(entity) ?? {}))
+      visit(name, fields, [...path, "presentation", "components", name]);
+  };
+  const visitEntity = (entity: EntitySource, path: readonly string[]) => {
+    visitComponents(entity, path);
     layer(entity, path);
   };
   for (const [id, entity] of Object.entries(entitiesOf(doc))) visitEntity(entity, ["entities", id]);

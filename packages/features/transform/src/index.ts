@@ -24,6 +24,7 @@ export {
   refreshTransform3D,
   reparent3D,
   sampleTransform3D,
+  setPresentationBasis3D,
   transform3DRevision,
   transform3D,
 } from "./transform3d";

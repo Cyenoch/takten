@@ -2,13 +2,14 @@ import { hashString } from "@takten/math";
 
 import {
   eachComponentIn,
+  textOf,
   parseDocument,
   serializeDocument,
   type DocumentSet,
   type SourceDocument,
 } from "./document";
 import { DocumentError, type DocumentIssue } from "./errors";
-import { compareKeys, isObject, own, sortedKeys } from "./json";
+import { compareKeys, isObject, own, sortedKeys, type JsonObject, type JsonValue } from "./json";
 import type { ComponentRegistry } from "./registry";
 import { prefabsUsedBy, resolveDocument } from "./resolve";
 
@@ -113,6 +114,56 @@ export async function migrateDocuments(
   return changed;
 }
 
+/** Project the source layers so a visual edit preserves the exact recording key of an art-free file. */
+function simulationDocument(
+  doc: SourceDocument,
+  documents: DocumentSet,
+  registry: ComponentRegistry,
+  file: string,
+) {
+  const resolved = resolveDocument(documents, registry, file);
+  if (resolved.root && resolved.entities.get(resolved.root)?.domain === "presentation")
+    return undefined;
+  const project = (source: JsonObject, prefix: string): JsonObject => {
+    const out: Record<string, JsonValue> = {};
+    for (const [name, value] of Object.entries(source)) {
+      if (name === "presentation") continue;
+      if (
+        (name === "entities" || name === "overrides" || name === "added" || name === "removed") &&
+        isObject(value)
+      ) {
+        const entries: Record<string, JsonValue> = {};
+        for (const [id, entity] of Object.entries(value)) {
+          const path = prefix + id;
+          if (
+            resolved.entities.get(resolved.instances.get(path) ?? path)?.domain === "presentation"
+          )
+            continue;
+          if (name === "removed") {
+            const base = textOf(source, "base") ?? textOf(source, "prefab");
+            if (
+              base &&
+              documents.has(base + ".prefab") &&
+              resolveDocument(documents, registry, base + ".prefab").entities.get(id)?.domain ===
+                "presentation"
+            )
+              continue;
+          }
+          if (!isObject(entity)) {
+            entries[id] = entity;
+            continue;
+          }
+          const item = project(entity, textOf(entity, "prefab") ? path + "/" : prefix);
+          if (name === "entities" || Object.keys(item).length) entries[id] = item;
+        }
+        if (name === "entities" || Object.keys(entries).length) out[name] = entries;
+      } else out[name] = value;
+    }
+    return out;
+  };
+  return project(doc, "");
+}
+
 /** Identifies the content of a document and every prefab it uses, for recordings and checkpoints. */
 export function contentHash(
   documents: DocumentSet,
@@ -120,14 +171,24 @@ export function contentHash(
   file: string,
 ): string {
   const used = new Set<string>([file]);
+  const projected = new Map<string, SourceDocument>();
   for (const path of used) {
     const doc = documents.get(path);
-    if (doc) for (const prefab of prefabsUsedBy(doc)) used.add(prefab);
+    if (doc) {
+      const game = simulationDocument(doc, documents, registry, path);
+      if (!game) {
+        if (path === file) return "";
+        used.delete(path);
+        continue;
+      }
+      projected.set(path, game);
+      for (const prefab of prefabsUsedBy(game)) used.add(prefab);
+    }
   }
   const text = [...used]
     .sort(compareKeys)
     .map((path) => {
-      const doc = documents.get(path);
+      const doc = projected.get(path);
       return `${path}\n${doc ? serializeDocument(doc, path, registry) : "missing"}`;
     })
     .join("\n");

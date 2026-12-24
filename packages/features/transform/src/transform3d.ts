@@ -10,6 +10,7 @@ interface SpatialWorld {
   readonly planar: boolean;
   readonly presentation: boolean;
   readonly samples: Map<EntityId, Affine3D>;
+  readonly bases: Map<EntityId, Affine3D>;
   readonly discontinuities: Map<EntityId, number>;
   revision: number;
   epoch: number | undefined;
@@ -29,6 +30,7 @@ function register(app: App, world: World, presentation: boolean): SpatialWorld {
     presentation,
     planar: definitions.has(Transform2D.name),
     samples: new Map<EntityId, Affine3D>(),
+    bases: new Map(),
     discontinuities: new Map(),
     revision: 0,
     epoch: app.timelineEpoch,
@@ -45,6 +47,7 @@ function register(app: App, world: World, presentation: boolean): SpatialWorld {
   world.onRemove(Transform3D, (w, entity) => {
     state.samples.clear();
     state.discontinuities.delete(entity);
+    state.bases.delete(entity);
     w.remove(entity, GlobalTransform3D);
     w.remove(entity, PrevTransform3D);
   });
@@ -129,7 +132,8 @@ function compose(
       const previous = world.get(at, PrevTransform3D);
       affine3D.interpolate(pose, previous, pose, alpha);
     }
-    const matrix = affine3D.fromTRS(affine3D.identity(), pose);
+    const basis = worlds.get(world)?.bases.get(at);
+    const matrix = basis ? { ...basis } : affine3D.fromTRS(affine3D.identity(), pose);
     if (parent) affine3D.multiply(matrix, parent, matrix);
     samples?.set(at, matrix);
     parent = matrix;
@@ -288,7 +292,15 @@ export function reparent3D(
   publish(world, plan);
 }
 
+/** A presentation root consumes the full affine basis of its source, including shear. */
+export function setPresentationBasis3D(world: World, entity: EntityId, basis: Affine3D) {
+  const state = worlds.get(world);
+  if (!state?.presentation) invalid(entity, "a display basis requires presentation storage");
+  state.bases.set(entity, basis);
+}
+
 function propagation(world: World, presentation: boolean) {
+  const bases = presentation ? worlds.get(world)?.bases : undefined;
   const all = world.query(Transform3D);
   const changed = new Set<EntityId>();
   const stack: EntityId[] = [];
@@ -310,7 +322,9 @@ function propagation(world: World, presentation: boolean) {
     writeTransformField(world, current.qy, slot, pose.qy);
     writeTransformField(world, current.qz, slot, pose.qz);
     writeTransformField(world, current.qw, slot, pose.qw);
-    affine3D.fromTRS(local, pose);
+    const basis = bases?.get(entity);
+    if (basis) Object.assign(local, basis);
+    else affine3D.fromTRS(local, pose);
     const reparented = previous.parent[slot] !== parent;
     if (reparented || changed.has(parent)) {
       changed.add(entity);

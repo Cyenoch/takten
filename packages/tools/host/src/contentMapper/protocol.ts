@@ -972,27 +972,46 @@ function transformMessages(content: string): TransformResult {
   };
 }
 
-const RESERVED_ENTITY_KEYS = new Set(["parent", "prefab", "overrides", "added", "removed"]);
+const RESERVED_ENTITY_KEYS = new Set([
+  "parent",
+  "prefab",
+  "overrides",
+  "added",
+  "removed",
+  "presentation",
+  "components",
+  "domain",
+]);
+
+function recordOf(value: unknown): Record<string, unknown> {
+  return Predicate.isObject(value) && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function presentationNames(raw: Record<string, unknown>): string {
+  return Object.keys(recordOf(recordOf(raw.presentation).components))
+    .map((name) => JSON.stringify(name))
+    .join(" | ");
+}
 
 function formatComponentMapTs(raw: unknown): string {
-  const compNames =
-    Predicate.isObject(raw) && !Array.isArray(raw)
-      ? Object.keys(raw)
-          .filter((name) => !RESERVED_ENTITY_KEYS.has(name))
-          .sort()
-      : [];
-  if (compNames.length === 0) return "Record<string, never>";
-  const compEntries = compNames.map(
-    (name) => `readonly ${formatPropertyKey(name).text}: Readonly<Record<string, unknown>>`,
-  );
-  return `{ ${compEntries.join("; ")} }`;
+  const entity = recordOf(raw);
+  const components = { ...entity, ...recordOf(entity.components) };
+  const entries = Object.keys(components)
+    .filter((name) => !RESERVED_ENTITY_KEYS.has(name))
+    .sort()
+    .map((name) => `readonly ${formatPropertyKey(name).text}: Readonly<Record<string, unknown>>`);
+  if (entity.domain === "presentation") entries.push('readonly domain: "presentation"');
+  if (typeof entity.parent === "string")
+    entries.push(`readonly parent: ${JSON.stringify(entity.parent)}`);
+  const visual = presentationNames(entity);
+  if (visual) entries.push(`readonly presentation: ${visual}`);
+  return entries.length ? `{ ${entries.join("; ")} }` : "Record<string, never>";
 }
 
 function formatPrefabLayerSpecTs(target: string, source: Record<string, unknown>): string {
-  const addedRaw =
-    Predicate.isObject(source["added"]) && !Array.isArray(source["added"])
-      ? (source["added"] as Record<string, unknown>)
-      : {};
+  const addedRaw = recordOf(source.added);
   const addedEntities: string[] = [];
   const addedComps: string[] = [];
   for (const [k, v] of Object.entries(addedRaw)) {
@@ -1009,6 +1028,7 @@ function formatPrefabLayerSpecTs(target: string, source: Record<string, unknown>
   }
   const removedRaw = source["removed"];
   const removedIds: string[] = [];
+  const removedVisual: string[] = [];
   if (Array.isArray(removedRaw)) {
     for (const item of removedRaw) {
       if (typeof item === "string") removedIds.push(JSON.stringify(item));
@@ -1016,6 +1036,10 @@ function formatPrefabLayerSpecTs(target: string, source: Record<string, unknown>
   } else if (Predicate.isObject(removedRaw)) {
     for (const [k, v] of Object.entries(removedRaw)) {
       if (v === true) removedIds.push(JSON.stringify(k));
+      else {
+        const visual = presentationNames(recordOf(v));
+        if (visual) removedVisual.push(`readonly ${JSON.stringify(k)}: ${visual}`);
+      }
     }
   }
   const addedEntType =
@@ -1023,21 +1047,20 @@ function formatPrefabLayerSpecTs(target: string, source: Record<string, unknown>
   const addedCompType =
     addedComps.length > 0 ? `{ ${addedComps.join("; ")} }` : "Record<never, never>";
   const removedType = removedIds.length > 0 ? removedIds.join(" | ") : "never";
-  return `{ readonly target: ${JSON.stringify(target)}; readonly addedEntities: ${addedEntType}; readonly addedComps: ${addedCompType}; readonly removedEntities: ${removedType} }`;
+  const parent = typeof source.parent === "string" ? JSON.stringify(source.parent) : "never";
+  return `{ readonly target: ${JSON.stringify(target)}; readonly parent: ${parent}; readonly addedEntities: ${addedEntType}; readonly addedComps: ${addedCompType}; readonly removedEntities: ${removedType}; readonly removedVisual: { ${removedVisual.join("; ")} } }`;
 }
 
 function transformEntityDocument(content: string, isPrefab: boolean): TransformResult {
-  const emptyDoc = isPrefab
-    ? [
-        "export interface Entities {}",
-        "export type EntityId = keyof Entities;",
-        "export type PrefabShape = Record<string, never>;",
-        "export type __OwnEntities = Record<never, never>;",
-        "export type __PrefabInstances = Record<never, never>;",
-        "export type __BaseSpec = never;",
-        "",
-      ].join("\n")
-    : "export interface Entities {}\nexport type EntityId = keyof Entities;\n";
+  const emptyDoc = [
+    "export interface Entities {}",
+    "export type EntityId = keyof Entities;",
+    ...(isPrefab ? ["export type PrefabShape = Record<string, never>;"] : []),
+    "export type __OwnEntities = Record<never, never>;",
+    "export type __PrefabInstances = Record<never, never>;",
+    "export type __BaseSpec = never;",
+    "",
+  ].join("\n");
 
   let parsed: unknown;
   try {
@@ -1090,7 +1113,6 @@ function transformEntityDocument(content: string, isPrefab: boolean): TransformR
   }));
   const mappings: SpanMapSegment[] = [];
   let out = "export interface Entities {\n";
-  const ownEntityEntries: string[] = [];
   const prefabInstanceEntries: string[] = [];
 
   for (const [id, rawComponents] of Object.entries(entities)) {
@@ -1106,41 +1128,26 @@ function transformEntityDocument(content: string, isPrefab: boolean): TransformR
     }
     const compType = formatComponentMapTs(rawComponents);
     out += `: ${compType};\n`;
-    if (isPrefab) {
-      const entityObj =
-        Predicate.isObject(rawComponents) && !Array.isArray(rawComponents)
-          ? (rawComponents as Record<string, unknown>)
-          : undefined;
-      const prefabRef =
-        entityObj !== undefined && typeof entityObj["prefab"] === "string"
-          ? entityObj["prefab"]
-          : undefined;
-      if (prefabRef !== undefined) {
-        prefabInstanceEntries.push(
-          `readonly ${literal}: ${formatPrefabLayerSpecTs(prefabRef, entityObj!)}`,
-        );
-      } else {
-        ownEntityEntries.push(`readonly ${literal}: ${compType}`);
-      }
+    const entity = recordOf(rawComponents);
+    if (typeof entity.prefab === "string") {
+      prefabInstanceEntries.push(
+        `readonly ${literal}: ${formatPrefabLayerSpecTs(entity.prefab, entity)}`,
+      );
     }
   }
 
   out += "}\nexport type EntityId = keyof Entities;\n";
+  out += `export type __PrefabInstances = { ${prefabInstanceEntries.join("; ")} };\n`;
+  out += prefabInstanceEntries.length
+    ? "export type __OwnEntities = Omit<Entities, keyof __PrefabInstances>;\n"
+    : "export type __OwnEntities = Entities;\n";
+  out +=
+    typeof record.base === "string"
+      ? `export type __BaseSpec = ${formatPrefabLayerSpecTs(record.base, record)};\n`
+      : "export type __BaseSpec = never;\n";
   if (isPrefab) {
     out +=
       "export type PrefabShape = keyof Entities extends never ? Record<string, never> : Entities;\n";
-    out +=
-      ownEntityEntries.length > 0
-        ? `export type __OwnEntities = { ${ownEntityEntries.join("; ")} };\n`
-        : "export type __OwnEntities = Record<never, never>;\n";
-    out +=
-      prefabInstanceEntries.length > 0
-        ? `export type __PrefabInstances = { ${prefabInstanceEntries.join("; ")} };\n`
-        : "export type __PrefabInstances = Record<never, never>;\n";
-    out +=
-      typeof record.base === "string"
-        ? `export type __BaseSpec = ${formatPrefabLayerSpecTs(record.base, record)};\n`
-        : "export type __BaseSpec = never;\n";
     if (typeof record.root === "string") {
       out += `export type RootEntityId = ${JSON.stringify(record.root)};\n`;
     }

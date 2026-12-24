@@ -11,7 +11,7 @@ import {
 } from "./registry";
 import { resolveDocument } from "./resolve";
 
-const HEADER = "// Generated from *.prefab. Do not edit.";
+const HEADER = "// Generated from scenes and prefabs. Do not edit.";
 
 const key = (name: string) => (/^[A-Za-z_$][\w$]*$/.test(name) ? name : JSON.stringify(name));
 
@@ -54,17 +54,46 @@ export function generatePrefabTypes(documents: DocumentSet, registry: ComponentR
   const used = new Map<string, ComponentType>();
   const files = new Map<string, string>();
   const shapes: string[] = [];
+  const layouts: string[] = [];
+  const visualParts: string[] = [];
+  const union = (ids: string[]) => ids.map((id) => JSON.stringify(id)).join(" | ") || "never";
+  for (const file of [...documents.keys()].sort(compareKeys)) {
+    const kind = documentKind(file);
+    if (!kind) continue;
+    const { entities, root } = resolveDocument(documents, registry, file);
+    const parts = [...entities.values()];
+    const anchors = new Set(
+      parts.flatMap((part) => (part.domain === "presentation" && part.parent ? [part.parent] : [])),
+    );
+    const visual = parts.filter(
+      (part) => part.presentation || part.domain === "presentation" || anchors.has(part.id),
+    );
+    if (visual.length)
+      visualParts.push("  " + key(file) + ": " + union(visual.map((p) => p.id)) + ";");
+    if (!root)
+      layouts.push(
+        "  " +
+          key(file) +
+          ": sceneEntitiesFor<" +
+          union(parts.filter((p) => p.domain !== "presentation").map((p) => p.id)) +
+          ">(" +
+          JSON.stringify(file) +
+          "),",
+      );
+  }
   const prefabs = [...documents.keys()].filter((file) => documentKind(file) === "prefab");
   for (const file of prefabs.sort((a, b) => compareKeys(prefabName(a), prefabName(b)))) {
     const name = prefabName(file);
     const other = files.get(name);
     if (other) throw new Error(`[scene] ${other} and ${file} would both be prefabs["${name}"]`);
     files.set(name, file);
-    const { entities, diagnostics } = resolveDocument(documents, registry, file);
+    const { entities, diagnostics, root } = resolveDocument(documents, registry, file);
     const errors = diagnostics.filter((d) => d.severity === "error");
     if (errors.length > 0) throw new DocumentError({ issues: errors });
     const lines: string[] = [];
     for (const entity of entities.values()) {
+      if (entity.domain === "presentation" && root && entities.get(root)?.domain !== "presentation")
+        continue;
       const types = sortedKeys(entity.components)
         .map((c) => registry.get(c))
         .filter(hasFields);
@@ -91,8 +120,13 @@ export function generatePrefabTypes(documents: DocumentSet, registry: ComponentR
   const body = components.join("\n");
   return [
     HEADER,
+    ...(layouts.length ? ['import { sceneEntitiesFor } from "@takten/scene/runtime";'] : []),
     ...(body.includes("EntityId") ? [`import type { EntityId } from "@takten/ecs";`] : []),
     `import type { PrefabFiles } from "@takten/scene";`,
+    "",
+    "export const sceneEntities = " + block(layouts) + ";",
+    "",
+    "export interface PresentationParts " + block(visualParts),
     "",
     ...(components.length > 0 ? [`interface Components ${block(components)}`, ""] : []),
     `export interface PrefabShapes ${block(shapes)}`,

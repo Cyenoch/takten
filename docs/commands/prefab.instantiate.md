@@ -8,7 +8,7 @@ Creates an instance of a prefab, optionally with overrides.
 - `entity`: string. New id of the instance.
 - `prefab`: string. Prefab path without extension, e.g. prefabs/slime.
 - `parent` (optional): string. Stable id in that document, e.g. door-1 or slime-a/eye; an instance stands for its root.
-- `overrides` (optional): object of object of object of any JSON value. Entity id inside the prefab, then component, then field.
+- `overrides` (optional): object of object of object of any JSON value. Stable part ID, then component and field. Use presentation.components on a mixed part.
 
 ## Example
 

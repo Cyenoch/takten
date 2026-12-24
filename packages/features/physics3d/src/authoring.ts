@@ -149,13 +149,14 @@ export function physics3dAuthoring(geometry: GeometryCatalog3D = geometryCatalog
       jointDrive: { en: "Drive", "zh-CN": "驱动" },
     },
     relations: [
-      [JointBodyA3D, { title: { en: "Joint body A", "zh-CN": "关节刚体 A" } }],
-      [JointBodyB3D, { title: { en: "Joint body B", "zh-CN": "关节刚体 B" } }],
+      [JointBodyA3D, { domain: "game", title: { en: "Joint body A", "zh-CN": "关节刚体 A" } }],
+      [JointBodyB3D, { domain: "game", title: { en: "Joint body B", "zh-CN": "关节刚体 B" } }],
     ],
     components: [
       [
         CharacterMotor3D,
         {
+          domain: "game",
           title: { "zh-CN": "3D 角色运动", en: "3D character motor" },
           fields: {
             acceleration: { unit: "m/s²", title: { "zh-CN": "加速度", en: "Acceleration" } },
@@ -238,6 +239,7 @@ export function physics3dAuthoring(geometry: GeometryCatalog3D = geometryCatalog
       [
         RigidBody3D,
         {
+          domain: "game",
           title: { "zh-CN": "3D 刚体" },
           fields: {
             type: {
@@ -261,6 +263,7 @@ export function physics3dAuthoring(geometry: GeometryCatalog3D = geometryCatalog
       [
         Velocity3D,
         {
+          domain: "game",
           title: { "zh-CN": "3D 速度" },
           fields: {
             x: { title: { en: "Velocity X", "zh-CN": "速度 X" }, unit: "m/s" },
@@ -276,6 +279,7 @@ export function physics3dAuthoring(geometry: GeometryCatalog3D = geometryCatalog
       [
         Collider3D,
         {
+          domain: "game",
           title: { "zh-CN": "3D 碰撞体" },
           fields: {
             shape: {
@@ -330,6 +334,7 @@ export function physics3dAuthoring(geometry: GeometryCatalog3D = geometryCatalog
       [
         Joint3D,
         {
+          domain: "game",
           title: { "zh-CN": "3D 关节" },
           needs: [JointBodyA3D, JointBodyB3D],
           fields: {
@@ -375,6 +380,7 @@ export function physics3dAuthoring(geometry: GeometryCatalog3D = geometryCatalog
       [
         CharacterController3D,
         {
+          domain: "game",
           title: { "zh-CN": "3D 角色控制器" },
           fields: {
             skin: { title: { en: "Skin width", "zh-CN": "接触间距" }, min: 0, unit: "m" },

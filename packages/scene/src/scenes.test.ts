@@ -311,7 +311,8 @@ test("what cannot work is an error that says so", () => {
   other.world.relate(key, ChildOf, hall.entities.get("door")!);
   other.world.addTag(key, KeepOnSceneSwitch);
   requestScene(other.world, CAVE);
-  expect(() => other.step()).toThrow(`entity ${key} has KeepOnSceneSwitch`);
+  other.step();
+  expect(other.world.isAlive(key)).toBe(true);
 });
 
 test("a scene can be requested once it is loaded, and until then the error says what is missing", () => {

@@ -1,10 +1,18 @@
 import { Assets, type AssetPath } from "@takten/assets";
 import type { App } from "@takten/core";
-import type { EntityId } from "@takten/ecs";
+import { defineComponent, enumField, type EntityId } from "@takten/ecs";
 import { Billboard3D, Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
 import { detCos, detSin, type Pose3D } from "@takten/math";
 import type { SceneContext } from "@takten/scene/runtime";
 import { addTransform3D, ChildOf } from "@takten/transform";
+
+/** The shadow and cutaway policy travels with the authored display part. */
+export const Cover3D = defineComponent("Cover3D", {
+  kind: enumField(
+    ["structure", "relay", "lodge", "light", "tree", "tank", "wreck", "tail"],
+    "structure",
+  ),
+});
 
 export const yaw = (angle: number) => ({ qy: detSin(angle / 2), qw: detCos(angle / 2) });
 export const flat = { qx: -Math.SQRT1_2, qw: Math.SQRT1_2 };

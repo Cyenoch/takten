@@ -65,6 +65,15 @@ export function defineSceneResource<const TName extends string, TValue>(
 
 /** Active scene instance lifecycle scope and resource container. */
 export interface SceneContext {
+  /** Spawns a scene-owned (`SceneScoped`) entity, ECS blueprint, or compiled prefab. */
+  spawn(): EntityId;
+  spawn(blueprint: BlueprintDef, overrides?: readonly BlueprintEntry[]): EntityId;
+  spawn<TShape>(
+    prefab: CompiledPrefab<TShape>,
+    overrides?: PrefabOverrides<NoInfer<TShape>>,
+    parent?: EntityId,
+    options?: { readonly appearance?: string },
+  ): PrefabInstance<Extract<keyof TShape, string>>;
   readonly file: string;
   readonly switches: number;
   readonly world: World;
@@ -240,11 +249,13 @@ export class SceneScopeImpl implements SceneHookContext<unknown> {
     prefab: CompiledPrefab<TShape>,
     overrides?: PrefabOverrides<NoInfer<TShape>>,
     parent?: EntityId,
+    options?: { readonly appearance?: string },
   ): PrefabInstance<Extract<keyof TShape, string>>;
   spawn(
     target?: BlueprintDef | CompiledPrefab<unknown>,
     overrides?: readonly BlueprintEntry[] | PrefabOverrides<unknown>,
     parent?: EntityId,
+    options?: { readonly appearance?: string },
   ): EntityId | PrefabInstance<string> {
     this.assertOpen("spawn");
     if (target === undefined) {
@@ -265,7 +276,7 @@ export class SceneScopeImpl implements SceneHookContext<unknown> {
       target,
       overrides as PrefabOverrides<unknown> | undefined,
       parent,
-      { ownership: "scene" },
+      { ...options, ownership: "scene" },
     );
   }
 

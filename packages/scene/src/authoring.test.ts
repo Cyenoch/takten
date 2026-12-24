@@ -16,7 +16,7 @@ import {
   registry,
   transformAuthoring,
 } from "./fixtures/registry";
-import { prefabFiles } from "./fixtures/prefabs.gen";
+import { prefabFiles, sceneEntities, type PresentationParts } from "./fixtures/prefabs.gen";
 import {
   ComponentRegistry,
   buildScene,
@@ -162,7 +162,17 @@ test("visibility, system ownership, debug writes and internal definitions are in
 
 test("generated types let overrides name only what the prefab has", async () => {
   const gen = new URL("./fixtures/prefabs.gen.ts", import.meta.url);
-  expect(await Bun.file(gen).text()).toBe(generatePrefabTypes(prefabDocuments, registry));
+  const documents = new Map(prefabDocuments).set(
+    "level.scene",
+    parseDocument(
+      JSON.stringify({
+        entities: { p: { prefab: "prefabs/slime" }, sky: { domain: "presentation", Sprite: {} } },
+      }),
+      "level.scene",
+      registry,
+    ),
+  );
+  expect(await Bun.file(gen).text()).toBe(generatePrefabTypes(documents, registry));
 
   const prefabs = compilePrefabs(prefabFiles, options);
   const app = { world: makeWorld() };
@@ -181,6 +191,11 @@ test("generated types let overrides name only what the prefab has", async () => 
 
   // Never called: the compiler checks these.
   const wrong = (parent: EntityId) => {
+    const lookup = sceneEntities["level.scene"](nest);
+    lookup.get(app.world, "p/shell");
+    const sky: PresentationParts["level.scene"] = "sky";
+    // @ts-expect-error a visual part cannot address a game entity
+    lookup.require(app.world, sky);
     // @ts-expect-error this prefab has no such part
     nest.entities.get("body");
     // @ts-expect-error there is no such prefab

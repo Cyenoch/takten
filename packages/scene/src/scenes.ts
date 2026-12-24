@@ -6,7 +6,7 @@ import {
   type World,
   With,
 } from "@takten/ecs";
-import type { App, Plugin } from "@takten/core";
+import { FRAME_ORDER, type App, type Plugin } from "@takten/core";
 import { ChildOf } from "@takten/transform";
 
 import {
@@ -51,6 +51,8 @@ import {
   type SceneTransitionOutcome,
   type SceneUiHost,
 } from "./library";
+import { initializePrefabSources } from "./dynamic";
+import { createBindings, registerPresentation } from "./bindings";
 import { indexSceneDefinitions } from "./launch";
 import { loadScene, type CompiledScene, type LoadOptions, type SceneData } from "./load";
 import { assertLoaded, createSceneLoading } from "./loading";
@@ -70,6 +72,8 @@ import {
   validateSceneSpawn,
   type SceneInstance,
 } from "./spawn";
+
+declare const ENGINE_SPATIAL_SCENE: boolean;
 
 export interface ProvideOptions extends Omit<LoadOptions, "components" | "relations"> {
   /** Scenes that are added later: file to what is missing, e.g. `load the subpackage "cave" first`. For errors only. */
@@ -369,7 +373,11 @@ function reconstructInstance(
     stableIds.push(id);
     ids.push(item.eid);
   }
-  const label = sceneLabel(library, hash) ?? String(hash);
+  const label =
+    findSceneData(library, hash)?.file ??
+    findCompiledLayout(library, hash)?.file ??
+    sceneLabel(library, hash) ??
+    String(hash);
   return sceneInstance(world, label, stableIds, ids);
 }
 
@@ -492,6 +500,7 @@ export const scenesPlugin: Plugin = {
       .relation(ChildOf)
       .resource(SceneState, Library, SceneInput, SceneParams, NextSceneParams);
     b.beforeStep("scenes.sample", (app) => {
+      initializePrefabSources(app);
       const library = app.world.getResource(Library);
       ensureLibraryHandlers(library, app);
       return () => {
@@ -623,6 +632,8 @@ export const scenesPlugin: Plugin = {
       });
       library.drainScopeCloses();
     });
+    if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE)
+      b.presentationFrame("scenes.bindings", createBindings, FRAME_ORDER.views - 4);
     b.presentationFrame("scenes.assets", (app) => {
       const load = createSceneLoading(app);
       const library = app.world.getResource(Library);
@@ -684,7 +695,12 @@ export function provideScenes(
   library.scenes.clear();
   library.spawned.clear();
   library.prepared.clear();
-  library.options = { ...loadOptions, components: app.components, relations: app.relations };
+  library.options = {
+    presentationComponents: app.hasPresentation ? app.presentationComponents : null,
+    ...loadOptions,
+    components: app.components,
+    relations: app.relations,
+  };
   library.notLoaded = new Map(
     [...notLoaded].map(([file, why]) => [hashOf(file), `${file}: ${why}`]),
   );
@@ -728,27 +744,22 @@ function leave(world: World): void {
   };
   // By slot: the order they go in decides which slots the next scene gets.
   const going = new Set<EntityId>();
-  const kept: EntityId[] = [];
+
   for (let slot = 1; slot <= world.maxEntities; slot++) {
     const entity = world.entityAtSlot(slot as SlotIndex);
     if (isNullEntity(entity)) continue;
-    if (world.has(entity, KeepOnSceneSwitch)) kept.push(entity);
-    else if (world.has(entity, SceneScoped) && !stays(entity)) {
+    if (world.has(entity, SceneScoped) && !stays(entity)) {
       going.add(entity);
     }
   }
-  for (const entity of kept) {
-    let above = world.getTarget(entity, ChildOf);
-    while (!isNullEntity(above)) {
-      if (going.has(above)) {
-        throw new Error(
-          `[scene] entity ${entity} has KeepOnSceneSwitch, but entity ${above} above it goes with its scene; detach it or keep that one`,
-        );
-      }
-      above = world.getTarget(above, ChildOf);
-    }
-  }
   closeActiveScene(library, world, "leave");
+  for (const parent of going) {
+    const survivors: EntityId[] = [];
+    world.eachSource(parent, ChildOf, (child) => {
+      if (!going.has(child)) survivors.push(child);
+    });
+    for (const child of survivors) world.unrelate(child, ChildOf);
+  }
   for (const entity of going) {
     if (world.isAlive(entity)) world.destroyImmediate(entity);
   }
@@ -782,6 +793,8 @@ function enter(
   const instance = layoutToSpawn
     ? spawnValidatedScene(world, layoutToSpawn, { ownership: "scene" })
     : undefined;
+  if (library.app && (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE))
+    registerPresentation(library.app, hash, layoutToSpawn?.presentation);
   state.current = hash;
   state.next = 0;
   state.switches++;
@@ -1109,7 +1122,8 @@ export function currentSceneParams<TParams = unknown>(target: World | Pick<App, 
  */
 export function sceneIdOf(world: World, entity: EntityId): string | undefined {
   if (!world.has(entity, SceneOrigin)) return undefined;
-  const { scene, index } = world.get(entity, SceneOrigin);
+  const scene = world.getField(entity, SceneOrigin, "scene");
+  const index = world.getField(entity, SceneOrigin, "index");
   return sceneEntityIdAt(world.getResource(Library), scene, index);
 }
 
@@ -1117,7 +1131,7 @@ export function sceneIdOf(world: World, entity: EntityId): string | undefined {
 export function sceneSourceOf(world: World, entity: EntityId) {
   const id = sceneIdOf(world, entity);
   if (id === undefined) return;
-  const { scene } = world.get(entity, SceneOrigin);
+  const scene = world.getField(entity, SceneOrigin, "scene");
   const layout = findSceneData(world.getResource(Library), scene);
   return layout && { file: layout.file, entity: id };
 }
@@ -1130,7 +1144,7 @@ export function sceneEntity(world: World, id: string): EntityId | undefined {
   let found: EntityId | undefined;
   let latest = 0;
   world.query(With(SceneOrigin)).each((entity) => {
-    const { visit } = world.get(entity, SceneOrigin);
+    const visit = world.getField(entity, SceneOrigin, "visit");
     if (visit <= latest || sceneIdOf(world, entity) !== id) return;
     found = entity;
     latest = visit;

@@ -310,10 +310,11 @@ function editorProjectReactPlugin(project: Project): Bun.BunPlugin {
   };
 }
 
-/** `@project/documents` with what is being edited; the file that other commands generate has what is on disk. */
-const documentsSource = () => `
+/** Both project imports share the catalogs published when the editor accepts a draft. */
+const liveDocuments = JSON.stringify(siblingFile("client/projectDocuments.ts"));
+const documentsSource = `
 import { registry } from ${JSON.stringify(EDITOR_AUTHORING_SPEC)};
-export { documents, prefabFiles, navigation3D } from ${JSON.stringify(siblingFile("client/projectDocuments.ts"))};
+export { documents, prefabFiles, sceneEntities, navigation3D } from ${liveDocuments};
 export const names = registry.nameLists;
 `;
 
@@ -707,10 +708,12 @@ export async function buildEditorPageBundle(
   const editorAuthoring = editorAuthoringSource(project, authoring.discovered);
   const modules = new Map<string, string>([
     ...(repairModules ?? []),
-    ["documents", documentsSource()],
+    ["documents", documentsSource],
+    ["prefabs", `export { prefabFiles, sceneEntities } from ${liveDocuments};`],
     ["editorAuthoring", editorAuthoring],
   ]);
-  const toolModules = new Set<string>(["documents", "editorAuthoring"]);
+  const pageModules = ["documents", "prefabs", "editorAuthoring"];
+  const toolModules = new Set(pageModules);
   let compiledEntry: ProjectEditorEntry | null = null;
   let pluginCompileError: { readonly relPath: string; readonly message: string } | null = null;
 
@@ -771,7 +774,7 @@ export async function buildEditorPageBundle(
     return await bundleCode(project, "web-dev", fallbackEntry, {
       ...bundleOptions,
       modules: fallbackModules,
-      toolModules: new Set(["documents", "editorAuthoring"]),
+      toolModules: new Set(pageModules),
     });
   }
 }

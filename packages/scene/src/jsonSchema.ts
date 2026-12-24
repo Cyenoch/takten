@@ -109,12 +109,25 @@ export function generateJsonSchema(kind: "scene" | "prefab", registry: Component
     pattern: PREFAB_REF.source,
     description: "Prefab path without .prefab",
   };
+  const authored = (mode: "full" | "override") => ({
+    ...mentions(mode),
+    components: object(mentions(mode)),
+    presentation: object({ components: object(mentions(mode)) }, ["components"]),
+  });
+  const domain = { enum: ["game", "presentation"] };
+  const dynamicBinding = object(
+    {
+      sources: { type: "array", items: ENTITY, minItems: 1, uniqueItems: true },
+      appearances: { type: "array", items: { type: "string", pattern: ID }, uniqueItems: true },
+    },
+    ["sources"],
+  );
   const layer: Schema = {
-    overrides: map(ENTITY_PATH, object(mentions("override"))),
+    overrides: map(ENTITY_PATH, object(authored("override"))),
     added: map(ENTITY_PATH, {
       anyOf: [
-        object(mentions("full")),
-        object({ parent: ENTITY, ...mentions("full") }, ["parent"]),
+        object(authored("full")),
+        object({ parent: ENTITY, domain, ...authored("full") }, ["parent"]),
         object({ parent: ENTITY, prefab, ...layerRefs() }, ["parent", "prefab"]),
       ],
     }),
@@ -125,7 +138,7 @@ export function generateJsonSchema(kind: "scene" | "prefab", registry: Component
   const versions = map(ID, { type: "integer", minimum: 1 });
   const entities = map(ID, {
     anyOf: [
-      object({ parent: ENTITY, ...mentions("full") }),
+      object({ parent: ENTITY, domain, ...authored("full") }),
       object({ parent: ENTITY, prefab, ...layerRefs() }, ["prefab"]),
     ],
   });
@@ -146,11 +159,11 @@ export function generateJsonSchema(kind: "scene" | "prefab", registry: Component
       ? object({ entities, ui, versions }, ["entities"])
       : {
           anyOf: [
-            object({ root: { type: "string", pattern: ID }, entities, versions }, [
+            object({ root: { type: "string", pattern: ID }, entities, dynamicBinding, versions }, [
               "root",
               "entities",
             ]),
-            object({ base: prefab, ...layerRefs(), versions }, ["base"]),
+            object({ base: prefab, ...layerRefs(), dynamicBinding, versions }, ["base"]),
           ],
         };
   const $defs: Record<string, unknown> = { ...layer };

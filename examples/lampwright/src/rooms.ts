@@ -53,10 +53,12 @@ export function lightLamp(app: App, lamp: EntityId): void {
   const run = world.resource(Run);
   if (world.getField(lamp, Lamp, "lit") || run.stage !== Stage.playing) return;
   burn(world, lamp, true);
-  const { x, y } = world.get(lamp, Transform2D);
+  const x = world.getField(lamp, Transform2D, "x");
+  const y = world.getField(lamp, Transform2D, "y");
   const hero = world.query(With(Hero)).first();
   if (hero !== NULL_ENTITY) {
-    const { hp, max } = world.get(hero, Vital);
+    const hp = world.getField(hero, Vital, "hp");
+    const max = world.getField(hero, Vital, "max");
     world.setField(hero, Vital, "hp", Math.min(max, hp + 1));
     makeNoise(world, x, y, LAMP_NOISE, hero);
   }
@@ -78,7 +80,8 @@ export function snuffLamp(app: App, lamp: EntityId): void {
   const { world } = app;
   if (!world.getField(lamp, Lamp, "lit")) return;
   burn(world, lamp, false);
-  const { x, y } = world.get(lamp, Transform2D);
+  const x = world.getField(lamp, Transform2D, "x");
+  const y = world.getField(lamp, Transform2D, "y");
   emitEffect(world, shot(app, "smoke"), {
     x,
     y: y - 100,
@@ -207,7 +210,8 @@ export const roomsPlugin = (scene: string | undefined): Plugin => ({
           });
           return;
         }
-        const at = world.get(gate, Transform2D);
+        const gateX = world.getField(gate, Transform2D, "x");
+        const gateY = world.getField(gate, Transform2D, "y");
         if (!world.getField(gate, Gate, "open")) {
           if (run.lit < run.lamps) return;
           world.setField(gate, Gate, "open", true);
@@ -215,16 +219,17 @@ export const roomsPlugin = (scene: string | undefined): Plugin => ({
             tween(app, bars, Transform2D, "y", { by: -96, duration: 0.9, ease: "cubicInOut" });
             tween(app, bars, Sprite, "alpha", { to: 0, duration: 0.5, delay: 0.4 });
           });
-          emitSound(world, gateSound, { at, priority: 1 });
+          emitSound(world, gateSound, { at: { x: gateX, y: gateY }, priority: 1 });
           world.events.emit(GateOpened, (ev) => {
             ev.entity = gate;
-            ev.x = at.x;
-            ev.y = at.y;
+            ev.x = gateX;
+            ev.y = gateY;
           });
           return;
         }
-        const { x, y } = world.get(hero, Transform2D);
-        if (towards(x, y, at.x, at.y).length < DOOR_REACH) {
+        const x = world.getField(hero, Transform2D, "x");
+        const y = world.getField(hero, Transform2D, "y");
+        if (towards(x, y, gateX, gateY).length < DOOR_REACH) {
           enter(run.room + 1, world.getField(hero, Vital, "hp"));
         }
       };

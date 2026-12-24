@@ -468,6 +468,47 @@ export const registry = new ComponentRegistry({ names: { layer: ["main"] } }).us
       expect((await stage("sub-scene-out-2")).buildId).not.toBe(first.buildId);
     });
 
+    test("presentation assets must be reachable when the scene is entered", async () => {
+      const backdrop = (texture: string) =>
+        JSON.stringify({
+          entities: { art: { domain: "presentation", Transform2D: {}, Sprite: { texture } } },
+        });
+      const ctx = await open("sub-visual", backdrop("boss/b.png"), backdrop("levels/a.png"));
+      const { problems } = await ctx.build.stage("wechat", join(temp, "sub-visual-out"));
+      expect(problems).toMatchObject([
+        {
+          file: CAVE,
+          entity: "art",
+          message: expect.stringContaining('levels/a.png of the subpackage "levels"'),
+        },
+        {
+          file: "scenes/main.scene",
+          entity: "art",
+          message: expect.stringContaining('boss/b.png of the subpackage "boss"'),
+        },
+      ]);
+    });
+
+    test("startup packages make visual assets available and must exist in the manifest", async () => {
+      const ctx = await open(
+        "sub-startup",
+        JSON.stringify({
+          entities: {
+            art: { domain: "presentation", Transform2D: {}, Sprite: { texture: "boss/b.png" } },
+          },
+        }),
+        room("bat", "boss/b.png"),
+      );
+      await Bun.write(
+        join(ctx.project.current.root, "src/main.ts"),
+        GAME + 'export const startupSubpackages = ["boss", "missing"];',
+      );
+      const { problems } = await ctx.build.stage("douyin", join(temp, "sub-startup-out"));
+      expect(problems).toMatchObject([
+        { file: "src/main.ts", message: 'startupSubpackages names unknown subpackage "missing"' },
+      ]);
+    });
+
     test("a scene that names an asset which may not be loaded fails the build by entity", async () => {
       const ctx = await open("sub-wrong", room("hero", "boss/b.png"), room("bat", "levels/a.png"));
       const { problems } = await ctx.build.stage("wechat", join(temp, "sub-wrong-out"));
@@ -1201,8 +1242,9 @@ test("the code hash of a project is the same in every folder", async () => {
 });
 
 test("the code hash needs no scenes that compile, and does not depend on them", async () => {
-  const main = `import { documents, prefabFiles } from "@project/documents";
-console.log(documents, prefabFiles);
+  const main = `import { documents, prefabFiles, sceneEntities } from "@project/documents";
+import { sceneEntities as byLayout } from "@project/prefabs";
+export const lookups = { documents, prefabFiles, sceneEntities, byLayout };
 ${GAME}`;
   const ctx = await newProject("code-hash-fresh", [], {}, {}, { "src/main.ts": main });
   const project = ctx.project.current;

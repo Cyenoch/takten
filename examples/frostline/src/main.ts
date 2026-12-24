@@ -23,7 +23,7 @@ import { spritePlugin } from "@takten/sprite";
 import { textPlugin } from "@takten/text";
 import { Transform3D, transformPlugin } from "@takten/transform";
 import { uiPlugin } from "@takten/ui";
-import { Effect, Layer } from "effect";
+import { Effect } from "effect";
 import { Detonated, entrants, relay, relayEntity } from "./state";
 import { icons } from "./equipment";
 import { hud } from "./hud";
@@ -34,9 +34,11 @@ import { layers } from "./layers";
 import { mix } from "./mix";
 import { battle } from "./rules";
 import { speakers } from "./speakers";
+import { Cover3D } from "./models";
 import { stage } from "./stage";
 
 export const inputs = [controls.resource, ShotViews];
+export const startupSubpackages = ["valley", "models", "audio"];
 
 export const configure = Effect.fn("Frostline.configure")(function* (
   options: AppOptions,
@@ -60,19 +62,11 @@ export const configure = Effect.fn("Frostline.configure")(function* (
   });
   const builder = createApp({
     maxEntities: 1280,
-    presentationEntities: 1536,
+    presentationEntities: 4096,
     deterministic: true,
     rollback: true,
     ...options,
   })
-    .layer(
-      Layer.effectDiscard(
-        Effect.forEach(["valley", "models", "audio"], (name) => platform.loadSubpackage(name), {
-          concurrency: "unbounded",
-          discard: true,
-        }),
-      ),
-    )
     .use(scenesPlugin)
     .use(transformPlugin)
     .use(assetsPlugin)
@@ -131,6 +125,7 @@ export const configure = Effect.fn("Frostline.configure")(function* (
     )
     .use(battle)
     .use(graphics3D({ storage: "presentation" }))
+    .presentationComponent(Cover3D)
     .use(visualEffectsPlugin({ platform, spatial: spatialEffects }))
     .use(
       animationPlugin({

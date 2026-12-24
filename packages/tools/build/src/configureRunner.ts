@@ -36,6 +36,7 @@ export interface Seen {
   readonly transform3D?: true;
   readonly animation?: true;
   readonly includedEffects?: readonly string[];
+  readonly startupSubpackages?: readonly string[];
   readonly visualEffects?: {
     readonly files: boolean;
     readonly spatial: boolean;
@@ -249,7 +250,15 @@ async function configure(): Promise<void> {
       readonly defaultPlugins: readonly AnyPlugin[];
     };
     ({ seen } = code);
-    const { includedEffects } = code.game;
+    const { includedEffects, startupSubpackages } = code.game;
+    if (startupSubpackages !== undefined) {
+      if (
+        !Array.isArray(startupSubpackages) ||
+        !startupSubpackages.every((name) => typeof name === "string")
+      )
+        throw new Error("[game] startupSubpackages must be an array of subpackage names");
+      seen = { ...seen, startupSubpackages };
+    }
     if (includedEffects !== undefined) {
       if (
         !Array.isArray(includedEffects) ||

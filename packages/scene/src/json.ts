@@ -1,5 +1,5 @@
-/** Documents hold no arrays: lists are objects keyed by id, so an insertion never shifts an override. */
-export type JsonValue = string | number | boolean | null | JsonObject;
+/** Component lists are keyed by id. Only prefab binding declarations use string arrays. */
+export type JsonValue = string | number | boolean | null | JsonObject | readonly string[];
 export interface JsonObject {
   readonly [key: string]: JsonValue;
 }
@@ -53,6 +53,8 @@ export function changedKeys(before: JsonObject, after: JsonObject): string[] {
 
 export function jsonEqual(a: JsonValue | undefined, b: JsonValue | undefined): boolean {
   if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b))
+    return a.length === b.length && a.every((v, i) => v === b[i]);
   if (!isObject(a) || !isObject(b)) return false;
   const keys = Object.keys(a);
   if (keys.length !== Object.keys(b).length) return false;

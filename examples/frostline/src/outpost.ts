@@ -1,40 +1,16 @@
 import { CRUST_SHADER } from "@project/shaders.gen";
-import type { AssetPath } from "@takten/assets";
 import type { App } from "@takten/core";
 import { Read, type EntityId } from "@takten/ecs";
 import { Billboard3D, Light3D, Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
 import { detCos, detSin } from "@takten/math";
 import { Collider3D, createOverlapBuffer3D, Physics3D } from "@takten/physics3d";
 import { Render } from "@takten/render";
-import type { SceneContext } from "@takten/scene/runtime";
+import { sourceOfPresentation, type SceneContext } from "@takten/scene/runtime";
 import { Transform3D } from "@takten/transform";
-import { flat, yaw, saturate, type Models } from "./models";
+import { Cover3D, flat, yaw, saturate, type Models } from "./models";
 import { foregroundLayer } from "./layers";
 import type { CanSee } from "./sight";
 import { foreshortening, mapSize, pitch, Supply, type Item } from "./state";
-
-const props: Record<string, AssetPath<"model3d">> = {
-  relay: "relay.voxel",
-  lodge: "lodge.voxel",
-  garage: "lodge.voxel",
-  red: "red.voxel",
-  blue: "blue.voxel",
-  light: "light.voxel",
-  fir: "fir.voxel",
-  truck: "truck.voxel",
-  barricade: "barricade.voxel",
-  crate: "crate.voxel",
-  rock: "rock.voxel",
-  watch: "watch.voxel",
-  train: "train.voxel",
-  wreck: "wreck.voxel",
-  mill: "mill.voxel",
-  logs: "logs.voxel",
-  solar: "solar.voxel",
-  clinic: "clinic.voxel",
-  generator: "generator.voxel",
-  tank: "tank.voxel",
-};
 
 export type Cover = {
   x: number;
@@ -47,14 +23,8 @@ export type Cover = {
 
 export function canopyHeight(part: Cover) {
   if (part.type === "relay") return 7.3;
-  if (part.type === "lodge" || part.type === "garage") return 4.8;
+  if (part.type === "lodge") return 4.8;
   return part.height;
-}
-
-function cellHash(x: number, z: number) {
-  let h = (Math.imul(Math.round(x * 10), 374761393) + Math.imul(Math.round(z * 10), 668265263)) | 0;
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  return (h ^ (h >>> 16)) >>> 0;
 }
 
 const projection = detCos(pitch) / foreshortening;
@@ -119,19 +89,17 @@ export function outpost(app: App, context: SceneContext, view: Models) {
     grenade: [],
   };
   const counts = { medic: 0, plate: 0, grenade: 0 };
-  const names = new Map<EntityId, string>();
-  for (const [name, source] of context.instance!.entities) {
-    if (!app.world.has(source, Collider3D)) continue;
-    const type = name.replace(/\d+$/, "");
-    if (props[type] || type === "tail") names.set(source, type);
-  }
-
-  // Keep the physics scene complete. Reuse visual instances as the camera
-  // crosses the valley, sharing this local set with the shadow mask.
+  const props = world.query(Read(Cover3D));
+  const placements = new Map<EntityId, { id: EntityId; type: string }>();
+  let changed = true;
+  const invalidate = () => {
+    changed = true;
+  };
+  context.onCleanup(world.onAdd(Cover3D, invalidate));
+  context.onCleanup(world.onRemove(Cover3D, invalidate));
   const cover: Cover[] = [];
   const lights: Cover[] = [];
-  const active = new Map<EntityId, EntityId>();
-  const spare: EntityId[] = [];
+  const active = new Set<EntityId>();
   const foreground: (Cover & { id: EntityId; alpha: number })[] = [];
   const dish = model("dish.voxel", { y: 3.84 });
   world.setField(dish, Model3D, "layer", foregroundLayer);
@@ -150,6 +118,18 @@ export function outpost(app: App, context: SceneContext, view: Models) {
 
   function refresh(x: number, z: number, width: number, height: number) {
     if (physics.stepIndex === undefined) return;
+    if (changed) {
+      placements.clear();
+      active.clear();
+      props.each((id, { kind }) => {
+        const binding = sourceOfPresentation(app, id);
+        if (!binding) return;
+        placements.set(binding.source, { id, type: kind });
+        if (kind !== "tail") active.add(binding.source);
+      });
+      lastX = Infinity;
+      changed = false;
+    }
     if (
       Math.abs(x - lastX) < 4 &&
       Math.abs(z - lastZ) < 4 &&
@@ -172,68 +152,52 @@ export function outpost(app: App, context: SceneContext, view: Models) {
     }
     region.clear();
     for (let i = 0; i < regionHits.count; i++) region.add(regionHits.colliders[i]! as EntityId);
-    for (const [source, id] of active) {
+    for (const source of active) {
+      const { id } = placements.get(source)!;
       if (region.has(source)) continue;
       world.setField(id, Model3D, "visible", false);
       if (world.has(id, Surface3D)) world.remove(id, Surface3D);
       active.delete(source);
-      spare.push(id);
     }
     cover.length = lights.length = foreground.length = 0;
     let relayVisible = false;
     for (const source of region) {
-      const type = names.get(source);
-      if (!type) continue;
-      const at = app.world.get(source, Transform3D);
-      const box = app.world.get(source, Collider3D);
-      const round = box.shape === "cylinder";
-      const part = {
-        x: at.x,
-        z: at.z,
-        hx: round ? box.radius : box.hx,
-        hz: round ? box.radius : box.hz,
-        height: 2 * (round ? box.halfHeight : box.hy),
-        type,
-      };
+      const placement = placements.get(source);
+      if (!placement) continue;
+      const { type, id } = placement;
+      const positionX = app.world.getField(source, Transform3D, "x");
+      const positionZ = app.world.getField(source, Transform3D, "z");
+      const part = app.world.read(source, Collider3D, (box) => {
+        const round = box.shape === "cylinder";
+        return {
+          x: positionX,
+          z: positionZ,
+          hx: round ? box.radius : box.hx,
+          hz: round ? box.radius : box.hz,
+          height: 2 * (round ? box.halfHeight : box.hy),
+          type,
+        };
+      });
       cover.push(part);
       if (type === "tail") continue;
       if (type === "relay") {
-        world.set(dish, Transform3D, { x: at.x, z: at.z });
+        world.set(dish, Transform3D, { x: part.x, z: part.z });
         relayVisible = true;
       }
       if (type === "light") lights.push(part);
-      const tree = type === "fir";
-      const offset = type === "wreck" ? 1.65 : 0;
+      const tree = type === "tree";
+      const offset = world.getField(id, Transform3D, "x");
       const tall = part.height > 1.55;
-      let id = active.get(source);
-      if (id === undefined) {
-        const variant = tree ? cellHash(at.x, at.z) : 0;
-        const file = tree && variant & 1 ? "spruce.voxel" : props[type]!;
-        const scale = tree ? part.height / 7.2 : type === "rock" ? part.height / 1.8 : 1;
-        const rotated = type === "blue" || type === "garage" || type === "train";
-        const angle = rotated ? Math.PI / 2 : tree ? (((variant >>> 1) & 3) * Math.PI) / 2 : 0;
-        id = spare.pop() ?? model(file, {});
-        world.set(id, Model3D, {
-          source: assets.asset("model3d", file),
-          visible: true,
-          layer: tall ? foregroundLayer : 0,
-        });
-        world.set(id, Transform3D, {
-          x: at.x + offset,
-          z: at.z,
-          ...yaw(angle),
-          scaleX: scale,
-          scaleY: scale,
-          scaleZ: scale,
-        });
-        active.set(source, id);
+      if (!active.has(source)) {
+        world.setField(id, Model3D, "visible", true);
+        active.add(source);
       }
       // Only tall structures (> 1.55m) occlude the player and participate in roof fading.
       if (tall) {
         const canopy = tree ? part.height * 0.25 : type === "light" ? 1 : part.hx + offset;
         foreground.push({
           ...part,
-          x: at.x + offset,
+          x: part.x + offset,
           hx: canopy,
           hz: tree ? canopy : part.hz,
           id,
