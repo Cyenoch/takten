@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { Assets, assetsPlugin } from "@takten/assets";
-import { AudioMixer, audioPlugin, PlaySound, type AudioFeature } from "@takten/audio";
+import { AudioMixer, audioPlugin, type AudioFeature } from "@takten/audio";
 import { silentAudio } from "@takten/audio-silent";
 import { spatialAudio3D } from "@takten/audio/spatial3d";
 import { createTestGame } from "@takten/build/testing";
@@ -8,7 +8,6 @@ import { buildApp, createApp } from "@takten/core";
 import { buildTestApp, runTest } from "@takten/core/testing";
 import {
   CharacterController3D,
-  CharacterMotor3D,
   Collider3D,
   Physics3D,
   physics3dPlugin,
@@ -20,12 +19,11 @@ import { Tables, type TablesApi } from "@takten/tables";
 import { addTransform3D, transformPlugin } from "@takten/transform";
 import { Effect } from "effect";
 import { mix } from "../mix";
-import { AcousticFloor, Footstep, relayEntity, Round, Soldier } from "../state";
-import { Touchdown } from "./contact";
-import { Motion } from "./control";
+import { Footstep, Touchdown } from "./contact";
+import { Action, Motion } from "./control";
 import { Damage, Detonation, Outcome } from "./events";
 import { Inventory, Weapon } from "./items";
-import { Member, rescue, Ring, Squad } from "./match";
+import { Match, Member, rescue, Ring, Squad } from "./match";
 import {
   acousticPath,
   attachAcousticPortal,
@@ -44,7 +42,6 @@ import {
 } from "./soundscape";
 
 const origin = { x: 0, y: 1, z: 17 };
-const relayScene = "scenes/relay.scene";
 const platform = headlessPlatform({ readFile: (path) => Bun.file(path).bytes() });
 
 let sharedGame: Awaited<ReturnType<typeof createTestGame>>;
@@ -55,7 +52,6 @@ beforeAll(async () => {
   sharedGame = await createTestGame(import.meta.dir, {
     seed: 42,
     record: false,
-    scene: relayScene,
   });
   sharedTables = sharedGame.app.get(Tables);
   const tablesModule = await import("@project/tables");
@@ -121,7 +117,7 @@ function setupRoyaleAcoustics(
             obstruction: { spatial: Physics3D },
           }),
         )
-        .component(Squad, Member, Motion, Inventory, Weapon, Ring, AcousticFloor)
+        .component(Squad, Member, Motion, Inventory, Weapon, Ring)
         .event(Damage, Outcome, Detonation, Touchdown, Footstep),
     );
     const mixer = app.get(AudioMixer);
@@ -145,7 +141,7 @@ test("every gun rotates its three reports in a reproducible order and triggers m
         app.frame(gun.interval / 60);
       }
       const played = backend.played();
-      const reports = played.filter((clip) => files.includes(clip));
+      const reports = played.filter((clip) => files.some((file) => file === clip));
       expect(reports).toHaveLength(24);
       expect(new Set(reports)).toEqual(new Set(files));
       expect(reports.every((clip, i) => clip !== reports[i - 1])).toBe(true);
@@ -182,39 +178,68 @@ test("one shotgun blast survives correction once and reloads follow magazine sta
   const game = await createTestGame(import.meta.dir, {
     seed: 42,
     record: false,
-    scene: relayScene,
   });
   const { app, platform } = game;
   const { world } = app;
   const assets = app.get(Assets);
   const calls = spyOn(app.get(AudioMixer), "playAt3D");
   try {
-    const player = relayEntity(world, "player");
+    const player = world.get(world.query(Match).first(), Match).roster[0]!;
     platform.input.emit({ type: "keydown", code: "Enter" });
-    game.frame(3);
-    world.set(player, Soldier, { weapon: "scatter", scatter: 3 });
-    const before = world.snapshot();
+    game.frame(2);
+    game.step(200);
     platform.input.emit({ type: "keydown", code: "Space" });
+    platform.input.emit({ type: "keydown", code: "KeyX" });
+    game.step(600);
     game.frame();
-    expect(world.getField(player, Soldier, "scatter")).toBe(2);
+    const gun = world.spawn();
+    world.add(gun, Weapon, { gun: "breacher", loaded: 3 });
+    world.set(player, Inventory, {
+      guns: [gun],
+      active: "primary",
+      items: ["shells"],
+      quantities: [12],
+    });
+    game.hold("aim.up");
+    const fire = (down: boolean) =>
+      platform.input.emit({
+        type: down ? "pointerdown" : "pointerup",
+        pointerType: "mouse",
+        id: 1,
+        x: 360,
+        y: 230,
+        buttons: down ? 1 : 0,
+      });
+    fire(true);
+    const before = world.snapshot();
+    game.frame();
+    expect(world.getField(gun, Weapon, "loaded")).toBe(2);
     const reports = () =>
-      calls.mock.calls.filter(([sound]) => assets.nameOf(sound) === "breacher-shot-a.wav");
+      calls.mock.calls.filter(
+        ([sound, , config]) =>
+          assets.nameOf(sound) === "breacher-shot-a.wav" && config?.obstruction?.body === player,
+      );
     expect(reports()).toHaveLength(1);
     world.restore(before);
     game.frame();
-    expect(world.getField(player, Soldier, "scatter")).toBe(2);
+    expect(world.getField(gun, Weapon, "loaded")).toBe(2);
     expect(reports()).toHaveLength(1);
-    const reloads: string[] = [];
-    app.onStepEvent(PlaySound, (e) => {
-      const file = assets.nameOf(e.sound);
-      if (file.includes("-reload-")) reloads.push(file);
-    });
-    platform.input.emit({ type: "keyup", code: "Space" });
-    platform.input.emit({ type: "keydown", code: "KeyR" });
-    game.frame();
-    world.set(player, Soldier, { busy: 0, scatter: 0 });
-    game.frame();
-    expect(reloads).toEqual(["breacher-reload-a.wav", "breacher-reload-b.wav"]);
+    fire(false);
+    const reloads = spyOn(app.get(AudioMixer), "play");
+    try {
+      game.hold("reload");
+      game.frame();
+      world.setField(player, Action, "kind", "idle");
+      world.setField(gun, Weapon, "loaded", 0);
+      game.frame();
+      expect(
+        reloads.mock.calls
+          .map(([sound]) => assets.nameOf(sound))
+          .filter((path) => path.includes("breacher-reload")),
+      ).toEqual(["breacher-reload-a.wav", "breacher-reload-b.wav"]);
+    } finally {
+      reloads.mockRestore();
+    }
   } finally {
     calls.mockRestore();
     await game.close();
@@ -264,7 +289,6 @@ test("committed walls and upper floors muffle only obstructed paths", async () =
   const game = await createTestGame(import.meta.dir, {
     seed: 42,
     record: false,
-    scene: relayScene,
   });
   try {
     const { world } = game.app;
@@ -295,7 +319,7 @@ test("committed walls and upper floors muffle only obstructed paths", async () =
   }
 });
 
-test("numeric u16 surface tags map all 5 materials cleanly and override legacy AcousticFloor fallback", () =>
+test("numeric u16 surface tags map all 5 materials cleanly and use untagged snow by default", () =>
   runTest(
     Effect.gen(function* () {
       const { world } = yield* setupRoyaleAcoustics();
@@ -325,7 +349,6 @@ test("numeric u16 surface tags map all 5 materials cleanly and override legacy A
       addTransform3D(world, floor);
       world.add(floor, RigidBody3D, { type: "fixed" });
       world.add(floor, Collider3D, { surface: materialTagForSurface("stone", true) });
-      world.add(floor, AcousticFloor, { material: "snow", indoor: false });
 
       const actor = world.spawn();
       addTransform3D(world, actor, { y: 1 });
@@ -333,7 +356,7 @@ test("numeric u16 surface tags map all 5 materials cleanly and override legacy A
         groundSurface: materialTagForSurface("ice", false),
       });
 
-      // Actor groundSurface takes precedence over Collider3D.surface and AcousticFloor.
+      // Actor groundSurface takes precedence over Collider3D.surface.
       const iceResolved = surfaceAt(world, floor, actor);
       expect(iceResolved.material).toBe("ice");
       expect(iceResolved.surface).toBe("ice");
@@ -348,10 +371,8 @@ test("numeric u16 surface tags map all 5 materials cleanly and override legacy A
       expect(stoneResolved.surface).toBe("hard");
       expect(stoneResolved.pitch).toBeLessThan(0.9);
 
-      // Clearing Collider3D.surface falls back gracefully to legacy AcousticFloor.
       world.setField(floor, Collider3D, "surface", 0);
-      world.set(floor, AcousticFloor, { material: "wood", indoor: true });
-      expect(floorAt(world, floor)).toEqual({ indoor: true, step: "step-wood", surface: "hard" });
+      expect(floorAt(world, floor)).toEqual({ indoor: false, step: "step-snow", surface: "snow" });
     }),
     platform,
   ));
@@ -727,7 +748,7 @@ test("listener-local self / ally / enemy hierarchy prioritizes enemy threats, co
           hit.health = pellet >= 3 ? 11 : 0;
           hit.shield = pellet < 3 ? 11 : 0;
           hit.shieldBroken = pellet === 2;
-          hit.levels = pellet === 5 ? ["blue"] : [];
+          hit.levels = pellet === 5 ? ["evo-2"] : [];
         }
       };
       emitShotgunVolley();
@@ -773,8 +794,14 @@ test("listener-local self / ally / enemy hierarchy prioritizes enemy threats, co
       royale.update({ dt: 1 / 60, realDt: 1 / 60, alpha: 1, steps: 1 });
       expect(backend.played()).toHaveLength(2);
 
-      // Clean disposal stops loops, clears listener poses, and ignores subsequent calls.
+      const active = royale.playShot({
+        weapon: "breacher",
+        shooter: player,
+        at: { x: 0, y: 1, z: 0 },
+      })!;
+      expect(app.get(AudioMixer).isPlaying(active)).toBe(true);
       royale.dispose();
+      expect(app.get(AudioMixer).isPlaying(active)).toBe(false);
       backend.clear();
       expect(royale.playAlert("headshot")).toBeUndefined();
       expect(backend.played()).toEqual([]);
@@ -786,46 +813,39 @@ test("a live slide follows the supporting floor and the storm resumes with one s
   const game = await createTestGame(import.meta.dir, {
     seed: 42,
     record: false,
-    scene: relayScene,
   });
   try {
     const { app, platform } = game;
     const { world } = app;
-    const player = relayEntity(world, "player");
-    const support = relayEntity(world, "snow");
+    const match = world.query(Match).first();
+    const player = world.get(match, Match).roster[0]!;
     const mixer = app.get(AudioMixer);
     platform.input.emit({ type: "keydown", code: "Enter" });
-    game.frame(16);
-    world.set(world.query(Round).first(), Round, {
-      ring: "final",
-      centerX: 0,
-      centerZ: 0,
-      radius: 18,
-    });
-    platform.input.emit({ type: "keydown", code: "ShiftLeft" });
-    game.frame(6);
-    expect(world.getField(player, CharacterMotor3D, "support")).toBe(support);
+    game.frame(2);
+    app.setSystemEnabled("update", "royale.advance", false);
+    world.set(player, Motion, { phase: "sliding", surface: "snow", tangentSpeed: 12 });
+    world.set(match, Ring, { phase: "waiting", centerX: 0, centerZ: 0, radius: 18 });
+    const { Transform3D } = await import("@takten/transform");
+    world.set(player, Transform3D, { x: 0, y: 1, z: 22 });
+    game.frame(3);
     const playing = () => mixer.inspectSources().filter((s) => s.disposition === "playing");
     expect(playing()).toHaveLength(2);
-    const slide = () => playing().find((s) => s.location.distance === 0)!.gain;
+    const slide = () => playing().find((s) => s.location.distance < 1)!.gain;
     const snow = slide();
-    expect(floorAt(world, support).step).toBe("step-snow");
-    world.add(support, AcousticFloor, { material: "metal" });
-    game.frame();
-    expect(floorAt(world, support).step).toBe("step-metal");
+    world.setField(player, Motion, "surface", "hard");
+    game.frame(2);
     expect(slide()).toBeGreaterThan(snow);
-    world.set(support, AcousticFloor, { material: "wood", indoor: true });
-    expect(floorAt(world, support)).toEqual({ indoor: true, step: "step-wood", surface: "hard" });
-    world.set(support, AcousticFloor, { material: "ice", indoor: false });
-    game.frame();
+    world.setField(player, Motion, "surface", "ice");
+    game.frame(2);
     expect(slide()).toBeLessThan(snow);
-    game.frame(12);
+    world.setField(player, Motion, "phase", "walking");
+    game.frame(2);
     expect(playing()).toHaveLength(1);
     app.notifyTimelineSeek(0);
     app.frame(0);
     app.frame(0);
     expect(playing()).toHaveLength(1);
-    world.setField(world.query(Round).first(), Round, "radius", 105);
+    world.setField(match, Ring, "radius", 105);
     game.frame(2);
     expect(playing()).toHaveLength(0);
   } finally {

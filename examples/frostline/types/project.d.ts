@@ -8,7 +8,6 @@ declare module "@project/shaders.gen" {
     readonly danger: "float";
     readonly circumference: "float";
   }>;
-  export const CRUST_SHADER: import("@takten/render").SurfaceProgram<{ readonly span: "float" }>;
 }
 
 declare module "@project/documents" {
@@ -22,7 +21,6 @@ declare module "@project/documents" {
 // Workspace checks can run before the project bindings have been generated.
 declare module "@project/subpackages" {
   export const subpackages: {
-    readonly models: typeof import("../src/stage");
     readonly multiplayer: typeof import("../src/multiplayer");
   };
 }

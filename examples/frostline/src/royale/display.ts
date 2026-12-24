@@ -1,13 +1,21 @@
-import { AudioSource3D, AudioListener3D } from "@takten/audio/spatial3d";
-import { AudioMixer } from "@takten/audio";
-import { Camera3D } from "@takten/camera";
+import { motion as motionTable } from "@project/tables";
+import { AudioSource3D } from "@takten/audio/spatial3d";
+import { createRoyaleSoundscape, spawnStationAcousticZone } from "./soundscape";
+import {
+  createRoyaleCameraRig,
+  type RoyaleCameraView,
+  type RoyaleCameraRig,
+  type RoyaleCameraInput,
+  CARRIER_ALTITUDE,
+} from "./cameraBlends";
+import { Camera3D, CameraRig3D, LocalCamera } from "@takten/camera";
 import { FRAME_ORDER, type App, type FrameInfo, type Plugin } from "@takten/core";
 import { type EntityId } from "@takten/ecs";
 import { Environment3D, Fog3D, Light3D, Model3D, VisibilityRange3D } from "@takten/graphics3d";
-import { detCos, detSin, detHypot, v2 } from "@takten/math";
-import { Physics3D } from "@takten/physics3d";
+import { detCos, detSin, detHypot } from "@takten/math";
+import { createHitBuffer3D, Physics3D } from "@takten/physics3d";
 import type { PlatformApi } from "@takten/platform";
-import { Render, targetTexture } from "@takten/render";
+import { Render } from "@takten/render";
 import { onSceneEnter, presentationPart, type SceneContext } from "@takten/scene/runtime";
 import { Tables } from "@takten/tables";
 import { Transform3D } from "@takten/transform";
@@ -18,13 +26,13 @@ import { operators } from "../operators";
 import { valleyWeather } from "../weather";
 import { carrierMap } from "./carrier";
 import { occupancy, observer } from "./compound";
-import { Action, Motion, OperatorView } from "./control";
+import { Action, Aim, Motion, OperatorView } from "./control";
 import { combatEffects } from "./feedback";
 import { playerHud } from "./interface";
 import { Deployment } from "./layout";
-import { Match, Ring } from "./match";
+import { Life, Match, Member, Ring, Squad } from "./match";
 import { movementEffects } from "./trails";
-import { valleyMap, valleyScene } from "./valley";
+import { storey, valleyMap, valleyScene } from "./valley";
 import { stormWall } from "./wall";
 
 import { scenery } from "./scenery";
@@ -35,8 +43,9 @@ export function viewFocus(
   span: number,
 ) {
   const at = app.world.get(actor, Transform3D);
-  const half = app.get(Physics3D).character(actor)?.halfHeight ?? 0.38;
-  const { groups } = occupancy(map, { ...at, y: at.y - half - 0.44 });
+  const body = app.get(Tables).get(motionTable, "operator");
+  const half = app.get(Physics3D).character(actor)?.halfHeight ?? body.standingHalfHeight;
+  const { groups } = occupancy(map, { ...at, y: at.y - half - body.radius });
   if (!groups) return;
   return {
     at: { world: "game" as const, entity: actor },
@@ -45,37 +54,79 @@ export function viewFocus(
     fadeSeconds: 0.1,
   };
 }
+export function valleyCamera(app: App, context: SceneContext, rig: RoyaleCameraRig) {
+  const view = models(app, context);
+  const { world, node } = view;
+  const local = app.get(LocalCamera);
+  const pivot = node({});
+  const camera = node({});
+  world.add(camera, Camera3D, {
+    projection: "orthographic",
+    layerMask: fieldMask,
+    clearColor: 0xaad6ee,
+  });
+  world.add(camera, CameraRig3D, { mode: "orbit", subject: pivot });
+  world.add(camera, Environment3D, { toneMapping: "neutral", exposure: 1, shadows: true });
+  world.add(camera, Fog3D, { color: 0xb8dbed });
+  context.onCleanup(() => local.setRange3D(camera, null));
+  const render = app.get(Render);
+  const map = valleyMap(app.get(Tables));
+  const backdrop = map.districts.find((site) => site.id === "relay")!;
+  function publish(frame: FrameInfo, view: RoyaleCameraView, input: RoyaleCameraInput) {
+    const overview = presentationPart(app, context.instance!, "overview");
+    if (overview && world.getField(overview, Camera3D, "active"))
+      world.setField(overview, Camera3D, "active", false);
+    rig.setView(view);
+    const sample = rig.update(frame.realDt, {
+      ...input,
+      aspect: render.size.width / render.size.height,
+    });
+    rig.applyToCamera(world, pivot, camera, local);
+    world.set(camera, Fog3D, {
+      start: sample.range.horizonStart,
+      density: 0.002 + sample.range.shadowStrength * 0.01,
+    });
+    return sample;
+  }
+  function lobby(frame: FrameInfo, view: "lobby" | "queue" | "replay") {
+    return publish(frame, view, { targetX: backdrop.x, targetY: backdrop.y, targetZ: backdrop.z });
+  }
+  return { camera, rig, publish, lobby, view, map };
+}
+
 export function display(
   app: App,
   context: SceneContext,
   platform: PlatformApi,
   match: EntityId,
   player: EntityId,
+  cameraView: ReturnType<typeof valleyCamera>,
   clock = () => app.world.tick,
-  leave?: () => void,
+  leave?: (replay: boolean) => void,
 ) {
   const sim = app.world,
-    view = models(app, context);
+    view = cameraView.view;
   const { world, node, assets } = view;
   const render = app.get(Render),
     physics = app.get(Physics3D);
-  const map = valleyMap(app.get(Tables));
+  const map = cameraView.map;
+  const downward = createHitBuffer3D();
+  const body = app.get(Tables).get(motionTable, "operator");
   const wall = stormWall(app, context, match);
   const scene = scenery(app, context, view, map);
-  const camera = node({ y: 410, qx: -Math.SQRT1_2, qw: Math.SQRT1_2 });
-  world.add(camera, Camera3D, {
-    projection: "orthographic",
-    height: 528,
-    near: 0.1,
-    far: 900,
-    layerMask: fieldMask,
-    clearColor: 0xaad6ee,
-  });
-  world.add(camera, Environment3D, { toneMapping: "neutral", exposure: 1, shadows: true });
-  world.add(camera, Fog3D, { color: 0xb8dbed, density: 0.003, start: 440 });
+  const { camera, rig } = cameraView;
   const weather = platform.name === "headless" ? undefined : valleyWeather(view, camera);
-  const listener = node({});
-  world.add(listener, AudioListener3D);
+  const zones = map.districts.map(({ x, y, z }) =>
+    spawnStationAcousticZone(world, { x, y: y + storey, z }),
+  );
+  context.onCleanup(() => {
+    for (const zone of zones) world.destroyImmediate(zone);
+  });
+  const sound = createRoyaleSoundscape(app, context, {
+    listener: player,
+    assets,
+    indoorCheck: (at) => !!occupancy(map, at).groups,
+  });
   const ship = view.model("carrier.voxel", { y: 200 });
   world.add(ship, VisibilityRange3D, {
     base: assets.asset("model3d", "carrier-far.voxel"),
@@ -84,19 +135,10 @@ export function display(
     minimumDistance: 90,
     shadowFar: 45,
   });
-  const team = operators(app, view, targetTexture(assets, "loadout"), player);
+  const team = operators(app, view, player);
   const trails = movementEffects(app, context, team, view);
-  const combat = combatEffects(app, context, team, trails.batches + 1);
-  const mixer = app.get(AudioMixer);
-  const hum = node({}),
-    rescue = node({});
-  world.add(hum, AudioSource3D, {
-    sound: assets.asset("sound", "ring-hum.wav"),
-    playing: false,
-    bus: mix.storm,
-    volume: 0.3,
-    maxDistance: 35,
-  });
+  const combat = combatEffects(app, context, team, trails.batches + 1, player);
+  const rescue = node({});
   world.add(rescue, AudioSource3D, {
     sound: assets.asset("sound", "revive.wav"),
     playing: false,
@@ -113,25 +155,11 @@ export function display(
     match,
     player,
     {
-      onStormWarning: () => {
-        mixer.play(assets.asset("sound", "ring-tick.wav"), { bus: mix.feedback });
-      },
-      onHitCue: (kind) => {
-        mixer.play(
-          assets.asset(
-            "sound",
-            kind === "headshot"
-              ? "headshot.wav"
-              : kind === "shield_break"
-                ? "shield-break.wav"
-                : "hit.wav",
-          ),
-          { bus: mix.feedback },
-        );
-      },
+      onStormWarning: () => sound.playAlert("ringTick"),
     },
     clock,
     leave,
+    rig.triggerAction,
   );
   const key = { world: "presentation" as const, entity: camera, seat: 0 };
   context.onCleanup(() => {
@@ -139,45 +167,81 @@ export function display(
   });
   let visible = (_x: number, _z: number, _y?: number) => false;
   function draw(frame: FrameInfo) {
-    const overview = presentationPart(app, context.instance!, "overview");
-    if (overview) world.setField(overview, Camera3D, "active", false);
     const actor = observer(sim, match, player);
     const at = sim.get(actor, Transform3D),
       motion = sim.get(actor, Motion),
       sight = sim.get(actor, OperatorView);
     const aboard = motion.phase === "aboard";
-    const clearance = aboard ? 200 : Math.max(0, at.y - map.elevation(at.z));
-    const altitude = v2.clamp((clearance - 5) / 175, 0, 1);
-    const blend = altitude * altitude * (3 - 2 * altitude);
-    const span = v2.lerpScalar(sight.sightHeight, 528, blend);
-    const pitch = v2.lerpScalar(1.08, Math.PI * 0.5, blend),
-      heading = sight.heading * (1 - blend);
-    const distance = v2.lerpScalar(39, 410, blend);
-    const dx = detSin(heading),
-      dz = detCos(heading);
+    const ground = map.elevation(at.z);
+    const airborne = motion.phase === "descending" || motion.phase === "braking";
+    const crouched =
+      motion.phase === "crouching" || motion.phase === "sliding" || motion.phase === "crawling";
+    const half =
+      physics.character(actor)?.halfHeight ??
+      (crouched ? body.crouchedHalfHeight : body.standingHalfHeight);
+    const altitude =
+      airborne && physics.rayFirst(at, { x: 0, y: -1, z: 0 }, 512, downward, { layers: 1 })
+        ? downward.distance
+        : at.y - ground;
+    const clearance = aboard ? CARRIER_ALTITUDE : Math.max(0, altitude - half - body.radius);
     const reach = sight.reach;
     const cos = detCos(motion.yaw),
       sin = detSin(motion.yaw);
-    const lead = sight.sightHeight * 0.16;
-    const x = (at.x - sin * lead) * (1 - blend),
-      z = (at.z - cos * lead) * (1 - blend);
-    const y = at.y * (1 - blend);
-    world.set(camera, Transform3D, {
-      x: x + dx * distance * detCos(pitch),
-      y: y + distance * detSin(pitch),
-      z: z + dz * distance * detCos(pitch),
-      qx: -detSin(pitch / 2) * detCos(heading / 2),
-      qy: detSin(heading / 2) * detCos(pitch / 2),
-      qz: detSin(heading / 2) * detSin(pitch / 2),
-      qw: detCos(pitch / 2) * detCos(heading / 2),
-    });
-    world.set(camera, Camera3D, { height: span, far: distance + span + 110 });
-    world.set(camera, Fog3D, { start: distance + span * 0.12, density: 0.012 - blend * 0.01 });
+    const aim = sim.get(actor, Aim);
+    const action = sim.getField(actor, Action, "kind");
+    const squad = sim.getField(player, Member, "squad");
+    const stage = sim.getField(match, Match, "phase");
+    function viewName(): RoyaleCameraView {
+      if (rig.view === "replay" && !rig.sample.replayReady) return "replay";
+      if (stage === "selecting") return "lobby";
+      if (stage === "results" || (squad && sim.getField(squad, Squad, "status") !== "competing"))
+        return "summary";
+      if (stage !== "carrier" && stage !== "active") return "queue";
+      if (actor !== player) return "spectator";
+      if (sim.getField(actor, Life, "phase") === "downed") return "knock";
+      if (action === "recovering" || action === "reviving") return "revive";
+      switch (motion.phase) {
+        case "aboard":
+          return "carrier";
+        case "descending":
+          return "dive";
+        case "braking":
+          return "brake";
+        case "touchdown":
+          return "landing";
+        default:
+          return "combat";
+      }
+    }
+    const view = viewName();
+    if (view === "dive" && rig.view === "carrier") rig.triggerAction("launch");
+    const sample =
+      view === "replay" || view === "lobby" || view === "queue"
+        ? cameraView.lobby(frame, view)
+        : cameraView.publish(frame, view, {
+            targetX: aboard ? 0 : at.x,
+            targetY: aboard ? CARRIER_ALTITUDE / 2 : at.y - half - body.radius,
+            targetZ: aboard ? 0 : at.z,
+            yaw: aboard ? 0 : sight.heading,
+            clearance,
+            velocityX: motion.travelX,
+            velocityZ: motion.travelZ,
+            bank: motion.bank,
+            crouched,
+            adsBlend: aim.blend,
+            adsHeight: sight.sightHeight,
+            adsReach: reach,
+            aimX: -sin,
+            aimZ: -cos,
+            ...(aim.target && { aimPointX: aim.endX, aimPointZ: aim.endZ }),
+            groundY: ground,
+          });
+    const { focusX: x, focusY: y, focusZ: z, height: span } = sample;
     const sun = presentationPart(app, context.instance!, "sun");
     if (sun) {
       world.set(sun, Transform3D, { x, y: y + 35, z: z + 10 });
       world.set(sun, Light3D, {
-        castShadow: clearance < 120,
+        castShadow: sample.range.shadowStrength > 0,
         shadowSize: 45,
         shadowFar: 90,
         shadowNear: 0.1,
@@ -203,11 +267,16 @@ export function display(
       return !d || !physics.occluded(at, { x: ax, y: ay, z: az }, d, { layers: 1 });
     };
     scene(visible, clearance >= 180);
-    team.draw({ elapsed: clock() }, visible, frame, false);
+    team.draw(clock(), visible, frame);
     combat(visible);
     wall(clock());
-    world.set(listener, Transform3D, { x: at.x, y: at.y, z: at.z, ...yaw(motion.yaw) });
-    const action = sim.getField(actor, Action, "kind");
+    sound.setListener(actor);
+    sound.update(frame, {
+      ...rig.listenerPose(0, actor),
+      x: at.x,
+      y: at.y + half + body.radius - 0.15,
+      z: at.z,
+    });
     world.set(rescue, Transform3D, { x: at.x, y: at.y, z: at.z });
     world.set(rescue, AudioSource3D, {
       playing: action === "recovering" || action === "reviving",
@@ -218,12 +287,6 @@ export function display(
       rz = at.z - ring.centerZ,
       r = detHypot(rx, rz);
     weather?.(clock(), ring.phase === "pending" ? 0 : ring.phase === "final" ? 1 : r - ring.radius);
-    world.set(hum, Transform3D, {
-      x: ring.centerX + (r ? rx / r : 1) * ring.radius,
-      y: at.y,
-      z: ring.centerZ + (r ? rz / r : 0) * ring.radius,
-    });
-    world.setField(hum, AudioSource3D, "playing", ring.phase !== "pending" && ring.radius > 0);
   }
   return {
     input,
@@ -239,11 +302,20 @@ export function valleyPresentation(platform: PlatformApi): Plugin {
     name: "royale.presentation",
     build(b) {
       let scene: ReturnType<typeof display> | undefined;
+      const rig = createRoyaleCameraRig();
       b.startup((app) => {
         onSceneEnter(app, ({ file, context, instance }) => {
           if (file !== valleyScene) return;
           const match = instance!.entities.get("match")!;
-          scene = display(app, context, platform, match, app.world.get(match, Match).roster[0]!);
+          const camera = valleyCamera(app, context, rig);
+          scene = display(
+            app,
+            context,
+            platform,
+            match,
+            app.world.get(match, Match).roster[0]!,
+            camera,
+          );
           context.onCleanup(() => {
             scene = undefined;
           });

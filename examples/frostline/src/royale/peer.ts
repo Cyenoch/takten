@@ -1,25 +1,45 @@
 import { motion } from "@project/tables";
 import { createHitBuffer3D, Physics3D } from "@takten/physics3d";
-import { FRAME_ORDER, type App, type Plugin } from "@takten/core";
+import { FRAME_ORDER, type App, type FrameInfo, type Plugin } from "@takten/core";
 import { NULL_ENTITY, Read, type EntityId } from "@takten/ecs";
 import { detAtan2, detHypot } from "@takten/math";
 import { joinWorld, Networked, type WorldClient, type WorldJoinOptions } from "@takten/net";
 import type { PlatformApi } from "@takten/platform";
 import { Render } from "@takten/render";
-import { onSceneEnter, requestSceneChange, type SceneContext } from "@takten/scene/runtime";
+import {
+  markSceneOwned,
+  onSceneEnter,
+  requestSceneChange,
+  type SceneContext,
+} from "@takten/scene/runtime";
 import { Tables } from "@takten/tables";
 import { Transform3D, addTransform3D } from "@takten/transform";
 import { selectRoute } from "./carrier";
 import { along, firingHeight } from "./aim";
 import { occupancy, stationCover } from "./compound";
 import { Action, Aim, Intent, Motion, OperatorView, buttons } from "./control";
-import { display } from "./display";
+import { createRoyaleCameraRig } from "./cameraBlends";
+import { display, valleyCamera } from "./display";
 import { guardTab } from "./interface";
 import { HitFeedback } from "./firefight";
 import { Inventory, Pickup, Shield, Weapon } from "./items";
 import { Deployment, royaleLayout } from "./layout";
 import { Life, Match, Member, Ring, Squad } from "./match";
-import { Body, network, nearbySlots, panelBit, type ValleyClient, type SelfView } from "./network";
+import { Footstep } from "./contact";
+import { Damage, Detonation, Outcome } from "./events";
+import {
+  Body,
+  blastCue,
+  combatCue,
+  hitCue,
+  stepCue,
+  confirmedHit,
+  network,
+  nearbySlots,
+  panelBit,
+  type ValleyClient,
+  type SelfView,
+} from "./network";
 import { onlineLobby, regionalMatch } from "./onlineLobby";
 import { orderLayout, orders } from "./orders";
 import { enlist } from "./play";
@@ -115,6 +135,56 @@ function project(
     return id;
   });
   const remotes = w.query(Read(Networked), Read(Body));
+  context.onCleanup(
+    session.onMessage(combatCue, (cue, _, identity) => {
+      w.events.emit(Outcome, (e) => Object.assign(e, cue, { step: identity.tick }));
+    }),
+  );
+  context.onCleanup(
+    session.onMessage(blastCue, (cue) => {
+      if (cue.item !== "none") w.events.emit(Detonation, (e) => Object.assign(e, cue));
+    }),
+  );
+  context.onCleanup(
+    session.onMessage(stepCue, (cue) => {
+      const actor = actors[cue.slot]!;
+      const { x, y, z } = w.get(actor, Transform3D);
+      w.events.emit(Footstep, (e) =>
+        Object.assign(e, {
+          actor,
+          x,
+          y,
+          z,
+          weight: cue.weight,
+          tag: cue.tag,
+          surface: cue.surface,
+        }),
+      );
+    }),
+  );
+  context.onCleanup(
+    session.onMessage(hitCue, (cue, _, identity) => {
+      const { head, level, ...hit } = cue;
+      w.events.emit(Damage, (e) =>
+        Object.assign(e, hit, {
+          step: identity.tick,
+          disclosed: !!hit.victim,
+          zone: head ? "head" : "torso",
+          levels: level === "none" ? [] : [level],
+        }),
+      );
+    }),
+  );
+  context.onCleanup(
+    session.onMessage(confirmedHit, ({ head, ...hit }) => {
+      w.events.emit(HitFeedback, (e) =>
+        Object.assign(e, hit, {
+          color: head ? "gold" : "normal",
+          cue: head ? "headshot" : "hit",
+        }),
+      );
+    }),
+  );
   function apply(state: SelfView) {
     const self = actors[state.slot]!,
       squad = squads[state.squad - 1]!;
@@ -173,6 +243,9 @@ function project(
       w.set(id, Motion, {
         phase: body.motion,
         yaw: sample?.yaw ?? body.yaw,
+        bank: body.bank,
+        stride: body.stride,
+        surface: body.surface,
         travelX: body.vx,
         travelZ: body.vz,
         tangentSpeed: detHypot(body.vx, body.vz),
@@ -217,6 +290,10 @@ function project(
     w.set(self, Motion, {
       phase: state.motion,
       since: state.since,
+      bank: state.bank,
+      surface: state.surface,
+      stride: state.stride,
+      landedAt: state.landedAt,
       yaw: state.yaw,
       travelX: state.vx,
       travelZ: state.vz,
@@ -279,6 +356,8 @@ export function valleyPeer(
       let current: ReturnType<typeof display> | undefined,
         submit: (() => void) | undefined,
         client: ValleyClient | undefined;
+      const rig = createRoyaleCameraRig();
+      let waiting: ((frame: FrameInfo) => void) | undefined;
       let begin: (() => void) | undefined;
       b.startup((app) => {
         onSceneEnter(app, ({ file, context, instance, world }) => {
@@ -287,19 +366,27 @@ export function valleyPeer(
           world.add(match, Match, { phase: "loading" });
           world.add(match, Deployment);
           world.add(match, Ring);
+          const camera = valleyCamera(app, context, rig);
+          let lobbyView: "lobby" | "queue" = options === "online" ? "lobby" : "queue";
+          waiting = (frame) =>
+            camera.lobby(
+              frame,
+              rig.view === "replay" && !rig.sample.replayReady ? "replay" : lobbyView,
+            );
           const guard = guardTab(platform, context);
           let connection: "waiting" | "active" | "leaving" = "waiting";
           const suspend = () => {
             if (connection !== "leaving") connection = "waiting";
             guard(false);
           };
-          let back = () => {
+          let back = (replay = false) => {
             connection = "leaving";
             guard(false);
             if (
               platform.name === "web" &&
               typeof location !== "undefined" &&
-              options === "online"
+              options === "online" &&
+              !replay
             ) {
               const url = new URL(location.href);
               url.searchParams.delete("online");
@@ -338,8 +425,9 @@ export function valleyPeer(
               platform,
               match,
               player,
+              camera,
               () => view.state()?.tick ?? 0,
-              () => back(),
+              (replay) => back(replay),
             );
             submit = () => {
               const state = view.state();
@@ -366,12 +454,30 @@ export function valleyPeer(
               platform.name !== "headless" &&
               !platform.developmentOrigin &&
               process.env.NODE_ENV !== "development"
-            )
-              regionalMatch(app, context, platform, play, back);
-            else if (typeof options === "string")
-              back = onlineLobby(app, context, platform, options === "paired", network, play, back);
+            ) {
+              lobbyView = "queue";
+              regionalMatch(app, context, platform, play, () => back());
+            } else if (typeof options === "string")
+              back = onlineLobby(
+                app,
+                context,
+                platform,
+                options === "paired",
+                network,
+                play,
+                back,
+                (view) => {
+                  lobbyView = view;
+                },
+              );
             else {
-              const session = joinWorld(app, options),
+              const session = joinWorld(app, {
+                  ...options,
+                  onSpawn(id, kind) {
+                    markSceneOwned(world, id);
+                    options.onSpawn?.(id, kind);
+                  },
+                }),
                 view = network.bindClient(session);
               play(session, view);
               context.onCleanup(() => session.close());
@@ -380,6 +486,7 @@ export function valleyPeer(
           context.onCleanup(() => {
             begin = undefined;
             current = undefined;
+            waiting = undefined;
             client = undefined;
             submit = undefined;
           });
@@ -391,7 +498,8 @@ export function valleyPeer(
         "valley.peer.draw",
         () => (frame) => {
           begin?.();
-          current?.draw(frame);
+          if (current) current.draw(frame);
+          else waiting?.(frame);
         },
         FRAME_ORDER.views - 3,
       );

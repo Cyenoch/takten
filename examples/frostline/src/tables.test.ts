@@ -55,7 +55,7 @@ test("CSV diagnostics identify mismatched mounts, duplicate sites and absent mod
 
 test("the death box spawns at its drop position with the selected tier glow", async () => {
   const game = await createTestGame(import.meta.dir, {
-    scene: "scenes/relay.scene",
+    scene: "scenes/valley.scene",
     seed: 42,
     record: false,
   });
@@ -85,9 +85,9 @@ test("the death box spawns at its drop position with the selected tier glow", as
   }
 }, 30_000);
 
-test("the Relay app loads all Royale profiles and each compatible tier improves its rounded stats", async () => {
+test("the Valley app loads all Royale profiles and each compatible tier improves its rounded stats", async () => {
   const game = await createTestGame(import.meta.dir, {
-    scene: "scenes/relay.scene",
+    scene: "scenes/valley.scene",
     seed: 42,
     record: false,
   });

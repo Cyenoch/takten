@@ -17,7 +17,7 @@ export function playerInput(app: App) {
     for (const key of ["jump", "sprint", "crouch", "detach", "ads", "reload"] as const)
       if (input.pressed(key) || input.justPressed(key)) levels |= buttons[key];
     if (input.pressed("take") || input.justPressed("take")) levels |= buttons.interact;
-    if (input.pressed("shoot") || input.justPressed("shoot")) levels |= buttons.fire;
+    if (input.pressed("fire") || input.justPressed("fire")) levels |= buttons.fire;
     if (input.pressed("grenade")) levels |= buttons.throw;
     let heading = world.getField(actor, OperatorView, "heading");
     if (!order.paused) {
@@ -44,11 +44,11 @@ export function playerInput(app: App) {
     const ray = sample && "origin" in sample && !stick.x && !stick.y ? sample : undefined;
     const { menu: _, paused, ...intent } = order;
     if (!order.captured) {
-      if (input.justPressed("rifle") || input.justPressed("scatter")) {
+      if (input.justPressed("primary") || input.justPressed("secondary")) {
         intent.request = "draw";
-        intent.to = Number(input.justPressed("scatter"));
+        intent.to = Number(input.justPressed("secondary"));
       }
-      if (input.justPressed("marksman")) intent.request = "holster";
+      if (input.justPressed("holster")) intent.request = "holster";
       if (input.justPressed("pause")) levels |= buttons.cancel;
     }
     return {

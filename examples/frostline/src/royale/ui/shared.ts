@@ -21,10 +21,42 @@ import {
   type UiNode,
   type UiViewport,
 } from "@takten/ui";
-import { clock, ice, lime, padButton, topRightClearance, type Prompts } from "../../menus";
+import { bindingLabel, type PadFamily } from "@takten/input";
 import type { Kit, Operation } from "../inventory";
 
-export { clock, ice, lime, padButton, topRightClearance, type Prompts };
+export { lime } from "../../theme";
+export const ice = "#63e6ff";
+
+export interface Prompts {
+  label: (en: string, zh: string) => string;
+  touch: () => boolean;
+  pad: () => boolean;
+  padFamily?: () => PadFamily;
+}
+
+export function padButton(prompts: Prompts, index: number): string {
+  return bindingLabel(`pad:${index}`, { family: prompts.padFamily?.() ?? "xbox" });
+}
+
+/** Keeps top-right controls clear of mini-game host capsules reported in `viewport.occluded`. */
+export function topRightClearance(
+  viewport: UiViewport,
+  baseTop: number,
+  baseRight: number,
+): { readonly top: number; readonly right: number } {
+  let top = viewport.safeArea.top + baseTop;
+  const right = viewport.safeArea.right + baseRight;
+  for (const rect of viewport.occluded) {
+    if (rect.x + rect.width > viewport.width * 0.5 && rect.y < viewport.height * 0.35) {
+      top = Math.max(top, rect.y + rect.height + 8);
+    }
+  }
+  return { top, right };
+}
+
+export function clock(seconds: number) {
+  return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+}
 
 export const FULL_TURN = Math.PI * 2;
 export const TOP_ANGLE = -Math.PI / 2;

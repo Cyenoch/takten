@@ -5,7 +5,7 @@ export const actorStorage = { storage: "sparse", capacity: entrants } as const;
 export const modes = ["solo", "duos", "duos_no_fill"] as const;
 export const ringRounds = 6;
 // Bump for semantic changes even when field widths and enum symbols stay identical.
-export const layoutRevision = "frostline/royale/3";
+export const layoutRevision = "frostline/royale/4";
 // Presentation and wire changes must not reroll an established map seed.
 export const valleySeedRevision = "frostline/royale/2";
 

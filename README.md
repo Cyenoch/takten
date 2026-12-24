@@ -47,7 +47,7 @@ You can also use [the ECS on its own](packages/ecs/README.md#quick-start) with `
 
 ## 3D in Takten
 
-[Frostline](examples/frostline/README.md) is the flagship 3D showcase: a deterministic 32-combatant snow-outpost battle royale combining voxel models, skeletal animation blending, 3D physics (Rapier), 3D navigation, spatial audio, dynamic weather and mini-game subpackage splitting.
+[Frostline](examples/frostline/README.md) is the flagship 3D showcase: a deterministic 32-combatant snow-valley battle royale combining voxel models, skeletal animation blending, 3D physics (Rapier), 3D navigation, spatial audio, dynamic weather and mini-game subpackage splitting.
 
 Run the game from the repository root.
 
@@ -56,7 +56,7 @@ bun install
 bun run takten dev examples/frostline
 ```
 
-To edit the outpost, run `bun run takten editor examples/frostline`, open `scenes/relay.scene` and select **3D** in the viewport.
+To edit the valley, run `bun run takten editor examples/frostline`, open `scenes/valley.scene` and select **3D** in the viewport.
 
 To add 3D to a game, register [`graphics3D()`](packages/features/graphics3d/README.md#registration) after `cameraPlugin` and before the renderer. Three.js draws the 3D views and PixiJS composites them with sprites and UI on one GPU device. A 2D build omits the 3D renderer and models registered through `@takten/media/models`. For rigid bodies, characters and collisions, see the [3D physics plugin](packages/features/physics3d/README.md) and the [Rapier backend](packages/backends/physics3d-rapier/README.md).
 
@@ -126,10 +126,10 @@ bun run takten editor examples/frostline
 
 In the editor window, press **Play**. Pause the game and scrub the timeline to inspect an earlier step.
 
-| Project                                         | What to try                                                                                                           |
-| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| [Frostline](examples/frostline/README.md)       | 3D snow-outpost battle royale with 31 rivals, skeletal animation blending, 3D navigation, Rapier physics and weather. |
-| [Device Check](examples/device-check/README.md) | Test input, audio, and rendering on phones and mini-game hosts.                                                       |
+| Project                                         | What to try                                                                                                          |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| [Frostline](examples/frostline/README.md)       | 3D snow-valley battle royale with 31 rivals, skeletal animation blending, 3D navigation, Rapier physics and weather. |
+| [Device Check](examples/device-check/README.md) | Test input, audio, and rendering on phones and mini-game hosts.                                                      |
 
 ## Source ownership
 

@@ -1,10 +1,23 @@
 import { createApp } from "@takten/core";
 import { collisionInputs } from "@project/documents";
-import { bool, defineComponent, f32, f64, fixedArray, i8, i16, u8, u16, u32 } from "@takten/ecs";
+import {
+  bool,
+  defineComponent,
+  enumField,
+  f32,
+  f64,
+  fixedArray,
+  i8,
+  i16,
+  u8,
+  u16,
+  u32,
+} from "@takten/ecs";
 import { detHypot } from "@takten/math";
-import { definePredictedWorld, fixedLayout, replicate } from "@takten/net";
+import { defineNetMessage, definePredictedWorld, fixedLayout, replicate } from "@takten/net";
 import { rapier3dIdentity } from "@takten/physics3d-rapier/identity";
 import { Action, Motion, buttons } from "./control";
+import { evo } from "@project/tables";
 import { Inventory, Pickup, Shield, Weapon } from "./items";
 import { Deployment } from "./layout";
 import { entrants, layoutRevision, Life, Match, Ring, Squad } from "./match";
@@ -42,6 +55,10 @@ export const selfLayout = fixedLayout([
   ["bleedOutAt", u32()],
   ["motion", Motion.schema.phase],
   ["since", u32()],
+  ["bank", f32()],
+  ["surface", Motion.schema.surface],
+  ["stride", f32()],
+  ["landedAt", u32()],
   ["charge", fixedArray(u16(), 2)],
   ["shields", fixedArray(Shield.schema.item, 2)],
   ["revision", u32()],
@@ -110,6 +127,9 @@ export const Body = defineComponent("ValleyPose", {
   slot: u8(),
   squad: u8(),
   motion: Motion.schema.phase,
+  bank: f32(),
+  stride: f32(),
+  surface: Motion.schema.surface,
   gun: Weapon.schema.gun,
 });
 const cm = { scale: 100 };
@@ -126,6 +146,9 @@ const pose = replicate(Body, {
     ["slot", u8()],
     ["squad", u8()],
     ["motion", Motion.schema.phase],
+    ["bank", i8(), { scale: 127 }],
+    ["stride", u8(), { scale: 255 }],
+    ["surface", Motion.schema.surface],
     ["gun", Weapon.schema.gun],
   ],
   interpolate: {
@@ -138,15 +161,59 @@ const pose = replicate(Body, {
     yaw: "angle",
   },
 });
+// Application events use network actor numbers. Local entity and support handles never cross the wire.
+const identity = { match: u32(), actor: u32(), life: u32(), generation: u32(), sequence: u32() };
+export const combatCue = defineNetMessage("ValleyCombat", {
+  ...identity,
+  kind: enumField(["shot", "reload", "knock", "elimination", "revive", "respawn"]),
+  weapon: Weapon.schema.gun,
+  empty: bool(),
+  target: u32(),
+  targetLife: u32(),
+});
+export const stepCue = defineNetMessage("ValleyStep", {
+  slot: u8(),
+  tag: u16(),
+  surface: Motion.schema.surface,
+  weight: f32(),
+});
+export const blastCue = defineNetMessage("ValleyBlast", {
+  ...identity,
+  item: Inventory.schema.lastThrow,
+  x: f32(),
+  y: f32(),
+  z: f32(),
+});
+export const confirmedHit = defineNetMessage("ValleyConfirmedHit", {
+  match: u32(),
+  actor: u32(),
+  generation: u32(),
+  sequence: u32(),
+  target: u32(),
+  targetLife: u32(),
+  damage: u16(),
+  head: bool(),
+});
+export const hitCue = defineNetMessage("ValleyHit", {
+  ...identity,
+  victim: u32(),
+  victimLife: u32(),
+  pellet: u8(),
+  head: bool(),
+  health: u16(),
+  shield: u16(),
+  shieldBroken: bool(),
+  level: enumField(["none", ...[...evo.ids].sort()]),
+});
 export const network = definePredictedWorld<WireOrder, SelfView, "fire">({
-  version: "valley-1",
+  version: "valley-2",
   simulation: [layoutRevision, collisionInputs[valleyScene]!, rapier3dIdentity.sha256],
   stepRate: 60,
   snapshotRate: 30,
   command: ordersWire,
   self: selfLayout,
   components: [pose],
-  events: [],
+  events: [combatCue, stepCue, blastCue, hitCue, confirmedHit],
   remoteMotion: {
     center: [
       [pose, "x"],

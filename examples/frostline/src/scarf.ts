@@ -3,14 +3,13 @@ import { Primitive3D, Surface3D } from "@takten/graphics3d";
 import { detAtan2, detCos, detSin, type Affine3D } from "@takten/math";
 import { Transform3D } from "@takten/transform";
 import { springStep } from "@takten/tween";
-import { rangerLayer } from "./layers";
 import { saturate, type Models } from "./models";
 
 const cloth = { frequency: 4.1, damping: 0.64 };
 export function scarf({ world, node }: Models, torso: EntityId) {
   const folds = Array.from({ length: 6 }, (_, i) => {
     const part = node({ scaleX: i === 5 ? 0.086 : 0.143, scaleY: 0.048, scaleZ: 0.204 }, torso);
-    world.add(part, Primitive3D, { castShadow: true, layer: rangerLayer });
+    world.add(part, Primitive3D, { castShadow: true });
     world.add(part, Surface3D, { color: i === 3 ? 0xb4e912 : 0xdcff1b, emissive: 0x435400 });
     return { part, sway: { value: 0, velocity: 0 }, lift: { value: 0, velocity: 0 } };
   });

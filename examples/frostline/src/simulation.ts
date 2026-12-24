@@ -1,21 +1,9 @@
 import { perception3DPlugin } from "@takten/ai/spatial";
-import type { GameStart } from "@takten/build/runtime";
 import type { AppBuilder } from "@takten/core";
 import { navigation3DPlugin, type NavigationAsset3D } from "@takten/navigation/spatial";
 import { physics3dPlugin } from "@takten/physics3d";
 import { rapierPhysics3d } from "@takten/physics3d-rapier";
-import { entrants, relay } from "./state";
-
-export function relaySimulation<E, R, Out>(builder: AppBuilder<E, R, Out>, start: GameStart) {
-  const map = start.navigation3D?.relay;
-  if (!map) throw new Error(relay + " requires the relay navigation surface");
-  return spatialSimulation(builder, map, {
-    capacity: entrants,
-    starts: 8,
-    expansions: 224,
-    frontier: 512,
-  });
-}
+import { entrants } from "./royale/match";
 
 export function spatialSimulation<E, R, Out>(
   builder: AppBuilder<E, R, Out>,

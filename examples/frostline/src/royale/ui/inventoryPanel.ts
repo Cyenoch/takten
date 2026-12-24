@@ -259,20 +259,18 @@ export function royaleInventoryPanel(options: RoyaleInventoryPanelOptions): UiCh
         dispatchTransfer({ kind: "exchange", source, slot, revision, to });
         return;
       }
-      const isPack = tables.has(backpacks, item);
-      const isHelm = tables.has(helmets, item);
-      if (isPack) {
-        const cand = tables.get(backpacks, item);
+      const pack = tables.tryGet(backpacks, item);
+      const helmet = tables.tryGet(helmets, item);
+      if (pack) {
         const cur = tables.get(backpacks, kit.backpack);
-        if (cand.level <= cur.level) {
+        if (pack.level <= cur.level) {
           dispatchTransfer({ kind: "exchange", source, slot, revision, to: "backpack" });
           return;
         }
       }
-      if (isHelm && kit.helmet !== "none") {
-        const cand = tables.get(helmets, item);
+      if (helmet && kit.helmet !== "none") {
         const cur = tables.get(helmets, kit.helmet);
-        if (cand.level <= cur.level) {
+        if (helmet.level <= cur.level) {
           dispatchTransfer({ kind: "exchange", source, slot, revision, to: "helmet" });
           return;
         }

@@ -1,8 +1,8 @@
 import type { ModelControl3D, ModelControls } from "@takten/animation";
 import { Assets, type AssetPath } from "@takten/assets";
 import type { App } from "@takten/core";
-import { defineComponent, enumField, f64, type EntityId } from "@takten/ecs";
-import { Billboard3D, Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
+import { defineComponent, f64, type EntityId } from "@takten/ecs";
+import { Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
 import { detCos, detSin, type Pose3D } from "@takten/math";
 import type { SceneContext } from "@takten/scene/runtime";
 import { addTransform3D, ChildOf } from "@takten/transform";
@@ -62,14 +62,6 @@ export const operatorControls: ModelControls = (world, actor) => {
     });
   return controls;
 };
-/** The shadow and cutaway policy travels with the authored display part. */
-export const Cover3D = defineComponent("Cover3D", {
-  kind: enumField(
-    ["structure", "relay", "lodge", "light", "tree", "tank", "wreck", "tail"],
-    "structure",
-  ),
-});
-
 export const yaw = (angle: number) => ({ qy: detSin(angle / 2), qw: detCos(angle / 2) });
 export const flat = { qx: -Math.SQRT1_2, qw: Math.SQRT1_2 };
 export const saturate = (n: number) => Math.max(0, Math.min(1, n));
@@ -115,30 +107,7 @@ export function models(app: App, context: SceneContext) {
     });
     return id;
   }
-  function billboard(
-    file: AssetPath<"texture">,
-    pose: Partial<Pose3D>,
-    width: number,
-    height: number,
-    color: number,
-    opacity: number,
-    parent?: EntityId,
-  ) {
-    const id = node(pose, parent);
-    world.add(id, Billboard3D, {
-      texture: assets.asset("texture", file),
-      width,
-      height,
-    });
-    world.add(id, Surface3D, {
-      kind: "basic",
-      alphaMode: "blend",
-      color,
-      opacity,
-    });
-    return id;
-  }
-  return { world, assets, node, model, decal, billboard };
+  return { world, assets, node, model, decal };
 }
 
 export type Models = ReturnType<typeof models>;

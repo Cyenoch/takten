@@ -1,4 +1,4 @@
-import { Touchdown } from "./contact";
+import { Footstep, Touchdown } from "./contact";
 import { carrier, sites } from "@project/tables";
 import { defineComponent, enumField, f64, shortString, u8, u32 } from "@takten/ecs";
 import { Action, Aim, Intent, Motion, OperatorView } from "./control";
@@ -84,5 +84,5 @@ export const royaleLayout = {
     RecoveryRight,
     DamageRecap,
   ],
-  events: [Outcome, Damage, Detonation, Touchdown],
+  events: [Outcome, Damage, Detonation, Touchdown, Footstep],
 } as const;

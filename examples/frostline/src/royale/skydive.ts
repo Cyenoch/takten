@@ -124,6 +124,8 @@ export function skydiveStep(
     intent.y = -profile.touchdown;
     next = motor.advance(state, intent, dt);
   }
+  motion.travelX = next.achievedVelocity.x;
+  motion.travelZ = next.achievedVelocity.z;
   if (next.grounded) {
     motion.phase = "touchdown";
     motion.since = motion.landedAt = step;

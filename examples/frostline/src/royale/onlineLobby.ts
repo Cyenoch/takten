@@ -2,19 +2,8 @@ import { createPlatformSocketNetTransport } from "@takten/api-client/split";
 import type { App } from "@takten/core";
 import { joinWorld, type WorldClient } from "@takten/net";
 import { Platform, type PlatformApi } from "@takten/platform";
-import type { SceneContext } from "@takten/scene/runtime";
-import {
-  Box,
-  FocusScope,
-  Overlay,
-  Image,
-  Column,
-  Row,
-  Show,
-  Text,
-  UiApi,
-  signal,
-} from "@takten/ui";
+import { markSceneOwned, type SceneContext } from "@takten/scene/runtime";
+import { Box, FocusScope, Overlay, Column, Row, Show, Text, UiApi, signal } from "@takten/ui";
 import { Button, TextInput } from "@takten/ui-kit";
 import { Clock, Deferred, Effect, Queue, Schema, Scope } from "effect";
 import {
@@ -32,7 +21,7 @@ import { Admission, Guest, LobbyView, type LobbyCommand } from "./lobby";
 
 const Saved = Schema.Struct({
   ...Guest.fields,
-  roomId: Schema.Literal("relay"),
+  roomId: Schema.Literal("valley"),
   region: Schema.Literal("cn"),
   roomIncarnation: Schema.NonEmptyString,
 });
@@ -61,7 +50,8 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
   paired: boolean,
   world: { fingerprint: string; bindClient(session: WorldClient): Client },
   play: (session: WorldClient, client: Client) => void,
-  leave: () => void,
+  leave: (replay?: boolean) => void,
+  onView: (view: "lobby" | "queue") => void,
 ) {
   const view = signal<LobbyView | undefined>(undefined);
   const message = signal("Signing in…");
@@ -73,10 +63,13 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
   const origin =
     platform.name === "headless" || platform.name === "web" || paired ? "" : region.apiOrigin;
   const clear = () => platform.storage.remove(storageKey);
-  const back = () =>
+  const back = (replay = false) =>
     app.forkEngine(
       clear().pipe(
-        Effect.match({ onFailure: (error) => message.set(error.message), onSuccess: leave }),
+        Effect.match({
+          onFailure: (error) => message.set(error.message),
+          onSuccess: () => leave(replay),
+        }),
         Effect.forkIn(context.scope),
       ),
     );
@@ -142,13 +135,12 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
                 exit: false,
               },
               [
-                Image({ src: "whiteout.jpg", fit: "cover", position: "absolute", inset: 0 }),
                 Box({ position: "absolute", inset: 0, background: "#06102080" }),
                 Column(
                   { gap: 10, align: "center", padding: 20, background: "#101f2bf2", radius: 12 },
                   [
                     Text(message, { fontWeight: "bold", fontSize: 20 }),
-                    Show(failed, () => button("Return to Lobby / 返回大厅", back)),
+                    Show(failed, () => button("Return to Lobby / 返回大厅", () => back())),
                     Show(
                       () => !!view() && !playing() && !failed(),
                       () => {
@@ -267,7 +259,7 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
       requestId?: string,
     ): Effect.fn.Return<AdmittedRoom, RoomFailure, Scope.Scope> {
       const ticket = yield* post(
-        requestId ? "matches" : "rooms/relay/resume",
+        requestId ? "matches" : "rooms/valley/resume",
         requestId ? { requestId } : { roomIncarnation: incarnation },
         Admission,
         guest.token,
@@ -285,7 +277,7 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
         }),
       );
       if (
-        ticket.roomId !== "relay" ||
+        ticket.roomId !== "valley" ||
         ticket.region !== region.region ||
         (incarnation && ticket.roomIncarnation !== incarnation)
       )
@@ -296,7 +288,7 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
       });
       if (
         !["ws:", "wss:"].includes(endpoint.protocol) ||
-        (origin && !region.allowedRoomOrigins.includes(endpoint.origin))
+        (origin && !region.allowedRoomOrigins.some((allowed) => allowed === endpoint.origin))
       )
         return yield* new Denied({ reason: "region" });
       const socket = yield* platform
@@ -307,7 +299,12 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
       const admission = { roomId: ticket.roomId, expectedRoom: ticket };
       const activated = yield* Deferred.make<void, Connection>();
       if (!connection) {
-        const session = joinWorld(app, { ...admission, clock: platform.clock, transport });
+        const session = joinWorld(app, {
+          ...admission,
+          clock: platform.clock,
+          transport,
+          onSpawn: (id) => markSceneOwned(app.world, id),
+        });
         const client = world.bindClient(session);
         connection = { session, client };
         session.onEvent((event) => {
@@ -353,7 +350,7 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
           JSON.stringify({
             token: guest.token,
             playerId: guest.playerId,
-            roomId: "relay",
+            roomId: "valley",
             roomIncarnation: incarnation,
             region: region.region,
           }),
@@ -391,6 +388,7 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
         return yield* update({ kind: "cancel", revision: current.revision });
       });
       while (!playing.peek()) {
+        onView(state.requestId ? "queue" : "lobby");
         view.set(state);
         message.set(
           state.reason ??

@@ -8,7 +8,7 @@ import {
   type StaticMotor3D,
 } from "@takten/physics3d";
 import { Native } from "../../../packages/backends/physics3d-rapier/src/native";
-import { relayEntity } from "../src/state";
+import { Match } from "../src/royale/match";
 
 const initial = Native.liveResources;
 const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
@@ -16,9 +16,14 @@ let exceededBudget: boolean;
 try {
   const { app, platform } = game;
   const { world, stepDt } = app;
-  const player = relayEntity(world, "player");
+  const player = world.get(world.query(Match).first(), Match).roster[0]!;
   const physics = app.get(Physics3D);
   platform.input.emit({ type: "keydown", code: "Enter" });
+  game.step(202);
+  platform.input.emit({ type: "keydown", code: "Space" });
+  platform.input.emit({ type: "keydown", code: "KeyX" });
+  game.step(600);
+  platform.input.emit({ type: "keyup", code: "Space" });
   platform.input.emit({ type: "keydown", code: "KeyW" });
   game.step(26);
   const saved = world.snapshot();

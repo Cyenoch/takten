@@ -222,7 +222,10 @@ export function carrierFrameHeight(
 ): number {
   const safeAspect = Math.max(0.5, aspect);
   const horizontalFit = mapSpan / safeAspect;
-  const verticalFit = mapSpan * detSin(pitch) * 0.82;
+  // Project the full terrain-to-carrier box, including the forward framing offset.
+  const verticalFit =
+    (mapSpan + 2 * ROYALE_VIEW_PRESETS.carrier.lookAhead) * detSin(pitch) +
+    CARRIER_ALTITUDE * detCos(pitch);
   return Math.max(260, horizontalFit, verticalFit);
 }
 
@@ -254,7 +257,7 @@ export interface RoyaleCameraInput {
   readonly crouched?: boolean;
   /** ADS blend fraction in `[0, 1]`. */
   readonly adsBlend?: number;
-  /** Target ADS orthographic height from `sights.csv` (e.g. 20 iron, 18 1x, 14 2x, 11 3x, 9 4x, 5 8x). */
+  /** Current interpolated orthographic height from `sights.csv` (e.g. 20 iron, 18 1x, 14 2x, 11 3x, 9 4x, 5 8x). */
   readonly adsHeight?: number;
   /** Sight reach in metres from `sights.csv` (clamped by weapon range). */
   readonly adsReach?: number;
@@ -638,7 +641,8 @@ export function createRoyaleCameraRig(initialView: RoyaleCameraView = "lobby"): 
         1,
       );
       desired.height = 46 + (148 - 46) * t;
-      desired.pitch = 0.86 + (0.94 - 0.86) * t;
+      // At the rim a shallow pitch would project the entire valley below the diver.
+      desired.pitch = 0.86 + (1.4 - 0.86) * t;
       desired.distance = 68 + (180 - 68) * t;
       const vx = input.velocityX ?? fwdScratch.x * 19;
       const vz = input.velocityZ ?? fwdScratch.z * 19;
@@ -685,8 +689,7 @@ export function createRoyaleCameraRig(initialView: RoyaleCameraView = "lobby"): 
       desired.offsetY = stanceOffset;
 
       const adsBlend = v2.clamp(input.adsBlend ?? 0, 0, 1);
-      const targetAdsHeight = v2.clamp(input.adsHeight ?? COMBAT_HIP_HEIGHT, MIN_HEIGHT, 40);
-      desired.height = COMBAT_HIP_HEIGHT + (targetAdsHeight - COMBAT_HIP_HEIGHT) * adsBlend;
+      desired.height = v2.clamp(input.adsHeight ?? COMBAT_HIP_HEIGHT, MIN_HEIGHT, 40);
 
       const adsReach = Math.max(COMBAT_HIP_HEIGHT, input.adsReach ?? COMBAT_HIP_HEIGHT);
       const baseLead = preset.lookAhead;

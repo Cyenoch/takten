@@ -5,6 +5,8 @@ import { createRoomManager, createBundledServer } from "@takten/server";
 import { createInMemoryRoomTransport, webHandlerToHttpSend } from "@takten/server/testing";
 import { Clock, Effect, Redacted } from "effect";
 import { TestClock } from "effect/testing";
+import { Networked } from "@takten/net";
+import { Camera3D, CameraRig3D } from "@takten/camera";
 import { UiApi, type InspectedNode } from "@takten/ui";
 import { Match, Member, Life } from "./match";
 import { Motion, Intent } from "./control";
@@ -34,7 +36,7 @@ test("a fresh App resumes its frozen seat with only platform storage, retries a 
       const transport = createInMemoryRoomTransport();
       const manager = yield* createRoomManager({ ...options, transportFactory: () => transport });
       const room = yield* manager.createRoom({
-        roomId: "relay",
+        roomId: "valley",
         ownerId: "server",
         minimumPlayers: 1,
         start: "ready",
@@ -131,6 +133,11 @@ test("a fresh App resumes its frozen seat with only platform storage, retries a 
       const key = sessionKey(true);
       const a = yield* boot();
       const link = yield* attached(a);
+      a.frame(16);
+      const stage = a.app.presentation;
+      expect(
+        stage.getField(stage.query(Camera3D, CameraRig3D).first(), Camera3D, "height"),
+      ).toBeCloseTo(74, 4);
       yield* manager.startRoom(room.roomId, "server");
       yield* TestClock.adjust(17);
       const first = yield* waitForSeat(a, link);
@@ -152,7 +159,7 @@ test("a fresh App resumes its frozen seat with only platform storage, retries a 
       const resumed = yield* attached(b);
       const occupant = yield* waitForSeat(b, resumed);
       expect(requests.filter((p) => p.endsWith("/session"))).toHaveLength(1);
-      expect(requests.at(-1)).toBe("/api/rooms/relay/resume");
+      expect(requests.at(-1)).toBe("/api/rooms/valley/resume");
       expect(b.app.world.get(occupant, Inventory)).toMatchObject({
         backpack: "pack-3",
         revision: 19,
@@ -238,6 +245,7 @@ test("a fresh App resumes its frozen seat with only platform storage, retries a 
           .not.toBe(oldMatch);
         expect(find(ui.inspect(), "Inventory")).toBeUndefined();
         expect(b.app.world.query(Member).count()).toBe(0);
+        expect(b.app.world.query(Networked).count()).toBe(0);
       });
       yield* Effect.promise(async () => b.close());
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),

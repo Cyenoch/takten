@@ -1,6 +1,6 @@
 import { audio, surfaces, weapons } from "@project/tables";
 import type { AssetsApi } from "@takten/assets";
-import { AudioMixer, type ListenerPose3D, type Obstruction, type VoiceId } from "@takten/audio";
+import { AudioMixer, type ListenerPose3D, type VoiceId } from "@takten/audio";
 import { AudioSource3D, AudioZone3D } from "@takten/audio/spatial3d";
 import { ROLLBACK_WINDOW, type App, type FrameInfo } from "@takten/core";
 import { NULL_ENTITY, Read, type ComponentInit, type EntityId } from "@takten/ecs";
@@ -11,23 +11,19 @@ import { Tables, type TablesApi } from "@takten/tables";
 import { addTransform3D, sampleTransform3D, Transform3D } from "@takten/transform";
 import { coverLayer } from "../hits";
 import { mix } from "../mix";
-import type { Models } from "../models";
-import { Detonated, Footstep, relayEntity, Round, Shot, Soldier } from "../state";
 import {
   acousticPath,
   listenerBasisFromYawPitch,
   MIX_HIERARCHY,
   relationOf,
-  relayGuns,
   roomMix,
   surfaceAt,
   type SlideSurfaceId,
   type WeaponId,
 } from "./acoustics";
-import { Touchdown } from "./contact";
+import { Footstep, Touchdown } from "./contact";
 import { Motion } from "./control";
 import { Damage, Detonation, Outcome } from "./events";
-import { Inventory, Weapon } from "./items";
 import { Member, Ring } from "./match";
 
 export {
@@ -41,7 +37,6 @@ export {
   MIX_HIERARCHY,
   RELOAD_ACOUSTICS,
   relationOf,
-  reloadSounds,
   roomMix,
   soundBank,
   spawnStationAcousticZone,
@@ -60,217 +55,6 @@ export {
   type SurfaceAcousticInfo,
   type WeaponId,
 } from "./acoustics";
-
-export function soundscape(app: App, context: SceneContext, view: Models, player: EntityId) {
-  const { world } = app;
-  const mixer = app.get(AudioMixer);
-  const physics = app.get(Physics3D);
-  const tables = app.get(Tables);
-  const listener = relayEntity(world, "listener");
-  const clip = (id: (typeof audio.ids)[number]) =>
-    view.assets.byPath("sound", tables.get(audio, id).files[0]!);
-  const room = roomMix(mixer, clip("indoor-tail"));
-  const slides = new Map(
-    tables.all(surfaces).map((surface) => [
-      surface.id,
-      {
-        sound: clip(surface.slide),
-        gain: 0.11 + surface.friction * 0.025,
-      },
-    ]),
-  );
-  const ring = view.node({});
-  const slide = view.node({});
-  view.world.add(ring, AudioSource3D, {
-    sound: clip("ring-hum"),
-    bus: mix.storm,
-    playing: false,
-    volume: MIX_HIERARCHY.alerts.stormHum.volume,
-    minDistance: 1.5,
-    maxDistance: 18,
-    priority: MIX_HIERARCHY.alerts.stormHum.priority,
-    layers: coverLayer.layers,
-    occludedGain: 0.58,
-    occludedLowpassHz: 1800,
-    occlusionSmooth: 0.12,
-  });
-  view.world.add(slide, AudioSource3D, { bus: mix.movement, playing: false, priority: 1 });
-  const shots: ReturnType<typeof Shot.factory>[] = [];
-  const blasts: ReturnType<typeof Detonated.factory>[] = [];
-  const steps: ReturnType<typeof Footstep.factory>[] = [];
-  context.onCleanup(
-    app.onceEvent(
-      Shot,
-      (e) => e.owner * 16 + e.pellet,
-      (e) => {
-        if (e.pellet === 0) shots.push(e);
-      },
-    ),
-  );
-  context.onCleanup(
-    app.onceEvent(
-      Detonated,
-      (e) => e.id,
-      (e) => blasts.push(e),
-    ),
-  );
-  context.onCleanup(
-    app.onceEvent(
-      Footstep,
-      (e) => e.actor,
-      (e) => steps.push(e),
-    ),
-  );
-  function clear() {
-    shots.length = blasts.length = steps.length = 0;
-    room.enter(false);
-  }
-  context.onCleanup(app.onTimelineSeek(clear));
-  context.onCleanup(clear);
-
-  return ({ alpha }: FrameInfo) => {
-    if (app.isEditorPreview) {
-      clear();
-      return;
-    }
-    if (app.executionPhase === "paused_idle" || app.executionPhase === "scrub_resim") return;
-    const pose = sampleTransform3D(world, listener, alpha);
-    const ear = { x: pose.m03, y: pose.m13, z: pose.m23 };
-    const voiceFilter = mixer.supports("voiceFilter");
-    world.read(world.query(Round).first(), Round, (round) =>
-      world.read(player, CharacterMotor3D, (motor) => {
-        const floor = surfaceAt(world, motor.support, player);
-        const active = round.phase === "active";
-        room.enter(active && floor.indoor);
-        const dx = ear.x - round.centerX;
-        const dz = ear.z - round.centerZ;
-        const distance = detHypot(dx, dz);
-        const radius = round.radius;
-        view.world.set(ring, Transform3D, {
-          x: round.centerX + (distance ? dx / distance : 1) * radius,
-          y: ear.y,
-          z: round.centerZ + (distance ? dz / distance : 0) * radius,
-        });
-        view.world.setField(ring, AudioSource3D, "playing", active && radius > 0);
-        const sliding =
-          active &&
-          motor.phase === "supported" &&
-          motor.gait > 0.25 &&
-          world.getField(player, Soldier, "dash") > 0;
-        view.world.setField(slide, AudioSource3D, "playing", sliding);
-        if (sliding) {
-          const surface = slides.get(floor.surface)!;
-          view.world.set(slide, Transform3D, ear);
-          view.world.set(slide, AudioSource3D, {
-            sound: surface.sound,
-            volume: Math.min(1, motor.gait / 12) * surface.gain,
-            pitch: floor.pitch,
-          });
-        }
-      }),
-    );
-    function report(
-      sound: number,
-      at: Vec3,
-      volume: number,
-      range: number,
-      priority: number,
-      body?: EntityId,
-    ) {
-      if (detHypot(at.x - ear.x, at.z - ear.z) >= range) return;
-      let voice: VoiceId | undefined;
-      let loudness = volume;
-      if (voiceFilter) {
-        const obstruction: Obstruction = {
-          occludedGain: MIX_HIERARCHY.shot.enemy.occludedGain,
-          occludedLowpassHz: MIX_HIERARCHY.shot.enemy.occludedLowpassHz,
-          occlusionSmooth: MIX_HIERARCHY.shot.enemy.occlusionSmooth,
-          layers: coverLayer.layers,
-          ...(body ? { body } : {}),
-        };
-        voice = mixer.playAt3D(sound, at, {
-          bus: mix.weapons,
-          volume,
-          minDistance: 3,
-          maxDistance: range,
-          priority,
-          obstruction,
-        });
-      } else {
-        const path = acousticPath(physics, ear, at, false);
-        loudness = volume * path.gain;
-        voice = mixer.playAt3D(sound, at, {
-          bus: path.bus,
-          volume: loudness,
-          minDistance: 3,
-          maxDistance: range,
-          priority,
-          obstruction: {
-            occludedGain: 1,
-            layers: coverLayer.layers,
-            ...(body ? { body } : {}),
-          },
-        });
-      }
-      if (voice !== undefined && mixer.isPlaying(voice)) {
-        room.reflect(at, loudness, range);
-      }
-    }
-    for (const shot of shots) {
-      const gun = relayGuns[shot.weapon];
-      const own = shot.owner === player;
-      report(
-        clip(tables.get(weapons, gun).shotCue),
-        shot,
-        own ? 0.56 : 0.32,
-        25,
-        own ? 3 : 1,
-        shot.owner,
-      );
-    }
-    for (const blast of blasts) report(clip("frag-blast"), blast, 0.62, 40, 2);
-    for (const step of steps) {
-      const own = step.actor === player;
-      const surface = surfaceAt(world, step.support, step.actor);
-      const sound = clip(surface.step);
-      if (own) {
-        mixer.play(sound, {
-          bus: mix.movement,
-          volume: MIX_HIERARCHY.step.self.volume * step.weight * surface.gain,
-          pitch: surface.pitch,
-          priority: MIX_HIERARCHY.step.self.priority,
-        });
-      } else if (voiceFilter) {
-        mixer.playAt3D(sound, step, {
-          bus: mix.movement,
-          minDistance: 3,
-          maxDistance: 13,
-          volume: 0.36 * step.weight * surface.gain,
-          pitch: surface.pitch,
-          priority: 2,
-          obstruction: {
-            occludedGain: MIX_HIERARCHY.step.enemy.occludedGain,
-            occludedLowpassHz: MIX_HIERARCHY.step.enemy.occludedLowpassHz,
-            occlusionSmooth: MIX_HIERARCHY.step.enemy.occlusionSmooth,
-            layers: coverLayer.layers,
-            body: step.actor,
-          },
-        });
-      } else {
-        const path = acousticPath(physics, ear, step, true);
-        mixer.playAt3D(sound, step, {
-          bus: path.bus,
-          minDistance: 3,
-          maxDistance: 13,
-          volume: 0.36 * step.weight * surface.gain * path.gain,
-          pitch: surface.pitch,
-          priority: 2,
-        });
-      }
-    }
-    shots.length = blasts.length = steps.length = 0;
-  };
-}
 
 export interface RoyaleSoundscapeOptions {
   readonly assets: AssetsApi;
@@ -292,6 +76,8 @@ export interface RoyaleShotCue {
 export interface RoyaleFootstepCue {
   readonly actor: EntityId;
   readonly support: EntityId;
+  readonly surface?: SlideSurfaceId;
+  readonly tag?: number;
   readonly at: Readonly<Vec3>;
   readonly weight?: number;
 }
@@ -349,6 +135,17 @@ export function createRoyaleSoundscape(
 ): RoyaleSoundscape {
   const { world } = app;
   const mixer = app.get(AudioMixer);
+  const voices = new Set<VoiceId>();
+  function track(voice: VoiceId | undefined) {
+    if (voice !== undefined) voices.add(voice);
+    return voice;
+  }
+  function play(...args: Parameters<typeof mixer.play>) {
+    return track(mixer.play(...args));
+  }
+  function playAt(...args: Parameters<typeof mixer.playAt3D>) {
+    return track(mixer.playAt3D(...args));
+  }
   const physics = app.get(Physics3D);
   const tables = options.tables ?? app.get(Tables);
   const { assets } = options;
@@ -480,6 +277,8 @@ export function createRoyaleSoundscape(
     pendingTouchdowns.length = 0;
     pendingSteps.length = 0;
     shown.clear();
+    for (const voice of voices) mixer.stop(voice);
+    voices.clear();
     room.enter(false);
   }
 
@@ -499,8 +298,6 @@ export function createRoyaleSoundscape(
   const hasMember = app.components.has(Member.name);
   const hasMotor = app.components.has(CharacterMotor3D.name);
   const hasMotion = app.components.has(Motion.name);
-  const hasInventory = app.components.has(Inventory.name);
-  const hasWeapon = app.components.has(Weapon.name);
   const memberQuery = hasMember ? world.query(Read(Member)) : undefined;
   const actorById = new Map<number, EntityId>();
   const ringQuery = app.components.has(Ring.name) ? world.query(Read(Ring)) : undefined;
@@ -521,23 +318,6 @@ export function createRoyaleSoundscape(
     return id && world.isAlive(id) ? id : undefined;
   }
 
-  function activeWeaponOf(entity: EntityId): WeaponId {
-    if (hasInventory && hasWeapon && world.isAlive(entity) && world.has(entity, Inventory)) {
-      const inv = world.get(entity, Inventory);
-      const gunEntity =
-        inv.active === "primary"
-          ? (inv.guns[0] ?? NULL_ENTITY)
-          : inv.active === "secondary"
-            ? (inv.guns[1] ?? NULL_ENTITY)
-            : NULL_ENTITY;
-      if (gunEntity && world.isAlive(gunEntity) && world.has(gunEntity, Weapon)) {
-        const gun = world.getField(gunEntity, Weapon, "gun");
-        if (gun !== "none" && weaponClips.has(gun as WeaponId)) return gun as WeaponId;
-      }
-    }
-    return "carbine";
-  }
-
   function setListener(actor: EntityId, yaw?: number, pitch?: number) {
     listenerActor = actor;
     if (yaw !== undefined) listenerYaw = yaw;
@@ -547,7 +327,7 @@ export function createRoyaleSoundscape(
   function playAlert(kind: keyof typeof MIX_HIERARCHY.alerts): VoiceId | undefined {
     if (disposed) return undefined;
     const cfg = MIX_HIERARCHY.alerts[kind];
-    return mixer.play(alerts[kind], {
+    return play(alerts[kind], {
       bus: mix.feedback,
       volume: cfg.volume,
       priority: cfg.priority,
@@ -575,7 +355,7 @@ export function createRoyaleSoundscape(
     let voice: VoiceId | undefined;
     let effectiveGain = tier.volume;
     if (relation === "self") {
-      voice = mixer.playAt3D(gun.shot, cue.at, {
+      voice = playAt(gun.shot, cue.at, {
         bus: mix.weapons,
         volume: tier.volume,
         minDistance: tier.minDistance,
@@ -589,7 +369,7 @@ export function createRoyaleSoundscape(
       });
     } else if (mixer.supports("voiceFilter")) {
       const cfg = relation === "ally" ? MIX_HIERARCHY.shot.ally : MIX_HIERARCHY.shot.enemy;
-      voice = mixer.playAt3D(gun.shot, cue.at, {
+      voice = playAt(gun.shot, cue.at, {
         bus: mix.weapons,
         volume: cfg.volume,
         ...("pitch" in cfg ? { pitch: cfg.pitch } : {}),
@@ -608,7 +388,7 @@ export function createRoyaleSoundscape(
       const cfg = relation === "ally" ? MIX_HIERARCHY.shot.ally : MIX_HIERARCHY.shot.enemy;
       const path = acousticPath(physics, lastEar, cue.at, false);
       effectiveGain = cfg.volume * path.gain;
-      voice = mixer.playAt3D(gun.shot, cue.at, {
+      voice = playAt(gun.shot, cue.at, {
         bus: path.bus,
         volume: effectiveGain,
         ...("pitch" in cfg ? { pitch: cfg.pitch } : {}),
@@ -624,7 +404,7 @@ export function createRoyaleSoundscape(
       });
     }
     if (voice !== undefined && mixer.isPlaying(voice)) {
-      room.reflect(cue.at, effectiveGain, range);
+      track(room.reflect(cue.at, effectiveGain, range));
     }
     return voice;
   }
@@ -632,11 +412,11 @@ export function createRoyaleSoundscape(
   function playFootstep(cue: RoyaleFootstepCue): VoiceId | undefined {
     if (disposed) return undefined;
     const weight = cue.weight ?? 1;
-    const surface = surfaceAt(world, cue.support, cue.actor);
+    const surface = surfaceAt(world, cue.support, cue.actor, cue.surface, cue.tag);
     const sound = clip(surface.step);
     const relation = relationOf(world, listenerActor, cue.actor);
     if (relation === "self") {
-      return mixer.play(sound, {
+      return play(sound, {
         bus: mix.movement,
         volume: MIX_HIERARCHY.step.self.volume * weight * surface.gain,
         pitch: surface.pitch,
@@ -646,7 +426,7 @@ export function createRoyaleSoundscape(
     const cfg = relation === "ally" ? MIX_HIERARCHY.step.ally : MIX_HIERARCHY.step.enemy;
     const pitchScale = "pitch" in cfg ? cfg.pitch : 1;
     if (mixer.supports("voiceFilter")) {
-      return mixer.playAt3D(sound, cue.at, {
+      return playAt(sound, cue.at, {
         bus: mix.movement,
         volume: cfg.volume * weight * surface.gain,
         pitch: surface.pitch * pitchScale,
@@ -663,7 +443,7 @@ export function createRoyaleSoundscape(
       });
     }
     const path = acousticPath(physics, lastEar, cue.at, true);
-    return mixer.playAt3D(sound, cue.at, {
+    return playAt(sound, cue.at, {
       bus: path.bus,
       volume: cfg.volume * weight * surface.gain * path.gain,
       pitch: surface.pitch * pitchScale,
@@ -680,7 +460,7 @@ export function createRoyaleSoundscape(
     const sound = gun.reloads[cue.empty ? 1 : 0] ?? gun.reloads[0]!;
     const relation = relationOf(world, listenerActor, cue.actor);
     if (relation === "self") {
-      return mixer.play(sound, {
+      return play(sound, {
         bus: mix.weapons,
         volume: MIX_HIERARCHY.reload.self.volume,
         priority: MIX_HIERARCHY.reload.self.priority,
@@ -688,7 +468,7 @@ export function createRoyaleSoundscape(
     }
     const cfg = relation === "ally" ? MIX_HIERARCHY.reload.ally : MIX_HIERARCHY.reload.enemy;
     if (mixer.supports("voiceFilter")) {
-      return mixer.playAt3D(sound, cue.at, {
+      return playAt(sound, cue.at, {
         bus: mix.weapons,
         volume: cfg.volume,
         ...("pitch" in cfg ? { pitch: cfg.pitch } : {}),
@@ -705,7 +485,7 @@ export function createRoyaleSoundscape(
       });
     }
     const path = acousticPath(physics, lastEar, cue.at, false);
-    return mixer.playAt3D(sound, cue.at, {
+    return playAt(sound, cue.at, {
       bus: path.bus,
       volume: cfg.volume * path.gain,
       ...("pitch" in cfg ? { pitch: cfg.pitch } : {}),
@@ -724,6 +504,8 @@ export function createRoyaleSoundscape(
       return;
     }
     if (app.executionPhase === "paused_idle" || app.executionPhase === "scrub_resim") return;
+
+    for (const voice of voices) if (!mixer.isPlaying(voice)) voices.delete(voice);
 
     // 1. Submit full 3D orthonormal listener basis.
     let earPose: ListenerPose3D;
@@ -828,18 +610,28 @@ export function createRoyaleSoundscape(
       const target = findActor(outcome.target);
       const key = `${outcome.kind}/${royaleEventKey(outcome)}/${outcome.target}`;
       if (!firstReceipt(key)) continue;
-      if (outcome.kind === "shot" && actor && world.has(actor, Transform3D)) {
+      if (
+        outcome.kind === "shot" &&
+        outcome.weapon !== "none" &&
+        actor &&
+        world.has(actor, Transform3D)
+      ) {
         const pos = world.get(actor, Transform3D);
-        playShot({ weapon: activeWeaponOf(actor), shooter: actor, at: pos });
-      } else if (outcome.kind === "reload" && actor && world.has(actor, Transform3D)) {
+        playShot({ weapon: outcome.weapon, shooter: actor, at: pos });
+      } else if (
+        outcome.kind === "reload" &&
+        outcome.weapon !== "none" &&
+        actor &&
+        world.has(actor, Transform3D)
+      ) {
         const pos = world.get(actor, Transform3D);
-        playReload({ weapon: activeWeaponOf(actor), actor, at: pos });
+        playReload({ weapon: outcome.weapon, empty: outcome.empty, actor, at: pos });
       } else if (outcome.kind === "knock" && outcome.actor === listenerMemberId) {
         playAlert("knock");
       } else if (outcome.kind === "elimination" && outcome.actor === listenerMemberId) {
         playAlert("elimination");
       } else if (outcome.kind === "respawn" && target && world.has(target, Transform3D)) {
-        mixer.playAt3D(clip("respawn"), world.get(target, Transform3D), {
+        playAt(clip("respawn"), world.get(target, Transform3D), {
           bus: mix.gear,
           volume: 0.52,
           minDistance: 4,
@@ -860,6 +652,7 @@ export function createRoyaleSoundscape(
         coalescedHits.set(base, group);
       }
       if (hit.levels.length) group.evoLevel = hit.levels.at(-1);
+      if (!hit.disclosed) continue;
       if (hit.shieldBroken) group.shieldBroken = true;
       else if (hit.shield > 0) group.shieldHit = true;
       if (hit.health + hit.shield > 0) {
@@ -891,7 +684,7 @@ export function createRoyaleSoundscape(
       let voice: VoiceId | undefined;
       let loudness = 0.68;
       if (mixer.supports("voiceFilter")) {
-        voice = mixer.playAt3D(sound, blast, {
+        voice = playAt(sound, blast, {
           bus: mix.weapons,
           volume: loudness,
           minDistance: 4,
@@ -907,7 +700,7 @@ export function createRoyaleSoundscape(
       } else {
         const path = acousticPath(physics, lastEar, blast, false);
         loudness = 0.68 * path.gain;
-        voice = mixer.playAt3D(sound, blast, {
+        voice = playAt(sound, blast, {
           bus: path.bus,
           volume: loudness,
           minDistance: 4,
@@ -916,7 +709,7 @@ export function createRoyaleSoundscape(
         });
       }
       if (voice !== undefined && mixer.isPlaying(voice)) {
-        room.reflect(blast, loudness, 45);
+        track(room.reflect(blast, loudness, 45));
       }
     }
 
@@ -927,7 +720,7 @@ export function createRoyaleSoundscape(
       const actor = findActor(contact.actor);
       const relation = actor ? relationOf(world, listenerActor, actor) : "enemy";
       const volume = relation === "self" ? 0.56 : relation === "ally" ? 0.34 : 0.48;
-      mixer.playAt3D(clip("touchdown"), contact, {
+      playAt(clip("touchdown"), contact, {
         bus: mix.movement,
         volume,
         minDistance: 3,
@@ -941,6 +734,8 @@ export function createRoyaleSoundscape(
       playFootstep({
         actor: step.actor,
         support: step.support,
+        surface: step.surface,
+        tag: step.tag,
         at: step,
         weight: step.weight,
       });

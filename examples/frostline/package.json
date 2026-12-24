@@ -4,7 +4,7 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "description": "Frostline, a tactical voxel battle royale on a snowbound relay station.",
+  "description": "Frostline, a tactical voxel battle royale in a snowbound mountain valley.",
   "dependencies": {
     "@takten/ai": "workspace:*",
     "@takten/animation": "workspace:*",

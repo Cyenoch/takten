@@ -20,7 +20,6 @@ export function valleyVariants(tables: TablesApi) {
     "warden.voxel",
     "magazine.voxel",
     "drum.voxel",
-    "sentry.voxel",
   ]);
   const variants = [...paths].map((path) => ({
     kind: "model" as const,

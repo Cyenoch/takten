@@ -110,6 +110,7 @@ export function resolveFirefights(
       const disclosed = aim.visible(victim, along(aim.muzzle, direction, distance));
       const entity = targets.entity(victim);
       const contact = {
+        disclosed,
         actor,
         life,
         generation,

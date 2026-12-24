@@ -7,56 +7,38 @@ import {
 } from "@takten/animation";
 import { createTestGame } from "@takten/build/testing";
 import { Model3D, Billboard3D, Surface3D, particleBindings3D } from "@takten/graphics3d";
-import { Camera3D } from "@takten/camera";
 import { Assets } from "@takten/assets";
-import { stopAgent3D } from "@takten/navigation/spatial";
 import { defineScene, enterScene, registerScene } from "@takten/scene/runtime";
-import { type ComponentInit, type EntityId } from "@takten/ecs";
+import { type ComponentInit } from "@takten/ecs";
 import { affine3D } from "@takten/math";
-import { Collider3D, Physics3D, RigidBody3D } from "@takten/physics3d";
+import { Collider3D, RigidBody3D } from "@takten/physics3d";
 import { effectLimits, Render } from "@takten/render";
 import { addTransform3D, Transform3D } from "@takten/transform";
 
-import { Soldier } from "../state";
 import { Action, Aim, Motion } from "./control";
-import { Life, Member, RecoveryRight, Squad } from "./match";
+import { Life, Match, Member, RecoveryRight } from "./match";
 
 async function deploy() {
   const game = await createTestGame(import.meta.dir, {
-    scene: "scenes/relay.scene",
+    scene: "scenes/valley.scene",
     seed: 42,
     record: false,
   });
   const { world, presentation } = game.app;
   game.app.get(Render).setQuality("low");
-  const { Inventory } = await import("./items");
-  const actors: EntityId[] = [];
-  world.query(Soldier).each((id, soldier) => {
-    actors[soldier.slot] = id;
-  });
-  expect(actors).toHaveLength(32);
-  for (const [slot, id] of actors.entries()) {
-    if (!world.has(id, Member)) {
-      const squad = world.spawn();
-      world.add(squad, Squad, { id: slot });
-      world.add(id, Member, { actor: slot + 1, slot, squad });
-    }
-    if (!world.has(id, Life)) world.add(id, Life);
-    if (world.has(id, Motion)) world.set(id, Motion, { phase: "descending", yaw: 0 });
-    else world.add(id, Motion, { phase: "descending", yaw: 0 });
-    if (!world.has(id, Action)) world.add(id, Action);
-    if (world.has(id, Aim)) world.set(id, Aim, { endZ: -200 });
-    else world.add(id, Aim, { endZ: -200 });
-    if (!world.has(id, Inventory)) world.add(id, Inventory);
-  }
   game.platform.input.emit({ type: "keydown", code: "Enter" });
   game.frame(2);
-  game.app.setSystemEnabled("update", "frostline.battle", false);
-  for (const id of actors.slice(1)) stopAgent3D(world, id);
-  game.app.get(Physics3D).teleport(actors[0]!, { x: 0, y: 0.834, z: 22 }, "clear");
-  game.app.get(Physics3D).teleport(actors[1]!, { x: 1.5, y: 0.834, z: 22 }, "clear");
+  game.app.setSystemEnabled("update", "royale.advance", false);
+  const match = world.query(Match).first();
+  const actors = world.get(match, Match).roster;
+  expect(actors).toHaveLength(32);
+  world.setField(match, Match, "phase", "active");
+  for (const [slot, id] of actors.entries()) {
+    world.set(id, Motion, { phase: "descending", yaw: 0 });
+    world.set(id, Aim, { endZ: -200 });
+    world.set(id, Transform3D, { x: slot * 1.5, y: 0.834, z: 22 });
+  }
   game.frame(16);
-  game.platform.input.emit({ type: "keyup", code: "Enter" });
   const animation = presentationAnimation(game.app);
   function poses() {
     const result = new Map<number, NonNullable<ReturnType<typeof modelPoseOf>>>();
@@ -202,26 +184,22 @@ test("both skins keep planted boots, separate limbs and a rigid muzzle through t
 test("64 tinted strands, brake jets and retired world-space tails fit low quality", async () => {
   const { game, actors, world, lines, phase } = await deploy();
   try {
-    game.app.presentation.query(Camera3D).each((_, camera) => {
-      if (camera.active) camera.height = 512;
-    });
     for (let tick = 0; tick < 64; tick++) {
       for (const [slot, id] of actors.entries())
-        game.app.get(Physics3D).teleport(
-          id,
-          {
-            x: -210 + (slot % 8) * 60,
-            y: 200 - tick * 0.38,
-            z: -170 + Math.floor(slot / 8) * 90 - tick * 0.41,
-          },
-          "clear",
-        );
+        world.set(id, Transform3D, {
+          x: -210 + (slot % 8) * 60,
+          y: 200 - tick * 0.38,
+          z: -170 + Math.floor(slot / 8) * 90 - tick * 0.41,
+        });
       game.frame();
     }
     phase({ phase: "braking" }, 3);
     const rows = lines("squad-trails");
     const jets = lines("brake-flare");
-    const pixel = 512 / 720;
+    const camera = game.app.get(Render).displayedViews.find((v) => v.kind === "3d");
+    if (camera?.kind !== "3d" || camera.projection.kind !== "orthographic")
+      throw Error("Expected orthographic valley");
+    const pixel = camera.projection.height / camera.viewport.height;
     const lastEdge = new Map<number, number>();
     const segments = new Map<number, Set<string>>(),
       colors = new Set<number>();
@@ -378,15 +356,13 @@ test("confirmed shield, head, Evo, rescue and ordnance plays survive corrections
   try {
     const { app } = game;
     const { Outcome, Detonation } = await import("./events");
-    const { damage, spawnProtection } = await import("./evo");
+    const { damage } = await import("./evo");
     const { Tables } = await import("@takten/tables");
     const { Inventory, Shield } = await import("./items");
     const ctx = { world, tables: app.get(Tables) };
     const owner = actors[0]!,
       victim = actors[1]!;
     phase({ phase: "walking" });
-    spawnProtection(ctx, owner);
-    spawnProtection(ctx, victim);
     world.setField(world.getField(owner, Inventory, "evo"), Shield, "progress", 149);
     const at = world.get(owner, Transform3D);
     const identity = { actor: 1, life: 1, match: 7, generation: 1, sequence: 5 };
@@ -505,7 +481,7 @@ test("ADS, walking reload and healing keep both crouched rigs moving and their g
   }
 }, 30000);
 
-test("F10 preserves seven movement batches, contact receipts and live combat plays until a real seek", async () => {
+test("F10 preserves movement and ring batches, contact receipts and live combat plays until a real seek", async () => {
   const { game, world, lines, phase } = await deploy();
   try {
     const { app } = game;
@@ -522,7 +498,7 @@ test("F10 preserves seven movement batches, contact receipts and live combat pla
       Object.assign(e, { kind: "knock", target: 2, targetLife: 1, sequence: 7 }),
     );
     game.frame();
-    expect(bindings()).toHaveLength(7);
+    expect(bindings()).toHaveLength(8);
     expect(lines("landing-dust").count).toBe(13);
     expect(app.get(Render).effectUsage.drawables).toBe(1);
     app.setExecutionPhase("stepping_once");
@@ -532,13 +508,13 @@ test("F10 preserves seven movement batches, contact receipts and live combat pla
     app.setExecutionPhase("playing");
     landing();
     game.frame();
-    expect(bindings()).toHaveLength(7);
+    expect(bindings()).toHaveLength(8);
     expect(lines("brake-flare").count).toBe(192);
     expect(lines("landing-dust").count).toBe(13);
     expect(app.get(Render).effectUsage.drawables).toBe(1);
     app.notifyTimelineSeek(-2);
     game.frame();
-    expect(bindings()).toHaveLength(7);
+    expect(bindings()).toHaveLength(8);
     expect(lines("landing-dust").count).toBe(0);
     expect(app.get(Render).effectUsage.drawables).toBe(0);
   } finally {
@@ -550,7 +526,7 @@ test("lethal trades show gold and cracked shields only for the exposed victim's 
   const { game, world, actors, phase } = await deploy();
   try {
     const { app } = game;
-    const { damage, spawnProtection } = await import("./evo");
+    const { damage } = await import("./evo");
     const { Tables } = await import("@takten/tables");
     const ctx = { world, tables: app.get(Tables) };
     const owner = actors[0]!,
@@ -561,8 +537,8 @@ test("lethal trades show gold and cracked shields only for the exposed victim's 
     addTransform3D(world, wall, { x: -0.75, y: 1, z: 22 });
     world.add(wall, RigidBody3D, { type: "fixed" });
     world.add(wall, Collider3D, { hx: 0.05, hy: 1, hz: 0.6 });
-    app.get(Physics3D).teleport(covered, { x: -1.5, y: 0.834, z: 22 }, "clear");
-    app.get(Physics3D).teleport(replaced, { x: 0, y: 0.834, z: 20 }, "clear");
+    world.set(covered, Transform3D, { x: -1.5, y: 0.834, z: 22 });
+    world.set(replaced, Transform3D, { x: 0, y: 0.834, z: 20 });
     phase({ phase: "walking" });
     const hit = {
       actor: 1,
@@ -575,7 +551,6 @@ test("lethal trades show gold and cracked shields only for the exposed victim's 
       zone: "head" as const,
     };
     for (const [sequence, id] of [exposed, covered, replaced].entries()) {
-      spawnProtection(ctx, id);
       expect(damage(ctx, id, { ...hit, sequence }, 150)).toMatchObject({
         health: 100,
         shieldBroken: true,

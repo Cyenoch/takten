@@ -1,5 +1,4 @@
-import { audio, type surfaces, weapons } from "@project/tables";
-import type { AssetsApi } from "@takten/assets";
+import type { surfaces, weapons } from "@project/tables";
 import type {
   AcousticProfile,
   AudioMixerApi,
@@ -8,15 +7,13 @@ import type {
   SoundLayer,
 } from "@takten/audio";
 import { AudioPortal3D, AudioZone3D } from "@takten/audio/spatial3d";
-import type { App } from "@takten/core";
 import type { EntityId, World } from "@takten/ecs";
 import { detCos, detHypot, detSin, type Vec3 } from "@takten/math";
 import { CharacterController3D, Collider3D, type Physics3DApi } from "@takten/physics3d";
-import { Tables } from "@takten/tables";
 import { addTransform3D } from "@takten/transform";
 import { coverLayer } from "../hits";
 import { mix } from "../mix";
-import { AcousticFloor } from "../state";
+import { Motion } from "./control";
 import { Member } from "./match";
 
 export type AcousticSurface = "snow" | "ice" | "wood" | "metal" | "stone";
@@ -368,28 +365,14 @@ export function soundBank(ids: readonly string[]) {
   };
 }
 
-export const relayGuns = { rifle: "carbine", scatter: "breacher", marksman: "marksman" } as const;
-
-export function reloadSounds(app: App, assets: AssetsApi) {
-  const tables = app.get(Tables);
-  const takes = (id: (typeof relayGuns)[keyof typeof relayGuns]) => {
-    const gun = tables.get(weapons, id);
-    return tables.get(audio, gun.reloadCue).files.map((file) => assets.byPath("sound", file));
-  };
-  return {
-    rifle: takes(relayGuns.rifle),
-    scatter: takes(relayGuns.scatter),
-    marksman: takes(relayGuns.marksman),
-  };
-}
-
-/**
- * Resolves full 5-material surface acoustics from Rapier 3D `CharacterController3D.groundSurface`,
- * falling back to `Collider3D.surface` on `support`, then `AcousticFloor` for legacy Relay entities.
- */
-export function surfaceAt(world: World, support: EntityId, actor?: EntityId): SurfaceAcousticInfo {
-  let tag = 0;
-  if (actor && world.isAlive(actor) && world.has(actor, CharacterController3D)) {
+export function surfaceAt(
+  world: World,
+  support: EntityId,
+  actor?: EntityId,
+  fallback?: SlideSurfaceId,
+  tag = 0,
+): SurfaceAcousticInfo {
+  if (!tag && actor && world.isAlive(actor) && world.has(actor, CharacterController3D)) {
     tag = world.getField(actor, CharacterController3D, "groundSurface");
   }
   if (!tag && support && world.isAlive(support) && world.has(support, Collider3D)) {
@@ -399,36 +382,16 @@ export function surfaceAt(world: World, support: EntityId, actor?: EntityId): Su
     const decoded = surfaceFromMaterialTag(tag);
     if (decoded.tagged) {
       const profile = SURFACE_PROFILES[decoded.material];
-      const floorIndoor =
-        !!support &&
-        world.isAlive(support) &&
-        world.has(support, AcousticFloor) &&
-        world.getField(support, AcousticFloor, "indoor");
-      return {
-        material: decoded.material,
-        indoor: decoded.indoor || floorIndoor,
-        step: profile.step,
-        surface: profile.surface,
-        pitch: profile.pitch,
-        gain: profile.gain,
-        tag,
-      };
+      return { ...profile, material: decoded.material, indoor: decoded.indoor, tag };
     }
   }
-  const tagged = !!support && world.isAlive(support) && world.has(support, AcousticFloor);
-  const material: AcousticSurface = tagged
-    ? world.getField(support, AcousticFloor, "material")
-    : "snow";
-  const profile = SURFACE_PROFILES[material];
-  return {
-    material,
-    indoor: tagged && world.getField(support, AcousticFloor, "indoor"),
-    step: profile.step,
-    surface: profile.surface,
-    pitch: profile.pitch,
-    gain: profile.gain,
-    tag: 0,
-  };
+  const surface =
+    fallback ??
+    (actor && world.isAlive(actor) && world.has(actor, Motion)
+      ? world.getField(actor, Motion, "surface")
+      : "snow");
+  const material = surface === "hard" ? "metal" : surface;
+  return { ...SURFACE_PROFILES[material], material, indoor: false, tag: 0 };
 }
 
 export function floorAt(world: World, support: EntityId) {
@@ -549,7 +512,7 @@ export function roomMix(mixer: AudioMixerApi, tail: number) {
     },
     reflect(at: Vec3, volume: number, maxDistance: number) {
       if (state !== "baked") return;
-      mixer.playAt3D(tail, at, {
+      return mixer.playAt3D(tail, at, {
         bus: mix.room,
         volume: volume * 0.22,
         priority: -2,

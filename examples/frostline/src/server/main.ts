@@ -1,11 +1,7 @@
-import { documents, names } from "@project/documents";
 import { migrations } from "@project/migrations.gen";
 import { roomManifest } from "@project/rooms";
 import { Closed, Unavailable } from "@takten/api-client/rooms";
-import { buildApp } from "@takten/core";
 import { configureLogging } from "@takten/log";
-import { hostWorld, type WorldHostOptions } from "@takten/net";
-import { enterScene, provideScenes } from "@takten/scene/runtime";
 import {
   createBundledServer,
   createRoomManager,
@@ -24,48 +20,11 @@ import { composeMigrations, DbPoolHealth, runMigrations } from "@takten/server/d
 import { bunSqlClientLayer } from "@takten/server/db/bun";
 import { Clock, Config, ConfigProvider, Effect, Redacted } from "effect";
 import { SqlClient } from "effect/sql";
-import { host, remotePlayers, world as network } from "../online";
-import { relay } from "../state";
 import { Member, Life } from "../royale/match";
-import { bindPlayers } from "./players";
-import { relayProjection } from "./projection";
-import { headlessPlatform } from "@takten/platform/headless";
 import { valleyRooms } from "./valley";
 import { network as valleyNetwork } from "../royale/network";
 import { admission } from "./admission";
-import { relayRooms, warmRelay } from "./rooms";
-
-/** Headless projection for an authenticated room transport. The room owner drives the fixed steps. */
-export const openRoom = Effect.fn("Frostline.openRoom")(function* (
-  seed: number,
-  options: WorldHostOptions,
-) {
-  const builder = host(seed);
-  const app = yield* buildApp(builder).pipe(Effect.provide(headlessPlatform(yield* warmRelay())));
-  const session = hostWorld(app, { ...options, maxPlayers: remotePlayers + 1, maxSpectators: 0 });
-  provideScenes(app, Object.values(documents), { names, resolveAsset: () => 0 });
-  enterScene(app, relay);
-  bindPlayers(app, session);
-  return { app, session, fingerprint: network.fingerprint };
-});
-
-const verify = Effect.gen(function* () {
-  const trace = Promise.withResolvers<ReturnType<typeof relayProjection>>();
-  const options = yield* relayRooms(Redacted.make(crypto.randomUUID()), (app) => {
-    if (app.stepIndex === 3) trace.resolve(relayProjection(app));
-  });
-  const rooms = yield* createRoomManager(options);
-  const room = yield* rooms.createRoom({ roomId: "relay", ownerId: "server", seed: 42 });
-  yield* rooms.startRoom(room.roomId, "server");
-  const projection = yield* Effect.raceFirst(
-    Effect.promise(() => trace.promise),
-    room.closed.pipe(Effect.flatMap((state) => Effect.fail(new Error(state.closeReason)))),
-  );
-  yield* rooms.drain();
-  process.stdout.write(JSON.stringify(projection) + "\n");
-});
-
-const pairedProgram = Effect.gen(function* () {
+const developmentProgram = Effect.gen(function* () {
   const ticketSecret = yield* Config.Redacted("TICKET_SECRET");
   const queue = admission(
     process.env.TAKTEN_ROOM_PEERS === "2",
@@ -75,23 +34,23 @@ const pairedProgram = Effect.gen(function* () {
   const options = yield* valleyRooms(ticketSecret, queue.ready, queue.parties);
   const rooms = yield* createRoomManager({ ...options, idleTimeoutMs: Infinity });
   const room = yield* rooms.createRoom({
-    roomId: "relay",
+    roomId: "valley",
     ownerId: "server",
     start: "ready",
     minimumPlayers: queue.minimumPlayers,
     allocation: queue.allocation,
   });
-  let wsUrl: () => string;
-  const { apiLayer, start } = queue.bind(rooms, room, () => wsUrl());
+  const { apiLayer, start } = queue.bind(rooms, room, () => server.wsUrl(room.roomId));
   const server = yield* createBundledServer({
     pairedDevelopment: true,
+    // Opt into the dev-origin handshake. server.wsUrl reads the accepted proxy origin.
+    onDevelopmentOrigin() {},
     apiLayer,
     rooms,
     hostname: yield* Config.String("HOST").pipe(Config.withDefault("127.0.0.1")),
     port: yield* Config.Int("PORT").pipe(Config.withDefault(0)),
     installSignalHandlers: true,
   });
-  wsUrl = () => server.wsUrl(room.roomId);
   process.send?.({ type: "takten:server-ready", url: server.url });
   yield* Effect.raceFirst(start, room.closed);
   yield* room.closed;
@@ -212,11 +171,11 @@ const program = Effect.gen(function* () {
 
 if (import.meta.main) {
   configureLogging({ level: "info" });
-  const entry = process.argv.includes("--verify")
-    ? verify
-    : process.env.TAKTEN_ROOM_PEERS || process.env.TAKTEN_DEV === "1"
-      ? pairedProgram
-      : program;
+  const entry = Effect.gen(function* () {
+    if (process.env.TAKTEN_ROOM_PEERS || process.env.TAKTEN_DEV === "1")
+      return yield* developmentProgram;
+    return yield* program;
+  });
   await Effect.runPromise(
     Effect.scoped(entry).pipe(
       Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ preserveEmptyStrings: true }))),

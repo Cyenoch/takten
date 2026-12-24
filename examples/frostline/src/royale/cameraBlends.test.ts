@@ -127,7 +127,13 @@ test("all 12 Royale views frame within design tolerances and keep an orthographi
 
   // Carrier frames the full 512 m terrain bounds across aspect ratios.
   for (const aspect of [4 / 3, 16 / 9, 21 / 9]) {
-    const carrier = rig.snap("carrier", defaultInput({ aspect, clearance: 200 }));
+    const carrier = rig.snap("carrier", defaultInput({ aspect, clearance: 200, targetY: 100 }));
+    for (const z of [-256, 256])
+      for (const y of [0, 200]) {
+        const corner = projectOrthoPixel(carrier, 0, y, z);
+        expect(corner.y).toBeGreaterThanOrEqual(-0.001);
+        expect(corner.y).toBeLessThanOrEqual(VIEWPORT_HEIGHT + 0.001);
+      }
     expect(carrier.height * aspect).toBeGreaterThanOrEqual(VALLEY_SPAN - 1e-6);
     expect(carrier.height).toBeCloseTo(carrierFrameHeight(aspect), 6);
     expect(carrier.range.shadowStrength).toBe(0);
@@ -297,6 +303,8 @@ test("dive clearance drives framing continuously and brake damps bank smoothly t
   const rig = createRoyaleCameraRig("dive");
   const highSnap = rig.snap("dive", defaultInput({ clearance: 200, bank: 0.9, velocityZ: -26 }));
   const high = { ...highSnap, range: { ...highSnap.range } };
+  const ground = projectOrthoPixel(high, 0, -200, 0);
+  expect(ground.y).toBeLessThan(VIEWPORT_HEIGHT);
   const midSnap = rig.snap("dive", defaultInput({ clearance: 100, bank: 0.9, velocityZ: -26 }));
   const mid = { ...midSnap, range: { ...midSnap.range } };
   const lowSnap = rig.snap("dive", defaultInput({ clearance: 24, bank: 0.9, velocityZ: -26 }));
@@ -507,7 +515,8 @@ test("applyToCamera publishes real rendered View3D pose (including bank roll and
   const diveView = renderedView(app, { world, camera: cam });
   expect(diveView?.kind).toBe("3d");
   if (diveView?.kind !== "3d") throw new Error("expected 3d dive view");
-  expect(Math.abs(diveView.pose.m10)).toBeGreaterThan(0.04);
+  // The vertical component contracts with pitch. Recover roll from the right/up pair.
+  expect(Math.abs(diveView.pose.m10 / diveView.pose.m11)).toBeGreaterThan(0.075);
   expect(diveView.pose.m00).toBeCloseTo(rig.sample.right.x, 4);
   expect(diveView.pose.m10).toBeCloseTo(rig.sample.right.y, 4);
   expect(diveView.pose.m20).toBeCloseTo(rig.sample.right.z, 4);

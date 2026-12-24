@@ -4,7 +4,8 @@ import { inspectSnapshot, SnapshotRing, SnapshotBuffer } from "@takten/ecs";
 import { PhysicsTransition3D } from "@takten/physics3d";
 import { Transform3D, transformStats3D } from "@takten/transform";
 import { summarizeWindow, SPATIAL_RECIPE } from "../../../packages/features/debug/src/benchmark";
-import { Shot, Soldier } from "../src/state";
+import { Outcome } from "../src/royale/events";
+import { Member } from "../src/royale/match";
 
 const { seed, steps, checkpoints, rounds } = SPATIAL_RECIPE;
 const now = () => performance.now();
@@ -15,16 +16,16 @@ async function measure(target?: BuildTarget) {
   try {
     const { app } = game;
     const { world } = app;
-    const history = new SnapshotRing(world, 60, { storage: "pages", maxBytes: 48 * 1024 ** 2 });
+    const history = new SnapshotRing(world, 60, { storage: "pages", maxBytes: 64 * 1024 ** 2 });
     const full = new SnapshotBuffer();
     let largest = 0;
     const events: unknown[] = [];
     const movement: number[] = [];
-    app.onStepEvent(Shot, (event) => events.push([app.stepIndex, Shot.name, { ...event }]));
+    app.onStepEvent(Outcome, (event) => events.push([app.stepIndex, Outcome.name, { ...event }]));
     app.onStepEvent(PhysicsTransition3D, (event) =>
       events.push([app.stepIndex, PhysicsTransition3D.name, { ...event }]),
     );
-    const soldiers = world.query(Soldier, Transform3D);
+    const operators = world.query(Member, Transform3D);
     const systems = app.systems.filter((s) => s.name.startsWith("transform3D."));
     const propagate = app.systems.find((s) => s.name === "transform3D.propagate")!;
     const physics = app.systems.find((s) => s.name === "physics3d.step")!;
@@ -47,7 +48,7 @@ async function measure(target?: BuildTarget) {
     for (let step = 0; step < steps; step++) {
       game.step();
       transform.push(systems.reduce((sum, s) => sum + s.lastMs, 0));
-      soldiers.each((id, _, pose) => movement.push(id, pose.x, pose.y, pose.z));
+      operators.each((id, _, pose) => movement.push(id, pose.x, pose.y, pose.z));
       const start = now();
       const entry = history.capture(world);
       paged.push(now() - start);
@@ -72,10 +73,10 @@ async function measure(target?: BuildTarget) {
       !frames.length ||
       app.stepIndex !== steps ||
       movement.length !== steps * 32 * 4 ||
-      evidence.movement !== "f9a25885f2019222" ||
-      evidence.eventDigest !== "f4443350db8dafa6"
+      evidence.movement !== "d9aa308690a350bc" ||
+      evidence.eventDigest !== "21b494039da752eb"
     )
-      throw new Error(JSON.stringify(evidence));
+      throw new Error(JSON.stringify({ evidence, stats }));
     if (target) return evidence;
 
     for (let cycle = 0; cycle < checkpoints; cycle++) {

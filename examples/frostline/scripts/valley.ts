@@ -3,7 +3,7 @@ import { createTestGame } from "@takten/build/testing";
 import { bakeDocumentMaps3D } from "@takten/build/navigation3d";
 import { loadDocuments } from "@takten/scene";
 import { Tables } from "@takten/tables";
-import { registry } from "../src/authoring";
+import { navigation3D, registry } from "../src/authoring";
 import { detAtan2, detCos, detHypot, detSin } from "@takten/math";
 
 const root = import.meta.dir + "/../";
@@ -225,23 +225,5 @@ for (const round of [2, 4])
   };
 await save(valleyScene, { entities });
 const { documents } = await loadDocuments({ readText }, registry, [valleyScene]);
-const { valley } = bakeDocumentMaps3D(
-  [
-    {
-      name: "valley",
-      scene: valleyScene,
-      profile: {
-        radius: 0.47,
-        height: 1.64,
-        climb: 0.32,
-        slope: 35,
-        cellSize: 0.52,
-        cellHeight: 0.16,
-      },
-    },
-  ],
-  documents,
-  registry,
-);
-await Bun.write(root + "assets/valley.nav.txt", JSON.stringify(valley));
+const { valley } = bakeDocumentMaps3D(navigation3D, documents, registry);
 process.stdout.write(valley!.digest + "\n");

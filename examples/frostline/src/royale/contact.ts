@@ -1,5 +1,17 @@
 import { ROLLBACK_WINDOW, type App } from "@takten/core";
-import { defineEvent } from "@takten/ecs";
+import type { SurfacesRow } from "@project/tables";
+import { defineEvent, NULL_ENTITY } from "@takten/ecs";
+export const Footstep = defineEvent("RoyaleFootstep", () => ({
+  actor: NULL_ENTITY,
+  support: NULL_ENTITY,
+  surface: undefined as SurfacesRow["id"] | undefined,
+  tag: 0,
+  x: 0,
+  y: 0,
+  z: 0,
+  weight: 1,
+}));
+
 /** Committed physical contacts retain their positions even across a multi-step frame. */
 export const Touchdown = defineEvent("RoyaleTouchdown", () => ({
   actor: 0,

@@ -7,6 +7,7 @@ import type { SceneContext } from "@takten/scene/runtime";
 import { Tables } from "@takten/tables";
 import { Box, Column, Row, Show, Text, UiApi, poll, signal } from "@takten/ui";
 import { Button } from "@takten/ui-kit";
+import type { RoyaleCameraRig } from "./cameraBlends";
 import { controls } from "../input";
 import { Aim, Intent, OperatorView, Motion, buttons } from "./control";
 import { Inventory, Shield, Weapon } from "./items";
@@ -24,17 +25,13 @@ import {
 } from "./ui";
 
 export function guardTab(platform: PlatformApi, context: SceneContext) {
-  if (platform.name !== "web" || typeof window === "undefined") return () => {};
-  const confirm = (event: BeforeUnloadEvent) => {
-    event.preventDefault();
-    event.returnValue = true;
-  };
-  let installed = false;
+  let release: (() => void) | undefined;
   const guard = (active: boolean) => {
-    if (active === installed) return;
-    installed = active;
-    if (active) window.addEventListener("beforeunload", confirm);
-    else window.removeEventListener("beforeunload", confirm);
+    if (active) release ??= platform.lifecycle.preventUnload();
+    else if (release) {
+      release();
+      release = undefined;
+    }
   };
   context.onCleanup(() => guard(false));
   return guard;
@@ -47,7 +44,8 @@ export function playerHud(
   actor: EntityId,
   cues: RoyaleCueHooks,
   clock: () => number,
-  leave?: () => void,
+  leave: ((replay: boolean) => void) | undefined,
+  acknowledge: RoyaleCameraRig["triggerAction"],
 ) {
   const { world } = app,
     tables = app.get(Tables),
@@ -72,13 +70,15 @@ export function playerHud(
       live.activeDevice()?.kind === "touch" ||
       (!live.activeDevice() && platform.input.getCapabilities?.().hasTouch === true),
     pad: () => live.activeDevice()?.kind === "gamepad",
-    reduced: () => false,
   };
   const { label } = prompts;
   let pending: Partial<Order> = {};
   const toggle = signal(false);
   const paused = () => panels.panel() === "pause";
   const submit = (order: Partial<Order>) => {
+    if (order.menu === "again") acknowledge("replay");
+    if (order.request === "draw" || order.request === "swap") acknowledge("swap");
+    if (order.request === "fit" || order.request === "remove") acknowledge("attachment");
     pending = { ...pending, ...order };
   };
   const menu = () => world.getField(match, Match, "phase") === "selecting";
@@ -169,8 +169,12 @@ export function playerHud(
                 cancelHeal: () => submit({ request: "inspect" }),
                 setAdsMode: (mode) => toggle.set(mode === "toggle"),
                 setAdsZoom: (zoom) => submit({ zoom }),
-                playAgain: leave ?? (() => submit({ menu: "again" })),
-                returnToLobby: leave ?? (() => submit({ menu: "lobby" })),
+                playAgain: () => {
+                  if (!leave) return submit({ menu: "again" });
+                  acknowledge("replay");
+                  leave(true);
+                },
+                returnToLobby: () => (leave ? leave(false) : submit({ menu: "lobby" })),
               },
             });
             const status = poll(() => {
@@ -212,7 +216,7 @@ export function playerHud(
                     jump: label("Jump", "跳跃"),
                     crouch: label("Slide", "滑铲"),
                     ads: label("ADS", "开镜"),
-                    shoot: label("Fire", "射击"),
+                    fire: label("Fire", "射击"),
                     detach: label("Split", "脱离"),
                   };
                   return [
@@ -279,7 +283,17 @@ export function playerHud(
                 () => panels.panel() === "play" && !!status(),
                 () =>
                   Column(
-                    { position: "absolute", bottom: 18, left: "35%", gap: 4, align: "center" },
+                    {
+                      position: "absolute",
+                      bottom: 18,
+                      left: "35%",
+                      width: "30%",
+                      gap: 4,
+                      align: "center",
+                      paddingY: 6,
+                      radius: 10,
+                      background: "#05172cc9",
+                    },
                     [
                       Text(status, { fontSize: 18, fontWeight: "bold" }),
                       Show(
@@ -288,8 +302,8 @@ export function playerHud(
                           Text(
                             () =>
                               label(
-                                "C · Slide    B · Pack    T · ADS ",
-                                "C · 滑铲    B · 背包    T · 开镜 ",
+                                "C · Slide    Tab · Pack    T · ADS ",
+                                "C · 滑铲    Tab · 背包    T · 开镜 ",
                               ) + (toggle() ? label("Toggle", "切换") : label("Hold", "按住")),
                             { fontSize: 13 },
                           ),
@@ -313,20 +327,25 @@ export function playerHud(
     const held =
       triggers |
       (Number(input.pressed("grenade")) * buttons.throw) |
-      (Number(input.pressed("shoot")) * buttons.fire) |
+      (Number(input.pressed("fire")) * buttons.fire) |
       (Number(input.pressed("ads")) * buttons.ads);
     if (!active && panels.panel.peek() === "pause") panels.close();
     if (active && input.justPressed("pause")) {
       if (panels.ownership.peek() === "play") panels.open("pause");
-      else panels.close();
+      else {
+        panels.close();
+        acknowledge("cancel");
+      }
     }
     const inactive = panels.panel.peek() === "pause" || platform.lifecycle.hidden;
     if (active && !inactive && panels.ownership.peek() === "play") {
       if (input.justPressed("bag"))
         panels.open(world.getField(actor, Life, "phase") === "eliminated" ? "recap" : "inventory");
       else if (input.justPressed("map")) panels.open("map");
-      else if (input.justPressed("wheel")) panels.open("healWheel");
-      else if (input.justPressed("quickHeal")) {
+      else if (input.justPressed("wheel")) {
+        acknowledge("wheel");
+        panels.open("healWheel");
+      } else if (input.justPressed("quickHeal")) {
         const choice = chooseQuickHeal(world, tables, actor);
         if (choice) submit({ request: "use", from: choice.slot });
       }

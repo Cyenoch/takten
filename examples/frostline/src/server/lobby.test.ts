@@ -1,6 +1,6 @@
-import { world, client } from "../online";
+import { network as world, client } from "../royale/network";
 import { admission } from "./admission";
-import { relayRooms } from "./rooms";
+import { valleyRooms } from "./valley";
 import { createInMemoryRoomTransport } from "@takten/server/testing";
 import { MemoryNetwork, joinWorld } from "@takten/net";
 import { buildApp } from "@takten/core";
@@ -91,10 +91,9 @@ const setupLobby = Effect.fnUntraced(function* (gate?: {
   resume: Latch.Latch;
 }) {
   yield* TestClock.setTime(1000);
-  const queue = admission(false, yield* Clock.Clock);
-  const options = yield* relayRooms(
+  const queue = admission(false, yield* Clock.Clock, world.fingerprint);
+  const options = yield* valleyRooms(
     Redacted.make(crypto.randomUUID()),
-    undefined,
     queue.ready,
     queue.parties,
   );
@@ -102,7 +101,7 @@ const setupLobby = Effect.fnUntraced(function* (gate?: {
   const rooms = yield* createRoomManager({ ...options, transportFactory: () => transport });
   const room = yield* rooms.createRoom({
     ownerId: "server",
-    roomId: "relay",
+    roomId: "valley",
     start: "ready",
     minimumPlayers: 1,
     allocation: queue.allocation,

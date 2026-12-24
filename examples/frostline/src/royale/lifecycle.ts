@@ -27,6 +27,7 @@ export type Impact = Pick<
   | "zone"
 > & {
   /** Gun rays belong to the historical pose segment, even within a single volley. */
+  disclosed?: boolean;
   victimSegment: number;
   amount: number;
   dirX: number;
@@ -183,6 +184,7 @@ export function createLifecycle(app: App, world: World, match: EntityId, terrain
         victimLife: life.life,
         health,
         shield: down ? 0 : absorbed,
+        disclosed: hit.disclosed ?? true,
         shieldBroken,
         levels,
         knockdown: down ? absorbed : 0,

@@ -8,7 +8,7 @@ import { editorDebugPlugin } from "../src/client/play/debug";
 
 /** What the editor's per-frame debug recording costs a frame of frostline, against the same game without it. */
 const FROSTLINE = resolve(import.meta.dir, "../../../../examples/frostline");
-const SCENE = "scenes/relay.scene";
+const SCENE = "scenes/valley.scene";
 
 const configure: NonNullable<TestGameOptions["configure"]> = (options, start) =>
   Effect.gen(function* () {

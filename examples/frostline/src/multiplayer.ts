@@ -10,6 +10,7 @@ import {
 } from "@takten/api-client/rooms";
 import { buildApp, startLoop, type App } from "@takten/core";
 import { joinWorld, type Transport, type WorldClient } from "@takten/net";
+import { markSceneOwned } from "@takten/scene/runtime";
 import { Platform } from "@takten/platform";
 import { Clock, Deferred, Effect } from "effect";
 import { client, network as world, type ValleyClient } from "./royale/network";
@@ -70,6 +71,7 @@ export const join = Effect.fn("Valley.join")(function* (
             clock: platform.clock,
             transport: socket,
             ...admission,
+            onSpawn: running ? (id) => markSceneOwned(app.world, id) : undefined,
           });
           room = { session, view: world.bindClient(session) };
           room.session.onClose(() => Deferred.doneUnsafe(departed, Effect.void));

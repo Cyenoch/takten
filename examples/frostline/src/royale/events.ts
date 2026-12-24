@@ -37,6 +37,8 @@ export const Outcome = defineEvent("RoyaleOutcome", () => ({
   generation: 0,
   sequence: 0,
   step: 0,
+  weapon: "none" as "none" | (typeof weapons.ids)[number],
+  empty: false,
   kind: "shot" as
     | "shot"
     | "throw"
@@ -66,6 +68,7 @@ export const Damage = defineEvent("RoyaleDamage", () => ({
   zone: "none" as (typeof zones)[number],
   health: 0,
   shield: 0,
+  disclosed: true,
   shieldBroken: false,
   levels: [] as (typeof evo.ids)[number][],
   knockdown: 0,

@@ -317,9 +317,9 @@ For a second replay, supply `compare.reference` with up to 100 ordered samples. 
 Run these commands from the repository root. The last command can run again after editing the game. It tests a specific entity field against the captured input, allowing earlier intentional changes.
 
 ```sh
-bun packages/tools/cli/src/main.ts run examples/frostline --steps 40 --record relay.replay
-bun packages/tools/cli/src/main.ts replay-inspect relay.replay examples/frostline --query '{"op":"verify","mode":"exact"}' --json
-bun packages/tools/cli/src/main.ts replay-inspect relay.replay examples/frostline --query '{"op":"verify","mode":"candidate","assertion":{"step":40,"entity":"player","field":"Soldier.slot","equals":0}}' --json
+bun packages/tools/cli/src/main.ts run examples/frostline --steps 40 --record valley.replay
+bun packages/tools/cli/src/main.ts replay-inspect valley.replay examples/frostline --query '{"op":"verify","mode":"exact"}' --json
+bun packages/tools/cli/src/main.ts replay-inspect valley.replay examples/frostline --query '{"op":"verify","mode":"candidate","assertion":{"step":40,"entity":"match","field":"Transform3D.x","equals":0}}' --json
 ```
 
 Exact verification requires a matching build and stops at the original fault. Candidate verification uses a fresh launch with compatible input and layout, requires an assertion at or beyond the recorded fault, and reports the original outcome separately from the candidate. A false or unevaluated assertion, missing baseline evidence, incompatible setup or insufficient input returns `passed: false` and a nonzero CLI exit. A fault report ending at 37 needs additional captured inputs for an assertion at 40.
@@ -622,7 +622,7 @@ The same command verifies exported Editor attempts and binary problem reports. T
 ```sh
 takten run examples/frostline --steps 71 --record run.replay
 takten replay run.replay examples/frostline --json
-takten run examples/frostline --scene scenes/relay.scene --steps 71 --record direct.replay
+takten run examples/frostline --scene scenes/valley.scene --steps 71 --record direct.replay
 takten replay direct.replay examples/frostline --source disk
 takten replay edited.takten-repro examples/frostline --json
 ```
@@ -840,7 +840,7 @@ Projects inside this repository's workspace (`samples/`) also need a `package.js
 From a project directory (or replacing `examples/frostline` with your project path), inspect a field's override chain and preview a shared prefab edit:
 
 ```fish
-echo '{"file":"scenes/relay.scene","entity":"player","component":"Soldier","field":"slot"}' | bun run takten explain - examples/frostline --json
+echo '{"file":"scenes/valley.scene","entity":"match","component":"Transform3D","field":"x"}' | bun run takten explain - examples/frostline --json
 echo '{"commands":[{"name":"component.set","input":{"file":"prefabs/lamp.prefab","entity":"lamp","component":"PointLight2D","fields":{"range":560}}}],"limit":2}' | takten impact - ./my-game --json
 ```
 

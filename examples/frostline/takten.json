@@ -22,10 +22,7 @@
   "startScene": "scenes/valley.scene",
   "tables": "src/tables.ts",
   "subpackages": {
-    "valley": {
-      "assets": ["*.jpg", "*.png", "valley.nav.txt"],
-      "scenes": ["scenes/relay.scene"]
-    },
+    "valley": ["*.png"],
     "models": ["*.voxel", "*.clip.json", "*.machine.json", "*.vfx.json", "fx/**"],
     "audio": ["*.wav"]
   },
@@ -53,7 +50,6 @@
       "use": "@takten/build/subpackages",
       "config": {
         "entries": {
-          "models": "src/stage.ts",
           "multiplayer": "src/multiplayer.ts"
         },
         "wasm": {

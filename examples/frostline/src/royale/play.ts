@@ -29,6 +29,7 @@ import { weaponStats } from "./attachments";
 import { boardCarrier, carrierMap, carrierStep, seatPosition } from "./carrier";
 import { occupancy, stationCover, terrain } from "./compound";
 import { Action, Aim, buttons, Intent, Motion, OperatorView } from "./control";
+import { Footstep } from "./contact";
 import { Outcome } from "./events";
 import { finishHeal, spawnProtection, startHeal } from "./evo";
 import { HitFeedback, resolveFirefights, type AcceptedShot } from "./firefight";
@@ -182,6 +183,7 @@ function bindMatch(app: App, match: EntityId) {
   const targets = bindHitboxes(app);
   const projectiles = ordnanceSystem({ ...ctx, match: game.id });
   const shots: AcceptedShot[] = [];
+  const lake = map.districts.find((site) => site.id === "ice-lake")!;
   const cover = stationCover(world, map);
   function ground(id: EntityId) {
     const step = world.tick + 1;
@@ -323,9 +325,10 @@ function bindMatch(app: App, match: EntityId) {
     const surface =
       place.index >= 0
         ? "hard"
-        : Math.abs(at.x + 104) < 22 && Math.abs(at.z - 32) < 22
+        : Math.abs(at.x - lake.x) < 22 && Math.abs(at.z - lake.z) < 22
           ? "ice"
           : "snow";
+    const stride = world.getField(id, Motion, "stride");
     const result = driveOperator(
       world,
       id,
@@ -351,7 +354,37 @@ function bindMatch(app: App, match: EntityId) {
         },
       },
     );
+    const nextStride = world.getField(id, Motion, "stride");
+    if (result && Math.floor(nextStride * 2) !== Math.floor(stride * 2)) {
+      world.events.emit(Footstep, (e) =>
+        Object.assign(e, {
+          actor: id,
+          surface,
+          tag: world.getField(id, CharacterController3D, "groundSurface"),
+          support: world.getField(id, CharacterMotor3D, "support"),
+          x: at.x,
+          y: feet.y,
+          z: at.z,
+          weight: Math.min(1, world.getField(id, Motion, "tangentSpeed") / body.pace),
+        }),
+      );
+    }
     if (!gun || !stats || !sight) return;
+    if (action.kind === "reloading" && action.start === step) {
+      world.events.emit(Outcome, (e) =>
+        Object.assign(e, {
+          kind: "reload",
+          match: game.id,
+          actor: member.actor,
+          generation: member.generation,
+          life: health.life,
+          step,
+          sequence,
+          weapon: stats.id,
+          empty: gun.loaded === 0,
+        }),
+      );
+    }
     const decay = Math.max(0, 1 - 1 / stats.recovery);
     gun.recoilX *= decay;
     gun.recoilY *= decay;
@@ -366,6 +399,7 @@ function bindMatch(app: App, match: EntityId) {
       world.events.emit(Outcome, (e) =>
         Object.assign(e, {
           kind: "shot",
+          weapon: stats.id,
           actor: member.actor,
           match: game.id,
           generation: member.generation,

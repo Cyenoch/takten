@@ -11,6 +11,9 @@ import { RoomLoadFailure, type ManagedRoomHandle, type PreparedRoomOptions } fro
 import { Transform3D, transformPlugin } from "@takten/transform";
 import { Effect, type Redacted } from "effect";
 import { Action, Aim, Intent, Motion, OperatorView } from "../royale/control";
+import { HitFeedback } from "../royale/firefight";
+import { Footstep } from "../royale/contact";
+import { Damage, Detonation, Outcome } from "../royale/events";
 import { observer } from "../royale/compound";
 import { valleyField } from "../royale/field";
 import { Inventory, Pickup, Shield, Weapon } from "../royale/items";
@@ -18,6 +21,11 @@ import { Deployment, Source } from "../royale/layout";
 import { entrants, Life, Match, Member, modes, Ring, Squad } from "../royale/match";
 import {
   Body,
+  blastCue,
+  combatCue,
+  hitCue,
+  stepCue,
+  confirmedHit,
   network,
   selfLayout,
   nearbySlots,
@@ -30,7 +38,9 @@ import { roster, type Party } from "../royale/roster";
 import { valleyScene } from "../royale/valley";
 import { spatialSimulation } from "../simulation";
 import { serverTables } from "./catalog";
-import { warmRelay } from "./rooms";
+import { warmServerInputs } from "@takten/server";
+import { rapier3dWasm } from "@takten/physics3d-rapier";
+import { rapier3dIdentity } from "@takten/physics3d-rapier/identity";
 
 const seats = defineRecordedCommand("ValleySeats", { byteLength: entrants * 3 });
 export const replayConfig = {
@@ -157,6 +167,9 @@ function publish(app: App) {
         slot: member.slot,
         squad: member.squad ? world.getField(member.squad, Squad, "id") : 0,
         motion: travel.phase,
+        bank: travel.bank,
+        stride: travel.stride,
+        surface: travel.surface,
         gun: gun ? world.getField(gun, Weapon, "gun") : "none",
       });
     });
@@ -196,6 +209,10 @@ export function selfView(app: App, match: EntityId, player: EntityId) {
     bleedOutAt: life.bleedOutAt,
     motion: travel.phase,
     since: travel.since,
+    bank: travel.bank,
+    surface: travel.surface,
+    stride: travel.stride,
+    landedAt: travel.landedAt,
     action: action.kind,
     start: action.start,
     completeAt: action.completeAt,
@@ -401,6 +418,95 @@ function bind(
       );
     },
   });
+  const unbound = { actorId: 0, controlGen: 0, inputSeq: 0 };
+  function recipients(send: (seat: number, listener: EntityId) => void) {
+    for (const { seat } of room.seats.roster()?.players ?? []) {
+      if (lost.has(seat)) continue;
+      const id = actors[seat - 1]!;
+      if (w.getField(id, Member, "controller") !== "retired") send(seat, observer(w, match, id));
+    }
+  }
+  function audible(listener: EntityId, at: { x: number; y: number; z: number }, range: number) {
+    const ear = w.get(listener, Transform3D);
+    return (ear.x - at.x) ** 2 + (ear.y - at.y) ** 2 + (ear.z - at.z) ** 2 <= range * range;
+  }
+  let anonymousBlast = 0;
+  const detach = [
+    app.onStepEvent(Outcome, (e) => {
+      const { kind } = e;
+      if (
+        kind !== "shot" &&
+        kind !== "reload" &&
+        kind !== "knock" &&
+        kind !== "elimination" &&
+        kind !== "revive" &&
+        kind !== "respawn"
+      )
+        return;
+      const source = host.entity(e.actor);
+      if (!source) return;
+      recipients((seat, listener) => {
+        if (kind === "shot" || kind === "reload") {
+          if (source !== listener && priority(source, seat) === "hidden") return;
+        } else if (kind === "knock" || kind === "elimination") {
+          if (source !== listener) return;
+          const target = host.entity(e.target);
+          if (!target || priority(target, seat) === "hidden") {
+            host.send(combatCue, { ...e, kind, target: 0, targetLife: 0 }, seat, unbound);
+            return;
+          }
+        } else if (w.getField(listener, Member, "squad") !== w.getField(source, Member, "squad"))
+          return;
+        host.send(combatCue, { ...e, kind }, seat, unbound);
+      });
+    }),
+    app.onStepEvent(Footstep, (e) => {
+      const slot = w.getField(e.actor, Member, "slot");
+      recipients((seat, listener) => {
+        if (
+          listener !== e.actor &&
+          (!audible(listener, e, 18) || priority(e.actor, seat) === "hidden")
+        )
+          return;
+        host.send(
+          stepCue,
+          { slot, tag: e.tag, surface: w.getField(e.actor, Motion, "surface"), weight: e.weight },
+          seat,
+          unbound,
+        );
+      });
+    }),
+    app.onStepEvent(Detonation, (e) =>
+      recipients((seat, listener) => {
+        if (!audible(listener, e, 45)) return;
+        const source = host.entity(e.actor);
+        const disclosed = source && priority(source, seat) !== "hidden";
+        host.send(
+          blastCue,
+          disclosed ? e : { ...e, actor: 0, generation: 0, life: 0, sequence: ++anonymousBlast },
+          seat,
+          unbound,
+        );
+      }),
+    ),
+    app.onStepEvent(HitFeedback, (e) =>
+      recipients((seat, listener) => {
+        if (w.getField(listener, Member, "actor") === e.actor)
+          host.send(confirmedHit, { ...e, head: e.cue === "headshot" }, seat, unbound);
+      }),
+    ),
+    app.onStepEvent(Damage, (e) => {
+      const level = e.levels.at(-1) ?? "none";
+      if (!e.actor || (!e.disclosed && level === "none")) return;
+      recipients((seat, listener) => {
+        if (w.getField(listener, Member, "actor") !== e.actor) return;
+        const hit = e.disclosed
+          ? e
+          : { ...e, victim: 0, victimLife: 0, health: 0, shield: 0, shieldBroken: false };
+        host.send(hitCue, { ...hit, head: e.disclosed && e.zone === "head", level }, seat, unbound);
+      });
+    }),
+  ];
   const phases = new Map<number, string>();
   const after = app.onAfterStep(
     () => {
@@ -430,6 +536,7 @@ function bind(
     { committed: true },
   );
   return () => {
+    for (const off of detach) off();
     after();
     remove();
     off();
@@ -462,7 +569,13 @@ export const valleyRooms = Effect.fn("Frostline.valleyRooms")(function* (
   parties?: () => readonly Party[],
   recorder?: Recorder,
 ) {
-  const headless = yield* warmRelay();
+  const headless = yield* warmServerInputs({
+    [rapier3dIdentity.module]: {
+      kind: "wasm",
+      path: rapier3dWasm,
+      sha256: rapier3dIdentity.sha256,
+    },
+  });
   const tablesData = serverTables();
   const options: PreparedRoomOptions = {
     mode: "replication",

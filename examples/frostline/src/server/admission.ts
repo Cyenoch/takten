@@ -4,14 +4,13 @@ import { Clock, Effect, Latch, Schema, Semaphore } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { LobbyCommand, Revision } from "../royale/lobby";
 import { entrants } from "../royale/match";
-import { world } from "../online";
 import { lobby } from "./lobby";
 
 const json = HttpServerResponse.jsonUnsafe;
 const conflict = (reason: string) => json({ reason }, { status: 409 });
 const Claim = Schema.Struct({ requestId: Schema.String });
 
-export function admission(paired: boolean, clock: Clock.Clock, fingerprint = world.fingerprint) {
+export function admission(paired: boolean, clock: Clock.Clock, fingerprint: string) {
   const parties = lobby();
   const allocation = {
     build: import.meta.env.BUILD_ID ?? "dev",
@@ -106,7 +105,7 @@ export function admission(paired: boolean, clock: Clock.Clock, fingerprint = wor
             Effect.catch(() => Effect.succeed(json({ reason: "Invalid build" }, { status: 400 }))),
           ),
         );
-        for (const path of ["lobby", "matches", "rooms/relay/resume"]) {
+        for (const path of ["lobby", "matches", "rooms/" + roomId + "/resume"]) {
           yield* router.add(
             "POST",
             `/api/${path}`,

@@ -8,18 +8,26 @@ import {
   Cutaway3D,
   VisibilityRange3D,
 } from "@takten/graphics3d";
+import { Camera3D, CameraRig3D } from "@takten/camera";
+import { AudioZone3D } from "@takten/audio/spatial3d";
 import { Tables } from "@takten/tables";
 import { UiApi, type InspectedNode } from "@takten/ui";
 import { Effect, Latch, Fiber, Deferred } from "effect";
 import { prepared, PreparationFailure } from "@takten/assets";
 import { Match, Member, Life, Ring, Squad } from "./match";
-import { Motion, Intent, buttons, Aim, OperatorView } from "./control";
+import { Action, Motion, Intent, buttons, Aim, OperatorView } from "./control";
 import { Transform3D } from "@takten/transform";
 
 test("project start enters the valley, launches from the carrier and hands off to a live motor", async () => {
   const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
   try {
     const { world } = game.app;
+    const stage = game.app.presentation;
+    const camera = stage.query(Camera3D, CameraRig3D).first();
+    const height = () => stage.getField(camera, Camera3D, "height");
+    expect(stage.query(AudioZone3D).count()).toBe(10);
+    game.frame();
+    expect(height()).toBe(84);
     const match = world.query(Match).first();
     expect(world.getField(match, Match, "phase")).toBe("selecting");
     game.platform.input.emit({ type: "keydown", code: "Enter" });
@@ -28,12 +36,18 @@ test("project start enters the valley, launches from the carrier and hands off t
     const actors = world.get(match, Match).roster;
     const self = actors[0]!;
     expect(world.getField(self, Member, "controller")).toBe("human");
-    game.step(200);
+    game.frame(49);
+    expect(height()).toBeGreaterThan(512);
+    game.step(150);
     game.platform.input.emit({ type: "keydown", code: "Space" });
     game.platform.input.emit({ type: "keydown", code: "KeyX" });
     game.frame(3);
     expect(world.getField(self, Motion, "phase")).toBe("descending");
-    game.step(600);
+    game.hold("move.right");
+    game.frame(24);
+    expect(Math.abs(stage.getField(camera, Transform3D, "qz"))).toBeGreaterThan(0.01);
+    game.hold("move.right", false);
+    game.step(576);
     game.frame();
     expect(world.getField(match, Ring, "phase")).toBe("waiting");
     expect(world.getField(self, Life, "phase")).toBe("alive");
@@ -108,6 +122,7 @@ test("project start enters the valley, launches from the carrier and hands off t
     pointer(2);
     game.frame(15);
     expect(world.getField(self, Aim, "ads")).toBe(true);
+    expect(height()).toBeCloseTo(20, 4);
     pointer(3);
     game.frame();
     expect(world.getField(gun, Weapon, "loaded")).toBe(23);
@@ -299,12 +314,64 @@ test("mounted Valley menu and settled Duos support touch rematches and a clean r
       world.setField(previous, Match, "phase", "results");
       click(status === "champion" ? "Return to Lobby" : "Play Again");
       expect(match()).not.toBe(previous);
+      const stage = game.app.presentation;
+      expect(stage.query(AudioZone3D).count()).toBe(10);
+      expect(stage.query(Camera3D, CameraRig3D).count()).toBe(1);
+      if (status === "eliminated") {
+        const camera = stage.query(Camera3D, CameraRig3D).first();
+        expect(stage.getField(camera, Camera3D, "height")).toBeGreaterThan(34);
+        expect(world.getField(match(), Match, "phase")).toBe("carrier");
+        game.frame(11);
+        expect(stage.getField(camera, Camera3D, "height")).toBeGreaterThanOrEqual(64);
+      }
     }
     expect(world.getField(match(), Match, "phase")).toBe("selecting");
     click("No-Fill");
     const self = world.get(match(), Match).roster[0]!;
     expect(world.getField(self, Member, "entry")).toBe("duos_no_fill");
     expect(world.query(Squad).count()).toBe(17);
+  } finally {
+    await game.close();
+  }
+}, 30000);
+
+test("the live camera follows the downed operator, rescue action, partner and settlement", async () => {
+  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  try {
+    const { world, presentation } = game.app;
+    const { localLaunch } = await import("./play");
+    const match = world.query(Match).first();
+    world.setField(match, Match, "phase", "loading");
+    localLaunch(game.app, match, "duos");
+    game.app.setSystemEnabled("update", "royale.advance", false);
+    const [player, partner] = world.get(match, Match).roster;
+    const camera = presentation.query(CameraRig3D).first();
+    function expectHeight(span: number) {
+      game.frame(25);
+      expect(presentation.getField(camera, Camera3D, "height")).toBeCloseTo(span, 3);
+    }
+    world.setField(match, Match, "phase", "active");
+    world.setField(player!, Motion, "phase", "braking");
+    world.set(player!, Transform3D, { x: 0, y: 12, z: 22 });
+    game.frame(16);
+    expect(presentation.getField(camera, Camera3D, "height")).toBeGreaterThan(28);
+    world.setField(player!, Motion, "phase", "touchdown");
+    expectHeight(25.5);
+    world.setField(player!, Motion, "phase", "walking");
+    world.setField(player!, Life, "phase", "downed");
+    expectHeight(19);
+    world.setField(player!, Life, "phase", "alive");
+    world.setField(player!, Action, "kind", "reviving");
+    expectHeight(17.5);
+    world.setField(player!, Action, "kind", "idle");
+    world.setField(player!, Life, "phase", "eliminated");
+    world.set(partner!, Motion, { phase: "walking", yaw: 0 });
+    world.set(partner!, Transform3D, { x: 40, y: 1, z: 22 });
+    expectHeight(26);
+    const pivot = presentation.getField(camera, CameraRig3D, "subject");
+    expect(presentation.getField(pivot, Transform3D, "x")).toBeCloseTo(40, 3);
+    world.setField(match, Match, "phase", "results");
+    expectHeight(34);
   } finally {
     await game.close();
   }

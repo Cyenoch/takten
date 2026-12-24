@@ -53,7 +53,6 @@ const {
   sampleSpectateState,
   sampleSummaryFromWorld,
   sampleTacticalMap,
-  siteValleyCoords,
   stickyRetentionWeight,
 } = await import("./index");
 
@@ -62,7 +61,6 @@ function createPrompts(overrides?: Partial<Prompts>): Prompts {
     label: (en) => en,
     touch: () => false,
     pad: () => false,
-    reduced: () => true,
     ...overrides,
   };
 }
@@ -1333,24 +1331,12 @@ describe("Task 8.7: Royale tactical map, minimap, storm rings, carrier path & cu
     }
   });
 
-  test("suppresses preview ring before forecast (round === 0) and supports valleyX/valleyZ site columns", () => {
+  test("suppresses preview ring before forecast (round === 0)", () => {
     const { world, matchEntity, p1 } = makeRoyaleWorld();
     const preForecast = sampleTacticalMap(world, tables, matchEntity, p1, 0);
     expect(preForecast.currentRing.round).toBe(0);
     expect(preForecast.previewRing.radius).toBe(0);
     expect(preForecast.safeBearing.outsideNext).toBe(false);
-
-    const sampleSite = tables.all(catalog.sites)[0]!;
-    expect(siteValleyCoords(sampleSite)).toEqual({
-      x: sampleSite.valleyX,
-      z: sampleSite.valleyZ,
-    });
-    expect(siteValleyCoords({ x: sampleSite.x, z: sampleSite.z })).toEqual({
-      x: sampleSite.x,
-      z: sampleSite.z,
-    });
-    const withValley = { ...sampleSite, valleyX: -180, valleyZ: 210 };
-    expect(siteValleyCoords(withValley)).toEqual({ x: -180, z: 210 });
   });
 
   test("createRoyaleHud supports standing rescuer ring, Squad Eliminated -> Death Recap flow, and >32-row recap paging", () => {

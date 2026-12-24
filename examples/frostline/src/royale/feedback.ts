@@ -26,6 +26,7 @@ export function combatEffects(
   context: SceneContext,
   team: Team,
   movementBatches: number,
+  player: EntityId,
 ) {
   const { world } = app;
   const tables = app.get(Tables);
@@ -132,6 +133,7 @@ export function combatEffects(
         for (const [index, level] of hit.levels.entries())
           if (first(["evo", actionKey(hit), level].join("/")))
             burst("evo", shooter, hit.sequence + index);
+      if (!hit.disclosed) continue;
       // A lethal hit can retire both models before this frame publishes the impact.
       const victim = currentLife(hit.victim, hit.victimLife);
       if (!victim || !world.has(victim, Transform3D)) continue;
@@ -145,12 +147,7 @@ export function combatEffects(
         first(["shield", actionKey(hit), hit.victim, hit.victimLife].join("/"))
       )
         burst("shield", victim, hit.sequence);
-      if (
-        shooter &&
-        world.getField(shooter, Member, "slot") === 0 &&
-        hit.zone === "head" &&
-        hit.health + hit.shield > 0
-      ) {
+      if (shooter && shooter === player && hit.zone === "head" && hit.health + hit.shield > 0) {
         if (first(["head", actionKey(hit), hit.victim, hit.victimLife].join("/")))
           burst("headshot", victim, hit.sequence);
       }

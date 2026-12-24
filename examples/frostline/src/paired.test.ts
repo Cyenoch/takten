@@ -4,28 +4,49 @@ import { createHostEffect, openWebView } from "@takten/tools-host";
 import { Effect, Scope, Exit } from "effect";
 import { resolve } from "node:path";
 
+const startDevelopment = Effect.fnUntraced(function* (roomPeers?: 2) {
+  const tools = yield* createHostEffect();
+  yield* tools.host.loadAll(buildTools.map((plugin) => ({ plugin })));
+  yield* tools.project.open(resolve(import.meta.dir, ".."));
+  return yield* startDevServer(tools, {
+    port: 0,
+    hostname: "127.0.0.1",
+    watchEngine: false,
+    noServices: true,
+    roomPeers,
+    onError(error) {
+      throw error;
+    },
+  });
+});
+
+test("ordinary development acknowledges the proxy origin and serves the online lobby", async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const dev = yield* startDevelopment();
+        const response = yield* Effect.promise(() =>
+          fetch(new URL("/api/session", dev.url), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ build: "dev", region: "cn", fingerprint: "obsolete" }),
+          }),
+        );
+        expect(response.status).toBe(409);
+        expect(yield* Effect.promise(() => response.json())).toEqual({
+          reason: "Incompatible build or region",
+        });
+      }),
+    ),
+  );
+}, 45000);
+
 test("paired development interrupts a load and starts a new generation with two authenticated peers", async () => {
   await using page = await openWebView({ width: 1280, height: 720 });
   async function launch(interrupt: boolean) {
     const scope = Scope.makeUnsafe();
     try {
-      const dev = await Effect.runPromise(
-        Effect.gen(function* () {
-          const tools = yield* createHostEffect();
-          yield* tools.host.loadAll(buildTools.map((plugin) => ({ plugin })));
-          yield* tools.project.open(resolve(import.meta.dir, ".."));
-          return yield* startDevServer(tools, {
-            port: 0,
-            hostname: "127.0.0.1",
-            watchEngine: false,
-            noServices: true,
-            roomPeers: 2,
-            onError: (error) => {
-              throw error;
-            },
-          });
-        }).pipe(Scope.provide(scope)),
-      );
+      const dev = await Effect.runPromise(Scope.provide(scope)(startDevelopment(2)));
       const room = dev.roomDev!;
       await page.navigate(dev.url);
       const phase = interrupt ? "loading" : "playing";

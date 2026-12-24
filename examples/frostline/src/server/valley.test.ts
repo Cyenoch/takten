@@ -7,7 +7,7 @@ import { createRoomManager } from "@takten/server";
 import { createInMemoryRoomTransport } from "@takten/server/testing";
 import { Effect, Redacted } from "effect";
 import { TestClock } from "effect/testing";
-import { createRecorder, ReplayPlayer } from "@takten/replay";
+import { checkRecordingCompatible, createRecorder, ReplayPlayer } from "@takten/replay";
 import { headlessPlatform } from "@takten/platform/headless";
 import { Networked } from "@takten/net";
 import { Transform3D } from "@takten/transform";
@@ -20,7 +20,8 @@ test("Valley peers launch, loot, sprint, shoot and settle with identical replay 
   const { valleyRooms, replayConfig } = await import("./valley");
   const { Inventory, Weapon } = await import("../royale/items");
   const { Outcome, Damage } = await import("../royale/events");
-  const { network, ordersWire, Body } = await import("../royale/network");
+  const { network, ordersWire, Body, combatCue, stepCue, hitCue } =
+    await import("../royale/network");
   await Effect.runPromise(
     Effect.gen(function* () {
       const transport = createInMemoryRoomTransport(new MemoryNetwork({ lossy: false }));
@@ -33,7 +34,7 @@ test("Valley peers launch, loot, sprint, shoot and settle with identical replay 
       );
       const manager = yield* createRoomManager({ ...options, transportFactory: () => transport });
       const room = yield* manager.createRoom({
-        roomId: "relay",
+        roomId: "valley",
         ownerId: "host",
         seed: 42,
         start: "ready",
@@ -53,7 +54,11 @@ test("Valley peers launch, loot, sprint, shoot and settle with identical replay 
           clock: room.platform.clock,
           transport: transport.prepareClient(result.auth).client,
         });
-        return { local, view: network.bindClient(session) };
+        const heard: string[] = [];
+        session.onMessage(combatCue, (cue) => heard.push(cue.kind));
+        session.onMessage(stepCue, () => heard.push("step"));
+        session.onMessage(hitCue, () => heard.push("hit"));
+        return { local, view: network.bindClient(session), heard };
       });
       function decisions(target: typeof app) {
         const log: unknown[] = [];
@@ -148,6 +153,8 @@ test("Valley peers launch, loot, sprint, shoot and settle with identical replay 
       expect(b.view.state()!.placement).toBeGreaterThan(1);
       expect(world.getField(id, Member, "damage")).toBe(150);
       expect(world.getField(id, Member, "kills")).toBe(1);
+      expect(a.heard).toEqual(expect.arrayContaining(["step", "shot", "hit", "elimination"]));
+      expect(b.heard).not.toContain("hit");
       expect(offered).toBeTrue();
       expect({ picked, sprint, fire }).toEqual({ picked: true, sprint: true, fire: true });
       expect(a.view.stats().corrections).toBeGreaterThan(0);
@@ -171,6 +178,16 @@ test("Valley peers launch, loot, sprint, shoot and settle with identical replay 
         replica.world.add(actor, Body, { slot });
       }
       const recorded = decisions(replica);
+      const before = replica.world.stateHash();
+      expect(() =>
+        checkRecordingCompatible(
+          replica,
+          { ...recording, layoutHash: "obsolete" },
+          replayConfig.inputs,
+          true,
+        ),
+      ).toThrow(/component layout/);
+      expect(replica.world.stateHash()).toBe(before);
       const replay = new ReplayPlayer(replica, recording, replayConfig);
       while (replay.step()) {}
       expect(replay.divergence).toBeNull();

@@ -15,7 +15,7 @@ test("a cold Valley room retries before Welcome, while waiting and during the fi
   const multiplayer = await import("../multiplayer");
   const { ordersWire: command } = await import("../royale/network");
   const region = roomManifest.regions[0]!;
-  const dir = await mkdtemp(join(tmpdir(), "relay-duel-"));
+  const dir = await mkdtemp(join(tmpdir(), "valley-duel-"));
   const origin = "https://play.example.org";
   const env = {
     HOST: "127.0.0.1",

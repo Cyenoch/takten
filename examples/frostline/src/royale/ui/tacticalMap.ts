@@ -134,19 +134,6 @@ export interface RoyaleTacticalMapOptions {
   readonly cues?: RoyaleCueHooks;
 }
 
-/** Reads 512 m valley coordinates (`valleyX`/`valleyZ`) when present, falling back to `x`/`z`. */
-export function siteValleyCoords(site: {
-  readonly x: number;
-  readonly z: number;
-  readonly valleyX?: unknown;
-  readonly valleyZ?: unknown;
-}): { readonly x: number; readonly z: number } {
-  return {
-    x: typeof site.valleyX === "number" ? site.valleyX : site.x,
-    z: typeof site.valleyZ === "number" ? site.valleyZ : site.z,
-  };
-}
-
 /**
  * Single authoritative simulation sampler shared by the minimap, full 512 m tactical map,
  * HUD countdown, safe-zone bearing arrow, storm wall hook, and storm hum hook across carrier
@@ -717,14 +704,13 @@ function buildMapCanvas(
       selfMarker,
       ...(fullMap
         ? districts.map((site) => {
-            const coords = siteValleyCoords(site);
             const isHot = () => hotZoneId() === site.id;
             const anchor = (val: number) => (0.5 + val / VALLEY_SIZE) * size();
             const labelW = () => Math.min(130, size() * 0.24);
             return Text(() => prompts.label(site.en, site.cn), {
               position: "absolute",
-              left: () => anchor(coords.x) - labelW() / 2,
-              top: () => anchor(coords.z) - 8,
+              left: () => anchor(site.valleyX) - labelW() / 2,
+              top: () => anchor(site.valleyZ) - 8,
               width: labelW,
               fontSize: () => Math.min(14, Math.max(10, size() / 46)),
               fontWeight: "bold",

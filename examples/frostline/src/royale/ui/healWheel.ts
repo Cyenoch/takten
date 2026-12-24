@@ -565,7 +565,7 @@ export function royaleHealWheel(options: RoyaleHealWheelOptions): UiChild {
               },
             },
             [
-              Text(() => (touch() ? "HEAL" : pad() ? padButton(prompts, 12) : "[5]"), {
+              Text(() => (touch() ? "HEAL" : pad() ? padButton(prompts, 3) : "[H]"), {
                 fontSize: 11,
                 fontWeight: "bold",
                 color: lime,
