@@ -137,7 +137,7 @@ export function createRoutes(
         agents.seek(indices.get(work.current)!);
         search =
           active ??
-          unpackSearch(new Float64Array(world.rawResource(image).slice().buffer), agentFilter);
+          unpackSearch(new Float64Array(world.readRawResource(image).slice().buffer), agentFilter);
         const located = project(
           surface,
           foot([pose.x, pose.y - a.footOffset, pose.z]),
@@ -224,7 +224,7 @@ export function createRoutes(
         waiting: work.waiting,
         retried: work.retried,
         exhausted: work.exhausted,
-        frontierBytes: world.rawResource(image).byteLength,
+        frontierBytes: world.readRawResource(image).byteLength,
         repeated: 0,
       };
     },

@@ -188,6 +188,46 @@ function wolves(count: number, root: NodeDoc, squadFields = {}, every = 6) {
   return { app, world, ai, squad, members, biting };
 }
 
+test("a failed system can inspect an existing board but must recover after writing it", () => {
+  let inspect: (() => void) | undefined;
+  const app = buildTestApp(
+    createApp({ maxEntities: 8 })
+      .use(assetsPlugin)
+      .use(aiPlugin({ brains: [wolf] }))
+      .system("first", "checkBoards", () => () => {
+        if (!inspect) return;
+        inspect();
+        throw new Error("failed after board access");
+      }),
+  );
+  const { world } = app;
+  const ai = app.get(Ai);
+  const squad = world.spawn();
+  const member = world.spawn();
+  world.add(squad, Squad);
+  world.add(member, SquadMember, { squad });
+  world.add(member, AiAgent, { tree: ai.define("wolf", wolf, wolf.act("follow")), every: 1 });
+  app.step();
+  const before = world.snapshot();
+  const check = () => expect(() => app.step()).toThrow("failed after board access");
+  inspect = () => {
+    expect(ai.board(member, wolf).get("thoughts")).toBe(1);
+    expect(ai.squadBoard(squad, pack).get("seen")).toBe(false);
+  };
+  check();
+  expect(world.restoreStatus).toBe("ready");
+  inspect = () => ai.board(member, wolf).set("thoughts", 10);
+  check();
+  expect(world.restoreStatus).toBe("faulted");
+  world.restore(before);
+  inspect = () => ai.squadBoard(squad, pack).set("at", { x: 2, y: 3 });
+  check();
+  expect(world.restoreStatus).toBe("faulted");
+  world.restore(before);
+  expect(ai.board(member, wolf).get("thoughts")).toBe(1);
+  expect(ai.squadBoard(squad, pack).get("at")).toEqual({ x: 0, y: 0 });
+});
+
 test("an attack that never ends loses its turn after the limit, and two never overlap", () => {
   const { app, members, biting } = wolves(
     3,

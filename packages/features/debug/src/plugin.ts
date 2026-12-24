@@ -1,9 +1,9 @@
-import type { EntityId, WorldStats } from "@takten/ecs";
-import type { Plugin } from "@takten/core";
-import type { RingSink } from "@takten/log";
+import { inspectSnapshot, type EntityId, type SnapshotReport, type WorldStats } from "@takten/ecs";
+import type { BudgetUse, CapacityInspection, Plugin } from "@takten/core";
+import { logger, type RingSink } from "@takten/log";
 import type { TraceRing } from "@takten/log/effect";
 import type { PlatformApi } from "@takten/platform";
-import { FRAME_ORDER, Render, type DebugLayer } from "@takten/render";
+import { FRAME_ORDER, Render, type DebugLayer, type LifetimeSample } from "@takten/render";
 
 import { entitiesAt, outlineOf } from "./bounds";
 import {
@@ -15,15 +15,17 @@ import {
   type DebugCommandHost,
 } from "./commands";
 import { describeEntity, type DescribedEntity } from "./describe";
+import type { FrameRecord3D } from "./frames";
 import { Debug, provideDebug } from "./layer";
 import { createLayers, drawLayers, type LayerSwitch } from "./layers";
 import { RECORD_FRAME, Timings } from "./timings";
 
 const SELECTION = 0xffffff;
+const capacityLog = logger("debug");
 
 export { Debug };
 
-export interface DebugApi {
+export interface DebugApi extends CapacityInspection {
   readonly timings: Timings;
   /** Those this App has something to show for, all off at first. */
   readonly layers: readonly LayerSwitch[];
@@ -40,6 +42,16 @@ export interface DebugApi {
   entitiesAt(x: number, y: number): EntityId[];
   /** Components and their values as text, and what the layers know; undefined once the entity is gone. */
   describe(entity: EntityId): DescribedEntity | undefined;
+  /** Visits every owner's capacity usage and peak/rejection counts for this App. */
+  forEachBudget(visit: (usage: Readonly<BudgetUse>) => void): void;
+  /** Detached spatial frame record by monotonic frame ID (or latest retained when omitted); undefined if expired. */
+  frame3D(frame?: number): Readonly<FrameRecord3D> | undefined;
+  /** Subscribes to physical resource create/retire/release/loss events; detached by unsubscribe or App disposal. */
+  traceResources(listener: (entry: LifetimeSample) => void): () => void;
+  /** Resolves an interned allocation stack site from a `LifetimeSample.stackId`. */
+  resolveResourceStack(stackId: number): string | undefined;
+  /** Exact byte breakdown of the current simulation World snapshot without mutating state. */
+  snapshotCost(): SnapshotReport;
 }
 
 export interface DebugPluginOptions {
@@ -77,6 +89,23 @@ export function debugPlugin({
       provideDebug(b, (app) => {
         // Not before every plugin has provided its contracts.
         const all = () => (layers ??= createLayers(app, defs));
+        const timings = new Timings(app, () => platform.clock.now(), traces, platform.clock);
+        const traceCleanups = new Set<() => void>();
+        const stopWarnings = app.onBudgetWarning((warning) => {
+          capacityLog.warn(
+            "capacity threshold {threshold}% crossed by {owner}.{resource} ({percent}%: {used}/{capacity} {unit})",
+            {
+              owner: warning.owner,
+              resource: warning.resource,
+              threshold: warning.threshold,
+              percent: Number(warning.percent.toFixed(1)),
+              used: warning.used,
+              capacity: warning.capacity,
+              unit: warning.unit,
+              step: warning.step,
+            },
+          );
+        });
         const commands =
           process.env.NODE_ENV === "production"
             ? createDisabledDebugCommandHost()
@@ -90,12 +119,16 @@ export function debugPlugin({
               );
         return {
           release: () => {
+            stopWarnings();
+            for (const unsub of Array.from(traceCleanups)) unsub();
+            traceCleanups.clear();
+            timings.dispose();
             detachBridge?.();
             commands.dispose();
             for (const layer of layers ?? []) layer.enabled = false;
           },
           api: {
-            timings: new Timings(app, () => platform.clock.now(), traces),
+            timings,
             get layers() {
               return all();
             },
@@ -106,6 +139,22 @@ export function debugPlugin({
             stats: () => app.world.stats(),
             entitiesAt: (x, y) => entitiesAt(app, all(), x, y),
             describe: (entity) => describeEntity(app.world, entity, all()),
+            forEachBudget: (visit) => app.forEachBudget(visit),
+            frame3D: (frame) => timings.frames.frame3D(frame),
+            traceResources(listener) {
+              const unsub = app.get(Render).traceResources(listener);
+              let active = true;
+              const detach = () => {
+                if (!active) return;
+                active = false;
+                traceCleanups.delete(detach);
+                unsub();
+              };
+              traceCleanups.add(detach);
+              return detach;
+            },
+            resolveResourceStack: (stackId) => app.get(Render).resolveResourceStack(stackId),
+            snapshotCost: () => inspectSnapshot(app.world),
           },
         };
       });

@@ -22,7 +22,7 @@ export function debugShapes(
   colliders: Colliders,
   ground: readonly GroundChunk[],
 ): DebugShape2D[] {
-  const c = world.columns(Collider2D);
+  const c = world.readColumns(Collider2D);
   const { hulls, parts, slots } = colliders;
   const out: DebugShape2D[] = [];
   for (let i = 0; i < colliders.count; i++) {

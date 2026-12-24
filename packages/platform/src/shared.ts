@@ -1,4 +1,4 @@
-import type { FrameClock } from "@takten/core";
+import type { FrameClock, FrameClockEvent } from "@takten/core";
 import { Effect, SubscriptionRef } from "effect";
 
 import { Emitter, type Unsubscribe } from "./emitter";
@@ -312,13 +312,13 @@ export function createContextWatcher(clock: FrameClock): ContextWatcher {
       let handle = 0;
       const check = () => {
         // Requested first, so that a listener that stops the watch cancels it.
-        handle = clock.requestFrame(check);
+        handle = clock.requestFrame(check, "platform.context");
         const now = gl.isContextLost();
         if (now === lost) return;
         lost = now;
         listener(lost ? "lost" : "restored");
       };
-      handle = clock.requestFrame(check);
+      handle = clock.requestFrame(check, "platform.context");
       const stop = () => {
         stops.delete(stop);
         clock.cancelFrame(handle);
@@ -329,6 +329,84 @@ export function createContextWatcher(clock: FrameClock): ContextWatcher {
     dispose() {
       for (const stop of stops) stop();
     },
+  };
+}
+
+export function createObservedClock(base: {
+  now(): number;
+  requestFrame(cb: (timestampMs?: number) => void): number;
+  cancelFrame(handle: number): void;
+}): FrameClock {
+  const listeners = new Emitter<FrameClockEvent>();
+  const owners = new Map<number, Pick<FrameClockEvent, "owner" | "app">>();
+  let cycleId = 0;
+  let lastCycleTimestamp = Number.NaN;
+  let activeCycleId: number | undefined;
+  return {
+    now: () => base.now(),
+    requestFrame(cb, owner = "unknown", app) {
+      let handle = 0;
+      const run = (rawTimestamp?: number) => {
+        const source = owners.get(handle);
+        if (!source) return;
+        owners.delete(handle);
+        const ts =
+          typeof rawTimestamp === "number" && Number.isFinite(rawTimestamp)
+            ? rawTimestamp
+            : base.now();
+        if (ts !== lastCycleTimestamp) {
+          lastCycleTimestamp = ts;
+          cycleId++;
+        }
+        const currentCycle = cycleId;
+        const prevCycle = activeCycleId;
+        activeCycleId = currentCycle;
+        try {
+          if (listeners.size > 0) {
+            listeners.emit({
+              kind: "callback",
+              handle,
+              ...source,
+              timestampMs: ts,
+              cycleId: currentCycle,
+            });
+          }
+          cb(ts, currentCycle);
+        } finally {
+          activeCycleId = prevCycle;
+        }
+      };
+      handle = base.requestFrame(run);
+      owners.set(handle, { owner, app });
+      if (listeners.size > 0) {
+        listeners.emit({
+          kind: "request",
+          handle,
+          owner,
+          app,
+          timestampMs: base.now(),
+          ...(activeCycleId !== undefined ? { cycleId: activeCycleId } : {}),
+        });
+      }
+      return handle;
+    },
+    cancelFrame(handle) {
+      const source = owners.get(handle);
+      if (source !== undefined) {
+        owners.delete(handle);
+        if (listeners.size > 0) {
+          listeners.emit({
+            kind: "cancel",
+            handle,
+            ...source,
+            timestampMs: base.now(),
+            ...(activeCycleId !== undefined ? { cycleId: activeCycleId } : {}),
+          });
+        }
+      }
+      base.cancelFrame(handle);
+    },
+    onFrameEvent: (listener) => listeners.on(listener),
   };
 }
 
@@ -344,25 +422,76 @@ export interface ManualClock extends FrameClock {
 export function createManualClock(tag = "[platform/headless]"): ManualClock {
   let time = 0;
   let nextHandle = 1;
-  const pending = new Map<number, () => void>();
+  let cycleId = 0;
+  let activeCycleId: number | undefined;
+  const pending = new Map<
+    number,
+    {
+      readonly cb: (timestampMs?: number, cycleId?: number) => void;
+      readonly owner: string;
+      readonly app: FrameClockEvent["app"];
+    }
+  >();
+  const listeners = new Emitter<FrameClockEvent>();
   return {
     now: () => time,
-    requestFrame(cb) {
+    requestFrame(cb, owner = "unknown", app) {
       const handle = nextHandle++;
-      pending.set(handle, cb);
+      pending.set(handle, { cb, owner, app });
+      if (listeners.size > 0) {
+        listeners.emit({
+          kind: "request",
+          handle,
+          owner,
+          app,
+          timestampMs: time,
+          ...(activeCycleId !== undefined ? { cycleId: activeCycleId } : {}),
+        });
+      }
       return handle;
     },
     cancelFrame(handle) {
+      const entry = pending.get(handle);
+      if (!entry) return;
       pending.delete(handle);
+      if (listeners.size > 0) {
+        listeners.emit({
+          kind: "cancel",
+          handle,
+          owner: entry.owner,
+          app: entry.app,
+          timestampMs: time,
+          ...(activeCycleId !== undefined ? { cycleId: activeCycleId } : {}),
+        });
+      }
     },
+    onFrameEvent: (listener) => listeners.on(listener),
     advance(ms) {
       if (!(ms >= 0)) throw new Error(`${tag} clock.advance needs ms >= 0, got ${ms}`);
       time += ms;
+      cycleId++;
+      const currentCycle = cycleId;
+      const prevCycle = activeCycleId;
+      activeCycleId = currentCycle;
       const firstNew = nextHandle;
-      for (const [handle, cb] of pending) {
-        if (handle >= firstNew) break;
-        pending.delete(handle);
-        cb();
+      try {
+        for (const [handle, entry] of pending) {
+          if (handle >= firstNew) break;
+          pending.delete(handle);
+          if (listeners.size > 0) {
+            listeners.emit({
+              kind: "callback",
+              handle,
+              owner: entry.owner,
+              app: entry.app,
+              timestampMs: time,
+              cycleId: currentCycle,
+            });
+          }
+          entry.cb(time, currentCycle);
+        }
+      } finally {
+        activeCycleId = prevCycle;
       }
     },
   };

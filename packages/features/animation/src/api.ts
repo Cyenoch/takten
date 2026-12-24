@@ -358,7 +358,7 @@ export function machineParameters<P extends MachineParamsSchema>(
 ): MachineParameters<P> {
   const animator = animatorOf(app);
   const { world } = app;
-  const cols = world.columns(AnimationStateMachine);
+  const cols = world.readColumns(AnimationStateMachine);
   const mMachine = cols.machine;
   const mRunning = cols.running;
   const mParams = cols.parameters;
@@ -393,7 +393,7 @@ export function machineParameters<P extends MachineParamsSchema>(
       if (mRunning[row] === machine) {
         const at = row * MAX_PARAMETERS + index;
         const before = mParams[at]!;
-        if (value !== undefined) mParams[at] = value;
+        if (value !== undefined) world.col(AnimationStateMachine, "parameters")[at] = value;
         return before;
       }
     }

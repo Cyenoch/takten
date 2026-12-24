@@ -1,6 +1,6 @@
 import type { ReadonlyCursor } from "@takten/ecs";
 import type { Surface3D } from "@takten/graphics3d";
-import type { SpatialMaterialValues, SpatialShader } from "@takten/render";
+import type { PhysicalResourceLedger, SpatialMaterialValues, SpatialShader } from "@takten/render";
 import type { Texture as PixiTexture } from "pixi.js";
 import {
   BackSide,
@@ -57,6 +57,7 @@ interface SurfaceGroup {
 export class Surfaces {
   private readonly entries = new Map<string, SurfaceGroup>();
   private readonly programs = new Map<string, { items: SurfaceProgram[]; used: number }>();
+  private readonly materialIds = new WeakMap<object, number>();
   private readonly tint = new Color();
   private view = 0;
 
@@ -64,7 +65,23 @@ export class Surfaces {
     private readonly device: Pick<SpatialDevice, "sample"> &
       Partial<Pick<SpatialDevice, "createProgram">>,
     private readonly textureOf: (handle: number) => PixiTexture | undefined,
+    private readonly ledger?: PhysicalResourceLedger,
   ) {}
+
+  private trackMaterial(material: object, owner: string): void {
+    if (!this.ledger?.tracking || this.ledger.isLive(this.materialIds.get(material))) return;
+    const id = this.ledger.create({ resourceClass: "material", owner, bytes: 0 });
+    this.materialIds.set(material, id);
+  }
+
+  private releaseMaterial(material: object): void {
+    if (!this.ledger) return;
+    const id = this.materialIds.get(material);
+    if (id !== undefined) {
+      this.materialIds.delete(material);
+      this.ledger.release(id);
+    }
+  }
 
   /** A distinct uniform set per draw, shared by every view of that draw. */
   program(
@@ -87,6 +104,8 @@ export class Surfaces {
       }
       group.items.push(program);
     }
+    if (this.ledger?.tracking)
+      this.trackMaterial(program.material, "spatial.program:" + shader.name);
     group.used++;
     const { r, g, b } = this.tint.setHex(color);
     program.tint.set(r, g, b, opacity);
@@ -188,17 +207,22 @@ export class Surfaces {
     const { color = 0xffffff, opacity = 1 } = tint ?? {};
     const sample = `${color}/${opacity}/${cutoff}`;
     const shared = group.samples.get(sample);
-    if (shared) return shared;
+    if (shared) {
+      if (this.ledger?.tracking) this.trackMaterial(shared.material, "spatial.surface:" + key);
+      return shared;
+    }
     let entry = group.bindings[group.samples.size];
     if (!entry) {
+      const material = create();
       entry = {
-        material: create(),
+        material,
         handles: [texture, normal, emissive],
         view: -1,
         ready: false,
       };
       group.bindings.push(entry);
     }
+    if (this.ledger?.tracking) this.trackMaterial(entry.material, "spatial.surface:" + key);
     entry.material.color.setHex(color);
     entry.material.opacity = opacity;
     entry.material.alphaTest = cutoff;
@@ -239,12 +263,20 @@ export class Surfaces {
 
   endFrame(): void {
     for (const [key, group] of this.programs) {
-      while (group.items.length > group.used) group.items.pop()!.material.dispose();
+      while (group.items.length > group.used) {
+        const dropped = group.items.pop()!;
+        this.releaseMaterial(dropped.material);
+        dropped.material.dispose();
+      }
       if (!group.used) this.programs.delete(key);
       group.used = 0;
     }
     for (const [key, { bindings, samples }] of this.entries) {
-      while (bindings.length > samples.size) bindings.pop()!.material.dispose();
+      while (bindings.length > samples.size) {
+        const dropped = bindings.pop()!;
+        this.releaseMaterial(dropped.material);
+        dropped.material.dispose();
+      }
       if (!bindings.length) this.entries.delete(key);
       samples.clear();
     }
@@ -252,11 +284,17 @@ export class Surfaces {
 
   dispose(): void {
     for (const { items } of this.programs.values()) {
-      for (const program of items) program.material.dispose();
+      for (const program of items) {
+        this.releaseMaterial(program.material);
+        program.material.dispose();
+      }
     }
     this.programs.clear();
     for (const { bindings } of this.entries.values()) {
-      for (const { material } of bindings) material.dispose();
+      for (const { material } of bindings) {
+        this.releaseMaterial(material);
+        material.dispose();
+      }
     }
     this.entries.clear();
   }

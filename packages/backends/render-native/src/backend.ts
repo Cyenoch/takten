@@ -1367,6 +1367,7 @@ export class NativeRender extends RenderBase {
   }
 
   frame(alpha: number, realDt: number): void {
+    this.beginRenderFrameMetrics();
     if (this.disposed) return;
     if (!this.shadersRegistered) this.registerBuiltinShaders();
 

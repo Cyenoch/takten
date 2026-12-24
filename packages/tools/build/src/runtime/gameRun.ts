@@ -27,7 +27,7 @@ type Inputs = GameModule["inputs"];
 
 /** As in a recording: one resource after the other. */
 function readInput({ world }: App, inputs: Inputs): Uint8Array {
-  const all = inputs.map((def) => world.rawResource(def));
+  const all = inputs.map((def) => world.readRawResource(def));
   const bytes = new Uint8Array(all.reduce((sum, { length }) => sum + length, 0));
   let at = 0;
   for (const part of all) {

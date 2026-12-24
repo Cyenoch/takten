@@ -164,6 +164,12 @@ class EventChannel<T extends object> {
 export class EventBus {
   private readonly channels = new Map<number, EventChannel<object>>();
   private visitors = 0;
+  private changes = 0;
+
+  /** @internal Includes consumption of events already queued when the step began. */
+  get mutationEpoch(): number {
+    return this.changes;
+  }
 
   register(def: AnyEventDef): void {
     if (!this.channels.has(def.id)) {
@@ -181,11 +187,13 @@ export class EventBus {
   }
 
   alloc<T extends object>(def: EventDef<string, T>): T {
-    return this.getOrCreate(def).alloc();
+    const event = this.getOrCreate(def).alloc();
+    this.changes++;
+    return event;
   }
 
   emit<T extends object>(def: EventDef<string, T>, fill: (ev: T) => void): void {
-    fill(this.getOrCreate(def).alloc());
+    fill(this.alloc(def));
   }
 
   /**
@@ -195,6 +203,7 @@ export class EventBus {
   drain<T extends object>(def: EventDef<string, T>, visitor: (ev: Readonly<T>) => void): number {
     const ch = this.channels.get(def.id) as EventChannel<T> | undefined;
     if (ch === undefined) return 0;
+    if (ch.writeCount > 0) this.changes++;
     this.visitors++;
     try {
       return ch.drainWrite(visitor);
@@ -229,6 +238,7 @@ export class EventBus {
   ): number {
     const ch = this.channels.get(def.id) as EventChannel<T> | undefined;
     if (ch === undefined) return 0;
+    if (ch.readCount > 0) this.changes++;
     this.visitors++;
     try {
       return ch.drainRead(visitor);
@@ -267,6 +277,7 @@ export class EventBus {
   swap(): void {
     this.assertIdle("EventBus.swap");
     for (const ch of this.channels.values()) {
+      if (ch.pending > 0) this.changes++;
       ch.swap();
     }
   }
@@ -282,6 +293,7 @@ export class EventBus {
   clearAll(): void {
     this.assertIdle("EventBus.clearAll");
     for (const ch of this.channels.values()) {
+      if (ch.pending > 0) this.changes++;
       ch.clear();
     }
   }

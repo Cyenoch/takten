@@ -28,7 +28,7 @@ export function createPointerCapture(
     if (captured || waiting) watch();
   };
   const watch = () => {
-    frame ??= clock.requestFrame(update);
+    frame ??= clock.requestFrame(update, "platform.pointerCapture");
   };
   const settle = (access: Access) => {
     waiting?.answer(access);

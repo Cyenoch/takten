@@ -20,7 +20,19 @@ import {
 } from "@takten/ecs";
 import { Context, Effect, Exit, type Fiber, FiberSet, Layer, Option, Scope } from "effect";
 
-import { explainOverflow } from "./capacity";
+import {
+  CapacityError,
+  CapacityTracker,
+  capacityOwnerOf,
+  explainOverflow,
+  resourceOwnerOf,
+  type BudgetBinding,
+  type BudgetReader,
+  type BudgetUnit,
+  type BudgetUse,
+  type BudgetWarningListener,
+  type CapacityInspection,
+} from "./capacity";
 import { AppBuildError, type Capabilities, type Provided, type ProvideSpec } from "./contract";
 import { OnceListener, type OnceHandler, type OnceOptions } from "./onceEvents";
 import { createSandboxRegistry, SandboxRegistry, type SandboxRegistryApi } from "./sandbox";
@@ -44,6 +56,8 @@ import {
   type UnconsumedEventReport,
   type UnconsumedEventsOption,
 } from "./unconsumedEvents";
+
+class UnconsumedEventError extends Error {}
 
 /** @internal */
 const devAttachSystemHmr = process.env.NODE_ENV !== "production" ? attachAppSystemHmr : undefined;
@@ -94,6 +108,12 @@ export type FrameCallbackKind = "gameplay" | "presentation";
 export interface FrameOptions {
   readonly order?: number;
   readonly kind?: FrameCallbackKind;
+}
+
+export interface FrameCallOptions {
+  readonly owner?: string;
+  readonly timestampMs?: number;
+  readonly cycleId?: number;
 }
 
 export interface PinSceneAssetsOptions {
@@ -1246,7 +1266,7 @@ export function buildApp<E = never, R = never, Out = CurrentApp | SandboxRegistr
           for (const fn of startups) fn(app);
           app.world.flush();
         } catch (error) {
-          throw explainOverflow(error, app.components);
+          throw app.explainCapacityError(error);
         }
       });
 
@@ -1290,7 +1310,7 @@ const NON_PLAYING_FRAME_INFO: FrameInfo = Object.freeze({
   steps: 0,
 });
 
-export class App {
+export class App implements CapacityInspection {
   /** @internal Identifies a missing component that belongs to another World of this App. */
   static isPresentationOnly(components: App["components"], name: string): boolean {
     return presentationSchemas.get(components)?.has(name) === true && !components.has(name);
@@ -1323,6 +1343,14 @@ export class App {
   readonly time = new TimeControl();
   /** CoW external side-effect sandbox participant registry. */
   readonly sandbox: SandboxRegistryApi = createSandboxRegistry();
+  private readonly capacityTracker = new CapacityTracker();
+  private readonly componentBudgets = new Map<string, BudgetBinding>();
+  private readonly resourceBudgets = new Map<string, BudgetBinding>();
+  private budgetSampledInFrame = false;
+  private _frameOwner = "manual";
+  private _frameTimestampMs: number | undefined;
+  private _frameCycleId: number | undefined;
+  private _frameStepStart = 0;
   /** Seconds of simulation owed to the next step. */
   private accumulator = 0;
   private _executionPhase: AppExecutionPhase = "playing";
@@ -1427,6 +1455,139 @@ export class App {
       options.unconsumedEvents !== "off" &&
       (options.unconsumedEvents !== undefined || process.env.NODE_ENV !== "production");
     this.unconsumedTracker = trackUnconsumed ? new UnconsumedEventTracker(world.events) : undefined;
+    this.registerBuiltinBudgets();
+  }
+
+  private registerBuiltinBudgets(): void {
+    const { world } = this;
+    this.capacityTracker.register("ecs", "entities", "count", world.maxEntities, () => ({
+      used: world.aliveCount,
+      capacity: world.maxEntities,
+    }));
+    for (const def of this.components.values()) {
+      if (def.storage !== "sparse") continue;
+      const meta = capacityOwnerOf(def);
+      const owner = meta?.plugin ?? "ecs";
+      const resource =
+        meta && !this.capacityTracker.has(owner, meta.option)
+          ? meta.option
+          : "component:" + def.name;
+      this.componentBudgets.set(def.name, { owner, resource, hint: meta?.hint });
+      this.capacityTracker.register(owner, resource, "count", def.capacity, () => ({
+        used: world.componentCount(def),
+        capacity: def.capacity,
+      }));
+    }
+    for (const rel of this.relations.values()) {
+      if (rel.exclusive) continue;
+      this.capacityTracker.register("ecs", "relation:" + rel.name, "count", rel.capacity, () => ({
+        used: world.relationCount(rel),
+        capacity: rel.capacity,
+      }));
+    }
+    for (const res of this.resources.values()) {
+      if (res.kind !== "resizableRaw") continue;
+      const meta = resourceOwnerOf(res);
+      const owner = meta?.plugin ?? "ecs";
+      const resource =
+        meta && !this.capacityTracker.has(owner, meta.option)
+          ? meta.option
+          : "resource:" + res.name;
+      this.resourceBudgets.set(res.name, { owner, resource, hint: meta?.hint });
+      this.capacityTracker.register(owner, resource, "bytes", res.maxByteLength, () => ({
+        used: world.readRawResource(res).byteLength,
+        capacity: res.maxByteLength,
+      }));
+    }
+  }
+
+  /** @internal */
+  explainCapacityError(error: unknown): unknown {
+    return explainOverflow(error, this.components, {
+      step: this.stepIndex,
+      tracker: this.capacityTracker,
+      componentBudgets: this.componentBudgets,
+      resourceBudgets: this.resourceBudgets,
+    });
+  }
+
+  /** Visits every registered capacity budget for this App (zero allocations). */
+  forEachBudget(visit: (usage: Readonly<BudgetUse>) => void): void {
+    this.capacityTracker.forEachBudget(visit);
+  }
+
+  /** Registers an owner-managed budget reader sampled at frame boundaries. */
+  registerBudget(
+    owner: string,
+    resource: string,
+    unit: BudgetUnit,
+    capacity: number,
+    read?: BudgetReader,
+  ): () => void {
+    return this.capacityTracker.register(owner, resource, unit, capacity, read);
+  }
+
+  /** Publishes an explicit usage measurement for an owner budget. */
+  recordBudget(
+    owner: string,
+    resource: string,
+    used: number,
+    capacity: number,
+    unit: BudgetUnit = "count",
+    rejectedDelta = 0,
+  ): void {
+    this.capacityTracker.record(
+      owner,
+      resource,
+      used,
+      capacity,
+      unit,
+      rejectedDelta,
+      this.stepIndex,
+    );
+  }
+
+  /** Records capacity rejections for an owner budget (available even with diagnostics off). */
+  recordBudgetRejection(
+    owner: string,
+    resource: string,
+    count = 1,
+    unit: BudgetUnit = "count",
+    used?: number,
+    capacity?: number,
+  ): void {
+    this.capacityTracker.recordRejection(owner, resource, count, unit, used, capacity);
+  }
+
+  /** Samples all budgets once, evaluates independent 80% / 95% warning latches, and optionally visits each entry. */
+  sampleBudgets(visit?: (usage: Readonly<BudgetUse>) => void): void {
+    this.budgetSampledInFrame = true;
+    this.capacityTracker.sample(this.stepIndex, visit);
+  }
+
+  /** Subscribes to per-App threshold crossing warnings (80% rearming at 75%, 95% rearming at 90%). */
+  onBudgetWarning(listener: BudgetWarningListener): () => void {
+    return this.capacityTracker.onWarning(listener);
+  }
+
+  /** Caller identity of the currently executing `app.frame()` invocation. */
+  get frameOwner(): string {
+    return this._frameOwner;
+  }
+
+  /** Host timestamp (ms) passed to the currently executing `app.frame()` invocation, if any. */
+  get frameTimestampMs(): number | undefined {
+    return this._frameTimestampMs;
+  }
+
+  /** Display cycle identifier passed to the currently executing `app.frame()` invocation, if any. */
+  get frameCycleId(): number | undefined {
+    return this._frameCycleId;
+  }
+
+  /** Simulation step index at the start of the current `app.frame()` invocation. */
+  get frameStepStart(): number {
+    return this._frameStepStart;
   }
 
   /** @internal */
@@ -1447,6 +1608,7 @@ export class App {
   }
   /** @internal */
   drainDisposeHooks(): (() => Effect.Effect<void> | void)[] {
+    this.capacityTracker.dispose();
     return this.disposeHooks.splice(0, this.disposeHooks.length);
   }
   /** @internal */
@@ -1501,9 +1663,7 @@ export class App {
 
   /** Fingerprint of the World's ECS Arena memory layout (invariant to seed and entity mutations). */
   get layoutHash(): string {
-    const bytes = this.world.arenaBytes;
-    const word = new Uint32Array(bytes.buffer, bytes.byteOffset, 9)[8]!;
-    return word.toString(16).padStart(8, "0");
+    return this.world.layoutHash.toString(16).padStart(8, "0");
   }
   /** @internal */
   registerStepHook(name: string, hook: StepHook): void {
@@ -1768,23 +1928,38 @@ export class App {
 
   /** Runs exactly one fixed simulation step. */
   step(): void {
-    this.world.assertCanStep();
     const now = this.profilerNow;
     // Systems that are disabled or skipped this step must not keep an old time.
     if (now) for (const info of this.systems) info.lastMs = 0;
     const start = now?.();
+    this.world.beginStep();
     const prevStepping = this._isStepping;
     this._isStepping = true;
     const outer = this.activeStepWhere;
     if (process.env.NODE_ENV !== "production") this.activeStepWhere = "step()";
+    let committed = false;
     try {
-      this.runStep();
+      try {
+        this.runStep();
+        this.world.commitStep();
+        committed = true;
+        for (const fn of this.afterSteps) fn();
+      } finally {
+        if (process.env.NODE_ENV !== "production") this.activeStepWhere = outer;
+        this._isStepping = prevStepping;
+        for (const fn of this.stepEnds) fn();
+      }
     } catch (error) {
-      throw explainOverflow(error, this.components);
-    } finally {
-      if (process.env.NODE_ENV !== "production") this.activeStepWhere = outer;
-      this._isStepping = prevStepping;
-      for (const fn of this.stepEnds) fn();
+      if (committed) throw error;
+      const explained = this.explainCapacityError(error);
+      this.world.abortStep(
+        explained instanceof CapacityError
+          ? "capacity"
+          : error instanceof UnconsumedEventError
+            ? "unconsumed"
+            : "error",
+      );
+      throw explained;
     }
     if (now && start !== undefined) this.lastStepMs = now() - start;
     for (const publish of this.committedSteps) publish();
@@ -1822,6 +1997,7 @@ export class App {
     } else {
       for (const h of this.stepHooks) if (h.enabled) h.hook(this);
     }
+    this.world.beginStepSystems();
     const time = this.world.resource(Time);
     this.schedule.run(time.dt);
     // Events live for one step: systems read them within the step, everything else uses onceEvent or onStepEvent.
@@ -1837,7 +2013,6 @@ export class App {
     time.elapsed += time.dt;
     time.step += 1;
     this.world.advanceTick();
-    for (const fn of this.afterSteps) fn();
   }
 
   /** Runs `n` steps (tests, headless simulation, replay fast-forward). */
@@ -1850,37 +2025,61 @@ export class App {
    * interpolation alpha.
    * Call once per display frame.
    */
-  frame(realSeconds: number): FrameInfo {
+  frame(realSeconds: number, options?: FrameCallOptions): FrameInfo {
     this.world.assertCanStep();
+    const prevOwner = this._frameOwner;
+    const prevTimestamp = this._frameTimestampMs;
+    const prevCycleId = this._frameCycleId;
+    const prevStepStart = this._frameStepStart;
+    const prevBudgetSampled = this.budgetSampledInFrame;
+    this._frameOwner = options?.owner ?? "manual";
+    this._frameTimestampMs = options?.timestampMs;
+    this._frameCycleId = options?.cycleId;
+    this._frameStepStart = this.stepIndex;
+    this.budgetSampledInFrame = false;
     const now = this.profilerNow;
     const start = now?.();
-    for (const fn of this.frameStarts) fn(realSeconds);
-    if (this._executionPhase !== "playing") {
-      if (this._executionPhase === "stepping_once") {
-        for (const listener of this.onceListeners) listener.deliver(this.stepIndex);
-      } else {
-        for (const listener of this.onceListeners) listener.discardPending();
+    try {
+      for (const fn of this.frameStarts) fn(realSeconds);
+      if (this._executionPhase !== "playing") {
+        if (this._executionPhase === "stepping_once") {
+          for (const listener of this.onceListeners) listener.deliver(this.stepIndex);
+        } else {
+          for (const listener of this.onceListeners) listener.discardPending();
+        }
+        this.tellPresentationTime();
+        for (const entry of this.frameRunners) {
+          if (entry.kind === "presentation") entry.run(NON_PLAYING_FRAME_INFO);
+        }
+        if (!this.budgetSampledInFrame && this.capacityTracker.hasWarningListeners()) {
+          this.capacityTracker.sample(this.stepIndex);
+        }
+        if (now && start !== undefined) this.lastFrameMs = now() - start;
+        return NON_PLAYING_FRAME_INFO;
       }
+      const dt = this.time.advance(realSeconds);
+      const { steps, alpha } = this.stepper?.(realSeconds) ?? this.runOwedSteps(dt);
+      const info: FrameInfo = {
+        dt,
+        realDt: realSeconds,
+        alpha,
+        steps,
+      };
+      for (const listener of this.onceListeners) listener.deliver(this.stepIndex);
       this.tellPresentationTime();
-      for (const entry of this.frameRunners) {
-        if (entry.kind === "presentation") entry.run(NON_PLAYING_FRAME_INFO);
+      for (const entry of this.frameRunners) entry.run(info);
+      if (!this.budgetSampledInFrame && this.capacityTracker.hasWarningListeners()) {
+        this.capacityTracker.sample(this.stepIndex);
       }
       if (now && start !== undefined) this.lastFrameMs = now() - start;
-      return NON_PLAYING_FRAME_INFO;
+      return info;
+    } finally {
+      this._frameOwner = prevOwner;
+      this._frameTimestampMs = prevTimestamp;
+      this._frameCycleId = prevCycleId;
+      this._frameStepStart = prevStepStart;
+      this.budgetSampledInFrame = prevBudgetSampled;
     }
-    const dt = this.time.advance(realSeconds);
-    const { steps, alpha } = this.stepper?.(realSeconds) ?? this.runOwedSteps(dt);
-    const info: FrameInfo = {
-      dt,
-      realDt: realSeconds,
-      alpha,
-      steps,
-    };
-    for (const listener of this.onceListeners) listener.deliver(this.stepIndex);
-    this.tellPresentationTime();
-    for (const entry of this.frameRunners) entry.run(info);
-    if (now && start !== undefined) this.lastFrameMs = now() - start;
-    return info;
   }
 
   /** Receives the elapsed real seconds before input sampling, simulation steps and event delivery. */
@@ -2013,7 +2212,7 @@ export class App {
       toThrow = reports.filter((r) => this.requiredEvents.has(r.event.id));
     }
     if (toThrow && toThrow.length > 0) {
-      throw new Error(formatUnconsumedError(toThrow));
+      throw new UnconsumedEventError(formatUnconsumedError(toThrow));
     }
   }
 
@@ -2035,8 +2234,12 @@ export class App {
    * Calls `fn` when a step is over, even if it threw. For closing scopes opened in a step hook;
    * unlike `onAfterStep`, the World may be mid-step.
    */
-  onStepEnd(fn: () => void): void {
+  onStepEnd(fn: () => void): () => void {
     this.stepEnds.push(fn);
+    return () => {
+      const i = this.stepEnds.indexOf(fn);
+      if (i >= 0) this.stepEnds.splice(i, 1);
+    };
   }
 }
 

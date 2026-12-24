@@ -303,6 +303,16 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
           { ...DEFAULT_BUDGETS, ...options.budget },
           () => render?.quality ?? "high",
         );
+        app.registerBudget("particles", "particles", "count", budget.particleCapacity, () => ({
+          used: budget.usedParticles,
+          capacity: budget.particleCapacity,
+          rejected: budget.particleRejections,
+        }));
+        app.registerBudget("particles", "trails", "count", budget.trailCapacity, () => ({
+          used: budget.trailPoints,
+          capacity: budget.trailCapacity,
+          rejected: budget.trailRejections,
+        }));
         const shared = { app, effects, budget, walls: options.walls?.(app) };
         const emitters = createEmitters(app, shared, (entity) => {
           for (const listener of listeners) listener(entity);

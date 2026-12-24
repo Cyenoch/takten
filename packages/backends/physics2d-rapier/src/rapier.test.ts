@@ -48,8 +48,10 @@ test("rapier validates finite/f32 Physics2DSettings and recovers cleanly", () =>
 
   for (const [name, set, good, badValues] of cases) {
     for (const bad of badValues) {
+      const checkpoint = s.app.world.snapshot();
       set(bad);
       expect(() => s.app.step()).toThrow(name);
+      s.app.world.restore(checkpoint);
       set(good);
       s.app.step();
     }
@@ -63,8 +65,11 @@ test("rapier rejects unitsPerMeter change while live bodies exist and allows it 
   s.app.stepN(5);
   expect(s.count("begin")).toBe(1);
   const settings = s.app.world.resource(Physics2DSettings);
+  const checkpoint = s.app.world.snapshot();
   settings.unitsPerMeter = 50;
   expect(() => s.app.step()).toThrow("unitsPerMeter");
+  s.app.world.restore(checkpoint);
+  settings.unitsPerMeter = 50;
   for (const entity of pair) s.app.world.destroyImmediate(entity);
   s.app.step();
   expect(s.count("end")).toBe(1);

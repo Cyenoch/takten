@@ -84,8 +84,8 @@ export class Colliders {
     this.world = world;
     this.frames = new Frames(world);
     this.query = world.query(Read(Transform2D), Read(Collider2D));
-    this.t = world.columns(Transform2D);
-    this.c = world.columns(Collider2D);
+    this.t = world.readColumns(Transform2D);
+    this.c = world.readColumns(Collider2D);
     this.source = {
       shape: 0,
       radius: 0,
@@ -411,7 +411,7 @@ export class BodyShapes {
   constructor(world: World, frames: Frames) {
     this.world = world;
     this.frames = frames;
-    this.isSensor = world.columns(Collider2D).isSensor;
+    this.isSensor = world.readColumns(Collider2D).isSensor;
   }
 
   /** `withOwnSensor`: also the entity's own collider if that is a sensor. */

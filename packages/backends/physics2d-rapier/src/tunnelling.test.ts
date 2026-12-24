@@ -183,7 +183,12 @@ test("a state that has no room in the Arena is refused without changing a compon
     return entity;
   });
   const before = world.get(first!, Transform2D).y;
-  const fail = () => expect(() => game.app.step()).toThrow("imageBytes");
+  const checkpoint = world.snapshot();
+  const fail = () => {
+    expect(() => game.app.step()).toThrow("imageBytes");
+    expect(world.get(first!, Transform2D).y).toBe(before);
+    world.restore(checkpoint);
+  };
   for (let i = 0; i < 20; i++) fail();
   const memory = game.physics.memoryBytes();
   for (let i = 0; i < 200; i++) fail();

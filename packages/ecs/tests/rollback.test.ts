@@ -229,7 +229,7 @@ describe("Single-Arena deterministic rollback iron law", () => {
           lastRng: res.lastRng,
           history: [res.history.get(0), res.history.get(1), res.history.get(2), res.history.get(3)],
         },
-        rawBytes: Array.from(world.rawResource(RawRing)),
+        rawBytes: Array.from(world.readRawResource(RawRing)),
         events,
       };
     };

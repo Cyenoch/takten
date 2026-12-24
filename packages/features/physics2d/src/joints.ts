@@ -164,7 +164,7 @@ function jointBody(world: World, joint: EntityId, entity: EntityId): EntityId {
 /** Returns what refuses values that no backend can use, before one takes a step with them. @internal */
 export function jointChecker(world: World): () => void {
   const query = world.query(With(Joint2D));
-  const j = world.columns(Joint2D);
+  const j = world.readColumns(Joint2D);
   return () => {
     for (const slot of query.slots()) {
       const joint = world.entityAtSlot(slot as SlotIndex);

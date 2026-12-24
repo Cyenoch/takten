@@ -30,7 +30,7 @@ export class PartFinder {
     private readonly world: World,
     private readonly isAnimated: (e: EntityId) => boolean,
   ) {
-    this.partIds = world.columns(AnimationPart).id;
+    this.partIds = world.readColumns(AnimationPart).id;
   }
   private readonly partIds;
   private readonly push = (e: EntityId) => void this.stack.push(e);

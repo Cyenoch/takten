@@ -47,7 +47,7 @@ export class ContactEvents {
     private readonly simulated: Simulated,
     private readonly geometry: Geometry,
   ) {
-    this.wasSensor = world.columns(Collider2D).isSensor;
+    this.wasSensor = world.readColumns(Collider2D).isSensor;
   }
 
   /** The components still have the places from before the step. */

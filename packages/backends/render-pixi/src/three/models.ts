@@ -180,6 +180,7 @@ export function modelDescriptor(assets: AssetsApi, handle: number): ModelDescrip
 }
 
 export interface ModelInstance {
+  readonly path: string;
   readonly root: Object3D;
   slot(material: Material): string | undefined;
   durationOf(clip: string): number;
@@ -285,6 +286,7 @@ export function modelInstance(
   let disposed = false;
   return {
     root,
+    path,
     slot: (material) => source.slots.get(material),
     current: () => binding?.get(handle) === source,
     retain: () => retain(source),

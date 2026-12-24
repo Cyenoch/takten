@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { entitySlot, Read, type EntityId } from "@takten/ecs";
+import { entitySlot, Read, SnapshotBuffer, type EntityId } from "@takten/ecs";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import {
@@ -114,9 +114,11 @@ test("which ground is too small follows from unitsPerMeter, from the first step 
     chain([0, 0, 60, 0, 60 + length, 0, 120, 0, 120, 60, 0, 60], { closed: true })[0]!;
   for (const length of [0.02, 0.1, 0.3, 0.5]) {
     const { s, owner, put } = level();
-    put(edge(length));
     s.body({ x: 60, y: -20 }, circle(6));
+    const checkpoint = s.app.world.snapshot();
+    put(edge(length));
     expect(() => s.app.step()).toThrow(`static ground of entity ${owner}, chunk 0, 0, shape 0`);
+    s.app.world.restore(checkpoint);
     put(edge(2));
     s.app.stepN(60);
   }
@@ -165,6 +167,7 @@ test("what Box2D would refuse or take for something else is refused with its nam
   ];
   for (const [name, set, good, bad] of wrong) {
     for (const value of bad) {
+      const checkpoint = world.snapshot();
       set(value);
       let message = "";
       try {
@@ -174,6 +177,7 @@ test("what Box2D would refuse or take for something else is refused with its nam
       }
       expect({ value, message }).toEqual({ value, message: expect.stringContaining(name) });
       if (!/gravity|units/.test(name)) expect(message).toContain(`entity ${e}`);
+      world.restore(checkpoint);
       set(good);
       s.app.step();
     }
@@ -388,13 +392,16 @@ test("joints that no solver can hold end the step with an error, change no compo
     addJoint(s.app.world, bodies[i]!, bodies[i + 1]!, { kind: 1, x, y: 500 }),
   );
   let before: ReturnType<typeof s.at>[] = [];
+  const checkpoint = new SnapshotBuffer();
   expect(() => {
     for (let step = 0; step < 200; step++) {
+      checkpoint.capture(s.app.world);
       before = bodies.map((body) => ({ ...s.at(body) }));
       s.app.step();
     }
   }).toThrow(/entity \d+ got out of all bounds/);
   expect(bodies.map((body) => ({ ...s.at(body) }))).toEqual(before);
+  s.app.world.restore(checkpoint.bytes);
   for (const joint of joints) s.app.world.destroyImmediate(joint);
   s.app.step();
   for (const body of bodies) expect(Number.isFinite(s.at(body).x)).toBe(true);
@@ -421,8 +428,10 @@ test("a state that has no room in the Arena is refused without changing a compon
     return entity;
   });
   const before = world.get(first!, Transform2D).y;
+  const checkpoint = world.snapshot();
   expect(() => game.app.step()).toThrow("imageBytes");
   expect(world.get(first!, Transform2D).y).toBe(before);
+  world.restore(checkpoint);
   for (const entity of more) world.destroyImmediate(entity);
   game.app.step();
   expect(world.get(first!, Transform2D).y).toBeGreaterThan(before);
@@ -464,7 +473,9 @@ test("a row of joints that Box2D lets spin away ends with an error, changes no c
   const state = () => bodies.map((e) => [{ ...s.at(e) }, { ...s.velocity(e) }]);
   let before = state();
   let error = "";
+  const checkpoint = new SnapshotBuffer();
   for (let step = 0; step < 600 && !error; step++) {
+    checkpoint.capture(world);
     before = state();
     try {
       s.app.step();
@@ -474,6 +485,7 @@ test("a row of joints that Box2D lets spin away ends with an error, changes no c
   }
   expect(error).toContain(`entity ${bodies[5]} got out of all bounds`);
   expect(state()).toEqual(before);
+  world.restore(checkpoint.bytes);
   for (const joint of joints) world.destroyImmediate(joint);
   for (const body of bodies) world.set(body, Velocity2D, { vx: 0, vy: 0, angular: 0 });
   s.app.stepN(60);

@@ -27,7 +27,7 @@ export class Pairs implements PairFilters {
     private readonly simulated: Simulated,
     private readonly geometry: Geometry,
   ) {
-    this.c = world.columns(Collider2D);
+    this.c = world.readColumns(Collider2D);
     this.settings = world.resource(Physics2DSettings);
   }
 

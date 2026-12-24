@@ -1,5 +1,6 @@
 // oxlint-disable-next-line typescript/triple-slash-reference
 /// <reference path="./rapierFiles.d.ts" />
+import { withResourceCapacity } from "@takten/core";
 import { defineRawResource } from "@takten/ecs";
 import type { Physics3DBackend } from "@takten/physics3d";
 import { Platform, WasmError, type DownloadError } from "@takten/platform";
@@ -60,11 +61,16 @@ export function rapierPhysics3d({
     name: "rapier",
     capabilities: { deterministic: true, rollback: true, extra: { staticMotor3D: true } },
     register(builder, catalog) {
-      const image = defineRawResource(
-        `Physics3D:v2:rapier-${version}:${sha256}:${catalog.fingerprint}`,
-        imageBytes,
-        { resizable: true },
+      const image = withResourceCapacity(
+        "physics3d",
+        "image",
+        defineRawResource(
+          `Physics3D:v2:rapier-${version}:${sha256}:${catalog.fingerprint}`,
+          imageBytes,
+          { resizable: true },
+        ),
       );
+      withResourceCapacity("physics3d", "requests", requests);
       builder.resource(image, requests);
       return (app) =>
         Effect.flatMap(acquire, (heap) =>

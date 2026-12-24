@@ -319,7 +319,7 @@ function walledByGround(backend: NavigationBackend, isIncluded = true) {
         name: "wall",
         build: (b) =>
           b.resource(wallCells).startup((app) => {
-            const cells = app.world.rawResource(wallCells);
+            const cells = app.world.readRawResource(wallCells);
             chunks = app.get(StaticGround2D).addSource({
               shapesOf: (_owner, _cx, cy) => {
                 const y = 100 * cy;

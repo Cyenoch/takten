@@ -165,6 +165,10 @@ export function aiPlugin(options: AiOptions): Plugin {
         b,
         (app, assets) => {
           const library = new Library(app, assets, options);
+          app.registerBudget("ai", "agents", "count", app.world.maxEntities, () => ({
+            used: app.world.componentCount(AiAgent),
+            capacity: app.world.maxEntities,
+          }));
           return { api: library, release: () => library.release() };
         },
         lazyPlaces,
@@ -199,12 +203,16 @@ export function aiPlugin(options: AiOptions): Plugin {
             const entity = due[i]!;
             const row = world.indexOf(entity, AiAgent);
             if (row < 0) continue;
-            aWake[row] = 0;
+            if (aWake[row] !== 0) {
+              world.markMutated();
+              aWake[row] = 0;
+            }
             const handle = aTree[row]!;
             const before = aRunning[row]!;
             if (handle !== before) {
               if (before !== 0) executor.halt(entity, library.treeOf(before));
               if (handle !== 0) executor.start(entity, library.treeOf(handle));
+              world.markMutated();
               aRunning[row] = handle;
             }
             if (handle !== 0) library.think(entity, library.treeOf(handle));

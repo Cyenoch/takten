@@ -57,14 +57,13 @@ export class Net extends Context.Service<Net, NetConfig>()("@takten/net/Net") {}
 export const NetSeats = defineRawResource("NetSeats", 8, { align: 4 });
 
 /** Bit `i` is seat `i`: those taken in this step, and those taken in the step before. */
-function seatMasks(app: App): Uint32Array {
-  const { buffer, byteOffset } = app.world.rawResource(NetSeats);
+function seatMasks({ buffer, byteOffset }: Readonly<Uint8Array>): Uint32Array {
   return new Uint32Array(buffer, byteOffset, 2);
 }
 
 /** Sets who plays in the step that follows; bit `i` is seat `i`. A session does it; for tests and tools without one. */
 export function writeSeats(app: App, taken: number): void {
-  const masks = seatMasks(app);
+  const masks = seatMasks(app.world.rawResource(NetSeats));
   masks[1] = masks[0] as number;
   masks[0] = taken;
 }
@@ -79,7 +78,7 @@ export interface SeatReader {
 
 /** For systems that spawn and remove players. */
 export function readSeats(app: App): SeatReader {
-  const masks = seatMasks(app);
+  const masks = seatMasks(app.world.readRawResource(NetSeats));
   const has = (index: 0 | 1, seat: number) => ((masks[index] as number) & (1 << seat)) !== 0;
   return {
     taken: (seat) => has(0, seat),

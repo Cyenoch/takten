@@ -13,7 +13,15 @@ import {
   type CanvasTextureOptions,
 } from "./canvasTexture";
 import { DebugDraw } from "./debug";
-import type { FrameSubmissions, RenderFrameDiagnostic } from "./diagnostics";
+import {
+  GpuTimingCorrelator,
+  PhysicalResourceLedger,
+  type FrameSubmissions,
+  type GpuTimingSample,
+  type LifetimeSample,
+  type RenderFrameDiagnostic,
+  type RenderResources,
+} from "./diagnostics";
 import type { DrawnPart } from "./drawnPart";
 import type { RenderFeature } from "./graph";
 import type { Layers } from "./layers";
@@ -177,10 +185,30 @@ export interface RenderApi {
   readonly stats: Readonly<RenderStats>;
   /** Counts `stats` from the next frame on, until every caller has called what this returns. */
   collectStats(): () => void;
+  /** Monotonic graphics device generation incremented on context/device replacement. */
+  readonly deviceGeneration: number;
+  /** Number of screen presentations committed in the most recent render frame. */
+  readonly lastFramePresents: number;
+  /** Number of offscreen render-target publications committed in the most recent render frame. */
+  readonly lastFrameOffscreenWrites: number;
+  /** Whether the active backend supports asynchronous GPU frame timing queries. */
+  readonly gpuTimingSupported: boolean;
   /** Arms on-demand diagnostic capture for the next frame (zero steady-state overhead when disarmed). */
   requestFrameDiagnostic(submissions?: FrameSubmissions): void;
   /** Returns and clears the most recently captured frame diagnostic, or `undefined` if none is ready. */
   consumeFrameDiagnostic(): RenderFrameDiagnostic | undefined;
+  /** Subscribes to physical allocation create/retire/release/loss events (captures stacks only while subscribed). */
+  traceResources(listener: (entry: LifetimeSample) => void): () => void;
+  /** Resolves an interned `stackId` captured by `traceResources`. */
+  resolveResourceStack(stackId: number): string | undefined;
+  /** Current physical resource counts and per-view cost summary. */
+  renderResources(): RenderResources;
+  /** Subscribes to asynchronous GPU timing completions correlated by `(frame, deviceGeneration)`. */
+  onGpuTiming(listener: (sample: GpuTimingSample) => void): () => void;
+  /** Expires a pending GPU timing query when its retained frame slot is evicted from history. */
+  expireGpuTiming?(frame: number): void;
+  /** Cancels all pending GPU timing queries (e.g. on pause or profiler detach). */
+  cancelPendingGpuTimings?(reason?: "expired" | "interrupted"): void;
   /**
    * What the last frame drew, back to front, for tools that pick and frame entities. Worked out when asked. Outlines,
    * after-images and endless tilings are not in it, and a backend that draws nothing has none.
@@ -259,6 +287,11 @@ export abstract class RenderBase implements RenderApi {
   readonly layers: Layers;
   readonly debug = new DebugDraw();
   readonly stats: RenderStats = emptyStats();
+  protected readonly ledger = new PhysicalResourceLedger(0);
+  protected readonly gpuTimings = new GpuTimingCorrelator(0);
+  private _lastFramePresents = 0;
+  private _lastFrameOffscreenWrites = 0;
+  private lastFrameResources: RenderResources | undefined;
   private collectors = 0;
   private diagnosticRequest: { submissions?: FrameSubmissions } | undefined;
   private frameDiagnostic: RenderFrameDiagnostic | undefined;
@@ -391,7 +424,71 @@ export abstract class RenderBase implements RenderApi {
     }
   }
 
+  protected beginRenderFrameMetrics(frame = 0): void {
+    this._lastFramePresents = 0;
+    this._lastFrameOffscreenWrites = 0;
+    this.lastFrameResources = undefined;
+    this.ledger.setFrame(frame);
+  }
+
+  protected setLastFrameResources(resources: RenderResources | undefined): void {
+    this.lastFrameResources = resources;
+  }
+
+  get deviceGeneration(): number {
+    return this.ledger.deviceGeneration;
+  }
+
+  get lastFramePresents(): number {
+    return this._lastFramePresents;
+  }
+
+  get lastFrameOffscreenWrites(): number {
+    return this._lastFrameOffscreenWrites;
+  }
+
+  get gpuTimingSupported(): boolean {
+    return false;
+  }
+
+  traceResources(listener: (entry: LifetimeSample) => void): () => void {
+    return this.ledger.trace(listener);
+  }
+
+  resolveResourceStack(stackId: number): string | undefined {
+    return this.ledger.stackOf(stackId);
+  }
+
+  renderResources(): RenderResources {
+    return this.lastFrameResources ?? this.ledger.snapshot();
+  }
+
+  onGpuTiming(listener: (sample: GpuTimingSample) => void): () => void {
+    return this.gpuTimings.subscribe(listener);
+  }
+
+  expireGpuTiming(frame: number): void {
+    this.cancelGpuTimingQuery(frame);
+    this.gpuTimings.expire(frame);
+  }
+
+  cancelPendingGpuTimings(reason: "expired" | "interrupted" = "interrupted"): void {
+    this.gpuTimings.cancelAll(reason);
+    this.cancelAllGpuTimingQueries();
+  }
+
+  protected cancelGpuTimingQuery(_frame: number): void {}
+  protected cancelAllGpuTimingQueries(): void {}
+
+  protected onDeviceGenerationLost(nextGeneration = this.ledger.deviceGeneration + 1): void {
+    const prev = this.ledger.deviceGeneration;
+    this.gpuTimings.onDeviceLoss(nextGeneration);
+    this.cancelAllGpuTimingQueries();
+    this.ledger.loseGeneration(prev, nextGeneration);
+  }
+
   protected publishCanvas() {
+    this._lastFramePresents++;
     this.canvasSample = this.views;
     for (const view of this.canvasSample) this.commitView(view);
   }
@@ -415,6 +512,7 @@ export abstract class RenderBase implements RenderApi {
   }
 
   protected publishTarget({ texture, view }: TargetView, resource?: unknown) {
+    this._lastFrameOffscreenWrites++;
     this.targetSamples.set(texture, { view, age: 0, resource });
     this.commitView(view);
   }

@@ -35,7 +35,7 @@ export class Effects {
   ) {
     this.areas = world.query(With(Area2D), With(Collider2D));
     this.surfaces = world.query(With(SurfaceVelocity2D), With(Collider2D));
-    this.c = world.columns(Collider2D);
+    this.c = world.readColumns(Collider2D);
   }
 
   belts(): Map<number, Belt> {

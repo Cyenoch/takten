@@ -80,9 +80,8 @@ export function defineRecordedCommand<const TName extends string>(
     build(b) {
       b.resource(resource);
       b.system(REPLAY_CLEAR_PHASE, `replay.clearCommand.${resource.name}`, ({ world }) => {
-        const view = world.rawResource(resource);
         return () => {
-          view.fill(0);
+          world.rawResource(resource).fill(0);
         };
       });
     },
@@ -103,7 +102,7 @@ export function defineRecordedCommand<const TName extends string>(
     },
     read(world) {
       assertWordReadable(resource);
-      const view = world.rawResource(resource);
+      const view = world.readRawResource(resource);
       return new DataView(view.buffer, view.byteOffset, view.byteLength).getUint32(0, true);
     },
     bytes(world) {

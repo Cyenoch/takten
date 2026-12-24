@@ -416,8 +416,13 @@ test.each(["SimParticles", "onDeath"] as const)(
       const message = `SimParticles cannot play "${path}" with authored zIndex`;
       expect(() => world.add(entity, SimParticles, { effect })).toThrow(message);
       expect(() => app.frame(STEP)).not.toThrow();
+      expect(world.getField(entity, SimParticles, "effect")).toBe(0);
       world.setField(entity, SimParticles, "effect", effect);
+      const before = world.snapshot();
       expect(() => app.frame(STEP)).toThrow(message);
+      expect(world.restoreStatus).toBe("ready");
+      expect(world.snapshot()).toEqual(before);
+      world.setField(entity, SimParticles, "effect", 0);
       expect(() => app.frame(STEP)).not.toThrow();
     } else {
       const parent = particles.effects.inline(burst(1, { onDeath: { effect: path, count: 1 } }));

@@ -125,7 +125,7 @@ export class Physics2DQueries implements Physics2DApi {
     this.masses = new BodyMass(app.world, this.colliders, this.shapes);
     this.ground = app.get(StaticGround2D) as StaticGround;
     this.settings = app.world.resource(Physics2DSettings);
-    this.c = app.world.columns(Collider2D);
+    this.c = app.world.readColumns(Collider2D);
   }
 
   batch<T>(fn: () => T): T {

@@ -6,12 +6,14 @@ import { logger } from "@takten/log";
 import { trackRenderTimeline } from "@takten/render";
 import type {
   ModelSurfaceOptions,
+  PhysicalResourceLedger,
   QualityTier,
   SpatialPick,
   SpatialShader,
   TargetView,
   View,
   View3D,
+  ViewCost,
   RenderSize,
   RenderFrameDiagnostic,
 } from "@takten/render";
@@ -86,6 +88,7 @@ export class SpatialFrame {
   private completedStep: number | undefined;
   private timeline: () => boolean;
   private readonly work: NonNullable<RenderFrameDiagnostic["spatial"]>["views"][number][] = [];
+  private readonly viewCostList: ViewCost[] = [];
   private readonly models: ReturnType<typeof registerModels>;
   private readonly outputs: Output[] = [];
   private generation: Generation | undefined;
@@ -104,7 +107,7 @@ export class SpatialFrame {
     this.timeline = trackRenderTimeline(app);
   }
 
-  connect(renderer: Renderer, device: SpatialDevice) {
+  connect(renderer: Renderer, device: SpatialDevice, ledger?: PhysicalResourceLedger) {
     // Pixi applies blend modes to children. Replace every pixel, including transparent ones.
     const layer = new Container();
     const picture = layer.addChild(new Sprite());
@@ -121,9 +124,15 @@ export class SpatialFrame {
         this.textureOf,
         this.visible,
         this.materials,
+        ledger,
       ),
       picker: new SpatialPicker(this.app, device, () => this.timeline()),
     };
+  }
+
+  backfillResources(): void {
+    this.generation?.device.backfillResources?.();
+    this.generation?.scene.backfillResources();
   }
 
   model(handle: number) {
@@ -145,7 +154,19 @@ export class SpatialFrame {
     };
   }
 
-  record(view: View3D, target: number | undefined, counter: FrameCounter, draw?: () => void) {
+  viewCosts(): readonly ViewCost[] {
+    return this.viewCostList.slice();
+  }
+
+  record(
+    view: View3D,
+    target: number | undefined,
+    counter: FrameCounter,
+    draw?: () => void,
+    pixelRatio = 1,
+    viewport = view.viewport,
+  ) {
+    const beforePasses = counter.passCount;
     const before = counter.drawCount;
     const beforeVertices = counter.vertexCount;
     const beforeIndirect = counter.indirectDrawCount;
@@ -155,24 +176,52 @@ export class SpatialFrame {
     const captures = device.captures;
     draw?.();
     const indirectDraws = counter.indirectDrawCount - beforeIndirect;
+    const viewDraws = counter.drawCount - before;
+    const viewInstances = scene.instanceCount - instances;
+    const viewCaptures = device.captures - captures;
+    const triangles = indirectDraws ? undefined : (counter.vertexCount - beforeVertices) / 3;
+    const skipped =
+      draw && device.skippedSceneInputs.length ? device.skippedSceneInputs.slice() : undefined;
     this.work.push({
       camera: view.camera,
       world: view.cameraWorld ? "presentation" : "game",
       ...(target !== undefined && { target }),
       refreshed: !!draw,
-      instances: scene.instanceCount - instances,
+      instances: viewInstances,
       ...(indirectDraws
         ? { indirectDraws }
         : {
             estimatedParticleCoveragePx: draw ? scene.particleCoverage(view) : 0,
-            triangles: (counter.vertexCount - beforeVertices) / 3,
+            triangles: triangles!,
           }),
-      captures: device.captures - captures,
-      ...(draw &&
-        device.skippedSceneInputs.length && {
-          skippedSceneInputs: device.skippedSceneInputs.slice(),
-        }),
-      draws: counter.drawCount - before,
+      captures: viewCaptures,
+      ...(skipped && { skippedSceneInputs: skipped }),
+      draws: viewDraws,
+    });
+    const key = this.outputs.find((k) => k.destination === target && matches(k.view, view));
+    const targetInfo = key ? device.viewTargetInfo?.(key) : undefined;
+    const physicalWidth = Math.max(1, Math.round(viewport.width * pixelRatio));
+    const physicalHeight = Math.max(1, Math.round(viewport.height * pixelRatio));
+    const samples = targetInfo?.samples ?? 1;
+    this.viewCostList.push({
+      view: {
+        world: view.cameraWorld ? "presentation" : "game",
+        entity: view.camera,
+        seat: view.seat ?? 0,
+        ...(target !== undefined ? { destination: target } : {}),
+      },
+      hdr: targetInfo?.hdr ?? false,
+      physicalWidth,
+      physicalHeight,
+      samples,
+      passes: counter.passCount - beforePasses,
+      draws: viewDraws,
+      instances: viewInstances,
+      ...(triangles !== undefined ? { triangles } : {}),
+      resolves: draw && samples > 1 ? 1 : 0,
+      opaqueCopies: viewCaptures,
+      intermediateBytes: targetInfo?.bytes ?? 0,
+      reasons: skipped ?? [],
     });
   }
 
@@ -247,6 +296,7 @@ export class SpatialFrame {
     const { device, scene, picker } = generation;
     this.completedStep = undefined;
     this.work.length = 0;
+    this.viewCostList.length = 0;
     device.beginFrame(seconds, quality);
     scene.beginFrame(alpha);
     const active = views.filter((view) => view.kind === "3d");

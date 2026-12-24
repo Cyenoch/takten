@@ -45,8 +45,8 @@ const liveInput = (goesRight = (step: number) => step % 30 < 20): Plugin => ({
   name: "input",
   build(b) {
     b.beforeStep("input.sample", ({ world }) => {
-      const bytes = world.rawResource(Input);
       return (app) => {
+        const bytes = world.rawResource(Input);
         bytes[0] = goesRight(app.stepIndex) ? 1 : 255;
         bytes[1] = 7;
       };
@@ -76,8 +76,8 @@ function game(options: GameOptions = {}): App {
   b.system("update", "walk", (app) => {
     const walkers = app.world.query(Position);
     const doors = app.world.query(Door);
-    const bytes = app.world.rawResource(Input);
     return (world) => {
+      const bytes = world.rawResource(Input);
       let limit = Infinity;
       doors.each((_, door) => (limit = door.x));
       walkers.each((_, p) => {
@@ -125,7 +125,7 @@ test("a missing explicit sampler on the reference leaves both Apps' live input i
   ).toThrow(/no step hook named "custom.sample"/);
   for (const target of [app, reference]) {
     target.step();
-    expect(target.world.rawResource(Input)[0]).toBe(1);
+    expect(target.world.readRawResource(Input)[0]).toBe(1);
   }
 });
 
@@ -152,8 +152,8 @@ test("overlapping players and failed setup release only their own input suspensi
   expect(reference.stepHookEnabled("input.sample")).toBe(false);
   replacement.dispose();
   for (const target of [app, reference]) target.step();
-  expect(app.world.rawResource(Input)[0]).toBe(1);
-  expect(reference.world.rawResource(Input)[0]).toBe(0);
+  expect(app.world.readRawResource(Input)[0]).toBe(1);
+  expect(reference.world.readRawResource(Input)[0]).toBe(0);
 });
 
 test("a recording holds the hash after every step and replays without live input", () => {
@@ -699,7 +699,7 @@ test("#48: shared input lists skip unregistered resources in minimal Apps while 
     }
     if (options.recorder) b.use(options.recorder.plugin);
     b.system("update", "move", (app) => () => {
-      const dx = options.withInput !== false && app.world.rawResource(Input)[0] === 1 ? 2 : 1;
+      const dx = options.withInput !== false && app.world.readRawResource(Input)[0] === 1 ? 2 : 1;
       app.world.query(Position).each((_, p) => {
         p.x += dx;
       });
@@ -759,7 +759,7 @@ test("#48: shared input lists skip unregistered resources in minimal Apps while 
       .use(replayPlugin);
     if (recorder) b.use(recorder.plugin);
     b.system("update", "move-full", (app) => () => {
-      const dx = app.world.rawResource(Input)[0] === 1 ? 2 : 1;
+      const dx = app.world.readRawResource(Input)[0] === 1 ? 2 : 1;
       const bonus = Cmd.read(app.world);
       app.world.query(Position).each((_, p) => {
         p.x += dx + bonus;
@@ -834,7 +834,7 @@ test("#49: ReplayPlayer auto-detects input.sample on minimal and standard Apps w
       .use(replayPlugin);
     if (recorder) b.use(recorder.plugin);
     b.system("update", "step-x", (app) => () => {
-      const dx = app.world.rawResource(Input)[0] === 9 ? 5 : 1;
+      const dx = app.world.readRawResource(Input)[0] === 9 ? 5 : 1;
       app.world.query(Position).each((_, p) => {
         p.x += dx;
       });
@@ -905,7 +905,7 @@ test("#49: ReplayPlayer auto-detects input.sample on minimal and standard Apps w
       });
     if (recorder) b.use(recorder.plugin);
     b.system("update", "move-custom", (app) => () => {
-      const dx = app.world.rawResource(Input)[0] ?? 0;
+      const dx = app.world.readRawResource(Input)[0] ?? 0;
       app.world.query(Position).each((_, p) => {
         p.x += dx;
       });
@@ -974,7 +974,7 @@ test("ReplayPlayer auto-disables scenes.sample alongside input.sample during non
       if (code !== 0) world.rawResource(SceneInputStub)[0] = code;
     });
     b.system("update", "apply-scene-input", ({ world }) => () => {
-      const code = world.rawResource(SceneInputStub)[0] ?? 0;
+      const code = world.readRawResource(SceneInputStub)[0] ?? 0;
       world.query(Position).each((_, p) => {
         p.x += code;
       });

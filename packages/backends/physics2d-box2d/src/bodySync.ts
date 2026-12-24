@@ -392,6 +392,7 @@ export class BodySync {
     const { slotFloats, slotWords } = native;
     const { frames } = this.colliders;
     const n = moved.length;
+    if (n > 0) world.markMutated();
     for (let i = 0; i < n; i++) {
       const slot = moved[i]!;
       const at = slot * SLOT_WORDS;

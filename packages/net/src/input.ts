@@ -40,7 +40,7 @@ export function blockInput(options: BlockInputOptions): BlockInput {
   const { name, seats, byteLength, sample, predict, isValid } = options;
   const resource = defineRawResource(`NetInput:${name}`, seats * byteLength);
   const read = (app: App, seat: number) =>
-    app.world.rawResource(resource).subarray(seat * byteLength, (seat + 1) * byteLength);
+    app.world.readRawResource(resource).subarray(seat * byteLength, (seat + 1) * byteLength);
   return {
     resources: [resource],
     byteLength,
@@ -48,6 +48,10 @@ export function blockInput(options: BlockInputOptions): BlockInput {
     ...(predict && { predict }),
     ...(isValid && { isValid }),
     read,
-    write: (app, seat, block) => read(app, seat).set(block),
+    write(app, seat, block) {
+      const target = read(app, seat);
+      app.world.markMutated();
+      target.set(block);
+    },
   };
 }

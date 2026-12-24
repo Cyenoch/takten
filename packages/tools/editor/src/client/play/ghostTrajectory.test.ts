@@ -52,14 +52,14 @@ function createGhostTestGame(withInputSampler = true) {
     .resource(Input);
   if (withInputSampler) {
     builder.beforeStep("input.sample", ({ world }) => {
-      const bytes = world.rawResource(Input);
       return ({ stepIndex }) => {
+        const bytes = world.rawResource(Input);
         bytes[0] = stepIndex % 3;
       };
     });
   }
   builder.system("update", "move", ({ world }) => () => {
-    const boost = world.rawResource(Input)[0] ?? 0;
+    const boost = world.readRawResource(Input)[0] ?? 0;
     world.query(Mover, Transform2D).each((eid) => {
       const { vx, vy } = world.get(eid, Mover);
       const t = world.get(eid, Transform2D);
@@ -129,7 +129,7 @@ test("a recorded scene change replays once and live samplers work after baseline
   expect(timeline.next()).toBeNull();
   expect(live.status).toBe("completed");
   expect(currentScene(app.world).file).toBe("b.scene");
-  expect(app.world.rawResource(Input)[0]).toBe(1);
+  expect(app.world.readRawResource(Input)[0]).toBe(1);
 });
 
 test("a fault in a temporary baseline releases its sampler before the edited game continues", () => {
@@ -161,7 +161,7 @@ test("a fault in a temporary baseline releases its sampler before the edited gam
   const live = requestSceneChange(app, "b.scene");
   app.step();
   expect(live.status).toBe("completed");
-  expect(app.world.rawResource(Input)[0]).toBe(1);
+  expect(app.world.readRawResource(Input)[0]).toBe(1);
 });
 
 describe("Deliverable 1: Ghost Trajectory branch comparison", () => {

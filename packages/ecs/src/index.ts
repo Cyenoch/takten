@@ -11,6 +11,7 @@ export {
   isNullEntity,
   makeEntityId,
   type DenseIndex,
+  type EcsCapacityDetail,
   type EcsErrorCode,
   type EntityId,
   type SlotIndex,
@@ -124,7 +125,14 @@ export {
 
 export { Schedule, createSchedule, type PhaseOptions, type SystemFn } from "./schedule";
 
-export { SnapshotBuffer, SnapshotRing, type SnapshotEntry } from "./snapshot";
+export {
+  SnapshotBuffer,
+  SnapshotRing,
+  inspectSnapshot,
+  type SnapshotEntry,
+  type SnapshotReport,
+  type SnapshotTableReport,
+} from "./snapshot";
 
 export {
   World,

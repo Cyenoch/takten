@@ -141,7 +141,7 @@ export class Avoidance {
   /** Takes in where everyone is. Call it before anything moves. */
   begin(): void {
     const { world, agents, bodies, byEntity, head, next } = this;
-    const ac = world.columns(NavAgent);
+    const ac = world.readColumns(NavAgent);
     const aVx = ac.vx;
     const aVy = ac.vy;
     const aRadius = ac.radius;
@@ -150,14 +150,14 @@ export class Avoidance {
     const aGoalX = ac.goalX;
     const aGoalY = ac.goalY;
     const aSpeed = ac.speed;
-    const vc = world.columns(NavAvoidance);
+    const vc = world.readColumns(NavAvoidance);
     const vLayers = vc.layers;
     const vPriority = vc.priority;
     const vMask = vc.mask;
     const vDistance = vc.distance;
     const vHorizon = vc.horizon;
     const vMaxNeighbors = vc.maxNeighbors;
-    const tc = world.columns(Transform2D);
+    const tc = world.readColumns(Transform2D);
     const tX = tc.x;
     const tY = tc.y;
     const slots = agents.slots();
@@ -225,7 +225,7 @@ export class Avoidance {
     this.obstacles.length = 0;
     const obsSlots = this.obstacleQuery.slots();
     if (obsSlots.length > 0) {
-      const oc = world.columns(NavObstacle);
+      const oc = world.readColumns(NavObstacle);
       const oAvoid = oc.avoid;
       const oVx = oc.vx;
       const oVy = oc.vy;

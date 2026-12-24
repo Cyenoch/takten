@@ -798,7 +798,7 @@ function measureLiveWords(world: World, bytes: Uint8Array): number {
 }
 
 function compactShaderParams(world: World): Uint8Array {
-  const bytes = world.rawResource(ShaderParamData);
+  const bytes = world.readRawResource(ShaderParamData);
   const totalWords = bytes.byteLength >>> 2;
   if (totalWords <= 1) return bytes;
   const dv = viewOf(bytes);
@@ -814,7 +814,9 @@ function compactShaderParams(world: World): Uint8Array {
     const recordWords = RECORD_HEADER_WORDS + size;
     if (isRecordLive(world, entity, isPost, at, token)) {
       if (writeWord !== at) {
-        bytes.copyWithin(writeWord * 4, at * 4, (at + recordWords) * 4);
+        world
+          .rawResource(ShaderParamData)
+          .copyWithin(writeWord * 4, at * 4, (at + recordWords) * 4);
         const comp = (isPost ? PostShader : Material) as typeof Material;
         world.mutate(entity, comp, ({ params }) => {
           params.set(13, writeWord);
@@ -868,7 +870,7 @@ function allocateExtendedRecord(
   hashes: LayoutHash,
 ): { readonly bytes: Uint8Array; readonly wordOffset: number; readonly token: number } {
   const recordBytes = (RECORD_HEADER_WORDS + size) * 4;
-  let bytes = world.rawResource(ShaderParamData);
+  let bytes = world.readRawResource(ShaderParamData);
   if (bytes.byteLength === 0) {
     if (4 + recordBytes > ShaderParamData.maxByteLength) {
       throw new Error(
@@ -891,6 +893,7 @@ function allocateExtendedRecord(
     if (recSize <= 0 || at + RECORD_HEADER_WORDS + recSize > totalWords) break;
     const recToken = dv.getUint32(base + 12, true);
     if (recSize === size && !isRecordLive(world, recEntity, recIsPost, at, recToken)) {
+      bytes = world.rawResource(ShaderParamData);
       const token = nextAllocToken(dv);
       bytes.fill(0, base + RECORD_HEADER_WORDS * 4, base + (RECORD_HEADER_WORDS + size) * 4);
       writeRecordHeader(dv, at, entity, isPost, size, hashes, token);
@@ -1041,10 +1044,10 @@ export function setUniforms<U extends Uniforms>(
       if (hasParamStore) {
         const link = paramLinkOf(params);
         if (link) {
-          const bytes = world.rawResource(ShaderParamData);
+          const bytes = world.readRawResource(ShaderParamData);
           const matched = matchRecord(bytes, link.wordOffset, entity, isPost, link.token);
           if (matched) {
-            clearRecord(bytes, link.wordOffset, matched.size);
+            clearRecord(world.rawResource(ShaderParamData), link.wordOffset, matched.size);
             for (let i = 0; i < MAX_SHADER_PARAMS; i++) params.set(i, 0);
           }
         }
@@ -1067,7 +1070,7 @@ export function setUniforms<U extends Uniforms>(
   }
 
   const hashes = shaderLayoutHashes(shader);
-  let bytes = world.rawResource(ShaderParamData);
+  let bytes = world.readRawResource(ShaderParamData);
   const matched = currentLink
     ? matchRecord(bytes, currentLink.wordOffset, entity, isPost, currentLink.token)
     : null;
@@ -1084,9 +1087,12 @@ export function setUniforms<U extends Uniforms>(
     matched.hash1 === hashes.hash1 &&
     matched.hash2 === hashes.hash2
   ) {
+    if (writes.length === 0) return;
+    bytes = world.rawResource(ShaderParamData);
     wordOffset = currentLink.wordOffset;
     token = currentLink.token;
   } else if (matched && currentLink && matched.size === totalSize) {
+    bytes = world.rawResource(ShaderParamData);
     const dv = viewOf(bytes);
     wordOffset = currentLink.wordOffset;
     token = nextAllocToken(dv);
@@ -1164,7 +1170,7 @@ function copyShaderParams(
         if (
           link &&
           matchRecord(
-            world.rawResource(ShaderParamData),
+            world.readRawResource(ShaderParamData),
             link.wordOffset,
             entity,
             isPost,
@@ -1187,7 +1193,7 @@ function copyShaderParams(
     target.fill(0, offset, offset + totalSize);
     return;
   }
-  const bytes = world.rawResource(ShaderParamData);
+  const bytes = world.readRawResource(ShaderParamData);
   const matched = matchRecord(bytes, link.wordOffset, entity, isPost, link.token);
   const hashes = shaderLayoutHashes(shader);
   if (

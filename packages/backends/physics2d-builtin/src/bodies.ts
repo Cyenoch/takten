@@ -66,7 +66,7 @@ export class Bodies {
     this.ofSlot = new Uint16Array(world.maxEntities + 1);
     this.declared = world.query(With(RigidBody2D));
     this.query = world.query(Read(RigidBody2D), Velocity2D, Transform2D);
-    this.body = world.columns(RigidBody2D);
+    this.body = world.readColumns(RigidBody2D);
     this.velocity = world.columns(Velocity2D);
     this.transform = world.columns(Transform2D);
   }
@@ -246,6 +246,7 @@ export class Bodies {
   }
 
   writeBack(): void {
+    if (this.count > 1) this.world.markMutated();
     const { pr, px, py, transform, velocity } = this;
     for (let i = 1; i < this.count; i++) {
       const slot = this.slots[i]!;

@@ -126,6 +126,14 @@ export function navigationPlugin({
 
       b.system("update", "navigation.steer", (app) => {
         const internals = app.get(NavigationInternals);
+        app.registerBudget("navigation", "search", "work", searchBudget, () => ({
+          used: internals.stats.nodes,
+          capacity: searchBudget,
+        }));
+        app.registerBudget("navigation", "flow", "work", flowBudget, () => ({
+          used: internals.stats.flowNodes,
+          capacity: flowBudget,
+        }));
         const steer = createSteering(
           app,
           searchBudget,

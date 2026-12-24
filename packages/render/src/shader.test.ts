@@ -229,7 +229,7 @@ test("extended shader params follow entity component removal, World snapshot/res
   expect(afterReadd[9]).toBe(0);
 
   // Destroying and spawning in the same slot reuses Arena space without leaking stale values or growing bytes.
-  const bytesAfterOne = world.rawResource(ShaderParamData).byteLength;
+  const bytesAfterOne = world.readRawResource(ShaderParamData).byteLength;
   for (let i = 0; i < 20; i++) {
     world.destroyImmediate(world.entityAtSlot(world.slotOf(e)));
     const next = world.spawn();
@@ -238,11 +238,11 @@ test("extended shader params follow entity component removal, World snapshot/res
     setUniforms(world, next, Material, hazardLiquid, { uCount: i + 10 });
     expect(readShaderParams(world, next, Material, hazardLiquid)[2]).toBe(i + 10);
   }
-  expect(world.rawResource(ShaderParamData).byteLength).toBe(bytesAfterOne);
+  expect(world.readRawResource(ShaderParamData).byteLength).toBe(bytesAfterOne);
 
   // Restoring back to before any extended uniforms were written resets everything to 0 bytes / 0 values.
   world.restore(snapAt0);
-  expect(world.rawResource(ShaderParamData).byteLength).toBe(0);
+  expect(world.readRawResource(ShaderParamData).byteLength).toBe(0);
   expect(readShaderParams(world, e, Material, hazardLiquid)[2]).toBe(0);
 });
 

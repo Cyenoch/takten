@@ -45,7 +45,7 @@ export function colliderFeed(app: App, options: ColliderFeedOptions = {}): NavMe
   const { mask = 0xffffffff, include = () => true } = options;
   const { world } = app;
   const query = world.query(Collider2D, Transform2D);
-  const c = world.columns(Collider2D);
+  const c = world.readColumns(Collider2D);
   const frames = new Frames(world);
   const at = frame();
 

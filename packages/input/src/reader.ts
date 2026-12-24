@@ -87,16 +87,24 @@ function lookup(map: ReadonlyMap<string, number>, kind: string, name: string): n
  * Its length is the size of a block.
  */
 export function playerInput(app: App, actions: Actions, player: number): Uint8Array {
+  const block = playerBlock(app, actions, player);
+  app.world.markMutated();
+  return block;
+}
+
+function playerBlock(app: App, actions: Actions, player: number): Uint8Array {
   const { stride, players } = actions.layout;
   if (!Number.isInteger(player) || player < 0 || player >= players) {
     throw new RangeError(`[input] there is no player ${player}, only ${players}`);
   }
-  return app.world.rawResource(actions.resource).subarray(player * stride, (player + 1) * stride);
+  return app.world
+    .readRawResource(actions.resource)
+    .subarray(player * stride, (player + 1) * stride);
 }
 
 /** @internal All players' history words. */
 export function historyWords(app: App, actions: Actions): Uint32Array {
-  const bytes = app.world.rawResource(actions.history);
+  const bytes = app.world.readRawResource(actions.history);
   return new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
 }
 
@@ -106,7 +114,7 @@ export function readInput<D extends ActionDefs, C extends string>(
   actions: Actions<D, C>,
   player = 0,
 ): InputReader<D, C> {
-  const bytes = playerInput(app, actions, player);
+  const bytes = playerBlock(app, actions, player);
   const { bits } = actions.layout;
   const { stride, combos } = actions.historyLayout;
   const history = historyWords(app, actions).subarray(player * stride, (player + 1) * stride);
@@ -120,7 +128,10 @@ export function readInput<D extends ActionDefs, C extends string>(
     ...readInputBlock(actions, bytes),
     buffered,
     consume(name) {
-      history[wordOf(name)] = 0;
+      const word = wordOf(name);
+      if (history[word] === 0) return;
+      app.world.markMutated();
+      history[word] = 0;
     },
     combo: (name) => buffered(name, 0),
   };

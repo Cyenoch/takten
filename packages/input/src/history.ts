@@ -1,3 +1,4 @@
+import type { World } from "@takten/ecs";
 import type { ActionDefs, ComboDef, Direction } from "./actions";
 import { getBit, OFFSET, VALUE_SCALE, type InputLayout } from "./layout";
 
@@ -113,6 +114,7 @@ function directionOf(x: number, y: number): number {
 
 /** Takes in the input of one step. `words` is the history of all players. */
 export function updateHistory(
+  world: World,
   layout: InputLayout,
   history: HistoryLayout,
   bytes: Uint8Array,
@@ -127,14 +129,20 @@ export function updateHistory(
     const base = player * history.stride;
     const down = block + OFFSET.bits + layout.bitBytes;
     for (let bit = 0; bit < layout.bitCount; bit++) {
-      if (getBit(bytes, down, bit)) words[base + bit] = now;
+      if (getBit(bytes, down, bit)) {
+        world.markMutated();
+        words[base + bit] = now;
+      }
     }
     history.vectors.forEach(({ value, word }, i) => {
       const x = view.getInt16(block + value, true) / VALUE_SCALE;
       const y = view.getInt16(block + value + 2, true) / VALUE_SCALE;
       const direction = directionOf(x, y);
       turned[i] = direction === words[base + word] ? 0 : direction;
-      words[base + word] = direction;
+      if (direction !== words[base + word]) {
+        world.markMutated();
+        words[base + word] = direction;
+      }
     });
     for (const { steps, prefix, within, done } of history.plans) {
       const pressed = (k: number) => {
@@ -145,7 +153,10 @@ export function updateHistory(
       // From the end, so that one press does not count for two steps of the combo.
       for (let k = steps.length - 1; k >= 0; k--) {
         if (!pressed(k)) continue;
-        if (k === 0 || (at(k - 1) > 0 && now - at(k - 1) <= within)) words[base + prefix + k] = now;
+        if (k === 0 || (at(k - 1) > 0 && now - at(k - 1) <= within)) {
+          world.markMutated();
+          words[base + prefix + k] = now;
+        }
       }
       // Presses within one step have no order, so they count in the order of the combo, each once.
       for (let k = 1; k < steps.length; k++) {
@@ -156,9 +167,13 @@ export function updateHistory(
           steps[j]?.direction === steps[k]?.direction;
         let used = false;
         for (let j = k - 1; j >= 0 && at(j) === now; j--) used ||= same(j);
-        if (!used) words[base + prefix + k] = now;
+        if (!used) {
+          world.markMutated();
+          words[base + prefix + k] = now;
+        }
       }
       if (at(steps.length - 1) !== now) continue;
+      world.markMutated();
       words[base + done] = now;
       // The next one starts over: its presses are not shared with this one.
       words.fill(0, base + prefix, base + prefix + steps.length);

@@ -1,7 +1,7 @@
 import type { SurfaceProgram } from "./programs";
-import { activeDiagnostic } from "../diagnostics";
+import { activeDiagnostic, type DiagnosticSession } from "../diagnostics";
 import {
-  type FrameSubmissions,
+  type PhysicalResourceLedger,
   type SpatialShader,
   effectLimits,
   pickQuality,
@@ -40,6 +40,9 @@ export interface ViewColor {
 export interface SpatialDevice {
   /** Retire scene resources before Three replaces its WebGL renderer in place. */
   onContextLoss?(release: () => void): () => void;
+  /** Optional physical resource ledger for lifetime attribution. */
+  attachLedger?(ledger: PhysicalResourceLedger): void;
+  backfillResources?(): void;
   readonly volumes?: import("../fields/volume").FluidVolumes;
   readonly particleCompute?: import("../compute/runtime").ParticleCompute;
   readonly captures: number;
@@ -60,6 +63,14 @@ export interface SpatialDevice {
   sample(texture: Texture, role?: "color" | "data" | "environment"): ThreeTexture;
   retainCoverage(texture: ThreeTexture): (() => void) | undefined;
   targetBytes(): number;
+  /** Physical target metrics of a single view's current render targets. */
+  viewTargetInfo?(key: object):
+    | {
+        readonly bytes: number;
+        readonly hdr: boolean;
+        readonly samples: number;
+      }
+    | undefined;
   /** A named Pixi target has just been redrawn. */
   refresh(texture: Texture): void;
   enter(): void;
@@ -109,13 +120,21 @@ interface Picture<T> {
   linear: T;
   display: T;
   published?: Published;
+  linearId?: number;
+  displayId?: number;
+  publishedId?: number;
+  opaqueId?: number;
+  framebufferId?: number;
 }
 
 interface Sample<T> {
   target: T;
   borrowed?: ExternalTexture;
   references: number;
+  producerDisposed: boolean;
   dirty: boolean;
+  ledgerId?: number;
+  baselineReaders?: number;
   dispose(): void;
 }
 
@@ -149,6 +168,71 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
   let filterBytes = 0;
   let capabilities: GpuCaps | undefined;
   let quality: QualityTier | undefined;
+  let ledger: PhysicalResourceLedger | undefined;
+  let nextReaderId = 1;
+
+  function trackPicture(picture: Picture<T>): void {
+    if (!ledger?.tracking) return;
+    const { linear, opaque } = picture;
+    const pixels = linear.width * linear.height;
+    const colorBytes = linear.texture.type === HalfFloatType ? 8 : 4;
+    if (!ledger.isLive(picture.linearId)) {
+      picture.linearId = ledger.create({
+        resourceClass: "target",
+        owner: "spatial.view.linear",
+        bytes: pixels * (colorBytes * (1 + linear.samples) + 4 * Math.max(1, linear.samples)),
+        pass: "world3D",
+      });
+      picture.displayId = ledger.create({
+        resourceClass: "target",
+        owner: "spatial.view.display",
+        bytes: pixels * 4,
+        pass: "world3D.encode",
+      });
+      picture.framebufferId = ledger.create({
+        resourceClass: "framebuffer",
+        owner: "spatial.view.fbo",
+        bytes: 0,
+        pass: "world3D",
+      });
+    }
+    if (picture.published && pixi.name === "webgpu" && !ledger.isLive(picture.publishedId))
+      picture.publishedId = ledger.create({
+        resourceClass: "texture",
+        owner: "spatial.view.published",
+        bytes: pixels * 4,
+      });
+    if (opaque && !ledger.isLive(picture.opaqueId))
+      picture.opaqueId = ledger.create({
+        resourceClass: "target",
+        owner: "spatial.view.opaque",
+        bytes: pixels * (colorBytes + 4),
+        pass: "world3D.opaque",
+      });
+  }
+
+  function trackSample(sample: Sample<T>): void {
+    if (!ledger?.tracking || ledger.isLive(sample.ledgerId)) return;
+    const { target } = sample;
+    sample.ledgerId = ledger.create({
+      resourceClass: "texture",
+      owner: "spatial.sample",
+      bytes: target.width * target.height * (target.texture.type === HalfFloatType ? 8 : 4),
+    });
+    sample.baselineReaders = 0;
+    if (sample.producerDisposed) ledger.retire(sample.ledgerId);
+  }
+
+  function pictureBytes(picture: Picture<T>): number {
+    const { linear, display, published, opaque } = picture;
+    const pixels = linear.width * linear.height;
+    const color = linear.texture.type === HalfFloatType ? 8 : 4;
+    let bytes = pixels * (color * (1 + linear.samples) + 4 * Math.max(1, linear.samples));
+    if (opaque) bytes += pixels * (color + 4);
+    bytes += display.width * display.height * 4;
+    if (published && pixi.name === "webgpu") bytes += pixels * 4;
+    return bytes;
+  }
 
   function caps() {
     return (capabilities ??= transfer.caps());
@@ -158,6 +242,11 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     const picture = pictures.get(key);
     if (!picture) return;
     pictures.delete(key);
+    if (picture.linearId !== undefined) ledger?.release(picture.linearId);
+    if (picture.displayId !== undefined) ledger?.release(picture.displayId);
+    if (picture.publishedId !== undefined) ledger?.release(picture.publishedId);
+    if (picture.opaqueId !== undefined) ledger?.release(picture.opaqueId);
+    if (picture.framebufferId !== undefined) ledger?.release(picture.framebufferId);
     picture.published?.dispose();
     picture.display.dispose();
     picture.linear.dispose();
@@ -178,19 +267,21 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       sample.dirty = true;
     };
     const dispose = () => {
+      if (sample.producerDisposed) return;
+      sample.producerDisposed = true;
       map.delete(texture);
       texture.off("destroy", dispose).off("update", dispose);
       source.off("unload", dispose).off("update", invalidate);
       sample.borrowed?.dispose();
       releaseVersion(sample);
     };
+    const targetWidth = Math.round(texture.width * source.resolution);
+    const targetHeight = Math.round(texture.height * source.resolution);
+    const sampleType = caps().halfFloatTargets ? HalfFloatType : UnsignedByteType;
     const sample: Sample<T> = {
-      target: new Target(
-        Math.round(texture.width * source.resolution),
-        Math.round(texture.height * source.resolution),
-        { type: caps().halfFloatTargets ? HalfFloatType : UnsignedByteType, depthBuffer: false },
-      ),
+      target: new Target(targetWidth, targetHeight, { type: sampleType, depthBuffer: false }),
       references: 1,
+      producerDisposed: false,
       dirty: true,
       dispose,
     };
@@ -202,8 +293,17 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
   }
 
   function releaseVersion(sample: Sample<T>) {
-    if (--sample.references) return;
+    if (--sample.references > 0) {
+      if (sample.producerDisposed && sample.ledgerId !== undefined) {
+        ledger?.retire(sample.ledgerId);
+      }
+      return;
+    }
     versions.delete(sample.target.texture);
+    if (sample.ledgerId !== undefined) {
+      ledger?.release(sample.ledgerId);
+      sample.ledgerId = undefined;
+    }
     const environment = environments.get(sample);
     if (environment) {
       environments.delete(sample);
@@ -276,6 +376,23 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
   }
 
   return {
+    attachLedger(nextLedger) {
+      ledger = nextLedger;
+      this.backfillResources?.();
+    },
+    backfillResources() {
+      for (const picture of pictures.values()) trackPicture(picture);
+      for (const sample of versions.values()) {
+        trackSample(sample);
+        if (!ledger?.tracking || sample.ledgerId === undefined) continue;
+        const readers = sample.references - (sample.producerDisposed ? 0 : 1);
+        const missing = readers - ledger.readersOf(sample.ledgerId).length;
+        for (let i = 0; i < missing; i++) {
+          sample.baselineReaders = (sample.baselineReaders ?? 0) + 1;
+          ledger.addReader(sample.ledgerId, "coverage:baseline:" + sample.baselineReaders);
+        }
+      }
+    },
     createProgram: transfer.createProgram,
     onContextLoss: transfer.onContextLoss,
     particleCompute: transfer.particleCompute,
@@ -294,19 +411,22 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     leave,
     release,
     restore,
+    viewTargetInfo(key) {
+      const picture = pictures.get(key);
+      if (!picture) return undefined;
+      return {
+        bytes: pictureBytes(picture),
+        hdr: picture.linear.texture.type === HalfFloatType,
+        samples: Math.max(1, picture.linear.samples || 1),
+      };
+    },
     targetBytes() {
       let bytes = filterBytes + (transfer.volumes?.bytes() ?? 0);
       for (const cube of environments.values()) {
         bytes += cubeBytes(cube.width, cube.texture.mipmaps.length);
       }
-      for (const { linear, display, published, opaque } of pictures.values()) {
-        const pixels = linear.width * linear.height;
-        const color = linear.texture.type === HalfFloatType ? 8 : 4;
-        // Resolved color, optional MSAA color, depth, display, and WebGPU's separate copy.
-        bytes += pixels * (color * (1 + linear.samples) + 4 * Math.max(1, linear.samples));
-        if (opaque) bytes += pixels * (color + 4);
-        bytes += display.width * display.height * 4;
-        if (published && pixi.name === "webgpu") bytes += pixels * 4;
+      for (const picture of pictures.values()) {
+        bytes += pictureBytes(picture);
       }
       for (const { target } of versions.values()) {
         bytes += target.width * target.height * (target.texture.type === HalfFloatType ? 8 : 4);
@@ -317,7 +437,21 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       const sample = versions.get(texture);
       if (!sample) return;
       sample.references++;
-      return () => releaseVersion(sample);
+      const trackedId = ledger?.tracking ? sample.ledgerId : undefined;
+      const readerId = nextReaderId++;
+      if (trackedId !== undefined) ledger?.addReader(trackedId, "coverage:" + readerId);
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        if (sample.ledgerId !== undefined) {
+          if (trackedId === sample.ledgerId)
+            ledger?.removeReader(trackedId, "coverage:" + readerId);
+          else if (sample.baselineReaders)
+            ledger?.removeReader(sample.ledgerId, "coverage:baseline:" + sample.baselineReaders--);
+        }
+        releaseVersion(sample);
+      };
     },
     beginFrame(seconds, tier) {
       captures = 0;
@@ -344,6 +478,7 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
         };
         pictures.set(key, picture);
       }
+      trackPicture(picture);
       enter();
       try {
         transfer.renderer.setClearColor(options.clearColor, options.clearAlpha);
@@ -367,16 +502,23 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
         const depth = volume || (programs?.some(({ shader }) => shader.spatial.depth) ?? false);
         const capture = depth || programs?.some(({ shader }) => shader.spatial.color);
         if (picture.opaque && (!capture || !!picture.opaque.depthTexture !== depth)) {
+          if (picture.opaqueId !== undefined) {
+            ledger?.release(picture.opaqueId);
+            picture.opaqueId = undefined;
+          }
           picture.opaque.dispose();
           picture.opaque = undefined;
         }
         if (capture) {
           // Keep the sampled pass single-sample on both devices. WebGPU has no
           // automatic multisample depth resolve. The final pass keeps its MSAA.
-          picture.opaque ??= new Target(width, height, {
-            type,
-            ...(depth && { depthTexture: new DepthTexture(width, height) }),
-          });
+          if (!picture.opaque) {
+            picture.opaque = new Target(width, height, {
+              type,
+              ...(depth && { depthTexture: new DepthTexture(width, height) }),
+            });
+            trackPicture(picture);
+          }
           transfer.bind(picture.opaque);
           drawOpaque(transfer.renderer, scene, camera);
           captures++;
@@ -387,15 +529,18 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
         try {
           if (volume) transfer.volumes!.draw(scene, picture.opaque!.depthTexture!);
           transfer.particleCompute?.draw(scene, camera, options.view);
-          const submissions = options.view && activeDiagnostic(pixi)?.submissions;
-          if (submissions) drawTracked(transfer.renderer, scene, camera, submissions);
+          const diagnostic = options.view && activeDiagnostic(pixi);
+          if (diagnostic) drawTracked(transfer.renderer, scene, camera, diagnostic);
           else transfer.renderer.render(scene, camera);
         } finally {
           transfer.particleCompute?.detach();
         }
         transfer.bind(picture.display);
         transfer.encode(picture.linear.texture, options);
-        picture.published ??= transfer.publish(picture.display);
+        if (!picture.published) {
+          picture.published = transfer.publish(picture.display);
+          trackPicture(picture);
+        }
         picture.published.update();
         return picture.published.texture;
       } finally {
@@ -414,6 +559,8 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       const prior = map.get(texture);
       if (prior?.dirty && prior.references > 1) prior.dispose();
       const sample = map.get(texture) ?? createSample(texture, map);
+      trackSample(sample);
+      activeDiagnostic(pixi)?.read(texture.source);
       if (sample.dirty) {
         convert(texture, sample, role === "data");
         if (role === "environment") prefilter(sample);
@@ -435,13 +582,14 @@ function drawTracked(
   renderer: SpatialDevice["renderer"],
   scene: Scene,
   camera: Camera,
-  submissions: FrameSubmissions,
+  diagnostic: DiagnosticSession,
 ) {
+  const { submissions } = diagnostic;
   const previous = new Map<Mesh, Mesh["onAfterRender"]>();
   try {
     for (const root of scene.children) {
-      const { world, entity, entities, particles } = root.userData;
-      if (world !== submissions.world && !particles) continue;
+      const { world, entity, entities, particles, modelInstance } = root.userData;
+      if (!modelInstance && (!submissions || (world !== submissions.world && !particles))) continue;
       root.traverseVisible((mesh) => {
         if (!(mesh instanceof Mesh)) return;
         const after = mesh.onAfterRender;
@@ -449,6 +597,8 @@ function drawTracked(
         mesh.onAfterRender = function (...args) {
           after.apply(this, args);
           if (args[2] !== camera) return;
+          if (modelInstance) diagnostic.recordModel(modelInstance.path);
+          if (!submissions || (world !== submissions.world && !particles)) return;
           if (particles) submissions.particles.add(particles);
           else if (entities) for (const id of entities) submissions.entities.add(id);
           else submissions.entities.add(entity);

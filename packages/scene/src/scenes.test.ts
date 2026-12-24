@@ -91,11 +91,8 @@ const documents = new Map(
 const built = (file: string) => buildScene(file, { documents, registry });
 
 function pinText(world: World, text: string): number {
-  const words = new Uint32Array(
-    world.rawResource(Texts).buffer,
-    world.rawResource(Texts).byteOffset,
-    16,
-  );
+  const { buffer, byteOffset } = world.rawResource(Texts);
+  const words = new Uint32Array(buffer, byteOffset, 16);
   const hash = hashString(text);
   const free = words.findIndex((word, i) => i % 2 === 0 && (word === 0 || word === hash));
   words[free] = hash;
@@ -125,7 +122,7 @@ function start(recorder?: Recorder): { app: App; hall: SceneInstance } {
     });
     const walkers = world.query(Walker, Transform2D);
     return () => {
-      const asked = world.rawResource(Input)[0];
+      const asked = world.readRawResource(Input)[0];
       if (asked === 1) requestScene(world, CAVE);
       if (asked === 2) requestScene(world, HALL);
       walkers.each((_, __, t) => void (t.x += 1 + world.rng.nextFloat()));

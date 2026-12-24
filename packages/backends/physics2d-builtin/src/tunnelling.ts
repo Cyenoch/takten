@@ -39,7 +39,7 @@ export class Tunnelling {
     this.bodies = bodies;
     this.activity = activity;
     this.planes = planes;
-    this.c = world.columns(Collider2D);
+    this.c = world.readColumns(Collider2D);
   }
 
   run(reach: number, unitsPerMeter: number): void {

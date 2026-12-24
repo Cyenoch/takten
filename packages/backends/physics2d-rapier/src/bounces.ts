@@ -49,7 +49,7 @@ export class Bounces {
     private readonly simulated: Simulated,
   ) {
     this.settings = world.resource(Physics2DSettings);
-    this.c = world.columns(Collider2D);
+    this.c = world.readColumns(Collider2D);
   }
 
   /** After a step in which nothing bounced. The slots still have the velocities from before it. */

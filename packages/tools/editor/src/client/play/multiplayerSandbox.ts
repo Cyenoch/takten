@@ -89,7 +89,7 @@ function recordBoundedHash(map: Map<number, number>, step: number, hash: number)
 }
 
 function readSeatMasks(app: App): { readonly now: number; readonly prev: number } {
-  const { buffer, byteOffset } = app.world.rawResource(NetSeats);
+  const { buffer, byteOffset } = app.world.readRawResource(NetSeats);
   const view = new Uint32Array(buffer, byteOffset, 2);
   return { now: view[0] ?? 0, prev: view[1] ?? 0 };
 }

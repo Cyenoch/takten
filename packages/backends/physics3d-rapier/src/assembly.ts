@@ -122,7 +122,7 @@ export class Assembly {
   ) {
     this.tables = new Tables(world);
     this.staticControllers = new StaticControllers(catalog, scratchCapacity);
-    this.transforms = world.columns(Transform3D);
+    this.transforms = world.readColumns(Transform3D);
     this.characters = world.query(With(CharacterController3D));
   }
 

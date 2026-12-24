@@ -69,7 +69,8 @@ export class Executor {
     };
     this.squad = {
       get: (key) => readSlot(this.squadBoards, this.squadBase, shared(key)) as never,
-      set: (key, value) => writeSlot(this.squadBoards, this.squadBase, shared(key), value),
+      set: (key, value) =>
+        writeSlot(this.app.world, this.squadBoards, this.squadBase, shared(key), value),
     };
     const slot = (key: string): BoardSlot => {
       const found = this.tree.brain.slots.get(key);
@@ -85,7 +86,8 @@ export class Executor {
       elapsed: 0,
       board: {
         get: (key) => readSlot(this.boards, this.boardBase, slot(key)) as never,
-        set: (key, value) => writeSlot(this.boards, this.boardBase, slot(key), value),
+        set: (key, value) =>
+          writeSlot(this.app.world, this.boards, this.boardBase, slot(key), value),
       },
       claim: (part) => void this.claims.set(part, this.acting),
       owns: (part) => (this.claims.get(part) ?? this.acting) === this.acting,
@@ -122,7 +124,7 @@ export class Executor {
     if (id === 0) {
       world.setField(squad, Squad, "boardId", board.id);
       for (const slot of board.slots.values()) {
-        writeSlot(this.squadBoards, this.squadBase, slot, slot.initial);
+        writeSlot(this.app.world, this.squadBoards, this.squadBase, slot, slot.initial);
       }
     }
     return this.squad;
@@ -135,11 +137,12 @@ export class Executor {
 
   start(entity: EntityId, tree: Tree): void {
     this.select(entity, tree);
+    this.app.world.markMutated();
     this.cells.fill(0, this.cellBase, this.cellBase + MAX_CELLS);
     this.boards.fill(0, this.boardBase, this.boardBase + MAX_BOARD);
     this.results.fill(0, this.resultBase, this.resultBase + RESULT_WORDS);
     for (const slot of tree.brain.slots.values()) {
-      writeSlot(this.boards, this.boardBase, slot, slot.initial);
+      writeSlot(this.app.world, this.boards, this.boardBase, slot, slot.initial);
     }
   }
 
@@ -195,6 +198,7 @@ export class Executor {
   }
 
   private set(node: Node, value: number, offset = 0): void {
+    this.app.world.markMutated();
     this.cells[this.cellBase + node.cell + offset] = value;
   }
 
@@ -208,6 +212,7 @@ export class Executor {
     const at = this.resultBase + (node.index >> 4);
     const shift = (node.index & 15) * 2;
     const word = this.results[at] as number;
+    this.app.world.markMutated();
     this.results[at] = (word & ~(3 << shift)) | ((RESULTS.indexOf(status) + 1) << shift);
     if (!this.reached) return;
     const { path, index, doc } = node;

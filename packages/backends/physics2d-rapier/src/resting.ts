@@ -19,7 +19,7 @@ export class Resting {
     private readonly joints: Joints,
   ) {
     this.settings = world.resource(Physics2DSettings);
-    this.body = world.columns(RigidBody2D);
+    this.body = world.readColumns(RigidBody2D);
   }
 
   /** `poses` are those after the step. `isDriven` tells of colliders and bodies that do not let others rest. */

@@ -21,6 +21,7 @@ import {
   showsLayer,
   worldOfCamera,
   type ModelSurfaceOptions,
+  type PhysicalResourceLedger,
   type View3D,
 } from "@takten/render";
 import { sampleTransform3D } from "@takten/transform";
@@ -131,6 +132,17 @@ function cameraFor(view: View3D, previous?: ViewCamera) {
   place(camera, view.pose);
   camera.matrix.decompose(camera.position, camera.quaternion, camera.scale);
   return camera;
+}
+
+function geometryByteLength(geometry: BufferGeometry): number {
+  let bytes = 0;
+  for (const attr of Object.values(geometry.attributes)) {
+    const arr = attr.array as ArrayBufferView | undefined;
+    if (arr) bytes += arr.byteLength;
+  }
+  const indexArr = geometry.index?.array as ArrayBufferView | undefined;
+  if (indexArr) bytes += indexArr.byteLength;
+  return bytes;
 }
 
 function createGeometry(kind: Shape) {
@@ -286,6 +298,9 @@ export class SpatialScene {
     };
   }
 
+  private readonly geometryIds = new WeakMap<BufferGeometry, number>();
+  private readonly skeletonIds = new WeakMap<SkinnedMesh["skeleton"], number>();
+
   constructor(
     private readonly app: App,
     private readonly assets: AssetsApi,
@@ -296,8 +311,9 @@ export class SpatialScene {
     private readonly textureOf: (handle: number) => Texture | undefined,
     private readonly visible: (entity: EntityId, of?: "presentation") => boolean,
     private readonly materials = new SpatialMaterials(app),
+    private readonly ledger?: PhysicalResourceLedger,
   ) {
-    this.surfaces = new Surfaces(device, textureOf);
+    this.surfaces = new Surfaces(device, textureOf, ledger);
     this.particles = new ParticleDraws(
       this.scene,
       this.surfaces,
@@ -335,13 +351,37 @@ export class SpatialScene {
     this.surfaces.endFrame();
   }
 
+  backfillResources(): void {
+    for (const kind of this.geometry.keys()) this.geometryFor(kind);
+  }
+
   private geometryFor(kind: Shape) {
     let geometry = this.geometry.get(kind);
     if (!geometry) {
       geometry = createGeometry(kind);
       this.geometry.set(kind, geometry);
     }
+    if (this.ledger?.tracking && !this.ledger.isLive(this.geometryIds.get(geometry))) {
+      const id = this.ledger.create({
+        resourceClass: "buffer",
+        owner: `spatial.geometry:${kind}`,
+        bytes: geometryByteLength(geometry),
+      });
+      this.geometryIds.set(geometry, id);
+    }
     return geometry;
+  }
+
+  private disposeActor(actor: Actor): void {
+    for (const { mesh } of actor.parts) {
+      if (!(mesh instanceof SkinnedMesh)) continue;
+      const id = this.skeletonIds.get(mesh.skeleton);
+      if (id !== undefined) {
+        this.skeletonIds.delete(mesh.skeleton);
+        this.ledger?.release(id);
+      }
+    }
+    releaseActor(actor);
   }
 
   private acquireActor(previous: Actor | undefined, source: number, scene: string) {
@@ -354,7 +394,7 @@ export class SpatialScene {
       return previous;
     const model = modelInstance(this.assets, source, scene);
     if (!model) return;
-    if (previous) releaseActor(previous);
+    if (previous) this.disposeActor(previous);
     return createActor(model, source, scene);
   }
 
@@ -403,7 +443,7 @@ export class SpatialScene {
       sampling.restore === world.restoreCount
     )
       return sampling;
-    if (sampling.actor) releaseActor(sampling.actor);
+    if (sampling.actor) this.disposeActor(sampling.actor);
     state.emissionSources.delete(entity);
     return undefined;
   }
@@ -581,6 +621,20 @@ export class SpatialScene {
         surface,
       );
       for (const { mesh } of parts) {
+        if (
+          this.ledger?.tracking &&
+          mesh instanceof SkinnedMesh &&
+          !this.ledger.isLive(this.skeletonIds.get(mesh.skeleton))
+        ) {
+          this.skeletonIds.set(
+            mesh.skeleton,
+            this.ledger.create({
+              resourceClass: "skeleton",
+              owner: "spatial.skeleton:" + actor.model.path,
+              bytes: mesh.skeleton.boneMatrices?.byteLength ?? 0,
+            }),
+          );
+        }
         mesh.frustumCulled = !(
           mesh instanceof SkinnedMesh ||
           mesh.morphTargetInfluences ||
@@ -595,7 +649,7 @@ export class SpatialScene {
       if (!sampling) continue;
       // A paused emitter can resume at its old location without retaining a second rig.
       if (sampling.actor && !sampling.requested) {
-        releaseActor(sampling.actor);
+        this.disposeActor(sampling.actor);
         sampling.actor = undefined;
         sampling.capture = undefined;
       }
@@ -603,7 +657,7 @@ export class SpatialScene {
     }
     for (const [entity, actor] of actors) {
       if (seen.has(entity)) continue;
-      releaseActor(actor);
+      this.disposeActor(actor);
       actors.delete(entity);
     }
     instances.finish(this.draws, (mesh) => this.countBatch(mesh));
@@ -752,8 +806,8 @@ export class SpatialScene {
     for (const { meshes, actors, emissionSources, lamps, instances } of this.worlds) {
       instances.dispose();
       for (const mesh of meshes.values()) remove(mesh);
-      for (const actor of actors.values()) releaseActor(actor);
-      for (const { actor } of emissionSources.values()) if (actor) releaseActor(actor);
+      for (const actor of actors.values()) this.disposeActor(actor);
+      for (const { actor } of emissionSources.values()) if (actor) this.disposeActor(actor);
       for (const { light } of lamps.values()) remove(light);
     }
     this.worlds.length = 0;
@@ -762,7 +816,14 @@ export class SpatialScene {
     this.draws.length = 0;
     this.particles.dispose();
     this.surfaces.dispose();
-    for (const geometry of this.geometry.values()) geometry.dispose();
+    for (const geometry of this.geometry.values()) {
+      const id = this.geometryIds.get(geometry);
+      if (id !== undefined) {
+        this.geometryIds.delete(geometry);
+        this.ledger?.release(id);
+      }
+      geometry.dispose();
+    }
     this.geometry.clear();
     this.scene.dispose();
   }

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { buildApp, createApp, type App } from "@takten/core";
+import { buildApp, CapacityError, createApp, type App } from "@takten/core";
 import { runTest } from "@takten/core/testing";
 import { SnapshotRing, type EntityId, type ComponentInit } from "@takten/ecs";
 import {
@@ -541,3 +541,43 @@ test("disabled physics checkpoints preserve the last committed boundary and pend
     app.step();
     expect(world.stateHash()).toBe(expected);
   }));
+
+test("Rapier image capacity overflow throws structured physics3d CapacityError, faults world, and recovers on restore", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(
+        createApp({ maxEntities: 16, deterministic: true, rollback: true })
+          .use(transformPlugin)
+          .use(physics3dPlugin({ backend: rapierPhysics3d({ imageBytes: 32 }) })),
+      );
+      const { world } = app;
+      const before = world.snapshot();
+      spawn(app, 0, 1);
+
+      let caught: unknown;
+      try {
+        app.step();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(CapacityError);
+      const cap = caught as CapacityError;
+      expect(cap.owner).toBe("physics3d");
+      expect(cap.resource).toBe("image");
+      expect(cap.unit).toBe("bytes");
+      expect(cap.available).toBe(32);
+      expect(cap.required).toBeGreaterThan(32);
+      expect(world.restoreStatus).toBe("faulted");
+      expect(() => app.step()).toThrow(/faulted/);
+
+      let imageRejected = 0;
+      app.forEachBudget((u) => {
+        if (u.owner === "physics3d" && u.resource === "image") imageRejected = u.rejected;
+      });
+      expect(imageRejected).toBe(1);
+
+      world.restore(before);
+      expect(world.restoreStatus).toBe("ready");
+    }),
+    platform,
+  ));

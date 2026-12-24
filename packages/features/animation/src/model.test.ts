@@ -1664,6 +1664,7 @@ test("a scaled turning stride uses pre-turn heading across loops and shares comm
         expect(cues).toEqual([0, 1, 0, 1, 0]);
         expect(feedback).toEqual(steps.slice(0, -1).map(({ step, gait }) => [step, gait]));
         const sample = physics.character(body);
+        const checkpoint = world.snapshot();
         if (mode === "headless") {
           const second = spawnActor();
           expect(() => app.step()).toThrow(
@@ -1677,6 +1678,10 @@ test("a scaled turning stride uses pre-turn heading across loops and shares comm
           expect(() => app.presentation.add(ui, CharacterRoot)).toThrow(
             /CharacterRoot .*presentation actor/,
           );
+        }
+        if (mode !== "two views") {
+          expect(world.restoreStatus).toBe("faulted");
+          world.restore(checkpoint);
         }
         expect(physics.character(body)).toEqual(sample);
         return { steps, cues, feedback };

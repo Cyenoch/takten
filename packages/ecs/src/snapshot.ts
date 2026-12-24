@@ -1,5 +1,22 @@
+import type { SnapshotReport, SnapshotTableReport } from "./arena";
 import { EcsError } from "./types";
-import { captureSnapshotSlot, restoreWorld, type SnapshotSlot, type World } from "./world";
+import {
+  captureSnapshotSlot,
+  inspectWorldSnapshot,
+  restoreWorld,
+  type SnapshotSlot,
+  type World,
+} from "./world";
+
+export type { SnapshotReport, SnapshotTableReport };
+
+/**
+ * Measures the exact byte breakdown of `world.snapshot()` without mutating the Arena or RNG.
+ * `report.fixedBytes + sum(report.tables[i].bytes)` equals `report.totalBytes` and `world.snapshotByteLength`.
+ */
+export function inspectSnapshot(world: World): SnapshotReport {
+  return inspectWorldSnapshot(world);
+}
 
 const EMPTY_BYTES = new Uint8Array(0);
 

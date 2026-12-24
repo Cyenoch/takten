@@ -40,7 +40,8 @@ debug.layers.find((l) => l.name === "physics")!.enabled = true;
 
 - **It never writes to the World.** A test compares the state hash with and without the overlay, with outlines on and while picking.
 - **Builds contain it only if they import it.** Keep the import behind a condition that the bundler resolves, as above.
-- It turns on `app.setProfiler`, which times every system. The numbers are those of the CPU; the GPU is not measured.
+- It turns on `app.setProfiler` for CPU timings. `app.get(Debug).frame3D()` returns the latest retained frame. Pass a frame ID to look up an earlier frame. `requestOwners` counts delivered requests in that display cycle, including shared host callbacks. `callbackOwners` lists the distinct callers. Explicit render captures supply asynchronous GPU timings when available.
+- `app.get(Debug).snapshotCost()` returns the same byte breakdown as `inspectSnapshot(app.world)` from `@takten/ecs`. Add `fixedBytes` and each table's `bytes` to obtain `totalBytes`. This measures the packed snapshot, including alignment and reserved fixed columns.
 
 ## Layers
 

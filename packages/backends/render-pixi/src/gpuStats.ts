@@ -2,7 +2,7 @@ import type { RenderPassRecord } from "@takten/render";
 import type { WebGPURenderer } from "pixi.js";
 
 import type { PassTimestampRange } from "./diagnostics";
-import { bytesPerPixel, FrameCounter } from "./stats";
+import { bytesPerPixel, FrameCounter, type TimestampReadResult } from "./stats";
 
 const MAX_TIMESTAMP_PASSES = 128;
 const USAGE_MAP_READ = 0x0001;
@@ -46,8 +46,8 @@ export class GpuFrameCounter extends FrameCounter {
   private readonly device: GPUDevice;
   private readonly supportsTimestamps: boolean;
   private timestampsArmed = false;
-  private readingTimestamps = false;
-  private stopped = false;
+  private skippedBusy = false;
+  private pendingRead: number | undefined;
   private timestampSlot = 0;
   private querySet: GPUQuerySet | undefined;
   private resolveBuffer: GPUBuffer | undefined;
@@ -93,14 +93,24 @@ export class GpuFrameCounter extends FrameCounter {
     });
   }
 
+  override get supportsGpuTiming(): boolean {
+    return this.supportsTimestamps;
+  }
+
+  override get hasPendingTimestamps(): boolean {
+    return this.pendingRead !== undefined;
+  }
+
   override reset(): void {
     this.timestampsArmed = false;
+    this.skippedBusy = false;
     this.timestampSlot = 0;
     super.reset();
   }
 
   override disarmTimestamps(): void {
     this.timestampsArmed = false;
+    this.skippedBusy = false;
     this.timestampSlot = 0;
   }
 
@@ -110,12 +120,17 @@ export class GpuFrameCounter extends FrameCounter {
 
   override beginTimestamps(): void {
     this.timestampSlot = 0;
+    this.skippedBusy = false;
     if (!this.supportsTimestamps) {
       this.timestampsArmed = false;
       return;
     }
-    if (this.readingTimestamps || (this.readBuffer && this.readBuffer.mapState !== "unmapped")) {
+    if (
+      this.pendingRead !== undefined ||
+      (this.readBuffer && this.readBuffer.mapState !== "unmapped")
+    ) {
       this.timestampsArmed = false;
+      this.skippedBusy = true;
       return;
     }
     if (!this.querySet) {
@@ -161,32 +176,59 @@ export class GpuFrameCounter extends FrameCounter {
     this.timestampsArmed = false;
   }
 
-  override readTimestamps(passes: RenderPassRecord[], ranges: readonly PassTimestampRange[]): void {
+  override readTimestamps(
+    passes: RenderPassRecord[],
+    ranges: readonly PassTimestampRange[],
+    onComplete?: (result: TimestampReadResult) => void,
+    frameSeq = -1,
+  ): void {
     const readBuffer = this.readBuffer;
     const slots = this.timestampSlot;
+    const wasBusy = this.skippedBusy;
     this.timestampSlot = 0;
-    if (!readBuffer || slots === 0 || ranges.length === 0 || readBuffer.mapState !== "unmapped") {
+    this.skippedBusy = false;
+    if (!this.supportsTimestamps) {
+      onComplete?.({ unavailable: "unsupported" });
+      return;
+    }
+    if (
+      wasBusy ||
+      this.pendingRead !== undefined ||
+      (readBuffer && readBuffer.mapState !== "unmapped")
+    ) {
+      onComplete?.({ unavailable: "busy_skipped" });
+      return;
+    }
+    if (!readBuffer || slots === 0 || ranges.length === 0) {
+      onComplete?.({ unavailable: "not_requested" });
       return;
     }
     const byteLength = slots * 2 * 8;
     const readMode = (globalThis as WebGpuFlagGlobals).GPUMapMode?.READ ?? MAP_MODE_READ;
-    this.readingTimestamps = true;
-    void readBuffer.mapAsync(readMode, 0, byteLength).then(
+    const read = readBuffer.mapAsync(readMode, 0, byteLength);
+    this.pendingRead = frameSeq;
+    void read.then(
       () => {
+        if (this.readBuffer !== readBuffer) return;
+        let totalFrameMs = 0;
+        const passGpuMs = new Map<number, number>();
+        let ok = false;
         try {
           const data = new BigUint64Array(readBuffer.getMappedRange(0, byteLength));
           for (let i = 0; i < ranges.length; i++) {
             const { passIndex, startSlot, endSlot } = ranges[i]!;
-            const pass = passes[passIndex] as { gpuMs: number | undefined } | undefined;
-            if (!pass) continue;
+            if (!passes[passIndex]) continue;
             let totalNs = 0n;
             for (let s = startSlot; s < endSlot && s < slots; s++) {
               const begin = data[s * 2]!;
               const end = data[s * 2 + 1]!;
               if (end > begin) totalNs += end - begin;
             }
-            pass.gpuMs = Number(totalNs) / 1_000_000;
+            const ms = Number(totalNs) / 1_000_000;
+            passGpuMs.set(passIndex, ms);
+            totalFrameMs += ms;
           }
+          ok = true;
         } catch {
           // Device lost or buffer destroyed after mapAsync resolved.
         } finally {
@@ -195,26 +237,31 @@ export class GpuFrameCounter extends FrameCounter {
           } catch {
             // Buffer already destroyed.
           }
-          this.readingTimestamps = false;
-          if (this.stopped) this.destroyTimestampResources();
+          this.pendingRead = undefined;
         }
+        if (ok) onComplete?.({ gpuMs: totalFrameMs, passGpuMs });
+        else onComplete?.({ unavailable: "loss" });
       },
       () => {
-        this.readingTimestamps = false;
-        if (this.stopped) this.destroyTimestampResources();
+        if (this.readBuffer !== readBuffer) return;
+        this.pendingRead = undefined;
+        onComplete?.({ unavailable: "loss" });
       },
     );
   }
 
+  override cancelTimestamp(frameSeq: number): void {
+    if (this.pendingRead === frameSeq) this.destroyTimestampResources();
+  }
+
   override stop(): void {
-    this.stopped = true;
-    this.timestampsArmed = false;
-    this.timestampSlot = 0;
-    if (!this.readingTimestamps) this.destroyTimestampResources();
+    this.disarmTimestamps();
+    this.destroyTimestampResources();
     super.stop();
   }
 
   private destroyTimestampResources(): void {
+    this.pendingRead = undefined;
     this.querySet?.destroy();
     this.querySet = undefined;
     this.resolveBuffer?.destroy();

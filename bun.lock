@@ -732,8 +732,12 @@
       },
       "devDependencies": {
         "@takten/ai": "workspace:*",
+        "@takten/animation": "workspace:*",
         "@takten/assets": "workspace:*",
         "@takten/input": "workspace:*",
+        "@takten/navigation": "workspace:*",
+        "@takten/net": "workspace:*",
+        "@takten/particles": "workspace:*",
         "@takten/physics2d": "workspace:*",
         "@takten/physics2d-box2d": "workspace:*",
         "@takten/text": "workspace:*",

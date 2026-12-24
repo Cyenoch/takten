@@ -316,7 +316,7 @@ test("invalid native data, lifetime maps and pending commands fail before replac
         else if (bad === "mapping") words[8] = 0;
         else if (bad === "native") words[3] = 1;
         else {
-          const command = world.rawResource(requests);
+          const command = world.readRawResource(requests);
           const offset = Buffer.from(bytes).indexOf(command);
           expect(offset).toBeGreaterThan(at);
           bytes[offset + 4] = 255;

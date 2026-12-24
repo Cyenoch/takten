@@ -22,9 +22,30 @@ export {
 export type { DescribedComponent, DescribedEntity } from "./describe";
 export { entityName, inspectFields } from "./describe";
 export {
+  compareBenchmarkReports,
+  createBenchmarkReport,
+  evaluateMobileIntervals,
+  nearestRank,
+  selectMedianAndWorstRuns,
+  summarizeWindow,
+  type BenchmarkComparison,
+  type BenchmarkComparisonOptions,
+  type BenchmarkEnvironment,
+  type BenchmarkMemoryBreakdown,
+  type BenchmarkReport,
+  type BenchmarkResolution,
+  type BenchmarkRun,
+  type BenchmarkWorkload,
+  type CorrectionTraceMeasurement,
+  type MobileIntervalCheck,
+  type PerformanceWindow,
+} from "./benchmark";
+export {
   FRAME_HISTORY,
   FrameHistory,
+  type FrameProvenanceInput,
   type FrameRecord,
+  type FrameRecord3D,
   type FrameTiming,
   type TimedEntry,
 } from "./frames";

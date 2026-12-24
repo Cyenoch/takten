@@ -627,6 +627,7 @@ test("#32 requestSceneChange marks transition handle as failed when required inS
       });
       enterScene(app.world, "a.scene");
 
+      const checkpoint = app.world.snapshot();
       const handle = requestSceneChange(app, "b.scene");
       expect(() => app.step()).toThrow(/cannot switch to b\.scene without "cave\.map"/);
       expect(handle.status).toBe("failed");
@@ -635,6 +636,8 @@ test("#32 requestSceneChange marks transition handle as failed when required inS
       expect(outcome.status).toBe("failed");
       expect(currentScene(app.world).file).toBe("a.scene");
 
+      expect(app.world.restoreStatus).toBe("faulted");
+      app.world.restore(checkpoint);
       yield* Deferred.succeed(deferred, undefined);
       yield* prepareScene(app, "b.scene");
       const retry = requestSceneChange(app, "b.scene");
@@ -887,10 +890,13 @@ test("regressions: clearSceneOwnership, UI host failure cleanup, transition hand
 
   // #6.2: inFlightTransition settles as failed at step end when step aborts after scenes.sample or scenes.switch is disabled
   shouldThrowBeforeSwitch = true;
+  const checkpoint = app.world.snapshot();
   const abortedHandle = requestSceneChange(app, "b.scene");
   expect(() => app.step()).toThrow(/step aborted before switch/);
   expect(abortedHandle.status).toBe("failed");
   expect(abortedHandle.cancel()).toBe(false);
+  expect(app.world.restoreStatus).toBe("faulted");
+  app.world.restore(checkpoint);
   shouldThrowBeforeSwitch = false;
 
   app.setSystemEnabled("first", "scenes.switch", false);

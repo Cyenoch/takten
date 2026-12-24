@@ -17,6 +17,7 @@ import {
   type GlobalShaderParamsDef,
   type Layers,
   type MutablePostStage,
+  type PhysicalResourceLedger,
   type PostPass,
   type PostPassScratchPool,
   type PostScope,
@@ -100,6 +101,7 @@ export interface CompositorOptions {
   readonly features?: () => readonly RenderFeature[];
   readonly featureVersion?: () => number;
   readonly globalGroup?: (def: GlobalShaderParamsDef) => UniformGroup;
+  readonly ledger?: PhysicalResourceLedger;
 }
 
 /** 0xRRGGBB as a premultiplied clear colour. */
@@ -139,6 +141,7 @@ interface ViewFrameState {
 }
 
 interface ViewPlan {
+  colorTarget: number;
   targetSource: TextureSource;
   camera: EntityId;
   usedAt: number;
@@ -207,7 +210,7 @@ function filterIntersect(
 
 /** Draws one view via a compiled RenderGraph: its layers, the light on them, then its post effects. */
 export class Compositor {
-  private readonly targets = new TargetPool();
+  private readonly targets: TargetPool;
   private readonly lights: LightRenderer | undefined;
   private readonly post: PostRenderer;
   private readonly copy = new FullscreenPass(
@@ -254,6 +257,7 @@ export class Compositor {
     private readonly options: CompositorOptions,
   ) {
     const { app, layers, drawList, textureOf, shaderOf, halfFloat } = options;
+    this.targets = new TargetPool(options.ledger);
     this.lights = app.plugins.includes("light2d")
       ? new LightRenderer(app, layers, textureOf, this.targets, halfFloat, drawList)
       : undefined;
@@ -368,7 +372,7 @@ export class Compositor {
     this.lights?.update(alpha, tier);
   }
 
-  draw(view: View, out: ViewOutput): void {
+  draw(view: View, out: ViewOutput): ViewPlan {
     const plan = this.acquireViewPlan(view, out);
     const state = plan.frameState;
     const { app, layers } = this.options;
@@ -540,7 +544,15 @@ export class Compositor {
     }
 
     this._lastGraph = plan.compiled;
-    this.executeCompiledGraph(plan.compiled, out.target, outFormat, out.pixelRatio);
+    this.executeCompiledGraph(
+      plan.compiled,
+      out.target,
+      outFormat,
+      out.pixelRatio,
+      view,
+      out.destination,
+    );
+    return plan;
   }
 
   /** Runs active `afterUI` `RenderFeature`s matching `scope` (`"screen"` by default) on `target`. */
@@ -687,6 +699,8 @@ export class Compositor {
       target,
       target.source.format ?? "rgba8unorm",
       pixelRatio,
+      view,
+      undefined,
       scissor,
     );
   }
@@ -696,6 +710,8 @@ export class Compositor {
     outputTarget: Texture,
     outputFormat: string,
     pixelRatio: number,
+    view: View,
+    destination?: number,
     scissor?: AfterUiScissor,
   ): void {
     const diag = activeDiagnostic(this.renderer);
@@ -746,6 +762,14 @@ export class Compositor {
       const outName = isScreen ? "canvas" : outputTarget.label || "output";
       const outBytes = isScreen ? 0 : outW * outH * bytesPerPixel(outFmt);
 
+      const attribution = {
+        view: {
+          world: view.cameraWorld ? ("presentation" as const) : ("game" as const),
+          entity: view.camera,
+          seat: view.seat ?? 0,
+          ...(destination !== undefined && { destination }),
+        },
+      };
       for (let i = 0; i < passes.length; i++) {
         const pass = passes[i]!;
         const writeHandle = pass.writes[0] ?? 0;
@@ -759,6 +783,7 @@ export class Compositor {
             outBytes,
             undefined,
             outputTarget.source,
+            attribution,
           );
         } else {
           const tex = textures.find((t) => t.handle === writeHandle);
@@ -781,9 +806,15 @@ export class Compositor {
             tBytes,
             this.aliasedFromScratch[writeHandle],
             resolved?.source,
+            attribution,
           );
         }
         try {
+          for (const handle of pass.reads) {
+            const texture =
+              handle === compiled.outputHandle ? outputTarget : this.resolvedScratch[handle];
+            if (texture) diag.read(texture.source);
+          }
           runPass(pass);
         } finally {
           diag.endPass();
@@ -884,6 +915,7 @@ export class Compositor {
         stages: [],
         readyStages: [],
       },
+      colorTarget: 0,
       compiled: undefined as unknown as CompiledRenderGraph,
     };
     this.viewPlans.push(plan);
@@ -913,6 +945,7 @@ export class Compositor {
             antialias: this.options.antialias,
           })
         : outputTarget;
+      plan.colorTarget = colorTarget;
 
       const featureCtx: FeatureRecordContext = {
         get view() {

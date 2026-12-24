@@ -21,7 +21,7 @@ export class Prints {
 
   constructor(world: World) {
     const n = world.maxEntities + 1;
-    this.c = world.columns(Collider2D);
+    this.c = world.readColumns(Collider2D);
     this.floats = new Float64Array(n * FLOATS);
     this.ints = new Uint32Array(n * INTS);
     this.vertices = new Float32Array(n * VERTICES);

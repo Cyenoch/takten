@@ -423,7 +423,10 @@ export class ShadedSpritePipe implements RenderPipe<ShadedSprite> {
       list.tick = renderer.tick;
       this.prepare(run.list, list.quads);
     }
-    activeDiagnostic(renderer)?.onShadedExecute(run.def, run.groupBlendMode, run.sprites.length);
+    const diagnostic = activeDiagnostic(renderer);
+    diagnostic?.read(run.source);
+    diagnostic?.read(run.map.source);
+    diagnostic?.onShadedExecute(run.def, run.groupBlendMode, run.sprites.length);
     (run.quads as RunQuads).draw(renderer, run);
   }
 

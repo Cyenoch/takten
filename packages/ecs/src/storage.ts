@@ -1,5 +1,7 @@
 import type { ArenaBuffer, ArenaLayout, ArenaRange, RowTable } from "./arena";
 import type {
+  AnyDataComponentDef,
+  BinaryResourceDef,
   ColumnMap,
   ComponentInit,
   ComponentSchema,
@@ -19,7 +21,9 @@ import { EcsError, type EntityId } from "./types";
 import { decodeUtf8, encodeUtf8Into as writeUtf8Into, utf8ByteLength } from "./utf8";
 
 export interface FieldRuntime {
+  readonly arena: ArenaBuffer;
   readonly name: string;
+  readonly owner: AnyDataComponentDef | BinaryResourceDef;
   readonly def: FieldDef;
   readonly scalarKind: ScalarFieldKind;
   readonly isFloat: boolean;
@@ -48,18 +52,31 @@ export interface SparseLayoutOffsets extends StoreLayoutOffsets {
   readonly countOffset: number;
 }
 
-function validateStringBytes(value: unknown, maxBytes: number, fieldName: string): number {
+function validateStringBytes(value: unknown, field: FieldRuntime): number {
+  const { stringBytes: maxBytes, name, owner } = field;
   if (typeof value !== "string") {
     throw new EcsError(
       "INVALID_CONFIG",
-      `Field "${fieldName}" expects a string, got ${typeof value}`,
+      `Field "${owner.name}.${name}" expects a string, got ${typeof value}`,
     );
   }
   const len = utf8ByteLength(value);
   if (len > maxBytes) {
     throw new EcsError(
       "CAPACITY_EXCEEDED",
-      `Field "${fieldName}" string "${value.slice(0, 40)}" is ${len} UTF-8 bytes, exceeding maxBytes (${maxBytes})`,
+      `Field "${owner.name}.${name}" string "${value.slice(0, 40)}" is ${len} UTF-8 bytes, exceeding maxBytes (${maxBytes})`,
+      {
+        capacity: {
+          kind: "field",
+          name,
+          definition: owner.name,
+          definitionKind: "storage" in owner ? "component" : "resource",
+          required: len,
+          available: maxBytes,
+          capacity: maxBytes,
+          unit: "bytes",
+        },
+      },
     );
   }
   return len;
@@ -68,14 +85,14 @@ function validateStringBytes(value: unknown, maxBytes: number, fieldName: string
 function encodeUtf8Into(
   col: Uint8Array,
   offset: number,
-  maxBytes: number,
   value: unknown,
-  fieldName: string,
+  field: FieldRuntime,
 ): void {
-  const len = validateStringBytes(value, maxBytes, fieldName);
+  const len = validateStringBytes(value, field);
+  field.arena.mutationEpoch++;
   col[offset] = len;
   const written = writeUtf8Into(value as string, col, offset + 1);
-  col.fill(0, offset + 1 + written, offset + 1 + maxBytes);
+  col.fill(0, offset + 1 + written, offset + 1 + field.stringBytes);
 }
 
 function decodeUtf8From(col: Uint8Array, offset: number): string {
@@ -86,7 +103,7 @@ function decodeUtf8From(col: Uint8Array, offset: number): string {
 
 function validateFieldElement(f: FieldRuntime, value: unknown): void {
   if (f.isString) {
-    validateStringBytes(value, f.stringBytes, f.name);
+    validateStringBytes(value, f);
   } else if (f.isSymbol) {
     toSymbolIndex(f.symbolToIndex!, f.symbols!, value, f.name);
   }
@@ -140,7 +157,7 @@ function fromStored(f: FieldRuntime, raw: number): ScalarLogicalValue {
 
 function writeElement(f: FieldRuntime, index: number, value: ScalarLogicalValue): void {
   if (f.isString) {
-    encodeUtf8Into(f.col as Uint8Array, index * f.stringStride, f.stringBytes, value, f.name);
+    encodeUtf8Into(f.col as Uint8Array, index * f.stringStride, value, f);
     return;
   }
   storeAt(f, index, toStored(f, value));
@@ -223,6 +240,7 @@ function loadAt(f: FieldRuntime, index: number): number {
 }
 
 function storeAt(f: FieldRuntime, index: number, value: number): void {
+  f.arena.mutationEpoch++;
   switch (f.columnCode) {
     case 0:
       (f.col as Float32Array)[index] = value;
@@ -282,8 +300,6 @@ export function createFieldRef(
   if (f.isString) {
     const col = f.col as Uint8Array;
     const stride = f.stringStride;
-    const maxBytes = f.stringBytes;
-    const name = f.name;
     return {
       has,
       get(eid) {
@@ -296,7 +312,7 @@ export function createFieldRef(
         if (!has(eid)) throw missing(eid);
         const slot = eid & 0xffff;
         const row = sparseIndex === undefined ? slot : (sparseIndex[slot] as number);
-        encodeUtf8Into(col, row * stride, maxBytes, value, name);
+        encodeUtf8Into(col, row * stride, value, f);
       },
     };
   }
@@ -396,7 +412,7 @@ export function planSparseStore(
   slots: RowTable,
 ): SparseLayoutOffsets {
   const countOffset = layout.reserve(4, 4);
-  const rows = layout.table(countOffset, def.capacity);
+  const rows = layout.table(countOffset, def.capacity, false, `component:${def.name}`);
   return {
     sparse: slots.column(2, SPARSE_ABSENT & 0xff),
     denseSlots: rows.column(2),
@@ -482,6 +498,7 @@ export class SoATable<TSchema extends ComponentSchema = ComponentSchema> {
     fieldRanges: readonly ArenaRange[],
     capacity: number,
     usedRows: () => number,
+    owner: AnyDataComponentDef | BinaryResourceDef,
   ) {
     this.schema = schema;
     this.capacity = capacity;
@@ -522,7 +539,9 @@ export class SoATable<TSchema extends ComponentSchema = ComponentSchema> {
               : 0
             : (defaultRaw as number);
       const runtime: FieldRuntime = {
+        arena,
         name,
+        owner,
         def,
         scalarKind,
         isFloat: scalarKind === "f32" || scalarKind === "f64",
@@ -569,13 +588,7 @@ export class SoATable<TSchema extends ComponentSchema = ComponentSchema> {
         }
         for (let k = copyLen; k < f.length; k++) {
           if (f.isString) {
-            encodeUtf8Into(
-              f.col as Uint8Array,
-              (base + k) * f.stringStride,
-              f.stringBytes,
-              f.defaultString,
-              f.name,
-            );
+            encodeUtf8Into(f.col as Uint8Array, (base + k) * f.stringStride, f.defaultString, f);
           } else {
             storeAt(f, base + k, f.defaultNum);
           }
@@ -583,13 +596,7 @@ export class SoATable<TSchema extends ComponentSchema = ComponentSchema> {
       } else if (provided !== undefined) {
         writeElement(f, index, provided as ScalarLogicalValue);
       } else if (f.isString) {
-        encodeUtf8Into(
-          f.col as Uint8Array,
-          index * f.stringStride,
-          f.stringBytes,
-          f.defaultString,
-          f.name,
-        );
+        encodeUtf8Into(f.col as Uint8Array, index * f.stringStride, f.defaultString, f);
       } else {
         storeAt(f, index, f.defaultNum);
       }
@@ -632,13 +639,7 @@ export class SoATable<TSchema extends ComponentSchema = ComponentSchema> {
         }
         for (let k = copyLen; k < f.length; k++) {
           if (f.isString) {
-            encodeUtf8Into(
-              f.col as Uint8Array,
-              (base + k) * f.stringStride,
-              f.stringBytes,
-              f.defaultString,
-              f.name,
-            );
+            encodeUtf8Into(f.col as Uint8Array, (base + k) * f.stringStride, f.defaultString, f);
           } else {
             storeAt(f, base + k, f.defaultNum);
           }
@@ -655,6 +656,7 @@ export class SoATable<TSchema extends ComponentSchema = ComponentSchema> {
       const f = fields[i] as FieldRuntime;
       if (f.isString) {
         const start = index * f.length * f.stringStride;
+        f.arena.mutationEpoch++;
         (f.col as Uint8Array).fill(0, start, start + f.length * f.stringStride);
       } else if (f.def.isFixedArray) {
         const base = index * f.length;
@@ -675,6 +677,7 @@ export class SoATable<TSchema extends ComponentSchema = ComponentSchema> {
         const span = f.length * f.stringStride;
         const col = f.col as Uint8Array;
         const srcStart = srcIndex * span;
+        f.arena.mutationEpoch++;
         col.copyWithin(dstIndex * span, srcStart, srcStart + span);
       } else if (f.def.isFixedArray) {
         const srcBase = srcIndex * f.length;
@@ -796,7 +799,7 @@ export class DenseStore<
     const liveHandles: CursorHandle[] = [];
     super(
       compIdx,
-      new SoATable(arena, def.schema, offsets.fields, slotCount, usedSlots),
+      new SoATable(arena, def.schema, offsets.fields, slotCount, usedSlots, def),
       liveHandles,
     );
     this.liveHandles = liveHandles;
@@ -845,7 +848,7 @@ export class SparseStore<
     const liveHandles: CursorHandle[] = [];
     super(
       compIdx,
-      new SoATable(arena, def.schema, offsets.fields, def.capacity, () => countView[0] ?? 0),
+      new SoATable(arena, def.schema, offsets.fields, def.capacity, () => countView[0] ?? 0, def),
       liveHandles,
     );
     this.liveHandles = liveHandles;
@@ -867,6 +870,16 @@ export class SparseStore<
       throw new EcsError(
         "CAPACITY_EXCEEDED",
         `Sparse component "${this.def.name}" capacity (${this.capacity}) exceeded`,
+        {
+          capacity: {
+            kind: "component",
+            name: this.def.name,
+            required: this.capacity + 1,
+            available: this.capacity,
+            capacity: this.capacity,
+            unit: "count",
+          },
+        },
       );
     }
     return count;
@@ -1026,79 +1039,98 @@ interface FieldAccessors {
  * element access stays monomorphic no matter how many components exist, and the only object the
  * accessors load from is the `{ idx }` handle, which has a single shape.
  */
-function i8Accessors(col: Int8Array, handle: CursorHandle): FieldAccessors {
+function i8Accessors(field: FieldRuntime, handle: CursorHandle): FieldAccessors {
+  const col = field.col as Int8Array;
   return {
     get: () => col[handle.idx] as number,
     set: (value: number) => {
+      field.arena.mutationEpoch++;
       col[handle.idx] = value;
     },
   };
 }
-function u8Accessors(col: Uint8Array, handle: CursorHandle): FieldAccessors {
+function u8Accessors(field: FieldRuntime, handle: CursorHandle): FieldAccessors {
+  const col = field.col as Uint8Array;
   return {
     get: () => col[handle.idx] as number,
     set: (value: number) => {
+      field.arena.mutationEpoch++;
       col[handle.idx] = value;
     },
   };
 }
-function i16Accessors(col: Int16Array, handle: CursorHandle): FieldAccessors {
+function i16Accessors(field: FieldRuntime, handle: CursorHandle): FieldAccessors {
+  const col = field.col as Int16Array;
   return {
     get: () => col[handle.idx] as number,
     set: (value: number) => {
+      field.arena.mutationEpoch++;
       col[handle.idx] = value;
     },
   };
 }
-function u16Accessors(col: Uint16Array, handle: CursorHandle): FieldAccessors {
+function u16Accessors(field: FieldRuntime, handle: CursorHandle): FieldAccessors {
+  const col = field.col as Uint16Array;
   return {
     get: () => col[handle.idx] as number,
     set: (value: number) => {
+      field.arena.mutationEpoch++;
       col[handle.idx] = value;
     },
   };
 }
-function i32Accessors(col: Int32Array, handle: CursorHandle): FieldAccessors {
+function i32Accessors(field: FieldRuntime, handle: CursorHandle): FieldAccessors {
+  const col = field.col as Int32Array;
   return {
     get: () => col[handle.idx] as number,
     set: (value: number) => {
+      field.arena.mutationEpoch++;
       col[handle.idx] = value;
     },
   };
 }
-function u32Accessors(col: Uint32Array, handle: CursorHandle): FieldAccessors {
+function u32Accessors(field: FieldRuntime, handle: CursorHandle): FieldAccessors {
+  const col = field.col as Uint32Array;
   return {
     get: () => col[handle.idx] as number,
     set: (value: number) => {
+      field.arena.mutationEpoch++;
       col[handle.idx] = value;
     },
   };
 }
-function f32Accessors(col: Float32Array, handle: CursorHandle): FieldAccessors {
+function f32Accessors(field: FieldRuntime, handle: CursorHandle): FieldAccessors {
+  const col = field.col as Float32Array;
   return {
     get: () => col[handle.idx] as number,
     set: (value: number) => {
+      field.arena.mutationEpoch++;
       col[handle.idx] = value;
     },
   };
 }
-function f64Accessors(col: Float64Array, handle: CursorHandle): FieldAccessors {
+function f64Accessors(field: FieldRuntime, handle: CursorHandle): FieldAccessors {
+  const col = field.col as Float64Array;
   return {
     get: () => col[handle.idx] as number,
     set: (value: number) => {
+      field.arena.mutationEpoch++;
       col[handle.idx] = value;
     },
   };
 }
-function boolAccessors(col: Uint8Array, handle: CursorHandle): FieldAccessors {
+function boolAccessors(field: FieldRuntime, handle: CursorHandle): FieldAccessors {
+  const col = field.col as Uint8Array;
   return {
     get: () => (col[handle.idx] as number) !== 0,
     set: (value: boolean) => {
+      field.arena.mutationEpoch++;
       col[handle.idx] = value ? 1 : 0;
     },
   };
 }
 function symbolAccessors(
+  field: FieldRuntime,
   col: Uint8Array | Uint16Array,
   handle: CursorHandle,
   symbols: readonly string[],
@@ -1110,6 +1142,7 @@ function symbolAccessors(
     set: (value: string) => {
       if (handle.idx >= col.length) return;
       col[handle.idx] = toSymbolIndex(symbolToIndex, symbols, value, fieldName);
+      field.arena.mutationEpoch++;
     },
   };
 }
@@ -1117,8 +1150,7 @@ function shortStringAccessors(
   col: Uint8Array,
   handle: CursorHandle,
   stride: number,
-  maxBytes: number,
-  fieldName: string,
+  field: FieldRuntime,
 ): FieldAccessors {
   return {
     get: () => {
@@ -1129,17 +1161,18 @@ function shortStringAccessors(
     set: (value: string) => {
       const offset = handle.idx * stride;
       if (offset >= col.length) return;
-      encodeUtf8Into(col, offset, maxBytes, value, fieldName);
+      encodeUtf8Into(col, offset, value, field);
     },
   };
 }
 
 function scalarAccessors(f: FieldRuntime, handle: CursorHandle): FieldAccessors {
   if (f.isString) {
-    return shortStringAccessors(f.col as Uint8Array, handle, f.stringStride, f.stringBytes, f.name);
+    return shortStringAccessors(f.col as Uint8Array, handle, f.stringStride, f);
   }
   if (f.isSymbol) {
     return symbolAccessors(
+      f,
       f.col as Uint8Array | Uint16Array,
       handle,
       f.symbols as readonly string[],
@@ -1150,24 +1183,24 @@ function scalarAccessors(f: FieldRuntime, handle: CursorHandle): FieldAccessors 
   // `bindTypedArray` created `f.col` from `f.scalarKind`, so each cast names the actual type.
   switch (f.scalarKind) {
     case "i8":
-      return i8Accessors(f.col as Int8Array, handle);
+      return i8Accessors(f, handle);
     case "u8":
-      return u8Accessors(f.col as Uint8Array, handle);
+      return u8Accessors(f, handle);
     case "i16":
-      return i16Accessors(f.col as Int16Array, handle);
+      return i16Accessors(f, handle);
     case "u16":
-      return u16Accessors(f.col as Uint16Array, handle);
+      return u16Accessors(f, handle);
     case "i32":
-      return i32Accessors(f.col as Int32Array, handle);
+      return i32Accessors(f, handle);
     case "u32":
     case "eid":
-      return u32Accessors(f.col as Uint32Array, handle);
+      return u32Accessors(f, handle);
     case "f32":
-      return f32Accessors(f.col as Float32Array, handle);
+      return f32Accessors(f, handle);
     case "f64":
-      return f64Accessors(f.col as Float64Array, handle);
+      return f64Accessors(f, handle);
     case "bool":
-      return boolAccessors(f.col as Uint8Array, handle);
+      return boolAccessors(f, handle);
   }
 }
 

@@ -123,7 +123,7 @@ export function rollbackTests({ scene, capabilities }: Contract): void {
         s.app.world
           .query(Read(RigidBody2D))
           .slots()
-          .filter((slot) => s.app.world.columns(RigidBody2D).sleeping[slot] === 1).length;
+          .filter((slot) => s.app.world.readColumns(RigidBody2D).sleeping[slot] === 1).length;
       // A running motor or belt keeps the whole pile awake.
       s.app.world.query(Write(Joint2D)).each((_e, joint) => void (joint.motorSpeed = 0));
       s.app.world.query(Write(SurfaceVelocity2D)).each((_e, surface) => void (surface.vx = 0));

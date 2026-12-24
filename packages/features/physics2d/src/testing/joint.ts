@@ -340,9 +340,12 @@ export function jointTests({ scene }: Contract): void {
         s.app.stepN(3);
         const { axis, damping, hertz, kind, limited, restAngle } = joint(s, hinge);
         const at = s.at(door);
+        const checkpoint = s.app.world.snapshot();
         set(s, hinge, values);
         expect(() => s.app.step()).toThrow(new RegExp(`joint ${hinge}: .*${message}`));
         expect(s.at(door)).toEqual(at);
+        expect(s.app.world.restoreStatus).toBe("faulted");
+        s.app.world.restore(checkpoint);
         set(s, hinge, { axis, damping, hertz, kind, limited, restAngle });
         s.app.stepN(3);
         expect(s.at(door).rotation).toBeGreaterThan(at.rotation);

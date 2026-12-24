@@ -62,6 +62,7 @@ export class Commands {
   /** Ring buffer: `count` commands starting at `head`, wrapping at `capacity`. */
   private head = 0;
   private count = 0;
+  private enqueued = 0;
   private flushing = false;
   private closed = false;
   /**
@@ -94,6 +95,11 @@ export class Commands {
     return this.count;
   }
 
+  /** @internal Detect replacements even when a failed step leaves the queue the same size. */
+  get enqueuedCount(): number {
+    return this.enqueued;
+  }
+
   /** True while `flush()` is executing commands (e.g. when observed from a hook). */
   get isFlushing(): boolean {
     return this.flushing;
@@ -108,6 +114,16 @@ export class Commands {
     throw new EcsError(
       "CAPACITY_EXCEEDED",
       `Deferred Commands buffer capacity (${this.capacity}) exceeded; flush more frequently or increase commandCapacity`,
+      {
+        capacity: {
+          kind: "commands",
+          name: "commands",
+          required: this.capacity + 1,
+          available: this.capacity,
+          capacity: this.capacity,
+          unit: "count",
+        },
+      },
     );
   }
 
@@ -126,6 +142,7 @@ export class Commands {
     this.opDef[idx] = def;
     this.opPayload[idx] = payload;
     this.count++;
+    this.enqueued++;
   }
 
   spawn(): EntityId {

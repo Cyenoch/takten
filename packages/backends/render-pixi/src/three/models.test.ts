@@ -16,6 +16,7 @@ import {
   graphics3D,
   Model3D,
   ModelAnimation3D,
+  Primitive3D,
   sampleModelPose3D,
   Surface3D,
   type ModelSample3D,
@@ -23,7 +24,13 @@ import {
 import { configureLogging, ringSink } from "@takten/log";
 import { compileParticleProgram, Particles, particlesPlugin } from "@takten/particles";
 import { PlatformError } from "@takten/platform";
-import { headlessRender, registerRenderComponents, Render, type View3D } from "@takten/render";
+import {
+  headlessRender,
+  PhysicalResourceLedger,
+  registerRenderComponents,
+  Render,
+  type View3D,
+} from "@takten/render";
 import { spritePlugin } from "@takten/sprite";
 import { addTransform3D, transformPlugin } from "@takten/transform";
 import { Deferred, Effect } from "effect";
@@ -705,12 +712,18 @@ test("two cameras see independent poses and overrides for scenes sharing mesh an
           throw new Error("unexpected 2D texture");
         },
       };
+      const primitive = world.spawn();
+      addTransform3D(world, primitive);
+      world.add(primitive, Primitive3D);
+      const ledger = new PhysicalResourceLedger(1);
       const scene = new SpatialScene(
         app,
         assets,
         device,
         () => undefined,
         () => true,
+        undefined,
+        ledger,
       );
       scene.beginFrame(0.5);
       const views = app.get(Render).views.filter((view) => view.kind === "3d");
@@ -745,7 +758,22 @@ test("two cameras see independent poses and overrides for scenes sharing mesh an
       app.step();
       scene.beginFrame(0.5);
       expect(positions(views[1]!)).toEqual([2.5, 3]);
+      const initial = ledger.snapshot();
+      expect(initial.skeletons.live).toBe(2);
+      expect(initial.buffers.live).toBeGreaterThan(0);
+      expect(initial.materials.live).toBeGreaterThan(0);
+      for (const generation of [2, 3]) {
+        ledger.loseGeneration(generation - 1, generation);
+        scene.beginFrame(0.5);
+        const recovered = ledger.snapshot();
+        for (const kind of ["skeletons", "buffers", "materials"] as const) {
+          expect(recovered[kind].live).toBe(initial[kind].live);
+          expect(recovered[kind].created).toBe(initial[kind].live * generation);
+          expect(recovered[kind].lost).toBe(initial[kind].live * (generation - 1));
+        }
+      }
       scene.dispose();
+      expect(ledger.reconcile().live).toBe(0);
       loader.release();
     }),
   ));

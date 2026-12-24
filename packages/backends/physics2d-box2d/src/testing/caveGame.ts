@@ -143,7 +143,7 @@ export function caveGame<W extends CaveWorld>(options: CaveGameOptions<W>): Cave
     const started = performance.now();
     choose(world);
     const chosen = performance.now();
-    const dug = world.rawResource(digs);
+    const dug = world.readRawResource(digs);
     for (let k = 0; k < chunks.length; k++) {
       const chunk = backwards ? chunks.length - 1 - k : k;
       const place = at(chunk);
@@ -201,7 +201,7 @@ export function caveGame<W extends CaveWorld>(options: CaveGameOptions<W>): Cave
           ground = app.get(StaticGround2D).addSource({
             shapesOf(_owner, cx, cy) {
               const chunk = cy * across + cx;
-              return boxesOf(chunk, world.rawResource(digs)[chunk]!).map(([x, y, w, h]) => ({
+              return boxesOf(chunk, world.readRawResource(digs)[chunk]!).map(([x, y, w, h]) => ({
                 ...box(w!, h!),
                 offsetX: x,
                 offsetY: y,

@@ -3,6 +3,7 @@ import {
   EcsError,
   defineComponent,
   defineEvent,
+  defineRawResource,
   defineRelation,
   defineRuntimeResource,
   entityGeneration,
@@ -327,6 +328,38 @@ test("events are delivered to step sinks and cleared, so a snapshot can follow a
   app.stepN(3);
   expect(seen).toEqual([0, 1, 2]);
   expect(() => app.world.snapshot()).not.toThrow();
+});
+
+test("starting a step neither allocates nor copies a second multi-megabyte Arena", () => {
+  const size = 4 * 1024 * 1024;
+  const app = buildTestApp(
+    createApp({ rollback: false }).resource(defineRawResource("Large", size)),
+  );
+  expect(app.world.snapshotByteLength).toBeGreaterThan(size);
+  const Bytes = Uint8Array;
+  const set = Bytes.prototype.set;
+  const descriptor = Object.getOwnPropertyDescriptor(Bytes.prototype, "set");
+  let allocated = 0;
+  let copied = 0;
+  try {
+    globalThis.Uint8Array = new Proxy(Bytes, {
+      construct(target, args) {
+        if (typeof args[0] === "number") allocated += args[0];
+        return Reflect.construct(target, args);
+      },
+    });
+    Bytes.prototype.set = function (source, offset) {
+      copied += source.length;
+      set.call(this, source, offset);
+    };
+    app.stepN(3);
+  } finally {
+    globalThis.Uint8Array = Bytes;
+    if (descriptor) Object.defineProperty(Bytes.prototype, "set", descriptor);
+    else Reflect.deleteProperty(Bytes.prototype, "set");
+  }
+  expect(allocated).toBe(0);
+  expect(copied).toBe(0);
 });
 
 test("onStepEnd also runs when a step throws, and the error still reaches the caller", () => {

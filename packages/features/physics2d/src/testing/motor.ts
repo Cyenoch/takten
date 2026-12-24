@@ -154,17 +154,27 @@ export function motorTests(backend: () => Physics2DBackend) {
         world.add(hero, CharacterController2D, { upY: 0 });
         world.add(hero, CharacterMotor2D, { frozen });
         const generation = claimMotor2D(world, hero, 7);
-        const write = () => world.set(hero, Velocity2D, { vx: 60 });
+        const write = () => {
+          expect(scene.at(hero).x).toBe(frozen ? 0 : 1);
+          world.set(hero, Velocity2D, { vx: 60 });
+        };
         if (frozen) write();
         else {
           driveMotor2D(world, hero, generation, { x: 60, y: 0 });
           scene.characterMotion = write;
         }
+        const before = world.snapshot();
         expect(() => app.step()).toThrow(
           new RegExp(`${hero} Velocity2D.*CharacterMotor2D owner 7`),
         );
-        expect(scene.at(hero).x).toBe(frozen ? 0 : 1);
-        expect(world.getField(hero, CharacterMotor2D, "achievedX")).toBe(scene.at(hero).x);
+        if (!frozen) {
+          expect(world.restoreStatus).toBe("faulted");
+          expect(() => app.step()).toThrow(/faulted/);
+          world.restore(before);
+        }
+        expect(world.snapshot()).toEqual(before);
+        expect(scene.at(hero).x).toBe(0);
+        expect(world.getField(hero, CharacterMotor2D, "achievedX")).toBe(0);
         scene.dispose();
       });
     }

@@ -10,6 +10,7 @@ const workloads: readonly (readonly [string, ...string[]])[] = [
   ["packages/features/tween/bench/tween.bench.ts"],
   ["packages/net/bench/rollback.bench.ts"],
   ["packages/assets/bench/load.bench.ts"],
+  ["packages/features/debug/bench/spatial.bench.ts"],
   ["packages/tools/editor/bench/debugRecording.bench.ts"],
   ["packages/backends/render-pixi/pixels/run.ts", "perf-batching", "--perf"],
   ["packages/backends/render-pixi/pixels/run.ts", "perf-batching", "--perf", "--webgpu"],

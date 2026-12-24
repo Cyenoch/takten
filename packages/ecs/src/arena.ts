@@ -202,6 +202,20 @@ interface RowColumn {
 /** Non-exact tables up to this size are copied whole whenever non-empty rather than packed column-by-column. */
 const SMALL_TABLE_BYTES = 16 * 1024;
 
+export interface SnapshotTableReport {
+  readonly owner: string;
+  readonly rows: number;
+  readonly rowBytes: number;
+  readonly bytes: number;
+  readonly capacity: number;
+}
+
+export interface SnapshotReport {
+  readonly fixedBytes: number;
+  readonly totalBytes: number;
+  readonly tables: readonly SnapshotTableReport[];
+}
+
 /**
  * Columns whose first `count` rows are in use, where `count` is a u32 in the fixed part of the Arena. Whoever lowers
  * the count empties the rows first, so copies and hashes of the Arena can leave out what is past it.
@@ -224,12 +238,19 @@ export class RowTable {
   readonly capacity: number;
   /** Copies never contain a row that is not in use. */
   readonly isExact: boolean;
+  readonly owner: string;
 
-  constructor(countOffset: number, capacity: number, isExact: boolean) {
+  constructor(countOffset: number, capacity: number, isExact: boolean, owner = "table") {
     this.countOffset = countOffset;
     this.countWord = countOffset >>> 2;
     this.capacity = capacity;
     this.isExact = isExact;
+    this.owner = owner;
+  }
+
+  /** Sum of bytes per row across all columns of this table. */
+  get rowBytes(): number {
+    return this.sumRowBytes;
   }
 
   /** The offset is set when the World's whole layout is planned. */
@@ -292,14 +313,15 @@ export class ArenaLayout {
   readonly tables: RowTable[] = [];
   private cursor = 0;
 
-  table(countOffset: number, capacity: number, isExact = false): RowTable {
-    const table = new RowTable(countOffset, capacity, isExact);
+  table(countOffset: number, capacity: number, isExact = false, owner = "table"): RowTable {
+    const table = new RowTable(countOffset, capacity, isExact, owner);
     this.tables.push(table);
     return table;
   }
 
   /** Places the columns. `variable` are the tables after the fixed part. */
   finish(): {
+    readonly baseFixedBytes: number;
     readonly fixedLength: number;
     readonly byteLength: number;
     readonly fixedTables: readonly RowTable[];
@@ -313,6 +335,7 @@ export class ArenaLayout {
     const areSmall = end - start <= SMALL_TABLES_BYTES;
     for (const table of exact) this.place(table);
     return {
+      baseFixedBytes: start,
       fixedLength: areSmall ? end : start,
       byteLength: this.reserve(0),
       fixedTables: areSmall ? others : [],
@@ -367,10 +390,13 @@ const F64_CANONICAL_NAN_HI = 0x7ff80000;
  * Tracks every float column so float bit patterns can be canonicalized before hashing.
  */
 export class ArenaBuffer {
+  /** Host-side only. Neither snapshots nor state hashes include this counter. */
+  mutationEpoch = 0;
   readonly buffer: ArrayBuffer;
   readonly bytes: Uint8Array;
   readonly words: Uint32Array;
   private readonly signedWords: Int32Array;
+  private readonly baseFixedBytes: number;
   private readonly fixedLength: number;
   /** Tables folded into `fixedLength` when non-exact tables are small. */
   private readonly fixedTables: readonly RowTable[];
@@ -394,11 +420,12 @@ export class ArenaBuffer {
   private readonly f64Used: (() => number)[] = [];
 
   constructor(layout: ArenaLayout) {
-    const { fixedLength, byteLength, fixedTables, variable } = layout.finish();
+    const { baseFixedBytes, fixedLength, byteLength, fixedTables, variable } = layout.finish();
     this.buffer = new ArrayBuffer(byteLength);
     this.bytes = new Uint8Array(this.buffer);
     this.words = new Uint32Array(this.buffer);
     this.signedWords = new Int32Array(this.buffer);
+    this.baseFixedBytes = baseFixedBytes;
     this.fixedLength = fixedLength;
     this.fixedTables = fixedTables;
     this.tables = variable;
@@ -527,6 +554,45 @@ export class ArenaBuffer {
   /** Length of a copy of the present state. */
   get copiedLength(): number {
     return this.measure();
+  }
+
+  /** Non-mutating byte breakdown of the current snapshot image (`fixedBytes + sum(tables.bytes) === totalBytes`). */
+  inspectSnapshot(): SnapshotReport {
+    const { baseFixedBytes, fixedTables, tables, words } = this;
+    const entries: SnapshotTableReport[] = [];
+    let totalBytes = baseFixedBytes;
+    for (let i = 0; i < fixedTables.length; i++) {
+      const table = fixedTables[i] as RowTable;
+      const rows = words[table.countWord] as number;
+      const bytes = table.fullBytes;
+      totalBytes += bytes;
+      entries.push({
+        owner: table.owner,
+        rows,
+        rowBytes: table.rowBytes,
+        bytes,
+        capacity: table.capacity,
+      });
+    }
+    for (let i = 0; i < tables.length; i++) {
+      const table = tables[i] as RowTable;
+      const rows = words[table.countWord] as number;
+      const bytes =
+        rows === 0 ? 0 : rows >= table.wholeFromRows ? table.fullBytes : table.packedLength(rows);
+      totalBytes += bytes;
+      entries.push({
+        owner: table.owner,
+        rows,
+        rowBytes: table.rowBytes,
+        bytes,
+        capacity: table.capacity,
+      });
+    }
+    return {
+      fixedBytes: baseFixedBytes,
+      totalBytes,
+      tables: entries,
+    };
   }
 
   /**
@@ -703,12 +769,19 @@ export class ArenaBuffer {
  */
 export class DeterministicRng {
   private readonly state: Uint32Array;
+  private writes = 0;
+
+  /** @internal Includes reseeds, even when they reproduce the same sequence. */
+  get mutationEpoch(): number {
+    return this.writes;
+  }
 
   constructor(stateView: Uint32Array) {
     this.state = stateView;
   }
 
   seed(seed: number): void {
+    this.writes++;
     let x = seed >>> 0;
     for (let i = 0; i < 4; i++) {
       x = (x + 0x9e3779b9) >>> 0;
@@ -728,6 +801,7 @@ export class DeterministicRng {
   }
 
   nextU32(): number {
+    this.writes++;
     const s = this.state;
     const s0 = s[0] as number;
     const s1 = s[1] as number;

@@ -1,4 +1,11 @@
-import { ArenaBuffer, ArenaLayout, DeterministicRng, plainExternalBytes, roomFor } from "./arena";
+import {
+  ArenaBuffer,
+  ArenaLayout,
+  DeterministicRng,
+  plainExternalBytes,
+  roomFor,
+  type SnapshotReport,
+} from "./arena";
 import type { BlueprintDef, BlueprintEntry } from "./blueprint";
 import { CommandInbox, Commands } from "./commands";
 import {
@@ -239,6 +246,7 @@ function replaceArena(w: WorldSnapshotInternals, view: Uint8Array, prepare?: () 
       `Snapshot of ${view.byteLength} bytes is damaged: its counts of entities, rows and bytes ask for another length or exceed a capacity`,
     );
   }
+  w.arena.mutationEpoch++;
   w.commands.clear();
   w.events.clearAll();
   w.cacheEpoch++;
@@ -295,6 +303,13 @@ function replaceWithOwners(
   }
 }
 
+/** Package-internal non-mutating snapshot breakdown for `inspectSnapshot(world)`. */
+export function inspectWorldSnapshot(world: World): SnapshotReport {
+  const w = world as unknown as WorldSnapshotInternals;
+  w.assertUsable();
+  return w.arena.inspectSnapshot();
+}
+
 /** Package-internal capture for `SnapshotBuffer` and `SnapshotRing` into an owned slot. */
 export function captureSnapshotSlot(
   world: World,
@@ -307,7 +322,7 @@ export function captureSnapshotSlot(
   if (canonicalNaN) arena.normalizeFloats();
   const length = arena.measure();
   const grown = length > slot.room.byteLength;
-  const room = grown ? roomFor(length, world.arenaByteLength) : slot.room;
+  const room = grown ? roomFor(length, arena.bytes.length) : slot.room;
   arena.copyPrepared(room, length);
   if (grown) {
     slot.room = room;
@@ -341,8 +356,9 @@ export function restoreWorld(world: World, view: Uint8Array): void {
     if (world.restoreStatus === "faulted")
       throw new EcsError("INVALID_OPERATION", "A raw resource owner faulted during restore");
     session.phase = "ready";
+    if (!session.owners.size) w.rawRestore = undefined;
   } catch (error) {
-    if (recovering) session.phase = "terminated";
+    if (recovering) session.phase = session.owners.size > 0 ? "terminated" : "faulted";
     else if (world.restoreStatus !== "faulted")
       session.phase = w._restoreCount === before ? "ready" : "faulted";
     throw error;
@@ -355,7 +371,7 @@ function replaceWorld(
   view: Uint8Array,
   session?: RawRestoreSession,
 ): void {
-  const arenaBytes = world.arenaBytes;
+  const arenaBytes = w.arena.bytes;
   const at = HDR_LAYOUT_HASH_BYTE_OFFSET;
   if (
     view.byteLength < at + 4 ||
@@ -402,7 +418,21 @@ function replaceWorld(
 export class World {
   readonly maxEntities: number;
   readonly arenaByteLength: number;
-  readonly arenaBytes: Uint8Array;
+  /** Layout fingerprint stored in the snapshot header. */
+  get layoutHash(): number {
+    return this.arena.words[HDR_LAYOUT_HASH_BYTE_OFFSET >>> 2]!;
+  }
+
+  /** Report a write through a cached column or raw view before changing the first element. */
+  markMutated(): void {
+    this.arena.mutationEpoch++;
+  }
+
+  /** Acquire mutable byte views in the step that writes them. */
+  get arenaBytes(): Uint8Array {
+    this.markMutated();
+    return this.arena.bytes;
+  }
   readonly rng: DeterministicRng;
   readonly events: EventBus;
   readonly commands: Commands;
@@ -450,6 +480,10 @@ export class World {
   private cacheEpoch = 0;
   private _restoreCount = 0;
   private rawRestore?: RawRestoreSession;
+  private stepPhase: "idle" | "preparing" | "running" = "idle";
+  private initialCommands = 0;
+  private initialEvents = 0;
+  private initialEpoch = 0;
   /** `LOCK_NONE`, or why every World call is refused right now. */
   private lock = LOCK_NONE;
 
@@ -470,7 +504,12 @@ export class World {
     let signature = `format:${ARENA_FORMAT}|max:${maxEntities}`;
 
     const entityOffsets = planEntityIndex(layout, maxEntities);
-    const slots = layout.table(entityOffsets.headerOffset + HDR_USED_SLOTS_BYTE_OFFSET, slotCount);
+    const slots = layout.table(
+      entityOffsets.headerOffset + HDR_USED_SLOTS_BYTE_OFFSET,
+      slotCount,
+      false,
+      "ecs.slots",
+    );
     const bitsetOffsets = planComponentBitsets(layout, compDefs.length, wordCount);
 
     const storeOffsets = compDefs.map(
@@ -494,15 +533,14 @@ export class World {
         return planExclusiveRelation(layout, slots);
       }
       signature += `|relN:${JSON.stringify(rel.name)}:${rel.capacity}`;
-      return planMultiRelation(layout, rel.capacity, slots);
+      return planMultiRelation(layout, rel.capacity, slots, rel.name);
     });
 
     signature += this.resources.plan(layout);
 
     // ---- Pass 2: allocate the Single Arena and bind views ----
     this.arena = new ArenaBuffer(layout);
-    this.arenaBytes = this.arena.bytes;
-    this.arenaByteLength = this.arenaBytes.length;
+    this.arenaByteLength = this.arena.bytes.length;
 
     this.entityIndex = new EntityIndex(this.arena, entityOffsets, maxEntities);
     this.entityIndex.layoutHash = fnv1a32(signature);
@@ -776,6 +814,7 @@ export class World {
 
   advanceTick(): number {
     this.assertCanStep();
+    this.markMutated();
     return this.entityIndex.advanceTick();
   }
 
@@ -1059,6 +1098,7 @@ export class World {
 
   private clearComponent(slot: number, compIdx: number): void {
     this.bitsets.clear(compIdx, slot);
+    this.markMutated();
     const store = this.storesByCompIdx[compIdx];
     if (store === undefined) return;
     if (store.kind === "dense") {
@@ -1304,6 +1344,7 @@ export class World {
       store.claimRow(slot);
     }
     this.bitsets.set(compIdx, slot);
+    this.markMutated();
     this.fireAdd(compIdx, eid);
   }
 
@@ -1312,6 +1353,7 @@ export class World {
     const compIdx = this.compIndex(def);
     const slot = this.attachSlot(eid, "addTag", def.name);
     if (this.bitsets.set(compIdx, slot)) {
+      this.markMutated();
       this.fireAdd(compIdx, eid);
     }
   }
@@ -1481,7 +1523,7 @@ export class World {
   // ---- Fast-Path Column Escape Hatch ----
 
   /**
-   * Raw column of one field. Index it with the entity slot for `dense` components and with
+   * Acquire raw columns in the step that writes them. Index a field with the entity slot for `dense` components and with
    * `indexOf(eid, def)` for `sparse` ones; a fixedArray field holds `stride()` values per row.
    */
   col<TSchema extends ComponentSchema, K extends keyof TSchema & string>(
@@ -1493,12 +1535,25 @@ export class World {
     if (column === undefined) {
       throw new EcsError("INVALID_CONFIG", `Field "${field}" not found on component "${def.name}"`);
     }
+    this.markMutated();
     return column;
+  }
+
+  /** Borrow columns for inspecting values without acquiring write access. */
+  readColumns<TSchema extends ComponentSchema>(
+    def: AnyDataComponentDef<TSchema>,
+  ): {
+    readonly [K in keyof TSchema]: Readonly<FieldTypedArray<TSchema[K]>>;
+  } {
+    this.assertUsable();
+    return this.dataStore(def).table.columnMap;
   }
 
   columns<TSchema extends ComponentSchema>(def: AnyDataComponentDef<TSchema>): ColumnMap<TSchema> {
     this.assertUsable();
-    return this.dataStore(def).table.columnMap;
+    const columns = this.dataStore(def).table.columnMap;
+    this.markMutated();
+    return columns;
   }
 
   /** Values per row in `col(def, field)`: the fixedArray length, or 1 for a scalar field. */
@@ -1579,7 +1634,10 @@ export class World {
   relate(source: EntityId, rel: AnyRelationDef, target: EntityId): void {
     this.assertUsable();
     const store = this.relationStore(rel);
-    store.relate(this.relateSlot(source, rel, "source"), this.relateSlot(target, rel, "target"));
+    if (
+      store.relate(this.relateSlot(source, rel, "source"), this.relateSlot(target, rel, "target"))
+    )
+      this.markMutated();
   }
 
   /** Builds its error context only on failure: `relate` runs once per edge in bulk attaches. */
@@ -1594,11 +1652,13 @@ export class World {
     this.assertUsable();
     const store = this.relationStore(rel);
     if (!this.entityIndex.isAlive(source)) return false;
-    if (store.kind === "exclusive") {
-      return store.unrelate(entitySlot(source));
-    }
-    if (!this.entityIndex.isAlive(target)) return false;
-    return store.unrelate(entitySlot(source), entitySlot(target));
+    const removed =
+      store.kind === "exclusive"
+        ? store.unrelate(entitySlot(source))
+        : this.entityIndex.isAlive(target) &&
+          store.unrelate(entitySlot(source), entitySlot(target));
+    if (removed) this.markMutated();
+    return removed;
   }
 
   hasRelation(source: EntityId, rel: AnyRelationDef, target: EntityId): boolean {
@@ -1681,13 +1741,21 @@ export class World {
     return this.resources.binary(def);
   }
 
+  /** A borrowed read-only view. Fetch again after a resize or restore. */
+  readRawResource(def: RawResourceDef | ResizableRawResourceDef): Readonly<Uint8Array> {
+    this.assertUsable();
+    return this.resources.raw(def);
+  }
+
   /**
-   * The bytes of a raw resource. Of a resizable one those in use: ask again after `resizeRawResource` and `restore`,
-   * because a view from before keeps its length.
+   * The writable bytes of a raw resource. Acquire the view during the step that writes it.
+   * Fetch again after a resize or restore because an older view retains its length.
    */
   rawResource(def: RawResourceDef | ResizableRawResourceDef): Uint8Array {
     this.assertUsable();
-    return this.resources.raw(def);
+    const bytes = this.resources.raw(def);
+    this.markMutated();
+    return bytes;
   }
 
   /**
@@ -1725,11 +1793,57 @@ export class World {
     return this.rawRestore?.phase ?? "ready";
   }
 
-  /** An owner lost its live state. It may report this even while preparing a replacement. */
+  /** The entity index already counts spawns, removals and pending destruction. */
+  private get mutationEpoch(): number {
+    return (
+      this.arena.mutationEpoch +
+      this.entityIndex.aliveVersion +
+      this.entityIndex.pendingVersion +
+      this.rng.mutationEpoch +
+      this.commands.enqueuedCount
+    );
+  }
+
+  /** @internal Take a constant-size baseline, including queued input from before this step. */
+  beginStep(): void {
+    this.assertCanStep();
+    if (this.stepPhase !== "idle")
+      throw new EcsError("INVALID_OPERATION", "Cannot start a nested step");
+    this.initialCommands = this.commands.pendingCount;
+    this.initialEpoch = this.mutationEpoch;
+    this.initialEvents = this.events.mutationEpoch;
+    this.stepPhase = "preparing";
+  }
+
+  /** @internal Replay and playtest hooks can checkpoint their input boundary before systems run. */
+  beginStepSystems(): void {
+    this.stepPhase = "running";
+  }
+
+  /** @internal A committed step may publish checkpoints from its after-step hooks. */
+  commitStep(): void {
+    this.stepPhase = "idle";
+  }
+
+  /** @internal Failed writes require the caller to restore a known-good checkpoint. */
+  abortStep(reason: "capacity" | "unconsumed" | "error"): void {
+    this.stepPhase = "idle";
+    const eventsChanged = this.events.mutationEpoch !== this.initialEvents;
+    if (eventsChanged) this.events.clearAll();
+    if (
+      reason === "capacity" ||
+      (eventsChanged && reason !== "unconsumed") ||
+      this.mutationEpoch !== this.initialEpoch ||
+      this.commands.pendingCount !== this.initialCommands
+    )
+      this.faultStep();
+  }
+
+  /** An owner or step failed mid-mutation. Requires a known-good recovery before stepping or snapshotting. */
   faultStep(): void {
     if (this.lock !== LOCK_RESTORING_RAW) this.assertUsable();
-    if (this.rawRestore && this.rawRestore.phase !== "terminated")
-      this.rawRestore.phase = "faulted";
+    const session = (this.rawRestore ??= { owners: new Map<number, RawOwner>(), phase: "ready" });
+    if (session.phase !== "terminated") session.phase = "faulted";
   }
 
   assertCanStep(): void {
@@ -1745,7 +1859,9 @@ export class World {
   /** Changes how many bytes are in use and returns them. The first ones stay as they are, new ones are 0. */
   resizeRawResource(def: ResizableRawResourceDef, byteLength: number): Uint8Array {
     this.assertUsable();
-    return this.resources.resize(def, byteLength);
+    const bytes = this.resources.resize(def, byteLength);
+    this.markMutated();
+    return bytes;
   }
 
   getResource<TValue>(def: RuntimeResourceDef<string, TValue>): TValue {
@@ -1795,6 +1911,8 @@ export class World {
 
   private assertSnapshotReady(): void {
     this.assertUsable();
+    if (this.stepPhase === "running")
+      throw new EcsError("INVALID_OPERATION", "Cannot snapshot an uncommitted step");
     const status = this.restoreStatus;
     if (status === "faulted" || status === "terminated")
       throw new EcsError(
@@ -1966,6 +2084,27 @@ export class World {
       tags,
       relations,
     };
+  }
+
+  /** Live count of entities carrying `def` (O(1) for sparse components). */
+  componentCount(def: AnyComponentDef): number {
+    this.assertUsable();
+    const store = this.storesByDefId[def.id];
+    if (store?.kind === "sparse") return store.count;
+    const compIdx = this.compIdxByDefId[def.id];
+    if (compIdx === undefined || compIdx < 0) return 0;
+    const bits = this.bitsets.bits[compIdx] as Uint32Array;
+    let total = 0;
+    for (let w = 0; w < bits.length; w++) {
+      total += popcount32(bits[w] as number);
+    }
+    return total;
+  }
+
+  /** Live edge count of relation `rel` (O(1)). */
+  relationCount(rel: AnyRelationDef): number {
+    this.assertUsable();
+    return this.relationStoreById.get(rel.id)?.count ?? 0;
   }
 
   stats(): WorldStats {

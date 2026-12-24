@@ -1,4 +1,4 @@
-import { NULL_ENTITY, type EntityId } from "@takten/ecs";
+import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
 
 import { hashString } from "@takten/math";
 
@@ -63,6 +63,7 @@ export function defineSquadBoard<const Q extends BoardDocs>(name: string, board:
 }
 
 export function writeSlot(
+  world: World,
   out: { [index: number]: number },
   base: number,
   { at, initial }: BoardSlot,
@@ -70,9 +71,14 @@ export function writeSlot(
 ): void {
   if (typeof initial === "object") {
     const { x, y } = value as Point;
+    world.markMutated();
     out[base + at] = x;
     out[base + at + 1] = y;
-  } else out[base + at] = value === "entity" ? NULL_ENTITY : Number(value);
+  } else {
+    const next = value === "entity" ? NULL_ENTITY : Number(value);
+    world.markMutated();
+    out[base + at] = next;
+  }
 }
 
 export function readSlot(

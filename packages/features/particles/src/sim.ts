@@ -49,11 +49,18 @@ function checkEffect(
   return effect;
 }
 
-function checkPlacement(app: App, entity: EntityId, handle: number, effect: ParticleEffect): void {
+function checkPlacement(
+  app: App,
+  entity: EntityId,
+  handle: number,
+  effect: ParticleEffect,
+  phase: "attach" | "play",
+): void {
   const placement = authoredPlacement(effect);
   if (!placement) return;
-  // ECS add hooks run after the component is attached. Disarm the invalid assignment so it cannot fail again.
-  app.world.setField(entity, SimParticles, "effect", 0);
+  // Only the add hook needs to disarm an already attached component. During playback
+  // reject the bad input before mutating it, so the caller can correct it and retry.
+  if (phase === "attach") app.world.setField(entity, SimParticles, "effect", 0);
   const name = app.get(Assets).nameOf(handle);
   throw new Error(
     `[particles] entity ${entity}: SimParticles cannot play "${name}" with authored ${placement}`,
@@ -64,7 +71,7 @@ export function validateSimParticleAttachments(app: App, effects: ParticleEffect
   app.world.onAdd(SimParticles, (world, entity) => {
     const handle = world.getField(entity, SimParticles, "effect");
     const effect = effects.get(handle);
-    if (effect) checkPlacement(app, entity, handle, effect);
+    if (effect) checkPlacement(app, entity, handle, effect, "attach");
   });
 }
 
@@ -82,7 +89,8 @@ export function simParticlesSystem(app: App, effects: ParticleEffects) {
       if (p.effect === 0) continue;
       const effect = checkEffect(app, e, p.effect, effects.get(p.effect), walls);
       // Direct field writes, snapshot restores and asset replacements do not fire add hooks.
-      checkPlacement(app, e, p.effect, effect);
+      checkPlacement(app, e, p.effect, effect, "play");
+      world.markMutated();
       kernel.select(effect, world.indexOf(e, SimParticles) * SIM_PARTICLES, p, world.rng, {
         walls,
       });
@@ -101,7 +109,7 @@ export function createSimViews(app: App, effects: ParticleEffects) {
   const { world } = app;
   const q = world.query(Read(SimParticles), Read(GlobalTransform2D), Read(PrevGlobalTransform2D));
   const [p, global, prev] = q.cursors;
-  const columns = world.columns(SimParticles);
+  const columns = world.readColumns(SimParticles);
   const drawn = new DrawnTransforms(world);
   let views = new Map<EntityId, EffectView>();
   return ({ alpha }: FrameInfo, out: ParticleView[]): void => {

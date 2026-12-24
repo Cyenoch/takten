@@ -70,6 +70,7 @@ function groundOf(number: number, cx: number): StaticShape2D[] {
 
 class GroundScene extends Scene {
   readonly chunks: StaticChunks2D;
+  private readonly level: Uint32Array;
 
   constructor(on: Rapier) {
     const backend = backendOf(on);
@@ -81,6 +82,8 @@ class GroundScene extends Scene {
       },
     });
     const { world } = this.app;
+    const { buffer, byteLength, byteOffset } = world.rawResource(level);
+    this.level = new Uint32Array(buffer, byteOffset, byteLength / 4);
     this.chunks = this.app.get(StaticGround2D).addSource({
       shapesOf: (owner, cx) => {
         const state = this.level;
@@ -93,11 +96,6 @@ class GroundScene extends Scene {
     }
   }
 
-  get level(): Uint32Array {
-    const { buffer, byteLength, byteOffset } = this.app.world.rawResource(level);
-    return new Uint32Array(buffer, byteOffset, byteLength / 4);
-  }
-
   /** Changes, loads or unloads a chunk, or moves or replaces an owner. */
   meddleWithGround(chance: () => number): void {
     const { chunks, level } = this;
@@ -107,6 +105,7 @@ class GroundScene extends Scene {
     const owner = level[which]! as EntityId;
     const action = chance();
     if (action < 0.6) {
+      world.markMutated();
       level[2 + 8 * which + cx] = Math.floor(chance() * 1e9);
       chunks.put(owner, cx, 0);
     } else if (action < 0.75) chunks.remove(owner, cx, 0);
@@ -307,8 +306,11 @@ test("an image that cannot be read is refused, and a good one after it goes on",
     scene.physics as unknown as { simulation: { simulated: { image: { world: Uint8Array } } } }
   ).simulation.simulated.image;
   image.world.fill(255, 0, 64);
-  world.restore(world.snapshot());
-  for (let i = 0; i < 2; i++) expect(() => scene.app.step()).toThrow("another version of Rapier");
+  const damaged = world.snapshot();
+  for (let i = 0; i < 2; i++) {
+    world.restore(damaged);
+    expect(() => scene.app.step()).toThrow("another version of Rapier");
+  }
   world.restore(good);
   expect(world.stateHash()).toBe(before);
   scene.app.step();

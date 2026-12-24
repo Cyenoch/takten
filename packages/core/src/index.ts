@@ -20,6 +20,7 @@ export {
   type AppTagRemoveHandler,
   type FrameCallbackInfo,
   type FrameCallbackKind,
+  type FrameCallOptions,
   type FrameFactory,
   type FrameOptions,
   type PinSceneAssetsOptions,
@@ -48,9 +49,23 @@ export {
   type SandboxChanges,
   type SandboxSnapshot,
 } from "./sandbox";
-export { withCapacity } from "./capacity";
+export {
+  CapacityError,
+  CapacityTracker,
+  withCapacity,
+  withResourceCapacity,
+  type BudgetBinding,
+  type BudgetReader,
+  type BudgetSample,
+  type BudgetUnit,
+  type BudgetUse,
+  type BudgetWarning,
+  type BudgetWarningListener,
+  type CapacityErrorOptions,
+  type CapacityInspection,
+} from "./capacity";
 export { AppBuildError, type Capabilities, type ProvideSpec, type Provided } from "./contract";
-export { startLoop, type FrameClock } from "./loop";
+export { startLoop, type FrameClock, type FrameClockEvent } from "./loop";
 export { ROLLBACK_WINDOW, type OnceHandler, type OnceOptions } from "./onceEvents";
 export { Time, type FrameInfo } from "./time";
 export type { SlowMotion, TimeControl, TimeHold } from "./timeControl";

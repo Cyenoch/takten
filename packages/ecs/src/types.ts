@@ -62,13 +62,36 @@ export type EcsErrorCode =
   /** The call is valid in general but not in the current state (re-entrancy, cycles, teardown). */
   | "INVALID_OPERATION";
 
+export type EcsCapacityDetail = {
+  readonly name: string;
+  readonly required: number;
+  readonly available: number;
+  readonly capacity: number;
+  readonly unit: "count" | "bytes";
+} & (
+  | { readonly kind: "entities" | "component" | "relation" | "resource" | "commands" }
+  | {
+      readonly kind: "field";
+      readonly definitionKind: "component" | "resource";
+      readonly definition: string;
+    }
+);
+
 export class EcsError extends Error {
   readonly code: EcsErrorCode;
+  readonly capacity?: EcsCapacityDetail;
 
-  constructor(code: EcsErrorCode, message: string, options?: ErrorOptions) {
+  constructor(
+    code: EcsErrorCode,
+    message: string,
+    options?: ErrorOptions & { readonly capacity?: EcsCapacityDetail },
+  ) {
     super(`[ecs:${code}] ${message}`, options);
     this.name = "EcsError";
     this.code = code;
+    if (options?.capacity !== undefined) {
+      this.capacity = options.capacity;
+    }
   }
 }
 

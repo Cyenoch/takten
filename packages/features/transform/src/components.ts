@@ -8,6 +8,19 @@ import {
   type World,
 } from "@takten/ecs";
 
+/** Cached transform columns can be written every step even when the pose is stationary.
+ * Keep signed zero distinct, as in the Arena hash. */
+export function writeTransformField(
+  world: World,
+  column: Float64Array | Uint32Array | Uint8Array,
+  slot: number,
+  value: number,
+): void {
+  if (Object.is(column[slot], value)) return;
+  world.markMutated();
+  column[slot] = value;
+}
+
 /** Installed only in Worlds with spatial transforms. Keep the 2D entry independent of spatial code. */
 export const checkPlanar = new WeakMap<World, (entity: EntityId) => void>();
 

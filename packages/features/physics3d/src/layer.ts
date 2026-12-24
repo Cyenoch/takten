@@ -111,6 +111,14 @@ export function physics3dPlugin<E, R>({
         ),
       });
       b.system("physics", "physics3d.step", (app) => {
+        app.registerBudget("physics3d", "bodies", "count", app.world.maxEntities, () => ({
+          used: app.world.componentCount(RigidBody3D),
+          capacity: app.world.maxEntities,
+        }));
+        app.registerBudget("physics3d", "colliders", "count", app.world.maxEntities, () => ({
+          used: app.world.componentCount(Collider3D),
+          capacity: app.world.maxEntities,
+        }));
         const device = app.get(Physics3D) as Physics3DDevice;
         const controllers = motors ? characterMotors3D(app.world, device) : undefined;
         return (_world, dt) => {

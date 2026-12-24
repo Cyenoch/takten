@@ -176,6 +176,7 @@ export class TweenPlayer {
     }
     const row = this.world.indexOf(e, Tween);
     const c = this.columns;
+    this.world.markMutated();
     c.elapsed[row] = -(c.delay[row] as number);
     c.started[row] = 0;
     c.done[row] = 0;
@@ -278,6 +279,7 @@ export class TweenPlayer {
     const hasFixedTotal = !isSpring || duration > 0;
     const total = !hasFixedTotal || repeat < 0 ? Infinity : duration * (repeat + 1);
     let ended = hasFixedTotal && elapsed >= total;
+    world.markMutated();
     c.elapsed[row] = ended ? total : elapsed;
     // A tween starts moving once time has passed; a call happens as soon as it is reached.
     if (!ended && elapsed <= 0) return RUNNING;

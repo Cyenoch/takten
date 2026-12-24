@@ -649,11 +649,16 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
       options.suspendWhen?.addEventListener("change", visibilityChanged, { signal });
       window.addEventListener("resize", refresh, { signal });
       document.addEventListener("fullscreenchange", refresh, { signal });
+      const clock = createLimitedClock({
+        now: () => performance.now(),
+        request: (callback) => requestAnimationFrame(callback),
+        cancel: (handle) => cancelAnimationFrame(handle),
+      });
       // Flipping a phone by 180 degrees swaps the side insets without a resize, and iOS updates them a frame late.
       let flipFrame = 0;
       const onFlip = () => {
-        cancelAnimationFrame(flipFrame);
-        flipFrame = requestAnimationFrame(refresh);
+        clock.cancelFrame(flipFrame);
+        flipFrame = clock.requestFrame(refresh, "platform.orientation");
       };
       window.addEventListener("orientationchange", onFlip, { signal });
       // Moving the window to a screen with another pixel ratio does not always resize it.
@@ -673,11 +678,6 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
       const tv = /smart-tv|smarttv|hbbtv|googletv|tizen|webos/i.test(navigator.userAgent);
       let display: DisplayMetrics | undefined;
 
-      const clock = createLimitedClock({
-        now: () => performance.now(),
-        request: (callback) => requestAnimationFrame(callback),
-        cancel: (handle) => cancelAnimationFrame(handle),
-      });
       const contexts = createContextWatcher(clock);
       const fonts = new Set<FontFace>();
       let disposed = false;
@@ -707,7 +707,7 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
           abort.abort();
           motion.stop();
           observer.disconnect();
-          cancelAnimationFrame(flipFrame);
+          clock.cancelFrame(flipFrame);
           contexts.dispose();
           capabilities.dispose();
           textInput.dispose();

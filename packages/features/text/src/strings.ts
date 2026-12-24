@@ -24,7 +24,7 @@ interface StoredString {
 export class StringTable {
   private words: Uint32Array = new Uint32Array(1);
   private handlesInUse: () => ReadonlySet<number> = () => new Set();
-  private tick: () => number = () => 0;
+  private world!: World;
   private offsets = new Map<number, number>();
   private readonly decoded = new Map<number, string>();
   private stale = true;
@@ -32,7 +32,7 @@ export class StringTable {
   attach(bytes: Uint8Array, world: World, handlesInUse: () => ReadonlySet<number>): void {
     this.words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2);
     if (this.words[0] === 0) this.words[0] = 1;
-    this.tick = () => world.tick;
+    this.world = world;
     this.handlesInUse = handlesInUse;
   }
 
@@ -55,8 +55,9 @@ export class StringTable {
           `[text] "${text}" and "${this.read(found)}" have the same hash; change one`,
         );
       }
+      this.world.markMutated();
       this.words[found] = (this.words[found] as number) | (pin ? PINNED : 0);
-      this.words[found + 2] = this.tick();
+      this.words[found + 2] = this.world.tick;
       return handle;
     }
     // The length is already in `content`; the header keeps it next to the hash instead.
@@ -69,11 +70,12 @@ export class StringTable {
           "raise the stringBytes option of textPlugin",
       );
     }
+    this.world.markMutated();
     this.words.set(
       [((pin ? PINNED : 0) | Math.floor(handle / 0x100000000)) >>> 0, handle >>> 0],
       at,
     );
-    this.words.set([this.tick(), text.length], at + 2);
+    this.words.set([this.world.tick, text.length], at + 2);
     this.words.set(content.subarray(1), at + HEADER_WORDS);
     this.words[0] = at + size;
     this.offsets.set(handle, at);
@@ -133,11 +135,12 @@ export class StringTable {
   /** Drops strings nothing uses. Depends on Arena state only, so every machine does it in the same step. */
   private sweep(): void {
     const used = this.handlesInUse();
+    this.world.markMutated();
     let to = 1;
     for (const { at, handle, length } of this.entries()) {
       const pinned = ((this.words[at] as number) & PINNED) !== 0;
       // A handle asked for in this step may still be on its way into a component.
-      const recent = this.words[at + 2] === this.tick();
+      const recent = this.words[at + 2] === this.world.tick;
       if (!pinned && !recent && !used.has(handle)) continue;
       const size = HEADER_WORDS + Math.ceil(length / 2);
       this.words.copyWithin(to, at, at + size);

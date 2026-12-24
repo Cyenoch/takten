@@ -38,7 +38,7 @@ export class GroundOverlaps {
     private readonly ground: StaticGround,
     private readonly image: Image,
   ) {
-    this.c = world.columns(Collider2D);
+    this.c = world.readColumns(Collider2D);
   }
 
   /** At the places from before the step. Returns what has to be in the image, where those of the last step still are. */

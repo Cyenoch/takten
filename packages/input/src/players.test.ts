@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { createApp, type App } from "@takten/core";
+import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import type { GamepadSnapshot, PointerInputEvent, Viewport } from "@takten/platform";
 import { headlessForTests } from "@takten/platform/testing";
@@ -212,19 +212,22 @@ test("on-screen controls stay in the safe area and off the menu button, and a re
   // Its place would be (760, 40), half under the menu button.
   expect(phone.live.virtualButton(top)).toMatchObject({ x: 760, y: 70 });
 
-  const bytes = (app: App) => app.world.rawResource(inputResource(game));
+  const resource = inputResource(game);
   const recorded: { input: Uint8Array; hash: number }[] = [];
   for (const type of ["pointerdown", "pointermove", "pointerup"] as const) {
     const buttons = type === "pointerup" ? 0 : 1;
     phone.platform.input.emit({ type, id: 1, x: 760, y: 72, pointerType: "touch", buttons });
     phone.app.step();
-    recorded.push({ input: bytes(phone.app).slice(), hash: phone.app.world.stateHash() });
+    recorded.push({
+      input: phone.app.world.readRawResource(resource).slice(),
+      hash: phone.app.world.stateHash(),
+    });
     if (type === "pointerdown") expect(phone.input.justPressed("map")).toBe(true);
   }
   const tablet = start({ width: 1180, height: 820 });
   tablet.app.setStepHookEnabled("input.sample", false);
   for (const { input, hash } of recorded) {
-    bytes(tablet.app).set(input);
+    tablet.app.world.rawResource(resource).set(input);
     tablet.app.step();
     expect(tablet.app.world.stateHash()).toBe(hash);
   }

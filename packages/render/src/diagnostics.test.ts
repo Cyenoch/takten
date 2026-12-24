@@ -6,6 +6,7 @@ import { Effect } from "effect";
 
 import {
   DEFAULT_LAYERS,
+  emptyRenderResources,
   Render,
   RenderBase,
   headlessRender,
@@ -94,9 +95,12 @@ describe("RenderFrameDiagnostic contract & summarizeRenderDiagnostic", () => {
     expect(diag).toEqual({
       backend: "none",
       tier: "low",
+      deviceGeneration: 0,
+      gpuUnavailable: "unsupported",
       stats: emptyStats(),
       passes: [],
       batchBreaks: [],
+      resources: emptyRenderResources(0),
     });
     expect(render.consumeFrameDiagnostic()).toBeUndefined();
 

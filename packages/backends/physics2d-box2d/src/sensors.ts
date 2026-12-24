@@ -58,8 +58,8 @@ export class Sensors {
     private readonly jointSync: JointSync,
   ) {
     this.areaQuery = world.query(With(Area2D));
-    this.c = world.columns(Collider2D);
-    this.b = world.columns(RigidBody2D);
+    this.c = world.readColumns(Collider2D);
+    this.b = world.readColumns(RigidBody2D);
   }
 
   get hasFields(): boolean {

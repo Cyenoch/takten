@@ -12,6 +12,7 @@ import {
   connectedFromSnapshots,
   createCapabilityTracker,
   createContextWatcher,
+  createObservedClock,
   createTextInput,
   rumbleGamepad,
   sameViewport,
@@ -380,11 +381,11 @@ export function miniGamePlatform(host: MiniGameHost): Layer.Layer<Platform | Min
 
       const { api } = host;
       const canvas = api.createCanvas();
-      const clock: FrameClock = {
+      const clock: FrameClock = createObservedClock({
         now: createNow(api),
         requestFrame: (cb) => requestAnimationFrame(cb),
         cancelFrame: (handle) => cancelAnimationFrame(handle),
-      };
+      });
       yield* provideWasmClock(clock.now);
       const contexts = createContextWatcher(clock);
       const events = new Emitter<RawInputEvent>();
@@ -436,7 +437,7 @@ export function miniGamePlatform(host: MiniGameHost): Layer.Layer<Platform | Min
       subscribe(api.onDeviceOrientationChange, api.offDeviceOrientationChange, (turn) => {
         reversed = turn?.value === "landscapeReverse";
         clock.cancelFrame(turnFrame);
-        turnFrame = clock.requestFrame(() => refresh());
+        turnFrame = clock.requestFrame(() => refresh(), "platform.orientation");
       });
 
       const gamepadProbe = createMiniGameGamepadProbe(api);

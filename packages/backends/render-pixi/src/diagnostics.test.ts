@@ -9,10 +9,12 @@ import {
   Crt,
   defineShader,
   Material,
+  PhysicalResourceLedger,
   Pixelate,
   Render,
   SortGroup,
   summarizeRenderDiagnostic,
+  targetTexture,
   Tonemap,
   view2D,
 } from "@takten/render";
@@ -21,44 +23,30 @@ import { addTransform, transformPlugin } from "@takten/transform";
 import { Effect } from "effect";
 import {
   Container,
-  GlUboSystem,
   Graphics,
-  InstructionSet,
-  Matrix,
   MeshGeometry,
-  Rectangle,
-  RenderTarget,
   RenderTexture,
   Texture,
-  type Batch,
-  type BatcherAdaptor,
-  type BatcherPipe,
-  type RenderSurface,
-  type TextureSource,
-  type UniformGroup,
   type WebGPURenderer,
 } from "pixi.js";
 
 import { PixiRender } from "./backend";
-import { EngineBatcherPipe } from "./batcher";
 import { BatchSprite, ColorMesh } from "./batchNodes";
-import type { OpenRenderer } from "./device";
+import { createMockDiagnosticWebGPU } from "./diagnosticHarness";
 import { activeDiagnostic, DiagnosticSession } from "./diagnostics";
-import { FrameSubmit } from "./gpuFrame";
 import { GpuFrameCounter } from "./gpuStats";
-import { CanvasGroupPipe } from "./groupFade";
+import { TargetPool } from "./pool";
 import { loadWebGPU } from "./programs";
 import {
-  createMockGlobalUniforms,
-  createMockRunners,
   createMockWebGPUDevice,
-  createMockWebGPUPlatform,
   makePixiRenderPlugin,
   makeSolidTexture,
   withHeadlessDomAdapter,
   type MockWebGPUDeviceOptions,
 } from "./renderTestHarness";
-import { ShadedSpritePipe } from "./shadedSprites";
+import { GlFrameCounter, type TimestampReadResult } from "./stats";
+import { spatialDevice } from "./three/device";
+import { WebGLRenderTarget } from "three";
 
 function makePixiTestPlugin(
   mock: ReturnType<typeof createMockDiagnosticWebGPU>,
@@ -81,429 +69,155 @@ function makeTimestampCounter(options: MockWebGPUDeviceOptions) {
   return { device, counter: new GpuFrameCounter(renderer) };
 }
 
-interface MockGpuHarnessOptions {
-  readonly supportsTimestampQuery?: boolean;
-  readonly timestampDurationNs?: bigint;
-  readonly maxBatchableTextures?: number;
-  readonly canvasOpaque?: boolean;
-}
-
-/**
- * Builds a mock WebGPU `Renderer` + `GPUDevice` wired with Takten's real `EngineBatcherPipe`,
- * `ShadedSpritePipe`, and `CanvasGroupPipe` so `PixiRender.frame()` executes real Pixi
- * instruction collection and draw-call execution end-to-end without a physical GPU.
- */
-function createMockDiagnosticWebGPU(options: MockGpuHarnessOptions = {}) {
-  const {
-    supportsTimestampQuery = false,
-    timestampDurationNs = 500_000n,
-    maxBatchableTextures = 2,
-    canvasOpaque = true,
-  } = options;
-
-  let createQuerySetCalls = 0;
-  let createCommandEncoderCalls = 0;
-  let timestampPassCount = 0;
-  let maskCalls = 0;
-  let stencilMode = 0;
-  const rootTexture = makeSolidTexture(1);
-  rootTexture.source.pixelWidth = 320;
-  rootTexture.source.pixelHeight = 180;
-  const rootRenderTarget = new RenderTarget({ colorTextures: [rootTexture.source] });
-  const surfaceToTarget = new Map<unknown, RenderTarget>([[rootTexture.source, rootRenderTarget]]);
-  let activeRenderTarget = rootRenderTarget;
-  let activeSurface: RenderSurface = rootTexture;
-  const activeFrame = new Rectangle(0, 0, 320, 180);
-  const viewport = new Rectangle(0, 0, 320, 180);
-  const bindStack: Array<{ target: RenderSurface; frame: Rectangle | undefined }> = [];
-
-  const { device, createdTimestampBuffers } = createMockWebGPUDevice({
-    supportsTimestampQuery,
-    timestampDurationNs,
-    onCreateQuerySet: () => {
-      createQuerySetCalls++;
-    },
-    onCreateCommandEncoder: () => {
-      createCommandEncoderCalls++;
-    },
-    onBeginRenderPass: (descriptor) => {
-      if (descriptor.timestampWrites) timestampPassCount++;
-    },
-  });
-
-  const runners = createMockRunners();
-
-  let activePassEncoder: GPURenderPassEncoder | undefined;
-  const glUbo = new GlUboSystem();
-  const instructionSet = new InstructionSet();
-  const globalUniforms = createMockGlobalUniforms();
-
-  const getRt = (surface: RenderSurface): RenderTarget => {
-    if (surface instanceof RenderTarget) return surface;
-    const src = surface instanceof Texture ? surface.source : surface;
-    let rt = surfaceToTarget.get(src);
-    if (!rt) {
-      rt = new RenderTarget({ colorTextures: [src as TextureSource] });
-      surfaceToTarget.set(src, rt);
-    }
-    return rt;
+function controlledGl() {
+  let queryReady = false;
+  const deletedQueries: object[] = [];
+  const fakeGl = {
+    QUERY_RESULT_AVAILABLE: 0x8867,
+    QUERY_RESULT: 0x8866,
+    READ_FRAMEBUFFER: 0x8ca8,
+    RED: 0x1903,
+    RG: 0x8227,
+    FLOAT: 0x1406,
+    HALF_FLOAT: 0x140b,
+    getExtension: () => ({ TIME_ELAPSED_EXT: 0x88bf, GPU_DISJOINT_EXT: 0x8fbb }),
+    createQuery: () => ({}),
+    beginQuery: () => {},
+    endQuery: () => {},
+    deleteQuery: (q: object) => deletedQueries.push(q),
+    getQueryParameter: (_q: object, pname: number) => (pname === 0x8867 ? queryReady : 3_250_000),
+    getParameter: () => false,
+    drawArrays: () => {},
+    drawElements: () => {},
+    drawArraysInstanced: () => {},
+    drawElementsInstanced: () => {},
+    stencilFunc: () => {},
+    scissor: () => {},
+    linkProgram: () => {},
+    bindFramebuffer: () => {},
+    bufferData: () => {},
+    bufferSubData: () => {},
+    compressedTexImage2D: () => {},
+    texImage2D: () => {},
+    texSubImage2D: () => {},
   };
-
-  const renderPipes: Record<string, unknown> = {};
-  const renderer = {
-    name: "webgpu",
-    uid: 999,
-    tick: 1,
-    limits: { maxBatchableTextures },
-    background: {
-      alpha: canvasOpaque ? 1 : 0,
-      color: 0,
-      colorRgba: [0, 0, 0, canvasOpaque ? 1 : 0],
-    },
-    view: {
-      texture: rootTexture,
-      renderTarget: rootRenderTarget,
-    },
-    gpu: { device, adapter: { info: {} } },
-    texture: {
-      managedTextures: [rootTexture.source] as TextureSource[],
-      initSource() {},
-    },
-    gc: { now: 1 },
-    runners,
-    renderPipes,
-    globalUniforms,
-    ubo: {
-      updateUniformGroup(group: UniformGroup) {
-        glUbo.updateUniformGroup(group);
-      },
-    },
-    buffer: {
-      bind() {},
-      updateBuffer() {},
-    },
-    colorMask: {
-      _colorMaskCache: 0b1111,
-      setMask(mask: number) {
-        this._colorMaskCache = mask;
-      },
-    },
-    stencil: {
-      setStencilMode(mode: number) {
-        stencilMode = mode;
-      },
-    },
-    renderTarget: {
-      get renderTarget() {
-        return activeRenderTarget;
-      },
-      get viewport() {
-        return viewport;
-      },
-      getBindState(out: {
-        target: RenderSurface;
-        frame: Rectangle | undefined;
-        mipLevel: number;
-        layer: number;
-        flipY: boolean;
-      }) {
-        out.target = activeSurface;
-        out.frame = activeFrame;
-        out.mipLevel = 0;
-        out.layer = 0;
-        out.flipY = false;
-        return out;
-      },
-      ensureDepthStencil() {
-        activeRenderTarget._depth = true;
-        activeRenderTarget._stencil = true;
-      },
-      clear() {},
-      bind(opts: { target: RenderSurface; frame?: Rectangle }) {
-        activeSurface = opts.target;
-        activeRenderTarget = getRt(opts.target);
-        if (opts.frame) activeFrame.copyFrom(opts.frame);
-        const src = activeRenderTarget.colorTexture;
-        viewport.set(0, 0, src.pixelWidth, src.pixelHeight);
-        const enc = device.createCommandEncoder();
-        activePassEncoder?.end();
-        activePassEncoder = enc.beginRenderPass({
-          colorAttachments: [{ view: {} as GPUTextureView, loadOp: "clear", storeOp: "store" }],
-        });
-        return activeRenderTarget;
-      },
-      push(opts: { target: RenderSurface; frame?: Rectangle }) {
-        bindStack.push({ target: activeSurface, frame: activeFrame.clone() });
-        return this.bind(opts);
-      },
-      pop() {
-        const prev = bindStack.pop();
-        if (prev) {
-          activeSurface = prev.target;
-          activeRenderTarget = getRt(prev.target);
-          if (prev.frame) activeFrame.copyFrom(prev.frame);
-        }
-        return activeRenderTarget;
-      },
-      finishRenderPass() {
-        activePassEncoder?.end();
-        activePassEncoder = undefined;
-      },
-    },
-    encoder: {
-      draw(opts: {
-        size?: number;
-        instanceCount?: number;
-        geometry?: {
-          indexBuffer?: { data: { length: number } };
-          indices?: { length: number };
-          positions?: { length: number };
-        };
-      }) {
-        const count =
-          opts.size ??
-          opts.geometry?.indexBuffer?.data.length ??
-          opts.geometry?.indices?.length ??
-          (opts.geometry?.positions ? Math.floor(opts.geometry.positions.length / 2) : 6);
-        activePassEncoder?.drawIndexed(count, opts.instanceCount ?? 1, 0, 0, 0);
-      },
-    },
-    resize(w: number, h: number) {
-      rootTexture.source.pixelWidth = w;
-      rootTexture.source.pixelHeight = h;
-    },
-    destroy() {},
-    render(opts: {
-      container: Container;
-      target?: RenderSurface;
-      clear?: boolean;
-      clearColor?: number[];
-      transform?: Matrix;
-    }) {
-      renderer.tick++;
-      const renderOpts = {
-        ...opts,
-        target: opts.target ?? rootRenderTarget,
-      };
-      if (!opts.container.visible) return;
-      runners.prerender.emit(renderOpts);
-      (renderer.renderTarget as { push(o: unknown): void }).push({
-        target: renderOpts.target,
-      });
-
-      const root = opts.container;
-      root.enableRenderGroup();
-      root.renderGroup.worldTransform.copyFrom(opts.transform ?? new Matrix());
-      instructionSet.reset();
-      (renderPipes.batch as BatcherPipe).buildStart(instructionSet);
-      (renderPipes.blendMode as { buildStart(): void }).buildStart();
-      (renderPipes.colorMask as { buildStart(): void }).buildStart();
-
-      const visit = (c: Container, parentBlend: string): void => {
-        if (!c.visible || !c.renderable) return;
-        const cAny = c as Container & {
-          effects?: Array<{ pipe: string }>;
-          localBlendMode?: string;
-        };
-        const rawBlend = cAny.localBlendMode ?? c.blendMode;
-        const nextBlend = rawBlend === "inherit" ? parentBlend : rawBlend;
-        c.groupBlendMode = nextBlend as never;
-        if (c.sortableChildren) c.sortChildren();
-        const effects = cAny.effects;
-        if (effects) {
-          for (const eff of effects) {
-            (
-              renderPipes[eff.pipe] as { push?(e: unknown, c: Container, s: InstructionSet): void }
-            )?.push?.(eff, c, instructionSet);
-          }
-        }
-        if (c.renderPipeId) {
-          (
-            renderPipes[c.renderPipeId] as {
-              addRenderable?(c: Container, s: InstructionSet): void;
-            }
-          )?.addRenderable?.(c, instructionSet);
-        }
-        for (const child of c.children) visit(child, nextBlend);
-        if (effects) {
-          for (let i = effects.length - 1; i >= 0; i--) {
-            const eff = effects[i]!;
-            (
-              renderPipes[eff.pipe] as { pop?(e: unknown, c: Container, s: InstructionSet): void }
-            )?.pop?.(eff, c, instructionSet);
-          }
-        }
-      };
-
-      visit(root, "normal");
-      (renderPipes.batch as BatcherPipe).buildEnd(instructionSet);
-
-      for (let i = 0; i < instructionSet.instructionSize; i++) {
-        const instr = instructionSet.instructions[i] as { renderPipeId: string };
-        (renderPipes[instr.renderPipeId] as { execute(x: unknown): void })?.execute(instr);
-      }
-
-      runners.renderEnd.emit(renderOpts);
-      (renderer.renderTarget as { finishRenderPass(): void; pop(): void }).finishRenderPass();
-      (renderer.renderTarget as { pop(): void }).pop();
-      device.queue.submit([]);
-    },
-  } as unknown as WebGPURenderer & {
-    renderTarget: { push(o: unknown): void; pop(): void; finishRenderPass(): void };
-    encoder: { draw(o: unknown): void };
-  };
-
-  const batchAdaptor: BatcherAdaptor = {
-    start() {},
-    execute(_pipe: BatcherPipe, batch: Batch) {
-      activePassEncoder?.drawIndexed(batch.size, 1, batch.start, 0, 0);
-    },
-  };
-  const batchPipe = new EngineBatcherPipe(renderer, batchAdaptor);
-  const shadedPipe = new ShadedSpritePipe(renderer);
-  const canvasGroupPipe = new CanvasGroupPipe(renderer);
-
-  let currentBlend = "normal";
-  renderPipes.batch = batchPipe;
-  renderPipes.shadedSprites = shadedPipe;
-  renderPipes.canvasGroup = canvasGroupPipe;
-  renderPipes.sprite = {
-    addRenderable(sprite: BatchSprite, set: InstructionSet) {
-      const elem = {
-        renderPipeId: "batch",
-        batcherName: "engine",
-        renderable: sprite,
-        texture: sprite.texture,
-        transform: sprite.groupTransform,
-        bounds: { minX: 0, minY: 0, maxX: sprite.width || 16, maxY: sprite.height || 16 },
-        color: 0xffffffff,
-        roundPixels: 0,
-        blendMode: sprite.groupBlendMode,
-        topology: "triangle-strip",
-        packAsQuad: true,
-        attributeSize: 4,
-        indexSize: 6,
-      };
-      batchPipe.addToBatch(elem as never, set);
-    },
-  };
-  renderPipes.mesh = {
-    addRenderable(mesh: ColorMesh, set: InstructionSet) {
-      if (mesh.batched) {
-        const geo = mesh.geometry;
-        const elem = {
-          renderPipeId: "batch",
-          batcherName: "engine",
-          renderable: mesh,
-          texture: mesh.texture,
-          transform: mesh.groupTransform,
-          positions: geo.positions,
-          uvs: geo.uvs,
-          indices: geo.indices,
-          attributeOffset: 0,
-          indexOffset: 0,
-          attributeSize: geo.positions.length / 2,
-          indexSize: geo.indices.length,
-          color: 0xffffffff,
-          roundPixels: 0,
-          blendMode: mesh.groupBlendMode,
-          topology: "triangle-list",
-          packAsQuad: false,
-        };
-        batchPipe.addToBatch(elem as never, set);
-      } else {
-        batchPipe.break(set);
-        set.add(mesh);
-      }
-    },
-    execute(mesh: ColorMesh) {
-      if (!mesh.isRenderable) return;
-      renderer.encoder.draw({
-        geometry: mesh.geometry,
-        instanceCount: 1,
-      });
-    },
-  };
-  renderPipes.blendMode = {
-    buildStart() {
-      currentBlend = "normal";
-    },
-    setBlendMode(c: Container, blend: string) {
-      c.groupBlendMode = (blend === "inherit" ? currentBlend : blend) as never;
-    },
-    buildEnd() {},
-  };
-  renderPipes.colorMask = {
-    buildStart() {},
-    execute() {},
-  };
-  renderPipes.graphics = {
-    addRenderable(_g: Graphics, set: InstructionSet) {
-      const dummy = new BatchSprite(rootTexture);
-      (
-        renderPipes.sprite as { addRenderable(s: BatchSprite, set: InstructionSet): void }
-      ).addRenderable(dummy, set);
-    },
-  };
-  renderPipes.stencilMask = {
-    push(mask: { mask: Container }, _c: Container, set: InstructionSet) {
-      batchPipe.break(set);
-      set.add({ renderPipeId: "stencilMask", action: "pushMaskBegin", mask } as never);
-      const prev = mask.mask.renderable;
-      mask.mask.renderable = true;
-      if (mask.mask.renderPipeId) {
-        (
-          renderPipes[mask.mask.renderPipeId] as {
-            addRenderable(c: Container, s: InstructionSet): void;
-          }
-        ).addRenderable(mask.mask, set);
-      }
-      mask.mask.renderable = prev;
-      batchPipe.break(set);
-      set.add({ renderPipeId: "stencilMask", action: "pushMaskEnd", mask } as never);
-    },
-    pop(mask: { mask: Container }, _c: Container, set: InstructionSet) {
-      batchPipe.break(set);
-      set.add({ renderPipeId: "stencilMask", action: "popMaskBegin", mask } as never);
-      set.add({ renderPipeId: "stencilMask", action: "popMaskEnd", mask } as never);
-    },
-    execute(instr: { action: string }) {
-      maskCalls++;
-      if (instr.action === "pushMaskBegin") activePassEncoder?.setStencilReference(1);
-      else if (instr.action === "pushMaskEnd") stencilMode = 1;
-      else if (instr.action === "popMaskBegin") stencilMode = 0;
-      else if (instr.action === "popMaskEnd") activePassEncoder?.setStencilReference(0);
-    },
-  };
-
-  const opened: OpenRenderer = {
-    renderer,
-    backend: "webgpu",
-    readsAstc: false,
-    compile: async () => {},
-    device,
-    frameScope: new FrameSubmit(device),
-  };
-
-  const { platform } = createMockWebGPUPlatform();
-
   return {
-    renderer,
-    device,
-    opened,
-    platform,
-    metrics: () => ({
-      createQuerySetCalls,
-      createCommandEncoderCalls,
-      timestampPassCount,
-      maskCalls,
-      stencilMode,
-      createdTimestampBuffers,
-    }),
+    gl: fakeGl,
+    deletedQueries,
+    ready(value: boolean) {
+      queryReady = value;
+    },
   };
 }
 
 describe("PixiRender on-demand RenderFrameDiagnostic", () => {
+  test("app frames keep a one-shot WebGL timer alive until it completes", async () => {
+    await loadWebGPU();
+    await withHeadlessDomAdapter(async () => {
+      const mock = createMockDiagnosticWebGPU();
+      const timer = controlledGl();
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const app = yield* buildApp(
+              createApp({ maxEntities: 16 })
+                .use(transformPlugin)
+                .use(assetsPlugin)
+                .use(spritePlugin)
+                .use(
+                  makePixiRenderPlugin({
+                    platform: mock.platform,
+                    withFrame: true,
+                    open: async () => mock.opened,
+                  }),
+                ),
+            );
+            const render = app.get(Render);
+            Object.assign(mock.renderer, {
+              name: "webgl",
+              gl: timer.gl,
+              context: { isLost: false, extensions: {} },
+            });
+            const samples: (string | number | undefined)[] = [];
+            render.onGpuTiming((sample) => samples.push(sample.gpuMs ?? sample.unavailable));
+            for (const delay of [0, 3]) {
+              samples.length = 0;
+              timer.ready(false);
+              render.requestFrameDiagnostic();
+              app.frame(1 / 60);
+              const report = render.consumeFrameDiagnostic()!;
+              for (let i = 0; i < delay; i++) app.frame(1 / 60);
+              expect(samples).toEqual(["pending"]);
+              timer.ready(true);
+              app.frame(1 / 60);
+              expect(samples).toEqual(["pending", 3.25]);
+              expect(report.gpuMs).toBe(3.25);
+              expect(report.gpuUnavailable).toBeUndefined();
+              expect(render.consumeFrameDiagnostic()).toBeUndefined();
+            }
+            timer.ready(false);
+            const completed = new Promise<number>((resolve) => {
+              const stop = render.onGpuTiming((sample) => {
+                if (sample.gpuMs === undefined) return;
+                stop();
+                resolve(sample.gpuMs);
+              });
+            });
+            render.requestFrameDiagnostic();
+            app.frame(1 / 60);
+            const idleReport = render.consumeFrameDiagnostic()!;
+            timer.ready(true);
+            expect(yield* Effect.promise(() => completed)).toBe(3.25);
+            expect(idleReport.gpuMs).toBe(3.25);
+            expect(timer.deletedQueries).toHaveLength(3);
+          }),
+        ),
+      );
+    });
+  });
+
+  test("WebGPU completion, busy skip and cancellation settle consumed reports once", async () => {
+    await loadWebGPU();
+    await withHeadlessDomAdapter(async () => {
+      const mock = createMockDiagnosticWebGPU({ supportsTimestampQuery: true });
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const app = yield* buildApp(
+              createApp({ maxEntities: 16 })
+                .use(transformPlugin)
+                .use(assetsPlugin)
+                .use(spritePlugin)
+                .use(
+                  makePixiRenderPlugin({
+                    platform: mock.platform,
+                    withFrame: true,
+                    open: async () => mock.opened,
+                  }),
+                ),
+            );
+            const render = app.get(Render);
+            const capture = () => {
+              render.requestFrameDiagnostic();
+              app.frame(1 / 60);
+              return render.consumeFrameDiagnostic()!;
+            };
+            const first = capture();
+            expect(capture().gpuUnavailable).toBe("busy_skipped");
+            yield* Effect.promise(() => Promise.resolve());
+            expect(first.gpuMs).toBeGreaterThan(0);
+            expect(first.gpuUnavailable).toBeUndefined();
+            const paused = capture();
+            render.cancelPendingGpuTimings?.();
+            yield* Effect.promise(() => Promise.resolve());
+            expect(paused.gpuUnavailable).toBe("interrupted");
+            expect(paused.passes.every((pass) => pass.gpuMs === undefined)).toBe(true);
+          }),
+        ),
+      );
+    });
+  });
+
   test("steady-state frames have zero diagnostic overhead and leave capture disarmed", async () => {
     await loadWebGPU();
     await withHeadlessDomAdapter(async () => {
@@ -1045,10 +759,10 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
         gpuMs: undefined,
       },
     ];
-    counter.readTimestamps(passes, [{ passIndex: 0, startSlot: 0, endSlot: 1 }]);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(passes[0]!.gpuMs).toBeCloseTo(1.0, 6);
+    const result = await new Promise<TimestampReadResult>((resolve) =>
+      counter.readTimestamps(passes, [{ passIndex: 0, startSlot: 0, endSlot: 1 }], resolve),
+    );
+    expect(result.passGpuMs?.get(0)).toBeCloseTo(1.0, 6);
     counter.stop();
   });
 
@@ -1086,9 +800,17 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
               },
             });
 
-            render.requestFrameDiagnostic();
-            app.step();
-            expect(() => render.frame(1, 1 / 60)).toThrow("mid-frame draw failure");
+            const active = new Set<number>();
+            render.onGpuTiming((sample) => {
+              if (sample.unavailable === "pending") active.add(sample.frame);
+              else active.delete(sample.frame);
+            });
+            for (let i = 0; i < 3; i++) {
+              render.requestFrameDiagnostic();
+              app.step();
+              expect(() => render.frame(1, 1 / 60)).toThrow("mid-frame draw failure");
+              expect(active.size).toBe(0);
+            }
             // Diagnostic hooks were cleaned up immediately and no stale diagnostic was published.
             expect(activeDiagnostic(mock.renderer)).toBeUndefined();
             expect(render.consumeFrameDiagnostic()).toBeUndefined();
@@ -1361,5 +1083,365 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
         ),
       );
     });
+  });
+
+  test("two HDR views and the screen UI sample one published camera attachment", async () => {
+    await loadWebGPU();
+    await withHeadlessDomAdapter(async () => {
+      const mock = createMockDiagnosticWebGPU({ supportsTimestampQuery: true });
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const app = yield* buildApp(
+              createApp({ maxEntities: 16 })
+                .use(transformPlugin)
+                .use(assetsPlugin)
+                .use(spritePlugin)
+                .use(
+                  makePixiRenderPlugin({
+                    platform: mock.platform,
+                    withFrame: true,
+                    open: async () => mock.opened,
+                  }),
+                ),
+            );
+            const render = app.get(Render);
+            render.setQuality("high");
+            const assets = app.get(Assets);
+            const texture = targetTexture(assets, "portrait");
+            yield* assets.whenLoaded([texture]);
+            const camera = (seat: number, width: number) => {
+              const id = app.world.spawn();
+              if (seat) app.world.add(id, Bloom, { intensity: 1 });
+              return view2D({
+                camera: id,
+                seat,
+                x: 0,
+                y: 0,
+                zoom: 1,
+                rotation: 0,
+                clearColor: 0,
+                viewport: { x: 0, y: 0, width, height: 64 },
+              });
+            };
+            const left = camera(1, 160),
+              right = camera(2, 128);
+            render.setViews(
+              [left, right],
+              [{ view: camera(0, 64), texture, everyFrames: 1, clearAlpha: 1 }],
+            );
+            for (const layer of [0, 1]) {
+              const sprite = app.world.spawn();
+              addTransform(app.world, sprite, { x: 10, y: 10 });
+              app.world.add(sprite, SpriteComp, { texture, layer });
+            }
+            app.frame(1 / 60);
+            expect(render.renderResources().targets.created).toBe(0);
+            const stop = render.collectStats();
+            app.frame(1 / 60);
+            const steady = render.renderResources();
+            expect(steady.targets.live).toBeGreaterThan(1);
+            expect(steady.views.map((v) => v.hdr)).toEqual([false, true, true]);
+            expect(mock.metrics().createQuerySetCalls).toBe(0);
+            render.requestFrameDiagnostic();
+            app.frame(1 / 60);
+            const report = render.consumeFrameDiagnostic()!;
+            expect(report.resources!.views).toEqual(steady.views);
+            const output = report.passes.find((p) => p.view?.destination === texture)!;
+            expect(output.physicalId).toBeDefined();
+            expect(output.readers).toHaveLength(3);
+            for (const view of [left, right]) {
+              const read = report.passes.find(
+                (p) => p.view?.entity === view.camera && p.reads?.includes(output.physicalId!),
+              );
+              expect(read?.view?.seat).toBe(view.seat);
+            }
+            expect(report.passes.find((p) => p.uiGroup === "screen-ui")?.reads).toContain(
+              output.physicalId!,
+            );
+            expect(summarizeRenderDiagnostic(report).uniquePhysicalTargetBytes).toBe(
+              steady.targets.estimatedBytes,
+            );
+            stop();
+          }),
+        ),
+      );
+    });
+  });
+
+  test("dual cameras of different sizes and seats preserve distinct ViewCost entries across diagnostic and renderResources()", async () => {
+    await loadWebGPU();
+    await withHeadlessDomAdapter(async () => {
+      const mock = createMockDiagnosticWebGPU();
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const app = yield* buildApp(
+              createApp({ maxEntities: 16 })
+                .use(transformPlugin)
+                .use(assetsPlugin)
+                .use(spritePlugin)
+                .use(makePixiTestPlugin(mock)),
+            );
+            const render = app.get(Render) as PixiRender;
+            render.resize(1280, 720, 2);
+            const camA = app.world.spawn();
+            const camB = app.world.spawn();
+            app.world.flush();
+
+            render.setViews([
+              view2D({
+                x: 0,
+                y: 0,
+                zoom: 1,
+                rotation: 0,
+                camera: camA,
+                seat: 1,
+                viewport: { x: 0, y: 0, width: 800, height: 600 },
+                clearColor: 0x000000,
+              }),
+              view2D({
+                x: 0,
+                y: 0,
+                zoom: 1,
+                rotation: 0,
+                camera: camB,
+                seat: 2,
+                viewport: { x: 800, y: 0, width: 320, height: 180 },
+                clearColor: 0x000000,
+              }),
+            ]);
+
+            render.requestFrameDiagnostic();
+            app.step();
+            render.frame(1, 1 / 60);
+
+            const diag = render.consumeFrameDiagnostic();
+            expect(diag?.resources?.views).toHaveLength(2);
+            const views = diag!.resources!.views;
+            expect(views[0]!.view.entity).toBe(camA);
+            expect(views[0]!.view.seat).toBe(1);
+            expect(views[0]!.physicalWidth).toBe(1600);
+            expect(views[0]!.physicalHeight).toBe(1200);
+            expect(views[1]!.view.entity).toBe(camB);
+            expect(views[1]!.view.seat).toBe(2);
+            expect(views[1]!.physicalWidth).toBe(640);
+            expect(views[1]!.physicalHeight).toBe(360);
+
+            // renderResources() retains the delivered frame's per-view costs (never wiped by no-arg snapshot).
+            expect(render.renderResources().views).toHaveLength(2);
+            expect(render.renderResources().views[1]!.view.seat).toBe(2);
+          }),
+        ),
+      );
+    });
+  });
+
+  test("TargetPool invalidates lost physical IDs on device generation change and re-registers fresh IDs", () => {
+    const ledger = new PhysicalResourceLedger(1);
+    const pool = new TargetPool(ledger);
+
+    const rt1 = pool.get("post", { width: 16, height: 16, format: "rgba8unorm" });
+    const id1 = pool.physicalIdOf(rt1.source);
+    expect(id1).toBe(1);
+    expect(ledger.snapshot().targets.live).toBe(1);
+    expect(ledger.snapshot().targets.estimatedBytes).toBe(16 * 16 * 4);
+
+    // Simulate device loss gen 1 -> gen 2.
+    ledger.loseGeneration(1, 2);
+    pool.onDeviceGenerationChanged();
+    expect(pool.physicalIdOf(rt1.source)).toBeUndefined();
+    expect(ledger.snapshot().targets.live).toBe(0);
+    expect(ledger.snapshot().targets.estimatedBytes).toBe(0);
+
+    // Requesting the same spec in gen 2 allocates a fresh physical ID in gen 2!
+    const rt2 = pool.get("post", { width: 16, height: 16, format: "rgba8unorm" });
+    const id2 = pool.physicalIdOf(rt2.source);
+    expect(id2).toBeDefined();
+    expect(id2).not.toBe(id1);
+    expect(ledger.snapshot().targets.live).toBe(1);
+    expect(ledger.snapshot().targets.estimatedBytes).toBe(16 * 16 * 4);
+
+    pool.dispose();
+    expect(ledger.snapshot().targets.live).toBe(0);
+  });
+
+  test("spatialDevice retainCoverage only marks retired on producer exit with surviving readers, not normal reader release", () => {
+    const ledger = new PhysicalResourceLedger(1);
+    const pixiStub = {
+      name: "webgl",
+      render: () => {},
+      renderTarget: { bind: () => {} },
+      view: { texture: Texture.EMPTY },
+    } as unknown as import("pixi.js").Renderer;
+    const device = spatialDevice({
+      pixi: pixiStub,
+      caps: () => ({ halfFloatTargets: false, mobile: false }) as never,
+      samples: 1,
+      Target: WebGLRenderTarget,
+      available: true,
+      renderer: {} as never,
+      createProgram: () => {
+        throw new Error("unused");
+      },
+      createFilter: () => ({ fromEquirectangular: () => ({}) as never, dispose: () => {} }),
+      bind: () => {},
+      publish: () => ({ texture: Texture.EMPTY, update: () => {}, dispose: () => {} }),
+      borrow: () => ({}) as never,
+      decode: () => {},
+      encode: () => {},
+      beginFrame: () => {},
+      enter: () => {},
+      leave: () => {},
+      dispose: () => {},
+    });
+    device.attachLedger?.(ledger);
+
+    const srcTex = RenderTexture.create({ width: 16, height: 16 });
+    const sampled = device.sample(srcTex);
+    expect(ledger.snapshot().textures.live).toBe(1);
+    expect(ledger.snapshot().textures.retired).toBe(0);
+
+    // Reader 1 acquires and releases while producer (srcTex) stays live -> NOT retired!
+    const releaseReader1 = device.retainCoverage(sampled)!;
+    expect(releaseReader1).toBeDefined();
+    releaseReader1();
+    expect(ledger.snapshot().textures.live).toBe(1);
+    expect(ledger.snapshot().textures.retired).toBe(0);
+
+    // Reader 2 & Reader 3 acquire (unique IDs), then producer exits -> NOW retired with surviving readers!
+    const releaseReader2 = device.retainCoverage(sampled)!;
+    ledger.tracking = false;
+    const releaseReader3 = device.retainCoverage(sampled)!;
+    ledger.tracking = true;
+    device.backfillResources?.();
+    srcTex.destroy(true);
+    expect(ledger.snapshot().textures.live).toBe(1);
+    expect(ledger.snapshot().textures.retired).toBe(1);
+    const recMid = ledger.reconcile();
+    const readers = [...recMid.outstandingReaders.values()][0] ?? [];
+    expect(readers).toHaveLength(2);
+    expect(new Set(readers).size).toBe(2);
+
+    // Releasing remaining readers performs terminal release!
+    releaseReader2();
+    expect(ledger.snapshot().textures.retired).toBe(1);
+    releaseReader3();
+    expect(ledger.snapshot().textures.live).toBe(0);
+    expect(ledger.snapshot().textures.retired).toBe(0);
+    expect(ledger.snapshot().textures.released).toBe(1);
+
+    device.dispose();
+  });
+
+  test("GpuFrameCounter distinguishes busy_skipped and not_requested, and GlFrameCounter supports bounded async completion & cancel", async () => {
+    let resolveMap: (() => void) | undefined;
+    const fakeReadBuffer = {
+      mapState: "unmapped" as "unmapped" | "pending" | "mapped",
+      mapAsync: () => {
+        fakeReadBuffer.mapState = "pending";
+        return new Promise<void>((resolve) => {
+          resolveMap = () => {
+            fakeReadBuffer.mapState = "mapped";
+            resolve();
+          };
+        });
+      },
+      getMappedRange: () => new BigUint64Array([1000n, 2_500_000n]).buffer,
+      unmap: () => {
+        fakeReadBuffer.mapState = "unmapped";
+      },
+      destroy: () => {},
+    };
+    const fakeDevice = {
+      features: new Set(["timestamp-query"]),
+      createQuerySet: () => ({ destroy: () => {} }),
+      createBuffer: ({ label }: { label?: string }) =>
+        label?.includes("read") ? fakeReadBuffer : { destroy: () => {} },
+      createRenderPipeline: () => ({}),
+      createCommandEncoder: () => ({
+        beginRenderPass: (_descriptor?: unknown) => ({
+          draw: () => {},
+          drawIndexed: () => {},
+          drawIndirect: () => {},
+          drawIndexedIndirect: () => {},
+          setStencilReference: () => {},
+          setScissorRect: () => {},
+        }),
+        resolveQuerySet: () => {},
+        copyBufferToBuffer: () => {},
+        finish: () => ({}),
+      }),
+      queue: {
+        writeBuffer: () => {},
+        writeTexture: () => {},
+        copyExternalImageToTexture: () => {},
+        submit: () => {},
+      },
+    };
+    const gpuCounter = new GpuFrameCounter({
+      gpu: { device: fakeDevice },
+      texture: { managedTextures: [] },
+    } as never);
+
+    // 0 slots -> not_requested (never "pending")
+    gpuCounter.beginTimestamps();
+    const emptyResults: TimestampReadResult[] = [];
+    gpuCounter.readTimestamps([], [], (r) => emptyResults.push(r));
+    expect(emptyResults[0]?.unavailable).toBe("not_requested");
+
+    // Busy readBuffer -> busy_skipped (never "pending")
+    gpuCounter.beginTimestamps();
+    fakeDevice.createCommandEncoder().beginRenderPass({} as never);
+    gpuCounter.finishTimestamps();
+    const passList = [
+      { gpuMs: undefined },
+    ] as unknown as import("@takten/render").RenderPassRecord[];
+    const firstResults: TimestampReadResult[] = [];
+    gpuCounter.readTimestamps(passList, [{ passIndex: 0, startSlot: 0, endSlot: 1 }], (r) =>
+      firstResults.push(r),
+    );
+    expect(gpuCounter.hasPendingTimestamps).toBe(true);
+
+    gpuCounter.beginTimestamps();
+    const busyResults: TimestampReadResult[] = [];
+    gpuCounter.readTimestamps([], [], (r) => busyResults.push(r));
+    expect(busyResults[0]?.unavailable).toBe("busy_skipped");
+
+    resolveMap!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(firstResults[0]?.gpuMs).toBeCloseTo(2.499, 3);
+    gpuCounter.stop();
+
+    // WebGL counter bounded async completion & cancelTimestamp
+    const timer = controlledGl();
+    const { gl: fakeGl, deletedQueries } = timer;
+    const glCounter = new GlFrameCounter({
+      gl: fakeGl,
+      texture: { managedTextures: [] },
+    } as never);
+    glCounter.beginTimestamps();
+    glCounter.finishTimestamps();
+    const glResults: TimestampReadResult[] = [];
+    glCounter.readTimestamps([], [], (r) => glResults.push(r), 42);
+    expect(glCounter.hasPendingTimestamps).toBe(true);
+    expect(glResults).toHaveLength(0);
+
+    timer.ready(true);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(glResults).toHaveLength(1);
+    expect(glResults[0]?.gpuMs).toBeCloseTo(3.25, 4);
+    expect(glCounter.hasPendingTimestamps).toBe(false);
+
+    timer.ready(false);
+    glCounter.beginTimestamps();
+    glCounter.finishTimestamps();
+    glCounter.readTimestamps([], [], () => {}, 99);
+    const deletedBefore = deletedQueries.length;
+    glCounter.cancelTimestamp(99);
+    expect(deletedQueries.length).toBe(deletedBefore + 1);
+    expect(glCounter.hasPendingTimestamps).toBe(false);
+    glCounter.stop();
   });
 });

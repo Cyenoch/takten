@@ -66,7 +66,7 @@ export class Definitions<S extends Fields> {
     private readonly def: DenseComponentDef<string, S>,
   ) {
     this.query = world.query(With(def));
-    const columns = world.columns(def);
+    const columns = world.readColumns(def);
     this.keys = Object.keys(def.schema).sort();
     this.columns = this.keys.map((key) => columns[key]!);
     this.width = this.keys.length + (def.name === Collider3D.name ? frameFields.length : 0);

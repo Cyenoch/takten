@@ -41,7 +41,7 @@ class Digging {
               this.chunks = app.get(StaticGround2D).addSource({
                 shapesOf: (_owner, cx, cy) => {
                   this.asked++;
-                  const at = app.world.rawResource(cells)[cy * 8 + cx]!;
+                  const at = app.world.readRawResource(cells)[cy * 8 + cx]!;
                   return at === 0 ? [] : [wall(cx * CHUNK + at, cy * CHUNK + CHUNK / 2)];
                 },
               });
@@ -677,6 +677,7 @@ export function groundTests(makeBackend: () => Physics2DBackend): void {
       const e = s.body({ x: 19_980, y: -8 }, box(8, 8));
       s.app.stepN(30);
       expect(s.at(e).y).toBeCloseTo(-8, 0);
+      const checkpoint = s.app.world.snapshot();
       s.put(0, ...many, { ...circle(-1) });
       expect(() => s.physics.raycast(0, 0, 1, 1)).toThrow(
         `static ground of entity ${s.owner}, chunk 0, 0, shape 5000`,
@@ -694,9 +695,11 @@ export function groundTests(makeBackend: () => Physics2DBackend): void {
         expect(() => s.app.step()).toThrow(
           `static ground of entity ${s.owner}, chunk 0, 0, shape 1`,
         );
+        s.app.world.restore(checkpoint);
       }
       s.put(0, ...Array<StaticShape2D>(65_536).fill(block(0, 0, 10, 10)));
       expect(() => s.app.step()).toThrow("chunk 0, 0: 65536 shapes, at most 65535");
+      s.app.world.restore(checkpoint);
       s.put(0, ...many);
       s.app.stepN(30);
       expect(s.at(e).y).toBeCloseTo(-8, 0);

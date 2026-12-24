@@ -287,6 +287,7 @@ export class JointSync {
   finish(from: number, count: number): void {
     const { j, native, world } = this;
     // Publish only after the step succeeds, before breaking joints can move sparse rows.
+    if (count || this.unloaded.length) world.markMutated();
     for (const at of this.unloaded) j.force[at] = j.torque[at] = 0;
     if (count === 0) return;
     const { floats, words } = native;

@@ -1,4 +1,4 @@
-import { defineBinaryResource, f64, u32, type Cursor } from "@takten/ecs";
+import { defineBinaryResource, f64, u32, type World } from "@takten/ecs";
 
 import { AREA_BLOCKED, AREA_GROUND, checkArea } from "../areas";
 
@@ -25,12 +25,16 @@ export interface NavGridShape {
  * the grid is blocked. Carving obstacles are not written here: they only affect queries.
  */
 export class NavGrid {
+  private readonly info;
+
   constructor(
-    private readonly info: Cursor<(typeof NavGridInfo)["schema"]>,
+    private readonly world: World,
     /** Area by cell. Read it freely; write it through the methods. */
     readonly cells: Uint8Array,
     private readonly onEdit: () => void,
-  ) {}
+  ) {
+    this.info = world.resource(NavGridInfo);
+  }
 
   get cols(): number {
     return this.info.cols;
@@ -91,6 +95,7 @@ export class NavGrid {
     checkArea(area);
     const cell = row * cols + col;
     if (this.cells[cell] === area) return;
+    this.world.markMutated();
     this.cells[cell] = area;
     this.onEdit();
   }
@@ -107,7 +112,10 @@ export class NavGrid {
       for (let col = 0; col < cols; col++) {
         const area = Number(areaOf(col, row));
         checkArea(area);
-        this.cells[row * cols + col] = area;
+        const cell = row * cols + col;
+        if (this.cells[cell] === area) continue;
+        this.world.markMutated();
+        this.cells[cell] = area;
       }
     }
     this.onEdit();
@@ -126,6 +134,7 @@ export class NavGrid {
       );
     }
     Object.assign(this.info, { cols, rows, cellSize, originX, originY });
+    this.world.markMutated();
     this.cells.fill(AREA_GROUND, 0, cols * rows);
     this.cells.fill(AREA_BLOCKED, cols * rows);
     this.onEdit();

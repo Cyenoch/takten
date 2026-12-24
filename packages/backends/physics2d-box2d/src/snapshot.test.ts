@@ -127,8 +127,11 @@ test("unitsPerMeter can change in the step that removes the last body, whose con
   s.app.stepN(5);
   expect(s.count("begin")).toBe(1);
   const settings = s.app.world.resource(Physics2DSettings);
+  const checkpoint = s.app.world.snapshot();
   settings.unitsPerMeter = 50;
   expect(() => s.app.step()).toThrow("unitsPerMeter");
+  s.app.world.restore(checkpoint);
+  settings.unitsPerMeter = 50;
   for (const entity of pair) s.app.world.destroyImmediate(entity);
   s.app.step();
   expect(s.count("end")).toBe(1);

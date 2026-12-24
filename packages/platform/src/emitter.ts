@@ -4,6 +4,10 @@ export type Unsubscribe = () => void;
 export class Emitter<T> {
   private readonly listeners = new Set<(value: T) => void>();
 
+  get size(): number {
+    return this.listeners.size;
+  }
+
   on(listener: (value: T) => void): Unsubscribe {
     // Wrapped so that subscribing the same function twice gives two independent subscriptions.
     const entry = (value: T) => listener(value);

@@ -54,7 +54,7 @@ export class Narrowphase {
     this.bodies = bodies;
     this.solver = solver;
     this.planes = planes;
-    this.c = world.columns(Collider2D);
+    this.c = world.readColumns(Collider2D);
     this.facePlane = new Uint32Array(contacts.capacity);
   }
 

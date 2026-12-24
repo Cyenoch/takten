@@ -1,5 +1,6 @@
-import type { App, FrameInfo } from "@takten/core";
+import type { App, FrameClock, FrameClockEvent, FrameInfo } from "@takten/core";
 import type { TraceRecord, TraceRing } from "@takten/log/effect";
+import { Render, type GpuTimingSample } from "@takten/render";
 
 import { FRAME_HISTORY, FrameHistory } from "./frames";
 import { Samples } from "./samples";
@@ -41,6 +42,16 @@ export function slowestSpans(records: readonly TraceRecord[], limit = SPAN_ROWS)
     .slice(0, limit);
 }
 
+interface PerformanceWithMemory {
+  readonly memory?: { readonly usedJSHeapSize?: number };
+}
+
+function readJsHeapBytes(): number | undefined {
+  const perf = (globalThis as { readonly performance?: PerformanceWithMemory }).performance;
+  const used = perf?.memory?.usedJSHeapSize;
+  return typeof used === "number" && Number.isFinite(used) && used >= 0 ? used : undefined;
+}
+
 /** Times in milliseconds. `update` and `record` read what the App's profiler measured. */
 export class Timings {
   /** From one frame to the next: what the player sees. */
@@ -59,12 +70,24 @@ export class Timings {
   private pendingSteps = 0;
   private stepStart: number | undefined;
   private attached = false;
+  private disposed = false;
   private active = true;
+  private readonly pendingRequests = new Map<number, string>();
+  private intervalRequests: string[] = [];
+  private intervalCycleId = -1;
+  private intervalTimestampMs = Number.NaN;
+  private intervalAppFrames = 0;
+  private intervalCallbacks: string[] = [];
+  private pendingRenderGpu: GpuTimingSample | undefined;
+  private readonly renderSeqToFrameId = new Map<number, number>();
+  private readonly frameIdToRenderSeq = new Map<number, number>();
+  private readonly cleanups: (() => void)[] = [];
 
   constructor(
     private readonly app: App,
     private readonly now: () => number,
     private readonly traces?: Pick<TraceRing, "records">,
+    private readonly clock?: Pick<FrameClock, "onFrameEvent">,
   ) {
     app.setProfiler(now);
   }
@@ -76,20 +99,59 @@ export class Timings {
 
   set recording(on: boolean) {
     if (on === this.active) return;
+    if (!on) this.cancelMappedGpuQueries();
     this.active = on;
     this.last = undefined;
     this.stepStart = undefined;
     this.resetPending();
+    this.resetIntervalState();
   }
 
-  /** Wires step accumulation and allocates fixed-size buffers once all systems and frames exist. */
+  /** Wires step accumulation, clock provenance, seek epochs and GPU timing listeners. */
   attach(): void {
-    if (this.attached) return;
+    if (this.attached || this.disposed) return;
     this.attached = true;
     this.pendingSystems = new Float32Array(this.app.systems.length);
     this.frames.attach(this.app, RECORD_FRAME);
-    this.app.onAfterStep(() => this.afterStep());
-    this.app.onStepEnd(() => this.endStep());
+    this.frames.setOverwriteHandler((expiredId) => {
+      const seq = this.frameIdToRenderSeq.get(expiredId);
+      if (seq !== undefined) {
+        this.frameIdToRenderSeq.delete(expiredId);
+        this.renderSeqToFrameId.delete(seq);
+        this.app.tryGet(Render)?.expireGpuTiming?.(seq);
+      }
+    });
+    this.cleanups.push(this.app.onAfterStep(() => this.afterStep()));
+    this.cleanups.push(this.app.onStepEnd(() => this.endStep()));
+    this.cleanups.push(
+      this.app.onTimelineSeek((deltaSteps) => {
+        if (deltaSteps === 1 && this.app.executionPhase === "stepping_once") return;
+        this.frames.markRewound(this.app.stepIndex);
+        this.last = undefined;
+      }),
+    );
+    if (this.clock?.onFrameEvent) {
+      this.cleanups.push(this.clock.onFrameEvent((event) => this.onClockEvent(event)));
+    }
+    const render = this.app.tryGet(Render);
+    if (render) {
+      this.cleanups.push(render.onGpuTiming((sample) => this.onGpuTiming(sample)));
+    }
+  }
+
+  /** Detaches all App, clock and renderer subscriptions cleanly. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.frames.setOverwriteHandler(undefined);
+    this.cancelMappedGpuQueries();
+    this.active = false;
+    this.resetIntervalState();
+    for (let i = this.cleanups.length - 1; i >= 0; i--) {
+      this.cleanups[i]!();
+    }
+    this.cleanups.length = 0;
+    this.app.setProfiler(undefined);
   }
 
   /** @internal Called before each step. */
@@ -102,6 +164,11 @@ export class Timings {
   update({ steps, realDt }: FrameInfo): void {
     if (!this.active) return;
     const { app } = this;
+    // Rendering succeeded but a later callback threw before the history slot was published.
+    if (this.pendingRenderGpu) {
+      app.tryGet(Render)?.expireGpuTiming?.(this.pendingRenderGpu.frame);
+      this.pendingRenderGpu = undefined;
+    }
     const now = this.now();
     this.currentInterval = this.last !== undefined ? now - this.last : realDt * 1000;
     if (this.last !== undefined) {
@@ -129,7 +196,65 @@ export class Timings {
       const info = frames[i]!;
       if (info.name !== RECORD_FRAME) cpuMs += info.lastMs;
     }
-    this.frames.push(this.app.stepIndex, steps, this.currentInterval, cpuMs, this.pendingSystems);
+    const ts = this.app.frameTimestampMs ?? this.now();
+    const cycleId = this.app.frameCycleId ?? -1;
+    const sameCycle =
+      cycleId >= 0 ? cycleId === this.intervalCycleId : ts === this.intervalTimestampMs;
+    if (!sameCycle) {
+      this.intervalCycleId = cycleId;
+      this.intervalTimestampMs = ts;
+      this.intervalAppFrames = 0;
+      this.intervalCallbacks = [];
+      this.intervalRequests = [];
+    }
+    this.intervalAppFrames++;
+    const owner = this.app.frameOwner;
+    if (!this.intervalCallbacks.includes(owner)) {
+      this.intervalCallbacks.push(owner);
+    }
+    const render = this.app.tryGet(Render);
+    const requestOwners = this.intervalRequests.slice();
+    const callbackOwners =
+      this.intervalCallbacks.length > 0 ? this.intervalCallbacks.slice() : undefined;
+    const pendingGpu = this.pendingRenderGpu;
+    this.pendingRenderGpu = undefined;
+    const gpuMs = pendingGpu?.gpuMs;
+    const gpuUnavailable =
+      gpuMs !== undefined
+        ? undefined
+        : (pendingGpu?.unavailable ??
+          (render ? (render.gpuTimingSupported ? "not_requested" : "unsupported") : "unsupported"));
+    const heapBytes = readJsHeapBytes();
+
+    const frameId = this.frames.push(
+      this.app.stepIndex,
+      steps,
+      this.currentInterval,
+      cpuMs,
+      this.pendingSystems,
+      {
+        epoch: this.app.timelineEpoch,
+        timestampMs: ts,
+        ...(cycleId >= 0 ? { cycleId } : {}),
+        owner,
+        frameRequests: requestOwners.length,
+        requestOwners,
+        appFrames: this.intervalAppFrames,
+        presents: render?.lastFramePresents ?? 0,
+        offscreenWrites: render?.lastFrameOffscreenWrites ?? 0,
+        deviceGeneration: pendingGpu?.deviceGeneration ?? render?.deviceGeneration ?? 0,
+        ...(gpuMs !== undefined ? { gpuMs } : {}),
+        ...(gpuUnavailable !== undefined ? { gpuUnavailable } : {}),
+        ...(callbackOwners !== undefined ? { callbackOwners } : {}),
+        ...(render ? { resources: render.renderResources() } : {}),
+        budgetSampler: (visit) => this.app.sampleBudgets(visit),
+        ...(heapBytes !== undefined ? { heapBytes } : {}),
+      },
+    );
+    if (pendingGpu !== undefined && pendingGpu.unavailable === "pending") {
+      this.renderSeqToFrameId.set(pendingGpu.frame, frameId);
+      this.frameIdToRenderSeq.set(frameId, pendingGpu.frame);
+    }
     this.resetPending();
   }
 
@@ -152,6 +277,86 @@ export class Timings {
   /** Slowest finished startup/loading spans recorded in the attached trace ring. */
   spans(limit = SPAN_ROWS): SpanTiming[] {
     return this.traces ? slowestSpans(this.traces.records(), limit) : [];
+  }
+
+  private onClockEvent(event: FrameClockEvent): void {
+    if (!this.active || (event.app && event.app !== this.app)) return;
+    if (event.kind === "request") {
+      this.pendingRequests.set(event.handle, event.owner);
+    } else {
+      const request = this.pendingRequests.get(event.handle);
+      this.pendingRequests.delete(event.handle);
+      if (event.kind === "cancel") return;
+      const cycleId = event.cycleId ?? -1;
+      const sameCycle =
+        cycleId >= 0
+          ? cycleId === this.intervalCycleId
+          : event.timestampMs === this.intervalTimestampMs;
+      if (!sameCycle) {
+        this.intervalCycleId = cycleId;
+        this.intervalTimestampMs = event.timestampMs;
+        this.intervalAppFrames = 0;
+        this.intervalCallbacks = [];
+        this.intervalRequests = [];
+      }
+      if (request !== undefined) this.intervalRequests.push(request);
+      if (!this.intervalCallbacks.includes(event.owner)) {
+        this.intervalCallbacks.push(event.owner);
+      }
+      if (this.intervalAppFrames > 0) {
+        this.frames.appendCallbackOwnerForCycle(cycleId, event.timestampMs, event.owner, request);
+      }
+    }
+  }
+
+  private onGpuTiming(sample: GpuTimingSample): void {
+    if (!this.active) return;
+    const mapped = this.renderSeqToFrameId.get(sample.frame);
+    if (mapped !== undefined) {
+      this.frames.attachGpuTiming(
+        mapped,
+        sample.deviceGeneration,
+        sample.gpuMs,
+        sample.unavailable,
+      );
+      if (sample.unavailable !== "pending") {
+        this.renderSeqToFrameId.delete(sample.frame);
+        this.frameIdToRenderSeq.delete(mapped);
+      }
+      return;
+    }
+    if (
+      this.pendingRenderGpu?.frame === sample.frame ||
+      sample.unavailable === "pending" ||
+      sample.unavailable === "unsupported" ||
+      sample.unavailable === "busy_skipped" ||
+      sample.unavailable === "not_requested"
+    ) {
+      this.pendingRenderGpu = sample;
+    }
+  }
+
+  private cancelMappedGpuQueries(): void {
+    const render = this.app.tryGet(Render);
+    if (this.pendingRenderGpu) render?.expireGpuTiming?.(this.pendingRenderGpu.frame);
+    if (render && this.renderSeqToFrameId.size > 0) {
+      for (const seq of Array.from(this.renderSeqToFrameId.keys())) {
+        render.expireGpuTiming?.(seq);
+      }
+    }
+    this.renderSeqToFrameId.clear();
+    this.frameIdToRenderSeq.clear();
+    this.pendingRenderGpu = undefined;
+  }
+
+  private resetIntervalState(): void {
+    this.pendingRequests.clear();
+    this.intervalRequests = [];
+    this.intervalCycleId = -1;
+    this.intervalTimestampMs = Number.NaN;
+    this.intervalAppFrames = 0;
+    this.intervalCallbacks = [];
+    this.pendingRenderGpu = undefined;
   }
 
   private afterStep(): void {

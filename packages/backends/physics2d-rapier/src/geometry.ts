@@ -37,7 +37,7 @@ export class Geometry {
     private readonly colliders: Colliders,
     private readonly slots: Slots,
   ) {
-    this.c = world.columns(Collider2D);
+    this.c = world.readColumns(Collider2D);
   }
 
   /** World place of the collider in `slot`, in `this.place`. */

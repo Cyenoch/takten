@@ -114,9 +114,7 @@ export function gridNavigation(options: GridNavigationOptions): NavigationBacken
       });
     },
     create({ world }, areas, surroundings) {
-      const grid: NavGrid = new NavGrid(world.resource(NavGridInfo), world.rawResource(Cells), () =>
-        device.invalidate(),
-      );
+      const grid: NavGrid = new NavGrid(world, world.rawResource(Cells), () => device.invalidate());
       const device = new GridDevice(grid, areas, surroundings, maxFlowFields);
       grid.reset(options);
       if (options.areaOf) grid.fill(options.areaOf);

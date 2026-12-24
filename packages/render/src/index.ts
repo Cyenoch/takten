@@ -40,16 +40,29 @@ export {
 } from "./debug";
 export type { DebugLayer, DebugLayerParts, DebugRow } from "./debugLayer";
 export {
+  emptyRenderResources,
+  emptyResourceCounts,
+  FrameSubmissions,
+  GpuTimingCorrelator,
+  PhysicalResourceLedger,
   summarizeRenderDiagnostic,
   type BatchBreakReason,
   type BatchBreakRecord,
   type BatchBreakSummaryEntry,
-  type RenderDiagnosticSummary,
+  type GpuTimingSample,
+  type GpuTimingUnavailableReason,
+  type LifetimeKind,
+  type LifetimeSample,
   type ParticleOutputDiagnostic,
-  FrameSubmissions,
+  type RenderDiagnosticSummary,
   type RenderFrameDiagnostic,
   type RenderPassRecord,
+  type RenderResources,
+  type ResourceClass,
+  type ResourceCounts,
+  type ResourceReconciliation,
   type UiFrameDiagnostic,
+  type ViewCost,
 } from "./diagnostics";
 export type { DrawnPart } from "./drawnPart";
 export {

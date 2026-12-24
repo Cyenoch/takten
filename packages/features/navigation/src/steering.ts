@@ -29,8 +29,8 @@ import {
   type TraceHit,
 } from "./contract";
 import { AgentSearch, NavAgentSearch } from "./agentSearch";
-import { MapChanges, NavSeenMap } from "./changes";
-import { FIELD_DRIFT, FlowFields, NavFlowFields } from "./flowFields";
+import { MapChanges } from "./changes";
+import { FIELD_DRIFT, FlowFields } from "./flowFields";
 
 type AgentCursor = Cursor<(typeof NavAgent)["schema"]>;
 
@@ -86,11 +86,11 @@ export function createSteering(
   const internals = app.get(NavigationInternals);
   const { device, surroundings } = internals;
   const avoidance = new Avoidance(world, surroundings);
-  const flows = new FlowFields(device, flowBudget, world.rawResource(NavFlowFields));
+  const flows = new FlowFields(device, flowBudget, world);
   const searching = new AgentSearch(device, world.resource(NavAgentSearch), budget);
   const agents = world.query(NavAgent, Transform2D);
   const [a, t] = agents.cursors;
-  const changes = new MapChanges(device, world.rawResource(NavSeenMap));
+  const changes = new MapChanges(device, world);
   const queue: Waiting[] = [];
   /** Ids of the agents with their places in `agents`, sorted: who gets the nodes of a step does not depend on storage. */
   const byId = new Float64Array(world.maxEntities);

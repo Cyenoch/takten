@@ -81,21 +81,17 @@ function resolveWorld(target: World | Pick<App, "world">): World {
 }
 
 function readSceneInput(world: World): { hash: number; paramsBytes: Uint8Array } {
-  const bytes = world.rawResource(SceneInput);
+  const bytes = world.readRawResource(SceneInput);
   const hash = (bytes[0]! | (bytes[1]! << 8) | (bytes[2]! << 16) | (bytes[3]! << 24)) >>> 0;
   return { hash, paramsBytes: hash === 0 ? EMPTY_PARAM_BYTES : readRawParamSlice(bytes, 4) };
 }
 
-function writeSceneInput(
-  world: World,
-  hash: number,
-  paramsBytes: Uint8Array = EMPTY_PARAM_BYTES,
-): void {
-  const bytes = world.rawResource(SceneInput);
-  if (hash === 0) {
-    bytes.fill(0);
-    return;
-  }
+function clearSceneInput(world: World): void {
+  const bytes = world.readRawResource(SceneInput);
+  if (bytes[0] || bytes[1] || bytes[2] || bytes[3]) world.rawResource(SceneInput).fill(0);
+}
+
+function writeSceneInput(bytes: Uint8Array, hash: number, paramsBytes: Uint8Array): void {
   bytes[0] = hash & 0xff;
   bytes[1] = (hash >>> 8) & 0xff;
   bytes[2] = (hash >>> 16) & 0xff;
@@ -425,7 +421,9 @@ function closeActiveScene(library: SceneLibrary, world: World, reason: "leave" |
 function syncActiveOnRestore(library: SceneLibrary, world: World): void {
   const state = world.resource(SceneState);
   const restoredParamBytes =
-    state.current === 0 ? EMPTY_PARAM_BYTES : readRawParamSlice(world.rawResource(SceneParams), 0);
+    state.current === 0
+      ? EMPTY_PARAM_BYTES
+      : readRawParamSlice(world.readRawResource(SceneParams), 0);
   if (
     library.active?.hash === state.current &&
     library.active?.switches === state.switches &&
@@ -502,7 +500,7 @@ export const scenesPlugin: Plugin = {
         if (!pending) return;
         library.pendingTransition = null;
         library.inFlightTransition = pending;
-        writeSceneInput(app.world, pending.hash, pending.paramsBytes);
+        writeSceneInput(app.world.rawResource(SceneInput), pending.hash, pending.paramsBytes);
       };
     });
     b.system("first", "scenes.switch", (app) => {
@@ -516,7 +514,7 @@ export const scenesPlugin: Plugin = {
         const paramsBytes =
           inputHash !== 0
             ? inputParams
-            : readRawParamSlice(app.world.rawResource(NextSceneParams), 0);
+            : readRawParamSlice(app.world.readRawResource(NextSceneParams), 0);
         const inFlight = library.inFlightTransition;
         library.inFlightTransition = null;
         if (inFlight && inFlight.hash !== target) {
@@ -548,9 +546,7 @@ export const scenesPlugin: Plugin = {
         }
       };
     });
-    b.system("last", "scenes.consumeInput", (app) => () => {
-      writeSceneInput(app.world, 0);
-    });
+    b.system("last", "scenes.consumeInput", () => clearSceneInput);
     b.startup((app) => {
       const library = app.world.getResource(Library);
       ensureLibraryHandlers(library, app);
@@ -609,7 +605,7 @@ export const scenesPlugin: Plugin = {
       }
       app.onStepEnd(() => {
         try {
-          writeSceneInput(app.world, 0);
+          clearSceneInput(app.world);
           const inFlight = library.inFlightTransition;
           if (inFlight) {
             library.inFlightTransition = null;
@@ -1104,7 +1100,7 @@ export function currentSceneParams<TParams = unknown>(target: World | Pick<App, 
   const library = world.getResource(Library);
   if (library.active) return library.active.context.params as TParams;
   const label = sceneLabel(library, world.resource(SceneState).current) ?? "active";
-  return readSceneParamsBuffer(label, world.rawResource(SceneParams), 0) as TParams;
+  return readSceneParamsBuffer(label, world.readRawResource(SceneParams), 0) as TParams;
 }
 
 /**

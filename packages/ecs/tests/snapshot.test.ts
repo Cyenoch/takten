@@ -13,6 +13,7 @@ import {
   f32,
   f64,
   fixedArray,
+  inspectSnapshot,
   u8,
   xxHash32Words,
   type EntityId,
@@ -42,7 +43,7 @@ function writeImage(world: World, bytes: readonly number[]): void {
   world.resizeRawResource(Image, bytes.length).set(bytes);
 }
 
-const imageOf = (world: World) => Array.from(world.rawResource(Image));
+const imageOf = (world: World) => Array.from(world.readRawResource(Image));
 
 const long = Array.from({ length: 900 }, (_, i) => (i % 255) + 1);
 
@@ -210,7 +211,7 @@ describe("Resizable raw resources", () => {
       });
       world.observe(Body, {
         onAdd: () => () => {
-          seen.push(live, world.rawResource(Image)[0]!, world.restoreCount);
+          seen.push(live, world.readRawResource(Image)[0]!, world.restoreCount);
           throw new Error("observer failed");
         },
       });
@@ -264,7 +265,7 @@ describe("Resizable raw resources", () => {
       writeImage(source, long.slice(0, count + 1));
       source.resizeRawResource(Notes, count * 2).fill(count);
       world.restore(source.snapshot());
-      expect(seen.at(-1)).toEqual([seen.length, Array.from(source.rawResource(Notes))]);
+      expect(seen.at(-1)).toEqual([seen.length, Array.from(source.readRawResource(Notes))]);
       expect(world.snapshot()).toEqual(source.snapshot());
     }
     stop();
@@ -833,5 +834,81 @@ describe("SnapshotRing with a state that changes its size", () => {
 
     expect(ring.restore(world, 2)).toBe(true);
     expect(imageOf(world)).toEqual([1, 2, 3]);
+  });
+});
+
+describe("inspectSnapshot", () => {
+  test("reconciles partially occupied tables, variable raw resources, and fixed bytes with the complete snapshot image without mutating state", () => {
+    const world = makeWorld(64);
+    const hashBeforeEmpty = world.stateHash();
+    const emptyReport = inspectSnapshot(world);
+    const emptySnap = world.snapshot();
+    expect(emptyReport.fixedBytes + emptyReport.tables.reduce((s, t) => s + t.bytes, 0)).toBe(
+      emptyReport.totalBytes,
+    );
+    expect(emptyReport.totalBytes).toBe(emptySnap.byteLength);
+    expect(world.stateHash()).toBe(hashBeforeEmpty);
+
+    // Populate partially occupied sparse table, multi-relation, dense slots, and variable raw resources.
+    const entities: EntityId[] = [];
+    for (let i = 0; i < 7; i++) {
+      const e = world.spawn();
+      entities.push(e);
+      world.add(e, Body, { x: i * 2, hp: 5 });
+      if (i < 3) world.add(e, Burn, { left: i + 1 });
+    }
+    world.relate(entities[0]!, Knows, entities[1]!);
+    world.relate(entities[1]!, Knows, entities[2]!);
+    writeImage(world, [10, 20, 30, 40, 50]);
+    world.resizeRawResource(Notes, 13).fill(4);
+
+    const hashBefore = world.stateHash();
+    const report = inspectSnapshot(world);
+    const snap = world.snapshot();
+    const tableSum = report.tables.reduce((s, t) => s + t.bytes, 0);
+    expect(report.fixedBytes + tableSum).toBe(report.totalBytes);
+    expect(report.totalBytes).toBe(snap.byteLength);
+    expect(report.totalBytes).toBe(world.snapshotByteLength);
+    expect(world.stateHash()).toBe(hashBefore);
+
+    const burnTable = report.tables.find((t) => t.owner === "component:Burn");
+    expect(burnTable).toBeDefined();
+    expect(burnTable!.rows).toBe(3);
+    expect(burnTable!.capacity).toBe(24);
+    expect(burnTable!.rowBytes).toBeGreaterThan(0);
+
+    const knowsTable = report.tables.find((t) => t.owner === "relation:Knows");
+    expect(knowsTable).toBeDefined();
+    expect(knowsTable!.rows).toBe(2);
+    expect(knowsTable!.capacity).toBe(48);
+
+    const imageTable = report.tables.find((t) => t.owner === "resource:Image");
+    expect(imageTable).toBeDefined();
+    expect(imageTable!.rows).toBe(5);
+    expect(imageTable!.rowBytes).toBe(1);
+    expect(imageTable!.capacity).toBe(1000);
+    expect(imageTable!.bytes).toBe(8); // 5 bytes word-aligned to 8 bytes
+
+    // Shrinking variable raw resource shrinks reported and captured bytes equally.
+    world.resizeRawResource(Notes, 0);
+    const shrunkReport = inspectSnapshot(world);
+    expect(shrunkReport.totalBytes).toBe(world.snapshot().byteLength);
+    expect(shrunkReport.tables.find((t) => t.owner === "resource:Notes")?.bytes).toBe(0);
+  });
+
+  test("reconciles small folded tables cleanly too", () => {
+    const Small = defineComponent("SmallSparse", { v: u8(0) }, { storage: "sparse", capacity: 16 });
+    const world = createWorld({ maxEntities: 16, components: [Small], resources: [Notes] });
+    const e = world.spawn();
+    world.add(e, Small, { v: 7 });
+    world.resizeRawResource(Notes, 9).fill(1);
+    const report = inspectSnapshot(world);
+    const snap = world.snapshot();
+    expect(report.fixedBytes + report.tables.reduce((s, t) => s + t.bytes, 0)).toBe(
+      report.totalBytes,
+    );
+    expect(report.totalBytes).toBe(snap.byteLength);
+    expect(report.tables.find((t) => t.owner === "component:SmallSparse")?.rows).toBe(1);
+    expect(report.tables.find((t) => t.owner === "resource:Notes")?.rows).toBe(9);
   });
 });

@@ -70,7 +70,7 @@ export class Joints {
     this.colliders = colliders;
     this.query = world.query(With(Joint2D));
     this.j = world.columns(Joint2D);
-    this.body = world.columns(RigidBody2D);
+    this.body = world.readColumns(RigidBody2D);
     this.hasApart = new Uint8Array(world.maxEntities + 1);
     this.sums = new Uint32Array(world.maxEntities + 1);
   }
@@ -252,6 +252,7 @@ export class Joints {
   /** Remembers the impulses and breaks what had to hold too much. The bodies are in their new places. */
   finish(): void {
     const { active, constraints, j, world } = this;
+    if (this.unloaded.length || active.length) world.markMutated();
     for (const at of this.unloaded) {
       j.force[at] = j.torque[at] = 0;
       j.state.fill(0, at * STATE, (at + 1) * STATE);

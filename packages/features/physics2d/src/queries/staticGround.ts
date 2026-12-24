@@ -94,7 +94,7 @@ export class StaticGround implements StaticGround2DApi {
     private readonly unable: string | null,
   ) {
     this.frames = new Frames(world);
-    this.c = world.columns(Collider2D);
+    this.c = world.readColumns(Collider2D);
     this.restores = world.restoreCount;
   }
 

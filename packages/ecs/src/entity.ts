@@ -152,6 +152,16 @@ export class EntityIndex {
           retired === 0
             ? `Entity capacity (${this.maxEntities}) exceeded while spawning`
             : `Entity capacity (${this.maxEntities}) exceeded while spawning: ${retired} slot(s) are retired after ${GEN_MASK} entities each`,
+          {
+            capacity: {
+              kind: "entities",
+              name: "entities",
+              required: this.maxEntities + 1,
+              available: this.maxEntities,
+              capacity: this.maxEntities,
+              unit: "count",
+            },
+          },
         );
       }
       this.header[HDR_NEXT_FRESH] = slot + 1;

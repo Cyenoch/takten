@@ -1,3 +1,4 @@
+import { CapacityError } from "@takten/core";
 import {
   entitySlot,
   xxHash32Words,
@@ -167,9 +168,16 @@ export function capture(
   for (const c of characters.values()) words += characterWords + 3 * c.normals.length;
   const size = (words + Math.ceil(solver.byteLength / 4)) * 4;
   if (size > image.maxByteLength)
-    throw new Error(
-      `[physics3d] step ${step} needs ${size} bytes, image capacity ${image.maxByteLength} bytes`,
-    );
+    throw new CapacityError({
+      owner: "physics3d",
+      resource: "image",
+      step,
+      required: size,
+      available: image.maxByteLength,
+      capacity: image.maxByteLength,
+      unit: "bytes",
+      message: `[physics3d] step ${step} needs ${size} bytes, image capacity ${image.maxByteLength} bytes`,
+    });
   return () => {
     const bytes = world.resizeRawResource(image, size);
     const out = new Cursor(bytes);

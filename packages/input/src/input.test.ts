@@ -192,7 +192,7 @@ test("replaying the recorded bytes of each step reproduces every state hash", ()
     script[i]?.();
     live.app.step();
     recorded.push({
-      bytes: live.app.world.rawResource(resource).slice(),
+      bytes: live.app.world.readRawResource(resource).slice(),
       hash: live.app.world.stateHash(),
     });
   }
@@ -210,7 +210,7 @@ test("replaying the recorded bytes of each step reproduces every state hash", ()
 
 test("holdInput predicts what live sampling writes when the controls do not change", () => {
   const { app, key, touch, platform } = setup();
-  const bytes = app.world.rawResource(inputResource(actions));
+  const bytes = app.world.readRawResource(inputResource(actions));
   const expectPredicted = () => {
     const predicted = new Uint8Array(bytes.byteLength);
     holdInput(actions, bytes, predicted);

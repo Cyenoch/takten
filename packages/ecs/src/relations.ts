@@ -114,9 +114,10 @@ export function planMultiRelation(
   layout: ArenaLayout,
   capacity: number,
   slots: RowTable,
+  name = "relation",
 ): MultiRelationOffsets {
   const countOffset = layout.reserve(4, 4);
-  const edges = layout.table(countOffset, capacity);
+  const edges = layout.table(countOffset, capacity, false, `relation:${name}`);
   return {
     edges: Array.from({ length: 6 }, () => edges.column(2)),
     headOut: slots.column(2),
@@ -182,7 +183,7 @@ export class ExclusiveRelationStore {
     return false;
   }
 
-  relate(sourceSlot: number, targetSlot: number): void {
+  relate(sourceSlot: number, targetSlot: number): boolean {
     if (sourceSlot === targetSlot) {
       throw new EcsError(
         "INVALID_OPERATION",
@@ -190,7 +191,7 @@ export class ExclusiveRelationStore {
       );
     }
     const current = this.targetSlot[sourceSlot] as number;
-    if (current === targetSlot) return;
+    if (current === targetSlot) return false;
     // Checked before the old edge is detached so a rejected relate leaves the graph untouched.
     if (this.def.acyclic && this.reaches(targetSlot, sourceSlot)) {
       throw new EcsError(
@@ -211,6 +212,7 @@ export class ExclusiveRelationStore {
     }
     this.firstChild[targetSlot] = sourceSlot;
     this.countView[0] = (this.countView[0] as number) + 1;
+    return true;
   }
 
   unrelate(sourceSlot: number): boolean {
@@ -378,13 +380,23 @@ export class MultiRelationStore {
     return this.indexOfEdge(sourceSlot, targetSlot) !== -1;
   }
 
-  relate(sourceSlot: number, targetSlot: number): void {
-    if (this.indexOfEdge(sourceSlot, targetSlot) !== -1) return;
+  relate(sourceSlot: number, targetSlot: number): boolean {
+    if (this.indexOfEdge(sourceSlot, targetSlot) !== -1) return false;
     const edge = this.countView[0] as number;
     if (edge >= this.capacity) {
       throw new EcsError(
         "CAPACITY_EXCEEDED",
         `Multi-relation "${this.def.name}" capacity (${this.capacity}) exceeded`,
+        {
+          capacity: {
+            kind: "relation",
+            name: this.def.name,
+            required: this.capacity + 1,
+            available: this.capacity,
+            capacity: this.capacity,
+            unit: "count",
+          },
+        },
       );
     }
     const ref = edge + 1;
@@ -401,6 +413,7 @@ export class MultiRelationStore {
     this.nextIn[edge] = inHead;
     if (inHead !== 0) this.prevIn[inHead - 1] = ref;
     this.headIn[targetSlot] = ref;
+    return true;
   }
 
   unrelate(sourceSlot: number, targetSlot: number): boolean {

@@ -973,7 +973,7 @@ describe("Blueprints, Resources, DevTools inspect() and stats()", () => {
 
     expect(world.hasResource(Clock)).toBe(true);
     expect(world.hasResource(Scratch)).toBe(true);
-    expect(world.rawResource(Scratch)[0]).toBe(0xab);
+    expect(world.readRawResource(Scratch)[0]).toBe(0xab);
     world.resource(Clock).elapsed = 1.25;
     expect(world.resource(Clock).elapsed).toBe(1.25);
 

@@ -84,7 +84,7 @@ async function start(broken: readonly string[] = [], kinds = ["map", "effect"]) 
       .component(Look, Ground, Spell, Smoke)
       .resource(Input)
       .system("update", "play", ({ world }) => () => {
-        const asked = world.rawResource(Input)[0];
+        const asked = world.readRawResource(Input)[0];
         if (asked === 1) requestScene(world, CAVE);
         if (asked === 2) requestScene(world, MINE);
         world.rawResource(Input)[0] = 0;

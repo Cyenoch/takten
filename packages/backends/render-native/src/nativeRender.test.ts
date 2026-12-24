@@ -1670,4 +1670,57 @@ vec4 effect(vec2 uv) {
     hNearest.release();
     render.dispose();
   });
+
+  test("lastFramePresents resets at each NativeRender frame boundary across publish, skip, and failure paths", () => {
+    const fake = makeFakeRenderBindings();
+    const world = new World({
+      maxEntities: 16,
+      components: [
+        Transform2D,
+        GlobalTransform2D,
+        PrevGlobalTransform2D,
+        Inherit2D,
+        Sprite,
+        NineSlice,
+        TilingSprite,
+        Flash2D,
+        Material,
+        SortOrigin,
+      ],
+      relations: [ChildOf],
+      resources: [DrawnOffsets],
+    });
+    const fakeApp = { world, hasPresentation: false, stepDt: 1 / 60 } as unknown as App;
+    const render = new NativeRender(fakeApp, fake.bindings, 1, { layers: DEFAULT_LAYERS });
+    render.resize(800, 600, 1);
+
+    // Consecutive published frames must report 1 present each (never accumulating 1, 2, 3...).
+    render.frame(1, 1 / 60);
+    expect(render.lastFramePresents).toBe(1);
+    render.frame(1, 1 / 60);
+    expect(render.lastFramePresents).toBe(1);
+    render.frame(1, 1 / 60);
+    expect(render.lastFramePresents).toBe(1);
+
+    // Failed submit (rc < 0) resets lastFramePresents to 0 without publishing canvas.
+    const origSubmit = fake.bindings.submitFrame;
+    fake.bindings.submitFrame = () => -1;
+    render.frame(1, 1 / 60);
+    expect(render.lastFramePresents).toBe(0);
+
+    // Quit signal (rc === 1) skips publishing canvas and resets lastFramePresents to 0.
+    fake.bindings.submitFrame = () => 1;
+    render.frame(1, 1 / 60);
+    expect(render.lastFramePresents).toBe(0);
+
+    // Restoring submit returns to 1 present per frame.
+    fake.bindings.submitFrame = origSubmit;
+    render.frame(1, 1 / 60);
+    expect(render.lastFramePresents).toBe(1);
+
+    // Disposed skip path resets lastFramePresents to 0.
+    render.dispose();
+    render.frame(1, 1 / 60);
+    expect(render.lastFramePresents).toBe(0);
+  });
 });

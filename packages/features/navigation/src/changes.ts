@@ -1,4 +1,4 @@
-import { defineRawResource } from "@takten/ecs";
+import { defineRawResource, type World } from "@takten/ecs";
 import { detHypot } from "@takten/math";
 
 import { BLOCKS, type Block } from "./blocks";
@@ -28,8 +28,9 @@ export class MapChanges {
 
   constructor(
     private readonly device: NavigationDevice,
-    bytes: Uint8Array,
+    private readonly world: World,
   ) {
+    const bytes = world.rawResource(NavSeenMap);
     this.seen = new Uint32Array(bytes.buffer, bytes.byteOffset, HEADER + 2 * BLOCKS);
   }
 
@@ -56,6 +57,7 @@ export class MapChanges {
     }
     this.little = !this.everywhere && count <= FEW;
     if (this.everywhere) marked.fill(1);
+    this.world.markMutated();
     seen[0] = general;
     seen[1] = version;
     seen.set(hash, HEADER);

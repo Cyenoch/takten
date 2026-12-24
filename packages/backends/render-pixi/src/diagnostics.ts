@@ -5,12 +5,16 @@ import {
   type BatchBreakRecord,
   type FrameSubmissions,
   type GpuBackend,
+  type GpuTimingUnavailableReason,
+  type PhysicalResourceLedger,
   type QualityTier,
   type RenderFrameDiagnostic,
   type RenderPassRecord,
+  type RenderResources,
   type RenderStats,
   type View2D,
 } from "@takten/render";
+import type { EntityId } from "@takten/ecs";
 import {
   Bounds,
   Matrix,
@@ -40,6 +44,22 @@ type DrawKind =
   | "uiText"
   | "uiBackdropBlur";
 
+export interface PassAttribution {
+  readonly view?: {
+    readonly world: "game" | "presentation";
+    readonly entity: EntityId;
+    readonly seat: number;
+    readonly destination?: number;
+  };
+  readonly instances?: number;
+  readonly copies?: number;
+  readonly resolves?: number;
+  readonly shader?: string;
+  readonly material?: string;
+  readonly uiGroup?: string;
+  readonly readers?: readonly string[];
+}
+
 interface ActivePass {
   readonly id: string;
   readonly targetName: string;
@@ -48,12 +68,18 @@ interface ActivePass {
   readonly height: number;
   readonly targetBytes: number;
   readonly aliasedFrom: string | undefined;
+  readonly physicalId: number | undefined;
+  readonly attribution: PassAttribution | undefined;
   readonly startCpuMs: number;
   readonly startDraws: number;
   readonly startVertices: number;
   readonly startTimestampSlot: number;
   localDraws: number;
   localVertices: number;
+  reads?: Set<number>;
+  models?: Set<string>;
+  observedShader: string | undefined;
+  observedMaterial: string | undefined;
 }
 
 export interface PassTimestampRange {
@@ -82,6 +108,13 @@ function meshVertexCount(mesh: Mesh): number {
   return geo.positions ? Math.floor(geo.positions.length / 2) : 0;
 }
 
+export interface DiagnosticSessionOptions {
+  readonly submissions?: FrameSubmissions;
+  readonly deviceGeneration?: number;
+  readonly physicalIdOf?: (source: TextureSource | undefined) => number | undefined;
+  readonly ledger?: PhysicalResourceLedger;
+}
+
 /**
  * Per-frame diagnostic capture session attached to a `Renderer` only when `requestFrameDiagnostic()`
  * is armed. Restores all temporary Pixi `renderPipes` hooks on `dispose()`.
@@ -97,6 +130,7 @@ export class DiagnosticSession {
   private readonly particleSprites: { sprite: Sprite; layer: number }[] = [];
   private readonly planarViews: NonNullable<RenderFrameDiagnostic["planar"]>["views"][number][] =
     [];
+  private readonly readers = new Map<number, Set<string>>();
   private materialSwitches = 0;
   uiSdfDraws = 0;
   uiTextDraws = 0;
@@ -106,6 +140,7 @@ export class DiagnosticSession {
   uiBackdropBlurPasses = 0;
   uiPlacements = 0;
   uiSyncMs = 0;
+  readonly uiGroups = new Set<string>();
 
   private activePass: ActivePass | undefined;
   private hasUiSync = false;
@@ -118,12 +153,26 @@ export class DiagnosticSession {
   private lastShader: object | undefined;
   private lastBlendMode: string | undefined;
   private readonly restoreHooks: (() => void)[] = [];
+  readonly submissions: FrameSubmissions | undefined;
+  private readonly deviceGeneration: number;
+  private readonly physicalIdOf:
+    ((source: TextureSource | undefined) => number | undefined) | undefined;
+  private readonly ledger: PhysicalResourceLedger | undefined;
 
   constructor(
     private readonly renderer: Renderer,
     private readonly counter: FrameCounter | undefined,
-    readonly submissions?: FrameSubmissions,
+    submissionsOrOptions?: FrameSubmissions | DiagnosticSessionOptions,
   ) {
+    if (submissionsOrOptions && "world" in submissionsOrOptions) {
+      this.submissions = submissionsOrOptions;
+      this.deviceGeneration = 0;
+    } else {
+      this.submissions = submissionsOrOptions?.submissions;
+      this.deviceGeneration = submissionsOrOptions?.deviceGeneration ?? 0;
+      this.physicalIdOf = submissionsOrOptions?.physicalIdOf;
+      this.ledger = submissionsOrOptions?.ledger;
+    }
     sessions.set(renderer, this);
     this.hookRenderPipes();
   }
@@ -140,7 +189,28 @@ export class DiagnosticSession {
     this.particleSprites.push({ sprite, layer });
   }
 
-  recordPlanar(view: View2D, target: number | undefined, draw?: () => void): void {
+  /** Keep the physical reader alive through publication, including later cameras and UI. */
+  read(source: TextureSource): void {
+    const pass = this.activePass;
+    if (!pass || !this.ledger) return;
+    const id = this.physicalIdOf?.(source);
+    if (id === undefined || pass.reads?.has(id)) return;
+    (pass.reads ??= new Set()).add(id);
+    const view = pass.attribution?.view;
+    const reader = view
+      ? `camera:${view.world}:${view.entity}:seat:${view.seat}:${view.destination ?? "screen"}:${pass.id}`
+      : `ui:${pass.attribution?.uiGroup ?? pass.id}`;
+    let names = this.readers.get(id);
+    if (!names) this.readers.set(id, (names = new Set()));
+    names.add(reader);
+    this.ledger.addReader(id, reader);
+  }
+
+  recordModel(path: string): void {
+    if (this.activePass) (this.activePass.models ??= new Set()).add(path);
+  }
+
+  recordPlanar<T>(view: View2D, target: number | undefined, draw?: () => T): T | undefined {
     const { counter } = this;
     if (!counter) return draw?.();
     const draws = counter.drawCount;
@@ -149,17 +219,20 @@ export class DiagnosticSession {
     const visibility = draw
       ? this.particleVisibility(view)
       : { particlesInView: 0, particlesOutsideView: 0, estimatedParticleCoveragePx: 0 };
-    draw?.();
+    const result = draw?.();
+    const viewDraws = counter.drawCount - draws;
+    const viewVertices = counter.vertexCount - vertices;
     this.planarViews.push({
       camera: view.camera,
       world: view.cameraWorld ? "presentation" : "game",
       ...(target !== undefined && { target }),
       refreshed: !!draw,
-      draws: counter.drawCount - draws,
-      vertices: counter.vertexCount - vertices,
+      draws: viewDraws,
+      vertices: viewVertices,
       materialSwitches: this.materialSwitches - switches,
       ...visibility,
     });
+    return result;
   }
 
   /** After beforeView has applied parallax. A shared mesh can straddle the viewport. */
@@ -211,12 +284,15 @@ export class DiagnosticSession {
     targetBytes: number,
     aliasedFrom: string | undefined,
     targetSource: TextureSource | undefined,
+    attribution?: PassAttribution,
   ): void {
     const startCpuMs = performance.now();
     if (targetSource) targetName = this.outputs.get(targetSource) ?? targetName;
     const startDraws = this.counter?.drawCount ?? 0;
     const startVertices = this.counter?.vertexCount ?? 0;
     const startTimestampSlot = this.counter?.currentTimestampSlot?.() ?? 0;
+    const physicalId = this.physicalIdOf?.(targetSource);
+    if (attribution?.uiGroup) this.uiGroups.add(attribution.uiGroup);
 
     if (
       targetSource !== undefined &&
@@ -248,12 +324,16 @@ export class DiagnosticSession {
       height,
       targetBytes,
       aliasedFrom,
+      physicalId,
+      attribution,
       startCpuMs,
       startDraws,
       startVertices,
       startTimestampSlot,
       localDraws: 0,
       localVertices: 0,
+      observedShader: undefined,
+      observedMaterial: undefined,
     };
   }
 
@@ -268,6 +348,11 @@ export class DiagnosticSession {
     const draws = counterDraws > 0 ? counterDraws : pass.localDraws;
     const vertices = counterVertices > 0 ? counterVertices : pass.localVertices;
     const endTimestampSlot = this.counter?.currentTimestampSlot?.() ?? pass.startTimestampSlot;
+    const ledgerReaders =
+      pass.physicalId !== undefined ? this.ledger?.readersOf(pass.physicalId) : undefined;
+    const readers =
+      pass.attribution?.readers ??
+      (ledgerReaders && ledgerReaders.length > 0 ? ledgerReaders : undefined);
 
     const passIndex = this.passes.length;
     this.passes.push({
@@ -282,6 +367,25 @@ export class DiagnosticSession {
       gpuMs: undefined,
       ...(pass.aliasedFrom !== undefined ? { aliasedFrom: pass.aliasedFrom } : {}),
       targetBytes: pass.targetBytes,
+      ...(this.deviceGeneration > 0 ? { deviceGeneration: this.deviceGeneration } : {}),
+      ...(pass.physicalId !== undefined ? { physicalId: pass.physicalId } : {}),
+      ...(pass.attribution?.view !== undefined ? { view: pass.attribution.view } : {}),
+      ...(pass.attribution?.instances !== undefined
+        ? { instances: pass.attribution.instances }
+        : {}),
+      ...(vertices > 0 ? { triangles: Math.floor(vertices / 3) } : {}),
+      ...(pass.attribution?.copies !== undefined ? { copies: pass.attribution.copies } : {}),
+      ...(pass.attribution?.resolves !== undefined ? { resolves: pass.attribution.resolves } : {}),
+      ...((pass.attribution?.shader ?? pass.observedShader) !== undefined
+        ? { shader: pass.attribution?.shader ?? pass.observedShader }
+        : {}),
+      ...((pass.attribution?.material ?? pass.observedMaterial) !== undefined
+        ? { material: pass.attribution?.material ?? pass.observedMaterial }
+        : {}),
+      ...(pass.models ? { model: [...pass.models].join(", ") } : {}),
+      ...(pass.reads && { reads: [...pass.reads] }),
+      ...(pass.attribution?.uiGroup !== undefined ? { uiGroup: pass.attribution.uiGroup } : {}),
+      ...(readers !== undefined ? { readers } : {}),
     });
     if (endTimestampSlot > pass.startTimestampSlot) {
       this.passTimestampRanges.push({
@@ -293,6 +397,7 @@ export class DiagnosticSession {
   }
 
   onBatcherExecute(batch: Batch, shader: Shader, split = false): void {
+    for (let i = 0; i < batch.textures.count; i++) this.read(batch.textures.textures[i]!);
     let reason: BatchBreakReason;
     let detail: string;
 
@@ -332,6 +437,9 @@ export class DiagnosticSession {
           : `pipe ${this.lastDrawKind} -> batch`;
     }
 
+    if (this.activePass && !this.activePass.observedShader) {
+      this.activePass.observedShader = shaderLabel(shader);
+    }
     this.recordDraw(reason, detail, "batch", shader, batch.blendMode, batch, batch.size);
   }
 
@@ -362,6 +470,10 @@ export class DiagnosticSession {
       detail = `shader ${shaderLabel(this.lastShader)} -> ${def?.name ?? "shaded"}`;
     }
 
+    if (this.activePass) {
+      this.activePass.observedShader ??= def?.name ?? "shaded";
+      this.activePass.observedMaterial ??= def?.name;
+    }
     this.recordDraw(reason, detail, "shaded", def, blendMode, undefined, instances * 4);
   }
 
@@ -534,8 +646,17 @@ export class DiagnosticSession {
     backend: GpuBackend | "none",
     tier: QualityTier,
     stats: RenderStats,
+    extra?: {
+      readonly resources?: RenderResources;
+      readonly gpuUnavailable?: GpuTimingUnavailableReason;
+    },
   ): RenderFrameDiagnostic {
     if (this.activePass) this.endPass();
+    for (const pass of this.passes) {
+      if (pass.physicalId !== undefined && this.readers.has(pass.physicalId)) {
+        Object.assign(pass, { readers: this.ledger!.readersOf(pass.physicalId) });
+      }
+    }
     const hasUi =
       this.hasUiSync ||
       this.uiSdfDraws > 0 ||
@@ -546,6 +667,8 @@ export class DiagnosticSession {
     return {
       backend,
       tier,
+      ...(this.deviceGeneration > 0 ? { deviceGeneration: this.deviceGeneration } : {}),
+      ...(extra?.gpuUnavailable !== undefined ? { gpuUnavailable: extra.gpuUnavailable } : {}),
       stats,
       planar: {
         particles: this.particles,
@@ -556,10 +679,17 @@ export class DiagnosticSession {
       },
       passes: this.passes,
       ...(this.outputs.size && {
-        outputs: Array.from(this.outputs, ([source, targetName]) => ({
-          targetName,
-          targetBytes: source.pixelWidth * source.pixelHeight * bytesPerPixel(source.format),
-        })),
+        outputs: Array.from(this.outputs, ([source, targetName]) => {
+          const physicalId = this.physicalIdOf?.(source);
+          return {
+            targetName,
+            targetBytes: source.pixelWidth * source.pixelHeight * bytesPerPixel(source.format),
+            ...(physicalId !== undefined && {
+              physicalId,
+              readers: this.ledger?.readersOf(physicalId),
+            }),
+          };
+        }),
       }),
       batchBreaks: this.batchBreaks,
       ...(hasUi && {
@@ -572,12 +702,17 @@ export class DiagnosticSession {
           backdropBlurPasses: this.uiBackdropBlurPasses,
           placements: this.uiPlacements,
           syncMs: this.uiSyncMs,
+          ...(this.uiGroups.size > 0 ? { groups: [...this.uiGroups] } : {}),
         },
       }),
+      ...(extra?.resources !== undefined ? { resources: extra.resources } : {}),
     };
   }
 
   dispose(): void {
+    for (const [id, names] of this.readers) {
+      for (const reader of names) this.ledger?.removeReader(id, reader);
+    }
     for (let i = this.restoreHooks.length - 1; i >= 0; i--) {
       this.restoreHooks[i]!();
     }

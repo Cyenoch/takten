@@ -51,7 +51,6 @@ export class UnconsumedEventTracker {
   constructor(events: EventBus) {
     this.events = events;
     const origAlloc = events.alloc.bind(events) as EventBus["alloc"];
-    const origEmit = events.emit.bind(events) as EventBus["emit"];
     const origPeek = events.peek.bind(events) as EventBus["peek"];
     const origDrain = events.drain.bind(events) as EventBus["drain"];
     const origClearAll = events.clearAll.bind(events);
@@ -60,11 +59,6 @@ export class UnconsumedEventTracker {
     events.alloc = <T extends object>(def: EventDef<string, T>): T => {
       this.written.set(def.id, def);
       return origAlloc(def);
-    };
-
-    events.emit = <T extends object>(def: EventDef<string, T>, fill: (ev: T) => void): void => {
-      this.written.set(def.id, def);
-      origEmit(def, fill);
     };
 
     events.peek = <T extends object>(

@@ -40,7 +40,10 @@ export class GroundTable {
   private readonly ints: Int32Array;
   private readonly capacity: number;
 
-  constructor(world: World, def: ReturnType<typeof GroundTable.define>) {
+  constructor(
+    private readonly world: World,
+    def: ReturnType<typeof GroundTable.define>,
+  ) {
     const { buffer, byteOffset, byteLength } = world.rawResource(def);
     this.words = new Uint32Array(buffer, byteOffset, byteLength / 4);
     this.ints = new Int32Array(buffer, byteOffset, byteLength / 4);
@@ -102,6 +105,7 @@ export class GroundTable {
       );
     }
     const at = HEADER_WORDS + row * ROW_WORDS;
+    this.world.markMutated();
     words.copyWithin(at + ROW_WORDS, at, HEADER_WORDS + count * ROW_WORDS);
     words.fill(0, at, at + ROW_WORDS);
     words[at] = owner;
@@ -114,17 +118,21 @@ export class GroundTable {
     const { count, words } = this;
     const at = HEADER_WORDS + row * ROW_WORDS;
     const end = HEADER_WORDS + count * ROW_WORDS;
+    this.world.markMutated();
     words.copyWithin(at, at + ROW_WORDS, end);
     words.fill(0, end - ROW_WORDS, end);
     words[0] = count - 1;
   }
 
   mark(row: number, source: number): void {
+    this.world.markMutated();
     this.words[HEADER_WORDS + row * ROW_WORDS + 3] = (source << 1) | 1;
   }
 
   commit(row: number, hash: number): void {
+    if (!this.isMarked(row) && this.hash(row) === hash) return;
     const at = HEADER_WORDS + row * ROW_WORDS;
+    this.world.markMutated();
     this.words[at + 3] = this.source(row) << 1;
     this.words[at + 4] = hash;
   }
@@ -136,9 +144,14 @@ export class GroundTable {
     for (let row = 0; row < count; row++) {
       if (!keep(row)) continue;
       const from = HEADER_WORDS + row * ROW_WORDS;
-      if (kept !== row) words.copyWithin(HEADER_WORDS + kept * ROW_WORDS, from, from + ROW_WORDS);
+      if (kept !== row) {
+        this.world.markMutated();
+        words.copyWithin(HEADER_WORDS + kept * ROW_WORDS, from, from + ROW_WORDS);
+      }
       kept++;
     }
+    if (kept === count) return;
+    this.world.markMutated();
     words.fill(0, HEADER_WORDS + kept * ROW_WORDS, HEADER_WORDS + count * ROW_WORDS);
     words[0] = kept;
   }

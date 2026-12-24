@@ -2,7 +2,7 @@ import { FRAME_ORDER, type App, type Plugin } from "@takten/core";
 import { isNullEntity, NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
 import { affine3D, type Affine3D, type Pose3D } from "@takten/math";
 
-import { checkPlanar, ChildOf, Transform2D } from "./components";
+import { checkPlanar, ChildOf, Transform2D, writeTransformField } from "./components";
 import { GlobalTransform3D, PrevTransform3D, Transform3D } from "./components3d";
 
 interface SpatialWorld {
@@ -306,10 +306,10 @@ function propagation(world: World, presentation: boolean) {
     const slot = world.slotOf(entity);
     for (const key of fields) pose[key] = current[key][slot]!;
     checkedPose(entity, pose);
-    current.qx[slot] = pose.qx;
-    current.qy[slot] = pose.qy;
-    current.qz[slot] = pose.qz;
-    current.qw[slot] = pose.qw;
+    writeTransformField(world, current.qx, slot, pose.qx);
+    writeTransformField(world, current.qy, slot, pose.qy);
+    writeTransformField(world, current.qz, slot, pose.qz);
+    writeTransformField(world, current.qw, slot, pose.qw);
     affine3D.fromTRS(local, pose);
     const reparented = previous.parent[slot] !== parent;
     if (reparented || changed.has(parent)) {
@@ -327,16 +327,16 @@ function propagation(world: World, presentation: boolean) {
     if (!world.has(entity, GlobalTransform3D)) world.add(entity, GlobalTransform3D);
     for (const key of entries) {
       if (!Number.isFinite(local[key])) invalid(entity, `non-finite GlobalTransform3D.${key}`);
-      global[key][slot] = local[key];
+      writeTransformField(world, global[key], slot, local[key]);
     }
     if (!world.has(entity, PrevTransform3D)) {
       world.add(entity, PrevTransform3D);
       snap = true;
     }
     if (snap) {
-      for (const key of fields) previous[key][slot] = pose[key];
-      previous.parent[slot] = parent;
-      previous.snap[slot] = 1;
+      for (const key of fields) writeTransformField(world, previous[key], slot, pose[key]);
+      writeTransformField(world, previous.parent, slot, parent);
+      writeTransformField(world, previous.snap, slot, 1);
     }
   };
 
@@ -402,7 +402,7 @@ const simulation: Plugin = {
       const world = app.world;
       const state = register(app, world, false);
       const query = world.query(Transform3D, PrevTransform3D);
-      const from = world.columns(Transform3D);
+      const from = world.readColumns(Transform3D);
       const to = world.columns(PrevTransform3D);
       const fields = Object.keys(from) as (keyof Pose3D)[];
       return () => {
@@ -413,9 +413,9 @@ const simulation: Plugin = {
         for (const key of fields) {
           const source = from[key],
             dest = to[key];
-          for (const slot of slots) dest[slot] = source[slot]!;
+          for (const slot of slots) writeTransformField(world, dest, slot, source[slot]!);
         }
-        for (const slot of slots) to.snap[slot] = 0;
+        for (const slot of slots) writeTransformField(world, to.snap, slot, 0);
       };
     });
     b.system("last", "transform3D.propagate", (app) => propagation(app.world, false));

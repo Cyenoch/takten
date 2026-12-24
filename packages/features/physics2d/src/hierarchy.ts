@@ -103,7 +103,7 @@ export class Frames {
 
   constructor(world: World) {
     this.world = world;
-    this.t = world.columns(Transform2D);
+    this.t = world.readColumns(Transform2D);
   }
 
   /** The parent that `entity` moves with, or `NULL_ENTITY`. */
@@ -243,11 +243,12 @@ export class Frames {
 
   /** Writes the `Transform2D` of `entity` so that its world position and rotation are these. */
   moveTo(entity: EntityId, x: number, y: number, rotation: number): void {
-    const { t, local } = this;
+    const { local } = this;
     if (!this.localPose(entity, x, y, rotation, local)) {
       throw new Error(`[physics2d] entity ${entity}: cannot move it inside a parent of scale 0`);
     }
     const slot = entitySlot(entity);
+    const t = this.world.columns(Transform2D);
     t.x[slot] = local.x;
     t.y[slot] = local.y;
     t.rotation[slot] = local.rotation;

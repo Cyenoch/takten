@@ -122,7 +122,12 @@ export class Simulation {
     this.poses = new Float32Array(slots.count * POSE);
     this.slept = new Uint8Array(slots.count);
     this.sleeps = new Uint8Array(slots.count);
-    this.simulated = new Simulated(rapier, slots, image, world.columns(RigidBody2D).fixedRotation);
+    this.simulated = new Simulated(
+      rapier,
+      slots,
+      image,
+      world.readColumns(RigidBody2D).fixedRotation,
+    );
     this.surroundings = new Surroundings(this.simulated, ground);
     this.shapes = new ColliderShapes(world, colliders, rapier);
     this.geometry = new Geometry(world, colliders, slots);
@@ -141,7 +146,7 @@ export class Simulation {
     this.body = world.columns(RigidBody2D);
     this.velocity = world.columns(Velocity2D);
     this.transform = world.columns(Transform2D);
-    this.c = world.columns(Collider2D);
+    this.c = world.readColumns(Collider2D);
   }
 
   step(dt: number): void {
@@ -171,6 +176,9 @@ export class Simulation {
       rewind();
       throw error;
     }
+    // Until this point every failed attempt restores the slot bytes. Commit them
+    // before publishing body and joint columns or calling event handlers.
+    this.world.markMutated();
     this.publish(dt);
   }
 

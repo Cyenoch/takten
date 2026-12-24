@@ -62,7 +62,7 @@ export function tilemapPlugin({
       );
       provideTilemaps(b, (app, assets) => {
         const { world } = app;
-        const overrides = new Overrides(world.rawResource(Cells), maxEdits);
+        const overrides = new Overrides(world, world.rawResource(Cells), maxEdits);
         const service = new TilemapsService(
           app,
           assets,

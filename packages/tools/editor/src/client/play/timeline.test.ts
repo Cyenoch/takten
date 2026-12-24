@@ -37,13 +37,13 @@ async function game(prepare: (app: App) => void = () => {}, maxBytes?: number) {
     .component(Mover)
     .resource(Input)
     .beforeStep("input.sample", ({ world }) => {
-      const bytes = world.rawResource(Input);
       return ({ stepIndex }) => {
+        const bytes = world.rawResource(Input);
         bytes[0] = stepIndex % 7;
       };
     })
     .system("update", "move", ({ world }) => () => {
-      const input = world.rawResource(Input)[0] as number;
+      const input = world.readRawResource(Input)[0] as number;
       world.query(Mover).each((entity) => {
         const { x, speed } = world.get(entity, Mover);
         world.setField(entity, Mover, "x", x + speed + input / 8);

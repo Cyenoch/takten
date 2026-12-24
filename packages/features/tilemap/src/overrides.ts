@@ -1,4 +1,4 @@
-import { NULL_ENTITY, type EntityId } from "@takten/ecs";
+import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
 
 import { CHUNK_CELLS, CHUNK_SIZE } from "./map";
 
@@ -26,6 +26,7 @@ export class Overrides {
 
   /** The first two words are the count and padding. */
   constructor(
+    private readonly world: World,
     bytes: Uint8Array,
     private readonly maxEdits: number,
   ) {
@@ -46,9 +47,13 @@ export class Overrides {
           `[tilemap] more than ${this.maxEdits} cells differ from their maps; raise maxEdits of tilemapPlugin`,
         );
       }
+      this.world.markMutated();
       words[0] = this.count + 1;
       words[at] = layer;
       words[at + 1] = positionWord(x, y);
+    } else {
+      if (words[at + 2] === cell) return;
+      this.world.markMutated();
     }
     words[at + 2] = cell;
   }
@@ -114,6 +119,7 @@ export class Overrides {
 
   /** Closes the gap instead of leaving a marker, so the table never fills up with them. */
   private remove(removed: number): void {
+    this.world.markMutated();
     const { words, mask } = this;
     let gap = (removed - 2) / WORDS;
     for (let i = (gap + 1) & mask; ; i = (i + 1) & mask) {

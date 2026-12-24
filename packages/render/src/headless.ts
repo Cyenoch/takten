@@ -136,6 +136,8 @@ class HeadlessRender extends RenderBase {
 
   disposeLoaders(): void {
     this.clearSamples();
+    this.ledger.dispose();
+    this.gpuTimings.dispose();
     this.models?.release();
     this.canvasTextures.disposeAll();
     this.textures?.release();
@@ -143,6 +145,7 @@ class HeadlessRender extends RenderBase {
   }
 
   syncFrame(dtSeconds: number, resetTargets: boolean): void {
+    this.beginRenderFrameMetrics();
     if (resetTargets) this.targetSamples.clear();
     this.canvasTextures.syncFrame(dtSeconds * 1000, false);
     if (this.size.width > 0 && this.size.height > 0) {
@@ -157,9 +160,12 @@ class HeadlessRender extends RenderBase {
       this.setFrameDiagnostic({
         backend: "none",
         tier: this.quality,
+        deviceGeneration: this.deviceGeneration,
+        gpuUnavailable: "unsupported",
         stats: emptyStats(),
         passes: [],
         batchBreaks: [],
+        resources: this.renderResources(),
       });
     }
   }

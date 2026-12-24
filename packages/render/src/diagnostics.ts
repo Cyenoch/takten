@@ -15,6 +15,621 @@ export type BatchBreakReason =
   | "mask_switch"
   | "render_target_switch";
 
+export type ResourceClass =
+  "target" | "framebuffer" | "material" | "skeleton" | "texture" | "buffer";
+
+export interface ResourceCounts {
+  readonly created: number;
+  readonly released: number;
+  readonly live: number;
+  readonly peak: number;
+  readonly estimatedBytes: number;
+  readonly retired?: number;
+  readonly lost?: number;
+}
+
+export interface ViewCost {
+  readonly view: {
+    readonly world: "game" | "presentation";
+    readonly entity: EntityId;
+    readonly seat: number;
+    readonly destination?: number;
+  };
+  readonly hdr: boolean;
+  readonly physicalWidth: number;
+  readonly physicalHeight: number;
+  readonly samples: number;
+  readonly passes: number;
+  readonly draws: number;
+  readonly instances: number;
+  readonly triangles?: number;
+  readonly resolves: number;
+  readonly opaqueCopies: number;
+  readonly intermediateBytes: number;
+  readonly reasons: readonly string[];
+}
+
+export interface RenderResources {
+  readonly deviceGeneration: number;
+  readonly targets: ResourceCounts;
+  readonly framebuffers: ResourceCounts;
+  readonly materials: ResourceCounts;
+  readonly skeletons: ResourceCounts;
+  readonly textures: ResourceCounts;
+  readonly buffers: ResourceCounts;
+  readonly views: readonly ViewCost[];
+}
+
+export type LifetimeKind = "create" | "retire" | "release" | "loss";
+
+export interface LifetimeSample {
+  readonly kind: LifetimeKind;
+  readonly id: number;
+  readonly owner: string;
+  readonly deviceGeneration: number;
+  readonly frame: number;
+  readonly bytes: number;
+  readonly pass?: string;
+  readonly stackId?: number;
+  readonly resourceClass?: ResourceClass;
+  readonly readers?: readonly string[];
+}
+
+export type GpuTimingUnavailableReason =
+  | "not_requested"
+  | "busy_skipped"
+  | "pending"
+  | "unsupported"
+  | "disjoint"
+  | "loss"
+  | "expired"
+  | "interrupted"
+  | "disabled";
+
+export interface GpuTimingSample {
+  readonly frame: number;
+  readonly deviceGeneration: number;
+  readonly gpuMs?: number;
+  readonly unavailable?: GpuTimingUnavailableReason;
+  readonly passGpuMs?: ReadonlyMap<number, number>;
+}
+
+export function emptyResourceCounts(): ResourceCounts {
+  return { created: 0, released: 0, live: 0, peak: 0, estimatedBytes: 0, retired: 0, lost: 0 };
+}
+
+export function emptyRenderResources(deviceGeneration = 0): RenderResources {
+  return {
+    deviceGeneration,
+    targets: emptyResourceCounts(),
+    framebuffers: emptyResourceCounts(),
+    materials: emptyResourceCounts(),
+    skeletons: emptyResourceCounts(),
+    textures: emptyResourceCounts(),
+    buffers: emptyResourceCounts(),
+    views: [],
+  };
+}
+
+interface MutableResourceCounts {
+  created: number;
+  released: number;
+  live: number;
+  peak: number;
+  estimatedBytes: number;
+  retired: number;
+  lost: number;
+}
+
+interface PhysicalAllocation {
+  readonly id: number;
+  readonly resourceClass: ResourceClass;
+  readonly owner: string;
+  readonly deviceGeneration: number;
+  readonly bytes: number;
+  readonly pass: string | undefined;
+  readonly stackId: number | undefined;
+  state: "live" | "retired" | "released" | "lost";
+  readers: Set<string> | undefined;
+}
+
+export interface ResourceReconciliation {
+  readonly deviceGeneration: number;
+  readonly created: number;
+  readonly released: number;
+  readonly lost: number;
+  readonly live: number;
+  readonly retired: number;
+  readonly liveBytes: number;
+  readonly outstandingReaders: ReadonlyMap<number, readonly string[]>;
+}
+
+const MAX_INTERNED_STACKS = 1024;
+
+interface InternedStack {
+  readonly text: string;
+  refs: number;
+}
+
+/**
+ * Tracks physical GPU/host resource lifetimes, surviving readers, and optional stack sites.
+ * Zero stack capture or LifetimeSample allocation when no trace listener is subscribed.
+ */
+export class PhysicalResourceLedger {
+  private generation: number;
+  private nextId = 1;
+  private nextStackId = 1;
+  private currentFrame = 0;
+  private readonly live = new Map<number, PhysicalAllocation>();
+  private readonly counts: Record<ResourceClass, MutableResourceCounts> = {
+    target: { created: 0, released: 0, live: 0, peak: 0, estimatedBytes: 0, retired: 0, lost: 0 },
+    framebuffer: {
+      created: 0,
+      released: 0,
+      live: 0,
+      peak: 0,
+      estimatedBytes: 0,
+      retired: 0,
+      lost: 0,
+    },
+    material: { created: 0, released: 0, live: 0, peak: 0, estimatedBytes: 0, retired: 0, lost: 0 },
+    skeleton: { created: 0, released: 0, live: 0, peak: 0, estimatedBytes: 0, retired: 0, lost: 0 },
+    texture: { created: 0, released: 0, live: 0, peak: 0, estimatedBytes: 0, retired: 0, lost: 0 },
+    buffer: { created: 0, released: 0, live: 0, peak: 0, estimatedBytes: 0, retired: 0, lost: 0 },
+  };
+  private readonly listeners = new Set<(entry: LifetimeSample) => void>();
+  private readonly stackTable = new Map<number, InternedStack>();
+  private readonly stackToId = new Map<string, number>();
+
+  constructor(initialGeneration = 0) {
+    this.generation = initialGeneration;
+  }
+
+  /** Owners skip creating records outside a collection window, but still release existing IDs. */
+  tracking = true;
+
+  isLive(id: number | undefined): boolean {
+    return id !== undefined && this.live.has(id);
+  }
+
+  get deviceGeneration(): number {
+    return this.generation;
+  }
+
+  get hasTraceListeners(): boolean {
+    return this.listeners.size > 0;
+  }
+
+  get internedStackCount(): number {
+    return this.stackTable.size;
+  }
+
+  setFrame(frame: number): void {
+    this.currentFrame = frame;
+  }
+
+  setGeneration(generation: number): void {
+    this.generation = generation;
+  }
+
+  trace(listener: (entry: LifetimeSample) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+      if (this.listeners.size === 0) {
+        this.pruneUnreferencedStacks();
+      }
+    };
+  }
+
+  stackOf(stackId: number): string | undefined {
+    return this.stackTable.get(stackId)?.text;
+  }
+
+  create(options: {
+    readonly resourceClass: ResourceClass;
+    readonly owner: string;
+    readonly bytes: number;
+    readonly pass?: string;
+    readonly frame?: number;
+    readonly deviceGeneration?: number;
+  }): number {
+    const id = this.nextId++;
+    const gen = options.deviceGeneration ?? this.generation;
+    const bytes = finiteNonNegative(options.bytes);
+    const frame = options.frame ?? this.currentFrame;
+    const stackId = this.listeners.size > 0 ? this.captureStack() : undefined;
+    const entry: PhysicalAllocation = {
+      id,
+      resourceClass: options.resourceClass,
+      owner: options.owner,
+      deviceGeneration: gen,
+      bytes,
+      pass: options.pass,
+      stackId,
+      state: "live",
+      readers: undefined,
+    };
+    this.live.set(id, entry);
+    const c = this.counts[options.resourceClass];
+    c.created++;
+    c.live++;
+    if (c.live > c.peak) c.peak = c.live;
+    c.estimatedBytes += bytes;
+    if (this.listeners.size > 0) {
+      this.emit({
+        kind: "create",
+        id,
+        owner: options.owner,
+        resourceClass: options.resourceClass,
+        deviceGeneration: gen,
+        frame,
+        bytes,
+        ...(options.pass !== undefined && { pass: options.pass }),
+        ...(stackId !== undefined && { stackId }),
+      });
+    }
+    return id;
+  }
+
+  addReader(id: number, reader: string): void {
+    const entry = this.live.get(id);
+    if (!entry) return;
+    (entry.readers ??= new Set()).add(reader);
+  }
+
+  removeReader(id: number, reader: string): void {
+    const entry = this.live.get(id);
+    entry?.readers?.delete(reader);
+  }
+
+  readersOf(id: number): readonly string[] {
+    const readers = this.live.get(id)?.readers;
+    return readers && readers.size > 0 ? [...readers] : [];
+  }
+
+  /** Marks an allocation retired while keeping it counted as live until terminal release or loss. */
+  retire(id: number, frame = this.currentFrame, pass?: string): void {
+    const entry = this.live.get(id);
+    if (!entry || entry.state !== "live") return;
+    entry.state = "retired";
+    this.counts[entry.resourceClass].retired++;
+    if (this.listeners.size > 0) {
+      const readers = entry.readers && entry.readers.size > 0 ? [...entry.readers] : undefined;
+      this.emit({
+        kind: "retire",
+        id: entry.id,
+        owner: entry.owner,
+        resourceClass: entry.resourceClass,
+        deviceGeneration: entry.deviceGeneration,
+        frame,
+        bytes: entry.bytes,
+        ...(pass !== undefined ? { pass } : entry.pass !== undefined ? { pass: entry.pass } : {}),
+        ...(entry.stackId !== undefined && { stackId: entry.stackId }),
+        ...(readers !== undefined && { readers }),
+      });
+    }
+  }
+
+  /** Terminal release of a live or retired allocation. */
+  release(id: number, frame = this.currentFrame, pass?: string): void {
+    const entry = this.live.get(id);
+    if (!entry) return;
+    const wasRetired = entry.state === "retired";
+    entry.state = "released";
+    this.live.delete(id);
+    const c = this.counts[entry.resourceClass];
+    c.released++;
+    c.live = Math.max(0, c.live - 1);
+    if (wasRetired) c.retired = Math.max(0, c.retired - 1);
+    c.estimatedBytes = Math.max(0, c.estimatedBytes - entry.bytes);
+    const readers = entry.readers && entry.readers.size > 0 ? [...entry.readers] : undefined;
+    entry.readers?.clear();
+    if (this.listeners.size > 0) {
+      this.emit({
+        kind: "release",
+        id: entry.id,
+        owner: entry.owner,
+        resourceClass: entry.resourceClass,
+        deviceGeneration: entry.deviceGeneration,
+        frame,
+        bytes: entry.bytes,
+        ...(pass !== undefined ? { pass } : entry.pass !== undefined ? { pass: entry.pass } : {}),
+        ...(entry.stackId !== undefined && { stackId: entry.stackId }),
+        ...(readers !== undefined && { readers }),
+      });
+    }
+    if (entry.stackId !== undefined) this.releaseStackRef(entry.stackId);
+  }
+
+  /** Terminates all live and retired allocations up to `lostGeneration` as lost and advances generation. */
+  loseGeneration(
+    lostGeneration = this.generation,
+    nextGeneration = lostGeneration + 1,
+    frame = this.currentFrame,
+  ): void {
+    const lostEntries: PhysicalAllocation[] = [];
+    for (const entry of this.live.values()) {
+      if (entry.deviceGeneration <= lostGeneration) lostEntries.push(entry);
+    }
+    for (let i = 0; i < lostEntries.length; i++) {
+      const entry = lostEntries[i]!;
+      const wasRetired = entry.state === "retired";
+      entry.state = "lost";
+      this.live.delete(entry.id);
+      const c = this.counts[entry.resourceClass];
+      c.lost++;
+      c.live = Math.max(0, c.live - 1);
+      if (wasRetired) c.retired = Math.max(0, c.retired - 1);
+      c.estimatedBytes = Math.max(0, c.estimatedBytes - entry.bytes);
+      const readers = entry.readers && entry.readers.size > 0 ? [...entry.readers] : undefined;
+      entry.readers?.clear();
+      if (this.listeners.size > 0) {
+        this.emit({
+          kind: "loss",
+          id: entry.id,
+          owner: entry.owner,
+          resourceClass: entry.resourceClass,
+          deviceGeneration: entry.deviceGeneration,
+          frame,
+          bytes: entry.bytes,
+          ...(entry.pass !== undefined && { pass: entry.pass }),
+          ...(entry.stackId !== undefined && { stackId: entry.stackId }),
+          ...(readers !== undefined && { readers }),
+        });
+      }
+      if (entry.stackId !== undefined) this.releaseStackRef(entry.stackId);
+    }
+    this.generation = nextGeneration;
+  }
+
+  snapshot(views: readonly ViewCost[] = []): RenderResources {
+    const clone = (c: MutableResourceCounts): ResourceCounts => ({
+      created: c.created,
+      released: c.released,
+      live: c.live,
+      peak: c.peak,
+      estimatedBytes: c.estimatedBytes,
+      retired: c.retired,
+      lost: c.lost,
+    });
+    return {
+      deviceGeneration: this.generation,
+      targets: clone(this.counts.target),
+      framebuffers: clone(this.counts.framebuffer),
+      materials: clone(this.counts.material),
+      skeletons: clone(this.counts.skeleton),
+      textures: clone(this.counts.texture),
+      buffers: clone(this.counts.buffer),
+      views,
+    };
+  }
+
+  reconcile(): ResourceReconciliation {
+    let created = 0;
+    let released = 0;
+    let lost = 0;
+    let live = 0;
+    let retired = 0;
+    let liveBytes = 0;
+    for (const c of Object.values(this.counts)) {
+      created += c.created;
+      released += c.released;
+      lost += c.lost;
+      live += c.live;
+      retired += c.retired;
+      liveBytes += c.estimatedBytes;
+    }
+    const outstandingReaders = new Map<number, readonly string[]>();
+    for (const entry of this.live.values()) {
+      if (entry.readers && entry.readers.size > 0) {
+        outstandingReaders.set(entry.id, [...entry.readers]);
+      }
+    }
+    return {
+      deviceGeneration: this.generation,
+      created,
+      released,
+      lost,
+      live,
+      retired,
+      liveBytes,
+      outstandingReaders,
+    };
+  }
+
+  dispose(): void {
+    this.listeners.clear();
+    this.live.clear();
+    this.stackTable.clear();
+    this.stackToId.clear();
+  }
+
+  private captureStack(): number {
+    const raw = new Error().stack ?? "";
+    const lines = raw.split("\n").slice(2, 8).join("\n");
+    const existing = this.stackToId.get(lines);
+    if (existing !== undefined) {
+      const record = this.stackTable.get(existing);
+      if (record) {
+        record.refs++;
+        return existing;
+      }
+    }
+    if (this.stackTable.size >= MAX_INTERNED_STACKS) {
+      this.pruneUnreferencedStacks();
+      if (this.stackTable.size >= MAX_INTERNED_STACKS) {
+        const oldestKey = this.stackTable.keys().next().value;
+        if (oldestKey !== undefined) {
+          const oldest = this.stackTable.get(oldestKey);
+          if (oldest) this.stackToId.delete(oldest.text);
+          this.stackTable.delete(oldestKey);
+        }
+      }
+    }
+    const id = this.nextStackId++;
+    this.stackTable.set(id, { text: lines, refs: 1 });
+    this.stackToId.set(lines, id);
+    return id;
+  }
+
+  private releaseStackRef(stackId: number): void {
+    const record = this.stackTable.get(stackId);
+    if (!record) return;
+    record.refs = Math.max(0, record.refs - 1);
+    if (record.refs === 0 && this.listeners.size === 0) {
+      this.stackTable.delete(stackId);
+      this.stackToId.delete(record.text);
+    }
+  }
+
+  private pruneUnreferencedStacks(): void {
+    for (const [id, record] of this.stackTable) {
+      if (record.refs <= 0) {
+        this.stackTable.delete(id);
+        this.stackToId.delete(record.text);
+      }
+    }
+  }
+
+  private emit(sample: LifetimeSample): void {
+    for (const listener of Array.from(this.listeners)) listener(sample);
+  }
+}
+
+/**
+ * Correlates asynchronous GPU timing queries by `(frame, deviceGeneration)`.
+ * Handles out-of-order completion, disjoint intervals, ring expiry, and device resets cleanly.
+ */
+export class GpuTimingCorrelator {
+  private generation: number;
+  private readonly pending = new Map<
+    number,
+    { generation: number; report?: RenderFrameDiagnostic }
+  >();
+  private readonly listeners = new Set<(sample: GpuTimingSample) => void>();
+
+  constructor(initialGeneration = 0) {
+    this.generation = initialGeneration;
+  }
+
+  get deviceGeneration(): number {
+    return this.generation;
+  }
+
+  get pendingCount(): number {
+    return this.pending.size;
+  }
+
+  get hasListeners(): boolean {
+    return this.listeners.size > 0;
+  }
+
+  subscribe(listener: (sample: GpuTimingSample) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  skipFrame(
+    frame: number,
+    deviceGeneration: number,
+    unavailable: "not_requested" | "busy_skipped" | "unsupported",
+  ): void {
+    if (deviceGeneration > this.generation) this.onDeviceLoss(deviceGeneration);
+    if (this.pending.has(frame)) this.complete(frame, deviceGeneration, { unavailable });
+    else this.emit({ frame, deviceGeneration, unavailable });
+  }
+
+  beginFrame(
+    frame: number,
+    deviceGeneration: number,
+    supported: boolean,
+    report?: RenderFrameDiagnostic,
+  ): void {
+    if (deviceGeneration > this.generation) this.onDeviceLoss(deviceGeneration);
+    // A capture can outlive its consumer or never reach the history recorder.
+    if (this.pending.size >= 600) this.expire(this.pending.keys().next().value!);
+    this.pending.set(frame, { generation: deviceGeneration, ...(report && { report }) });
+    if (deviceGeneration !== this.generation)
+      this.finish({ frame, deviceGeneration, unavailable: "loss" });
+    else if (!supported) this.finish({ frame, deviceGeneration, unavailable: "unsupported" });
+    else this.emit({ frame, deviceGeneration, unavailable: "pending" });
+  }
+
+  complete(
+    frame: number,
+    deviceGeneration: number,
+    result: {
+      readonly gpuMs?: number;
+      readonly disjoint?: boolean;
+      readonly unavailable?: GpuTimingUnavailableReason;
+      readonly passGpuMs?: ReadonlyMap<number, number>;
+    },
+  ): boolean {
+    if (
+      this.pending.get(frame)?.generation !== deviceGeneration ||
+      deviceGeneration !== this.generation
+    )
+      return false;
+    const unavailable = result.disjoint ? "disjoint" : result.unavailable;
+    const { gpuMs, passGpuMs } = result;
+    if (unavailable === "pending") return false;
+    if (unavailable || gpuMs === undefined || !Number.isFinite(gpuMs) || gpuMs < 0) {
+      this.finish({ frame, deviceGeneration, unavailable: unavailable ?? "unsupported" });
+    } else {
+      this.finish({ frame, deviceGeneration, gpuMs, ...(passGpuMs && { passGpuMs }) });
+    }
+    return true;
+  }
+
+  private finish(sample: GpuTimingSample): void {
+    const entry = this.pending.get(sample.frame);
+    if (!entry) return;
+    this.pending.delete(sample.frame);
+    // A caller may already have consumed this exact report. Only accepted results can write it.
+    const { report } = entry;
+    if (report) {
+      if (sample.unavailable) Object.assign(report, { gpuUnavailable: sample.unavailable });
+      else {
+        Reflect.deleteProperty(report, "gpuUnavailable");
+        Object.assign(report, { gpuMs: sample.gpuMs });
+        sample.passGpuMs?.forEach((gpuMs, index) => {
+          const pass = report.passes[index];
+          if (pass) Object.assign(pass, { gpuMs });
+        });
+      }
+    }
+    this.emit(sample);
+  }
+
+  expire(frame: number): void {
+    const entry = this.pending.get(frame);
+    if (entry) this.finish({ frame, deviceGeneration: entry.generation, unavailable: "expired" });
+  }
+
+  cancelAll(reason: "expired" | "interrupted" | "loss" = "interrupted"): void {
+    for (const [frame, { generation }] of this.pending) {
+      this.finish({ frame, deviceGeneration: generation, unavailable: reason });
+    }
+  }
+
+  onDeviceLoss(nextGeneration = this.generation + 1): void {
+    this.generation = nextGeneration;
+    this.cancelAll("loss");
+  }
+
+  dispose(): void {
+    this.cancelAll();
+    this.listeners.clear();
+  }
+
+  private emit(sample: GpuTimingSample): void {
+    for (const listener of Array.from(this.listeners)) listener(sample);
+  }
+}
+
 export interface RenderPassRecord {
   readonly id: string;
   readonly targetName: string;
@@ -25,8 +640,28 @@ export interface RenderPassRecord {
   readonly vertices: number;
   readonly cpuMs: number;
   readonly gpuMs: number | undefined;
+  readonly gpuUnavailable?: GpuTimingUnavailableReason;
   readonly aliasedFrom?: string;
   readonly targetBytes?: number;
+  readonly deviceGeneration?: number;
+  readonly physicalId?: number;
+  /** IDs of the physical attachments sampled by this pass. */
+  readonly reads?: readonly number[];
+  readonly view?: {
+    readonly seat?: number;
+    readonly world: "game" | "presentation";
+    readonly entity: EntityId;
+    readonly destination?: number;
+  };
+  readonly instances?: number;
+  readonly triangles?: number;
+  readonly copies?: number;
+  readonly resolves?: number;
+  readonly shader?: string;
+  readonly material?: string;
+  readonly model?: string;
+  readonly uiGroup?: string;
+  readonly readers?: readonly string[];
 }
 
 export interface BatchBreakRecord {
@@ -45,6 +680,7 @@ export interface UiFrameDiagnostic {
   readonly backdropBlurPasses: number;
   readonly placements: number;
   readonly syncMs: number;
+  readonly groups?: readonly string[];
 }
 
 export interface ParticleOutputDiagnostic {
@@ -67,7 +703,12 @@ export class FrameSubmissions {
 
 export interface RenderFrameDiagnostic {
   /** Named camera textures remain resident between refreshes, even without a pass. */
-  readonly outputs?: readonly { readonly targetName: string; readonly targetBytes: number }[];
+  readonly outputs?: readonly {
+    readonly targetName: string;
+    readonly targetBytes: number;
+    readonly physicalId?: number;
+    readonly readers?: readonly string[];
+  }[];
   readonly planar?: {
     /** Live particles across all layers, counted once before camera selection. */
     readonly particles: number;
@@ -131,10 +772,14 @@ export interface RenderFrameDiagnostic {
   };
   readonly backend: GpuBackend | "none";
   readonly tier: QualityTier;
+  readonly deviceGeneration?: number;
+  readonly gpuMs?: number;
+  readonly gpuUnavailable?: GpuTimingUnavailableReason;
   readonly stats: RenderStats;
   readonly passes: readonly RenderPassRecord[];
   readonly batchBreaks: readonly BatchBreakRecord[];
   readonly ui?: UiFrameDiagnostic;
+  readonly resources?: RenderResources;
 }
 
 export interface BatchBreakSummaryEntry {
@@ -159,6 +804,8 @@ export interface RenderDiagnosticSummary {
   readonly over16FloatFallbacks: readonly string[];
   readonly totalTargetBytes: number;
   readonly aliasedTargetBytes: number;
+  /** Physical attachment storage deduplicated by `(deviceGeneration, physicalId)` across all aliases. */
+  readonly uniquePhysicalTargetBytes: number;
 }
 
 function estimateBytesPerPixel(format: string): number {
@@ -214,11 +861,17 @@ export function summarizeRenderDiagnostic(diag: RenderFrameDiagnostic): RenderDi
         ? "measured"
         : "partial";
   const targetStats = new Map<string, { bytes: number; aliased: boolean }>();
+  const physicalStats = new Map<string, number>();
+  const defaultGen = diag.deviceGeneration ?? 0;
   for (const output of diag.outputs ?? []) {
-    targetStats.set(output.targetName, {
-      bytes: finiteNonNegative(output.targetBytes),
-      aliased: false,
-    });
+    const bytes = finiteNonNegative(output.targetBytes);
+    targetStats.set(output.targetName, { bytes, aliased: false });
+    physicalStats.set(
+      output.physicalId === undefined
+        ? "name:" + output.targetName
+        : "phys:" + defaultGen + ":" + output.physicalId,
+      bytes,
+    );
   }
 
   for (let i = 0; i < diag.passes.length; i++) {
@@ -237,13 +890,24 @@ export function summarizeRenderDiagnostic(diag: RenderFrameDiagnostic): RenderDi
       if (bytes > existing.bytes) existing.bytes = bytes;
       if (pass.aliasedFrom !== undefined) existing.aliased = true;
     }
+    const physKey =
+      pass.physicalId !== undefined
+        ? `phys:${pass.deviceGeneration ?? defaultGen}:${pass.physicalId}`
+        : `name:${pass.aliasedFrom ?? pass.targetName}`;
+    const prevPhys = physicalStats.get(physKey) ?? 0;
+    if (bytes > prevPhys) physicalStats.set(physKey, bytes);
   }
 
-  let totalTargetBytes = finiteNonNegative(diag.spatial?.targetBytes ?? 0);
+  const spatialBytes = finiteNonNegative(diag.spatial?.targetBytes ?? 0);
+  let totalTargetBytes = spatialBytes;
   let aliasedTargetBytes = 0;
   for (const entry of targetStats.values()) {
     totalTargetBytes += entry.bytes;
     if (entry.aliased) aliasedTargetBytes += entry.bytes;
+  }
+  let uniquePhysicalTargetBytes = spatialBytes;
+  for (const bytes of physicalStats.values()) {
+    uniquePhysicalTargetBytes += bytes;
   }
 
   return {
@@ -259,5 +923,6 @@ export function summarizeRenderDiagnostic(diag: RenderFrameDiagnostic): RenderDi
     over16FloatFallbacks: [...over16FloatFallbacks],
     totalTargetBytes,
     aliasedTargetBytes,
+    uniquePhysicalTargetBytes,
   };
 }

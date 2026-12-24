@@ -555,7 +555,7 @@ export class Device implements Physics3DDevice {
       jsAllocs: this.queryWork.jsAllocs,
       wasmAllocs: this.queryWork.wasmAllocs,
       wasmBytes: this.memory.buffer.byteLength,
-      imageBytes: this.world.rawResource(this.image).length,
+      imageBytes: this.world.readRawResource(this.image).length,
       syncMs: this.syncMs,
       motorMs: this.motorMs,
       solveMs: this.solveMs,
@@ -579,7 +579,7 @@ export class Device implements Physics3DDevice {
         colliders: n.colliderHandles.size,
         joints: n.jointHandles.size,
         awake,
-        imageBytes: this.world.rawResource(this.image).length,
+        imageBytes: this.world.readRawResource(this.image).length,
         capacity: this.image.maxByteLength,
         wasmBytes: this.memory.buffer.byteLength,
       };

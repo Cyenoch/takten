@@ -28,7 +28,7 @@ export class ColliderShapes {
     private readonly colliders: Colliders,
     private readonly rapier: Rapier,
   ) {
-    this.c = world.columns(Collider2D);
+    this.c = world.readColumns(Collider2D);
   }
 
   /** Throws for an invalid shape. `at` is relative to the body, or in the world for a static collider. */

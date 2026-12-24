@@ -79,7 +79,7 @@ export function readInputs(
 ): Uint8Array {
   let at = 0;
   for (const def of defs) {
-    out.set(world.rawResource(def), at);
+    out.set(world.readRawResource(def), at);
     at += def.byteLength;
   }
   return out;
@@ -111,7 +111,7 @@ export function resolveInputs(
   strict = false,
 ): readonly RawResourceDef[] {
   if (strict) {
-    for (const def of defs) world.rawResource(def);
+    for (const def of defs) world.readRawResource(def);
     return defs;
   }
   const active = defs.filter((def) => world.hasResource(def));

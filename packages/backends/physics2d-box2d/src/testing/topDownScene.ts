@@ -83,7 +83,7 @@ export function createTopDownScene({ instance, movers, queries, mode }: TopDownS
             const { world } = current;
             const physics = current.get(Physics2D);
             const t = world.columns(Transform2D);
-            const mr = world.columns(MoverRadius);
+            const mr = world.readColumns(MoverRadius);
             const v = world.columns(Velocity2D);
             const moverQuery = world.query(Write(Transform2D), Read(MoverRadius));
             const dt = current.stepDt;
@@ -100,6 +100,7 @@ export function createTopDownScene({ instance, movers, queries, mode }: TopDownS
                 detCos(hAngle) * 220 * dt,
                 detSin(hAngle) * 190 * dt,
               );
+              world.markMutated();
               t.x[hs] = hSlide.x;
               t.y[hs] = hSlide.y;
               const hx = hSlide.x;
@@ -167,8 +168,8 @@ export function createTopDownScene({ instance, movers, queries, mode }: TopDownS
 
           b.system("combat", "topdown.queries", (current) => {
             const { world } = current;
-            const t = world.columns(Transform2D);
-            const mr = world.columns(MoverRadius);
+            const t = world.readColumns(Transform2D);
+            const mr = world.readColumns(MoverRadius);
             const moverQuery = world.query(Read(Transform2D), Read(MoverRadius));
             const out = world.resource(QueryDigest);
 

@@ -1,4 +1,4 @@
-import { defineRawResource, type EntityId } from "@takten/ecs";
+import { defineRawResource, type EntityId, type World } from "@takten/ecs";
 import { logger, once } from "@takten/log";
 import { detHypot } from "@takten/math";
 
@@ -84,8 +84,9 @@ export class FlowFields {
   constructor(
     private readonly device: NavigationDevice,
     private readonly budget: number,
-    { buffer, byteOffset }: Uint8Array,
+    private readonly world: World,
   ) {
+    const { buffer, byteOffset } = world.rawResource(NavFlowFields);
     const floats = MAX_FLOW_FIELDS * FLOATS;
     this.floats = new Float64Array(buffer, byteOffset, floats);
     this.words = new Uint32Array(buffer, byteOffset + 8 * floats, MAX_FLOW_FIELDS * WORDS);
@@ -354,6 +355,7 @@ export class FlowFields {
         }
       }
       this.nodes += Math.max(f.nodes - before, 0);
+      this.world.markMutated();
       floats.set([f.x, f.y, f.radius], FLOATS * i);
       const flags = (f.wanted ? WANTED : 0) + (f.whole ? WHOLE : 0);
       words.set([f.layers, f.nodes, f.lastUsed, flags], WORDS * i);

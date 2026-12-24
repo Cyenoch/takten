@@ -32,7 +32,7 @@ export class Image {
   }
 
   get size(): number {
-    return Math.max(0, this.arena.rawResource(this.def.bytes).length - HEADER_BYTES);
+    return Math.max(0, this.arena.readRawResource(this.def.bytes).length - HEADER_BYTES);
   }
 
   get world(): Uint8Array {
@@ -65,7 +65,7 @@ export class Image {
   }
 
   private part(index: number): Uint8Array {
-    const bytes = this.arena.rawResource(this.def.bytes);
+    const bytes = this.arena.readRawResource(this.def.bytes);
     if (bytes.length === 0) return bytes;
     const lengths = lengthsIn(bytes);
     const from = HEADER_BYTES + lengths.subarray(0, index).reduce((sum, length) => sum + length, 0);

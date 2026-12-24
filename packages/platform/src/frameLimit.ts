@@ -1,4 +1,5 @@
-import type { FrameClock } from "@takten/core";
+import type { FrameClock, FrameClockEvent } from "@takten/core";
+import { Emitter } from "./emitter";
 
 /** How far before its time a frame may run: display times jitter. */
 const TOLERANCE_MS = 2;
@@ -35,29 +36,78 @@ export function createLimitedClock(display: Display): LimitedClock {
   };
 
   /** The display's handle of every request, which changes while the limit holds it back. */
-  const requests = new Map<number, number>();
+  const requests = new Map<
+    number,
+    { frame: number; readonly owner: string; readonly app: FrameClockEvent["app"] }
+  >();
+  const listeners = new Emitter<FrameClockEvent>();
   let nextHandle = 1;
+  let cycleId = 0;
+  let lastCycleTime = Number.NaN;
+  let activeCycleId: number | undefined;
   return {
     now: () => display.now(),
-    requestFrame(cb) {
+    requestFrame(cb, owner = "unknown", app) {
       const handle = nextHandle++;
+      if (listeners.size > 0) {
+        listeners.emit({
+          kind: "request",
+          handle,
+          owner,
+          app,
+          timestampMs: display.now(),
+          ...(activeCycleId !== undefined ? { cycleId: activeCycleId } : {}),
+        });
+      }
       const wait = () => {
         const frame = display.request((time) => {
           if (!allows(time)) return wait();
           requests.delete(handle);
-          cb();
+          if (time !== lastCycleTime) {
+            lastCycleTime = time;
+            cycleId++;
+          }
+          const currentCycle = cycleId;
+          const prevCycle = activeCycleId;
+          activeCycleId = currentCycle;
+          try {
+            if (listeners.size > 0) {
+              listeners.emit({
+                kind: "callback",
+                handle,
+                owner,
+                app,
+                timestampMs: time,
+                cycleId: currentCycle,
+              });
+            }
+            cb(time, currentCycle);
+          } finally {
+            activeCycleId = prevCycle;
+          }
         });
-        requests.set(handle, frame);
+        requests.set(handle, { frame, owner, app });
       };
       wait();
       return handle;
     },
     cancelFrame(handle) {
-      const frame = requests.get(handle);
-      if (frame === undefined) return;
+      const entry = requests.get(handle);
+      if (entry === undefined) return;
       requests.delete(handle);
-      display.cancel(frame);
+      if (listeners.size > 0) {
+        listeners.emit({
+          kind: "cancel",
+          handle,
+          owner: entry.owner,
+          app: entry.app,
+          timestampMs: display.now(),
+          ...(activeCycleId !== undefined ? { cycleId: activeCycleId } : {}),
+        });
+      }
+      display.cancel(entry.frame);
     },
+    onFrameEvent: (listener) => listeners.on(listener),
     setFrameRate(fps) {
       checkFrameRate(fps);
       interval = 1000 / fps;

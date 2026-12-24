@@ -27,6 +27,8 @@ import {
   type TargetView,
   type TextureSize,
   type View,
+  type View2D,
+  type ViewCost,
   WebGPUError,
 } from "@takten/render";
 import { Effect, Exit, Fiber, type Scope } from "effect";
@@ -78,7 +80,7 @@ import { ShadedSprite } from "./shadedSprites";
 import type { CompiledPrefab, PrefabShape } from "@takten/scene/runtime";
 import { forgetDrawCalls, SplitDividerOverlay } from "./splitDivider";
 import { createSpriteSync } from "./sprites";
-import { GlFrameCounter, type FrameCounter } from "./stats";
+import { bytesPerPixel, GlFrameCounter, type FrameCounter } from "./stats";
 import { checkTargetOrder } from "./targetOrder";
 import { createTextureLoader, type TextureFilter } from "./textures";
 import { uiBackdropBlurPipe } from "./uiBackdropBlur";
@@ -255,6 +257,7 @@ export class PixiRender extends RenderBase {
   override readonly spatial: SpatialRender;
   private compositor: Compositor | undefined;
   private counter: FrameCounter | undefined;
+  private readonly planarCosts: ViewCost[] = [];
   private textures: LoaderBinding<Texture> | undefined;
   private readonly pixiCanvases: PixiCanvasTextureStore;
   private readonly prefabPortraits: PrefabPortraitCache;
@@ -279,6 +282,8 @@ export class PixiRender extends RenderBase {
   /** The canvas has given its WebGPU context and cannot give WebGL2 any more. */
   private canvasTaken = false;
   private deviceLosses = 0;
+  private deviceGen = 0;
+  private renderFrameSeq = 0;
   private opening = false;
   private drawing = false;
   private disposed = false;
@@ -358,6 +363,7 @@ export class PixiRender extends RenderBase {
       { width: viewport.width, height: viewport.height, pixelRatio: viewport.devicePixelRatio },
       options.maxPixelRatio ?? 2,
     );
+    this.ledger.tracking = false;
     this.openWebGPUOverride = openWebGPUOverride;
     this.spatial = graphics3D
       ? {
@@ -676,20 +682,54 @@ export class PixiRender extends RenderBase {
     return this._lastUiDiagnostics;
   }
 
+  override get gpuTimingSupported(): boolean {
+    if (this.counter) return this.counter.supportsGpuTiming;
+    return Boolean(this.device?.features?.has?.("timestamp-query"));
+  }
+
+  protected override cancelGpuTimingQuery(frame: number): void {
+    this.counter?.cancelTimestamp?.(frame);
+    this.releaseIdleCounter();
+  }
+
+  protected override cancelAllGpuTimingQueries(): void {
+    this.stopCounter();
+  }
+
   /** `seconds` is the real time since the last frame. */
   frame(alpha: number, seconds: number): void {
+    const frameSeq = this.renderFrameSeq++;
+    this.beginRenderFrameMetrics(frameSeq);
     if (!this.disposed && this.renderer && !this.contextLost) {
       const capture = this.consumeDiagnosticRequest();
+      this.counter?.pollTimestamps?.();
       // Nobody has seen the debug shapes of frames before this.
       this.debug.age(seconds);
-      this.startCounting(this.renderer, !!capture);
+      const measuring = this.collecting || !!capture || this.ledger.hasTraceListeners;
+      if (measuring && !this.ledger.tracking) {
+        this.ledger.tracking = true;
+        this.compositor?.targetPool.backfill();
+        this.spatialFrame?.backfillResources();
+      }
+      this.ledger.tracking = measuring;
+      this.planarCosts.length = 0;
+      if (measuring) {
+        this.counter ??= this.createCounter(this.renderer);
+        this.counter.reset();
+      } else this.releaseIdleCounter();
+      const gen = this.deviceGeneration;
       const session = capture
-        ? new DiagnosticSession(this.renderer, this.counter, capture.submissions)
+        ? new DiagnosticSession(this.renderer, this.counter, {
+            ...(capture.submissions !== undefined ? { submissions: capture.submissions } : {}),
+            deviceGeneration: gen,
+            physicalIdOf: (src) => this.compositor?.targetPool.physicalIdOf(src),
+            ledger: this.ledger,
+          })
         : undefined;
-      if (capture) this.counter?.beginTimestamps?.();
       const { frameScope } = this;
-      frameScope?.begin();
       try {
+        if (capture) this.counter?.beginTimestamps?.();
+        frameScope?.begin();
         try {
           this.drawFrame(alpha, seconds);
           if (this.spatialFrame && !this.spatialFrame.available)
@@ -703,11 +743,20 @@ export class PixiRender extends RenderBase {
           this.spatialFrame?.complete();
           this.publishCanvas();
         }
-        if (session) {
+        const frameResources = measuring
+          ? this.ledger.snapshot([...(this.spatialFrame?.viewCosts() ?? []), ...this.planarCosts])
+          : undefined;
+        this.setLastFrameResources(frameResources);
+        if (session && frameResources) {
           const diagStats = emptyStats();
           this.counter?.write(diagStats, this.syncContext.drawList);
           if (this.collecting) Object.assign(this.stats, diagStats);
-          const diagnostic = session.finish(this.backend, this.quality, diagStats);
+          const spatial = this.spatialFrame?.measure();
+          const gpuSupported = this.gpuTimingSupported;
+          const diagnostic = session.finish(this.backend, this.quality, diagStats, {
+            resources: frameResources,
+            gpuUnavailable: gpuSupported ? "pending" : "unsupported",
+          });
           this._lastUiDiagnostics = {
             uiSdfDraws: session.uiSdfDraws,
             uiTextDraws: session.uiTextDraws,
@@ -718,25 +767,33 @@ export class PixiRender extends RenderBase {
             uiPlacements: session.uiPlacements,
             uiSyncMs: session.uiSyncMs,
           };
-          this.counter?.readTimestamps?.(session.passes, session.passTimestampRanges);
-          const spatial = this.spatialFrame?.measure();
-          this.setFrameDiagnostic(spatial ? { ...diagnostic, spatial } : diagnostic);
+          const report = spatial ? { ...diagnostic, spatial } : diagnostic;
+          this.gpuTimings.beginFrame(frameSeq, gen, gpuSupported, report);
+          this.counter?.readTimestamps?.(
+            session.passes,
+            session.passTimestampRanges,
+            (result) => {
+              this.gpuTimings.complete(frameSeq, gen, result);
+              this.releaseIdleCounter();
+            },
+            frameSeq,
+          );
+          this.setFrameDiagnostic(report);
         } else if (this.collecting) {
           this.counter?.write(this.stats, this.syncContext.drawList);
         }
       } catch (cause) {
-        if (!(cause instanceof WebGLContextLost)) throw cause;
+        const lost = cause instanceof WebGLContextLost;
+        if (capture)
+          this.gpuTimings.complete(frameSeq, gen, { unavailable: lost ? "loss" : "interrupted" });
+        if (!lost) throw cause;
         this.spatialFrame?.invalidate();
       } finally {
         this.spatialFrame?.discard();
         session?.dispose();
-        if (capture) {
-          this.counter?.disarmTimestamps?.();
-          if (!this.collecting && this.counter) {
-            this.counter.stop();
-            this.counter = undefined;
-          }
-        }
+        if (capture) this.counter?.disarmTimestamps?.();
+        this.releaseIdleCounter();
+        this.ledger.tracking = this.collecting || this.ledger.hasTraceListeners;
       }
     }
     this.debug.clear();
@@ -919,14 +976,20 @@ export class PixiRender extends RenderBase {
     }
   }
 
-  private startCounting(renderer: Renderer, capture = false): void {
-    if (this.collecting || capture) {
-      this.counter ??= this.createCounter(renderer);
-      this.counter.reset();
-    } else if (this.counter) {
-      this.counter.stop();
-      this.counter = undefined;
-    }
+  private releaseIdleCounter(): void {
+    if (
+      !this.collecting &&
+      !this.ledger.hasTraceListeners &&
+      this.counter &&
+      !this.counter.hasPendingTimestamps
+    )
+      this.stopCounter();
+  }
+
+  private stopCounter(): void {
+    const counter = this.counter;
+    this.counter = undefined;
+    counter?.stop();
   }
 
   private createCounter(renderer: Renderer): FrameCounter {
@@ -1072,7 +1135,12 @@ export class PixiRender extends RenderBase {
     frameScope,
     spatial,
   }: OpenRenderer): void {
-    if (spatial) this.spatialFrame?.connect(renderer, spatial);
+    this.deviceGen++;
+    this.ledger.setGeneration(this.deviceGen);
+    if (spatial) {
+      spatial.attachLedger?.(this.ledger);
+      this.spatialFrame?.connect(renderer, spatial, this.ledger);
+    }
     this.particleCompute = spatial?.particleCompute;
     this.particleComputeLayerIssue ??= this.particleCompute?.computeLayerIssue;
     this.restoreParticles?.(this.particleCompute);
@@ -1094,6 +1162,8 @@ export class PixiRender extends RenderBase {
     renderer.runners.contextChange.add({
       contextChange: () => {
         // Extensions are per context, and the pictures in render targets are gone.
+        this.onDeviceGenerationLost(++this.deviceGen);
+        this.compositor?.targetPool.onDeviceGenerationChanged();
         this.mobile = gpuCaps(renderer, this.platform.name).mobile;
         this.targetSamples.clear();
         this.spatialFrame?.restore();
@@ -1119,6 +1189,7 @@ export class PixiRender extends RenderBase {
       features: () => this.renderFeatures,
       featureVersion: () => this.featureVersion,
       globalGroup: (def) => this.globalUbo.groupFor(def),
+      ledger: this.ledger,
     });
     this.syncBudgetSize();
     this.applySize();
@@ -1144,8 +1215,7 @@ export class PixiRender extends RenderBase {
       this.device = undefined;
       this.restoreParticles = this.particleCompute?.suspend();
       this.particleCompute = undefined;
-      this.counter?.stop();
-      this.counter = undefined;
+      this.onDeviceGenerationLost(++this.deviceGen);
       this.compositor?.dispose();
       this.compositor = undefined;
       this.globalUbo.dispose();
@@ -1278,17 +1348,21 @@ export class PixiRender extends RenderBase {
         );
       }
       const { width, height } = target.view.viewport;
-      diagnostic?.recordOutput(texture.source, target.texture);
       const held = this.holdTarget(target, texture);
+      if (!held && (texture.width !== width || texture.height !== height))
+        texture.resize(width, height);
+      if (this.ledger.tracking)
+        this.compositor?.targetPool.trackOutput(texture.source, target.texture);
+      diagnostic?.recordOutput(texture.source, target.texture);
       if (held) {
-        if (target.view.kind === "2d") diagnostic?.recordPlanar(target.view, target.texture);
-        if (target.view.kind === "3d" && this.counter) {
-          this.spatialFrame?.record(target.view, target.texture, this.counter);
+        if (target.view.kind === "2d" && this.ledger.tracking)
+          this.recordPlanar(target.view, target.texture);
+        if (target.view.kind === "3d" && this.ledger.tracking && this.counter) {
+          this.spatialFrame?.record(target.view, target.texture, this.counter, undefined, 1);
         }
         held.age++;
         continue;
       }
-      if (texture.width !== width || texture.height !== height) texture.resize(width, height);
       this.drawTarget(target, texture);
       this.spatialFrame?.refresh(texture);
       this.publishTarget(target, texture);
@@ -1325,16 +1399,72 @@ export class PixiRender extends RenderBase {
     if (view.kind === "2d") this.syncContext.drawList.beforeView(view);
     for (const sync of this.syncs) sync.beforeView?.(view);
     for (const sync of this.visualSyncs) sync.beforeView?.(view);
-    const diagnostic = this.renderer && !out.capture && activeDiagnostic(this.renderer);
-    if (view.kind === "2d" && diagnostic) {
-      diagnostic.recordPlanar(view, out.destination, () => this.compositor?.draw(view, out));
-    } else if (view.kind === "3d" && this.counter && this.spatialFrame && !out.capture) {
-      this.spatialFrame.record(view, out.destination, this.counter, () =>
-        this.compositor?.draw(view, out),
-      );
-    } else {
+    if (
+      !this.ledger.tracking ||
+      out.capture ||
+      !this.counter ||
+      (view.kind === "3d" && !this.spatialFrame)
+    ) {
       this.compositor?.draw(view, out);
+    } else if (view.kind === "2d") {
+      this.recordPlanar(view, out.destination, out);
+    } else {
+      this.spatialFrame?.record(
+        view,
+        out.destination,
+        this.counter,
+        () => this.compositor?.draw(view, out),
+        out.pixelRatio,
+        out.viewport,
+      );
     }
+  }
+
+  private recordPlanar(view: View2D, destination?: number, out?: ViewOutput): void {
+    const counter = this.counter!;
+    const beforeDraws = counter.drawCount;
+    const beforeVertices = counter.vertexCount;
+    const beforePasses = counter.passCount;
+    const diagnostic = activeDiagnostic(this.renderer!);
+    const plan = diagnostic
+      ? diagnostic.recordPlanar(view, destination, out && (() => this.compositor!.draw(view, out)))
+      : out && this.compositor!.draw(view, out);
+    const graph = plan?.compiled;
+    const viewport = out?.viewport ?? view.viewport;
+    const ratio = out?.pixelRatio ?? 1;
+    let intermediateBytes = 0;
+    const slots = new Set<number>();
+    const picture = graph?.textures.find((texture) => texture.handle === plan?.colorTarget);
+    for (const { aliasSlot, desc } of graph?.textures ?? []) {
+      if (slots.has(aliasSlot)) continue;
+      slots.add(aliasSlot);
+      intermediateBytes +=
+        Math.round(desc.width * desc.resolution) *
+        Math.round(desc.height * desc.resolution) *
+        bytesPerPixel(desc.format);
+    }
+    const samples = (picture?.desc.antialias ?? out?.target.source.antialias) ? 4 : 1;
+    const vertices = counter.vertexCount - beforeVertices;
+    this.planarCosts.push({
+      view: {
+        world: view.cameraWorld ? "presentation" : "game",
+        entity: view.camera,
+        seat: view.seat ?? 0,
+        ...(destination !== undefined && { destination }),
+      },
+      hdr: (picture?.desc.format ?? out?.target.source.format) === "rgba16float",
+      physicalWidth: Math.max(1, Math.round(viewport.width * ratio)),
+      physicalHeight: Math.max(1, Math.round(viewport.height * ratio)),
+      samples,
+      passes: counter.passCount - beforePasses,
+      draws: counter.drawCount - beforeDraws,
+      instances: 0,
+      ...(vertices > 0 && { triangles: Math.floor(vertices / 3) }),
+      resolves: samples > 1 ? 1 : 0,
+      opaqueCopies: 0,
+      intermediateBytes,
+      reasons: [],
+    });
   }
 
   private draw(capture = false): void {
@@ -1426,6 +1556,7 @@ export class PixiRender extends RenderBase {
           0,
           undefined,
           src,
+          { uiGroup: "screen-ui" },
         );
         try {
           renderUi();
@@ -1577,10 +1708,11 @@ export class PixiRender extends RenderBase {
     this.stopSeekListener = undefined;
     const { renderer } = this;
     this.renderer = undefined;
-    this.counter?.stop();
-    this.counter = undefined;
+    this.stopCounter();
     this.consumeDiagnosticRequest();
     this.setFrameDiagnostic(undefined);
+    this.gpuTimings.dispose();
+    this.setLastFrameResources(undefined);
     // What reads textures goes before the textures.
     const closing = this.spatialFrame?.dispose();
     this.spatialFrame = undefined;
@@ -1594,6 +1726,7 @@ export class PixiRender extends RenderBase {
     this.globalUbo.dispose();
     this.textures?.release();
     this.shaders?.release();
+    this.ledger.dispose();
     if (!renderer) {
       // `openAndUse` does it when it gets there.
       if (!this.opening) this.destroyScene();

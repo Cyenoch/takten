@@ -21,6 +21,7 @@ test("placement and successful steps publish poses, a failed step and foreign ti
     targets.history.sample(3, 64, (pose) => ids.push(pose.id));
     expect(ids).toHaveLength(32);
     expect(targets.history.has(4)).toBe(true);
+    const step4 = world.snapshot();
     app.registerStepHook("fail", () => {
       throw new Error("aborted input");
     });
@@ -28,6 +29,7 @@ test("placement and successful steps publish poses, a failed step and foreign ti
     expect(targets.history.has(5)).toBe(false);
     expect(targets.history.has(4)).toBe(true);
     app.setStepHookEnabled("fail", false);
+    world.restore(step4);
     const stop = app.onAfterStep(() => {
       throw new Error("rejected boundary");
     });

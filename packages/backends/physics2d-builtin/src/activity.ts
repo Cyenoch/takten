@@ -78,8 +78,8 @@ export class Activity {
     this.settings = world.resource(Physics2DSettings);
     this.query = world.query(With(RigidBody2D));
     this.body = world.columns(RigidBody2D);
-    this.velocity = world.columns(Velocity2D);
-    this.c = world.columns(Collider2D);
+    this.velocity = world.readColumns(Velocity2D);
+    this.c = world.readColumns(Collider2D);
     const n = world.maxEntities + 1;
     this.present = new Uint32Array(n);
     this.quiet = new Uint8Array(n);
@@ -138,6 +138,8 @@ export class Activity {
     settingsFloats[1] = settings.gravityY;
     const hash = xxHash32Words(settingsWords) || 1;
     const wakeAll = hash !== state.settings[0] || settings.sleepTime === 0;
+    // The solver writes SlotState and sleeping flags directly from here through finish().
+    this.world.markMutated();
     state.settings[0] = hash;
     this.asleep = 0;
     this.kindOfSlot.fill(0);

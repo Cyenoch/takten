@@ -47,7 +47,10 @@ export class ContactCache {
     return defineRawResource("Physics2DContacts", 8 + capacity * WORDS_PER_CONTACT * 4);
   }
 
-  constructor(world: World, def: RawResourceDef) {
+  constructor(
+    private readonly world: World,
+    def: RawResourceDef,
+  ) {
     const bytes = world.rawResource(def);
     this.bytes = bytes;
     this.capacity = (bytes.byteLength - 8) / (WORDS_PER_CONTACT * 4);
@@ -101,6 +104,7 @@ export class ContactCache {
 
   /** Sets the number of rows; the caller then writes all of them. Zeroing keeps stale rows out of the state hash. */
   reset(count: number): void {
+    this.world.markMutated();
     this.bytes.fill(0);
     this.header[0] = count;
   }

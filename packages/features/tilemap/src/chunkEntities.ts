@@ -43,7 +43,7 @@ export const CHUNK_SCHEMA = { cx: i16(0), cy: i16(0) };
 /** Returns the chunks around every `TileFocus`, in the cells of a layer. */
 export function focusReader(world: World): (layer: LiveLayer) => ChunkRange[] {
   const focuses = world.query(TileFocus, Transform2D);
-  const fChunks = world.columns(TileFocus).chunks;
+  const fChunks = world.readColumns(TileFocus).chunks;
   const pos = { x: 0, y: 0 };
   const ranges: ChunkRange[] = [];
   return (layer) => {
@@ -163,7 +163,7 @@ export function chunkSystem<P>(
   const tilemaps = app.get(Tilemaps);
   const dirty = world.resource(DirtyChunks);
   const layers = world.query(TileLayer, TileLayerState);
-  const tMap = world.columns(TileLayer).map;
+  const tMap = world.readColumns(TileLayer).map;
   const focusRanges = focusReader(world);
   const existing = new Set<number>();
   const gone = new Set<number>();

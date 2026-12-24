@@ -1,7 +1,10 @@
-import type { App } from "@takten/core";
+import type { App, BudgetUnit, BudgetUse, CapacityInspection } from "@takten/core";
+import { emptyRenderResources, type RenderResources } from "@takten/render";
 
 /** Frames kept in the per-frame profiler history (ten seconds at 60 Hz). */
 export const FRAME_HISTORY = 600;
+
+const EMPTY_STRINGS: readonly string[] = Object.freeze([]);
 
 /** One timed system or frame callback tracked by `FrameHistory`. */
 export interface TimedEntry {
@@ -38,9 +41,61 @@ export interface FrameRecord {
   readonly stale: boolean;
 }
 
+/** Detached spatial frame record assembled on request from preallocated `FrameHistory` columns. */
+export interface FrameRecord3D {
+  readonly frame: number;
+  readonly step: number;
+  readonly stepCount: number;
+  readonly epoch: number;
+  readonly cpuMs: number;
+  readonly intervalMs: number;
+  readonly gpuMs?: number;
+  readonly gpuUnavailable?: string;
+  readonly owner: string;
+  readonly frameRequests: number;
+  readonly appFrames: number;
+  readonly presents: number;
+  readonly offscreenWrites: number;
+  readonly timestampMs: number;
+  readonly requestOwners: readonly string[];
+  readonly callbackOwners: readonly string[];
+  readonly stale: boolean;
+  readonly resources: RenderResources;
+  readonly capacities: readonly BudgetUse[];
+  readonly heapBytes?: number;
+}
+
+export interface FrameProvenanceInput {
+  readonly epoch: number;
+  readonly timestampMs: number;
+  readonly cycleId?: number;
+  readonly owner: string;
+  readonly frameRequests: number;
+  readonly appFrames: number;
+  readonly presents: number;
+  readonly offscreenWrites: number;
+  readonly deviceGeneration: number;
+  readonly gpuMs?: number;
+  readonly gpuUnavailable?: string;
+  readonly requestOwners?: readonly string[];
+  readonly callbackOwners?: readonly string[];
+  readonly resources?: RenderResources;
+  readonly budgets?: CapacityInspection;
+  readonly budgetSampler?: (visit: (usage: Readonly<BudgetUse>) => void) => void;
+  readonly heapBytes?: number;
+}
+
+interface BudgetColumnMeta {
+  readonly key: string;
+  readonly owner: string;
+  readonly resource: string;
+  readonly unit: BudgetUnit;
+}
+
 /**
- * Fixed-size ring buffer of per-frame timings outside the World.
- * Pushing a frame allocates nothing; reading one frame's breakdown computes usual times on demand.
+ * Fixed-size ring buffer of per-frame timings and spatial provenance outside the World.
+ * Pushing a frame writes into preallocated columns with zero per-frame report allocations;
+ * reading one frame's breakdown (`frame3D`, `timingsAt`) assembles detached reports on demand.
  */
 export class FrameHistory {
   private app: App | undefined;
@@ -53,10 +108,37 @@ export class FrameHistory {
   private readonly intervals: Float32Array;
   private readonly cpus: Float32Array;
   private readonly staleFlags: Uint8Array;
+  private readonly epochs: Uint32Array;
+  private readonly timestamps: Float64Array;
+  private readonly cycleIds: Int32Array;
+  private readonly gpuTimes: Float32Array;
+  private readonly gpuGenerations: Uint32Array;
+  private readonly gpuReasons: (string | undefined)[];
+  private readonly owners: string[];
+  private readonly requests: Uint16Array;
+  private readonly appFrameCounts: Uint16Array;
+  private readonly presentCounts: Uint16Array;
+  private readonly offscreenCounts: Uint16Array;
+  private readonly heapSizes: Float64Array;
+  private readonly requestOwnersAtSlot: (readonly string[])[];
+  private readonly callbacksAtSlot: (readonly string[])[];
+  private readonly resourcesAtSlot: (RenderResources | undefined)[];
+  private readonly budgetMeta: (BudgetColumnMeta | undefined)[] = [];
+  private readonly budgetIndex = new Map<string, number>();
+  private readonly budgetRefCount: number[] = [];
+  private readonly freeBudgetCols: number[] = [];
+  private readonly evictScratch: number[] = [];
+  private budgetStride = 0;
+  private budgetPresent = new Uint8Array(0);
+  private budgetUsed = new Float64Array(0);
+  private budgetPeak = new Float64Array(0);
+  private budgetCap = new Float64Array(0);
+  private budgetRej = new Uint32Array(0);
   private entryMs = new Float32Array(0);
   private next = 0;
   private filled = 0;
   private count = 0;
+  private onOverwrite: ((expiredFrameId: number) => void) | undefined;
 
   constructor(readonly capacity: number = FRAME_HISTORY) {
     this.steps = new Int32Array(capacity);
@@ -64,6 +146,29 @@ export class FrameHistory {
     this.intervals = new Float32Array(capacity);
     this.cpus = new Float32Array(capacity);
     this.staleFlags = new Uint8Array(capacity);
+    this.epochs = new Uint32Array(capacity);
+    this.timestamps = new Float64Array(capacity);
+    this.cycleIds = new Int32Array(capacity);
+    this.cycleIds.fill(-1);
+    this.gpuTimes = new Float32Array(capacity);
+    this.gpuTimes.fill(Number.NaN);
+    this.gpuGenerations = new Uint32Array(capacity);
+    this.gpuReasons = Array.from({ length: capacity }, () => undefined);
+    this.owners = Array.from({ length: capacity }, () => "manual");
+    this.requests = new Uint16Array(capacity);
+    this.appFrameCounts = new Uint16Array(capacity);
+    this.presentCounts = new Uint16Array(capacity);
+    this.offscreenCounts = new Uint16Array(capacity);
+    this.heapSizes = new Float64Array(capacity);
+    this.heapSizes.fill(Number.NaN);
+    this.requestOwnersAtSlot = Array.from({ length: capacity }, () => EMPTY_STRINGS);
+    this.callbacksAtSlot = Array.from({ length: capacity }, () => EMPTY_STRINGS);
+    this.resourcesAtSlot = Array.from({ length: capacity }, () => undefined);
+  }
+
+  /** Registers an internal callback fired when the ring overwrites an expired frame ID. */
+  setOverwriteHandler(handler: ((expiredFrameId: number) => void) | undefined): void {
+    this.onOverwrite = handler;
   }
 
   /** Called once all systems and frame callbacks of `app` are registered. */
@@ -103,20 +208,85 @@ export class FrameHistory {
     return this.count;
   }
 
-  /** Records one frame with zero allocations. */
+  /** Number of currently retained distinct budget columns in this history ring. */
+  get activeBudgetColumns(): number {
+    return this.budgetIndex.size;
+  }
+
+  /** Appends a late same-cycle clock callback owner to retained frame(s) from that display cycle. */
+  appendCallbackOwnerForCycle(
+    cycleId: number,
+    timestampMs: number,
+    owner: string,
+    request?: string,
+  ): void {
+    for (let i = this.filled - 1; i >= 0; i--) {
+      const s = this.slot(i);
+      const matchesCycle =
+        cycleId >= 0
+          ? (this.cycleIds[s] as number) === cycleId
+          : (this.timestamps[s] as number) === timestampMs;
+      if (!matchesCycle) break;
+      if (request !== undefined) {
+        this.requestOwnersAtSlot[s] = [...this.requestOwnersAtSlot[s]!, request];
+        this.requests[s] = this.requestOwnersAtSlot[s]!.length;
+      }
+      const existing = this.callbacksAtSlot[s]!;
+      if (!existing.includes(owner)) {
+        this.callbacksAtSlot[s] = existing.length === 0 ? [owner] : [...existing, owner];
+      }
+    }
+  }
+
+  /** Records one frame into preallocated columns and returns its monotonic frame ID. */
   push(
     step: number,
     stepCount: number,
     intervalMs: number,
     cpuMs: number,
     systemMs: Float32Array,
-  ): void {
+    provenance?: FrameProvenanceInput,
+  ): number {
     const slot = this.next;
+    if (this.filled === this.capacity) {
+      const expiredId = this.count - this.capacity;
+      this.onOverwrite?.(expiredId);
+    }
     this.steps[slot] = step;
     this.stepCounts[slot] = stepCount;
     this.intervals[slot] = intervalMs;
     this.cpus[slot] = cpuMs;
     this.staleFlags[slot] = 0;
+    this.epochs[slot] = provenance?.epoch ?? 0;
+    this.timestamps[slot] = provenance?.timestampMs ?? 0;
+    this.cycleIds[slot] = provenance?.cycleId ?? -1;
+    this.gpuTimes[slot] = provenance?.gpuMs ?? Number.NaN;
+    this.gpuGenerations[slot] = provenance?.deviceGeneration ?? 0;
+    this.gpuReasons[slot] =
+      provenance?.gpuMs !== undefined ? undefined : provenance?.gpuUnavailable;
+    this.owners[slot] = provenance?.owner ?? "manual";
+    this.requests[slot] = provenance?.frameRequests ?? 0;
+    this.appFrameCounts[slot] = provenance?.appFrames ?? 1;
+    this.presentCounts[slot] = provenance?.presents ?? 0;
+    this.offscreenCounts[slot] = provenance?.offscreenWrites ?? 0;
+    this.heapSizes[slot] = provenance?.heapBytes ?? Number.NaN;
+    this.requestOwnersAtSlot[slot] = provenance?.requestOwners ?? EMPTY_STRINGS;
+    this.callbacksAtSlot[slot] =
+      provenance?.callbackOwners && provenance.callbackOwners.length > 0
+        ? provenance.callbackOwners
+        : EMPTY_STRINGS;
+    this.resourcesAtSlot[slot] = provenance?.resources;
+
+    if (provenance?.budgetSampler) {
+      this.captureBudgetsIntoSlot(slot, provenance.budgetSampler);
+    } else if (provenance?.budgets) {
+      const inspection = provenance.budgets;
+      this.captureBudgetsIntoSlot(slot, (visit) => inspection.forEachBudget(visit));
+    } else {
+      this.clearSlotBudgets(slot);
+      this.evictPendingBudgets();
+    }
+
     const { entryCount, sysCount, entryMs, frameIndices } = this;
     const base = slot * entryCount;
     for (let i = 0; i < sysCount; i++) {
@@ -128,9 +298,35 @@ export class FrameHistory {
         entryMs[base + sysCount + i] = frames[frameIndices[i] as number]!.lastMs;
       }
     }
+    const frameId = this.count;
     this.next = (slot + 1) % this.capacity;
     if (this.filled < this.capacity) this.filled++;
     this.count++;
+    return frameId;
+  }
+
+  /**
+   * Attaches an asynchronous GPU timing result to a retained frame matching `(frameId, deviceGeneration)`.
+   * Discards late results for expired/overwritten slots or mismatched generations.
+   */
+  attachGpuTiming(
+    frameId: number,
+    deviceGeneration: number,
+    gpuMs: number | undefined,
+    unavailable?: string,
+  ): boolean {
+    const index = this.indexOfId(frameId);
+    if (index < 0) return false;
+    const s = this.slot(index);
+    if ((this.gpuGenerations[s] as number) !== deviceGeneration) return false;
+    if (gpuMs !== undefined && Number.isFinite(gpuMs) && gpuMs >= 0) {
+      this.gpuTimes[s] = gpuMs;
+      this.gpuReasons[s] = undefined;
+    } else {
+      this.gpuTimes[s] = Number.NaN;
+      this.gpuReasons[s] = unavailable ?? "unavailable";
+    }
+    return true;
   }
 
   /** Marks recorded frames whose step was replaced after rewinding to `step`. */
@@ -152,6 +348,10 @@ export class FrameHistory {
 
   stepCountAt(index: number): number {
     return this.stepCounts[this.slot(index)] as number;
+  }
+
+  epochAt(index: number): number {
+    return this.epochs[this.slot(index)] as number;
   }
 
   intervalAt(index: number): number {
@@ -176,6 +376,114 @@ export class FrameHistory {
       cpuMs: this.cpus[s] as number,
       stale: this.staleFlags[s] !== 0,
     };
+  }
+
+  /**
+   * Assembles a detached `FrameRecord3D` on demand for the given monotonic frame ID, or the latest
+   * retained frame when omitted. Returns `undefined` when empty or expired.
+   */
+  frame3D(frame?: number): Readonly<FrameRecord3D> | undefined {
+    if (this.filled === 0) return undefined;
+    let index: number;
+    if (frame === undefined) {
+      index = this.filled - 1;
+    } else {
+      if (!Number.isInteger(frame) || frame < 0) return undefined;
+      index = this.indexOfId(frame);
+      if (index < 0) return undefined;
+    }
+    const s = this.slot(index);
+    const id = this.count - this.filled + index;
+    const rawGpu = this.gpuTimes[s] as number;
+    const gpuMs = Number.isFinite(rawGpu) ? rawGpu : undefined;
+    const gpuUnavailable = gpuMs === undefined ? this.gpuReasons[s] : undefined;
+    const rawHeap = this.heapSizes[s] as number;
+    const heapBytes = Number.isFinite(rawHeap) ? rawHeap : undefined;
+    const storedCallbacks = this.callbacksAtSlot[s]!;
+    const callbackOwners = storedCallbacks.length > 0 ? storedCallbacks.slice() : [];
+    const storedResources = this.resourcesAtSlot[s];
+    const resources: RenderResources = storedResources
+      ? {
+          deviceGeneration: storedResources.deviceGeneration,
+          targets: { ...storedResources.targets },
+          framebuffers: { ...storedResources.framebuffers },
+          materials: { ...storedResources.materials },
+          skeletons: { ...storedResources.skeletons },
+          textures: { ...storedResources.textures },
+          buffers: { ...storedResources.buffers },
+          views: storedResources.views.map((v) => ({
+            ...v,
+            view: { ...v.view },
+            reasons: v.reasons.slice(),
+          })),
+        }
+      : emptyRenderResources(this.gpuGenerations[s] as number);
+
+    const capacities: BudgetUse[] = [];
+    if (this.budgetStride > 0) {
+      const base = s * this.budgetStride;
+      for (let i = 0; i < this.budgetMeta.length; i++) {
+        if (this.budgetPresent[base + i] === 0) continue;
+        const meta = this.budgetMeta[i];
+        if (!meta) continue;
+        capacities.push({
+          owner: meta.owner,
+          resource: meta.resource,
+          used: this.budgetUsed[base + i] as number,
+          peak: this.budgetPeak[base + i] as number,
+          capacity: this.budgetCap[base + i] as number,
+          rejected: this.budgetRej[base + i] as number,
+          unit: meta.unit,
+        });
+      }
+    }
+
+    return {
+      frame: id,
+      step: this.steps[s] as number,
+      stepCount: this.stepCounts[s] as number,
+      epoch: this.epochs[s] as number,
+      cpuMs: this.cpus[s] as number,
+      intervalMs: this.intervals[s] as number,
+      ...(gpuMs !== undefined ? { gpuMs } : {}),
+      ...(gpuUnavailable !== undefined ? { gpuUnavailable } : {}),
+      owner: this.owners[s]!,
+      frameRequests: this.requests[s] as number,
+      appFrames: this.appFrameCounts[s] as number,
+      presents: this.presentCounts[s] as number,
+      offscreenWrites: this.offscreenCounts[s] as number,
+      timestampMs: this.timestamps[s] as number,
+      requestOwners: this.requestOwnersAtSlot[s]!.slice(),
+      callbackOwners,
+      stale: this.staleFlags[s] !== 0,
+      resources,
+      capacities,
+      ...(heapBytes !== undefined ? { heapBytes } : {}),
+    };
+  }
+
+  /** All retained frame IDs (oldest first) whose recorded `step` equals `step` across all epochs. */
+  frameIdsForStep(step: number): number[] {
+    const ids: number[] = [];
+    for (let i = 0; i < this.filled; i++) {
+      const s = this.slot(i);
+      if ((this.steps[s] as number) === step) {
+        ids.push(this.count - this.filled + i);
+      }
+    }
+    return ids;
+  }
+
+  /** All retained frame IDs (oldest first) recorded at the given host `timestampMs`. */
+  frameIdsAtTimestamp(timestampMs: number): number[] {
+    const ids: number[] = [];
+    for (let i = 0; i < this.filled; i++) {
+      const s = this.slot(i);
+      if ((this.timestamps[s] as number) === timestampMs) {
+        ids.push(this.count - this.filled + i);
+      }
+    }
+    return ids;
   }
 
   /** Index (`0 .. length - 1`) of a frame id, or `-1` if it was overwritten. */
@@ -243,6 +551,107 @@ export class FrameHistory {
     }
     result.sort((a, b) => b.ms - a.ms || b.usualMs - a.usualMs || a.name.localeCompare(b.name));
     return result;
+  }
+
+  private clearSlotBudgets(slot: number): void {
+    this.evictScratch.length = 0;
+    if (this.budgetStride === 0) return;
+    const base = slot * this.budgetStride;
+    for (let col = 0; col < this.budgetMeta.length; col++) {
+      if (this.budgetPresent[base + col] === 0) continue;
+      this.budgetPresent[base + col] = 0;
+      const nextRef = Math.max(0, (this.budgetRefCount[col] ?? 0) - 1);
+      this.budgetRefCount[col] = nextRef;
+      if (nextRef === 0) this.evictScratch.push(col);
+    }
+  }
+
+  private evictPendingBudgets(): void {
+    for (let i = 0; i < this.evictScratch.length; i++) {
+      const col = this.evictScratch[i]!;
+      if ((this.budgetRefCount[col] ?? 0) !== 0) continue;
+      const meta = this.budgetMeta[col];
+      if (!meta) continue;
+      this.budgetIndex.delete(meta.key);
+      this.budgetMeta[col] = undefined;
+      this.freeBudgetCols.push(col);
+    }
+    this.evictScratch.length = 0;
+  }
+
+  private captureBudgetsIntoSlot(
+    slot: number,
+    visitBudgets: (visit: (usage: Readonly<BudgetUse>) => void) => void,
+  ): void {
+    this.clearSlotBudgets(slot);
+    visitBudgets((usage) => {
+      const key = `${usage.owner}\0${usage.resource}`;
+      let col = this.budgetIndex.get(key);
+      if (col === undefined) {
+        if (this.freeBudgetCols.length > 0) {
+          col = this.freeBudgetCols.pop()!;
+          this.budgetMeta[col] = {
+            key,
+            owner: usage.owner,
+            resource: usage.resource,
+            unit: usage.unit,
+          };
+          this.budgetRefCount[col] = 0;
+        } else {
+          col = this.budgetMeta.length;
+          this.budgetMeta.push({
+            key,
+            owner: usage.owner,
+            resource: usage.resource,
+            unit: usage.unit,
+          });
+          this.budgetRefCount.push(0);
+        }
+        this.budgetIndex.set(key, col);
+        if (col >= this.budgetStride) {
+          this.growBudgetColumns(Math.max(8, this.budgetStride * 2, col + 1));
+        }
+      }
+      const at = slot * this.budgetStride + col;
+      if (this.budgetPresent[at] === 0) {
+        this.budgetPresent[at] = 1;
+        this.budgetRefCount[col] = (this.budgetRefCount[col] ?? 0) + 1;
+      }
+      this.budgetUsed[at] = usage.used;
+      this.budgetPeak[at] = usage.peak;
+      this.budgetCap[at] = usage.capacity;
+      this.budgetRej[at] = usage.rejected;
+    });
+    this.evictPendingBudgets();
+  }
+
+  private growBudgetColumns(nextStride: number): void {
+    const oldStride = this.budgetStride;
+    const cap = this.capacity;
+    const nextPresent = new Uint8Array(cap * nextStride);
+    const nextUsed = new Float64Array(cap * nextStride);
+    const nextPeak = new Float64Array(cap * nextStride);
+    const nextCap = new Float64Array(cap * nextStride);
+    const nextRej = new Uint32Array(cap * nextStride);
+    if (oldStride > 0) {
+      for (let s = 0; s < cap; s++) {
+        const src = s * oldStride;
+        const dst = s * nextStride;
+        for (let i = 0; i < oldStride; i++) {
+          nextPresent[dst + i] = this.budgetPresent[src + i] as number;
+          nextUsed[dst + i] = this.budgetUsed[src + i] as number;
+          nextPeak[dst + i] = this.budgetPeak[src + i] as number;
+          nextCap[dst + i] = this.budgetCap[src + i] as number;
+          nextRej[dst + i] = this.budgetRej[src + i] as number;
+        }
+      }
+    }
+    this.budgetPresent = nextPresent;
+    this.budgetUsed = nextUsed;
+    this.budgetPeak = nextPeak;
+    this.budgetCap = nextCap;
+    this.budgetRej = nextRej;
+    this.budgetStride = nextStride;
   }
 
   private checkIndex(index: number): void {

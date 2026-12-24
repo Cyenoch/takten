@@ -56,3 +56,63 @@ test.each([
 test("stopping the loop leaves no request, also one the limit holds back", () => {
   expect(play(60, 10, 1).waiting).toBe(0);
 });
+
+test("limited clock binds rAF callback timestamp and shared cycleId without mixing clock.now()", () => {
+  let nowMs = 1000;
+  let nextHandle = 1;
+  const pending = new Map<number, (time: number) => void>();
+  const clock = createLimitedClock({
+    now: () => nowMs,
+    request(cb) {
+      const id = nextHandle++;
+      pending.set(id, cb);
+      return id;
+    },
+    cancel: (id) => {
+      pending.delete(id);
+    },
+  });
+  const events: { kind: string; owner: string; timestampMs: number; cycleId?: number }[] = [];
+  const off = clock.onFrameEvent!((ev) => {
+    events.push({
+      kind: ev.kind,
+      owner: ev.owner,
+      timestampMs: ev.timestampMs,
+      cycleId: ev.cycleId,
+    });
+  });
+
+  let seenFrameTs: number | undefined;
+  let seenFrameCycle: number | undefined;
+  const app = buildTestApp(
+    createApp().use({
+      name: "probe",
+      build(b) {
+        b.frame("probe", (a) => () => {
+          seenFrameTs = a.frameTimestampMs;
+          seenFrameCycle = a.frameCycleId;
+        });
+      },
+    }),
+  );
+
+  const stop = startLoop(app, clock, "web.loop");
+  clock.requestFrame(() => {}, "platform.orientation");
+
+  // Simulate rAF timestamp (1016.5) differing from performance.now() (1021.25).
+  nowMs = 1021.25;
+  const due = [...pending.values()];
+  pending.clear();
+  for (const cb of due) cb(1016.5);
+
+  const callbacks = events.filter((e) => e.kind === "callback");
+  expect(callbacks).toHaveLength(2);
+  expect(callbacks[0]!.timestampMs).toBe(1016.5);
+  expect(callbacks[1]!.timestampMs).toBe(1016.5);
+  expect(callbacks[0]!.cycleId).toBe(callbacks[1]!.cycleId);
+  expect(seenFrameTs).toBe(1016.5);
+  expect(seenFrameCycle).toBe(callbacks[0]!.cycleId);
+
+  stop();
+  off();
+});

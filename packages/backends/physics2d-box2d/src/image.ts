@@ -33,7 +33,7 @@ export class Image {
   }
 
   get size(): number {
-    return this.world.rawResource(this.def.bytes).length;
+    return this.world.readRawResource(this.def.bytes).length;
   }
 
   /** After every step, before its results get into the components: it can fail. */
@@ -67,7 +67,7 @@ export class Image {
     if (!restored.yes) return;
     restored.yes = false;
     this.loadCount++;
-    const bytes = this.world.rawResource(this.def.bytes);
+    const bytes = this.world.readRawResource(this.def.bytes);
     if (bytes.length === 0) {
       native.call.reset_world();
       return;

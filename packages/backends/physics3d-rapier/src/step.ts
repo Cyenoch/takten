@@ -245,6 +245,7 @@ export function stage(world: World, n: Native, assembly: Assembly, commands: Map
 }
 
 export function publish(world: World, { results, snaps }: ReturnType<typeof stage>) {
+  if (!results.length && !snaps.length) return;
   const poses = world.columns(Transform3D);
   const velocities = world.columns(Velocity3D);
   function poseAt(id: EntityId, p: Pose3D) {

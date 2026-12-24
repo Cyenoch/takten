@@ -55,7 +55,7 @@ export class ColliderSync {
     this.active = new ActiveSlots(size);
     this.query = world.query(Read(Collider2D), With(Transform2D));
     this.surfaceQuery = world.query(With(SurfaceVelocity2D));
-    this.c = world.columns(Collider2D);
+    this.c = world.readColumns(Collider2D);
   }
 
   gather(): void {

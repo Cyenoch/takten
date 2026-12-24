@@ -37,15 +37,15 @@ export function inputPlugin(
       b.resource(actions.resource, actions.history);
       b.beforeStep("input.sample", (app) => {
         const sampler = app.get(LiveInput) as Sampler;
-        const bytes = app.world.rawResource(actions.resource);
-        return () => sampler.sample(bytes, app.stepIndex);
+        return () => sampler.sample(app.world.rawResource(actions.resource), app.stepIndex);
       });
       b.system("first", "input.history", (app) => {
-        const bytes = app.world.rawResource(actions.resource);
+        const bytes = app.world.readRawResource(actions.resource);
         const view = viewOf(bytes);
         const words = historyWords(app, actions);
         const { layout, historyLayout } = actions;
-        return () => updateHistory(layout, historyLayout, bytes, view, words, app.stepIndex);
+        return () =>
+          updateHistory(app.world, layout, historyLayout, bytes, view, words, app.stepIndex);
       });
       // Before the views, so that every other frame callback reads what the buttons did in this frame.
       b.frame(

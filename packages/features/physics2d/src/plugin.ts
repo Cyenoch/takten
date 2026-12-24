@@ -101,6 +101,10 @@ export function physics2dPlugin<E = never, R = never>({
       providePhysics2d(b, backend, table, settings);
 
       b.system("physics", "physics2d.step", (app) => {
+        app.registerBudget("physics2d", "bodies", "count", app.world.maxEntities, () => ({
+          used: app.world.componentCount(RigidBody2D),
+          capacity: app.world.maxEntities,
+        }));
         const device = app.get(Physics2D) as Physics2DDevice;
         const integrate = drives ? driveStep(app, device) : device.step.bind(device);
         const state = app.world.resource(Physics2DSettings);

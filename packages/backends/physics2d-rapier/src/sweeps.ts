@@ -26,7 +26,7 @@ export class Sweeps {
     private readonly simulated: Simulated,
     private readonly geometry: Geometry,
   ) {
-    this.isBullet = world.columns(RigidBody2D).bullet;
+    this.isBullet = world.readColumns(RigidBody2D).bullet;
     this.settings = world.resource(Physics2DSettings);
   }
 

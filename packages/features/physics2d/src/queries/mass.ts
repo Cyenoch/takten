@@ -150,8 +150,8 @@ export class BodyMass {
     this.world = world;
     this.colliders = colliders;
     this.shapes = shapes;
-    this.body = world.columns(RigidBody2D);
-    this.density = world.columns(Collider2D).density;
+    this.body = world.readColumns(RigidBody2D);
+    this.density = world.readColumns(Collider2D).density;
   }
 
   /** The dynamic body in `slot`. Sensors weigh nothing. */

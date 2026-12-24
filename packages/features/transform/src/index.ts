@@ -4,6 +4,7 @@ import { decomposeTRS, mat2d, v2, type Mat2d, type Trs, type Vec2 } from "@takte
 
 import {
   checkPlanar,
+  writeTransformField,
   ChildOf,
   CopyTransform,
   GlobalTransform2D,
@@ -203,10 +204,10 @@ export const transformPlugin: Plugin = {
           app.executionPhase !== "playing";
       });
 
-    b.system("first", "transform.savePrevious", (app) => {
-      const q = app.world.query(GlobalTransform2D, PrevGlobalTransform2D);
-      const gc = app.world.columns(GlobalTransform2D);
-      const pc = app.world.columns(PrevGlobalTransform2D);
+    b.system("first", "transform.savePrevious", ({ world }) => {
+      const q = world.query(GlobalTransform2D, PrevGlobalTransform2D);
+      const gc = world.readColumns(GlobalTransform2D);
+      const pc = world.columns(PrevGlobalTransform2D);
       const ga = gc.a;
       const gb = gc.b;
       const gcCol = gc.c;
@@ -226,12 +227,12 @@ export const transformPlugin: Plugin = {
           const slot = slots[i]!;
           // Not propagated yet: its global may still be a local matrix.
           if (pvalid[slot] === 0) continue;
-          pa[slot] = ga[slot]!;
-          pb[slot] = gb[slot]!;
-          pcCol[slot] = gcCol[slot]!;
-          pd[slot] = gd[slot]!;
-          ptx[slot] = gtx[slot]!;
-          pty[slot] = gty[slot]!;
+          writeTransformField(world, pa, slot, ga[slot]!);
+          writeTransformField(world, pb, slot, gb[slot]!);
+          writeTransformField(world, pcCol, slot, gcCol[slot]!);
+          writeTransformField(world, pd, slot, gd[slot]!);
+          writeTransformField(world, ptx, slot, gtx[slot]!);
+          writeTransformField(world, pty, slot, gty[slot]!);
         }
       };
     });
@@ -249,7 +250,7 @@ export const transformPlugin: Plugin = {
       const copy = copyTransforms(world);
       const propagate = propagateTransforms(world);
       const q = world.query(GlobalTransform2D, PrevGlobalTransform2D);
-      const gc = world.columns(GlobalTransform2D);
+      const gc = world.readColumns(GlobalTransform2D);
       const pc = world.columns(PrevGlobalTransform2D);
       const ga = gc.a;
       const gb = gc.b;
@@ -271,13 +272,13 @@ export const transformPlugin: Plugin = {
         const slots = q.slots();
         for (let i = 0, n = slots.length; i < n; i++) {
           const slot = slots[i]!;
-          pa[slot] = ga[slot]!;
-          pb[slot] = gb[slot]!;
-          pcCol[slot] = gcCol[slot]!;
-          pd[slot] = gd[slot]!;
-          ptx[slot] = gtx[slot]!;
-          pty[slot] = gty[slot]!;
-          pvalid[slot] = 1;
+          writeTransformField(world, pa, slot, ga[slot]!);
+          writeTransformField(world, pb, slot, gb[slot]!);
+          writeTransformField(world, pcCol, slot, gcCol[slot]!);
+          writeTransformField(world, pd, slot, gd[slot]!);
+          writeTransformField(world, ptx, slot, gtx[slot]!);
+          writeTransformField(world, pty, slot, gty[slot]!);
+          writeTransformField(world, pvalid, slot, 1);
         }
       };
     };
@@ -289,7 +290,7 @@ export const transformPlugin: Plugin = {
 /** Recomputes the globals of `world`, parents before children. */
 function propagateTransforms(world: World): () => void {
   const all = world.query(Transform2D, GlobalTransform2D);
-  const tc = world.columns(Transform2D);
+  const tc = world.readColumns(Transform2D);
   const gc = world.columns(GlobalTransform2D);
   const pc = world.columns(PrevGlobalTransform2D);
   const txCol = tc.x;
@@ -338,20 +339,20 @@ function propagateTransforms(world: World): () => void {
         : parentM;
       mat2d.multiply(local, effectiveParent, local);
     }
-    ga[slot] = local.a;
-    gb[slot] = local.b;
-    gcCol[slot] = local.c;
-    gd[slot] = local.d;
-    gtx[slot] = local.tx;
-    gty[slot] = local.ty;
+    writeTransformField(world, ga, slot, local.a);
+    writeTransformField(world, gb, slot, local.b);
+    writeTransformField(world, gcCol, slot, local.c);
+    writeTransformField(world, gd, slot, local.d);
+    writeTransformField(world, gtx, slot, local.tx);
+    writeTransformField(world, gty, slot, local.ty);
     if (pvalid[slot] === 0 && world.has(e, PrevGlobalTransform2D)) {
-      pa[slot] = local.a;
-      pb[slot] = local.b;
-      pcCol[slot] = local.c;
-      pd[slot] = local.d;
-      ptx[slot] = local.tx;
-      pty[slot] = local.ty;
-      pvalid[slot] = 1;
+      writeTransformField(world, pa, slot, local.a);
+      writeTransformField(world, pb, slot, local.b);
+      writeTransformField(world, pcCol, slot, local.c);
+      writeTransformField(world, pd, slot, local.d);
+      writeTransformField(world, ptx, slot, local.tx);
+      writeTransformField(world, pty, slot, local.ty);
+      writeTransformField(world, pvalid, slot, 1);
     }
   };
   return () => {

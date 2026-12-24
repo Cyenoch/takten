@@ -64,14 +64,14 @@ function createReproHarness() {
     .component(SecretConfig)
     .resource(Input)
     .beforeStep("input.sample", ({ world }) => {
-      const bytes = world.rawResource(Input);
       return ({ stepIndex }) => {
+        const bytes = world.rawResource(Input);
         bytes[0] = stepIndex & 0xff;
         bytes[1] = 1;
       };
     })
     .system("update", "move", ({ world }) => () => {
-      const dx = world.rawResource(Input)[0] ?? 0;
+      const dx = world.readRawResource(Input)[0] ?? 0;
       world.query(Mover, Transform2D).each((eid) => {
         const { speed } = world.get(eid, Mover);
         const { x } = world.get(eid, Transform2D);

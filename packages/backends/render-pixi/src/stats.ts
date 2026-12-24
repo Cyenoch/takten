@@ -1,4 +1,9 @@
-import { summarizeRenderDiagnostic, type RenderPassRecord, type RenderStats } from "@takten/render";
+import {
+  summarizeRenderDiagnostic,
+  type GpuTimingUnavailableReason,
+  type RenderPassRecord,
+  type RenderStats,
+} from "@takten/render";
 import { Texture, type TextureSource, type WebGLRenderer, type WebGPURenderer } from "pixi.js";
 
 import type { PassTimestampRange } from "./diagnostics";
@@ -38,6 +43,13 @@ function pixelBytes(
   return pixels * channels * (type === gl.FLOAT ? 4 : type === gl.HALF_FLOAT ? 2 : 1);
 }
 
+export interface TimestampReadResult {
+  readonly gpuMs?: number;
+  readonly disjoint?: boolean;
+  readonly unavailable?: GpuTimingUnavailableReason;
+  readonly passGpuMs?: ReadonlyMap<number, number>;
+}
+
 /**
  * Counts what reaches the GPU by standing in front of the functions of its API, because Pixi draws particles and
  * resolves MSAA past its own systems.
@@ -63,15 +75,35 @@ export abstract class FrameCounter {
     return this.indirect;
   }
 
+  get passCount(): number {
+    return this.passes;
+  }
+
   get vertexCount(): number {
     return this.vertices;
+  }
+
+  get supportsGpuTiming(): boolean {
+    return false;
+  }
+
+  get hasPendingTimestamps(): boolean {
+    return false;
   }
 
   currentTimestampSlot?(): number;
   beginTimestamps?(): void;
   finishTimestamps?(): void;
   disarmTimestamps?(): void;
-  readTimestamps?(passes: RenderPassRecord[], ranges: readonly PassTimestampRange[]): void;
+  pollTimestamps?(): void;
+  cancelTimestamp?(frameSeq: number): void;
+  cancelAllTimestamps?(reason?: "expired" | "interrupted"): void;
+  readTimestamps?(
+    passes: RenderPassRecord[],
+    ranges: readonly PassTimestampRange[],
+    onComplete?: (result: TimestampReadResult) => void,
+    frameSeq?: number,
+  ): void;
 
   reset(): void {
     this.draws = 0;
@@ -138,14 +170,36 @@ export abstract class FrameCounter {
   }
 }
 
+interface ExtDisjointTimerQueryWebGL2 {
+  readonly TIME_ELAPSED_EXT: number;
+  readonly GPU_DISJOINT_EXT: number;
+}
+
+const MAX_PENDING_GL_QUERIES = 600;
+const MAX_GL_ASYNC_POLLS = 60;
+
 export class GlFrameCounter extends FrameCounter {
+  private readonly gl: WebGL2RenderingContext;
   private target: WebGLFramebuffer | null = null;
   /** `undefined` until something is drawn. */
   private drawnInto: WebGLFramebuffer | null | undefined;
+  private timerExtChecked = false;
+  private timerExt: ExtDisjointTimerQueryWebGL2 | null = null;
+  private activeQuery: WebGLQuery | null = null;
+  private endedQuery: WebGLQuery | null = null;
+  private stopped = false;
+  private pollTimer: ReturnType<typeof setTimeout> | undefined;
+  private pendingQueries: {
+    readonly frameSeq: number;
+    readonly query: WebGLQuery;
+    readonly onComplete: (result: TimestampReadResult) => void;
+    polls: number;
+  }[] = [];
 
   constructor(renderer: WebGLRenderer) {
     super(renderer);
     const { gl } = renderer;
+    this.gl = gl;
     this.before(gl, "drawArrays", (_mode, _first, count) => this.drew(count));
     this.before(gl, "drawElements", (_mode, count) => this.drew(count));
     this.before(gl, "drawArraysInstanced", (_mode, _first, count, n) => this.drew(count * n));
@@ -179,6 +233,157 @@ export class GlFrameCounter extends FrameCounter {
   override reset(): void {
     super.reset();
     this.drawnInto = undefined;
+  }
+
+  override get supportsGpuTiming(): boolean {
+    return this.resolveTimerExt() !== null;
+  }
+
+  override get hasPendingTimestamps(): boolean {
+    return this.activeQuery !== null || this.endedQuery !== null || this.pendingQueries.length > 0;
+  }
+
+  private resolveTimerExt(): ExtDisjointTimerQueryWebGL2 | null {
+    if (!this.timerExtChecked) {
+      this.timerExtChecked = true;
+      try {
+        this.timerExt =
+          (this.gl.getExtension(
+            "EXT_disjoint_timer_query_webgl2",
+          ) as ExtDisjointTimerQueryWebGL2 | null) ?? null;
+      } catch {
+        this.timerExt = null;
+      }
+    }
+    return this.timerExt;
+  }
+
+  override beginTimestamps(): void {
+    const ext = this.resolveTimerExt();
+    if (!ext || typeof this.gl.createQuery !== "function") return;
+    const query = this.gl.createQuery();
+    if (!query) return;
+    this.gl.beginQuery(ext.TIME_ELAPSED_EXT, query);
+    this.activeQuery = query;
+  }
+
+  override finishTimestamps(): void {
+    if (!this.activeQuery || !this.timerExt) return;
+    this.gl.endQuery(this.timerExt.TIME_ELAPSED_EXT);
+    this.endedQuery = this.activeQuery;
+    this.activeQuery = null;
+  }
+
+  override disarmTimestamps(): void {
+    this.finishTimestamps();
+    if (this.endedQuery) {
+      this.gl.deleteQuery(this.endedQuery);
+      this.endedQuery = null;
+    }
+  }
+
+  override readTimestamps(
+    _passes: RenderPassRecord[],
+    _ranges: readonly PassTimestampRange[],
+    onComplete?: (result: TimestampReadResult) => void,
+    frameSeq = -1,
+  ): void {
+    const query = this.endedQuery;
+    this.endedQuery = null;
+    if (!query) {
+      onComplete?.({ unavailable: "unsupported" });
+      return;
+    }
+    if (!onComplete) {
+      this.gl.deleteQuery(query);
+      return;
+    }
+    while (this.pendingQueries.length >= MAX_PENDING_GL_QUERIES) {
+      const oldest = this.pendingQueries.shift()!;
+      this.gl.deleteQuery(oldest.query);
+      oldest.onComplete({ unavailable: "expired" });
+    }
+    this.pendingQueries.push({ frameSeq, query, onComplete, polls: 0 });
+    this.pollPendingQueries();
+    if (this.pendingQueries.length > 0) this.scheduleAsyncPoll();
+  }
+
+  override pollTimestamps(): void {
+    this.pollPendingQueries();
+  }
+
+  override cancelTimestamp(frameSeq: number): void {
+    for (let i = this.pendingQueries.length - 1; i >= 0; i--) {
+      const entry = this.pendingQueries[i]!;
+      if (entry.frameSeq !== frameSeq) continue;
+      this.pendingQueries.splice(i, 1);
+      this.gl.deleteQuery(entry.query);
+    }
+    if (this.pendingQueries.length === 0) this.clearAsyncPoll();
+  }
+
+  override cancelAllTimestamps(reason: "expired" | "interrupted" = "interrupted"): void {
+    this.clearAsyncPoll();
+    this.disarmTimestamps();
+    const pending = this.pendingQueries.splice(0, this.pendingQueries.length);
+    for (let i = 0; i < pending.length; i++) {
+      const entry = pending[i]!;
+      this.gl.deleteQuery(entry.query);
+      entry.onComplete({ unavailable: reason });
+    }
+  }
+
+  private scheduleAsyncPoll(): void {
+    if (this.stopped || this.pollTimer !== undefined || this.pendingQueries.length === 0) return;
+    if (typeof setTimeout !== "function") return;
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = undefined;
+      if (this.stopped) return;
+      this.pollPendingQueries(true);
+      if (this.pendingQueries.length > 0) this.scheduleAsyncPoll();
+    }, 4);
+  }
+
+  private clearAsyncPoll(): void {
+    if (this.pollTimer !== undefined && typeof clearTimeout === "function") {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+  }
+
+  private pollPendingQueries(fromTimer = false): void {
+    const ext = this.timerExt;
+    if (!ext || this.pendingQueries.length === 0) {
+      this.clearAsyncPoll();
+      return;
+    }
+    for (let i = 0; i < this.pendingQueries.length;) {
+      const entry = this.pendingQueries[i]!;
+      const available = this.gl.getQueryParameter(entry.query, this.gl.QUERY_RESULT_AVAILABLE);
+      if (!available) {
+        if (fromTimer && ++entry.polls >= MAX_GL_ASYNC_POLLS) {
+          this.pendingQueries.splice(i, 1);
+          this.gl.deleteQuery(entry.query);
+          entry.onComplete({ unavailable: "expired" });
+          continue;
+        }
+        i++;
+        continue;
+      }
+      const disjoint = Boolean(this.gl.getParameter(ext.GPU_DISJOINT_EXT));
+      const elapsedNs = Number(this.gl.getQueryParameter(entry.query, this.gl.QUERY_RESULT));
+      this.gl.deleteQuery(entry.query);
+      this.pendingQueries.splice(i, 1);
+      if (disjoint) entry.onComplete({ disjoint: true });
+      else entry.onComplete({ gpuMs: elapsedNs / 1_000_000 });
+    }
+    if (this.pendingQueries.length === 0) this.clearAsyncPoll();
+  }
+
+  override stop(): void {
+    this.stopped = true;
+    this.cancelAllTimestamps("interrupted");
+    super.stop();
   }
 
   private drew(vertices: number): void {

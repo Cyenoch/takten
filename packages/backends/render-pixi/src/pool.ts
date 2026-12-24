@@ -1,5 +1,7 @@
-import type { CompiledRenderGraph } from "@takten/render";
-import { RenderTexture, type TEXTURE_FORMATS } from "pixi.js";
+import type { CompiledRenderGraph, PhysicalResourceLedger } from "@takten/render";
+import { RenderTexture, type TEXTURE_FORMATS, type TextureSource } from "pixi.js";
+
+import { bytesPerPixel } from "./stats";
 
 export interface TargetSpec {
   readonly width: number;
@@ -37,7 +39,81 @@ export class TargetPool {
   private readonly slotOwners: (string | undefined)[] = [];
   private readonly specCounts = new Map<string, number>();
   private readonly resolvedScratch: (RenderTexture | undefined)[] = [];
+  private readonly sourceIds = new WeakMap<
+    TextureSource,
+    { readonly id: number; readonly generation: number }
+  >();
+  private readonly outputs = new Set<TextureSource>();
   private frame = 0;
+
+  constructor(private readonly ledger?: PhysicalResourceLedger) {}
+
+  physicalIdOf(source: TextureSource | undefined): number | undefined {
+    if (!source) return undefined;
+    const rec = this.sourceIds.get(source);
+    if (!rec) return undefined;
+    if (this.ledger && rec.generation !== this.ledger.deviceGeneration) return undefined;
+    return rec.id;
+  }
+
+  /** Invalidates generation-bound physical IDs after device loss so recovered draws register fresh IDs. */
+  onDeviceGenerationChanged(): void {
+    for (const { texture } of this.entries.values()) {
+      this.sourceIds.delete(texture.source);
+    }
+    for (let i = 0; i < this.transient.length; i++) {
+      this.sourceIds.delete(this.transient[i]!.texture.source);
+    }
+  }
+
+  /** Include idle pool entries when a trace starts after warmup. */
+  backfill(): void {
+    for (const [key, entry] of this.entries)
+      this.ensureTracked(entry.texture.source, "compositor.pool:" + key);
+    for (const entry of this.transient)
+      this.ensureTracked(entry.texture.source, "compositor.transient");
+  }
+
+  trackOutput(source: TextureSource, handle: number): void {
+    if (!this.ledger?.tracking) return;
+    if (!this.outputs.has(source)) {
+      this.outputs.add(source);
+      source.on("resize", this.releaseOutput, this).on("unload", this.releaseOutput, this);
+    }
+    this.ensureTracked(source, "camera.output:" + handle);
+  }
+
+  private releaseOutput(source: TextureSource): void {
+    this.outputs.delete(source);
+    source.off("resize", this.releaseOutput, this).off("unload", this.releaseOutput, this);
+    this.trackDestroyed(source);
+  }
+
+  private ensureTracked(source: TextureSource, owner: string): void {
+    if (!this.ledger?.tracking) return;
+    const currentGen = this.ledger.deviceGeneration;
+    const existing = this.sourceIds.get(source);
+    if (existing && existing.generation === currentGen) return;
+    const bytes = source.pixelWidth * source.pixelHeight * bytesPerPixel(source.format);
+    const id = this.ledger.create({
+      resourceClass: "target",
+      owner,
+      bytes,
+      deviceGeneration: currentGen,
+    });
+    this.sourceIds.set(source, { id, generation: currentGen });
+  }
+
+  private trackDestroyed(source: TextureSource): void {
+    if (!this.ledger) return;
+    const rec = this.sourceIds.get(source);
+    if (rec !== undefined) {
+      this.sourceIds.delete(source);
+      if (rec.generation === this.ledger.deviceGeneration) {
+        this.ledger.release(rec.id);
+      }
+    }
+  }
 
   get(use: string, spec: TargetSpec): RenderTexture {
     const {
@@ -62,6 +138,7 @@ export class TargetPool {
       entry = { texture, usedAt: 0 };
       this.entries.set(key, entry);
     }
+    if (this.ledger?.tracking) this.ensureTracked(entry.texture.source, `compositor.pool:${use}`);
     entry.usedAt = this.frame;
     return entry.texture;
   }
@@ -132,6 +209,8 @@ export class TargetPool {
         entry = { texture, usedAt: 0 };
         this.entries.set(key, entry);
       }
+      if (this.ledger?.tracking)
+        this.ensureTracked(entry.texture.source, `compositor.graph:${tex.debugName}`);
       entry.usedAt = this.frame;
       out[tex.handle] = entry.texture;
     }
@@ -159,6 +238,7 @@ export class TargetPool {
       ) {
         entry.inUse = true;
         entry.usedAt = this.frame;
+        this.ensureTracked(entry.texture.source, "compositor.transient");
         return entry.texture;
       }
     }
@@ -170,6 +250,7 @@ export class TargetPool {
       scaleMode,
       antialias,
     });
+    this.ensureTracked(texture.source, "compositor.transient");
     this.transient.push({
       texture,
       width,
@@ -217,21 +298,28 @@ export class TargetPool {
     this.frame++;
     for (const [key, { texture, usedAt }] of this.entries) {
       if (this.frame - usedAt <= KEEP) continue;
+      this.trackDestroyed(texture.source);
       texture.destroy(true);
       this.entries.delete(key);
     }
     for (let i = this.transient.length - 1; i >= 0; i--) {
       const entry = this.transient[i]!;
       if (entry.inUse || this.frame - entry.usedAt <= KEEP) continue;
+      this.trackDestroyed(entry.texture.source);
       entry.texture.destroy(true);
       this.transient.splice(i, 1);
     }
   }
 
   dispose(): void {
-    for (const { texture } of this.entries.values()) texture.destroy(true);
+    for (const source of this.outputs) this.releaseOutput(source);
+    for (const { texture } of this.entries.values()) {
+      this.trackDestroyed(texture.source);
+      texture.destroy(true);
+    }
     this.entries.clear();
     for (let i = 0; i < this.transient.length; i++) {
+      this.trackDestroyed(this.transient[i]!.texture.source);
       this.transient[i]!.texture.destroy(true);
     }
     this.transient.length = 0;

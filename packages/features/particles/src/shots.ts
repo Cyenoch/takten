@@ -453,7 +453,11 @@ export function createShots(app: App, shared: Presentation) {
     // Ordinary impacts can use a partial burst. Lower priorities need room for the whole effect.
     const cost =
       priority === "impact" ? 1 : Math.min(definition.max, mostAlive(definition, amount));
-    if (amount === 0 || budget.remaining(priority) < cost) return;
+    if (amount === 0) return;
+    if (budget.remaining(priority) < cost) {
+      budget.rejectParticles(cost);
+      return;
+    }
     start(d, d.late);
   };
 

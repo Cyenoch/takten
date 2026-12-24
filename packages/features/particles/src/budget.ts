@@ -22,9 +22,10 @@ export const DEFAULT_BUDGETS: ParticleBudgets = { low: 600, medium: 1200, high: 
 export class ParticleBudget {
   private alive = 0;
   private limit: number;
-
   private trailLimit = effectLimits.high.trailPoints as number;
   trailPoints = 0;
+  private rejectedParticles = 0;
+  private rejectedTrails = 0;
   private programBytes = 0;
   private workPerTick = 0;
 
@@ -61,8 +62,36 @@ export class ParticleBudget {
     this.alive = alive;
   }
 
+  get usedParticles(): number {
+    return this.alive;
+  }
+
+  get particleCapacity(): number {
+    return this.limit;
+  }
+
+  get particleRejections(): number {
+    return this.rejectedParticles;
+  }
+
+  get trailCapacity(): number {
+    return this.trailLimit;
+  }
+
+  get trailRejections(): number {
+    return this.rejectedTrails;
+  }
+
+  /** Records particles shed before emission (e.g. a lower-priority burst refused by admission). */
+  rejectParticles(count: number): void {
+    if (count > 0) this.rejectedParticles += count;
+  }
+
   takeTrail(priority: ParticlePriority, points: number) {
-    if (this.trailPoints + points > this.trailLimit * CEILING[priority]) return false;
+    if (this.trailPoints + points > this.trailLimit * CEILING[priority]) {
+      this.rejectedTrails += points;
+      return false;
+    }
     this.trailPoints += points;
     return true;
   }
@@ -73,6 +102,8 @@ export class ParticleBudget {
 
   reserve(priority: ParticlePriority, requested: number): number {
     const admitted = Math.min(requested, this.remaining(priority));
+    const dropped = requested - admitted;
+    if (dropped > 0) this.rejectedParticles += dropped;
     this.alive += admitted;
     return admitted;
   }

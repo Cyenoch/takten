@@ -51,7 +51,7 @@ export function createReporter(options: ReporterOptions): Reporter {
         return () => {
           let at = 0;
           for (const def of activeInputs) {
-            scratch.set(world.rawResource(def), at);
+            scratch.set(world.readRawResource(def), at);
             at += def.byteLength;
           }
           running = scratch;

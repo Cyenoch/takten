@@ -94,7 +94,10 @@ export class ResourceRegistry {
       } else if (def.kind === "resizableRaw") {
         const lengthOffset = layout.reserve(4, 4);
         this.lengthOffsets.set(def.id, lengthOffset);
-        this.rawRanges.set(def.id, layout.table(lengthOffset, def.maxByteLength, true).column(1));
+        this.rawRanges.set(
+          def.id,
+          layout.table(lengthOffset, def.maxByteLength, true, `resource:${def.name}`).column(1),
+        );
         signature += `|resizable:${JSON.stringify(def.name)}:${def.maxByteLength}`;
       }
     }
@@ -111,6 +114,7 @@ export class ResourceRegistry {
           this.binaryRanges.get(def.id) ?? [],
           1,
           () => 1,
+          def,
         );
         table.initAt(0);
         this.binaryCursors.set(def.id, createCursor(table).view);
@@ -176,6 +180,16 @@ export class ResourceRegistry {
       throw new EcsError(
         "CAPACITY_EXCEEDED",
         `RawResource "${def.name}" can have 0 to ${room.length} bytes, not ${byteLength}`,
+        {
+          capacity: {
+            kind: "resource",
+            name: def.name,
+            required: byteLength,
+            available: room.length,
+            capacity: room.length,
+            unit: "bytes",
+          },
+        },
       );
     }
     const before = length[0] as number;

@@ -45,8 +45,8 @@ function liveInputPlugin(
     name: "test-input",
     build(b) {
       b.beforeStep("input.sample", ({ world }) => {
-        const bytes = world.rawResource(inputDef);
         return (app) => {
+          const bytes = world.rawResource(inputDef);
           const [dx, dy] = pattern(app.stepIndex);
           bytes[0] = dx & 0xff;
           bytes[1] = dy & 0xff;
@@ -108,7 +108,7 @@ function createHarness(options: BuildHarnessOptions = {}): {
   }
   builder.system("update", "move", (app) => {
     const query = app.world.query(Position);
-    const bytes = app.world.rawResource(inputDef);
+    const bytes = app.world.readRawResource(inputDef);
     const tableSpeed = app.get(Tables).get(TuningTable, "walker").speed;
     return () => {
       onStep?.(app.stepIndex);

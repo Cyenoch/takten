@@ -110,7 +110,7 @@ export function submit(
   const fields = [value.x, value.y, value.z, point?.x ?? qx, point?.y ?? qy, point?.z ?? qz, qw];
   if (fields.some((x) => !Number.isFinite(Math.fround(x))))
     throw new Error(`[physics3d] ${id} non-finite ${Action[action]} request`);
-  const offset = world.rawResource(requests).length;
+  const offset = world.readRawResource(requests).length;
   const bytes = world.resizeRawResource(requests, offset + stride);
   const view = new DataView(bytes.buffer, bytes.byteOffset + offset, stride);
   view.setUint32(0, id, true);
@@ -120,7 +120,7 @@ export function submit(
 
 /** Prediction depends only on this motor's net one-shot displacement. */
 export function hasDisplacement(world: World, id: EntityId) {
-  const bytes = world.rawResource(requests);
+  const bytes = world.readRawResource(requests);
   if (!bytes.length) return false;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
   let x = 0,
@@ -137,7 +137,7 @@ export function hasDisplacement(world: World, id: EntityId) {
 }
 
 export function inputs(world: World, motorsEnabled: boolean) {
-  const bytes = world.rawResource(requests);
+  const bytes = world.readRawResource(requests);
   const result = new Map<EntityId, Input>();
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
   for (let offset = 0; offset < bytes.length; offset += stride) {
