@@ -21,6 +21,7 @@ import {
   readShapeCast,
 } from "./queryGeometry";
 import {
+  CharacterScratch,
   clearHit,
   createQueryWorkCounters,
   DEFAULT_QUERY_SCRATCH_CAPACITY,
@@ -58,6 +59,7 @@ export function matrix(pose: Vec3 & Quaternion) {
 }
 
 export class Queries implements PhysicsQueries3D {
+  readonly character: CharacterScratch;
   private readonly scratch: QueryScratch;
   private readonly tmpPoint: Vec3 = { x: 0, y: 0, z: 0 };
   private readonly tmpNormal: Vec3 = { x: 0, y: 0, z: 0 };
@@ -68,6 +70,7 @@ export class Queries implements PhysicsQueries3D {
     private readonly work: QueryWorkCounters = createQueryWorkCounters(),
     scratchCapacity = DEFAULT_QUERY_SCRATCH_CAPACITY,
   ) {
+    this.character = new CharacterScratch(native);
     this.scratch = new QueryScratch(native, source, work, scratchCapacity);
   }
 

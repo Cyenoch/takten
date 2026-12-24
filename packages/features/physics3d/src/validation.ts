@@ -9,6 +9,7 @@ import type {
   Velocity3D,
 } from "./components";
 import type { CharacterMotor3D } from "./motor";
+import type { MotorState3D } from "./contract";
 import type { GeometryCatalog3D } from "./geometry";
 
 type Body = ReadonlyCursor<typeof RigidBody3D.schema>;
@@ -228,6 +229,51 @@ export function validateCharacterMotor3D(
   ] as const)
     range("CharacterMotor3D", key, motor[key], at);
   finite("CharacterMotor3D", "heading", motor.heading, at);
+}
+
+export function validateMotorIntent3D(at: Location, x: number, z: number, acceleration: number) {
+  finite("CharacterMotor3D", "desiredX", x, at);
+  finite("CharacterMotor3D", "desiredZ", z, at);
+  range("CharacterMotor3D", "acceleration", acceleration, at);
+}
+
+const unsupportedSettings = [
+  "frozen",
+  "jumpSpeed",
+  "releaseSpeed",
+  "bufferSteps",
+  "graceSteps",
+  "buffered",
+  "grace",
+  "jumpHeld",
+  "verticalLaunch",
+  "replacePlanar",
+] as const;
+
+export function staticMotorDependency3D(
+  motor: ReadonlyCursor<typeof CharacterMotor3D.schema>,
+  step: number,
+) {
+  for (const field of unsupportedSettings) if (motor[field]) return field;
+  if (motor.rootStep && motor.rootStep >= step) return "rootStep";
+  return undefined;
+}
+
+export function validateMotorState3D(at: Location, state: MotorState3D, revision: number) {
+  const name = "MotorState3D";
+  if (state?.geometryRevision !== revision)
+    throw new Physics3DValidationError(name, "geometryRevision", "incompatible checkpoint", at);
+  finite(name, "center.x", state.center?.x, at);
+  finite(name, "center.y", state.center?.y, at);
+  finite(name, "center.z", state.center?.z, at);
+  finite(name, "velocity.x", state.velocity?.x, at);
+  finite(name, "velocity.y", state.velocity?.y, at);
+  finite(name, "velocity.z", state.velocity?.z, at);
+  if (typeof state.grounded !== "boolean")
+    throw new Physics3DValidationError(name, "grounded", "expected a boolean", at);
+  const expected = state.grounded ? "supported" : state.velocity.y > 0 ? "rising" : "falling";
+  if (state.phase !== "placement" && state.phase !== expected)
+    throw new Physics3DValidationError(name, "phase", "inconsistent with ground or velocity", at);
 }
 
 export function validateCharacterController3D(

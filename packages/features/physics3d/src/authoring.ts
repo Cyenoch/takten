@@ -178,6 +178,10 @@ export function physics3dAuthoring(geometry: GeometryCatalog3D = geometryCatalog
             intentStep: { title: { "zh-CN": "输入生效步号", en: "Input step" } },
             desiredX: { unit: "m/s", title: { "zh-CN": "目标速度 X", en: "Target velocity X" } },
             desiredZ: { unit: "m/s", title: { "zh-CN": "目标速度 Z", en: "Target velocity Z" } },
+            intentAcceleration: {
+              unit: "m/s²",
+              title: { "zh-CN": "本步加速度", en: "Input acceleration" },
+            },
             facing: { angle: true, title: { "zh-CN": "目标朝向角", en: "Target heading" } },
             jumpHeld: { title: { "zh-CN": "按住跳跃键", en: "Jump held" } },
             buffered: { title: { "zh-CN": "跳跃缓冲剩余步数", en: "Jump buffer steps left" } },

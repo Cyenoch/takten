@@ -1,12 +1,7 @@
 import type { RawKinematicCharacterController } from "@dimforge/rapier3d-deterministic/rapier_wasm3d";
 import { NULL_ENTITY, type EntityId, type ReadonlyCursor } from "@takten/ecs";
 import { affine3D, detCos, type Quaternion, type Vec3 } from "@takten/math";
-import {
-  createHitBuffer3D,
-  type CharacterController3D,
-  type CharacterMotion3D,
-  type QueryFilter3D,
-} from "@takten/physics3d";
+import type { CharacterController3D, CharacterMotion3D, QueryFilter3D } from "@takten/physics3d";
 
 import type { Native } from "./native";
 import { matrix, type Queries, vector } from "./queries";
@@ -21,9 +16,9 @@ export interface CharacterInput {
   readonly displacement: Vec3;
   readonly jump: boolean;
   /** Omit during placement, including a replacement capsule. */
-  readonly previous?: CharacterMotion3D;
+  readonly previous?: Pick<CharacterMotion3D, "grounded">;
   /** Pass only for a surviving, continuously attached kinematic support with a regular target. */
-  readonly platformTarget?: Vec3 & Quaternion;
+  readonly platform?: { readonly motion: CharacterMotion3D; readonly target: Vec3 & Quaternion };
 }
 
 export interface CharacterPush {
@@ -51,17 +46,6 @@ const airborne = {
 };
 const excludeSensors = 0b1000; // Rapier QueryFilterFlags.EXCLUDE_SENSORS
 
-const scratchHit = createHitBuffer3D();
-const scratchShape = { shape: "capsule" as const, radius: 0, halfHeight: 0 };
-const scratchPose = { x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 };
-const scratchDir = { x: 0, y: 0, z: 0 };
-const scratchFilterSingle = { layers: 0xffff, mask: 0xffff, exclude: NULL_ENTITY as EntityId };
-const scratchExcludePair: [EntityId, EntityId] = [NULL_ENTITY, NULL_ENTITY];
-const scratchFilterPair = { layers: 0xffff, mask: 0xffff, exclude: scratchExcludePair };
-
-let deckHandles = new Float64Array(16);
-let deckCount = 0;
-
 function plus(a: Vec3, b: Vec3): Vec3 {
   return { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z };
 }
@@ -78,9 +62,8 @@ function dot(a: Vec3, b: Vec3) {
   return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
-const basePose = { x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 };
-
-function fillCapsule(native: Native, input: CharacterInput) {
+function fillCapsule(native: Native, queries: Queries, input: CharacterInput) {
+  const { scratchFilterSingle, scratchShape, scratchPose, basePose } = queries.character;
   const handle = native.colliderHandles.get(input.collider)!;
   const { colliders, scratch } = native;
   const groups = colliders.coCollisionGroups(handle);
@@ -111,6 +94,8 @@ function groundBelow(
   offsetZ: number,
   reach: number,
 ) {
+  const { scratchFilterSingle, scratchShape, scratchPose, scratchHit, basePose } =
+    queries.character;
   scratchPose.x = basePose.x + offsetX;
   scratchPose.y = basePose.y + offsetY;
   scratchPose.z = basePose.z + offsetZ;
@@ -137,9 +122,11 @@ function groundBelow(
 // Treat level box tops at the feet as support in the downward cast, so they
 // cannot also block tangential locomotion. Dynamic contacts still need witnesses.
 function collectLevelDecks(native: Native, queries: Queries, input: CharacterInput, delta: Vec3) {
-  deckCount = 0;
+  const scratch = queries.character;
+  const { scratchFilterSingle, scratchShape, scratchPose, scratchDir, basePose } = scratch;
+  scratch.deckCount = 0;
   const length = Math.sqrt(delta.x * delta.x + delta.z * delta.z);
-  if (!input.previous?.grounded || input.jump || !length) return 0;
+  if (!input.previous?.grounded || input.jump || !length) return;
   const axisY = 1 - 2 * (basePose.qx * basePose.qx + basePose.qz * basePose.qz);
   const sole = basePose.y - scratchShape.halfHeight * Math.abs(axisY) - scratchShape.radius;
   scratchPose.x = basePose.x;
@@ -166,35 +153,27 @@ function collectLevelDecks(native: Native, queries: Queries, input: CharacterInp
       if (native.scratch[0] !== 0 || native.scratch[2] !== 0) return;
       native.colliders.coTranslation(handle, native.scratch);
       if (Math.abs(sole - native.scratch[1]! - height - skin) <= groundTolerance) {
-        if (deckCount === deckHandles.length) {
-          const grown = new Float64Array(deckHandles.length * 2);
-          grown.set(deckHandles);
-          deckHandles = grown;
+        if (scratch.deckCount === scratch.deckHandles.length) {
+          const grown = new Float64Array(scratch.deckHandles.length * 2);
+          grown.set(scratch.deckHandles);
+          scratch.deckHandles = grown;
         }
-        deckHandles[deckCount++] = handle;
+        scratch.deckHandles[scratch.deckCount++] = handle;
       }
     },
     false,
   );
-  return deckCount > 1 ? deckCount : 0;
+  if (scratch.deckCount === 1) scratch.deckCount = 0;
 }
 
-function requestedCarry(native: Native, { previous, platformTarget, jump }: CharacterInput) {
-  if (
-    jump ||
-    !previous?.grounded ||
-    !platformTarget ||
-    native.owners.get(previous.support) !== previous.supportBody
-  )
-    return stationary;
+function requestedCarry(native: Native, { platform, jump }: CharacterInput) {
+  if (jump || !platform) return stationary;
+  const { motion: previous, target } = platform;
+  if (native.owners.get(previous.support) !== previous.supportBody) return stationary;
   const handle = native.bodyHandles.get(previous.supportBody)!;
   const old = native.pose(handle);
   const from = affine3D.transformPoint({ ...stationary }, matrix(old), previous.supportPoint);
-  const to = affine3D.transformPoint(
-    { ...stationary },
-    matrix(platformTarget),
-    previous.supportPoint,
-  );
+  const to = affine3D.transformPoint({ ...stationary }, matrix(target), previous.supportPoint);
   return minus(to, from);
 }
 
@@ -207,6 +186,15 @@ function clipCarry(
 ) {
   const length = Math.sqrt(dot(requested, requested));
   if (!length) return stationary;
+  const {
+    scratchFilterSingle,
+    scratchFilterPair,
+    scratchExcludePair,
+    scratchShape,
+    scratchPose,
+    scratchHit,
+    basePose,
+  } = queries.character;
   scratchPose.x = basePose.x + relative.x;
   scratchPose.y = basePose.y + relative.y;
   scratchPose.z = basePose.z + relative.z;
@@ -215,7 +203,7 @@ function clipCarry(
   scratchPose.qz = basePose.qz;
   scratchPose.qw = basePose.qw;
   scratchExcludePair[0] = input.entity;
-  scratchExcludePair[1] = input.previous!.support;
+  scratchExcludePair[1] = input.platform!.motion.support;
   scratchFilterPair.layers = scratchFilterSingle.layers;
   scratchFilterPair.mask = scratchFilterSingle.mask;
   const blocked = queries.sweepFirstInternal(
@@ -286,17 +274,6 @@ function collectPushes(
   return Array.from(pushes.values(), (entry) => entry.push).sort((a, b) => a.body - b.body);
 }
 
-let activeNative: Native | undefined;
-let activeEntity = NULL_ENTITY;
-let activeDeckCount = 0;
-
-function movementFilter(other: number): boolean {
-  for (let i = 0; i < activeDeckCount; i++) {
-    if (deckHandles[i] === other) return false;
-  }
-  return activeNative!.owners.get(activeNative!.colliderIds.get(other)!) !== activeEntity;
-}
-
 /** Stage motion against the previous commit, without writing either the solver or the Arena. */
 export function planCharacter(
   native: Native,
@@ -330,8 +307,8 @@ export function planCharacter(
   ) {
     throw new Error(`[physics3d] ${entity} character displacement exceeds float32`);
   }
-  fillCapsule(native, input);
-  const decks = collectLevelDecks(native, queries, input, delta);
+  fillCapsule(native, queries, input);
+  collectLevelDecks(native, queries, input, delta);
   const desired = native.vecScratch;
   desired.x = delta.x;
   desired.y = delta.y;
@@ -346,9 +323,6 @@ export function planCharacter(
   else controller.disableAutostep();
   if (settings.snap > 0 && !input.jump) controller.enableSnapToGround(settings.snap);
   else controller.disableSnapToGround();
-  activeNative = native;
-  activeEntity = entity;
-  activeDeckCount = decks;
   // Zero isolates relative movement from the previous platform velocity. Pushes use the real dt below.
   controller.computeColliderMovement(
     0,
@@ -362,10 +336,8 @@ export function planCharacter(
     undefined,
     excludeSensors,
     native.colliders.coCollisionGroups(handle),
-    movementFilter,
+    queries.character.movementFilter,
   );
-  activeNative = undefined;
-  activeDeckCount = 0;
   controller.computedMovement(native.scratch);
   const relative = vector(native.scratch);
   const normals: Vec3[] = [];
@@ -421,7 +393,7 @@ export function finishCharacter(
   plan: CharacterPlan,
 ): CharacterMotion3D {
   const { motion } = plan;
-  fillCapsule(native, input);
+  fillCapsule(native, queries, input);
   const hit = groundBelow(queries, input, 0, 0, 0, groundTolerance);
   if (!hit) return motion;
   const bodyHandle = native.bodyHandles.get(hit.body)!;

@@ -12,6 +12,7 @@ import type {
   QueryShape3D,
 } from "@takten/physics3d";
 
+import { createHitBuffer3D } from "@takten/physics3d";
 import { Native } from "./native";
 
 export interface QueryWorkCounters {
@@ -492,4 +493,31 @@ export function passesColliderFilter(
   const groups = colliders.coCollisionGroups(handle);
   if (!((groups >>> 16) & layers) || !(groups & mask)) return -1;
   return sensor ? 1 : 0;
+}
+
+/** Per-scene capsule probes and controller callback. */
+export class CharacterScratch {
+  readonly scratchHit = createHitBuffer3D();
+  readonly scratchShape = { shape: "capsule" as const, radius: 0, halfHeight: 0 };
+  readonly scratchPose = { x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 };
+  readonly scratchDir = { x: 0, y: 0, z: 0 };
+  readonly scratchFilterSingle = { layers: 0xffff, mask: 0xffff, exclude: NULL_ENTITY as EntityId };
+  readonly scratchExcludePair: [EntityId, EntityId] = [NULL_ENTITY, NULL_ENTITY];
+  readonly scratchFilterPair = { layers: 0xffff, mask: 0xffff, exclude: this.scratchExcludePair };
+
+  deckHandles = new Float64Array(16);
+  deckCount = 0;
+
+  readonly basePose = { x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 };
+
+  constructor(private readonly native: Native) {}
+  readonly movementFilter = (other: number): boolean => {
+    for (let i = 0; i < this.deckCount; i++) {
+      if (this.deckHandles[i] === other) return false;
+    }
+    return (
+      this.native.owners.get(this.native.colliderIds.get(other)!) !==
+      this.scratchFilterSingle.exclude
+    );
+  };
 }

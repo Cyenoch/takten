@@ -138,14 +138,29 @@ export class Native {
   vector(v: Vec3) {
     return new this.raw.RawVector(v.x, v.y, v.z);
   }
-  pose(handle: number): Pose3D {
-    const v = this.scratch;
+  pose(handle: number, v: Float32Array = this.scratch): Pose3D {
     this.bodies.rbTranslation(handle, v);
     const x = v[0]!,
       y = v[1]!,
       z = v[2]!;
     this.bodies.rbRotation(handle, v);
     return { x, y, z, qx: v[0]!, qy: v[1]!, qz: v[2]!, qw: v[3]!, scaleX: 1, scaleY: 1, scaleZ: 1 };
+  }
+  /** Build the fixed query index once without contacts being delivered to the App. */
+  indexFixed() {
+    this.pipeline.step(
+      this.gravity,
+      this.parameters,
+      this.islands,
+      this.broadPhase,
+      this.narrowPhase,
+      this.bodies,
+      this.colliders,
+      this.softBodies,
+      this.joints,
+      this.articulations,
+      this.ccd,
+    );
   }
   solve() {
     this.pipeline.stepWithEvents(

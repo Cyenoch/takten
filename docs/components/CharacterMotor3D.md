@@ -21,6 +21,7 @@ Optional world-space locomotion for a kinematic capsule. Speeds are metres per s
 - `intentStep` (Input step): integer of at least 0. Default: `0`. System state. Read only.
 - `desiredX` (Target velocity X): number in m/s. Default: `0`. System state. Read only.
 - `desiredZ` (Target velocity Z): number in m/s. Default: `0`. System state. Read only.
+- `intentAcceleration` (Input acceleration): number in m/s². Default: `0`. System state. Read only.
 - `facing` (Target heading): angle in radians. Default: `0`. System state. Read only.
 - `jumpHeld`: true or false. Default: `false`. System state. Read only.
 - `buffered` (Jump buffer steps left): integer of at least 0. Default: `0`. System state. Read only.

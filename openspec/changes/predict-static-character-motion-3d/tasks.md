@@ -2,18 +2,26 @@
 
 ## 1. Share the eligible motor transition
 
-- [ ] 1.1 Extend the Physics3D contract and capability declaration with the committed static profile and immutable checkpoint. Document units, exclusions and lifetime. Reject missing placement, incompatible capsule shape, invalid inputs and collidable moving dependencies with entity and field context.
-- [ ] 1.2 Factor planar integration, gravity, braking, landing and ceiling response into the common motion path. Verify placement beside cover, grounded placement, teleport velocity, the next eligible move, dash acceleration and braking against ordinary fixed steps.
-- [ ] 1.3 Keep a single movement writer and migrate Frostline's per-actor settings through the public profile. Compare two actors switching between manual and navigation control and verify that one actor's dash cannot change another's acceleration.
+- [x] 1.1 Extend the Physics3D contract and capability declaration with the committed static profile and immutable checkpoint. Document units, exclusions and lifetime. Reject missing placement, incompatible capsule shape, invalid inputs and collidable moving dependencies with entity and field context.
+- [x] 1.2 Factor planar integration, gravity, braking, landing and ceiling response into the common motion path. Verify placement beside cover, grounded placement, teleport velocity, the next eligible move, dash acceleration and braking against ordinary fixed steps.
+- [x] 1.3 Keep a single movement writer and migrate Frostline's per-actor settings through the public profile. Compare two actors switching between manual and navigation control and verify that one actor's dash cannot change another's acceleration.
 
 ## 2. Isolate provider state
 
-- [ ] 2.1 Prepare the fixed index and dedicated capsule under the device Scope. Exercise alternating starting points, committed masks, unrelated bodies, sensors and self exclusion. Compare the first probe, slide and snap against fresh authoritative runs.
-- [ ] 2.2 Share the controller and final ground probe with the host, release native temporaries on every exit and disable impulses. Compare live queries, contacts, preview, Arena bytes and hashes before and after prediction.
-- [ ] 2.3 Invalidate stale bindings on replacement, restore, teleport and scene change. Test same-tick restores, recycled entity slots, failed preparation, two concurrent Apps and independent disposal. Confirm the survivor retains its own revision and native live counts return to baseline.
+- [x] 2.1 Prepare the fixed index and dedicated capsule under the device Scope. Exercise alternating starting points, committed masks, unrelated bodies, sensors and self exclusion. Compare the first probe, slide and snap against fresh authoritative runs.
+- [x] 2.2 Share the controller and final ground probe with the host, release native temporaries on every exit and disable impulses. Compare live queries, contacts, preview, Arena bytes and hashes before and after prediction.
+- [x] 2.3 Invalidate stale bindings on replacement, restore, teleport and scene change. Test same-tick restores, recycled entity slots, failed preparation, two concurrent Apps and independent disposal. Confirm the survivor retains its own revision and native live counts return to baseline.
 
 ## 3. Measure prediction through real game input
 
-- [ ] 3.1 Run a seeded 10,000-step trace with sampled 1–16 step replays, wall slides, direction reversal, stair and slope edges, dashes and landings. Verify repeatable outputs, equal ground and phase decisions, p99 position error ≤1 cm and no persistent drift.
+- [x] 3.1 Run a seeded 10,000-step trace with sampled 1–16 step replays, wall slides, direction reversal, stair and slope edges, dashes and landings. Verify repeatable outputs, equal ground and phase decisions, p99 position error ≤1 cm and no persistent drift.
 - [ ] 3.2 Measure warmed batches of twelve steps on a documented mid-tier device. Require p95 ≤1 ms and p99 ≤2 ms. Record setup, memory and live allocations through repeated rebinding. Resolve any divergence in the common solver and repeat qualification.
 - [ ] 3.3 Build headless, Web, WeChat and Douyin profiles with the selected binary. Compare compatible checkpoints, exercise the offline replay fixture and run `bun run check`, `bun run test` and `openspec validate --all --strict --no-interactive`.
+
+## Qualification notes
+
+- The two-App trace compares the complete checkpoint on every step and twice on sampled suffixes of all 16 lengths. All 10,000 positions, velocities, phases and ground decisions matched exactly. The p99 and maximum position error were both 0 m. A ramp-edge tie in the first implementation required the common fixed index described in the design.
+- The headless host loaded each build's Rapier binary in a fresh process, including the decompressed Douyin module. All four modules matched the pinned binary. The same placement, twelve-step correction and World hash (3053747508) followed a restore in each process. The 60-step offline Frostline recording replayed without divergence. Host-specific device execution remains unverified.
+- On an Apple M5 Pro with 64 GB and Bun 1.5.0, the Frostline fixture used seed 42, 1,056 colliders, 60 Hz, 300 warm-ups and 2,000 twelve-step samples. An initial run measured 0.441 ms p95 and 1.830 ms p99. The final run under concurrent load measured 4.856 ms setup, 0.252 ms p50, 0.520 ms p95 and **8.482 ms p99**. The p99 gate failed. A separate diagnostic measured 1.439 ms p99 process CPU time and 43.283 ms p99 elapsed time. Task 3.2 needs an idle mid-tier target. Only simulators were available for mobile testing.
+- In the final run, WASM memory grew from 3,604,480 bytes to 4,456,448 on warm-up and held there through replay. The process peak stayed at 736,593,552 bytes. Persistent native counts held at 72 during replay and at 47 after 40, 80 and 120 restore/rebind cycles (4,915,200 WASM bytes at each sample), then returned to zero on disposal.
+- The requested physics and example suites passed all 138 tests. The full repository run had 7,747 passes, 16 skips and 22 failures. Separate runs passed 21 of the failures. The desktop Hutch stable icon bundle still exceeded its 60-second test limit during disk image creation, leaving task 3.3 open.

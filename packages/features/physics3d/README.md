@@ -108,6 +108,23 @@ Heading is absolute world yaw in radians, from +Z towards +X. Apply it to the vi
 
 Replacing the solid capsule with another collider, even one of the same size, takes a placement step. Steering and jump decisions resume on the next move using the newly committed support. Placement keeps pending displacement and pauses the jump windows. Teleport resets support and jump windows, preserves pending displacement and applies the selected velocity policy. Disabling `physics3d.step` pauses motor integration too.
 
+### Predicting a motor against fixed cover
+
+Use `motors: true` and check `builder.serviceCapabilities(Physics3D)?.extra?.["staticMotor3D"]` before building the App. After the first placement commit, bind an upright kinematic character with one solid Y capsule. A completed placement can already be grounded. The next input moves once.
+
+```ts
+const motor = app.get(Physics3D).staticMotor(player);
+const placed = motor.checkpoint();
+const dash = motor.advance(placed, 14, 0, 0, app.stepDt);
+const walk = motor.advance(dash, 6, 0, motor.acceleration, app.stepDt);
+```
+
+Each call returns an immutable checkpoint. Its center is the world-space body origin in metres. Its velocity in m/s retains the motor's speed through a slide. Supply desired X and Z speeds in m/s, acceleration in m/s² and the exact fixed step in seconds. The live equivalent of the first input is `driveMotor3D(world, player, generation, { x: 14, z: 0, acceleration: 0 })`. A per-input acceleration expires after that step. Sending zero speed applies the character's braking.
+
+Both collision masks must admit each solid. Sensors and excluded actors stay outside the solve. Collidable moving bodies, frozen motors, jump settings, root motion and pending displacements require the full simulation. Prediction leaves the World, history, contacts, committed queries and editing preview intact.
+
+Keep `geometryRevision` with each checkpoint. It identifies compatible solver, geometry and movement settings across Apps. Drop speculative inputs and reacquire after a restore, teleport, control change, character replacement or collision revision change. Wait for the new placement or settings to commit. An old binding throws even when a restore returns to the same tick. Closing the App releases its predictors.
+
 Only the rising edge of `jump` starts the buffer. Age zero and the next `bufferSteps` eligible decisions can launch. Landing grants `graceSteps` immediately, even if the platform disappears before the next step. The first unsupported decision counts as step one. Takeoff consumes the remaining grace. Release caps upward speed when `releaseSpeed` is positive. A frozen motor holds its jump windows. For taps pass `input.justPressed("jump")` and consume the press on handoff. With a pre-buffered input action set `bufferSteps` to zero to avoid counting the same window twice.
 
 After physics, read `step`, `phase`, `takeoff`, `landed`, `support` and `gait` on the motor. The relative velocity is achieved displacement less realized carry divided by the fixed interval. Gait is its XZ speed in m/s. Read the corresponding `physics.character(player)` for the complete contact result.

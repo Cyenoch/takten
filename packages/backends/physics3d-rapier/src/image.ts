@@ -6,7 +6,12 @@ import {
   type ResizableRawResourceDef,
 } from "@takten/ecs";
 import type { Vec3 } from "@takten/math";
-import type { CharacterMotion3D, PhysicsPair3D } from "@takten/physics3d";
+import {
+  validateCharacterController3D,
+  type CharacterMotion3D,
+  type MotorProfile3D,
+  type PhysicsPair3D,
+} from "@takten/physics3d";
 import { Native, type Bindings } from "./native";
 import { type Definitions, type Fields, type Tables } from "./definitions";
 import { compare, measuredPair } from "./contacts";
@@ -15,7 +20,8 @@ import { motion } from "./step";
 const header = 8;
 const magic = 0x33504401;
 const pairWords = 12;
-const characterWords = 26; // entity, grounded, support ids, seven vectors and normal count
+const characterWords = 27; // entity, grounded, support ids, seven vectors, normal count and motor flag
+const profileWords = 17; // five f64 motor fields and seven f32 controller settings
 function invalid(detail: string): never {
   throw new Error(`[physics3d] invalid solver image: ${detail}`);
 }
@@ -41,6 +47,50 @@ class Cursor {
       z = this.floats[this.offset++]!;
     if (!Number.isFinite(x + y + z)) invalid("nonfinite vector");
     return { x, y, z };
+  }
+  writeProfile(profile: MotorProfile3D) {
+    const { settings: c, dt, acceleration, braking, gravity, generation } = profile;
+    for (const value of [dt, acceleration, braking, gravity, generation]) {
+      this.view.setFloat64(this.offset * 4, value, true);
+      this.offset += 2;
+    }
+    this.floats.set(
+      [c.skin, c.mass, c.maxSlope, c.minSlide, c.stepHeight, c.stepWidth, c.snap],
+      this.offset,
+    );
+    this.offset += 7;
+  }
+  readProfile(id: EntityId): MotorProfile3D {
+    const next = () => {
+      const value = this.view.getFloat64(this.offset * 4, true);
+      this.offset += 2;
+      if (!Number.isFinite(value)) invalid("nonfinite motor setting");
+      return value;
+    };
+    const dt = next(),
+      acceleration = next(),
+      braking = next(),
+      gravity = next(),
+      generation = next();
+    if (
+      dt <= 0 ||
+      acceleration < 0 ||
+      braking < 0 ||
+      !Number.isSafeInteger(generation) ||
+      generation <= 0
+    )
+      invalid("motor settings");
+    const settings = {
+      skin: this.floats[this.offset++]!,
+      mass: this.floats[this.offset++]!,
+      maxSlope: this.floats[this.offset++]!,
+      minSlide: this.floats[this.offset++]!,
+      stepHeight: this.floats[this.offset++]!,
+      stepWidth: this.floats[this.offset++]!,
+      snap: this.floats[this.offset++]!,
+    };
+    validateCharacterController3D(settings, id);
+    return { settings, dt, acceleration, braking, gravity, generation };
   }
   put<S extends Fields>(table: Definitions<S>, handles: Map<EntityId, number>) {
     for (const { id, a, b, values } of table.rows.values()) {
@@ -105,6 +155,7 @@ export function capture(
   tables: Tables,
   pairs: PhysicsPair3D[],
   characters: Map<EntityId, CharacterMotion3D>,
+  profiles: Map<EntityId, MotorProfile3D>,
 ) {
   const solver = n.serialize();
   const { bodies, colliders, joints } = tables;
@@ -112,7 +163,7 @@ export function capture(
     bodies.rows.size * (5 + bodies.width) +
     colliders.rows.size * (5 + colliders.width) +
     joints.rows.size * (5 + joints.width);
-  let words = header + tableWords + pairs.length * pairWords;
+  let words = header + tableWords + pairs.length * pairWords + profiles.size * profileWords;
   for (const c of characters.values()) words += characterWords + 3 * c.normals.length;
   const size = (words + Math.ceil(solver.byteLength / 4)) * 4;
   if (size > image.maxByteLength)
@@ -182,6 +233,9 @@ export function capture(
       out.write(c.supportPoint);
       out.words[out.offset++] = c.normals.length;
       for (const v of c.normals) out.write(v);
+      const profile = profiles.get(id);
+      out.words[out.offset++] = Number(profile !== undefined);
+      if (profile) out.writeProfile(profile);
     }
     bytes.set(solver, words * 4);
     bytes.fill(0, words * 4 + solver.length);
@@ -205,6 +259,7 @@ export function prepare(
       joints: new Map(),
       pairs: [],
       characters: new Map(),
+      profiles: new Map(),
       step: undefined,
     };
   }
@@ -290,6 +345,7 @@ export function prepare(
       }
     }
     const characters = new Map<EntityId, CharacterMotion3D>();
+    const profiles = new Map<EntityId, MotorProfile3D>();
     while (input.offset < end) {
       if (input.offset + characterWords > end) invalid("character size");
       const id = w[input.offset++]! as EntityId;
@@ -312,8 +368,12 @@ export function prepare(
         achieved = input.read(),
         supportPoint = input.read();
       const length = w[input.offset++]!;
-      if (input.offset + 3 * length > end) invalid("character normals");
+      if (input.offset + 3 * length + 1 > end) invalid("character normals");
       const normals = Array.from({ length }, () => input.read());
+      const hasProfile = w[input.offset++]!;
+      if (hasProfile > 1 || (hasProfile && input.offset + profileWords > end))
+        invalid("motor profile");
+      if (hasProfile) profiles.set(id, input.readProfile(id));
       characters.set(
         id,
         motion({
@@ -331,7 +391,7 @@ export function prepare(
         }),
       );
     }
-    return { native: n, bodies, colliders, joints, pairs, characters, step: w[2] };
+    return { native: n, bodies, colliders, joints, pairs, characters, profiles, step: w[2] };
   } catch (error) {
     n.free();
     throw error;

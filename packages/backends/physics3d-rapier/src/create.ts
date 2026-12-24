@@ -22,8 +22,8 @@ export function constrainedVelocity(n: Native, mask: number, x: number, y: numbe
   return new n.raw.RawVector(mask & 1 ? 0 : x, mask & 2 ? 0 : y, mask & 4 ? 0 : z);
 }
 
-export function createBody(n: Native, world: World, id: EntityId, body: Body, pose: Pose3D) {
-  const v = world.has(id, Velocity3D) ? world.get(id, Velocity3D) : undefined;
+export function createBody(n: Native, id: EntityId, body: Body, pose: Pose3D, world?: World) {
+  const v = world?.has(id, Velocity3D) ? world.get(id, Velocity3D) : undefined;
   if (v) validateVelocity3D(v, id);
   const t = body.lockTranslations,
     r = body.lockRotations;

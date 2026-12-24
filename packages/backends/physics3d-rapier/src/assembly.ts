@@ -30,6 +30,7 @@ import { planCharacter, type CharacterInput, type CharacterPlan } from "./charac
 import { zero, type Native } from "./native";
 import type { Queries } from "./queries";
 import type { Input } from "./requests";
+import { StaticControllers } from "./staticIndex";
 import {
   needsFreshContact,
   refreshJointContacts,
@@ -86,6 +87,7 @@ export function colliderOwner(world: World, id: EntityId) {
 export class Assembly {
   unstableLayers = 0;
   readonly tables;
+  readonly staticControllers;
   readonly controllers: Controller[] = [];
   readonly rotationLocks: { id: EntityId; mask: number; before: Float32Array }[] = [];
   readonly motions = new Map<EntityId, Motion>();
@@ -116,8 +118,10 @@ export class Assembly {
   constructor(
     private readonly world: World,
     private readonly catalog: GeometryCatalog3D,
+    scratchCapacity: number,
   ) {
     this.tables = new Tables(world);
+    this.staticControllers = new StaticControllers(catalog, scratchCapacity);
     this.transforms = world.columns(Transform3D);
     this.characters = world.query(With(CharacterController3D));
   }
@@ -285,6 +289,8 @@ export class Assembly {
     }
     const nextJoints = joints.next();
     this.plan(n, queries, commands, previous, dt, nextColliders, motors);
+    if (nextBodies !== bodies.rows || nextColliders !== colliders.rows || placements.size)
+      this.staticControllers.clear();
     if (
       nextBodies === bodies.rows &&
       nextColliders === colliders.rows &&
@@ -345,7 +351,7 @@ export class Assembly {
         const old = bodies.rows.get(id);
         if (old === row) continue;
         if (!old || removedBodies.has(id)) {
-          createBody(n, world, id, row.data, placements.get(id) ?? this.readPose(id, row.data));
+          createBody(n, id, row.data, placements.get(id) ?? this.readPose(id, row.data), world);
           massChanged.add(id);
         } else {
           updateBody(n, n.bodyHandles.get(id)!, old.data, row.data);
@@ -452,9 +458,17 @@ export class Assembly {
         jump: motor?.jump ?? command?.jump ?? false,
         displacement: { x: pending.x + delta.x, y: pending.y + delta.y, z: pending.z + delta.z },
         ...(!placed ? { previous: last } : {}),
-        ...(platformTarget ? { platformTarget } : {}),
+        ...(platformTarget ? { platform: { motion: last!, target: platformTarget } } : {}),
       };
-      let plan = planCharacter(n, queries, input);
+      const fixed =
+        motor?.staticEligible &&
+        !platformTarget &&
+        !input.displacement.x &&
+        !input.displacement.y &&
+        !input.displacement.z
+          ? this.staticControllers.plan(n, this.tables, input, motion.from)
+          : undefined;
+      let plan = fixed ?? planCharacter(n, queries, input);
       if (plan.target)
         this.motions.set(entity, { from: motion.from, to: { ...motion.to, ...plan.target } });
       // A refreshed native handle may still describe the same game collider.

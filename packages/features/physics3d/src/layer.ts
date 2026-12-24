@@ -91,6 +91,10 @@ export function physics3dPlugin<E, R>({
         backend: backend.name,
         capabilities: {
           ...backend.capabilities,
+          extra: {
+            ...backend.capabilities.extra,
+            staticMotor3D: motors && backend.capabilities.extra?.["staticMotor3D"] === true,
+          },
           geometry3D: {
             fingerprint: catalog.fingerprint,
             names: catalog.shapes.map((shape) => shape.name),

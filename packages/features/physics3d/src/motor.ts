@@ -10,10 +10,14 @@ import {
   type EntityId,
   type World,
 } from "@takten/ecs";
-import { advanceJump, approachVelocity, detHypot } from "@takten/math";
+import { advanceJump, approachVelocity, detHypot, type Vec3 } from "@takten/math";
 import { CharacterController3D, Physics3DSettings, RigidBody3D } from "./components";
-import type { Physics3DApi } from "./contract";
-import { validateCharacterMotor3D } from "./validation";
+import type { MotorState3D, Physics3DApi } from "./contract";
+import {
+  staticMotorDependency3D,
+  validateCharacterMotor3D,
+  validateMotorIntent3D,
+} from "./validation";
 import type { CharacterMotion3D } from "./queries";
 
 const state = { authoring: { role: "state" } } as const;
@@ -41,6 +45,7 @@ export const CharacterMotor3D = defineComponent(
     intentStep: u32(0, state),
     desiredX: scalar,
     desiredZ: scalar,
+    intentAcceleration: scalar,
     facing: scalar,
     jumpHeld: bool(false, state),
     buffered: u32(0, state),
@@ -72,6 +77,8 @@ export const CharacterMotor3D = defineComponent(
 export interface MotorIntent3D {
   readonly x: number;
   readonly z: number;
+  /** Override acceleration (m/s²) for this input only. Zero responds immediately. */
+  readonly acceleration?: number;
   /** Absolute yaw about world Y in radians. */
   readonly heading?: number;
   /** Current button level. Only a rising edge queues a jump. */
@@ -129,19 +136,66 @@ export function driveMotor3D(
       `[physics3d] ${id} duplicate CharacterMotor3D intent from owner ${m.owner} generation ${generation}`,
     );
   const facing = intent.heading ?? m.heading;
-  if (![intent.x, intent.z, facing].every(Number.isFinite))
+  const acceleration = intent.acceleration ?? m.acceleration;
+  validateMotorIntent3D(id, intent.x, intent.z, acceleration);
+  if (!Number.isFinite(facing))
     throw new Error(`[physics3d] ${id} invalid CharacterMotor3D intent from owner ${m.owner}`);
   const jumpHeld = intent.jump ?? false;
   world.set(id, CharacterMotor3D, {
     intentStep,
     desiredX: intent.x,
     desiredZ: intent.z,
+    intentAcceleration: acceleration,
     facing,
     jumpHeld,
     buffered: jumpHeld && !m.jumpHeld ? m.bufferSteps + 1 : m.buffered,
     cut: !jumpHeld && (m.cut || m.jumpHeld),
   });
   return true;
+}
+
+/** Only jumping mutates the optional jump windows. Static playback has no jump inputs. */
+export function integrateMotor3D(
+  velocity: Readonly<Vec3>,
+  supported: boolean,
+  desiredX: number,
+  desiredZ: number,
+  acceleration: number,
+  braking: number,
+  gravity: number,
+  dt: number,
+  windows?: Parameters<typeof advanceJump>[0],
+) {
+  const jump = advanceJump(
+    windows ?? { graceSteps: 0, jumpSpeed: 0, releaseSpeed: 0, buffered: 0, grace: 0, cut: false },
+    supported,
+    velocity.y,
+    gravity * dt,
+  );
+  const planar = approachVelocity(
+    velocity.x,
+    velocity.z,
+    desiredX,
+    desiredZ,
+    { acceleration, braking },
+    dt,
+  );
+  return { velocity: { x: planar.x, y: jump.speed, z: planar.y }, jump: jump.takeoff };
+}
+
+export function finishMotor3D(
+  vy: number,
+  motion: CharacterMotion3D,
+  placed = false,
+  frozen = false,
+): Pick<MotorState3D, "phase"> & { vy: number } {
+  if (placed) return { phase: "placement", vy };
+  if (
+    !frozen &&
+    ((motion.grounded && vy < 0) || (vy > 0 && motion.normals.some((n) => n.y < -0.5)))
+  )
+    vy = 0;
+  return { vy, phase: motion.grounded ? "supported" : vy > 0 ? "rising" : "falling" };
 }
 
 export function characterMotors3D(world: World, physics: Physics3DApi) {
@@ -183,21 +237,24 @@ export function characterMotors3D(world: World, physics: Physics3DApi) {
       if (m.frozen) return;
       const active = m.intentStep === world.tick + 1;
       const gravity = world.resource(Physics3DSettings).gravityY;
-      const jump = advanceJump(m, supported, m.vy, gravity * m.gravityScale * dt);
-      m.takeoff = jump.takeoff;
-      m.vy = jump.speed;
-      const velocity = approachVelocity(
-        m.vx,
-        m.vz,
+      const movement = integrateMotor3D(
+        { x: m.vx, y: m.vy, z: m.vz },
+        supported,
         active ? m.desiredX : 0,
         active ? m.desiredZ : 0,
-        m,
+        active ? m.intentAcceleration : m.acceleration,
+        m.braking,
+        gravity * m.gravityScale,
         dt,
+        m,
       );
+      m.takeoff = movement.jump;
       const stop = m.replacePlanar || (m.takeoff && m.verticalLaunch);
-      m.vx = stop ? 0 : velocity.x;
-      m.vz = stop ? 0 : velocity.y;
-      return { velocity: { x: m.vx, y: m.vy, z: m.vz }, jump: m.takeoff };
+      if (stop) movement.velocity.x = movement.velocity.z = 0;
+      m.vx = movement.velocity.x;
+      m.vy = movement.velocity.y;
+      m.vz = movement.velocity.z;
+      return { ...movement, staticEligible: !staticMotorDependency3D(m, world.tick + 1) };
     });
   }
 
@@ -212,18 +269,10 @@ export function characterMotors3D(world: World, physics: Physics3DApi) {
       m.relativeVz = (motion.achieved.z - motion.carry.z) / dt;
       m.gait = detHypot(m.relativeVx, m.relativeVz);
       m.landed = !placed && motion.grounded && (m.phase === "falling" || m.phase === "rising");
-      if (!placed && !m.frozen) {
-        if (motion.grounded && !m.takeoff) m.grace = m.graceSteps;
-        if ((motion.grounded && m.vy < 0) || (m.vy > 0 && motion.normals.some((n) => n.y < -0.5)))
-          m.vy = 0;
-      }
-      m.phase = placed
-        ? "placement"
-        : motion.grounded
-          ? "supported"
-          : m.vy > 0
-            ? "rising"
-            : "falling";
+      if (!placed && !m.frozen && motion.grounded && !m.takeoff) m.grace = m.graceSteps;
+      const next = finishMotor3D(m.vy, motion, placed, m.frozen);
+      m.vy = next.vy;
+      m.phase = next.phase;
     });
   }
 

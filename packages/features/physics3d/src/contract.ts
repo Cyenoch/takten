@@ -1,6 +1,12 @@
-import { defineEvent, NULL_ENTITY, type EntityId, type ComponentSnapshot } from "@takten/ecs";
+import {
+  defineEvent,
+  NULL_ENTITY,
+  type EntityId,
+  type ComponentSnapshot,
+  type ReadonlyCursor,
+} from "@takten/ecs";
 import type { Pose3D, Vec3 } from "@takten/math";
-import type { Collider3D, Joint3D } from "./components";
+import type { CharacterController3D, Collider3D, Joint3D } from "./components";
 import type { PhysicsQueries3D, QueryPose3D, CharacterMotion3D } from "./queries";
 import type { GeometryShape3D } from "./geometry";
 
@@ -80,7 +86,48 @@ export interface PhysicsDebug3D {
   }[];
   readonly pairs: readonly PhysicsPair3D[];
 }
-export interface Physics3DApi extends PhysicsQueries3D {
+/** A completed step. Center is the body origin in metres, velocity is motor intent in m/s. */
+export interface MotorState3D {
+  readonly geometryRevision: number;
+  readonly center: Readonly<Vec3>;
+  readonly velocity: Readonly<Vec3>;
+  readonly phase: "placement" | "supported" | "rising" | "falling";
+  readonly grounded: boolean;
+}
+
+/** Settings used at a completed physics boundary, independent of pending edits. */
+export interface MotorProfile3D {
+  readonly settings: ReadonlyCursor<typeof CharacterController3D.schema>;
+  readonly dt: number;
+  readonly acceleration: number;
+  readonly braking: number;
+  readonly gravity: number;
+  readonly generation: number;
+}
+
+export interface StaticMotor3D {
+  /** Compatibility of fixed solids, solver and motion settings across hosts. */
+  readonly geometryRevision: number;
+  /** Authored acceleration in m/s². Pass zero for an immediate change of speed. */
+  readonly acceleration: number;
+  /** Read the latest committed state, including a possibly grounded placement. */
+  checkpoint(): MotorState3D;
+  /** Advance from the supplied checkpoint by one fixed step in seconds. */
+  advance(
+    state: MotorState3D,
+    desiredX: number,
+    desiredZ: number,
+    acceleration: number,
+    dt: number,
+  ): MotorState3D;
+}
+
+export interface StaticMotionQueries3D {
+  /** Bind a placed upright capsule against fixed solids. Reacquire after restore or replacement. */
+  staticMotor(entity: EntityId): StaticMotor3D;
+}
+
+export interface Physics3DApi extends PhysicsQueries3D, StaticMotionQueries3D {
   readonly stepIndex: number | undefined;
   /** Current authored colliders in an edit viewport, independent of simulation commits. */
   readonly preview: PhysicsQueries3D | undefined;
@@ -106,7 +153,7 @@ export interface CharacterMotors3D {
     entity: EntityId,
     supported: boolean,
     dt: number,
-  ): { velocity: Vec3; jump: boolean } | undefined;
+  ): { velocity: Vec3; jump: boolean; staticEligible: boolean } | undefined;
   /** Publish each controller after the backend commits its transforms and contact state. */
   commit(entity: EntityId, motion: CharacterMotion3D, placed: boolean, dt: number): void;
 }

@@ -1,0 +1,103 @@
+import { fullGC, memoryUsage } from "bun:jsc";
+import { createTestGame } from "@takten/build/testing";
+import { CharacterMotor3D, Physics3D, type StaticMotor3D } from "@takten/physics3d";
+import { Native } from "../../../packages/backends/physics3d-rapier/src/native";
+import { relayEntity } from "../src/state";
+
+const initial = Native.liveResources;
+const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+let exceededBudget: boolean;
+try {
+  const { app, platform } = game;
+  const { world, stepDt } = app;
+  const player = relayEntity(world, "player");
+  const physics = app.get(Physics3D);
+  platform.input.emit({ type: "keydown", code: "Enter" });
+  platform.input.emit({ type: "keydown", code: "KeyW" });
+  game.step(26);
+  const saved = world.snapshot();
+  const before = physics.stats();
+  const begin = Bun.nanoseconds();
+  const motor = physics.staticMotor(player);
+  const start = motor.checkpoint();
+  const setupMs = (Bun.nanoseconds() - begin) / 1e6;
+  const commands: [number, number, number][] = [];
+  platform.input.emit({ type: "keydown", code: "ShiftLeft" });
+  for (let i = 0; i < 12; i++) {
+    game.step();
+    const { desiredX, desiredZ, intentAcceleration } = world.get(player, CharacterMotor3D);
+    commands.push([desiredX, desiredZ, intentAcceleration]);
+  }
+  const expected = JSON.stringify(motor.checkpoint());
+  function replay(binding: StaticMotor3D) {
+    let state = start;
+    for (const [x, z, acceleration] of commands)
+      state = binding.advance(state, x, z, acceleration, stepDt);
+    return state;
+  }
+  function verify(binding: StaticMotor3D) {
+    if (JSON.stringify(replay(binding)) !== expected)
+      throw new Error("Frostline correction diverged");
+  }
+  for (let i = 0; i < 300; i++) verify(motor);
+  const live = Native.liveResources;
+  const warmedBytes = physics.stats().wasmBytes;
+  const hash = world.stateHash();
+  const samples = new Float64Array(2000);
+  const heaps = [fullGC()];
+  const memoryBefore = memoryUsage();
+  for (let i = 0; i < samples.length; i++) {
+    const then = Bun.nanoseconds();
+    const predicted = replay(motor);
+    samples[i] = (Bun.nanoseconds() - then) / 1e6;
+    if (JSON.stringify(predicted) !== expected) throw new Error(`correction ${i} diverged`);
+    if ((i + 1) % 500 === 0) heaps.push(fullGC());
+  }
+  if (world.stateHash() !== hash || Native.liveResources !== live)
+    throw new Error("replay changed authority or retained native resources");
+  if (physics.stats().wasmBytes !== warmedBytes) throw new Error("WASM memory grew after warm-up");
+  const memoryAfter = memoryUsage();
+  samples.sort();
+  const p95 = samples[1899]!,
+    p99 = samples[1979]!;
+  const batches = [];
+  for (let batch = 1; batch <= 3; batch++) {
+    for (let i = 0; i < 40; i++) {
+      world.restore(saved);
+      verify(physics.staticMotor(player));
+    }
+    batches.push({
+      restores: batch * 40,
+      live: Native.liveResources,
+      wasmBytes: physics.stats().wasmBytes,
+      heap: fullGC(),
+    });
+  }
+  const last = batches[2]!;
+  if (last.live !== batches[0]!.live || last.wasmBytes !== batches[1]!.wasmBytes)
+    throw new Error("restore and rebind did not stabilize");
+  process.stdout.write(
+    JSON.stringify({
+      seed: 42,
+      stepDt,
+      colliders: before.colliders,
+      beforeBytes: before.wasmBytes,
+      warmedBytes,
+      peakBefore: memoryBefore.peak,
+      peakAfter: memoryAfter.peak,
+      setupMs,
+      live,
+      heaps,
+      batches,
+      p50: samples[999],
+      p95,
+      p99,
+    }) + "\n",
+  );
+  exceededBudget = p95 > 1 || p99 > 2;
+} finally {
+  await game.close();
+}
+if (Native.liveResources !== initial) throw new Error("native resources survived disposal");
+process.stdout.write(`Live native resources after disposal: ${Native.liveResources}\n`);
+if (exceededBudget) throw new Error("12-step correction exceeded budget");

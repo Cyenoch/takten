@@ -88,8 +88,7 @@ function matchStep(app: App) {
   const dropDir = { x: 0, y: 0, z: 0 };
   const dropHit = createHitBuffer3D();
   const shooterFacing = { aimX: 0, aimZ: -1, dash: 0 };
-  const motorIntent = { x: 0, z: 0 };
-  let baseAcceleration = 42;
+  const motorIntent = { x: 0, z: 0, acceleration: 0 };
   const sound = {
     rifle: assets.asset("sound", "rifle-a.wav"),
     scatter: assets.asset("sound", "scatter.wav"),
@@ -428,10 +427,7 @@ function matchStep(app: App) {
     if (shooting) player.trigger = touchFire ? "touchFire" : "held";
     const speed = player.busy ? (isGun(player.weapon) ? 4.1 : 3.2) : shooting ? 4.65 : 6;
     const dashing = player.dash > 0;
-    const currentAccel = world.getField(id, CharacterMotor3D, "acceleration");
-    if (currentAccel > 0) baseAcceleration = currentAccel;
-    if (dashing !== (currentAccel === 0))
-      world.setField(id, CharacterMotor3D, "acceleration", dashing ? 0 : baseAcceleration);
+    motorIntent.acceleration = dashing ? 0 : world.getField(id, CharacterMotor3D, "acceleration");
     const generation =
       world.getField(id, CharacterMotor3D, "owner") === 1
         ? world.getField(id, CharacterMotor3D, "generation")

@@ -3,6 +3,9 @@ import { NULL_ENTITY, type EntityId, type ResizableRawResourceDef } from "@takte
 import { affine3D, type Vec3 } from "@takten/math";
 import {
   CharacterMotor3D,
+  CharacterController3D,
+  Physics3DValidationError,
+  staticMotorDependency3D,
   Collider3D,
   Physics3DChanges,
   Physics3DSettings,
@@ -16,6 +19,8 @@ import {
   type PhysicsWork3D,
   type CharacterMotion3D,
   type CharacterMotors3D,
+  type MotorProfile3D,
+  type StaticMotor3D,
   type GeometryCatalog3D,
   type HitBuffer3D,
   type OverlapBuffer3D,
@@ -40,6 +45,7 @@ import {
 } from "./native";
 import {
   Queries,
+  vector,
   matrix,
   createQueryWorkCounters,
   DEFAULT_QUERY_SCRATCH_CAPACITY,
@@ -47,6 +53,7 @@ import {
 } from "./queries";
 import { requests, inputs, submit, Action, validateDirectMove, validateRequests } from "./requests";
 import { applyInputs, targets, clearLoads, stage, publish, motion, solveSubdivision } from "./step";
+import { capsuleFor, checkpoint, StaticScene } from "./staticMotor";
 
 export class Device implements Physics3DDevice {
   private native: Native;
@@ -54,6 +61,8 @@ export class Device implements Physics3DDevice {
   private readonly assembly: Assembly;
   private readonly contacts = new Contacts();
   private characters = new Map<EntityId, CharacterMotion3D>();
+  private profiles = new Map<EntityId, MotorProfile3D>();
+  private readonly predictions = new Map<EntityId, { api: StaticMotor3D; scene: StaticScene }>();
   private boundary: number | undefined;
   private readonly detach;
   private status: "ready" | "stepping" | "faulted" | "disposed" = "ready";
@@ -91,7 +100,7 @@ export class Device implements Physics3DDevice {
     const max = world.maxEntities;
     this.scratchCapacity = Math.min(scratchCapacity, Math.max(max, 1));
     this.motorsEnabled = app.components.has(CharacterMotor3D.name);
-    this.assembly = new Assembly(world, catalog);
+    this.assembly = new Assembly(world, catalog, this.scratchCapacity);
     const tables = this.assembly.tables;
     assertBinding();
     const detachRequests = world.prepareRawRestore(requests, (bytes) =>
@@ -125,6 +134,8 @@ export class Device implements Physics3DDevice {
             tables.colliders.rows = saved.colliders;
             tables.joints.rows = saved.joints;
             this.characters = saved.characters;
+            this.profiles = saved.profiles;
+            this.clearPredictions();
             this.contacts.active = saved.pairs;
             this.contacts.transitions.length = 0;
             this.boundary = saved.step;
@@ -226,7 +237,17 @@ export class Device implements Physics3DDevice {
     this.status = "disposed";
     this.detach();
     this.previewScene?.native.free();
+    this.clearPredictions();
     this.native.free();
+  }
+  private clearPredictions() {
+    this.assembly.staticControllers.clear();
+    for (const { scene } of this.predictions.values()) scene.native.free();
+    this.predictions.clear();
+  }
+  private invalidate(id: EntityId) {
+    this.predictions.get(id)?.scene.native.free();
+    this.predictions.delete(id);
   }
   private authoredQueries(colliders: Definitions<typeof Collider3D.schema>) {
     this.ready();
@@ -290,6 +311,7 @@ export class Device implements Physics3DDevice {
   teleport(id: EntityId, pose: QueryPose3D, velocity: "keep" | "clear") {
     this.ready();
     submit(this.world, id, velocity === "keep" ? Action.Keep : Action.Clear, pose);
+    this.invalidate(id);
     if (this.motorsEnabled && this.world.has(id, CharacterMotor3D)) {
       this.world.set(id, CharacterMotor3D, {
         teleport: velocity,
@@ -314,10 +336,111 @@ export class Device implements Physics3DDevice {
   displace(id: EntityId, value: Vec3) {
     this.ready();
     submit(this.world, id, Action.Displace, value);
+    this.invalidate(id);
   }
   character(id: EntityId) {
     this.ready();
     return this.characters.get(id);
+  }
+  staticMotor(id: EntityId): StaticMotor3D {
+    this.ready();
+    const { world, boundary } = this;
+    const profile = this.profiles.get(id);
+    if (
+      boundary === undefined ||
+      !this.motorsEnabled ||
+      !world.has(id, CharacterMotor3D) ||
+      !world.has(id, CharacterController3D) ||
+      !world.has(id, RigidBody3D) ||
+      world.getField(id, CharacterMotor3D, "step") !== boundary
+    )
+      throw new Physics3DValidationError(
+        "CharacterMotor3D",
+        "step",
+        "requires motors and first commit of placement",
+        id,
+      );
+    const m = world.get(id, CharacterMotor3D);
+    const dependency = staticMotorDependency3D(m, boundary);
+    if (dependency)
+      throw new Physics3DValidationError(
+        "CharacterMotor3D",
+        dependency,
+        "unsupported static motion dependency",
+        id,
+      );
+    if (!profile || m.teleport !== "none" || m.generation !== profile.generation)
+      throw new Physics3DValidationError(
+        "CharacterMotor3D",
+        "generation",
+        "awaiting a new commit",
+        id,
+      );
+    const pending = this.characters.get(id)!.pending;
+    const queued = inputs(world, true).get(id)?.displacement;
+    if (pending.x || pending.y || pending.z || queued?.x || queued?.y || queued?.z)
+      throw new Physics3DValidationError(
+        "CharacterMotor3D",
+        "displacement",
+        "pending displacement",
+        id,
+      );
+    const prior = this.predictions.get(id);
+    const capsule = prior?.scene.capsule ?? capsuleFor(this.assembly.tables, id);
+    if (!world.has(capsule.id, Collider3D))
+      throw new Physics3DValidationError(
+        "Collider3D",
+        "shape",
+        "stale capsule placement",
+        capsule.id,
+      );
+    if (prior) return prior.api;
+    const scene = withBinding(
+      () =>
+        new StaticScene(
+          this.native,
+          this.assembly.tables,
+          this.catalog,
+          capsule,
+          profile,
+          this.scratchCapacity,
+        ),
+    );
+    const current = () => {
+      this.ready();
+      const binding = this.predictions.get(id);
+      if (
+        !binding ||
+        binding.api !== api ||
+        !world.has(id, CharacterMotor3D) ||
+        !world.has(id, CharacterController3D) ||
+        !world.has(id, RigidBody3D) ||
+        !world.has(binding.scene.capsule.id, Collider3D) ||
+        world.getField(id, CharacterMotor3D, "generation") !== profile.generation
+      )
+        throw new Physics3DValidationError("StaticMotor3D", "binding", "stale prediction", id);
+      return binding.scene;
+    };
+    const api: StaticMotor3D = Object.freeze<StaticMotor3D>({
+      geometryRevision: scene.geometryRevision,
+      acceleration: profile.acceleration,
+      checkpoint: () => {
+        const live = current();
+        const motor = world.get(id, CharacterMotor3D);
+        this.native.bodies.rbTranslation(this.native.bodyHandles.get(id)!, live.native.scratch);
+        return checkpoint(
+          live.geometryRevision,
+          vector(live.native.scratch),
+          { x: motor.vx, y: motor.vy, z: motor.vz },
+          motor.phase,
+          this.characters.get(id)!.grounded,
+        );
+      },
+      advance: (state, x, z, acceleration, dt) =>
+        withBinding(() => current().advance(state, x, z, acceleration, dt)),
+    });
+    this.predictions.set(id, { scene, api });
+    return api;
   }
   ray(origin: Vec3, direction: Vec3, distance: number, filter?: QueryFilter3D) {
     try {
@@ -492,7 +615,9 @@ export class Device implements Physics3DDevice {
     const { world, native: n, contacts } = this;
     const step = world.tick + 1;
     try {
-      const { staged, commit, characters } = withBinding(() => this.solve(dt, step, motors, clock));
+      const { staged, commit, characters, profiles } = withBinding(() =>
+        this.solve(dt, step, motors, clock),
+      );
       const tPub = clock?.();
       // Run structural observers before exposing solver output.
       for (const { id } of staged.results)
@@ -510,6 +635,7 @@ export class Device implements Physics3DDevice {
       }
       world.resizeRawResource(requests, 0);
       this.characters = characters;
+      this.profiles = profiles;
       this.boundary = step;
       const tAfterPublish = clock?.();
       if (tAfterCommit !== undefined && tAfterPublish !== undefined)
@@ -522,11 +648,15 @@ export class Device implements Physics3DDevice {
       }
       const tEmit = clock?.();
       contacts.emit(world);
+      for (const [id, { scene }] of this.predictions) {
+        if (!scene.matches(n, this.assembly, profiles.get(id))) this.invalidate(id);
+      }
       if (tEmit !== undefined) this.syncMs += clock!() - tEmit;
       this.status = "ready";
     } catch (error) {
       this.status = "faulted";
       world.faultStep();
+      this.clearPredictions();
       n.free();
       throw error;
     }
@@ -578,8 +708,22 @@ export class Device implements Physics3DDevice {
     clearLoads(n, commands);
     contacts.measure(n);
     const characters = new Map<EntityId, CharacterMotion3D>();
-    for (const { input, plan } of assembly.controllers)
+    const profiles = new Map<EntityId, MotorProfile3D>();
+    for (const { input, plan } of assembly.controllers) {
       characters.set(input.entity, motion(finishCharacter(n, this.queries, input, plan)));
+      if (motors && world.has(input.entity, CharacterMotor3D)) {
+        const m = world.get(input.entity, CharacterMotor3D);
+        if (staticMotorDependency3D(m, step)) continue;
+        profiles.set(input.entity, {
+          settings: input.settings,
+          dt,
+          acceleration: m.acceleration,
+          braking: m.braking,
+          gravity: gravityY * m.gravityScale,
+          generation: m.generation,
+        });
+      }
+    }
     const tAfterSolve = clock?.();
     if (tAfterSync !== undefined && tAfterSolve !== undefined) {
       this.solveMs += tAfterSolve - tAfterSync;
@@ -599,10 +743,11 @@ export class Device implements Physics3DDevice {
       assembly.tables,
       contacts.active,
       characters,
+      profiles,
     );
     if (tAfterStage !== undefined) {
       this.captureMs += clock!() - tAfterStage;
     }
-    return { staged, commit, characters };
+    return { staged, commit, characters, profiles };
   }
 }

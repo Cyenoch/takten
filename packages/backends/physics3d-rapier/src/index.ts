@@ -58,10 +58,10 @@ export function rapierPhysics3d({
   }
   return {
     name: "rapier",
-    capabilities: { deterministic: true, rollback: true },
+    capabilities: { deterministic: true, rollback: true, extra: { staticMotor3D: true } },
     register(builder, catalog) {
       const image = defineRawResource(
-        `Physics3D:v1:rapier-${version}:${sha256}:${catalog.fingerprint}`,
+        `Physics3D:v2:rapier-${version}:${sha256}:${catalog.fingerprint}`,
         imageBytes,
         { resizable: true },
       );

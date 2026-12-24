@@ -7,6 +7,8 @@ export {
   CharacterMotor3D,
   claimMotor3D,
   driveMotor3D,
+  integrateMotor3D,
+  finishMotor3D,
   releaseMotor3D,
   type MotorIntent3D,
 } from "./motor";
