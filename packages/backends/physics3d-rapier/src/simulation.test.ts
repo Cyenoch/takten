@@ -59,6 +59,14 @@ function spawn(
   if (shape) world.add(e, Collider3D, shape);
   return e;
 }
+function captureHistory({ world }: App) {
+  return (["full", "pages"] as const).map((storage) => {
+    const ring = new SnapshotRing(world, 2, { storage, maxBytes: 8 << 20 });
+    ring.capture(world);
+    return ring;
+  });
+}
+
 function track(app: App) {
   const records: string[] = [];
   app.onStepEvent(PhysicsTransition3D, (event) =>
@@ -94,6 +102,7 @@ test("two scoped Apps restore a sleeping stack, contact data and pending point i
       expect(events.length).toBe(1);
       p.impulse(box, { x: 1, y: 4, z: 0 }, { x: 0.25, y: 0.5, z: 0 });
       const snapshot = a.world.snapshot();
+      const rings = captureHistory(a);
       const suffix = () => {
         events.length = 0;
         const hashes = Array.from({ length: 120 }, () => {
@@ -117,6 +126,12 @@ test("two scoped Apps restore a sleeping stack, contact data and pending point i
       stop();
       expect(seen).toEqual([[240, box, 1]]);
       expect(suffix()).toEqual(expected);
+      for (const ring of rings) {
+        expect(ring.restoreLatest(a.world)).toBe(true);
+        expect(p.pairs()[0]).toMatchObject({ a: floor, b: box });
+        expect(p.ray({ x: 0, y: 4, z: 0 }, down, 5)[0]?.body).toBe(box);
+        expect(suffix()).toEqual(expected);
+      }
       a.world.restore(initial);
       expect(p.stepIndex).toBeUndefined();
       expect(() => p.ray(zero, down, 5)).toThrow();
@@ -126,36 +141,39 @@ test("two scoped Apps restore a sleeping stack, contact data and pending point i
     platform,
   ));
 
-test("a damaged ring and direct snapshot leave queries, Arena, commands and later history usable", () =>
-  scenario((app, p) => {
-    const { world } = app;
-    const id = spawn(app, 0, 3);
-    app.step();
-    const ring = new SnapshotRing(world, 3);
-    ring.capture(world);
-    const broken = ring.getBuffer(1)!;
-    const magic = broken.findIndex(
-      (v, i) =>
-        v === 3 && broken[i + 1] === 0x44 && broken[i + 2] === 0x50 && broken[i + 3] === 0x33,
-    );
-    expect(magic).toBeGreaterThan(0);
-    broken[magic + 36] = broken[magic + 36]! ^ 1;
-    app.step();
-    p.impulse(id, right);
-    ring.capture(world);
-    const hash = world.stateHash(),
-      before = world.restoreCount;
-    expect(() => ring.restore(world, 1)).toThrow(/image/);
-    expect(() => world.restore(broken)).toThrow(/image/);
-    expect(world.restoreCount).toBe(before);
-    expect(world.stateHash()).toBe(hash);
-    expect(p.ray({ x: 0, y: 4, z: 0 }, down, 5)[0]!.body).toBe(id);
-    app.step();
-    const motion = world.stateHash();
-    expect(ring.restore(world, 2)).toBe(true);
-    app.step();
-    expect(world.stateHash()).toBe(motion);
-  }));
+test.each(["full", "pages"] as const)(
+  "a damaged %s ring and direct snapshot leave queries, Arena, commands and later history usable",
+  (storage) =>
+    scenario((app, p) => {
+      const { world } = app;
+      const id = spawn(app, 0, 3);
+      app.step();
+      const ring = new SnapshotRing(world, 3, { storage, maxBytes: 8 << 20 });
+      const image = [...app.resources.values()].find((def) => def.name.startsWith("Physics3D:v3:"));
+      if (!image || image.kind !== "resizableRaw") throw new Error("Missing solver image");
+      const data = world.rawResource(image);
+      data[36] = data[36]! ^ 1;
+      ring.capture(world);
+      data[36] = data[36]! ^ 1;
+      const broken = ring.getBuffer(1)!;
+      expect(ring.count).toBe(1);
+      app.step();
+      p.impulse(id, right);
+      ring.capture(world);
+      const hash = world.stateHash(),
+        before = world.restoreCount;
+      expect(() => ring.restore(world, 1)).toThrow(/image/);
+      expect(() => world.restore(broken)).toThrow(/image/);
+      expect(world.restoreCount).toBe(before);
+      expect(world.stateHash()).toBe(hash);
+      expect(p.ray({ x: 0, y: 4, z: 0 }, down, 5)[0]!.body).toBe(id);
+      app.step();
+      const motion = world.stateHash();
+      expect(ring.restore(world, 2)).toBe(true);
+      app.step();
+      expect(world.stateHash()).toBe(motion);
+    }),
+);
 
 for (const substeps of [1, 4])
   test(`loads and axis locks at ${substeps} subdivisions`, () =>
@@ -217,6 +235,7 @@ test("a child trigger follows its fixed ancestor and retires its old lifetime on
     app.step();
     expect(p.pairs()).toEqual([{ a: first, b: other, bodyA: fixed, bodyB: other, sensor: true }]);
     const checkpoint = world.snapshot();
+    const rings = captureHistory(app);
     function replace() {
       events.length = 0;
       world.destroyImmediate(first);
@@ -237,6 +256,43 @@ test("a child trigger follows its fixed ancestor and retires its old lifetime on
     ]);
     world.restore(checkpoint);
     expect(replace()).toEqual(result);
+    for (const ring of rings) {
+      expect(ring.restoreLatest(world)).toBe(true);
+      expect(p.pairs()).toEqual([{ a: first, b: other, bodyA: fixed, bodyB: other, sensor: true }]);
+      expect(replace()).toEqual(result);
+    }
+  }));
+
+test("restored child colliders retain committed queries and apply pending edits on the next step", () =>
+  scenario((app, physics) => {
+    const { world } = app;
+    const fixed = spawn(app, 0, 0, "fixed", null);
+    const child = world.spawn();
+    world.relate(child, ChildOf, fixed);
+    addTransform3D(world, child);
+    world.add(child, Collider3D);
+    const hit = (x: number) => physics.ray({ x, y: 2, z: 0 }, down, 4)[0]?.collider;
+    app.step();
+    world.setField(child, Transform3D, "x", 3);
+    const pending = world.snapshot();
+    app.step();
+    const moved = world.stateHash();
+    expect(hit(3)).toBe(child);
+    // The future cache has the pending local pose but a different committed frame.
+    world.restore(pending);
+    expect(hit(0)).toBe(child);
+    expect(hit(3)).toBeUndefined();
+    app.step();
+    expect(world.stateHash()).toBe(moved);
+    expect(hit(3)).toBe(child);
+    // The committed row now matches. Pending pose and collider edits still take effect.
+    world.setField(child, Transform3D, "x", 5);
+    world.setField(child, Collider3D, "x", 2);
+    world.restore(world.snapshot());
+    expect(hit(3)).toBe(child);
+    app.step();
+    expect(hit(3)).toBeUndefined();
+    expect(hit(7)).toBe(child);
   }));
 
 test("a sphere needs CCD to hit the thin dynamic target", () =>
@@ -295,6 +351,7 @@ for (const type of ["fixed", "spherical", "prismatic", "revolute"] as const)
       world.relate(e, JointBodyB3D, b);
       app.stepN(50);
       const checkpoint = world.snapshot();
+      const rings = captureHistory(app);
       const run = () => {
         app.stepN(120);
         const joint = p.debug().joints[0]!;
@@ -316,6 +373,10 @@ for (const type of ["fixed", "spherical", "prismatic", "revolute"] as const)
       const hash = run();
       world.restore(checkpoint);
       expect(run()).toBe(hash);
+      for (const ring of rings) {
+        expect(ring.restoreLatest(world)).toBe(true);
+        expect(run()).toBe(hash);
+      }
     }));
 
 test("a moving hull lands on an indexed ramp beside asymmetric terrain, with stable heights after restore", () => {
@@ -453,27 +514,32 @@ test("a throwing velocity observer cannot publish a partially solved pose", () =
     expect(p.debug().colliders[0]!.pose.y).toBeLessThan(1);
   }));
 
-test("queries stop after a failed restore observer until a known-good checkpoint is installed", () =>
-  scenario((app, p) => {
-    const { world } = app;
-    const box = spawn(app, 0, 2);
-    app.step();
-    const checkpoint = world.snapshot();
-    const off = world.observe(RigidBody3D, {
-      onAdd: () => () => {
-        throw new Error("retired");
-      },
-    });
-    spawn(app, 2, 3);
-    expect(() => world.restore(checkpoint)).toThrow("retired");
-    off();
-    expect(() => p.pairs()).toThrow("faulted");
-    expect(() => app.step()).toThrow("faulted");
-    world.restore(checkpoint);
-    expect(p.ray({ x: 0, y: 4, z: 0 }, down, 5)[0]!.body).toBe(box);
-    app.step();
-    expect(p.stepIndex).toBe(2);
-  }));
+test.each(["full", "pages"] as const)(
+  "queries stop after a failed %s restore observer until a known-good checkpoint is installed",
+  (storage) =>
+    scenario((app, p) => {
+      const { world } = app;
+      const box = spawn(app, 0, 2);
+      app.step();
+      const checkpoint = world.snapshot();
+      const ring = new SnapshotRing(world, 2, { storage, maxBytes: 8 << 20 });
+      ring.capture(world);
+      const off = world.observe(RigidBody3D, {
+        onAdd: () => () => {
+          throw new Error("retired");
+        },
+      });
+      spawn(app, 2, 3);
+      expect(() => ring.restoreLatest(world)).toThrow("retired");
+      off();
+      expect(() => p.pairs()).toThrow("faulted");
+      expect(() => app.step()).toThrow("faulted");
+      world.restore(checkpoint);
+      expect(p.ray({ x: 0, y: 4, z: 0 }, down, 5)[0]!.body).toBe(box);
+      app.step();
+      expect(p.stepIndex).toBe(2);
+    }),
+);
 
 test("a failed solve blocks game hooks and recovery failure terminates the session", () =>
   runTest(

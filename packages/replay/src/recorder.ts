@@ -108,8 +108,7 @@ export function createRecorder(options: RecorderOptions): Recorder {
     track = [last, ended].find((each) => each && wentThrough(each, step, hash)) ?? {
       firstStep: step,
       initialHash: hash,
-      // Hashing made the bytes comparable, so the copy can skip that.
-      state: world.snapshot(undefined, { canonicalNaN: false }),
+      state: world.snapshot(),
       steps: [],
       later: [],
     };
@@ -152,7 +151,7 @@ export function createRecorder(options: RecorderOptions): Recorder {
     of.steps.push({ input, hash: world.stateHash() });
     pendingInput = undefined;
     if (!keepSteps || !canRestore || (stepIndex - of.firstStep) % keepSteps !== 0) return;
-    of.later.push({ step: stepIndex, bytes: world.snapshot(undefined, { canonicalNaN: false }) });
+    of.later.push({ step: stepIndex, bytes: world.snapshot() });
     const [next, after] = of.later;
     if (!next || !after) return;
     // Enough steps follow `next` now: the beginning goes.

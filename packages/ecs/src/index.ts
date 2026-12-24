@@ -130,11 +130,14 @@ export {
   SnapshotRing,
   inspectSnapshot,
   type SnapshotEntry,
+  type SnapshotRingOptions,
+  type SnapshotRingStats,
   type SnapshotReport,
   type SnapshotTableReport,
 } from "./snapshot";
 
 export {
+  ARENA_FORMAT,
   World,
   createWorld,
   type ComponentHook,

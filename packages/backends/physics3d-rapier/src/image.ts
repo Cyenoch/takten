@@ -183,9 +183,8 @@ class Cursor {
         invalid("handle mapping");
       seen.add(handle);
       last = id;
-      const values = this.floats.slice(this.offset, this.offset + table.width);
+      rows.set(id, table.restore(id, a, b, this.floats, this.offset));
       this.offset += table.width;
-      rows.set(id, table.restore(id, a, b, values));
       handles.set(id, handle);
     }
     return rows;

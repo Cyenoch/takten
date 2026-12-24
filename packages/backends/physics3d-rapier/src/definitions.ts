@@ -1,9 +1,8 @@
 import {
-  entitySlot,
   NULL_ENTITY,
   With,
   type AnyScalarFieldDef,
-  type DenseComponentDef,
+  type AnyDataComponentDef,
   type ComponentSnapshot,
   type EntityId,
   type World,
@@ -63,7 +62,7 @@ export class Definitions<S extends Fields> {
 
   constructor(
     private readonly world: World,
-    private readonly def: DenseComponentDef<string, S>,
+    private readonly def: AnyDataComponentDef<S>,
   ) {
     this.query = world.query(With(def));
     const columns = world.readColumns(def);
@@ -91,7 +90,8 @@ export class Definitions<S extends Fields> {
   }
 
   matches(row: Definition<ComponentSnapshot<S>>) {
-    const slot = entitySlot(row.id);
+    const slot = this.world.indexOf(row.id, this.def);
+    if (slot < 0) return false;
     const columns = this.columns;
     for (let i = 0; i < columns.length; i++) if (columns[i]![slot] !== row.values[i]) return false;
     return true;
@@ -112,7 +112,7 @@ export class Definitions<S extends Fields> {
       this.matches(previous)
     )
       return previous;
-    const slot = entitySlot(id);
+    const slot = this.world.indexOf(id, this.def);
     const columns = this.columns;
     const values = new Float32Array(this.width);
     for (let i = 0; i < columns.length; i++) values[i] = columns[i]![slot]!;
@@ -136,7 +136,16 @@ export class Definitions<S extends Fields> {
     return row;
   }
 
-  restore(id: EntityId, a: EntityId, b: EntityId, values: Float32Array) {
+  restore(id: EntityId, a: EntityId, b: EntityId, image: Float32Array, offset: number) {
+    // A direct child's packed values include all seven rounded local frame fields.
+    // Only an exact match in this World can carry the f64 input cache across a rewind.
+    const prior = this.rows.get(id);
+    if (prior?.directPose && prior.a === a && prior.b === b) {
+      let i = 0;
+      while (i < this.width && Object.is(prior.values[i], image[offset + i])) i++;
+      if (i === this.width) return prior;
+    }
+    const values = image.slice(offset, offset + this.width);
     const data: Record<string, string | number | boolean> = {};
     const width = this.keys.length;
     for (let i = 0; i < width; i++) {

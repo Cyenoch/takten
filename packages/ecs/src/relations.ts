@@ -143,6 +143,7 @@ function repoint(walkers: number[], from: number, to: number): void {
  */
 export class ExclusiveRelationStore {
   readonly kind = "exclusive" as const;
+  revision = 0;
   readonly def: ExclusiveRelationDef;
   readonly targetSlot: Uint16Array;
   readonly firstChild: Uint16Array;
@@ -203,6 +204,7 @@ export class ExclusiveRelationStore {
       this.unrelate(sourceSlot);
     }
 
+    this.revision++;
     const oldFirst = this.firstChild[targetSlot] as number;
     this.targetSlot[sourceSlot] = targetSlot;
     this.nextSibling[sourceSlot] = oldFirst;
@@ -219,6 +221,7 @@ export class ExclusiveRelationStore {
     const target = this.targetSlot[sourceSlot] as number;
     if (target === 0) return false;
 
+    this.revision++;
     const prev = this.prevSibling[sourceSlot] as number;
     const next = this.nextSibling[sourceSlot] as number;
 
@@ -289,6 +292,7 @@ export class ExclusiveRelationStore {
 
     let child = this.firstChild[slot] as number;
     if (child === 0) return 0;
+    this.revision++;
     this.firstChild[slot] = 0;
     const shouldCascade = this.def.onDeleteTarget === "cascade";
     let detached = 0;

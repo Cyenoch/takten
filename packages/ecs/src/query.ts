@@ -173,9 +173,8 @@ type AnyCallback = (...args: unknown[]) => void;
  * - Primary: `each((eid, c0, c1, ...) => ...)` using reusable monomorphic cursors (zero `!`).
  * - Fast-path escape hatch: `forEachSlot((slot, eid) => ...)` / `slots()` paired with `world.col()`.
  *
- * Iteration order is ascending slot order, except when the query is driven by a `sparse`
- * component, where it follows that component's packed order. Both are functions of Arena state
- * only, so they are identical after `restore()`.
+ * Iteration order is ascending slot order, except when a sparse component drives
+ * the query in packed order. A slotOrder component never drives a query.
  *
  * The result set is frozen while an iteration is running: structural changes made by the callback
  * (prefer `world.commands`) become visible to the next `each`/`count`/`slots` call.
@@ -279,7 +278,7 @@ export class Query<TTerms extends readonly QueryTerm[] = readonly QueryTerm[]> {
       if (parsed.def.storage === "tag") continue;
 
       const store = access.resolveDataStore(parsed.def);
-      if (store.kind === "sparse") {
+      if (store.kind === "sparse" && !store.def.slotOrder) {
         this.sparseDrivers.push(store);
       }
       if (parsed.kind === "with") continue;

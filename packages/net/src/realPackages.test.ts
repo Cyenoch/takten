@@ -19,6 +19,7 @@ import {
   hostGame,
   joinGame,
   MemoryNetwork,
+  Net,
   type ClientSession,
   type HostSession,
   type MemoryNetworkOptions,
@@ -26,6 +27,81 @@ import {
 } from "./index";
 import { arenaMachine } from "./arena.test-support";
 import { runScopedSync } from "./testing";
+import { Timeline } from "./timeline";
+
+function prediction(options: Partial<NetOptions>) {
+  const game = arenaMachine(42, options);
+  const config = game.app.get(Net);
+  game.app.setStepHookEnabled(config.input.liveHook!, false);
+  const timeline = new Timeline(game.app, config);
+  config.finalEvents.begin(() => timeline.settled);
+  return { ...game, config, timeline };
+}
+
+for (const storage of ["full", "pages"] as const) {
+  test.each([0, 1, 10])(
+    `${storage} history plays one impact after a %i-step correction`,
+    (depth) => {
+      const history = { storage, maxBytes: 48 * 1024 ** 2 };
+      const reference = prediction({ history });
+      const predicted = prediction({ history });
+      const end = 20;
+      const from = end - Math.max(1, depth);
+      const remote = new Uint8Array(1 + reference.config.input.byteLength);
+      reference.press("KeyA", true);
+      for (let step = 0; step < end; step++) {
+        const local = new Uint8Array(remote.length);
+        local[0] = 1;
+        reference.config.input.sample(reference.app, step, local.subarray(1));
+        if (step >= from && depth) remote[0] = 1;
+        for (const game of [predicted, reference]) {
+          game.timeline.streams[0]!.push(local);
+          if (game === reference || step < from) game.timeline.streams[1]!.push(remote);
+          game.timeline.advance();
+          game.app.frame(0);
+        }
+      }
+      // Confirm only the first missing step. A longer replay must recapture the rest.
+      const { timeline, app } = predicted;
+      const stream = timeline.streams[1]!;
+      stream.push(remote);
+      expect(timeline.reconcile()).toBe(depth);
+      expect(timeline.history.count).toBe(end - from);
+      while (stream.end < end) stream.push(remote);
+      expect(timeline.reconcile()).toBe(0);
+      app.frame(0);
+      expect(app.world.stateHash()).toBe(reference.app.world.stateHash());
+      expect(predicted.impacts()).toEqual(reference.impacts());
+      expect(predicted.impacts()).toEqual([[16, 0]]);
+      expect(predicted.sounds()).toBe(reference.sounds());
+      expect(predicted.sounds()).toBe(1);
+      timeline.saveCheckpoint();
+      const checkpoint = timeline.finalCheckpoint(end)!;
+      const spectator = prediction({});
+      spectator.timeline.load(checkpoint.step, checkpoint.bytes);
+      expect(spectator.app.world.stateHash()).toBe(checkpoint.hash);
+    },
+  );
+
+  test(`${storage} prediction fails before advancing past its local history budget`, () => {
+    const { timeline } = prediction({ history: { storage, maxBytes: 512 } });
+    const before = timeline.history;
+    expect(() => timeline.advance()).toThrow(/SnapshotRing requires .*available 512/);
+    expect(timeline.step).toBe(0);
+    expect(timeline.history).toEqual(before);
+  });
+}
+
+test.each([1, 2, 3])(
+  "the default prediction window of %i steps accounts for capture scratch",
+  (maxPrediction) => {
+    const { timeline } = prediction({ maxPrediction });
+    timeline.advance();
+    const { scratchBytes, logicalBytes } = timeline.history;
+    expect(logicalBytes).toBeGreaterThan(0);
+    expect(scratchBytes).toBe(maxPrediction < 3 ? 0 : logicalBytes);
+  },
+);
 
 describe("presentation of a corrected step", () => {
   test("an impact is shown once, and one that only exists after the correction is shown too", () => {
@@ -116,11 +192,11 @@ test("a key tapped while the game is frozen reaches the next step", () => {
 });
 
 /** Two machines in the arena. Steps before `settled` can no longer be corrected. */
-function playArena(conditions: MemoryNetworkOptions, net: Partial<NetOptions> = {}) {
+function playArena(conditions: MemoryNetworkOptions, net: Partial<NetOptions> = {}, peer = net) {
   const network = new MemoryNetwork(conditions);
   const clock = { now: () => network.now };
   const a = arenaMachine(1, net);
-  const b = arenaMachine(2, net);
+  const b = arenaMachine(2, peer);
   const host = runScopedSync(hostGame(a.app, { transport: network.host(), clock }));
   const client = runScopedSync(joinGame(b.app, { transport: network.join(), clock }));
   const ends: { machine: typeof a; session: HostSession | ClientSession; settled: number }[] = [
@@ -156,6 +232,23 @@ function playArena(conditions: MemoryNetworkOptions, net: Partial<NetOptions> = 
   };
   return { network, a, b, host, client, run, different, deepest: () => deepest };
 }
+
+test("peers agree across different local history modes and report their own memory", () => {
+  const { host, client, run, different, deepest } = playArena(
+    { latency: 60, jitter: 20, seed: 42 },
+    { history: { storage: "full", maxBytes: 32 * 1024 ** 2 } },
+    { history: { storage: "pages", maxBytes: 16 * 1024 ** 2 } },
+  );
+  run(640);
+  expect(deepest()).toBeGreaterThan(0);
+  expect(different()).toBeUndefined();
+  expect(host.stats.history.logicalBytes).toBeGreaterThan(0);
+  expect(host.stats.history.scratchBytes).toBe(0);
+  expect(host.stats.history.peakBytes).toBeLessThanOrEqual(32 * 1024 ** 2);
+  expect(client.stats.history.scratchBytes).toBeGreaterThan(0);
+  expect(client.stats.history.sharedPages).toBeGreaterThan(0);
+  expect(client.stats.history.peakBytes).toBeLessThanOrEqual(16 * 1024 ** 2);
+});
 
 test.each([
   {

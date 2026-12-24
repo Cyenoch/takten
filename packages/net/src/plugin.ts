@@ -1,4 +1,4 @@
-import { defineRawResource } from "@takten/ecs";
+import { defineRawResource, type SnapshotRingOptions } from "@takten/ecs";
 import { CurrentApp, type App, type Plugin } from "@takten/core";
 import { layoutHash, replayPlugin } from "@takten/replay";
 import { Context, Effect, Layer } from "effect";
@@ -19,6 +19,8 @@ export interface NetOptions {
   readonly version: string;
   /** Most steps that may run on guessed input, and so the most that one correction re-runs. Rollback only; default 12. */
   readonly maxPrediction?: number;
+  /** Local prediction history. Peers may use different budgets or storage. */
+  readonly history?: SnapshotRingOptions;
   /**
    * How often, in steps, the state is hashed and copied to compare it between machines. A difference is then found up
    * to this many steps late: use 1 during development to find the exact step. About a second of copies is kept.
@@ -35,7 +37,8 @@ export interface NetOptions {
 /** The order of a frame callback that comes before those of the game. */
 export const FIRST = -1e9;
 
-export interface NetConfig extends Required<NetOptions> {
+export interface NetConfig extends Required<Omit<NetOptions, "history">> {
+  readonly history?: SnapshotRingOptions;
   /** Has to be equal on all machines. */
   readonly fingerprint: string;
   /** Who still plays once a session is closed and the App goes on by itself. */
@@ -128,6 +131,7 @@ export function netPlugin(options: NetOptions): Plugin {
               input,
               version,
               maxPrediction,
+              history: options.history,
               checkpointEvery,
               maxCatchUp,
               fingerprint: [

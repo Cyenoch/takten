@@ -412,7 +412,7 @@ export function planSparseStore(
   slots: RowTable,
 ): SparseLayoutOffsets {
   const countOffset = layout.reserve(4, 4);
-  const rows = layout.table(countOffset, def.capacity, false, `component:${def.name}`);
+  const rows = layout.table(countOffset, def.capacity, true, `component:${def.name}`);
   return {
     sparse: slots.column(2, SPARSE_ABSENT & 0xff),
     denseSlots: rows.column(2),

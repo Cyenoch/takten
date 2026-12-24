@@ -451,7 +451,25 @@ test("restoreWorld distinguishes rejected raw data from an incompatible layout",
     maxEntities: 2,
     resources: [defineRawResource("Solver", 9, { resizable: true })],
   });
-  expect(() => restoreWorld(incompatible, damaged)).toThrow(/WORLD_LAYOUT/);
+  const initial = incompatible.snapshot();
+  try {
+    restoreWorld(incompatible, damaged);
+    throw new Error("expected layout mismatch");
+  } catch (error) {
+    expect(error).toMatchObject({ code: "WORLD_LAYOUT", cause: { code: "SNAPSHOT_MISMATCH" } });
+    expect((error as SaveError).detail).toContain(
+      `received ${world.layoutHash}, expected ${incompatible.layoutHash}`,
+    );
+    expect((error as SaveError).detail).toMatch(/Arena v\d+.*Regenerate/);
+  }
+  const oversized = { ...damaged, byteLength: incompatible.arenaByteLength + 1 };
+  expect(() => restoreWorld(incompatible, oversized)).toThrow(
+    new RegExp(
+      `WORLD_LAYOUT.*expected layout ${incompatible.layoutHash}.*Arena v[0-9]+.*Regenerate`,
+    ),
+  );
+  expect(incompatible.snapshot()).toEqual(initial);
+  expect(incompatible.restoreCount).toBe(0);
 });
 
 test("restoreWorld rejects malformed or truncated varint zero-runs with CORRUPT", () => {

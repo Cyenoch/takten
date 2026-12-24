@@ -1,4 +1,4 @@
-import { bool, defineComponent, eid, f64 } from "@takten/ecs";
+import { bool, defineComponent, defineTag, eid, f64 } from "@takten/ecs";
 
 const zero = f64(0);
 const one = f64(1);
@@ -17,6 +17,9 @@ const pose = {
 
 /** Local pose relative to the nearest spatial ancestor. Right-handed, +Y up, −Z forward, distances in meters. */
 export const Transform3D = defineComponent("Transform3D", pose);
+
+/** Marks a normally stationary spatial placement. Edits still propagate to every descendant. */
+export const StaticTransform3D = defineTag("StaticTransform3D");
 
 /** Previous local pose for interpolation before hierarchy composition. */
 export const PrevTransform3D = defineComponent("PrevTransform3D", {

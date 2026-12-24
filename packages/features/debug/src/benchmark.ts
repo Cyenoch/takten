@@ -1,3 +1,5 @@
+import type { SnapshotRingStats } from "@takten/ecs";
+
 export const SPATIAL_RECIPE = {
   name: "spatial-frame-costs-v1",
   rounds: 5,
@@ -77,6 +79,10 @@ export interface BenchmarkRun {
   readonly step: PerformanceWindow;
   readonly frame: PerformanceWindow;
   readonly checkpoint?: PerformanceWindow;
+  readonly history?: SnapshotRingStats;
+  readonly capture?: PerformanceWindow;
+  readonly hash?: PerformanceWindow;
+  readonly restore?: PerformanceWindow;
   readonly interval?: PerformanceWindow;
   readonly gpu?: PerformanceWindow;
   readonly gpuUnavailable?: string;
@@ -88,6 +94,7 @@ export interface BenchmarkRun {
 
 export interface CorrectionTraceMeasurement {
   readonly correctionSteps: 0 | 1 | 10;
+  readonly confirmedSounds?: number;
   readonly window: PerformanceWindow;
   readonly wholeNetworkFrame?: PerformanceWindow;
   readonly stateHash: string;

@@ -178,7 +178,7 @@ export class Assembly {
     } = this;
     if (id === body) return colliders.resolve(id, body);
     // A direct child has exactly one transform between its shape and its owner.
-    // Compare the f64 inputs, not the rounded Rapier frame. Restored rows start cold.
+    // Even after a restore, pending ECS edits can differ from the committed solver frame.
     const isDirectChild = world.getTarget(id, ChildOf) === body && world.has(id, Transform3D);
     if (isDirectChild && previous?.a === body) {
       const pose = previous.directPose;

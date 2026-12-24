@@ -199,7 +199,7 @@ function popcount32(value: number): number {
  * Part of every layout fingerprint. Raise it when the same definitions get another place in the Arena or in copies of
  * it, so that snapshots and saves from before are refused instead of read wrongly.
  */
-const ARENA_FORMAT = 3;
+export const ARENA_FORMAT = 4;
 
 export interface SnapshotSlot {
   room: Uint8Array;
@@ -310,15 +310,20 @@ export function inspectWorldSnapshot(world: World): SnapshotReport {
   return w.arena.inspectSnapshot();
 }
 
-/** Package-internal capture for `SnapshotBuffer` and `SnapshotRing` into an owned slot. */
+/** Owned buffers can measure and copy directly after checking the step boundary. */
+export function snapshotArena(world: World): ArenaBuffer {
+  const w = world as unknown as WorldSnapshotInternals;
+  w.assertSnapshotReady();
+  return w.arena;
+}
+
+/** Package-internal capture for `SnapshotBuffer` into an owned slot. */
 export function captureSnapshotSlot(
   world: World,
   slot: SnapshotSlot,
   canonicalNaN: boolean,
 ): number {
-  const w = world as unknown as WorldSnapshotInternals;
-  w.assertSnapshotReady();
-  const arena = w.arena;
+  const arena = snapshotArena(world);
   if (canonicalNaN) arena.normalizeFloats();
   const length = arena.measure();
   const grown = length > slot.room.byteLength;
@@ -382,7 +387,7 @@ function replaceWorld(
   ) {
     throw new EcsError(
       "SNAPSHOT_MISMATCH",
-      "Snapshot was captured from a World with a different layout or snapshot format version (maxEntities, components, relations or resources differ)",
+      `Snapshot has a different layout or snapshot format version (received ${view.byteLength < at + 4 ? "truncated header" : new DataView(view.buffer, view.byteOffset).getUint32(at, true)}, expected ${world.layoutHash}, Arena v${ARENA_FORMAT}). Regenerate checkpoints and recordings with this build.`,
     );
   }
   if (session) replaceWithOwners(w, view, session);
@@ -403,7 +408,10 @@ function replaceWorld(
       firstError = error;
     }
   }
-  if (failed) throw firstError;
+  if (failed) {
+    world.faultStep();
+    throw firstError;
+  }
 }
 
 /**
@@ -513,13 +521,21 @@ export class World {
     const bitsetOffsets = planComponentBitsets(layout, compDefs.length, wordCount);
 
     const storeOffsets = compDefs.map(
-      (def): StoreLayoutOffsets | SparseLayoutOffsets | undefined => {
+      (def, index): StoreLayoutOffsets | SparseLayoutOffsets | undefined => {
         if (def.storage === "dense") {
           signature += `|dense:${JSON.stringify(def.name)}{${schemaSignature(def.schema)}}`;
-          return planDenseStore(def, slots);
+          const table = layout.table(
+            slots.countOffset,
+            slotCount,
+            false,
+            `component:${def.name}`,
+            bitsetOffsets[index],
+          );
+          return planDenseStore(def, table);
         }
         if (def.storage === "sparse") {
           signature += `|sparse:${JSON.stringify(def.name)}:${def.capacity}{${schemaSignature(def.schema)}}`;
+          if (def.slotOrder) signature += "|slotOrder";
           if (def.compatibility !== undefined)
             signature += "|keys:" + JSON.stringify(def.compatibility);
           return planSparseStore(layout, def, slots);
@@ -1668,6 +1684,15 @@ export class World {
     const store = this.relationStore(rel);
     if (!this.entityIndex.isAlive(source) || !this.entityIndex.isAlive(target)) return false;
     return store.has(entitySlot(source), entitySlot(target));
+  }
+
+  /** Cache invalidation token for exclusive edges, pending destruction and relevant memberships. */
+  hierarchyRevision(rel: ExclusiveRelationDef, components: readonly AnyComponentDef[]): number {
+    this.assertUsable();
+    const store = this.relationStore(rel) as ExclusiveRelationStore;
+    let revision = store.revision + this.entityIndex.pendingVersion + this.restoreCount;
+    for (const def of components) revision += this.bitsets.versions[this.compIndex(def)]!;
+    return revision;
   }
 
   getTarget(source: EntityId, rel: ExclusiveRelationDef): EntityId {

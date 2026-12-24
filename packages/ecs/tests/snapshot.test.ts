@@ -787,20 +787,25 @@ describe("SnapshotRing with a state that changes its size", () => {
     }
   });
 
-  test("a capture that the World refuses leaves the state that the slot had", () => {
-    const world = makeWorld();
-    const ring = new SnapshotRing(world, 1);
-    writeImage(world, [1, 2, 3]);
-    ring.capture(world);
-    const hash = world.stateHash();
+  test.each(["full", "pages"] as const)(
+    "a rejected %s capture preserves the slot and statistics",
+    (storage) => {
+      const world = makeWorld();
+      const ring = new SnapshotRing(world, 1, { storage, maxBytes: 1 << 20 });
+      writeImage(world, [1, 2, 3]);
+      ring.capture(world);
+      const before = ring.stats();
+      const hash = world.stateHash();
 
-    writeImage(world, long);
-    world.commands.destroy(world.spawn());
-    expect(codeOf(() => ring.capture(world))).toBe("INVALID_OPERATION");
-    expect(ring.restoreLatest(world)).toBe(true);
-    expect(world.stateHash()).toBe(hash);
-    expect(imageOf(world)).toEqual([1, 2, 3]);
-  });
+      writeImage(world, long);
+      world.commands.destroy(world.spawn());
+      expect(codeOf(() => ring.capture(world))).toBe("INVALID_OPERATION");
+      expect(ring.stats()).toEqual(before);
+      expect(ring.restoreLatest(world)).toBe(true);
+      expect(world.stateHash()).toBe(hash);
+      expect(imageOf(world)).toEqual([1, 2, 3]);
+    },
+  );
 
   test("a slot damaged through getBuffer is refused, and the World and the later snapshots stay", () => {
     // Small enough that a snapshot is one piece from the start of the Arena.
@@ -911,4 +916,177 @@ describe("inspectSnapshot", () => {
     expect(report.tables.find((t) => t.owner === "component:SmallSparse")?.rows).toBe(1);
     expect(report.tables.find((t) => t.owner === "resource:Notes")?.rows).toBe(9);
   });
+});
+
+describe("shared rollback history", () => {
+  const options = { storage: "pages", maxBytes: 1 << 20 } as const;
+
+  test("10,000 variable-length captures, replacements, forks and clears agree with full storage", () => {
+    const Payload = defineRawResource("Payload", 12_317, { resizable: true });
+    const world = createWorld({ maxEntities: 8, resources: [Payload] });
+    const full = new SnapshotRing(world, 7);
+    const pages = new SnapshotRing(world, 7, options);
+    const ticks: number[] = [];
+    let seed = 42;
+    const random = (n: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed % n;
+    };
+    for (let i = 0; i < 10_000; i++) {
+      const op = random(100);
+      if (op < 2) {
+        full.clear();
+        pages.clear();
+        ticks.length = 0;
+        expect(pages.stats().sharedPages).toBe(0);
+      } else if (ticks.length && op < 24) {
+        const tick = ticks[random(ticks.length)]!;
+        expect(full.restore(world, tick)).toBe(true);
+        const expected = world.snapshot();
+        expect(pages.restore(world, tick)).toBe(true);
+        expect(world.snapshot()).toEqual(expected);
+        ticks.length = ticks.lastIndexOf(tick) + 1;
+      } else {
+        if (op > 43) world.advanceTick();
+        const data = world.resizeRawResource(Payload, 8100 + random(4218));
+        data[random(data.length)] = random(256);
+        expect(pages.capture(world)).toEqual(full.capture(world));
+        ticks.push(world.tick);
+        if (ticks.length > 7) ticks.shift();
+      }
+      const stats = pages.stats();
+      expect(stats.count).toBe(ticks.length);
+      expect(stats.logicalBytes).toBe(full.stats().logicalBytes);
+      expect(stats.residentBytes).toBeLessThanOrEqual(stats.peakBytes);
+      expect(stats.peakBytes).toBeLessThanOrEqual(options.maxBytes);
+      expect(pages.latestTick).toBe(full.latestTick);
+      for (const tick of ticks) expect(pages.getBuffer(tick)).toEqual(full.getBuffer(tick));
+    }
+  });
+
+  test("immutable pages, writable full views, short destinations and raw NaN payloads", () => {
+    const world = makeWorld();
+    const e = world.spawn();
+    world.add(e, Body);
+    world.add(e, Wide);
+    const field = world.col(Body, "x");
+    new DataView(field.buffer).setBigUint64(
+      field.byteOffset + 8 * world.slotOf(e),
+      0x7ff8000000000042n,
+      true,
+    );
+    const raw = world.snapshot(undefined, { canonicalNaN: false });
+    const full = new SnapshotRing(world, 2);
+    const pages = new SnapshotRing(world, 2, options);
+    for (const ring of [full, pages]) {
+      ring.capture(world);
+      expect(ring.copyInto(1, raw)).toBeUndefined();
+      const short = new Uint8Array(raw.length - 1).fill(7);
+      expect(() => ring.copyInto(0, short)).toThrow(String(raw.length));
+      expect(short.every((byte) => byte === 7)).toBe(true);
+      const out = new Uint8Array(raw.length + 1).fill(7);
+      expect(ring.copyInto(0, out)).toBe(raw.length);
+      expect(raw).toEqual(out.slice(0, -1));
+      expect(out.at(-1)).toBe(7);
+      ring.getBuffer(0)!.fill(0);
+    }
+    expect(full.getBuffer(0)!.every((byte) => !byte)).toBe(true);
+    expect(pages.getBuffer(0)).toEqual(raw);
+    const canonical = world.snapshot();
+    expect(canonical).not.toEqual(raw);
+    expect(world.stateHash()).toBe(xxHash32Words(new Uint32Array(canonical.buffer)));
+    pages.restoreLatest(world);
+    expect(world.snapshot(undefined, { canonicalNaN: false })).toEqual(raw);
+    expect(world.snapshot()).toEqual(canonical);
+  });
+
+  test("one byte short at wrap keeps the old branch and its shared pages", () => {
+    const world = makeWorld();
+    const id = world.spawn();
+    world.add(id, Wide);
+    const first = world.snapshot();
+    const fill = (ring: SnapshotRing) => {
+      world.restore(first);
+      ring.capture(world);
+      world.advanceTick();
+      ring.capture(world);
+      expect(ring.stats().sharedPages).toBeGreaterThan(0);
+      world.advanceTick();
+    };
+    const measured = new SnapshotRing(world, 2, options);
+    fill(measured);
+    measured.capture(world);
+    const required = measured.stats().peakBytes;
+    const ring = new SnapshotRing(world, 2, { storage: "pages", maxBytes: required - 1 });
+    fill(ring);
+    const before = ring.stats();
+    expect(() => ring.capture(world)).toThrow(
+      `requires ${required} bytes, available ${required - 1}`,
+    );
+    expect(ring.stats()).toEqual(before);
+    expect(ring.latestTick).toBe(1);
+    expect(ring.getBuffer(0)).toEqual(first);
+    expect(ring.getBuffer(1)).toEqual(measured.getBuffer(1));
+    expect(ring.has(2)).toBe(false);
+  });
+
+  test.each(["full", "pages"] as const)(
+    "a %s restore hides the future, preserves observer captures and faults after publication",
+    (storage) => {
+      let ring: SnapshotRing;
+      let fail = true;
+      const Observer = defineRuntimeResource("Observer", {
+        create: () => 0,
+        onRestore: (_, world) => {
+          expect(ring.has(1)).toBe(false);
+          if (!fail) return;
+          world.advanceTick();
+          world.advanceTick();
+          ring.capture(world);
+          throw new Error("observer failed");
+        },
+      });
+      const world = createWorld({ maxEntities: 8, resources: [Observer] });
+      ring = new SnapshotRing(world, 3, { ...options, storage });
+      ring.capture(world);
+      world.advanceTick();
+      ring.capture(world);
+      expect(() => ring.restore(world, 0)).toThrow("observer failed");
+      expect(ring.latestTick).toBe(2);
+      expect(world.restoreStatus).toBe("faulted");
+      expect(() => ring.capture(world)).toThrow("faulted");
+      fail = false;
+      expect(ring.restoreLatest(world)).toBe(true);
+      expect(world.tick).toBe(2);
+      expect(world.restoreStatus).toBe("ready");
+    },
+  );
+});
+
+test("dense prefixes shrink on removal, restore through unaligned views, and reject foreign layouts", () => {
+  const world = makeWorld();
+  const id = world.spawn();
+  world.add(id, Wide);
+  const empty = world.snapshot();
+  const last = world.spawn();
+  world.add(last, Body, { hp: 99 });
+  const live = world.snapshot();
+  expect(inspectSnapshot(world).tables.find((t) => t.owner === "component:Body")?.rows).toBe(1);
+  world.remove(last, Body);
+  const smaller = world.snapshot();
+  expect(smaller.length).toBeLessThan(live.length);
+  const offset = new Uint8Array(live.length + 1).subarray(1);
+  offset.set(live);
+  world.restore(offset);
+  expect(world.get(last, Body).hp).toBe(99);
+  world.restore(empty);
+  expect(world.spawn()).toBe(last);
+  expect(world.snapshot()).toEqual(smaller);
+  const foreign = makeWorld(33);
+  const before = world.restoreCount;
+  expect(() => world.restore(foreign.snapshot())).toThrow(
+    `received ${foreign.layoutHash}, expected ${world.layoutHash}, Arena v4`,
+  );
+  expect(world.restoreCount).toBe(before);
+  expect(world.snapshot()).toEqual(smaller);
 });

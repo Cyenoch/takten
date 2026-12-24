@@ -14,6 +14,7 @@ export function relaySimulation<E, R, Out>(builder: AppBuilder<E, R, Out>, start
       physics3dPlugin({
         backend: rapierPhysics3d(),
         motors: true,
+        capacity: { characters: entrants },
         settings: { gravityY: -18, substeps: 1 },
       }),
     )

@@ -548,7 +548,7 @@ function prepare(
   if (layout !== recording.layoutHash) {
     throw new ReplayError(
       "LAYOUT_MISMATCH",
-      `the recording was made with component layout ${recording.layoutHash}, this build has ${layout}: components, relations, resources or maxEntities changed, so its state hashes cannot be compared`,
+      `the recording was made with component layout ${recording.layoutHash}, this build has ${layout}: components, relations, resources or maxEntities changed, so its state hashes cannot be compared. Regenerate the recording with this build.`,
     );
   }
   const activeInputs = resolveInputs(app.world, inputs, strictInputs);

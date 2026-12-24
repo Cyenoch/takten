@@ -466,6 +466,8 @@
         "@takten/ai": "workspace:*",
         "@takten/animation": "workspace:*",
         "@takten/assets": "workspace:*",
+        "@takten/audio": "workspace:*",
+        "@takten/audio-silent": "workspace:*",
         "@takten/input": "workspace:*",
         "@takten/navigation": "workspace:*",
         "@takten/net": "workspace:*",

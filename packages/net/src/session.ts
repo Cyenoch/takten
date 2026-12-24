@@ -1,3 +1,4 @@
+import type { SnapshotRingStats } from "@takten/ecs";
 import type { App, FrameClock } from "@takten/core";
 import { logger } from "@takten/log";
 import type { EntityDifference } from "@takten/replay";
@@ -62,6 +63,7 @@ export interface Desync {
 }
 
 export interface SessionStats {
+  readonly history: SnapshotRingStats;
   /** Milliseconds to the host and back; on the host, to the slowest client. Undefined until measured. */
   readonly rtt: number | undefined;
   /** Steps that currently rest on guessed input. */
@@ -204,6 +206,7 @@ export abstract class Session {
     const { step, confirmed, rollbacks, resimulated } = this.timeline;
     return {
       rtt,
+      history: this.timeline.history,
       predicted: Math.max(0, step - confirmed),
       rollbacks,
       resimulated,

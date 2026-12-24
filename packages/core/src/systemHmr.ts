@@ -157,7 +157,14 @@ function componentDefsMatch(a: AnyComponentDef, b: AnyComponentDef): boolean {
   if (a === b) return true;
   if (a.name !== b.name || a.storage !== b.storage) return false;
   if (a.storage === "tag" || b.storage === "tag") return a.storage === b.storage;
-  if (a.storage === "sparse" && b.storage === "sparse" && a.capacity !== b.capacity) return false;
+  if (
+    a.storage === "sparse" &&
+    b.storage === "sparse" &&
+    (a.capacity !== b.capacity ||
+      a.slotOrder !== b.slotOrder ||
+      a.compatibility !== b.compatibility)
+  )
+    return false;
   return schemasMatch(a.schema, b.schema);
 }
 

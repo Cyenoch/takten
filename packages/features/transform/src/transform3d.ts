@@ -1,11 +1,30 @@
 import { FRAME_ORDER, type App, type Plugin } from "@takten/core";
-import { isNullEntity, NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
+import { entitySlot, isNullEntity, NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
 import { affine3D, type Affine3D, type Pose3D } from "@takten/math";
 
 import { checkPlanar, ChildOf, Transform2D, writeTransformField } from "./components";
-import { GlobalTransform3D, PrevTransform3D, Transform3D } from "./components3d";
+import { GlobalTransform3D, PrevTransform3D, StaticTransform3D, Transform3D } from "./components3d";
+
+export interface TransformStats3D {
+  tested: number;
+  recomposed: number;
+  inherited: number;
+  reset: number;
+  staticEdits: number;
+}
+
+/** Work at the most recent propagation boundary in this World. */
+export function transformStats3D(world: World): Readonly<TransformStats3D> {
+  const state = worlds.get(world);
+  if (!state) throw new Error("[transform3D] World has no spatial transforms");
+  return { ...state.stats };
+}
 
 interface SpatialWorld {
+  readonly stats: TransformStats3D;
+  readonly moving: Uint8Array;
+  readonly invalidated: Uint8Array;
+  propagate?: () => void;
   readonly app: App;
   readonly planar: boolean;
   readonly presentation: boolean;
@@ -28,6 +47,9 @@ function register(app: App, world: World, presentation: boolean): SpatialWorld {
   const state: SpatialWorld = {
     app,
     presentation,
+    stats: { tested: 0, recomposed: 0, inherited: 0, reset: 0, staticEdits: 0 },
+    moving: new Uint8Array(world.maxEntities + 1),
+    invalidated: new Uint8Array(world.maxEntities + 1),
     planar: definitions.has(Transform2D.name),
     samples: new Map<EntityId, Affine3D>(),
     bases: new Map(),
@@ -48,6 +70,7 @@ function register(app: App, world: World, presentation: boolean): SpatialWorld {
     state.samples.clear();
     state.discontinuities.delete(entity);
     state.bases.delete(entity);
+    state.invalidated[entitySlot(entity)] = 1;
     w.remove(entity, GlobalTransform3D);
     w.remove(entity, PrevTransform3D);
   });
@@ -174,7 +197,8 @@ export function sampleTransform3D(world: World, entity: EntityId, alpha: number)
       state.restored !== world.restoreCount)
   )
     return world.get(entity, GlobalTransform3D);
-  if (alpha === 1) return world.get(entity, GlobalTransform3D);
+  if (alpha === 1 || (state && !state.moving[entitySlot(entity)]))
+    return world.get(entity, GlobalTransform3D);
   if (state && state.alpha !== alpha) {
     state.alpha = alpha;
     state.samples.clear();
@@ -218,6 +242,7 @@ function publish(world: World, updates: Update[]): void {
   state?.samples.clear();
   for (const { entity, pose, global } of updates) {
     if (state?.discontinuities.has(entity)) state.discontinuities.set(entity, ++state.revision);
+    if (state) state.invalidated[entitySlot(entity)] = 1;
     world.add(entity, Transform3D, pose);
     world.add(entity, GlobalTransform3D, global);
     const parent = spatialParent(world, world.getTarget(entity, ChildOf));
@@ -296,88 +321,253 @@ export function reparent3D(
 export function setPresentationBasis3D(world: World, entity: EntityId, basis: Affine3D) {
   const state = worlds.get(world);
   if (!state?.presentation) invalid(entity, "a display basis requires presentation storage");
-  state.bases.set(entity, basis);
+  const prior = state.bases.get(entity);
+  if (prior && matrixFields.every((key) => Object.is(prior[key], basis[key]))) return;
+  state.bases.set(entity, { ...basis });
+  state.invalidated[entitySlot(entity)] = 1;
 }
 
-function propagation(world: World, presentation: boolean) {
-  const bases = presentation ? worlds.get(world)?.bases : undefined;
+const spatialComponents = [
+  Transform3D,
+  GlobalTransform3D,
+  PrevTransform3D,
+  StaticTransform3D,
+] as const;
+const matrixFields = Object.keys(GlobalTransform3D.schema) as (keyof Affine3D)[];
+const fields = Object.keys(Transform3D.schema) as (keyof Pose3D)[];
+type PoseColumns = { readonly [K in keyof Pose3D]: Readonly<Float64Array> };
+
+function sameLocal(a: PoseColumns, b: PoseColumns, i: number) {
+  return (
+    Object.is(a.x[i], b.x[i]) &&
+    Object.is(a.y[i], b.y[i]) &&
+    Object.is(a.z[i], b.z[i]) &&
+    Object.is(a.qx[i], b.qx[i]) &&
+    Object.is(a.qy[i], b.qy[i]) &&
+    Object.is(a.qz[i], b.qz[i]) &&
+    Object.is(a.qw[i], b.qw[i]) &&
+    Object.is(a.scaleX[i], b.scaleX[i]) &&
+    Object.is(a.scaleY[i], b.scaleY[i]) &&
+    Object.is(a.scaleZ[i], b.scaleZ[i])
+  );
+}
+
+type MatrixColumns = { readonly [K in keyof Affine3D]: Readonly<Float64Array> };
+
+function sameMatrix(a: MatrixColumns, b: MatrixColumns, i: number) {
+  return (
+    Object.is(a.m00[i], b.m00[i]) &&
+    Object.is(a.m01[i], b.m01[i]) &&
+    Object.is(a.m02[i], b.m02[i]) &&
+    Object.is(a.m03[i], b.m03[i]) &&
+    Object.is(a.m10[i], b.m10[i]) &&
+    Object.is(a.m11[i], b.m11[i]) &&
+    Object.is(a.m12[i], b.m12[i]) &&
+    Object.is(a.m13[i], b.m13[i]) &&
+    Object.is(a.m20[i], b.m20[i]) &&
+    Object.is(a.m21[i], b.m21[i]) &&
+    Object.is(a.m22[i], b.m22[i]) &&
+    Object.is(a.m23[i], b.m23[i])
+  );
+}
+
+function writeMatrixField(
+  world: World,
+  entity: EntityId,
+  slot: number,
+  field: keyof Affine3D,
+  column: Float64Array,
+  cache: Float64Array,
+  value: number,
+) {
+  if (!Number.isFinite(value)) invalid(entity, `non-finite GlobalTransform3D.${field}`);
+  writeTransformField(world, column, slot, value);
+  cache[slot] = value;
+}
+
+function propagation(world: World, state: SpatialWorld) {
+  const { stats, moving, invalidated, presentation } = state;
+  const watch = state.planar ? [...spatialComponents, Transform2D] : spatialComponents;
   const all = world.query(Transform3D);
-  const changed = new Set<EntityId>();
-  const stack: EntityId[] = [];
+  const order: EntityId[] = [];
   const parents: EntityId[] = [];
+  const stack: EntityId[] = [];
+  const ancestors: EntityId[] = [];
+  const size = world.maxEntities + 1;
+  const owners = new Uint32Array(size);
+  const dirty = new Uint8Array(size);
+  const reset = new Uint8Array(size);
+  const cached = Object.fromEntries(fields.map((key) => [key, new Float64Array(size)])) as Record<
+    keyof Pose3D,
+    Float64Array
+  >;
+  const cachedGlobal = Object.fromEntries(
+    matrixFields.map((key) => [key, new Float64Array(size)]),
+  ) as Record<keyof Affine3D, Float64Array>;
   const current = world.columns(Transform3D);
   const previous = world.columns(PrevTransform3D);
   const global = world.columns(GlobalTransform3D);
-  const fields = Object.keys(current) as (keyof Pose3D)[];
-  const entries = Object.keys(global) as (keyof Affine3D)[];
   const pose = identityPose();
   const local = affine3D.identity();
   const above = affine3D.identity();
+  let topology = -1;
+  let restored = world.restoreCount;
 
-  const propagate = (entity: EntityId, parent: EntityId) => {
-    const slot = world.slotOf(entity);
-    for (const key of fields) pose[key] = current[key][slot]!;
-    checkedPose(entity, pose);
-    writeTransformField(world, current.qx, slot, pose.qx);
-    writeTransformField(world, current.qy, slot, pose.qy);
-    writeTransformField(world, current.qz, slot, pose.qz);
-    writeTransformField(world, current.qw, slot, pose.qw);
-    const basis = bases?.get(entity);
-    if (basis) Object.assign(local, basis);
-    else affine3D.fromTRS(local, pose);
-    const reparented = previous.parent[slot] !== parent;
-    if (reparented || changed.has(parent)) {
-      changed.add(entity);
-      const state = worlds.get(world);
-      if (state?.discontinuities.has(entity)) state.discontinuities.set(entity, ++state.revision);
-    }
-    let snap = presentation || reparented || previous.snap[slot] === 1;
-    if (!isNullEntity(parent)) {
-      const parentSlot = world.slotOf(parent);
-      for (const key of entries) above[key] = global[key][parentSlot]!;
-      affine3D.multiply(local, above, local);
-      snap ||= previous.snap[parentSlot] === 1;
-    }
-    if (!world.has(entity, GlobalTransform3D)) world.add(entity, GlobalTransform3D);
-    for (const key of entries) {
-      if (!Number.isFinite(local[key])) invalid(entity, `non-finite GlobalTransform3D.${key}`);
-      writeTransformField(world, global[key], slot, local[key]);
-    }
-    if (!world.has(entity, PrevTransform3D)) {
-      world.add(entity, PrevTransform3D);
-      snap = true;
-    }
-    if (snap) {
-      for (const key of fields) writeTransformField(world, previous[key], slot, pose[key]);
-      writeTransformField(world, previous.parent, slot, parent);
-      writeTransformField(world, previous.snap, slot, 1);
-    }
-  };
-
-  return () => {
-    changed.clear();
+  function rebuild() {
+    order.length = parents.length = 0;
     all.each((entity) => {
       if (!isNullEntity(spatialParent(world, world.getTarget(entity, ChildOf)))) return;
       stack.push(entity);
-      parents.push(NULL_ENTITY);
+      ancestors.push(NULL_ENTITY);
       while (stack.length) {
         const at = stack.pop()!;
-        let parent = parents.pop()!;
+        let parent = ancestors.pop()!;
         checkSpatial(world, at);
         if (world.has(at, Transform3D)) {
-          propagate(at, parent);
+          order.push(at);
+          parents.push(parent);
           parent = at;
         }
         world.eachSource(at, ChildOf, (child) => {
           stack.push(child);
-          parents.push(parent);
+          ancestors.push(parent);
         });
       }
     });
+  }
+
+  return () => {
+    const revision = world.hierarchyRevision(ChildOf, watch);
+    const changed = topology !== revision;
+    if (changed) {
+      rebuild();
+      topology = revision;
+    }
+    // A checkpoint can contain a new local pose and the previous global matrix.
+    // Reuse a branch only if both sides of the last composition still agree.
+    const rewound = restored !== world.restoreCount;
+    restored = world.restoreCount;
+    stats.tested = order.length;
+    stats.recomposed = stats.inherited = stats.reset = stats.staticEdits = 0;
+    for (let i = 0; i < order.length; i++) {
+      const entity = order[i]!;
+      const parent = parents[i]!;
+      const slot = entitySlot(entity);
+      const parentSlot = entitySlot(parent);
+      const known = owners[slot] === entity;
+      const edited = !known || !sameLocal(current, cached, slot);
+      const reparented = previous.parent[slot] !== parent;
+      const missing =
+        changed && (!world.has(entity, GlobalTransform3D) || !world.has(entity, PrevTransform3D));
+      const inherited = dirty[parentSlot] === 1;
+      const snap =
+        reparented ||
+        missing ||
+        reset[parentSlot] === 1 ||
+        (!presentation && previous.snap[slot] === 1);
+      reset[slot] = Number(snap);
+      dirty[slot] = Number(
+        edited ||
+          inherited ||
+          snap ||
+          invalidated[slot] ||
+          (rewound && !sameMatrix(global, cachedGlobal, slot)),
+      );
+      // A between-step edit can be undone by a system in this step. Its final
+      // matrix is still valid, but display must interpolate from the edited pose.
+      moving[slot] = Number(
+        !presentation &&
+          !snap &&
+          (moving[parentSlot] ||
+            ((dirty[slot] || moving[slot]) && !sameLocal(current, previous, slot))),
+      );
+      if (!dirty[slot]) continue;
+      stats.recomposed++;
+      if (inherited && !edited) stats.inherited++;
+      if (known && edited && world.has(entity, StaticTransform3D)) stats.staticEdits++;
+      pose.x = current.x[slot]!;
+      pose.y = current.y[slot]!;
+      pose.z = current.z[slot]!;
+      pose.qx = current.qx[slot]!;
+      pose.qy = current.qy[slot]!;
+      pose.qz = current.qz[slot]!;
+      pose.qw = current.qw[slot]!;
+      pose.scaleX = current.scaleX[slot]!;
+      pose.scaleY = current.scaleY[slot]!;
+      pose.scaleZ = current.scaleZ[slot]!;
+      checkedPose(entity, pose);
+      writeTransformField(world, current.qx, slot, pose.qx);
+      writeTransformField(world, current.qy, slot, pose.qy);
+      writeTransformField(world, current.qz, slot, pose.qz);
+      writeTransformField(world, current.qw, slot, pose.qw);
+      const basis = state.bases.get(entity);
+      if (basis) Object.assign(local, basis);
+      else affine3D.fromTRS(local, pose);
+      if (parentSlot) {
+        above.m00 = global.m00[parentSlot]!;
+        above.m01 = global.m01[parentSlot]!;
+        above.m02 = global.m02[parentSlot]!;
+        above.m03 = global.m03[parentSlot]!;
+        above.m10 = global.m10[parentSlot]!;
+        above.m11 = global.m11[parentSlot]!;
+        above.m12 = global.m12[parentSlot]!;
+        above.m13 = global.m13[parentSlot]!;
+        above.m20 = global.m20[parentSlot]!;
+        above.m21 = global.m21[parentSlot]!;
+        above.m22 = global.m22[parentSlot]!;
+        above.m23 = global.m23[parentSlot]!;
+        affine3D.multiply(local, above, local);
+      }
+      if (missing) {
+        if (!world.has(entity, GlobalTransform3D)) world.add(entity, GlobalTransform3D);
+        if (!world.has(entity, PrevTransform3D)) world.add(entity, PrevTransform3D);
+      }
+      writeMatrixField(world, entity, slot, "m00", global.m00, cachedGlobal.m00, local.m00);
+      writeMatrixField(world, entity, slot, "m01", global.m01, cachedGlobal.m01, local.m01);
+      writeMatrixField(world, entity, slot, "m02", global.m02, cachedGlobal.m02, local.m02);
+      writeMatrixField(world, entity, slot, "m03", global.m03, cachedGlobal.m03, local.m03);
+      writeMatrixField(world, entity, slot, "m10", global.m10, cachedGlobal.m10, local.m10);
+      writeMatrixField(world, entity, slot, "m11", global.m11, cachedGlobal.m11, local.m11);
+      writeMatrixField(world, entity, slot, "m12", global.m12, cachedGlobal.m12, local.m12);
+      writeMatrixField(world, entity, slot, "m13", global.m13, cachedGlobal.m13, local.m13);
+      writeMatrixField(world, entity, slot, "m20", global.m20, cachedGlobal.m20, local.m20);
+      writeMatrixField(world, entity, slot, "m21", global.m21, cachedGlobal.m21, local.m21);
+      writeMatrixField(world, entity, slot, "m22", global.m22, cachedGlobal.m22, local.m22);
+      writeMatrixField(world, entity, slot, "m23", global.m23, cachedGlobal.m23, local.m23);
+      if (snap || presentation) {
+        if (snap) {
+          stats.reset++;
+          if (state.discontinuities.has(entity))
+            state.discontinuities.set(entity, ++state.revision);
+        }
+        writeTransformField(world, previous.x, slot, pose.x);
+        writeTransformField(world, previous.y, slot, pose.y);
+        writeTransformField(world, previous.z, slot, pose.z);
+        writeTransformField(world, previous.qx, slot, pose.qx);
+        writeTransformField(world, previous.qy, slot, pose.qy);
+        writeTransformField(world, previous.qz, slot, pose.qz);
+        writeTransformField(world, previous.qw, slot, pose.qw);
+        writeTransformField(world, previous.scaleX, slot, pose.scaleX);
+        writeTransformField(world, previous.scaleY, slot, pose.scaleY);
+        writeTransformField(world, previous.scaleZ, slot, pose.scaleZ);
+        writeTransformField(world, previous.parent, slot, parent);
+        writeTransformField(world, previous.snap, slot, 1);
+      }
+      cached.x[slot] = pose.x;
+      cached.y[slot] = pose.y;
+      cached.z[slot] = pose.z;
+      cached.qx[slot] = pose.qx;
+      cached.qy[slot] = pose.qy;
+      cached.qz[slot] = pose.qz;
+      cached.qw[slot] = pose.qw;
+      cached.scaleX[slot] = pose.scaleX;
+      cached.scaleY[slot] = pose.scaleY;
+      cached.scaleZ[slot] = pose.scaleZ;
+      owners[slot] = entity;
+      invalidated[slot] = 0;
+    }
   };
 }
-
-const spatialComponents = [Transform3D, GlobalTransform3D, PrevTransform3D] as const;
 
 function visuals(app: App) {
   if (!app.hasPresentation) {
@@ -389,8 +579,8 @@ function visuals(app: App) {
     }
   }
   const world = app.hasPresentation ? app.presentation : app.world;
-  register(app, world, true);
-  const propagate = propagation(world, true);
+  const state = register(app, world, true);
+  const propagate = (state.propagate ??= propagation(world, state));
   return () => {
     world.flush();
     propagate();
@@ -418,21 +608,22 @@ const simulation: Plugin = {
       const query = world.query(Transform3D, PrevTransform3D);
       const from = world.readColumns(Transform3D);
       const to = world.columns(PrevTransform3D);
-      const fields = Object.keys(from) as (keyof Pose3D)[];
       return () => {
         state.samples.clear();
         state.epoch = app.executionPhase === "playing" ? app.timelineEpoch : undefined;
         state.restored = world.restoreCount;
-        const slots = query.slots();
-        for (const key of fields) {
-          const source = from[key],
-            dest = to[key];
-          for (const slot of slots) writeTransformField(world, dest, slot, source[slot]!);
+        for (const slot of query.slots()) {
+          if (!sameLocal(from, to, slot)) {
+            state.moving[slot] = 1;
+            for (const key of fields) writeTransformField(world, to[key], slot, from[key][slot]!);
+          }
+          writeTransformField(world, to.snap, slot, 0);
         }
-        for (const slot of slots) writeTransformField(world, to.snap, slot, 0);
       };
     });
-    b.system("last", "transform3D.propagate", (app) => propagation(app.world, false));
+    b.system("last", "transform3D.propagate", (app) =>
+      propagation(app.world, register(app, app.world, false)),
+    );
   },
 };
 

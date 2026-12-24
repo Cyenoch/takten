@@ -1,15 +1,18 @@
 // NODE_ENV=production bun packages/features/debug/bench/spatial.bench.ts
 import { Assets, assetsPlugin } from "@takten/assets";
+import { AudioMixer, audioPlugin } from "@takten/audio";
+import { silentAudio } from "@takten/audio-silent";
 import { buildApp, createApp } from "@takten/core";
 import {
   defineComponent,
   defineEvent,
   f32,
   inspectSnapshot,
+  SnapshotBuffer,
   SnapshotRing,
   xxHash32Words,
 } from "@takten/ecs";
-import { blockInput, Net, netPlugin } from "@takten/net";
+import { blockInput, Net, netPlugin, onFinalEvent } from "@takten/net";
 import { Render, targetTexture } from "@takten/render";
 import { Sprite, spritePlugin } from "@takten/sprite";
 import { addTransform, Transform2D, transformPlugin } from "@takten/transform";
@@ -121,14 +124,15 @@ const buildBenchApp = Effect.fnUntraced(function* (withDebug: boolean, network?:
           world.setField(e, Transform2D, "x", x);
           world.setField(e, Transform2D, "y", y);
         }
-        world.events.drain(WallBounce, (ev) => {
+        world.events.peek(WallBounce, (ev) => {
           eventWords.push(step, ev.entity, ev.axis);
         });
       };
     });
   if (withDebug) builder.use(debugPlugin({ platform }));
+  const audio = silentAudio();
   if (network)
-    builder.use(
+    builder.use(audioPlugin({ backend: audio, sounds: { "bounce.mp3": { limit: false } } })).use(
       netPlugin({
         mode: "rollback",
         version: recipe.name,
@@ -139,6 +143,12 @@ const buildBenchApp = Effect.fnUntraced(function* (withDebug: boolean, network?:
       }),
     );
   const app = yield* buildApp(builder);
+  let delivered = 0;
+  app.onceEvent(
+    WallBounce,
+    (ev) => ev.entity * 2 + ev.axis,
+    () => delivered++,
+  );
   const assets = app.get(Assets);
   const texture = targetTexture(assets, "bench-quad");
   yield* assets.whenLoaded([texture]);
@@ -151,7 +161,16 @@ const buildBenchApp = Effect.fnUntraced(function* (withDebug: boolean, network?:
     app.world.add(e, Unit, { vx: 3 + (i % 5), vy: 2 + (i % 3) });
   }
   app.world.flush();
-  return { app, platform, host, actionWords, eventWords, collisions: () => collisions };
+  return {
+    app,
+    platform,
+    host,
+    audio,
+    actionWords,
+    eventWords,
+    delivered: () => delivered,
+    collisions: () => collisions,
+  };
 });
 
 export const runRound = Effect.fnUntraced(function* (
@@ -165,11 +184,13 @@ export const runRound = Effect.fnUntraced(function* (
   const stepSamples: number[] = [];
   const frameSamples: number[] = [];
   const checkpointSamples: number[] = [];
+  const ring = new SnapshotRing(app.world, 60, { storage: "pages", maxBytes: 48 * 1024 ** 2 });
   let frameBoundaryHash = 0;
   for (let step = 1; step <= STEPS_PER_ROUND; step++) {
     const start = performance.now();
     app.step();
     stepSamples.push(performance.now() - start);
+    ring.capture(app.world);
     if (step === PRESENTATION_FRAMES) frameBoundaryHash = app.world.stateHash();
   }
 
@@ -192,14 +213,25 @@ export const runRound = Effect.fnUntraced(function* (
     throw new Error("Frame replay diverged from the fixed-step run");
 
   // Timed checkpoint comparison: 1,000 snapshot/restore cycles per round.
-  const ring = new SnapshotRing(app.world, 4);
-  const snap = app.world.snapshot();
+  const full = new SnapshotBuffer();
+  const capture: number[] = [];
+  const hash: number[] = [];
+  const restore: number[] = [];
+  const expected = app.world.stateHash();
   const snapReport = withDebug ? app.get(Debug).snapshotCost() : inspectSnapshot(app.world);
   for (let c = 0; c < CHECKPOINT_CYCLES; c++) {
     const t0 = performance.now();
-    ring.capture(app.world);
-    app.world.restore(snap);
-    checkpointSamples.push(performance.now() - t0);
+    full.capture(app.world);
+    const t1 = performance.now();
+    const value = app.world.stateHash();
+    const t2 = performance.now();
+    ring.restoreLatest(app.world);
+    const t3 = performance.now();
+    if (value !== expected) throw new Error("Checkpoint cycle diverged");
+    capture.push(t1 - t0);
+    hash.push(t2 - t1);
+    restore.push(t3 - t2);
+    checkpointSamples.push(t3 - t0);
   }
 
   const actionDigest = hex(xxHash32Words(actionWords, SEED));
@@ -211,6 +243,10 @@ export const runRound = Effect.fnUntraced(function* (
     step: summarizeWindow(stepSamples),
     frame: summarizeWindow(frameSamples),
     checkpoint: summarizeWindow(checkpointSamples),
+    history: ring.stats(),
+    capture: summarizeWindow(capture),
+    hash: summarizeWindow(hash),
+    restore: summarizeWindow(restore),
     gpuUnavailable: "headless",
     workload: {
       scene: "spatial-32-units",
@@ -243,23 +279,41 @@ export const runRound = Effect.fnUntraced(function* (
 });
 
 const measureCorrections = Effect.fnUntraced(function* (withDebug: boolean, depth: 0 | 1 | 10) {
-  // The low three bits of steerAt advance by one. For the zero-depth case the late
-  // block confirms a correct prediction, so reconcile still has input to compare.
+  // In the ten-step correction the last input is still missing during replay.
+  // Predict that one from its predecessor so the last tick must be recaptured.
+  // The preceding input at a 12-step boundary ends in 1 or 5, never 0 or 4.
   const forecast =
-    depth === 0
+    depth !== 1
       ? {
           ...input,
           predict(before: Uint8Array, out: Uint8Array) {
-            out[0] = (before[0]! + 1) & 7;
+            if (depth === 0 || (before[0]! & 3) === 1) out[0] = (before[0]! + 1) & 7;
           },
         }
       : input;
   const predicted = yield* buildBenchApp(withDebug, forecast);
   const reference = yield* buildBenchApp(false, input);
-  const timeline = new Timeline(predicted.app, predicted.app.get(Net));
+  const config = predicted.app.get(Net);
+  const timeline = new Timeline(predicted.app, config);
+  config.finalEvents.begin(() => timeline.settled);
+  const mixer = predicted.app.get(AudioMixer);
+  const bounce = predicted.app.get(Assets).asset("sound", "bounce.mp3");
+  const confirmed: number[] = [];
+  onFinalEvent(predicted.app, WallBounce, (ev, step) => {
+    confirmed.push(step, ev.entity, ev.axis);
+    mixer.play(bounce);
+  });
   const final = new Timeline(reference.app, reference.app.get(Net));
   const stream = timeline.streams[0]!;
   const samples: number[] = [];
+  const networkFrames: number[] = [];
+  let corrected = 0;
+  predicted.app.setStepper(() => {
+    const start = performance.now();
+    corrected = timeline.reconcile();
+    samples.push(performance.now() - start);
+    return { steps: 0, alpha: 0 };
+  });
   const entry = (step: number) => Uint8Array.of(1, steerAt(step));
   for (let round = 0; round < 40; round++) {
     // End one step before each 12-step boundary to keep periodic checkpoint hashes outside the timer.
@@ -276,10 +330,16 @@ const measureCorrections = Effect.fnUntraced(function* (withDebug: boolean, dept
     const committedWords = predicted.eventWords.length;
     while (timeline.step < end) timeline.advance();
     if (depth > 0) predicted.eventWords.length = committedWords;
-    for (let step = from; step < end; step++) stream.push(entry(step));
+    const supplied = depth === 10 ? end - 1 : end;
+    for (let step = from; step < supplied; step++) stream.push(entry(step));
     const start = performance.now();
-    const corrected = timeline.reconcile();
-    samples.push(performance.now() - start);
+    predicted.app.frame(0);
+    networkFrames.push(performance.now() - start);
+    if (supplied < end) {
+      stream.push(entry(supplied));
+      if (timeline.reconcile() !== 0 || timeline.history.count < 2)
+        throw new Error("Missing replay capture or incorrect final prediction");
+    }
     if (
       corrected !== depth ||
       predicted.app.world.stateHash() !== reference.app.world.stateHash() ||
@@ -289,11 +349,31 @@ const measureCorrections = Effect.fnUntraced(function* (withDebug: boolean, dept
       throw new Error("Correction diverged at depth " + depth + " step " + end);
     }
   }
+  config.finalEvents.deliver();
+  const sounds = predicted.audio.played();
+  if (
+    confirmed.length !== reference.eventWords.length ||
+    confirmed.some((word, i) => word !== reference.eventWords[i]) ||
+    sounds.length !== confirmed.length / 3 ||
+    sounds.some((sound) => sound !== "bounce.mp3")
+  )
+    throw new Error("Confirmed bounce sounds diverged at depth " + depth);
+  timeline.saveCheckpoint();
+  const checkpoint = timeline.finalCheckpoint(timeline.step)!;
+  const spectator = yield* buildBenchApp(false, input);
+  new Timeline(spectator.app, spectator.app.get(Net)).load(checkpoint.step, checkpoint.bytes);
+  if (
+    spectator.app.world.stateHash() !== reference.app.world.stateHash() ||
+    predicted.delivered() !== reference.eventWords.length / 3
+  )
+    throw new Error("Spectator or one-shot event delivery diverged at depth " + depth);
   return {
     correctionSteps: depth,
+    wholeNetworkFrame: summarizeWindow(networkFrames),
     window: summarizeWindow(samples),
     stateHash: hex(predicted.app.world.stateHash()),
     eventCount: predicted.eventWords.length / 3,
+    confirmedSounds: sounds.length,
     eventDigest: hex(xxHash32Words(Uint32Array.from(predicted.eventWords), SEED)),
   } satisfies CorrectionTraceMeasurement;
 });

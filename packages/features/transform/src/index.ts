@@ -26,6 +26,8 @@ export {
   sampleTransform3D,
   setPresentationBasis3D,
   transform3DRevision,
+  transformStats3D,
+  type TransformStats3D,
   transform3D,
 } from "./transform3d";
 export { DrawnOffsets, DrawnTransforms, type DrawnOffset } from "./drawn";

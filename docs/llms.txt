@@ -180,6 +180,7 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 
 - [CopyTransform](components/CopyTransform.md): Writes this entity's transform into another entity every step, so that something stays on it without being its child: a camera on a vehicle's seat, a weapon in a hand.
 - [Inherit2D](components/Inherit2D.md): On a child that does not follow everything its parent does: a health bar that never turns, a foot that stays level under a bent leg.
+- [StaticTransform3D](components/StaticTransform3D.md): Marks a normally stationary spatial placement.
 - [Transform2D](components/Transform2D.md): Local transform, relative to the `ChildOf` parent (or the world when there is none).
 - [Transform3D](components/Transform3D.md): Local pose relative to the nearest spatial ancestor.
 

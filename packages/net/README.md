@@ -113,7 +113,7 @@ const steps = Math.ceil((farthest + secondFarthest + jitter) / (1000 / stepRate)
 const maxPrediction = Math.min(16, Math.max(12, steps));
 ```
 
-Each machine always keeps `maxPrediction` + 1 copies of the World. Time is only spent when input arrives late: far apart, one correction runs up to `maxPrediction` steps in one frame. Measured with Box2D on an Apple M5 Pro, median and 99th percentile in milliseconds:
+Each machine reserves `maxPrediction + 1` local history slots. Prediction windows of up to two steps use full storage. Longer windows share unchanged pages. Override either with the local `netPlugin` option `history: { storage: "pages", maxBytes: 48 * 1024 ** 2 }` or select `"full"` on the same layout. `session.stats.history` reports the [ring storage budget](../ecs/README.md#snapshots-and-determinism). Spectators load self-contained canonical checkpoints. Time is only spent when input arrives late: far apart, one correction runs up to `maxPrediction` steps in one frame. Measured with Box2D on an Apple M5 Pro, median and 99th percentile in milliseconds:
 
 | Steps run again         | 8         | 12        | 16        |
 | ----------------------- | --------- | --------- | --------- |
@@ -179,7 +179,7 @@ Restoring the World and running 8 steps again, median and 99th percentile in mil
 | Bouncing bodies (1.1 MB)         | 4.4 / 6.7                  | 4.7 / 5.9    |
 | Bodies in a pile (1.3 MB)        | 4.9 / 7.2                  | 4.9 / 6.8    |
 
-About one second of state copies is kept to compare with the host: 8 of them by default, 62 with `checkpointEvery: 1`. Corrections need `maxPrediction` + 1 more.
+About one second of state copies is kept to compare with the host: 8 of them by default, 62 with `checkpointEvery: 1`. Prediction history has a separate storage budget.
 
 ## Replication
 

@@ -15,6 +15,8 @@ import {
   sampleTransform3D,
   Transform2D,
   Transform3D,
+  StaticTransform3D,
+  transformStats3D,
   transform3D,
   transformPlugin,
 } from "./index";
@@ -456,4 +458,146 @@ test("first display includes a relation attached after both local poses, before 
   const before = w.snapshot();
   expect(sampleTransform3D(w, child, 0).m03).toBe(12);
   expect(w.snapshot()).toEqual(before);
+});
+
+test("raw static edits and hierarchy changes only recompose affected branches", () => {
+  const app = buildTestApp(createApp({ maxEntities: 8 }).use(transform3D()));
+  const w = app.world;
+  const leaf = w.spawn(),
+    group = w.spawn(),
+    root = w.spawn(),
+    other = w.spawn();
+  w.relate(group, ChildOf, root);
+  w.relate(leaf, ChildOf, group);
+  addTransform3D(w, root, { scaleX: 3 });
+  addTransform3D(w, leaf, { x: 2, qz: 0.25 });
+  addTransform3D(w, other, { x: -4 });
+  w.addTag(root, StaticTransform3D);
+  const verify = () => {
+    app.step();
+    for (const id of [root, leaf, other]) {
+      expect(w.get(id, GlobalTransform3D)).toEqual(currentTransform3D(w, id));
+    }
+  };
+  verify();
+  verify();
+  expect(transformStats3D(w)).toMatchObject({ tested: 3, recomposed: 0 });
+  const columns = w.columns(Transform3D);
+  columns.qz[w.slotOf(root)] = 1;
+  verify();
+  expect(transformStats3D(w)).toMatchObject({ recomposed: 2, inherited: 1, staticEdits: 1 });
+  const checkpoint = w.snapshot();
+  w.add(group, Transform3D, { x: 1 });
+  verify();
+  expect(transformStats3D(w)).toMatchObject({ recomposed: 2, reset: 2 });
+  w.remove(group, Transform3D);
+  verify();
+  expect(transformStats3D(w)).toMatchObject({ recomposed: 1, reset: 1 });
+  reparent3D(w, leaf, other, false);
+  verify();
+  w.destroyImmediate(root);
+  app.step();
+  expect(transformStats3D(w)).toMatchObject({ tested: 2, recomposed: 0 });
+  w.restore(checkpoint);
+  expect(sampleTransform3D(w, leaf, 0)).toEqual(currentTransform3D(w, leaf));
+  verify();
+  verify();
+  expect(transformStats3D(w).recomposed).toBe(0);
+});
+
+test("restore reuses unchanged branches and repairs unpublished local and global edits", () => {
+  const app = buildTestApp(createApp({ maxEntities: 8 }).use(transform3D()));
+  const w = app.world;
+  const root = w.spawn(),
+    leaf = w.spawn(),
+    other = w.spawn();
+  w.relate(leaf, ChildOf, root);
+  for (const id of [root, leaf, other]) {
+    addTransform3D(w, id, { x: 1 });
+    w.addTag(id, StaticTransform3D);
+  }
+  app.step();
+  const original = w.snapshot();
+  w.set(root, Transform3D, { x: 3 });
+  const pending = w.snapshot();
+  app.step();
+  w.restore(w.snapshot());
+  app.step();
+  expect(transformStats3D(w).recomposed).toBe(0);
+  // The local matches the cache, but the checkpoint predates propagation.
+  w.restore(pending);
+  app.step();
+  expect(transformStats3D(w).recomposed).toBe(2);
+  expect(w.get(leaf, GlobalTransform3D).m03).toBe(4);
+  w.restore(original);
+  app.step();
+  expect(transformStats3D(w).recomposed).toBe(2);
+  expect(w.get(leaf, GlobalTransform3D).m03).toBe(2);
+});
+
+test("a snap alone resets the entire branch after previous poses have advanced", () => {
+  const app = buildTestApp(
+    createApp({ maxEntities: 4 })
+      .use(transform3D())
+      .system("update", "snap", ({ world }) => () => {
+        if (world.tick === 1) world.setField(root, PrevTransform3D, "snap", true);
+      }),
+  );
+  const w = app.world;
+  const root = w.spawn(),
+    leaf = w.spawn();
+  w.relate(leaf, ChildOf, root);
+  addTransform3D(w, root);
+  addTransform3D(w, leaf);
+  app.step();
+  app.step();
+  expect(transformStats3D(w).reset).toBe(2);
+  expect(w.get(leaf, PrevTransform3D).snap).toBe(true);
+  app.step();
+  expect(transformStats3D(w).recomposed).toBe(0);
+});
+
+test.each([30, 60, 120])("stopping, waking and restoring motion at %i Hz", (hz) => {
+  let x = 0;
+  const app = buildTestApp(
+    createApp({ maxEntities: 4, stepRate: 60 })
+      .use(transform3D())
+      .system("update", "motion", ({ world }) => () => {
+        world.set(parent, Transform3D, { x, qw: x === 4 ? -1 : 1 });
+      }),
+  );
+  const w = app.world;
+  const parent = w.spawn(),
+    child = w.spawn();
+  addTransform3D(w, parent);
+  w.relate(child, ChildOf, parent);
+  addTransform3D(w, child, { x: 2 });
+  const sample = (next: number) => {
+    x = next;
+    const start = app.stepIndex;
+    for (let i = 0; i < hz / 30; i++) {
+      const { alpha } = app.frame(1 / hz);
+      const hash = w.stateHash();
+      const pose = sampleTransform3D(w, child, alpha);
+      const from = w.get(parent, PrevTransform3D).x;
+      const to = w.get(parent, Transform3D).x;
+      expect(pose.m03).toBe(2 + from + (to - from) * alpha);
+      expect(pose.m00).toBe(1);
+      expect(w.stateHash()).toBe(hash);
+    }
+    expect(app.stepIndex).toBe(start + 2);
+    return w.stateHash();
+  };
+  sample(4);
+  const checkpoint = w.snapshot();
+  sample(4);
+  expect(transformStats3D(w).recomposed).toBe(0);
+  const expected = sample(8);
+  w.restore(checkpoint);
+  expect(sampleTransform3D(w, child, 0).m03).toBe(6);
+  sample(4);
+  expect(sample(8)).toBe(expected);
+  w.set(parent, Transform3D, { x: -5 });
+  refreshTransform3D(w, parent);
+  expect(sampleTransform3D(w, child, 0.5).m03).toBe(-3);
 });

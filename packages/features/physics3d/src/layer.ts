@@ -1,5 +1,7 @@
 import {
   CurrentApp,
+  withCapacity,
+  DEFAULT_MAX_ENTITIES,
   type App,
   type AnyAppBuilder,
   type Capabilities,
@@ -51,6 +53,7 @@ export interface Physics3DBackend<out E = never, out R = never> {
 
 export interface Physics3DOptions<E = never, R = never> {
   readonly motors?: boolean;
+  readonly capacity?: { readonly characters?: number; readonly joints?: number };
   readonly backend: Physics3DBackend<E, R>;
   readonly geometry?: GeometryCatalog3D;
   readonly settings?: {
@@ -64,6 +67,7 @@ export interface Physics3DOptions<E = never, R = never> {
 export function physics3dPlugin<E, R>({
   backend,
   motors = false,
+  capacity = {},
   geometry,
   settings,
 }: Physics3DOptions<E, R>): Plugin<E, Exclude<R, CurrentApp>, Physics3D> {
@@ -75,12 +79,24 @@ export function physics3dPlugin<E, R>({
     build(b) {
       const catalog = geometryCatalog3D(b.options.collisionShapes3D ?? geometry?.shapes);
       b.use(transform3D());
-      b.component(RigidBody3D, Velocity3D, Collider3D, Joint3D, CharacterController3D)
+      const entities = b.options.maxEntities ?? DEFAULT_MAX_ENTITIES;
+      b.component(
+        RigidBody3D,
+        Velocity3D,
+        Collider3D,
+        withCapacity("physics3d", "joints", Joint3D, capacity.joints ?? entities),
+        withCapacity(
+          "physics3d",
+          "characters",
+          CharacterController3D,
+          capacity.characters ?? entities,
+        ),
+      )
         .relation(JointBodyA3D, JointBodyB3D)
         .resource(Physics3DSettings, Physics3DChanges)
         .event(PhysicsTransition3D);
       if (motors) {
-        b.component(CharacterMotor3D)
+        b.component(withCapacity("physics3d", "characters", CharacterMotor3D, capacity.characters))
           .resource(MotorClaims3D)
           .onAdd(CharacterMotor3D, ({ world }, id) => {
             assignMotorGeneration(world, id);

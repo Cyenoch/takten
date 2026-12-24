@@ -1,6 +1,6 @@
 import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
 
-import { CopyTransform, Inherit2D, Transform2D, Transform3D } from "./index";
+import { CopyTransform, Inherit2D, StaticTransform3D, Transform2D, Transform3D } from "./index";
 
 export const authoring = defineBuiltinAuthoring({
   internal: ["GlobalTransform2D", "PrevGlobalTransform2D", "GlobalTransform3D", "PrevTransform3D"],
@@ -32,6 +32,7 @@ export const authoring = defineBuiltinAuthoring({
         },
       },
     ],
+    [StaticTransform3D, { title: { "zh-CN": "静态三维变换" } }],
     [
       CopyTransform,
       {

@@ -1135,6 +1135,7 @@ describe("App system snapshot HMR", () => {
     expect(app.world.get(eid, Pos).x).toBe(12);
 
     // 4. world.restore throws -> restore-failed and system callback rolls back to previous working function.
+    const knownGood = app.world.snapshot();
     failOnRestore = true;
     const restoreFail = app.hotSwapSystems([
       {
@@ -1157,7 +1158,10 @@ describe("App system snapshot HMR", () => {
       expect(restoreFail.reason).toBe("restore-failed");
       expect(String(restoreFail.error)).toContain("restore boom");
     }
+    expect(app.world.restoreStatus).toBe("faulted");
+    expect(() => app.step()).toThrow("faulted");
     failOnRestore = false;
+    app.world.restore(knownGood);
     app.step();
     expect(app.world.get(eid, Pos).x).toBe(13);
   });

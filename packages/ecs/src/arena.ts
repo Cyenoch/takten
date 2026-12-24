@@ -167,7 +167,7 @@ const NO_BYTES = new Uint8Array(0);
  */
 export function plainExternalBytes(
   view: Uint8Array,
-  arenaBuffer: ArrayBuffer,
+  arenaBuffer: ArrayBuffer | undefined,
   op: "snapshot" | "restore",
 ): Uint8Array {
   const buffer = typedArrayBuffer.call(view);
@@ -204,6 +204,7 @@ const SMALL_TABLE_BYTES = 16 * 1024;
 
 export interface SnapshotTableReport {
   readonly owner: string;
+  /** Live entries. Dense tables can span holes below their last occupied slot. */
   readonly rows: number;
   readonly rowBytes: number;
   readonly bytes: number;
@@ -240,12 +241,42 @@ export class RowTable {
   readonly isExact: boolean;
   readonly owner: string;
 
-  constructor(countOffset: number, capacity: number, isExact: boolean, owner = "table") {
+  constructor(
+    countOffset: number,
+    capacity: number,
+    isExact: boolean,
+    owner = "table",
+    readonly membershipOffset?: number,
+  ) {
     this.countOffset = countOffset;
     this.countWord = countOffset >>> 2;
     this.capacity = capacity;
     this.isExact = isExact;
     this.owner = owner;
+  }
+
+  // Dense stores zero removed rows. Their membership bits in the fixed header
+  // determine the exact prefix to copy, even in an unaligned external image.
+  span(view: DataView): number {
+    if (this.membershipOffset === undefined) return view.getUint32(this.countOffset, true);
+    for (let i = (this.capacity - 1) >>> 5; i >= 0; i--) {
+      const bits = view.getUint32(this.membershipOffset + 4 * i, true);
+      if (bits) return i * 32 + 32 - Math.clz32(bits);
+    }
+    return 0;
+  }
+
+  liveRows(words: Uint32Array): number {
+    if (this.membershipOffset === undefined) return words[this.countWord]!;
+    let count = 0;
+    for (let i = (this.capacity - 1) >>> 5; i >= 0; i--) {
+      let bits = words[(this.membershipOffset >>> 2) + i]!;
+      while (bits) {
+        bits &= bits - 1;
+        count++;
+      }
+    }
+    return count;
   }
 
   /** Sum of bytes per row across all columns of this table. */
@@ -280,9 +311,11 @@ export class RowTable {
     this.countMod3 = m3;
     this.wholeFromRows = this.isExact
       ? this.capacity + 1
-      : this.fullBytes <= SMALL_TABLE_BYTES
-        ? 1
-        : Math.max(1, Math.ceil((this.capacity * 3) / 8));
+      : this.membershipOffset !== undefined
+        ? this.capacity
+        : this.fullBytes <= SMALL_TABLE_BYTES
+          ? 1
+          : Math.max(1, Math.ceil((this.capacity * 3) / 8));
   }
 
   /** O(1) packed byte length for `rows > 0`, matching the sum of `wordAligned(rows * col.rowBytes)` across columns. */
@@ -313,8 +346,14 @@ export class ArenaLayout {
   readonly tables: RowTable[] = [];
   private cursor = 0;
 
-  table(countOffset: number, capacity: number, isExact = false, owner = "table"): RowTable {
-    const table = new RowTable(countOffset, capacity, isExact, owner);
+  table(
+    countOffset: number,
+    capacity: number,
+    isExact = false,
+    owner = "table",
+    membershipOffset?: number,
+  ): RowTable {
+    const table = new RowTable(countOffset, capacity, isExact, owner, membershipOffset);
     this.tables.push(table);
     return table;
   }
@@ -395,6 +434,7 @@ export class ArenaBuffer {
   readonly buffer: ArrayBuffer;
   readonly bytes: Uint8Array;
   readonly words: Uint32Array;
+  private readonly view: DataView;
   private readonly signedWords: Int32Array;
   private readonly baseFixedBytes: number;
   private readonly fixedLength: number;
@@ -422,6 +462,7 @@ export class ArenaBuffer {
   constructor(layout: ArenaLayout) {
     const { baseFixedBytes, fixedLength, byteLength, fixedTables, variable } = layout.finish();
     this.buffer = new ArrayBuffer(byteLength);
+    this.view = new DataView(this.buffer);
     this.bytes = new Uint8Array(this.buffer);
     this.words = new Uint32Array(this.buffer);
     this.signedWords = new Int32Array(this.buffer);
@@ -525,7 +566,7 @@ export class ArenaBuffer {
    * `copyPrepared()` / `hash()`. Reads aligned count words directly without capacity validation.
    */
   measure(): number {
-    const { fixedLength, tables, words, scratchRows } = this;
+    const { fixedLength, tables, scratchRows } = this;
     if (tables.length === 0) return fixedLength;
     let length = fixedLength;
     let leading = 0;
@@ -533,7 +574,7 @@ export class ArenaBuffer {
     let allLeading = true;
     for (let t = 0; t < tables.length; t++) {
       const table = tables[t] as RowTable;
-      const rows = words[table.countWord] as number;
+      const rows = table.span(this.view);
       scratchRows[t] = rows;
       if (rows >= table.wholeFromRows) {
         length += table.fullBytes;
@@ -561,28 +602,16 @@ export class ArenaBuffer {
     const { baseFixedBytes, fixedTables, tables, words } = this;
     const entries: SnapshotTableReport[] = [];
     let totalBytes = baseFixedBytes;
-    for (let i = 0; i < fixedTables.length; i++) {
-      const table = fixedTables[i] as RowTable;
-      const rows = words[table.countWord] as number;
-      const bytes = table.fullBytes;
-      totalBytes += bytes;
-      entries.push({
-        owner: table.owner,
-        rows,
-        rowBytes: table.rowBytes,
-        bytes,
-        capacity: table.capacity,
-      });
-    }
-    for (let i = 0; i < tables.length; i++) {
-      const table = tables[i] as RowTable;
-      const rows = words[table.countWord] as number;
+    for (const table of [...fixedTables, ...tables]) {
+      const span = table.span(this.view);
       const bytes =
-        rows === 0 ? 0 : rows >= table.wholeFromRows ? table.fullBytes : table.packedLength(rows);
+        table.end <= this.fixedLength || span >= table.wholeFromRows
+          ? table.fullBytes
+          : table.packedLength(span);
       totalBytes += bytes;
       entries.push({
         owner: table.owner,
-        rows,
+        rows: table.liveRows(words),
         rowBytes: table.rowBytes,
         bytes,
         capacity: table.capacity,
@@ -643,19 +672,18 @@ export class ArenaBuffer {
    * with `copy.byteLength`. Caller must pass a plain `Uint8Array` that does not alias `this.buffer`.
    */
   tryReplace(copy: Uint8Array, prepare?: () => void): boolean {
-    const { bytes, fixedLength, fixedTables, tables, words, scratchRows } = this;
+    const { bytes, fixedLength, fixedTables, tables, scratchRows } = this;
     const copyLen = copy.byteLength;
     if (copyLen < fixedLength) return false;
+    const view = new DataView(copy.buffer, copy.byteOffset, copyLen);
     for (let i = 0; i < fixedTables.length; i++) {
       const table = fixedTables[i] as RowTable;
-      const o = table.countOffset;
-      const rows =
-        ((copy[o] as number) |
-          ((copy[o + 1] as number) << 8) |
-          ((copy[o + 2] as number) << 16) |
-          ((copy[o + 3] as number) << 24)) >>>
-        0;
-      if (rows > table.capacity) return false;
+      const rows = table.span(view);
+      if (
+        rows > table.capacity ||
+        (table.membershipOffset !== undefined && rows > view.getUint32(table.countOffset, true))
+      )
+        return false;
     }
     let expected = fixedLength;
     let leading = 0;
@@ -664,14 +692,12 @@ export class ArenaBuffer {
     let dirtyTail = false;
     for (let t = 0; t < tables.length; t++) {
       const table = tables[t] as RowTable;
-      const o = table.countOffset;
-      const rows =
-        ((copy[o] as number) |
-          ((copy[o + 1] as number) << 8) |
-          ((copy[o + 2] as number) << 16) |
-          ((copy[o + 3] as number) << 24)) >>>
-        0;
-      if (rows > table.capacity) return false;
+      const rows = table.span(view);
+      if (
+        rows > table.capacity ||
+        (table.membershipOffset !== undefined && rows > view.getUint32(table.countOffset, true))
+      )
+        return false;
       scratchRows[t] = rows;
       if (rows >= table.wholeFromRows) {
         expected += table.fullBytes;
@@ -682,7 +708,7 @@ export class ArenaBuffer {
       } else {
         allLeading = false;
         if (rows > 0) expected += table.packedLength(rows);
-        else if ((words[table.countWord] as number) !== 0) dirtyTail = true;
+        else if (table.span(this.view) !== 0) dirtyTail = true;
       }
     }
     if (copyLen !== expected) return false;
@@ -712,12 +738,12 @@ export class ArenaBuffer {
 
   /** Unpacks tables after the leading contiguous span while `fixed` still holds the previous row counts. */
   private unpackTables(copy: Uint8Array, leading: number, leadingEnd: number): void {
-    const { bytes, tables, words, scratchRows } = this;
+    const { bytes, tables, scratchRows } = this;
     let at = leadingEnd;
     for (let t = leading; t < tables.length; t++) {
       const table = tables[t] as RowTable;
       const rows = scratchRows[t] as number;
-      const before = words[table.countWord] as number;
+      const before = table.span(this.view);
       if (rows >= table.wholeFromRows) {
         bytes.set(copy.subarray(at, at + table.fullBytes), table.offset);
         at += table.fullBytes;

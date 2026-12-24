@@ -3,12 +3,12 @@ import { makeCave } from "../../bench/scenes";
 import { box2dCave } from "./box2dCave";
 import { caveGame, play } from "./caveGame";
 
-/** Step and state hash. The test of this package keeps them up to date. */
+/** Step and Arena v4 state hash. The test of this package keeps them up to date. */
 export const EXPECTED_HASHES: readonly (readonly [step: number, hash: number])[] = [
-  [1, 3193682529],
-  [60, 2825908870],
-  [150, 1720229135],
-  [300, 2585644906],
+  [1, 1714396539],
+  [60, 312918602],
+  [150, 324364954],
+  [300, 3232580904],
 ];
 
 /** `instance`: a new one of `box2d.wasm`, made with `IMPORTS` of `native.ts`. */

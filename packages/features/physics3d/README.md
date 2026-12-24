@@ -38,6 +38,8 @@ if (Math.abs(result.y - 0.5) > 0.01 || result.contacts !== 1) throw new Error("L
 
 ## Fixed steps
 
+`CharacterController3D` and `Joint3D` use sparse rows. Configure `physics3dPlugin({ backend, capacity: { characters: 64, joints: 256 } })` to bound allocation. By default controllers and joints have room for `maxEntities`. An explicit character limit also sizes the optional motor store, whose default is 64. Resolve packed column indices with `world.indexOf`.
+
 When the physics system is disabled, `physics.stepIndex` stays at the last solved boundary, or remains undefined until the first solve. Restoring a checkpoint preserves that boundary.
 
 Use a right-handed frame with +Y up and −Z forward. Distances use metres, time uses seconds, rotation uses radians and mass uses kilograms. Gravity defaults to (0, −9.81, 0). Set `settings.substeps` to subdivide a fixed step. Dynamic and kinematic bodies are spatial roots. Fixed bodies can follow a rigid parent. Keep the physical chain at unit scale and put scaled models on visual children.

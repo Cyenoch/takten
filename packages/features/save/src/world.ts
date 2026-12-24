@@ -1,4 +1,4 @@
-import { EcsError, type World } from "@takten/ecs";
+import { ARENA_FORMAT, EcsError, type World } from "@takten/ecs";
 import { Result, Schema as EffectSchema } from "effect";
 import { Base64 } from "effect/encoding";
 
@@ -125,11 +125,12 @@ export function restoreWorld(world: World, snapshot: WorldSnapshot): void {
         throw saveError("CORRUPT", "world snapshot", error.message, error);
       }
       if (error.code !== "SNAPSHOT_MISMATCH") throw error;
+      throw saveError("WORLD_LAYOUT", "world snapshot", error.message, error);
     }
   }
   throw saveError(
     "WORLD_LAYOUT",
     "world snapshot",
-    "it was made by a build with other components, relations, resources or maxEntities",
+    `Snapshot of ${snapshot.byteLength} bytes exceeds ${world.arenaByteLength} bytes for expected layout ${world.layoutHash} (Arena v${ARENA_FORMAT}). Regenerate checkpoints and recordings with this build.`,
   );
 }

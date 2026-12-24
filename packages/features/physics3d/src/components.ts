@@ -80,41 +80,45 @@ export const Collider3D = defineComponent("Collider3D", {
 });
 
 /** Connect two distinct bodies through JointBodyA3D and JointBodyB3D. Anchors are local to each body. */
-export const Joint3D = defineComponent("Joint3D", {
-  type: enumField(["fixed", "spherical", "revolute", "prismatic"]),
-  ax: f32(),
-  ay: f32(),
-  az: f32(),
-  bx: f32(),
-  by: f32(),
-  bz: f32(),
-  /** Local hinge or slider axis. */
-  axisX: f32(),
-  axisY: f32(1),
-  axisZ: f32(),
-  /** Local frame on the first body for a fixed joint. */
-  aqx: f32(),
-  aqy: f32(),
-  aqz: f32(),
-  aqw: f32(1),
-  /** Local frame on the second body for a fixed joint. */
-  bqx: f32(),
-  bqy: f32(),
-  bqz: f32(),
-  bqw: f32(1),
-  /** Bound rotation in radians or translation in metres. */
-  limited: bool(),
-  min: f32(),
-  max: f32(),
-  motor: bool(),
-  targetPosition: f32(),
-  targetVelocity: f32(),
-  stiffness: f32(),
-  damping: f32(),
-  /** Maximum motor force (N) or torque (N·m). */
-  maxForce: f32(100),
-  contactsEnabled: bool(),
-});
+export const Joint3D = defineComponent(
+  "Joint3D",
+  {
+    type: enumField(["fixed", "spherical", "revolute", "prismatic"]),
+    ax: f32(),
+    ay: f32(),
+    az: f32(),
+    bx: f32(),
+    by: f32(),
+    bz: f32(),
+    /** Local hinge or slider axis. */
+    axisX: f32(),
+    axisY: f32(1),
+    axisZ: f32(),
+    /** Local frame on the first body for a fixed joint. */
+    aqx: f32(),
+    aqy: f32(),
+    aqz: f32(),
+    aqw: f32(1),
+    /** Local frame on the second body for a fixed joint. */
+    bqx: f32(),
+    bqy: f32(),
+    bqz: f32(),
+    bqw: f32(1),
+    /** Bound rotation in radians or translation in metres. */
+    limited: bool(),
+    min: f32(),
+    max: f32(),
+    motor: bool(),
+    targetPosition: f32(),
+    targetVelocity: f32(),
+    stiffness: f32(),
+    damping: f32(),
+    /** Maximum motor force (N) or torque (N·m). */
+    maxForce: f32(100),
+    contactsEnabled: bool(),
+  },
+  { storage: "sparse", slotOrder: true, capacity: 256 },
+);
 
 /** First body of a joint. Removing either endpoint retires the joint. */
 export const JointBodyA3D = defineRelation("JointBodyA3D", { onDeleteTarget: "cascade" });
@@ -122,22 +126,26 @@ export const JointBodyA3D = defineRelation("JointBodyA3D", { onDeleteTarget: "ca
 export const JointBodyB3D = defineRelation("JointBodyB3D", { onDeleteTarget: "cascade" });
 
 /** Move a kinematic body with one solid capsule. Additional child colliders must be sensors. */
-export const CharacterController3D = defineComponent("CharacterController3D", {
-  /** Separation from obstacles in metres. */
-  skin: f32(0.01),
-  /** Mass for pushing other bodies in kilograms. */
-  mass: f32(70),
-  /** Steepest climbable slope in radians. */
-  maxSlope: f32(Math.PI / 4),
-  /** Minimum slope for sliding in radians. */
-  minSlide: f32(Math.PI / 4),
-  /** Maximum step height in metres. Zero disables stepping. */
-  stepHeight: f32(),
-  /** Minimum landing width in metres. */
-  stepWidth: f32(0.2),
-  /** Snap distance to the ground in metres. Zero disables snapping. */
-  snap: f32(),
-});
+export const CharacterController3D = defineComponent(
+  "CharacterController3D",
+  {
+    /** Separation from obstacles in metres. */
+    skin: f32(0.01),
+    /** Mass for pushing other bodies in kilograms. */
+    mass: f32(70),
+    /** Steepest climbable slope in radians. */
+    maxSlope: f32(Math.PI / 4),
+    /** Minimum slope for sliding in radians. */
+    minSlide: f32(Math.PI / 4),
+    /** Maximum step height in metres. Zero disables stepping. */
+    stepHeight: f32(),
+    /** Minimum landing width in metres. */
+    stepWidth: f32(0.2),
+    /** Snap distance to the ground in metres. Zero disables snapping. */
+    snap: f32(),
+  },
+  { storage: "sparse", slotOrder: true, capacity: 64 },
+);
 
 export const Physics3DSettings = defineBinaryResource("Physics3DSettings", {
   gravityX: f32(),

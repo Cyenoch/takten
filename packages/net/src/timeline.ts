@@ -1,4 +1,4 @@
-import { SnapshotBuffer, SnapshotRing } from "@takten/ecs";
+import { SnapshotBuffer, SnapshotRing, xxHash32Words } from "@takten/ecs";
 import type { App } from "@takten/core";
 
 import { writeSeats, type NetConfig } from "./plugin";
@@ -48,12 +48,25 @@ export class Timeline {
       { length: seats },
       () => new InputStream(input.byteLength, this.keptSteps),
     );
-    this.ring = new SnapshotRing(app.world, maxPrediction + 1);
+    // The two shortest windows cannot amortize the capture scratch and a staged image.
+    const storage = maxPrediction < 3 ? "full" : "pages";
+    this.ring = new SnapshotRing(
+      app.world,
+      maxPrediction + 1,
+      config.history ?? {
+        storage,
+        maxBytes: Number.MAX_SAFE_INTEGER,
+      },
+    );
     this.usedSteps = maxPrediction + 1;
     this.used = new Uint8Array(this.usedSteps * seats * (1 + input.byteLength));
     this.checkpointCount = Math.ceil(Math.max(60, maxPrediction) / checkpointEvery) + 2;
     this.verified = app.stepIndex;
     for (const stream of this.streams) stream.reset(app.stepIndex);
+  }
+
+  get history() {
+    return this.ring.stats();
   }
 
   /** The step that runs next. */
@@ -145,9 +158,12 @@ export class Timeline {
     const isFull = checkpoints.length >= this.checkpointCount;
     const buffer =
       (isFull ? checkpoints.shift()?.buffer : this.spareBuffers.pop()) ?? new SnapshotBuffer();
-    // Hashing makes the bytes comparable across machines, so the copy can skip that.
-    const hash = world.stateHash();
-    checkpoints.push({ step, hash, buffer, bytes: buffer.capture(world, { canonicalNaN: false }) });
+    // Spectators and other hosts always receive a canonical, self-contained image.
+    const bytes = buffer.capture(world);
+    const hash = xxHash32Words(
+      new Int32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4),
+    );
+    checkpoints.push({ step, hash, buffer, bytes });
   }
 
   /** A checkpoint that can no longer be corrected: that of `step`, or the newest one. */
