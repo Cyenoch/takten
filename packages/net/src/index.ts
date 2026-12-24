@@ -33,6 +33,7 @@ export {
   firstCapsuleHit,
   type CapsulePose,
   type CapsuleHit,
+  type HitHistoryStats,
   type HitRay,
   type LagCompensation,
 } from "./hitHistory";

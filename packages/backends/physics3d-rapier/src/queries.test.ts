@@ -113,6 +113,63 @@ for (const halfHeight of [1, 0]) {
     }));
 }
 
+test("keyed historical hits match the nearest committed collider of one fixed body", () =>
+  scenario((app, physics) => {
+    const id = body(app, origin, null);
+    const actor = { id, life: 3, jump: 2, alive: true };
+    const ball = {
+      ...actor,
+      shapeKey: 37,
+      center: { x: 3.1, y: 0.2, z: -0.1 },
+      radius: 0.37,
+      halfHeight: 0,
+    };
+    const capsule = {
+      ...actor,
+      shapeKey: 4,
+      center: { x: 5.3, y: -0.1, z: 0.1 },
+      radius: 0.46,
+      halfHeight: 0.73,
+    };
+    const front = child(app, id, { shape: "sphere", ...ball.center, radius: ball.radius });
+    const back = child(app, id, {
+      shape: "capsule",
+      ...capsule.center,
+      radius: capsule.radius,
+      halfHeight: capsule.halfHeight,
+    });
+    app.step();
+    const history = createHitHistory(1, 2);
+    const view = { tick: app.stepIndex, fraction: 0 };
+    history.record(view.tick, [ball, capsule]);
+    const compare = (start: Vec3, direction: Vec3, expected: EntityId | undefined) => {
+      const reference = physics.ray(start, direction, 9)[0];
+      expect(reference?.collider).toBe(expected);
+      const hit = firstCapsuleHit(history, view, {
+        origin: start,
+        direction,
+        metres: 9,
+        shooter: 0,
+        coverDistance: undefined,
+        eligible: () => true,
+      });
+      if (!reference) {
+        expect(hit).toBeUndefined();
+        return;
+      }
+      expect(hit?.id).toBe(reference.body);
+      expect(hit?.shapeKey).toBe(reference.collider === front ? ball.shapeKey : capsule.shapeKey);
+      expect(Math.abs(hit!.distance - reference.distance)).toBeLessThanOrEqual(0.001);
+    };
+    expect(physics.ray(origin, right, 9).map((hit) => hit.collider)).toEqual([front, back]);
+    compare(origin, right, front);
+    compare(ball.center, right, front);
+    compare({ x: 8, y: 0, z: 0 }, { x: -1, y: 0, z: 0 }, back);
+    compare({ x: 0, y: 0.93, z: 0.12 }, right, back);
+    compare({ x: 5.3, y: 3, z: 0.1 }, { x: 0, y: -2, z: 0 }, back);
+    compare({ x: 0, y: 1.1, z: 0.1 }, right, undefined);
+  }));
+
 test("a committed cover ray bounds historical targets without touching solver state or events", () =>
   scenario((app, physics) => {
     const shooter = body(app, origin, box);
