@@ -1,10 +1,10 @@
 import { Touchdown } from "./contact";
 import { carrier, sites } from "@project/tables";
-import { defineComponent, enumField, f64, u32 } from "@takten/ecs";
+import { defineComponent, enumField, f64, shortString, u8, u32 } from "@takten/ecs";
 import { Action, Aim, Intent, Motion } from "./control";
 import { Damage, DamageRecap, Outcome, Detonation } from "./events";
 import { Inventory, Ordnance, Pickup, Shield, Weapon } from "./items";
-import { Life, Match, Member, RecoveryRight, Ring, Squad } from "./match";
+import { actorStorage, Life, Match, Member, RecoveryRight, Ring, Squad } from "./match";
 
 export const Deployment = defineComponent(
   "RoyaleDeployment",
@@ -22,6 +22,44 @@ export const Deployment = defineComponent(
   { storage: "sparse", capacity: 1 },
 );
 
+export const Bot = defineComponent(
+  "RoyaleBot",
+  {
+    mode: enumField([
+      "idle",
+      "flight",
+      "scavenge",
+      "fight",
+      "investigate",
+      "space",
+      "evade",
+      "rotate",
+      "rescue",
+    ]),
+    planAt: u32(),
+    launch: u32(),
+    landingSite: enumField(["local", ...[...sites.ids].sort()]),
+    landingX: f64(),
+    landingZ: f64(),
+    landingY: f64(),
+  },
+  actorStorage,
+);
+
+export const Source = defineComponent(
+  "RoyaleSource",
+  {
+    key: shortString(40),
+    kind: enumField(["weapon", "medicine", "floor", "bin", "package"]),
+    state: enumField(["open", "sealed", "scheduled", "falling"]),
+    round: u8(),
+    floor: u8(),
+    landing: u32(),
+    openedAt: u32(),
+  },
+  { storage: "sparse", capacity: 96 },
+);
+
 /** Registration order is part of the shared Arena layout. Match owns its semantic revision. */
 export const royaleLayout = {
   components: [
@@ -37,6 +75,8 @@ export const royaleLayout = {
     Aim,
     Inventory,
     Pickup,
+    Source,
+    Bot,
     Weapon,
     Shield,
     Ordnance,

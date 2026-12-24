@@ -19,6 +19,7 @@ declare module "@project/subpackages" {
   export const subpackages: {
     readonly models: typeof import("../src/stage");
     readonly multiplayer: typeof import("../src/multiplayer");
+    readonly valley: typeof import("../src/royale/field");
   };
 }
 
@@ -35,6 +36,7 @@ declare module "@project/tables" {
     Row<K>["id"],
     Row<K>
   >;
+  export type LootRow = Row<"loot">;
   export type AttachmentsRow = Row<"attachments">;
   export type SurfacesRow = Omit<Row<"surfaces">, "id"> & {
     readonly id: (typeof import("../src/royale/control").surfaceIds)[number];

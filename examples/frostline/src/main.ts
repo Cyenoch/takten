@@ -14,7 +14,7 @@ import { graphics3D } from "@takten/graphics3d";
 import { inputPlugin } from "@takten/input";
 import { detHypot } from "@takten/math";
 import { Physics3D } from "@takten/physics3d";
-import { relaySimulation } from "./simulation";
+import { relaySimulation, spatialSimulation } from "./simulation";
 import { Platform } from "@takten/platform";
 import { headlessRender, targetTexture } from "@takten/render";
 import { pixiRender, pixiText, pixiUi } from "@takten/render-pixi";
@@ -23,10 +23,10 @@ import { spritePlugin } from "@takten/sprite";
 import { textPlugin } from "@takten/text";
 import { Transform3D, transformPlugin } from "@takten/transform";
 import { uiPlugin } from "@takten/ui";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import { Detonated, entrants, relay, relayEntity } from "./state";
 import { icons } from "./equipment";
-import { theme } from "./menus";
+import { theme } from "./theme";
 import { controls } from "./input";
 import { ShotViews } from "./hits";
 import { layers } from "./layers";
@@ -49,6 +49,10 @@ export const multiplayer = Effect.fn("Frostline.multiplayer")(function* () {
 export const inputs = [controls.resource, ShotViews];
 export const startupSubpackages = ["valley", "models", "audio"];
 
+const decodeValley = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Struct({ data: Schema.String, digest: Schema.String })),
+);
+
 export const configure = Effect.fn("Frostline.configure")(function* (
   options: AppOptions,
   start: GameStart,
@@ -68,8 +72,9 @@ export const configure = Effect.fn("Frostline.configure")(function* (
         Math.max(1, height) / 450,
       ),
   });
+  const valley = start.scene === "scenes/valley.scene";
   const base = createApp({
-    maxEntities: 1280,
+    maxEntities: valley ? 4096 : 1280,
     presentationEntities: 4096,
     deterministic: true,
     rollback: true,
@@ -81,7 +86,16 @@ export const configure = Effect.fn("Frostline.configure")(function* (
     .use(assetsPlugin)
     .use(spritePlugin)
     .use(cameraPlugin);
-  const builder = relaySimulation(base, start)
+  if (valley) yield* platform.loadSubpackage("valley");
+  const simulation = valley
+    ? spatialSimulation(base, yield* decodeValley(yield* platform.fetchText("valley.nav.txt")), {
+        capacity: entrants,
+        frontier: 4096,
+        suffix: 4096,
+      })
+    : relaySimulation(base, start);
+  if (valley) simulation.resource(ShotViews);
+  const builder = simulation
     .use(
       audioPlugin({
         backend: headless ? silentAudio() : speakers(),
@@ -95,7 +109,7 @@ export const configure = Effect.fn("Frostline.configure")(function* (
         obstruction: { spatial: Physics3D },
       }),
     )
-    .use(battle(room ? "client" : "menu"))
+    .use(valley ? subpackages.valley.valleyField : battle(room ? "client" : "menu"))
     .use(graphics3D({ storage: "presentation" }))
     .presentationComponent(Cover3D, OperatorAim)
     .use(visualEffectsPlugin({ platform, spatial: spatialEffects }))

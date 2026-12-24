@@ -206,6 +206,8 @@ const sites = defineTable("sites", {
     cn: col.string(),
     x: coordinate,
     z: coordinate,
+    valleyX: coordinate,
+    valleyZ: coordinate,
     tier: col.ref(() => loot),
   },
 });

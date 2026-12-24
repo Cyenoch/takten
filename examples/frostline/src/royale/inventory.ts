@@ -254,7 +254,7 @@ function equipmentSlot(tables: TablesApi, kit: Kit, goods: Goods): Slot | undefi
   if (tables.has(knockdown, item)) return "knockdown";
   return undefined;
 }
-function accessible(ctx: LootContext, actor: EntityId, anchor: EntityId, floor: number) {
+export function accessible(ctx: LootContext, actor: EntityId, anchor: EntityId, floor: number) {
   const { world, physics } = ctx;
   if (!world.has(anchor, Transform3D) || !ctx.unlocked(anchor)) return false;
   const a = world.get(actor, Transform3D);

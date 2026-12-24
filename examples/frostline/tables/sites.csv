@@ -1,11 +1,11 @@
-id,en,cn,x,z,tier
-airfield,Airfield,旧机场,-111,-62,high
-depot,Depot,输油站,2,-52,mid
-rail-yard,Rail yard,货运站,76,-16,high
-relay,Relay,中继站,0,-26,high
-sawmill,Sawmill,锯木厂,-54,78,mid
-clinic,Clinic,野战医院,113,108,mid
-north-array,North array,北坡电站,-34,-95,standard
-tank-farm,Tank farm,东部油库,113,-83,mid
-solar-field,Solar field,山麓电站,-104,127,standard
-ice-lake,Ice lake,冰湖,-66,28,standard
+id,en,cn,x,z,tier,valleyX,valleyZ
+airfield,Airfield,旧机场,-111,-62,high,-184,-96
+depot,Depot,输油站,2,-52,mid,24,-96
+rail-yard,Rail yard,货运站,76,-16,high,128,-20
+relay,Relay,中继站,0,-26,high,0,-32
+sawmill,Sawmill,锯木厂,-54,78,mid,-80,118
+clinic,Clinic,野战医院,113,108,mid,176,184
+north-array,North array,北坡电站,-34,-95,standard,-64,-176
+tank-farm,Tank farm,东部油库,113,-83,mid,176,-160
+solar-field,Solar field,山麓电站,-104,127,standard,-175.76,199.4
+ice-lake,Ice lake,冰湖,-66,28,standard,-104,32

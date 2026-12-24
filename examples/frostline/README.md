@@ -24,7 +24,9 @@ Run `bun test examples/frostline/src` for gameplay checks. [The effects scenario
 
 ## Royale content contract
 
-The [shared layout](src/royale/layout.ts) registers a separate match entity, roster, actor and item data for the upcoming rules. Relay already reads the [districts](tables/sites.csv) through `app.get(Tables)` and `@project/tables`. Coordinates still refer to the 320 m Relay map. The new carrier routes and forecasts target the 512 m valley.
+The [shared layout](src/royale/layout.ts) registers a separate match entity, roster, actor and item data for the upcoming rules. Relay already reads the [districts](tables/sites.csv) through `app.get(Tables)` and `@project/tables`. Relay uses the original `x` and `z` columns. The [512 m valley](scenes/valley.scene) uses `valleyX` and `valleyZ`. Its 0–20 m terraces, roads, approaches and chart contours share the [valley profile](src/royale/valley.ts). Each district expands the station footprint by 2.5 on XZ while preserving the 3.2 m storeys. The named ground-floor, upper-floor and roof branches group the physical parts and their visuals.
+
+Run `bun examples/frostline/scripts/valley.ts` from the repository root after editing the station, profile, routes or site coordinates. This compiles the scene and its Navigation3D surface into the valley subpackage. The [field plugin](src/royale/field.ts) stocks the anchors at scene entry, reads bot ownership from the roster and responds to the active ring's waiting phases. The [valley tests](src/royale/valley.test.ts) launch this layout directly and compare its shipped navigation digest with a new bake.
 
 Use the [CSV primary keys](tables/) as stable source IDs. The [schema](src/tables.ts) checks model paths relative to `assets/`.
 

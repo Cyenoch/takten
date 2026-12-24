@@ -22,7 +22,10 @@
   "startScene": "scenes/relay.scene",
   "tables": "src/tables.ts",
   "subpackages": {
-    "valley": ["*.jpg", "*.png"],
+    "valley": {
+      "assets": ["*.jpg", "*.png", "valley.nav.txt"],
+      "scenes": ["scenes/valley.scene"]
+    },
     "models": ["*.voxel", "*.clip.json", "*.machine.json", "*.vfx.json", "fx/**"],
     "audio": ["*.wav"]
   },
@@ -49,7 +52,11 @@
     {
       "use": "@takten/build/subpackages",
       "config": {
-        "entries": { "models": "src/stage.ts", "multiplayer": "src/multiplayer.ts" },
+        "entries": {
+          "models": "src/stage.ts",
+          "multiplayer": "src/multiplayer.ts",
+          "valley": "src/royale/field.ts"
+        },
         "wasm": {
           "wechat": {
             "physics": ["wasm/rapier_wasm3d_bg.wasm"]
