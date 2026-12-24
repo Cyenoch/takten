@@ -139,13 +139,20 @@ After 2.3, 3.2 and the first gun and control profiles, pair the simulation and p
 
 After 2.2, 3.4, 5.1 and 7.4, integrate the results view and storm work independently.
 
-- [ ] 8.1 [6.3 Astra high/xhigh] Implement life transitions, three knockdown shields, bleed-out, rescue and simultaneous wipes. Race damage against rescue and expiry. Verify last-standing loss, one full box per elimination, tied placement and a draw.
-- [ ] 8.2 [6.3 Astra high/xhigh] Implement the 360-step box recovery right, protected re-entry and stale-life rejection. Test an empty box, blocked spawn, interruption, partner departure, terminal race, second death and fresh baseline without duplicating equipment.
+- [x] 8.1 [6.3 Astra high/xhigh] Implement life transitions, three knockdown shields, bleed-out, rescue and simultaneous wipes. Race damage against rescue and expiry. Verify last-standing loss, one full box per elimination, tied placement and a draw.
+- [x] 8.2 [6.3 Astra high/xhigh] Implement the 360-step box recovery right, protected re-entry and stale-life rejection. Test an empty box, blocked spawn, interruption, partner departure, terminal race, second death and fresh baseline without duplicating equipment.
 - [ ] 8.3 [4 Neon] Deliver progress ring, recovery audio and effects, live squadmate spectating and toggleable Death Recap. Verify partner HP, Evo, guns, ammo, count and timer stay current while the panel opens, closes and reconnects.
-- [ ] 8.4 [6.3 Astra high/xhigh] Accumulate per-life damage logs and per-member statistics. Verify attacker, weapon, head/body counts, incoming and outgoing totals, assists and survival through respawn. Persist one authorized result across early wipe, retry and final settlement.
+- [x] 8.4 [6.3 Astra high/xhigh] Accumulate per-life damage logs and per-member statistics. Verify attacker, weapon, head/body counts, incoming and outgoing totals, assists and survival through respawn. Persist one authorized result across early wipe, retry and final settlement.
 - [ ] 8.5 [4 Neon] Implement Squad Eliminated and Champion summaries. Verify placement and both members' stats, pending-result feedback and one-click Play Again or Return to Lobby after either outcome.
-- [ ] 8.6 [6.3 Astra medium] Implement six nested forecasts and escalating direct damage. Check every phase boundary, an exact-edge position, five-second round-four lethality, collapse at centre and replay across the last pulse.
+- [x] 8.6 [6.3 Astra medium] Implement six nested forecasts and escalating direct damage. Check every phase boundary, an exact-edge position, five-second round-four lethality, collapse at centre and replay across the last pulse.
 - [ ] 8.7 [4 Neon] Connect tactical map, minimap, current and preview rings, safe bearing, wall, hum and HUD countdown. Compare against the same simulation sample throughout carrier flight, combat and spectator mode.
+
+### Core simulation verification for 8.1, 8.2, 8.4 and 8.6
+
+- `examples/frostline/src/royale/lifecycle.test.ts` exercised the frozen roster in an ECS World with project tables loaded by the Relay App. The tests covered directional 100/200/300-point guards, a 300-step rescue, damage and expiry races, simultaneous squad losses, tied placement, a draw and one intact 16-cell loadout per elimination.
+- The 360th held step restored a fresh life from an empty box, with the same Arena hash after rollback. Tests covered blocked placement and fallback, departure, controller changes, terminal races, old inputs, a second box and 120 steps of attack protection with continued storm damage.
+- The 32-member fixture checked authorized paged recaps and rollback. Tests checked individual pellets, head and limb totals, the 600-step assist boundary, survival across lives and a frozen early result through a retry and Champion settlement. The result lives in the Arena. Durable storage after room closure, transport authentication and live terrain queries remain integration work.
+- All six waits and closures matched the CSV. The opening corner and exact edges stayed safe, round four removed 100 HP in 300 steps through full armor, and the final centre took damage. Replaying the last pulse reproduced the event payloads, Arena bytes and hash.
 
 ## 9. Voxel assets and audio
 
