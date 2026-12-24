@@ -255,6 +255,10 @@ export class PlayerInput {
       }
     }
     this.releasePointers();
+    if (this.platform.isEnabled?.() === false) {
+      this.setPads([]);
+      this.discardPending();
+    }
   }
 
   /** Forgets presses that no step has seen yet. */
@@ -388,6 +392,10 @@ export class PlayerInput {
     const { wasHeld, plan } = this;
     wasHeld.set(block.subarray(OFFSET.bits, OFFSET.bits + bitBytes));
     block.fill(0);
+    if (this.platform.isEnabled?.() === false) {
+      this.discardPending();
+      return;
+    }
     const view = viewOf(block);
 
     const size = this.platform.getViewport();

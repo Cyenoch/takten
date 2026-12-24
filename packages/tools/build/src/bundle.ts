@@ -190,10 +190,10 @@ export function rotationQuery({ config }: Project): string | undefined {
   return `(pointer: coarse) and (orientation: ${width > height ? "portrait" : "landscape"})`;
 }
 
-function webHost(project: Project): string {
+function webHost(project: Project, dev = false): string {
   const query = rotationQuery(project);
   const suspend = query ? `, suspendWhen: matchMedia(${JSON.stringify(query)})` : "";
-  return `webPlatform({ container: document.getElementById("game")${suspend} })`;
+  return `webPlatform({ container: document.getElementById("game")${suspend}${dev ? ", inputEnabled: globalThis.__taktenInputEnabled" : ""} })`;
 }
 
 /** The generated entry of each target. It owns the platform and the loop; the game module only describes the game. */
@@ -235,10 +235,10 @@ await runWeb(
       return `
 import { webPlatform } from "@takten/platform/web";
 import { runWeb } from ${JSON.stringify(START_RUN)};${imports}
-import { runDev, withFreshPictures } from ${JSON.stringify(DEV)};
+import { runDev, withFreshPictures, withRoomObservation } from ${JSON.stringify(DEV)};
 await runWeb(
-  ${webHost(project)},
-  (platform${wrapScope}) => withAssetPaths(withFreshPictures(platform), published${wrapScope}),
+  ${webHost(project, true)},
+  (platform${wrapScope}) => withAssetPaths(withFreshPictures(withRoomObservation(platform)), published${wrapScope}),
   runDev(game, start, ${JSON.stringify(hashes)}, globalThis.engineStart, ${JSON.stringify(entrySubpackages(assetPaths))}),
 );
 `;

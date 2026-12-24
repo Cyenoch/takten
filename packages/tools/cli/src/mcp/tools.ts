@@ -57,6 +57,7 @@ import {
 } from "../editing";
 import { playTools } from "./playTools";
 import { replayTools } from "./replayTools";
+import { roomTools } from "./roomTools";
 import { scriptTools } from "./scriptTools";
 import { inspectEffect, inspectionInput, inspectDescription } from "../commands/vfxInspect";
 import { inspectionTools } from "./inspection";
@@ -471,8 +472,18 @@ export interface ProjectTools {
 export function projectTools(
   host: ToolHost,
   trustScripts = false,
+  roomObserver = false,
 ): Effect.Effect<ProjectTools, unknown> {
   return Effect.gen(function* () {
+    if (roomObserver) {
+      const room = roomTools(host, { role: "observer" });
+      return {
+        tools: room.tools,
+        list: () => Effect.succeed(room.tools.map(listed)),
+        changes: Stream.empty,
+        close: room.close,
+      };
+    }
     const initialProject = yield* host.project.current;
     const isLive = (): Effect.Effect<boolean, unknown> =>
       Effect.gen(function* () {
@@ -489,6 +500,7 @@ export function projectTools(
 
     const play = playTools(host);
     const replay = replayTools(host);
+    const room = roomTools(host);
     const explain = explainTool(host);
     const edit = defineTool(
       "edit",
@@ -714,6 +726,7 @@ export function projectTools(
       },
       ...play.tools,
       ...replay.tools,
+      ...room.tools,
       explain,
       listFiles,
       read,
@@ -1336,7 +1349,13 @@ export function projectTools(
             );
         }),
       changes,
-      close: () => play.close().pipe(Effect.ensuring(replay.close().pipe(Effect.orDie))),
+      close: () =>
+        play
+          .close()
+          .pipe(
+            Effect.ensuring(replay.close().pipe(Effect.orDie)),
+            Effect.ensuring(room.close().pipe(Effect.orDie)),
+          ),
     };
   });
 }

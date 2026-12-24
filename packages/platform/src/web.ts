@@ -69,6 +69,7 @@ export interface WebPlatformOptions {
   readonly canvas?: HTMLCanvasElement;
   /** Suspend the game while this media query matches, even when the tab is visible. */
   readonly suspendWhen?: MediaQueryList;
+  readonly inputEnabled?: () => boolean;
 }
 
 /** Keys whose browser default (scrolling, moving focus, quick find) would fight with a game. */
@@ -191,7 +192,7 @@ const loadWebImage = Effect.fn("Platform.loadImage")(function* (url: string) {
   }).pipe(Effect.ensuring(Effect.sync(() => URL.revokeObjectURL(own))));
 });
 
-function probeWebGamepads(): {
+function probeWebGamepads(enabled: () => boolean): {
   readonly supported: boolean;
   readonly read: () => readonly (Gamepad | null)[];
 } {
@@ -199,12 +200,12 @@ function probeWebGamepads(): {
     return { supported: false, read: () => [] };
   }
   try {
-    navigator.getGamepads();
+    if (enabled()) navigator.getGamepads();
     return {
       supported: true,
       read: () => {
         try {
-          return navigator.getGamepads() ?? [];
+          return enabled() ? (navigator.getGamepads() ?? []) : [];
         } catch {
           return [];
         }
@@ -577,7 +578,8 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
         signal,
       });
 
-      const gamepadProbe = probeWebGamepads();
+      const enabled = options.inputEnabled ?? (() => true);
+      const gamepadProbe = probeWebGamepads(enabled);
       const initialPads = gamepadProbe.supported ? snapshotGamepads(gamepadProbe.read()) : [];
       const capabilities = yield* createCapabilityTracker({
         ...detectInitialInputFlags(),
@@ -585,7 +587,7 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
         connectedGamepads: connectedFromSnapshots(initialPads),
       });
       const emit = (event: RawInputEvent) => {
-        if (hiddenRef.value && event.type !== "blur") return;
+        if ((hiddenRef.value || !enabled()) && event.type !== "blur") return;
         capabilities.observeEvent(event);
         events.emit(event);
       };
@@ -728,6 +730,7 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
         hidden: hiddenRef,
         online: onlineRef,
         input: {
+          ...(options.inputEnabled && { isEnabled: enabled }),
           onEvent: (listener) => events.on(listener),
           get touchPrimary() {
             return touchScreen.matches;

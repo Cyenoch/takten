@@ -328,8 +328,10 @@ export class Sampler implements LiveInput {
 
   /** Also called every frame, so that the active device changes while the game is paused. */
   poll(): void {
-    const pads = this.platform.getGamepads();
-    const connected = this.devices === this.platform ? pads : this.devices.getGamepads();
+    const enabled = this.platform.isEnabled?.() !== false;
+    const pads = enabled ? this.platform.getGamepads() : [];
+    const connected =
+      !enabled || this.devices === this.platform ? pads : this.devices.getGamepads();
     for (const before of this.connectedPads) {
       let stillConnected = false;
       for (const pad of connected) {

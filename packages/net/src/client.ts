@@ -273,6 +273,7 @@ class ClientSession extends Session {
         }
         this.ownSeat = seat === NO_SEAT ? undefined : seat;
         this.welcomed = true;
+        if (this.ownSeat !== undefined) this.transport.onClientPhase?.("loading", this.ownSeat);
         return;
       }
       case Message.state: {
@@ -307,6 +308,7 @@ class ClientSession extends Session {
         }
         this.ownFrom = from;
         this.status = "playing";
+        this.transport.onClientPhase?.("playing", this.ownSeat as number);
         this.emit({ type: "start", seat: this.ownSeat as number });
         return;
       }
@@ -391,6 +393,7 @@ class ClientSession extends Session {
     if (first) {
       this.hasState = true;
       this.status = "watching";
+      if (this.ownSeat !== undefined) this.transport.onClientPhase?.("ready", this.ownSeat);
       if (!this.hasJoinedBefore) logStepsFrom(this.app, step);
       this.hasJoinedBefore = true;
     } else if (this.divergence) {

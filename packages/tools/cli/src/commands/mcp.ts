@@ -8,7 +8,7 @@ import {
   ToolHostKey,
 } from "@takten/tools-host";
 import { Cause, Effect, Exit, Layer, Option } from "effect";
-import { Command } from "effect/cli";
+import { Command, Flag } from "effect/cli";
 import { trustScriptsFlag } from "./script";
 
 export const mcpCommand = definePlugin({
@@ -31,8 +31,14 @@ export const mcpCommand = definePlugin({
           {
             dir: optionalDirArg(),
             trustScripts: trustScriptsFlag,
+            roomObserver: Flag.Boolean("room-observer").pipe(
+              Flag.withDefault(false),
+              Flag.withDescription(
+                "Expose only read-only paired room observation for this local project",
+              ),
+            ),
           },
-          ({ dir, trustScripts }) =>
+          ({ dir, trustScripts, roomObserver }) =>
             Effect.gen(function* () {
               // Standard output is the protocol, and plugins and the game run in this process.
               const print = reserveStdout();
@@ -41,7 +47,11 @@ export const mcpCommand = definePlugin({
                 try: () => Promise.all([import("../mcp/server"), import("../mcp/tools")]),
                 catch: (error) => error,
               });
-              const { tools, list, changes, close } = yield* projectTools(host, trustScripts);
+              const { tools, list, changes, close } = yield* projectTools(
+                host,
+                trustScripts,
+                roomObserver,
+              );
               yield* Effect.uninterruptibleMask((restore) =>
                 Effect.gen(function* () {
                   const serverExit = yield* Effect.exit(

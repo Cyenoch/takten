@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import net from "node:net";
 import type { EffectSocket } from "@takten/tools-host";
 
+import { RoomDevController } from "./roomDev";
 import { upgradeUpstreamWebSocket, WsUpstreamBridge } from "./wsProxy";
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -118,6 +119,65 @@ function attachCollector(bridge: WsUpstreamBridge) {
   bridge.attachClient(fakeSocket);
   return { messages, closes };
 }
+
+test("conflicting authenticated admissions close both bridges and invalidate pending work", async () => {
+  for (const conflict of [
+    { subjectId: "alice" },
+    { roomId: "elsewhere" },
+    { roomIncarnation: "other" },
+    { seat: 0 },
+  ]) {
+    const room = new RoomDevController();
+    room.setPublicOrigin("http://127.0.0.1:3100");
+    const { generation, signal } = room;
+    room.activateGeneration(generation);
+    const connect = async (peer: "A" | "B", identity: { subjectId: string; seat: number }) => {
+      const { clientSide } = await makeSocketPair();
+      const bridge = new WsUpstreamBridge(clientSide, Buffer.alloc(0), () =>
+        room.unregisterPeerBridge(peer, bridge),
+      );
+      const { closes } = attachCollector(bridge);
+      const id = crypto.randomUUID();
+      const accepted = room.registerPeerBridge(generation, peer, bridge, id, {
+        roomId: "match",
+        roomIncarnation: "same",
+        ...identity,
+      });
+      return { id, accepted, closes };
+    };
+    const a = await connect("A", { subjectId: "alice", seat: 0 });
+    expect(a.accepted).toBe(true);
+    const report = {
+      generation,
+      peer: "A",
+      connectionId: a.id,
+      seat: 0,
+      protocol: "takten.v1",
+    } as const;
+    expect(
+      room.reportPeerStatus({
+        ...report,
+        phase: "playing",
+        baselineInstalled: true,
+        startMapped: true,
+      }).ok,
+    ).toBe(false);
+    expect(room.reportPeerStatus({ ...report, phase: "loading" }).ok).toBe(true);
+    expect(room.reportPeerStatus({ ...report, phase: "ready", baselineInstalled: false }).ok).toBe(
+      false,
+    );
+    const b = await connect("B", { subjectId: "bob", seat: 1, ...conflict });
+    expect(b.accepted).toBe(false);
+    expect(signal.aborted).toBe(true);
+    expect(a.closes).toHaveLength(1);
+    expect(b.closes).toHaveLength(1);
+    expect(room.status().peers).toMatchObject({ A: { phase: "failed" }, B: { phase: "failed" } });
+    expect(room.reportPeerStatus({ ...report, phase: "ready", baselineInstalled: true }).ok).toBe(
+      false,
+    );
+    room.dispose();
+  }
+});
 
 describe("WsUpstreamBridge RFC 6455 codec & backpressure", () => {
   test("handles fragmented continuation frames, coalesced multi-frame chunks, 1-byte trickle, and ping->masked pong", async () => {

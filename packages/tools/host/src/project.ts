@@ -769,6 +769,7 @@ const routePrefix = nonEmpty
       if (segments.includes("..") || segments.includes(".")) {
         return "cannot contain '.' or '..' path segments";
       }
+      if (!/^[/a-zA-Z0-9._~-]+$/.test(raw)) return "use URL-safe path segments";
       if (raw.includes("//")) return 'cannot contain "//"';
       return true;
     }),

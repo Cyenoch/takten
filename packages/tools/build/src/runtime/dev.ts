@@ -1,5 +1,5 @@
 import type { App } from "@takten/core";
-import { Platform, type PlatformApi } from "@takten/platform";
+import { Platform, type PlatformApi, type PlatformSocket } from "@takten/platform";
 import { createRecorder, recordingToBytes } from "@takten/replay";
 import { Effect, type Scope } from "effect";
 
@@ -94,3 +94,42 @@ export const runDev = Effect.fn("Dev.run")(function* (
   const stop = startGameLoop(app, platform);
   yield* Effect.addFinalizer(() => Effect.sync(stop));
 });
+
+/** Keep observation tied to the exact transport, including across reconnects. */
+export function withRoomObservation(platform: PlatformApi): PlatformApi {
+  const room = (
+    globalThis as typeof globalThis & {
+      __taktenRoomView?: {
+        headers(url: string): Readonly<Record<string, string>> | undefined;
+        admission(url: string, status: number): void;
+        open(url: string):
+          | {
+              url: string;
+              phase: NonNullable<PlatformSocket["onClientPhase"]>;
+              event: (event: import("@takten/platform").SocketEvent) => void;
+            }
+          | undefined;
+      };
+    }
+  ).__taktenRoomView;
+  if (!room) return platform;
+  const connectSocket: PlatformApi["connectSocket"] = (url, options) =>
+    Effect.gen(function* () {
+      const view = room.open(url);
+      const socket = yield* platform.connectSocket(view?.url ?? url, options);
+      if (!view) return socket;
+      socket.onEvent(view.event);
+      return Object.assign(socket, { onClientPhase: view.phase });
+    });
+  const httpSend: PlatformApi["httpSend"] = (request) => {
+    const headers = room.headers(request.url);
+    if (!headers) return platform.httpSend(request);
+    const response = platform.httpSend({ ...request, header: { ...request.header, ...headers } });
+    if (request.method !== "POST") return response;
+    return response.pipe(
+      Effect.tap((response) => Effect.sync(() => room.admission(request.url, response.statusCode))),
+      Effect.tapError(() => Effect.sync(() => room.admission(request.url, 0))),
+    );
+  };
+  return Object.assign(Object.create(platform) as PlatformApi, { connectSocket, httpSend });
+}

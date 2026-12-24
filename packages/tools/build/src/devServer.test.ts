@@ -15,7 +15,7 @@ import {
   runDotenvIpcProbe,
   spawnProjectBackend,
 } from "./devServer";
-import { BuildServiceKey, buildTools, startDevServer } from "./index";
+import { captureBuildInputs, BuildServiceKey, buildTools, startDevServer } from "./index";
 import { WS_PRE_OPEN_MAX_FRAMES, WsUpstreamBridge } from "./wsProxy";
 
 setDefaultTimeout(60_000);
@@ -353,11 +353,7 @@ test("a broken build whose error lands in a file of the project does not build a
   for (const end = Date.now() + 2500; Date.now() < end;) {
     const next = await server.listen(await server.page());
     loads++;
-    const changed = async () => {
-      while ((await next()) !== RELOAD);
-      return true;
-    };
-    if (!(await Promise.race([changed(), Bun.sleep(end - Date.now())]))) break;
+    if (!(await Promise.race([reloads(next), Bun.sleep(end - Date.now())]))) break;
   }
   expect(loads).toBeLessThan(5);
   expect(server.errors).toHaveLength(1);
@@ -366,11 +362,11 @@ test("a broken build whose error lands in a file of the project does not build a
   const next = await server.listen(await server.page());
   await next();
   await Bun.write(main, good);
-  while ((await next()) !== RELOAD);
+  expect(await reloads(next)).toBe(true);
   const repaired = await server.listen(await server.page());
   await repaired();
   await Bun.write(main, "const = ;");
-  while ((await repaired()) !== RELOAD);
+  expect(await reloads(repaired)).toBe(true);
   await server.page();
   expect(server.errors).toHaveLength(2);
 });
@@ -448,11 +444,14 @@ async function sharing(name: string, files: Record<string, string>, file: string
 
 /** Whether the page is asked to load again within the time a change takes. */
 async function reloads(next: () => Promise<string>): Promise<boolean> {
-  const reload = (async () => {
-    while ((await next()) !== RELOAD);
-    return true;
-  })();
-  return Promise.race([reload, Bun.sleep(10_000).then(() => false)]);
+  const seen = new Set<string>();
+  const deadline = Date.now() + 10_000;
+  do {
+    const message = await next();
+    if (message === RELOAD) return true;
+    seen.add(message.slice(0, 80));
+  } while (Date.now() < deadline);
+  throw new Error("Missing dev reload after " + [...seen].join(", "));
 }
 
 test("a change of shared code in a dist folder outside the project loads the page again", async () => {
@@ -884,7 +883,7 @@ process.send?.({ type: "takten:server-ready", url: \`http://127.0.0.1:\${srv.por
     );
     expect(Exit.isFailure(callerEmptyExit)).toBe(true);
     if (Exit.isFailure(callerEmptyExit)) {
-      expect(String(callerEmptyExit.cause)).toContain("explicit empty or short secret rejected");
+      expect(String(callerEmptyExit.cause)).toContain("exited with code 1");
     }
   } finally {
     await Effect.runPromise(Scope.close(callerEmptyScope, Exit.void));
@@ -913,7 +912,7 @@ process.send?.({ type: "takten:server-ready", url: \`http://127.0.0.1:\${srv.por
     );
     expect(Exit.isFailure(dotenvEmptyExit)).toBe(true);
     if (Exit.isFailure(dotenvEmptyExit)) {
-      expect(String(dotenvEmptyExit.cause)).toContain("explicit empty or short secret rejected");
+      expect(String(dotenvEmptyExit.cause)).toContain("exited with code 1");
     }
   } finally {
     await Effect.runPromise(Scope.close(dotenvEmptyScope, Exit.void));
@@ -941,7 +940,7 @@ process.send?.({ type: "takten:server-ready", url: \`http://127.0.0.1:\${srv.por
 
   await expect(
     runDotenvIpcProbe(root, baseEnv, () => 'console.error("probe boom"); process.exit(1);'),
-  ).rejects.toThrow("probe boom");
+  ).rejects.toThrow("exit code 1");
 
   await expect(
     runDotenvIpcProbe(root, baseEnv, () => "setInterval(() => {}, 10_000);", { timeoutMs: 120 }),
@@ -1544,10 +1543,9 @@ console.log(JSON.stringify({ _takten: "server-ready", port: srv.port }));
   try {
     const dev = await Effect.runPromise(
       Effect.gen(function* () {
-        const created = yield* createHostEffect();
-        yield* created.host.loadAll(buildTools.map((plugin) => ({ plugin })));
-        yield* created.project.open(root);
-        return yield* startDevServer(created, {
+        const pinned = yield* captureBuildInputs(root);
+        return yield* startDevServer(pinned.host, {
+          serviceRoot: root,
           port: 0,
           hostname: "127.0.0.1",
           watchEngine: false,
@@ -1564,6 +1562,7 @@ console.log(JSON.stringify({ _takten: "server-ready", port: srv.port }));
     expect(envRes.status).toBe(200);
     const body = (await envRes.json()) as { redisUrl: string | null; taktenDev: string | null };
     expect(body.taktenDev).toBe("1");
+    expect(dockerCalls.flat()).toContain("com.takten.project-dir=" + realpathSync(root));
     expect(body.redisUrl).toMatch(/^redis:\/\/:.*@127\.0\.0\.1:\d+$/);
   } finally {
     const callsBeforeClose = dockerCalls.length;

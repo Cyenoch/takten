@@ -1,5 +1,5 @@
 import type { SceneSelection } from "@takten/scene/runtime";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -17,6 +17,7 @@ import {
   hasConfiguredServices,
   isWatchIgnoredPath,
   minimalToolEnv,
+  parseLoopbackHostHeader,
   ProjectServiceKey,
   readServicesEnv,
   resolveContainedServerEntry,
@@ -53,9 +54,17 @@ import { runCancellablePromise } from "./output";
 import { collisionInputs } from "./modelSources";
 import { isAdminOnlyPath, isAnimationAsset } from "./projectFiles";
 import { RESUME, type HotSystemModuleChange, type HotUiModuleChange } from "./runtime/hotReload";
+import { registerRoomRoutes } from "./roomDevRoutes";
+import { renderPairedRoomPage } from "./roomDevPage";
+import {
+  ROOM_DEV_ROUTE_BASE,
+  RoomDevController,
+  validateRoomDevLaunch,
+  type RoomDevMeta,
+} from "./roomDev";
 import { resolveDevServerServices, type DevServerServices } from "./services";
 import { bundleIncrementalSystemModules, type DevSystemHmrPlan } from "./systemHmr";
-import { upgradeUpstreamWebSocket, type WsUpstreamBridge } from "./wsProxy";
+import { registerBackendRoutes } from "./backendRoutes";
 
 const EVENTS = "/_engine/events";
 /** Updates sent to open game pages. */
@@ -74,6 +83,7 @@ const devClient = (version: string) => `<script>
       let restartRequired = false;
       new EventSource("${EVENTS}?version=${version}").onmessage = async ({ data }) => {
         const { pictures, uiModules, systemModules, reloadReason, restart } = JSON.parse(data);
+        if (globalThis.__taktenRoomView && !pictures && !uiModules && !systemModules) return;
         if (restart) {
           restartRequired = true;
           showError(restart, true);
@@ -165,6 +175,17 @@ export interface DevServerOptions extends EffectListenOptions {
   readonly noServer?: boolean;
   /** Approve starting local Docker services on first run for this project. */
   readonly approveServices?: boolean;
+  /** Original project identity for approved services when the game runs from a pinned copy. */
+  readonly serviceRoot?: string;
+  /** Launch two local Web peers against the project backend. */
+  readonly roomPeers?: 2;
+  /** Optional metadata identifying the paired room run's handle, source, and revision. */
+  readonly roomDevMeta?: Partial<RoomDevMeta>;
+}
+
+export interface DevServerHandle extends ListeningServer {
+  /** Active paired local room playtest controller when `roomPeers: 2` is enabled. */
+  readonly roomDev?: RoomDevController;
 }
 
 function errorPage(error: unknown, version: string): string {
@@ -307,12 +328,16 @@ function registerGameRoutes(
     watchEngine = true,
     onEngineChange,
     onWatchSettled,
+    onFullReload,
+    roomDev,
   }: Omit<DevServerOptions, keyof EffectListenOptions> & {
+    readonly onFullReload?: () => void;
     readonly onWatchSettled?: (
       project: Project,
       paths: ChangedPaths,
       refreshed: boolean,
     ) => Effect.Effect<void, unknown> | void;
+    readonly roomDev?: RoomDevController;
   },
 ): Effect.Effect<void, unknown, Scope.Scope> {
   return Effect.gen(function* () {
@@ -378,7 +403,6 @@ function registerGameRoutes(
         }
       }
     };
-
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         for (const client of clients) {
@@ -402,6 +426,7 @@ function registerGameRoutes(
       changedUiModules.clear();
       changedSystemModules.clear();
       hmrBlobs.clear();
+      if (served) onFullReload?.();
       if (reason) {
         logger("dev").info("Cold restart ({reason})", { reason });
         send(message({ reloadReason: reason }));
@@ -413,6 +438,7 @@ function registerGameRoutes(
     const requireRestart = (error: EngineRestartRequired) => {
       if (restartRequired) return;
       restartRequired = error;
+      roomDev?.failGeneration(roomDev.generation, "Engine restart required");
       // Invalidate incremental updates that were already building.
       reloadVersion = ++version;
       report(error);
@@ -746,19 +772,42 @@ function registerGameRoutes(
       );
     }
 
+    const ensureCurrentGameBuild = async (): Promise<DevBuild> => {
+      if (restartRequired) throw restartRequired;
+      if (!current) {
+        const inputs = new Set<string>();
+        current = { page: runPromise(buildGameEffect(inputs)), inputs };
+      }
+      const build = await current.page;
+      if (restartRequired) throw restartRequired;
+      return build;
+    };
+
     yield* services.server.route(
       "/",
       async () => {
         const headers = { ...NO_STORE, "Content-Type": "text/html; charset=utf-8" };
         const builtVersion = pageVersion();
         try {
-          if (restartRequired) throw restartRequired;
-          if (!current) {
-            const inputs = new Set<string>();
-            current = { page: runPromise(buildGameEffect(inputs)), inputs };
+          if (roomDev) {
+            const project = await runPromise(services.project.current);
+            return new Response(
+              renderPairedRoomPage({
+                projectName: project.config.name,
+                generation: roomDev.generation,
+                status: roomDev.status(),
+                eventsUrl: ROOM_DEV_ROUTE_BASE + "/events",
+              }),
+              {
+                headers: {
+                  ...headers,
+                  "X-Frame-Options": "DENY",
+                  "Referrer-Policy": "no-referrer",
+                },
+              },
+            );
           }
-          const build = await current.page;
-          if (restartRequired) throw restartRequired;
+          const build = await ensureCurrentGameBuild();
           return new Response(build.html, { headers });
         } catch (error) {
           if (error instanceof EngineRestartRequired) requireRestart(error);
@@ -769,6 +818,8 @@ function registerGameRoutes(
       },
       "game-routes",
     );
+
+    if (roomDev) yield* registerRoomRoutes(services, roomDev, ensureCurrentGameBuild);
 
     yield* services.server.route(
       "/code/*",
@@ -831,7 +882,7 @@ const DEV_SERVER_STARTUP_TIMEOUT_MS = 15_000;
 const DEV_DOTENV_PROBE_TIMEOUT_MS = 10_000;
 const DEV_SERVER_SHUTDOWN_TIMEOUT_MS = 3_000;
 const DEV_SERVER_RESTART_DEBOUNCE_MS = 150;
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
 const STDOUT_READY_MARKER_PREFIX = "TAKTEN_SERVER_READY=";
 const FORWARDED_SERVICE_ENV_KEYS = [
   "DATABASE_URL",
@@ -925,28 +976,9 @@ export interface ProbeDotenvOptions {
 
 /** Validates that a candidate backend URL is strictly an `http://` loopback origin with an explicit `1..65535` port. */
 export function parseLoopbackOrigin(rawUrl: string): string | undefined {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return undefined;
-  }
-  if (
-    parsed.protocol !== "http:" ||
-    !LOOPBACK_HOSTS.has(parsed.hostname) ||
-    parsed.username !== "" ||
-    parsed.password !== "" ||
-    (parsed.pathname !== "/" && parsed.pathname !== "") ||
-    parsed.search !== "" ||
-    parsed.hash !== ""
-  ) {
-    return undefined;
-  }
-  const port = Number(parsed.port);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return undefined;
-  }
-  return parsed.origin;
+  const match = /^http:\/\/([^/?#]+:\d+)\/?$/i.exec(rawUrl.trim());
+  const parsed = match && parseLoopbackHostHeader(match[1]!);
+  return parsed ? "http://" + parsed.host : undefined;
 }
 
 function buildDotenvProbeScript(targetKey: string, nonce: string): string {
@@ -1120,9 +1152,9 @@ export async function runDotenvIpcProbe(
       if (child) void killServerProcess(child);
     }, timeoutMs);
 
-    const [, stderrText, exitCode] = await Promise.all([
-      new Response(child.stdout).arrayBuffer().catch(() => new ArrayBuffer(0)),
-      new Response(child.stderr).text().catch(() => ""),
+    const [, , exitCode] = await Promise.all([
+      child.stdout.pipeTo(new WritableStream()),
+      child.stderr.pipeTo(new WritableStream()),
       child.exited,
     ]);
     if (aborted) {
@@ -1131,15 +1163,13 @@ export async function runDotenvIpcProbe(
     if (timedOut) {
       throw new Error(`[dev] timed out evaluating .env in "${projectRoot}" after ${timeoutMs} ms`);
     }
-    const details = stderrText.trim();
+
     if (exitCode !== 0) {
-      throw new Error(
-        `[dev] failed to evaluate .env in "${projectRoot}" (exit code ${exitCode})${details ? `:\n${details}` : ""}`,
-      );
+      throw new Error(`[dev] failed to evaluate .env in "${projectRoot}" (exit code ${exitCode})`);
     }
     if (receipt === undefined) {
       throw new Error(
-        `[dev] .env probe in "${projectRoot}" exited without delivering structured IPC receipt${details ? `:\n${details}` : ""}`,
+        `[dev] .env probe in "${projectRoot}" exited without delivering structured IPC receipt`,
       );
     }
     return receipt;
@@ -1197,6 +1227,7 @@ export async function spawnProjectBackend(
   childEnv: Record<string, string | undefined>,
   options: {
     readonly readinessMode?: ServerReadinessMode;
+    readonly onIpc?: (message: unknown) => void;
     readonly startupTimeoutMs?: number;
     readonly signal?: AbortSignal;
   } = {},
@@ -1247,6 +1278,7 @@ export async function spawnProjectBackend(
     ...(readinessMode === "ipc"
       ? {
           ipc(message) {
+            options.onIpc?.(message);
             if (
               typeof message === "object" &&
               message !== null &&
@@ -1260,25 +1292,9 @@ export async function spawnProjectBackend(
       : {}),
   });
 
-  let stderrPreview = "";
-  const drainStderr = (async () => {
-    const reader = child.stderr.getReader();
-    const decoder = new TextDecoder();
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (stderrPreview.length < 8_192) {
-          stderrPreview += decoder.decode(value, { stream: true });
-        }
-      }
-    } catch {
-      // Child closed stderr during shutdown.
-    }
-  })();
-
+  const drainStderr = child.stderr.pipeTo(new WritableStream());
   const inspectMarkerLine = (line: string): void => {
-    if (found) return;
+    if (found || options.onIpc) return;
     const trimmed = line.trim();
     if (readinessMode === "stdout-marker") {
       if (trimmed.startsWith(STDOUT_READY_MARKER_PREFIX)) {
@@ -1320,7 +1336,7 @@ export async function spawnProjectBackend(
         if (!found) {
           buffered += decoder.decode(value, { stream: true });
           const lines = buffered.split(/\r?\n/);
-          buffered = lines.pop() ?? "";
+          buffered = (lines.pop() ?? "").slice(-8192);
           for (const line of lines) inspectMarkerLine(line);
         }
       }
@@ -1335,10 +1351,9 @@ export async function spawnProjectBackend(
       probeController.abort();
       await Promise.all([drainStdout, drainStderr]);
       if (!found) {
-        const details = stderrPreview.trim();
         rejectOrigin?.(
           new Error(
-            `[dev] server "${project.config.server?.entry ?? serverEntry}" exited with code ${code} before reporting readiness via ${readinessMode}${details ? `:\n${details}` : ""}`,
+            `[dev] server "${project.config.server?.entry ?? serverEntry}" exited with code ${code} before reporting readiness via ${readinessMode}`,
           ),
         );
       }
@@ -1422,7 +1437,11 @@ async function computeBackendChildEnv(
   baseEnv: NodeJS.ProcessEnv,
   servicesEnv: Readonly<Record<string, string>>,
   ephemeralTicketSecretRef: { value?: string },
-  options: { readonly signal?: AbortSignal } = {},
+  options: {
+    readonly signal?: AbortSignal;
+    readonly generation?: string;
+    readonly roomPeers?: 2;
+  } = {},
 ): Promise<Record<string, string | undefined>> {
   const childEnv: Record<string, string | undefined> = {
     ...minimalToolEnv(baseEnv),
@@ -1431,6 +1450,8 @@ async function computeBackendChildEnv(
     HOST: "127.0.0.1",
     PORT: "0",
     TAKTEN_DEV: "1",
+    ...(options.generation !== undefined ? { TAKTEN_DEV_GENERATION: options.generation } : {}),
+    ...(options.roomPeers !== undefined ? { TAKTEN_ROOM_PEERS: String(options.roomPeers) } : {}),
   };
 
   for (const key of new Set([...FORWARDED_SERVICE_ENV_KEYS, ...Object.keys(servicesEnv)])) {
@@ -1471,9 +1492,6 @@ async function computeBackendChildEnv(
 
   return childEnv;
 }
-
-const normalizePrefix = (raw: string): string =>
-  raw.length > 1 && raw.endsWith("/") ? raw.slice(0, -1) : raw;
 
 interface ServerWatchMatch {
   readonly restart: boolean;
@@ -1528,6 +1546,8 @@ interface BackendController {
     paths: ChangedPaths,
     refreshed: boolean,
   ) => Effect.Effect<void, unknown>;
+  readonly onFullReload?: () => void;
+  readonly setPublicOrigin: (origin: string) => Effect.Effect<void, unknown>;
 }
 
 /**
@@ -1543,6 +1563,8 @@ function registerServerProxyRoutes(
     readonly onError: (error: unknown) => void;
     readonly noServices: boolean;
     readonly approveServices: boolean;
+    readonly roomDev?: RoomDevController;
+    readonly serviceRoot?: string;
   },
 ): Effect.Effect<BackendController, unknown, Scope.Scope> {
   return Effect.gen(function* () {
@@ -1552,6 +1574,7 @@ function registerServerProxyRoutes(
     if (!serverCfg) {
       return {
         onWatchSettled: () => Effect.void,
+        setPublicOrigin: () => Effect.void,
       };
     }
 
@@ -1563,7 +1586,9 @@ function registerServerProxyRoutes(
     // Materialize `.takten/` configs, `@project/migrations.gen`, and modules before spawning.
     yield* services.build.ensureTypes();
 
-    let servicesEnv = yield* resolveDevServicesEnvEffect(initialProject, baseEnv, {
+    const serviceProject = (project: Project) =>
+      options.serviceRoot ? { ...project, root: options.serviceRoot } : project;
+    let servicesEnv = yield* resolveDevServicesEnvEffect(serviceProject(initialProject), baseEnv, {
       noServices: options.noServices,
       approveServices: options.approveServices,
     });
@@ -1573,45 +1598,112 @@ function registerServerProxyRoutes(
     const ephemeralSecretRef: { value?: string } = {};
 
     const shutdownController = new AbortController();
+    const initialGeneration = options.roomDev?.generation ?? randomUUID();
 
-    const initialBackend = yield* runCancellablePromise(
-      async (signal) => {
-        const initialChildEnv = await computeBackendChildEnv(
-          initialProject,
-          baseEnv,
-          servicesEnv,
-          ephemeralSecretRef,
-          { signal },
+    const parentScope = yield* Effect.scope;
+    const room = options.roomDev;
+    let publicOrigin: string | undefined;
+    let closed = false;
+    let procEpoch = 1;
+    const spawn = async (
+      project: Project,
+      entry: string,
+      generation: string,
+      signal: AbortSignal,
+    ) => {
+      const env = await computeBackendChildEnv(project, baseEnv, servicesEnv, ephemeralSecretRef, {
+        signal,
+        generation,
+        ...(room && { roomPeers: 2 as const }),
+      });
+      let acknowledge: ((message: unknown) => void) | undefined;
+      const { child, origin } = await spawnProjectBackend(project, entry, env, {
+        signal,
+        ...(room && { onIpc: (message: unknown) => acknowledge?.(message) }),
+      });
+      const pair = async (outer: string, signal: AbortSignal) => {
+        if (!room) return;
+        const failure = new Error(
+          "[dev] server.entry did not acknowledge takten:dev-origin for the current generation. Enable pairedDevelopment on the bundled room server.",
         );
-        return spawnProjectBackend(initialProject, serverEntry, initialChildEnv, { signal });
-      },
+        const deadline = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+        await new Promise<void>((resolve, reject) => {
+          const fail = () => reject(failure);
+          if (deadline.aborted || child.exitCode !== null) return fail();
+          deadline.addEventListener("abort", fail, { once: true });
+          acknowledge = (msg) => {
+            if (
+              Predicate.isReadonlyObject(msg) &&
+              msg.type === "takten:dev-origin-ack" &&
+              msg.generation === generation &&
+              msg.origin === outer
+            ) {
+              deadline.removeEventListener("abort", fail);
+              resolve();
+            }
+          };
+          void child.exited.then(fail);
+          try {
+            child.send({ type: "takten:dev-origin", generation, origin: outer });
+          } catch {
+            fail();
+          }
+        }).finally(() => {
+          acknowledge = undefined;
+        });
+      };
+      return { child, origin, generation, pair, project };
+    };
+    type Backend = Awaited<ReturnType<typeof spawn>>;
+    let routes: Scope.Closeable | undefined;
+    const install = Effect.fn("Dev.installBackend")(function* (backend: Backend) {
+      const scope = yield* Scope.fork(parentScope);
+      routes = scope;
+      yield* registerBackendRoutes(
+        services,
+        backend.project.config.server!,
+        backend.origin,
+        backend.generation,
+        room,
+      ).pipe(Scope.provide(scope));
+      const outer = publicOrigin;
+      if (room && outer) {
+        yield* runCancellablePromise(
+          (signal) => backend.pair(outer, signal),
+          (error) => error,
+          shutdownController.signal,
+        );
+        if (
+          closed ||
+          backend.child.exitCode !== null ||
+          !room.activateGeneration(backend.generation)
+        )
+          return yield* Effect.fail(new Error("[dev] paired generation ended during startup"));
+        void backend.child.exited.then((code) => {
+          if (!closed && backend.generation === room.generation) {
+            const error = new Error("[dev] paired backend exited with code " + code);
+            room.failGeneration(backend.generation, error.message);
+            options.onError(error);
+          }
+        });
+      }
+    });
+    let activeBackend: Backend | undefined = yield* runCancellablePromise(
+      (signal) => spawn(initialProject, serverEntry, initialGeneration, signal),
       (cause) => cause,
       shutdownController.signal,
     );
-
-    let closed = false;
-    let procEpoch = 1;
-    let activeBackend:
-      | {
-          readonly epoch: number;
-          readonly origin: string;
-          readonly child: Bun.Subprocess<"ignore", "pipe", "pipe">;
-        }
-      | undefined = { epoch: procEpoch, ...initialBackend };
-    const activeBridges = new Set<WsUpstreamBridge>();
     let debounceTimer: ReturnType<typeof setTimeout> | undefined;
     let pendingProject: Project | undefined;
     let pendingMigrationsChanged = false;
     let pendingConfigChanged = false;
     let restartChain: Promise<void> = Promise.resolve();
 
-    const closeAllBridges = () => {
-      for (const bridge of Array.from(activeBridges)) {
-        bridge.closeFromReload();
-      }
-      activeBridges.clear();
+    const setPublicOrigin = (origin: string) => {
+      publicOrigin = origin;
+      room?.setPublicOrigin(origin);
+      return room && activeBackend ? install(activeBackend) : Effect.void;
     };
-
     yield* Effect.addFinalizer(() =>
       Effect.promise(async () => {
         closed = true;
@@ -1624,8 +1716,8 @@ function registerServerProxyRoutes(
         pendingProject = undefined;
         pendingMigrationsChanged = false;
         pendingConfigChanged = false;
-        closeAllBridges();
-        await restartChain.catch(() => {});
+        if (routes) await runPromise(Scope.close(routes, Exit.void));
+        await restartChain;
         const running = activeBackend;
         activeBackend = undefined;
         if (running) {
@@ -1634,6 +1726,7 @@ function registerServerProxyRoutes(
       }).pipe(Effect.ignore),
     );
 
+    if (!room) yield* install(activeBackend);
     const performRestart = async (
       nextProject: Project,
       migrationsChanged: boolean,
@@ -1641,65 +1734,77 @@ function registerServerProxyRoutes(
     ) => {
       if (closed) return;
       const myEpoch = ++procEpoch;
+      const nextGeneration = room?.beginGeneration() ?? randomUUID();
+
       const prevBackend = activeBackend;
       activeBackend = undefined;
-      closeAllBridges();
+      if (routes) await runPromise(Scope.close(routes, Exit.void));
       if (prevBackend) {
         await killServerProcess(prevBackend.child);
       }
       if (closed || procEpoch !== myEpoch) return;
 
       const nextServerCfg = nextProject.config.server;
-      if (!nextServerCfg) return;
-      let nextEntry: string;
-      try {
-        nextEntry = resolveContainedServerEntry(nextProject, "entry", nextServerCfg.entry);
-      } catch (error) {
-        options.onError(error);
+      if (!nextServerCfg) {
+        options.roomDev?.failGeneration(
+          nextGeneration,
+          'takten.json removed "server.entry" during paired room dev',
+        );
         return;
       }
+      try {
+        const nextEntry = resolveContainedServerEntry(nextProject, "entry", nextServerCfg.entry);
 
-      if (configChanged) {
-        const nextServicesHash = servicesHashOf(nextProject.config.services);
-        if (nextServicesHash !== lastServicesHash) {
-          servicesEnv = await runPromise(
-            resolveDevServicesEnvEffect(nextProject, baseEnv, {
-              noServices: options.noServices,
-              approveServices: options.approveServices,
-            }),
+        if (configChanged) {
+          const nextServicesHash = servicesHashOf(nextProject.config.services);
+          if (nextServicesHash !== lastServicesHash) {
+            servicesEnv = await runPromise(
+              resolveDevServicesEnvEffect(serviceProject(nextProject), baseEnv, {
+                noServices: options.noServices,
+                approveServices: options.approveServices,
+              }),
+            );
+            lastServicesHash = nextServicesHash;
+          }
+        }
+        if (closed || procEpoch !== myEpoch) return;
+
+        if (migrationsChanged || configChanged) {
+          await runPromise(
+            services.build.ensureTypes(
+              undefined,
+              new Set(configChanged ? ["configs", "migrations"] : ["migrations"]),
+            ),
           );
-          lastServicesHash = nextServicesHash;
+        }
+        if (closed || procEpoch !== myEpoch) return;
+
+        const spawned = await spawn(
+          nextProject,
+          nextEntry,
+          nextGeneration,
+          shutdownController.signal,
+        );
+        if (closed || procEpoch !== myEpoch) {
+          await killServerProcess(spawned.child);
+          return;
+        }
+        activeBackend = spawned;
+        await runPromise(install(spawned));
+      } catch (error) {
+        if (routes) await runPromise(Scope.close(routes, Exit.void));
+        if (activeBackend) await killServerProcess(activeBackend.child);
+        activeBackend = undefined;
+        if (!closed && procEpoch === myEpoch) {
+          const failure = room
+            ? new Error(
+                "[dev] paired backend replacement failed during startup or origin acknowledgement",
+              )
+            : error;
+          room?.failGeneration(nextGeneration, String(failure));
+          options.onError(failure);
         }
       }
-      if (closed || procEpoch !== myEpoch) return;
-
-      if (migrationsChanged || configChanged) {
-        await runPromise(
-          services.build.ensureTypes(
-            undefined,
-            new Set(configChanged ? ["configs", "migrations"] : ["migrations"]),
-          ),
-        );
-      }
-      if (closed || procEpoch !== myEpoch) return;
-
-      const childEnv = await computeBackendChildEnv(
-        nextProject,
-        baseEnv,
-        servicesEnv,
-        ephemeralSecretRef,
-        { signal: shutdownController.signal },
-      );
-      if (closed || procEpoch !== myEpoch) return;
-
-      const spawned = await spawnProjectBackend(nextProject, nextEntry, childEnv, {
-        signal: shutdownController.signal,
-      });
-      if (closed || procEpoch !== myEpoch) {
-        await killServerProcess(spawned.child);
-        return;
-      }
-      activeBackend = { epoch: myEpoch, origin: spawned.origin, child: spawned.child };
     };
 
     const scheduleRestart = (project: Project, match: ServerWatchMatch) => {
@@ -1720,129 +1825,13 @@ function registerServerProxyRoutes(
         restartChain = restartChain
           .then(() => performRestart(targetProject, migrationsChanged, configChanged))
           .catch((error) => {
-            if (!closed) options.onError(error);
+            if (!closed) {
+              if (room) room.failGeneration(room.generation, "Backend shutdown failed");
+              options.onError(room ? new Error("[dev] paired backend shutdown failed") : error);
+            }
           });
       }, DEV_SERVER_RESTART_DEBOUNCE_MS);
     };
-
-    const forwardHttp = async (request: Request): Promise<Response> => {
-      const backend = activeBackend;
-      if (!backend) {
-        return Response.json(
-          { error: "upstream_unavailable", retryAfterMs: 250 },
-          {
-            status: 503,
-            headers: { "Retry-After": "1", "Cache-Control": "no-store" },
-          },
-        );
-      }
-      const incoming = new URL(request.url);
-      const upstreamUrl = new URL(backend.origin);
-      upstreamUrl.pathname = incoming.pathname.replace(/^\/+/, "/");
-      upstreamUrl.search = incoming.search;
-      if (parseLoopbackOrigin(upstreamUrl.origin) !== backend.origin) {
-        return Response.json({ error: "upstream_unavailable" }, { status: 502 });
-      }
-      const headers = new Headers(request.headers);
-      headers.delete("host");
-      const hasBody = request.method !== "GET" && request.method !== "HEAD";
-      try {
-        const upstream = await fetch(upstreamUrl, {
-          method: request.method,
-          headers,
-          ...(hasBody && request.body ? { body: request.body } : {}),
-          redirect: "manual",
-        });
-        const responseHeaders = new Headers(upstream.headers);
-        responseHeaders.delete("content-encoding");
-        responseHeaders.delete("content-length");
-        return new Response(upstream.body, {
-          status: upstream.status,
-          statusText: upstream.statusText,
-          headers: responseHeaders,
-        });
-      } catch {
-        return Response.json(
-          { error: "upstream_unavailable", retryAfterMs: 250 },
-          {
-            status: 502,
-            headers: { "Retry-After": "1", "Cache-Control": "no-store" },
-          },
-        );
-      }
-    };
-
-    const wsProxyHandler = {
-      upgrade: (request: Request, _path: string, signal: AbortSignal) => {
-        const isWsUpgrade =
-          request.headers
-            .get("upgrade")
-            ?.split(",")
-            .some((token) => token.trim().toLowerCase() === "websocket") === true;
-        if (!isWsUpgrade) {
-          return new Response("Expected a WebSocket", { status: 426 });
-        }
-        const backend = activeBackend;
-        if (!backend) {
-          return Response.json(
-            { error: "upstream_ws_unavailable", retryAfterMs: 250 },
-            {
-              status: 503,
-              headers: { "Retry-After": "1", "Cache-Control": "no-store" },
-            },
-          );
-        }
-        return upgradeUpstreamWebSocket({
-          request,
-          upstreamOrigin: backend.origin,
-          isStale: () => closed || procEpoch !== backend.epoch,
-          signal,
-          registerBridge: (bridge) => {
-            activeBridges.add(bridge);
-          },
-          unregisterBridge: (bridge) => {
-            activeBridges.delete(bridge);
-          },
-        });
-      },
-      abortUpgrade: (bridge: WsUpstreamBridge) => {
-        bridge.destroy();
-      },
-      open: (
-        socket: { readonly data: WsUpstreamBridge } & Parameters<
-          WsUpstreamBridge["attachClient"]
-        >[0],
-      ) => {
-        socket.data.attachClient(socket);
-      },
-      message: (socket: { readonly data: WsUpstreamBridge }, message: string | Uint8Array) => {
-        socket.data.sendToUpstream(message);
-      },
-      close: (socket: { readonly data: WsUpstreamBridge }, code: number, reason: string) => {
-        socket.data.closeFromClient(code, reason);
-      },
-    };
-
-    const apiPrefix = normalizePrefix(serverCfg.apiPrefix);
-    const rpcPrefix = normalizePrefix(serverCfg.rpcPrefix);
-    const wsPrefix = normalizePrefix(serverCfg.wsPrefix);
-
-    yield* services.server.route(apiPrefix, (request) => forwardHttp(request), "dev-server-proxy");
-    if (apiPrefix !== "/") {
-      yield* services.server.route(
-        `${apiPrefix}/*`,
-        (request) => forwardHttp(request),
-        "dev-server-proxy",
-      );
-    }
-
-    yield* services.server.route(rpcPrefix, (request) => forwardHttp(request), "dev-server-proxy");
-    yield* services.server.socket(rpcPrefix, wsProxyHandler, "dev-server-proxy");
-
-    yield* services.server.socket(wsPrefix, wsProxyHandler, "dev-server-proxy");
-    if (wsPrefix !== "/") {
-      yield* services.server.socket(`${wsPrefix}/*`, wsProxyHandler, "dev-server-proxy");
-    }
 
     return {
       onWatchSettled: (project: Project, paths: ReadonlySet<string>) =>
@@ -1850,6 +1839,17 @@ function registerServerProxyRoutes(
           const match = classifyServerWatchPaths(project, paths);
           if (match.restart) scheduleRestart(project, match);
         }),
+      ...(room && {
+        onFullReload: () => {
+          if (activeBackend && !pendingProject)
+            scheduleRestart(activeBackend.project, {
+              restart: true,
+              migrationsChanged: false,
+              configChanged: false,
+            });
+        },
+      }),
+      setPublicOrigin,
     };
   });
 }
@@ -1866,25 +1866,55 @@ export function startDevServer(
     noServices = false,
     noServer = false,
     approveServices = false,
+    roomPeers,
+    roomDevMeta,
+    serviceRoot,
     ...listen
   }: DevServerOptions,
-): Effect.Effect<ListeningServer, unknown, Scope.Scope> {
+): Effect.Effect<DevServerHandle, unknown, Scope.Scope> {
   return Effect.gen(function* () {
     const services = yield* resolveDevServerServices(host);
     const project = yield* services.project.current;
     const baseEnv = env ?? process.env;
+
+    let roomDev: RoomDevController | undefined;
+    if (roomPeers !== undefined) {
+      yield* Effect.try({
+        try: () =>
+          validateRoomDevLaunch({
+            project,
+            roomPeers,
+            hostname: listen.hostname,
+            noServer,
+            scene,
+          }),
+        catch: (error) => error,
+      });
+      roomDev = new RoomDevController(roomDevMeta);
+      listen.hostname = listen.hostname
+        .trim()
+        .toLowerCase()
+        .replace(/^\[::1\]$/, "::1");
+    }
+
     let backendController: BackendController | undefined;
     if (!noServer && project.config.server !== undefined) {
       backendController = yield* registerServerProxyRoutes(services, project, baseEnv, {
         onError,
         noServices,
         approveServices,
+        ...(roomDev && { roomDev }),
+        ...(serviceRoot && { serviceRoot }),
       });
     } else if (!noServices && hasConfiguredServices(project.config.services)) {
-      yield* resolveDevServicesEnvEffect(project, baseEnv, {
-        noServices,
-        approveServices,
-      });
+      yield* resolveDevServicesEnvEffect(
+        serviceRoot ? { ...project, root: serviceRoot } : project,
+        baseEnv,
+        {
+          noServices,
+          approveServices,
+        },
+      );
     }
     yield* registerAssetRoutes(services);
     yield* registerGameRoutes(services, {
@@ -1892,10 +1922,31 @@ export function startDevServer(
       scene,
       watchEngine,
       onEngineChange,
+      ...(roomDev && { roomDev }),
       ...(backendController !== undefined
-        ? { onWatchSettled: backendController.onWatchSettled }
+        ? {
+            onWatchSettled: backendController.onWatchSettled,
+            ...(backendController.onFullReload && { onFullReload: backendController.onFullReload }),
+          }
         : {}),
     });
-    return yield* services.server.listen(listen);
+    const listening = yield* services.server.listen(listen);
+    if (roomDev) yield* Effect.addFinalizer(() => Effect.sync(() => roomDev.dispose()));
+    const boundOrigin = parseLoopbackOrigin(
+      listening.port === 80 ? "http://" + new URL(listening.url).hostname + ":80" : listening.url,
+    );
+    if (boundOrigin !== undefined) {
+      if (backendController) yield* backendController.setPublicOrigin(boundOrigin);
+    } else if (roomDev !== undefined) {
+      return yield* Effect.fail(
+        new Error(
+          `[dev] --room-peers 2 requires a validated loopback listener origin, got "${listening.url}"`,
+        ),
+      );
+    }
+    return {
+      ...listening,
+      ...(roomDev !== undefined ? { roomDev, url: roomDev.launchUrl } : {}),
+    };
   });
 }

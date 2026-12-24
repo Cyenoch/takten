@@ -25,12 +25,17 @@ export class ScopedRuns<T> {
   constructor(
     private readonly idleMs: number,
     private readonly prefix = "run",
+    private readonly formatMissingError?: (name: string) => string,
   ) {}
 
-  start(open: Effect.Effect<T, unknown, Scope.Scope>): Effect.Effect<string, unknown> {
+  start(
+    open:
+      | Effect.Effect<T, unknown, Scope.Scope>
+      | ((name: string) => Effect.Effect<T, unknown, Scope.Scope>),
+  ): Effect.Effect<string, unknown> {
     return Effect.gen({ self: this }, function* () {
       if (this.closed) return yield* Effect.fail(new Error("[run] server is closing"));
-      if (this.runs.size + this.opening.size >= MAX_OPEN) {
+      if (this.runs.size + this.opening.size + this.closing.size >= MAX_OPEN) {
         const names = [...this.runs.keys()].join(", ");
         return yield* Effect.fail(
           new Error(`[run] ${names} are open, which is the most; close one first`),
@@ -42,8 +47,10 @@ export class ScopedRuns<T> {
       return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen({ self: this }, function* () {
           const runScope = yield* Scope.make();
+          const name = this.prefix + "-" + ++this.started;
+          const work = typeof open === "function" ? Effect.suspend(() => open(name)) : open;
           const exit = yield* Effect.exit(
-            restore(open.pipe(Effect.provideService(Scope.Scope, runScope))),
+            restore(work.pipe(Effect.provideService(Scope.Scope, runScope))),
           );
           if (Exit.isFailure(exit)) {
             yield* Scope.close(runScope, exit).pipe(Effect.ignore);
@@ -56,7 +63,6 @@ export class ScopedRuns<T> {
             }
             return yield* Effect.fail(new Error("[run] server is closing"));
           }
-          const name = `${this.prefix}-${++this.started}`;
           const timer = yield* this.scheduleIdleClose(name);
           this.runs.set(name, { run: exit.value, scope: runScope, timer });
           return name;
@@ -152,6 +158,7 @@ export class ScopedRuns<T> {
   }
 
   private missingError(name: string): Error {
+    if (this.formatMissingError) return new Error(this.formatMissingError(name));
     if (this.prefix !== "run")
       return new Error("[replay] unknown, closed or expired inspection handle");
     const open = [...this.runs.keys()].join(", ") || "none";

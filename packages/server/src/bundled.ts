@@ -1,6 +1,6 @@
 import { logger } from "@takten/log";
 import type { PeerAuth } from "@takten/net";
-import { Cause, Deferred, Effect, FiberSet, Layer, type Scope } from "effect";
+import { Cause, Deferred, Effect, FiberSet, Layer, Predicate, type Scope } from "effect";
 import { HttpRouter, HttpServer } from "effect/http";
 
 import type { DbPoolHealthService } from "./db/bunSqlClient";
@@ -52,6 +52,8 @@ export type BundledApiLayer = Layer.Layer<
 >;
 
 export interface BundledServerOptions {
+  /** Opt in when the project serves authenticated room admission and recovery. */
+  readonly pairedDevelopment?: boolean;
   /** Bind address (default `"127.0.0.1"`). */
   readonly hostname?: string;
   /** Listen port (default `0` for ephemeral OS port). */
@@ -162,6 +164,41 @@ export function createBundledServer<O extends BundledServerOptions>(
   return Effect.gen(function* () {
     const hostname = options.hostname ?? "127.0.0.1";
     const port = options.port ?? 0;
+    const generation =
+      options.pairedDevelopment &&
+      process.env.TAKTEN_DEV === "1" &&
+      process.env.TAKTEN_ROOM_PEERS === "2"
+        ? process.env.TAKTEN_DEV_GENERATION
+        : undefined;
+    let devOrigin: string | undefined;
+    if (generation && process.send) {
+      const acceptOrigin = (message: unknown) => {
+        if (
+          !Predicate.isReadonlyObject(message) ||
+          message.type !== "takten:dev-origin" ||
+          message.generation !== generation ||
+          typeof message.origin !== "string"
+        )
+          return;
+        const url = URL.parse(message.origin);
+        if (
+          !url ||
+          url.protocol !== "http:" ||
+          !["127.0.0.1", "[::1]", "localhost"].includes(url.hostname) ||
+          url.origin !== message.origin ||
+          url.port === "0"
+        )
+          return;
+        devOrigin = url.origin;
+        process.send?.({ type: "takten:dev-origin-ack", generation, origin: devOrigin });
+      };
+      process.on("message", acceptOrigin);
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          process.off("message", acceptOrigin);
+        }),
+      );
+    }
     const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
     const wsPathPrefix = options.wsPathPrefix ?? "/rooms";
     const rpcPath = options.rpcPath ?? "/rpc";
@@ -268,6 +305,13 @@ export function createBundledServer<O extends BundledServerOptions>(
             });
           }
 
+          if (
+            generation &&
+            (!devOrigin ||
+              request.headers.get("origin") !== devOrigin ||
+              acceptedProtocol !== "takten.v1")
+          )
+            return jsonErrorResponse(403, { error: "invalid room origin or protocol" });
           const admission = rooms.acceptWsUpgrade(roomId, ticket);
           if (!admission.ok) {
             log.warn("ws upgrade rejected", {
@@ -290,7 +334,19 @@ export function createBundledServer<O extends BundledServerOptions>(
               transport: admission.transport,
             },
             ...(acceptedProtocol !== undefined && {
-              headers: { "Sec-WebSocket-Protocol": acceptedProtocol },
+              headers: {
+                "Sec-WebSocket-Protocol": acceptedProtocol,
+                ...(devOrigin && {
+                  "X-Takten-Room-Admission": encodeURIComponent(
+                    JSON.stringify({
+                      subjectId: admission.auth.playerId,
+                      roomId,
+                      roomIncarnation: rooms.getRoom(roomId)?.roomInstanceId,
+                      seat: admission.auth.seat,
+                    }),
+                  ),
+                }),
+              },
             }),
           });
           if (!upgraded) {
@@ -425,7 +481,7 @@ export function createBundledServer<O extends BundledServerOptions>(
       readiness,
       rooms,
       wsUrl: (roomId: string) =>
-        `ws://${hostname}:${boundPort}${normalizedPrefix}/${encodeURIComponent(roomId)}/ws`,
+        `${devOrigin?.replace(/^http/, "ws") ?? "ws://" + hostname + ":" + boundPort}${normalizedPrefix}/${encodeURIComponent(roomId)}/ws`,
       webHandler: unifiedHttpHandler,
       drain,
     };

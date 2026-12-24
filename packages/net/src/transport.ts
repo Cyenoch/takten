@@ -18,6 +18,8 @@ export type TransportEvent =
  * No event fires while the transport is being created, so a listener added right away misses nothing.
  */
 export interface Transport {
+  /** Optional local observer of successful client-side installation and control handoff. */
+  readonly onClientPhase?: (phase: "loading" | "ready" | "playing", seat: number) => void;
   /** Whether unreliable messages can be lost or overtake each other. Reliable ones never are. */
   readonly lossy: boolean;
   /**

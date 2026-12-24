@@ -201,6 +201,8 @@ export interface Rumble {
 }
 
 export interface PlatformInput {
+  /** Whether this view owns local devices. Other views keep stepping with neutral input. */
+  readonly isEnabled?: () => boolean;
   onEvent(listener: (event: RawInputEvent) => void): Unsubscribe;
   /** Whether touch is the primary pointing input. Used to choose UI defaults before the first input. */
   readonly touchPrimary?: boolean;
@@ -446,6 +448,8 @@ export interface SocketOptions {
 
 /** A WebSocket. No event fires before `connectSocket` returns. */
 export interface PlatformSocket {
+  /** A local client may publish its installed state on the connection that supplied it. */
+  readonly onClientPhase?: (phase: "loading" | "ready" | "playing", seat: number) => void;
   readonly state: SocketState;
   /** Bytes queued but not yet sent; undefined where the host does not tell (mini games). */
   readonly bufferedAmount: number | undefined;

@@ -184,6 +184,7 @@ const VALUE_TAKING_FLAGS: ReadonlySet<string> = new Set([
   "--max-depth",
   "--entity",
   "--mode",
+  "--room-peers",
   "--ignore-unused-assets",
 ]);
 

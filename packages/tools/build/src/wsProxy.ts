@@ -182,6 +182,10 @@ export class WsUpstreamBridge {
     }
   }
 
+  get isOpen(): boolean {
+    return !this.closed && this.clientSocket !== undefined && !this.rawSocket.destroyed;
+  }
+
   attachClient(socket: EffectSocket<WsUpstreamBridge>): void {
     if (this.closed) {
       try {
@@ -264,6 +268,10 @@ export class WsUpstreamBridge {
   }
 
   closeFromReload(): void {
+    this.closeFromDisconnect("server restarting");
+  }
+
+  closeFromDisconnect(reason = "peer disconnected"): void {
     if (this.closed) return;
     this.closed = true;
     this.onDispose();
@@ -272,7 +280,7 @@ export class WsUpstreamBridge {
     this.destroyRawSocket();
     if (this.clientSocket) {
       try {
-        this.clientSocket.close(1001, "server restarting");
+        this.clientSocket.close(1001, reason);
       } catch {
         // Ignore close errors.
       }
@@ -526,9 +534,16 @@ export class WsUpstreamBridge {
 export interface UpgradeUpstreamWsOptions {
   readonly request: Request;
   readonly upstreamOrigin: string;
+  readonly omitCookies?: boolean;
+  /** Optional rewritten upstream path + query (defaults to incoming pathname + search). */
+  readonly upstreamPath?: string;
   readonly isStale: () => boolean;
   readonly signal: AbortSignal;
-  readonly registerBridge: (bridge: WsUpstreamBridge) => void;
+  readonly registerBridge: (
+    bridge: WsUpstreamBridge,
+    protocol: string | undefined,
+    headers: IncomingMessage["headers"],
+  ) => void;
   readonly unregisterBridge: (bridge: WsUpstreamBridge) => void;
   readonly timeoutMs?: number;
 }
@@ -542,6 +557,8 @@ export interface UpgradeUpstreamWsOptions {
 export function upgradeUpstreamWebSocket({
   request,
   upstreamOrigin,
+  omitCookies,
+  upstreamPath,
   isStale,
   signal,
   registerBridge,
@@ -581,7 +598,9 @@ export function upgradeUpstreamWebSocket({
   };
   for (const [key, value] of request.headers) {
     const lower = key.toLowerCase();
+    if (omitCookies && lower === "cookie") continue;
     if (lower === "sec-websocket-extensions") continue;
+    if (lower.startsWith("x-takten-dev-") || lower.startsWith("x-takten-room-")) continue;
     if (FORWARDED_REQUEST_HEADERS.has(lower) || lower.startsWith("x-")) {
       outHeaders[key] = value;
     }
@@ -618,11 +637,14 @@ export function upgradeUpstreamWebSocket({
     }
     signal.addEventListener("abort", onAbort, { once: true });
 
-    const targetPath = `${incoming.pathname.replace(/^\/+/, "/")}${incoming.search}`;
+    const targetPath =
+      upstreamPath !== undefined
+        ? upstreamPath.replace(/^\/+/, "/")
+        : `${incoming.pathname.replace(/^\/+/, "/")}${incoming.search}`;
     try {
       req = httpRequest({
         hostname: upstream.hostname.replace(/^\[|\]$/g, ""),
-        port: Number(upstream.port),
+        port: Number(upstream.port || 80),
         path: targetPath,
         method: "GET",
         headers: outHeaders,
@@ -731,7 +753,12 @@ export function upgradeUpstreamWebSocket({
       }
 
       const bridge = new WsUpstreamBridge(rawSocket, head, () => unregisterBridge(bridge));
-      registerBridge(bridge);
+      registerBridge(bridge, negotiatedProtocol, res.headers);
+      if (signal.aborted || isStale()) {
+        bridge.destroy();
+        finish(unavailableWsResponse(503));
+        return;
+      }
       finish(acceptSocketUpgrade(bridge, { protocol: negotiatedProtocol }));
     });
 

@@ -18,6 +18,7 @@ export type SplitNetTransportEvent =
 
 /** Structural match for `@takten/net`'s `Transport` without adding a package dependency edge. */
 export interface SplitNetTransport {
+  readonly onClientPhase?: NonNullable<PlatformSocket["onClientPhase"]>;
   readonly lossy: boolean;
   send(peer: number, bytes: Uint8Array, reliable: boolean): void;
   waitingBytes(peer: number): number;
@@ -149,6 +150,7 @@ export function createPlatformSocketNetTransport(
   });
 
   return {
+    ...(socket.onClientPhase && { onClientPhase: socket.onClientPhase }),
     lossy: options?.lossy ?? false,
     send(_peer, bytes, _reliable) {
       if (closed) return;
