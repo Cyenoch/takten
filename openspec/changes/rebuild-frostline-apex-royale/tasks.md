@@ -104,12 +104,21 @@ After 1.3–1.4, use the same transactions for bots and humans. Integrate with 4
 
 After 2.4–2.5 and the first physical terrain slice, qualify simulation independently from the art work in section 9.
 
-- [ ] 6.1 [6.3 Astra medium] Implement the seeded straight carrier crossing, countdown, map route and voluntary and forced launch. Verify identical paths per seed, variation across seeds and one launch per occupant in each mode.
-- [ ] 6.2 [6.3 Astra high/xhigh] Add jumpmaster follow, detachment, pitch-driven dive and glide, support-relative flare and motor handoff. Compare glide reach, 24 m brake entry, roof edge and slope landings, ≤4 m/s touchdown and replay after a midair reconnect.
-- [ ] 6.3 [6.3 Astra medium] Bind Shift sprint, fast starts, C/Ctrl crouch, Space jump and equivalent mobile and pad controls. Measure six-step armed and four-step holstered starts from rest and crouch, ordinary movement and blocked expansion.
-- [ ] 6.4 [6.3 Astra high/xhigh] Implement the nine-step sprint-to-fire raise. Check immediate visual response, one buffered tap, automatic cadence, early Shift release, cancellation and the actual shot's history time across prediction and reconnect.
-- [ ] 6.5 [6.3 Astra high/xhigh] Implement the slide burst, cooldown, slope response, reduced capsule, jump carry and ADS chain. Compare equal 120-step runs for ≥10% extra distance, cap downhill speed and verify no repeated boost within 60 steps.
-- [ ] 6.6 [6.3 Astra medium] Exercise crouch cover and the shared physical jump and vault path over a 1.30 × 0.80 m wall. Verify approach timing, head and muzzle exposure, blocked exit, tall wall, ceiling, bot link, rollback and predicted landing step.
+- [x] 6.1 [6.3 Astra medium] Implement the seeded straight carrier crossing, countdown, map route and voluntary and forced launch. Verify identical paths per seed, variation across seeds and one launch per occupant in each mode.
+- [x] 6.2 [6.3 Astra high/xhigh] Add jumpmaster follow, detachment, pitch-driven dive and glide, support-relative flare and motor handoff. Compare glide reach, 24 m brake entry, roof edge and slope landings, ≤4 m/s touchdown and replay after a midair reconnect.
+- [x] 6.3 [6.3 Astra medium] Bind Shift sprint, fast starts, C/Ctrl crouch, Space jump and equivalent mobile and pad controls. Measure six-step armed and four-step holstered starts from rest and crouch, ordinary movement and blocked expansion.
+- [x] 6.4 [6.3 Astra high/xhigh] Implement the nine-step sprint-to-fire raise. Check immediate visual response, one buffered tap, automatic cadence, early Shift release, cancellation and the actual shot's history time across prediction and reconnect.
+- [x] 6.5 [6.3 Astra high/xhigh] Implement the slide burst, cooldown, slope response, reduced capsule, jump carry and ADS chain. Compare equal 120-step runs for ≥10% extra distance, cap downhill speed and verify no repeated boost within 60 steps.
+- [x] 6.6 [6.3 Astra medium] Exercise crouch cover and the shared physical jump and vault path over a 1.30 × 0.80 m wall. Verify approach timing, head and muzzle exposure, blocked exit, tall wall, ceiling, bot link, rollback and predicted landing step.
+
+### Verification for 6.1–6.6
+
+- The headless Royale tests exercised all four authored crossings over 64 seeds and launched 32 distinct occupants once each in Solo, Duos and No-Fill. They checked the 180-step countdown, 600-step route, voluntary and forced launches, leader steering, break-off and restored follow state.
+- At 60 Hz, a continuous dive travelled 160.43 m and leveling after 60 steps reached 237.33 m. The predicted 24 m crossings latched at 24.28 m and 24.21 m of pre-step foot clearance. Rapier matched the XYZ predictor through roof, edge and slope landings at ≤4 m/s. Restoring the airborne Arena reproduced contact step, pose and state hash. Held movement resumed on the next motor command.
+- Keyboard, virtual touch and gamepad samples resolved to the same levels. Standing and crouched starts reached 7.5 m/s in six steps and 9 m/s in four. A tap raised the gun at T and spent one round at T + 9 with the original sequence and the firing step's view sample. Tests covered automatic cadence, early Shift release, interruption, stale claims and checkpoint replay.
+- Over 120 flat steps, sprinting covered 14.999 m and the step-one slide with a step-seven jump covered 17.955 m (+19.7%). A 44 m ramp at 0.4 radians sustained a slide with a measured peak of 15.966 m/s. Repeated crouch edges granted no second boost before step 60. A separate 150 m single-box ramp probe briefly lost physical support. This oversized collider remains an engine qualification case.
+- The 1.08 m crouched capsule stayed low under a beam and behind cover. From 2.50 m at 7.50 m/s, the player and a restored bot link cleared a 1.30 × 0.80 m wall and landed on predicted step 58 at x = 6.8125 m. Late, tall, deep, overhead-blocked and exit-blocked approaches rejected the vault pose.
+- These checks cover the simulation modules with real fixed colliders and local checkpoint restores. Room transport, the playable scene and presentation remain separate integration tasks.
 
 ## 7. Aim and firefights
 

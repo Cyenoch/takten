@@ -20,6 +20,7 @@ export const bindings = {
   sprint: button({ keys: ["ShiftLeft", "ShiftRight"] }),
   crouch: button({ keys: ["KeyC", "ControlLeft", "ControlRight"] }),
   jump: button({ keys: ["Space"] }),
+  detach: button({ keys: ["KeyG"] }),
   ads: button({ pointerButtons: ["secondary"] }),
   fire: button({ pointerButtons: ["primary"] }),
   interact: button({ keys: ["KeyF"] }),
