@@ -42,6 +42,12 @@ A freed asset has the status `released`. Its handle stays valid, and it loads ag
 | Fonts                             | Never: hosts cannot take a font back. The pages of bitmap fonts are images               |
 | Files that the simulation reads   | Never: a step cannot wait for a file                                                     |
 
+## Scoped prefetch
+
+Use `assets.declare(kind, path)` to obtain a stable handle without starting I/O. Inside an Effect scope call `yield* assets.prefetch({ id, revision, roots: [{ asset: kind, path }] })`. Concurrent readers share the loader. Closing the final speculative reader interrupts pending work. Ready readers pin installed dependency versions through replacement until their scope closes. Check `lease.inspect()` for terminal invalidation before use. The revision labels the requested group. Runtime validity tracks the installed values.
+
+The Pixi model loader defaults to two simultaneous loads and 128 queued requests. Its source, staging and estimated device limits default to 256, 128 and 384 MiB. Configure them through `residency`. A streamed image or geometry group larger than the per-frame allowance (default 2 MiB) fails mandatory preparation or keeps optional detail on its base.
+
 ## When the network is gone
 
 A file that does not come because of the network, or because the server is busy (408, 429, 5xx), is tried again after 1, 2, 4, 8, 15 and 30 seconds. Its status stays `pending`, so `whenLoaded` and `prepareScene` go on waiting. A missing file (404) or one that cannot be read fails at once, with its name. A kind that nothing loads is a mistake in the game: `whenLoaded` rejects at once with a `NoLoaderError`. While a game starts, the error also names the entity and field, if the scene names the file, and the plugin to add.

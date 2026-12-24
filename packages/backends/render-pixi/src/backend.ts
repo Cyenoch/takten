@@ -1,5 +1,15 @@
 import type { EntityId, World } from "@takten/ecs";
-import { Assets, type AssetLoader, type AssetsApi, type LoaderBinding } from "@takten/assets";
+import {
+  prepared,
+  prepareScoped,
+  PreparationFailure,
+  type Prepared,
+  type Preparation,
+  Assets,
+  type AssetLoader,
+  type AssetsApi,
+  type LoaderBinding,
+} from "@takten/assets";
 import type { App } from "@takten/core";
 import type { Mat2d } from "@takten/math";
 import {
@@ -22,6 +32,8 @@ import {
   type DrawnPart,
   type Layers,
   type QualityTier,
+  type RenderProof,
+  type VariantRequest,
   type ShaderDef,
   type SpatialRender,
   type TargetView,
@@ -31,7 +43,7 @@ import {
   type ViewCost,
   WebGPUError,
 } from "@takten/render";
-import { Effect, Exit, Fiber, type Scope } from "effect";
+import { Deferred, Effect, Exit, Fiber, type Scope } from "effect";
 import {
   Container,
   Mesh,
@@ -100,6 +112,7 @@ export type PixiPlatform = Pick<
   | "watchContext"
   | "getViewport"
   | "onResize"
+  | "prepareAsset"
   | "loadImage"
   | "texturePath"
   | "compressedTexture"
@@ -484,8 +497,21 @@ export class PixiRender extends RenderBase {
     this.pixiCanvases.dispose(desc.handle);
   }
 
+  private readonly preparing = new Set<(detail: string) => void>();
+  private detachPreparationLoss?: () => void;
+  private cancelPreparations(detail: string) {
+    // Resuming a waiter can synchronously register a request for the next generation.
+    const pending = Array.from(this.preparing);
+    for (const invalidate of pending) invalidate(detail);
+  }
+  private profileRevision = 0;
   override setQuality(tier: QualityTier | "auto"): void {
+    const before = this.quality;
     super.setQuality(tier);
+    if (before !== this.quality) {
+      this.profileRevision++;
+      this.cancelPreparations("Render quality changed");
+    }
     this.syncBudgetSize();
   }
 
@@ -629,7 +655,124 @@ export class PixiRender extends RenderBase {
     }
   }
 
-  override prepare(onProgress?: (fraction: number) => void): Effect.Effect<void, PlatformError> {
+  protected override prepareVariants(
+    request: VariantRequest,
+    onProgress?: (fraction: number) => void,
+  ): Preparation<readonly RenderProof[]> {
+    const subject = request.variants.map((variant) => variant.id).join(", ") || "render";
+    return prepareScoped(
+      subject,
+      Effect.gen({ self: this }, function* () {
+        const frame = this.spatialFrame;
+        const { backend, deviceGeneration, quality: tier, profileRevision } = this;
+        if (!frame || !frame.available || backend === "none" || !request.variants.length)
+          return yield* new PreparationFailure({
+            subject,
+            reason: "capability",
+            detail: "A declared variant and an active spatial device are required",
+          });
+        const current = () =>
+          !this.disposed &&
+          !this.contextLost &&
+          this.spatialFrame === frame &&
+          frame.available &&
+          this.deviceGeneration === deviceGeneration &&
+          this.profileRevision === profileRevision &&
+          this.quality === tier;
+        const scope = yield* Effect.scope;
+        const controller = new AbortController();
+        const invalidation = yield* Deferred.make<string>();
+        const invalidate = (detail: string) => {
+          controller.abort();
+          Deferred.doneUnsafe(invalidation, Effect.succeed(detail));
+        };
+        const invalidated = Deferred.await(invalidation).pipe(
+          Effect.flatMap((detail) =>
+            Effect.fail(new PreparationFailure({ subject, reason: "invalidated", detail })),
+          ),
+        );
+        const prepare = Effect.gen({ self: this }, function* () {
+          const proofs: RenderProof[] = [];
+          const sources: Prepared<readonly number[]>[] = [];
+          for (const variant of request.variants) {
+            if (!current())
+              return yield* new PreparationFailure({
+                subject,
+                reason: "invalidated",
+                detail: "Device or quality changed",
+              });
+            if (variant.kind !== "model" || !variant.passes.length)
+              return yield* new PreparationFailure({
+                subject: variant.id,
+                reason: "capability",
+                detail: backend + ": no executable recipe for " + variant.kind,
+              });
+            const source = yield* this.app.get(Assets).prefetch({
+              id: variant.id,
+              revision: variant.revision,
+              roots: [{ asset: "model3d", path: variant.path }],
+            });
+            sources.push(source);
+            const state = source.inspect();
+            if (state.kind !== "ready")
+              return yield* new PreparationFailure({
+                subject: variant.id,
+                reason: "invalidated",
+                detail: state.reason,
+              });
+            let releasePass: (() => void) | undefined;
+            yield* Effect.addFinalizer(() => Effect.sync(() => releasePass?.()));
+            yield* Effect.tryPromise({
+              try: () =>
+                frame.prepareModel(
+                  variant,
+                  state.evidence[0]!,
+                  tier,
+                  controller.signal,
+                  current,
+                  (release) => {
+                    releasePass = release;
+                  },
+                  this.device,
+                ),
+              catch: (cause) =>
+                new PreparationFailure({
+                  subject: variant.id,
+                  reason: current() ? "execution" : "invalidated",
+                  detail: backend + " " + variant.path + ": " + String(cause),
+                  cause,
+                }),
+            });
+            proofs.push({ ...variant, backend, deviceGeneration, tier });
+            onProgress?.(proofs.length / request.variants.length);
+          }
+          return prepared(proofs, () => {
+            if (scope.state._tag === "Closed") return "scope closed";
+            if (!current()) return "device or quality changed";
+            for (const source of sources) {
+              const state = source.inspect();
+              if (state.kind === "invalidated") return state.reason;
+            }
+            return undefined;
+          });
+        });
+        // A generation change also detaches a request waiting for a shared asset.
+        return yield* Effect.acquireUseRelease(
+          Effect.sync(() => this.preparing.add(invalidate)),
+          () => Effect.raceFirst(prepare, invalidated),
+          (_, exit) =>
+            Effect.sync(() => {
+              this.preparing.delete(invalidate);
+              if (Exit.isFailure(exit)) controller.abort();
+            }),
+        );
+      }),
+    );
+  }
+
+  protected override prepareCurrent(
+    onProgress?: (fraction: number) => void,
+  ): Effect.Effect<void, PlatformError> {
     return Effect.suspend(() => {
       const { compositor, compile } = this;
       // Without a renderer there is a new device on its way, and then frames wait as they do without this.
@@ -1146,6 +1289,12 @@ export class PixiRender extends RenderBase {
     if (renderer.name === "webgl")
       this.framebuffers = observeFramebuffers((renderer as WebGLRenderer).gl, this.ledger);
     if (spatial) {
+      this.detachPreparationLoss = spatial.onContextLoss?.(() => {
+        this.profileRevision++;
+        this.cancelPreparations("Graphics context lost");
+        this.clearSamples();
+        this.spatialFrame?.invalidate();
+      });
       spatial.attachLedger?.(this.ledger);
       this.spatialFrame?.connect(renderer, spatial, this.ledger);
     }
@@ -1170,6 +1319,7 @@ export class PixiRender extends RenderBase {
     renderer.runners.contextChange.add({
       contextChange: () => {
         // Extensions are per context, and the pictures in render targets are gone.
+        this.cancelPreparations("Graphics context changed");
         this.onDeviceGenerationLost(++this.deviceGen);
         this.framebuffers?.lost();
         this.compositor?.targetPool.onDeviceGenerationChanged();
@@ -1224,6 +1374,9 @@ export class PixiRender extends RenderBase {
       this.device = undefined;
       this.restoreParticles = this.particleCompute?.suspend();
       this.particleCompute = undefined;
+      this.detachPreparationLoss?.();
+      this.detachPreparationLoss = undefined;
+      this.cancelPreparations("Graphics device replaced");
       this.onDeviceGenerationLost(++this.deviceGen);
       this.compositor?.dispose();
       this.compositor = undefined;
@@ -1726,6 +1879,8 @@ export class PixiRender extends RenderBase {
   private dispose(): void | Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.detachPreparationLoss?.();
+    this.cancelPreparations("Renderer disposed");
     this.restoreParticles?.();
     this.restoreParticles = undefined;
     this.particleCompute = undefined;

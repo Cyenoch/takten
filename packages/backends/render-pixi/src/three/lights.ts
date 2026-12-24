@@ -2,13 +2,16 @@ import type { EntityId, ReadonlyCursor } from "@takten/ecs";
 import type { Light3D } from "@takten/graphics3d";
 import type { Affine3D } from "@takten/math";
 import type { QualityTier } from "@takten/render";
-import { AmbientLight, DirectionalLight, PointLight, SpotLight } from "three";
+import { HemisphereLight, AmbientLight, DirectionalLight, PointLight, SpotLight } from "three";
 
 type Description = ReadonlyCursor<typeof Light3D.schema>;
-export type SpatialLight = AmbientLight | DirectionalLight | PointLight | SpotLight;
+export type SpatialLight =
+  HemisphereLight | AmbientLight | DirectionalLight | PointLight | SpotLight;
 
 export function createLight(kind: Description["kind"]): SpatialLight {
   switch (kind) {
+    case "hemisphere":
+      return new HemisphereLight();
     case "ambient":
       return new AmbientLight();
     case "directional":
@@ -29,6 +32,10 @@ export function updateLight(
   light.color.setHex(data.color);
   light.intensity = data.intensity;
   light.position.set(pose.m03, pose.m13, pose.m23);
+  if (light instanceof HemisphereLight) {
+    light.groundColor.setHex(data.groundColor);
+    light.position.set(pose.m01, pose.m11, pose.m21).normalize();
+  }
   if (light instanceof DirectionalLight || light instanceof SpotLight) {
     light.target.position.copy(light.position).sub({ x: pose.m02, y: pose.m12, z: pose.m22 });
     light.target.updateMatrixWorld();
@@ -44,8 +51,11 @@ export function updateLight(
         `[render-pixi] entity ${entity} Light3D requires shadowSize > 0 and 0 < shadowNear < shadowFar`,
       );
     }
+    light.shadow.bias = data.shadowBias;
+    light.shadow.normalBias = data.shadowNormalBias;
     const half = data.shadowSize / 2;
     const camera = light.shadow.camera;
+    camera.layers.enable(1);
     camera.left = camera.bottom = -half;
     camera.right = camera.top = half;
     camera.near = data.shadowNear;
@@ -54,9 +64,16 @@ export function updateLight(
   }
 }
 
-export function setShadow(light: SpatialLight, enabled: boolean, quality: QualityTier): boolean {
+export function setShadow(
+  light: SpatialLight,
+  enabled: boolean,
+  quality: QualityTier,
+  lowShadow = false,
+  strength = 1,
+): boolean {
   if (!(light instanceof DirectionalLight)) return false;
-  light.castShadow = enabled && light.visible && quality !== "low";
+  light.castShadow = enabled && light.visible && (quality !== "low" || lowShadow) && strength > 0;
+  light.shadow.intensity = strength;
   if (light.castShadow) {
     const size = quality === "high" ? 2048 : 1024;
     light.shadow.mapSize.set(size, size);

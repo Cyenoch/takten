@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs";
 import { join, relative, sep } from "node:path";
+import { readModelDescriptor3D, validateModelSelection3D } from "@takten/assets";
 import { sceneAssets } from "@takten/scene/runtime";
 import { hasModelTools, indexMotions } from "./modelSources";
 import { checkEffectModel, effectModels } from "./visualEffects";
@@ -11,6 +12,7 @@ import { loadAuthoring } from "./authoring";
 import { resolveAssetsForTarget, listDocumentInputs } from "./overrides";
 import { isEffectAsset, isProjectInput } from "./projectFiles";
 import { playedByCode } from "./references";
+import { presentationModule } from "./presentation";
 import type { GeneratedDocuments } from "./projectTypes";
 import {
   collisionPlacements,
@@ -68,6 +70,7 @@ export async function compileScenes(
   const effective = platform === "dev" ? base : resolveAssetsForTarget(project, platform, base);
   const sources = new Map(effective.map(({ path, file }) => [path, file]));
   const texts = new Map<string, Promise<string>>();
+  const selectedBytes = new Map<string, Uint8Array<ArrayBuffer>>();
   const readText = (file: string) => {
     let text = texts.get(file);
     if (!text) {
@@ -143,6 +146,15 @@ export async function compileScenes(
           }
         }
       }
+      const { spatialLevels, verifyLevels } = await import("./spatialLevels");
+      const levels = spatialLevels(scenes);
+      const variants = Object.values(authoring.preparationSets ?? {}).flatMap(
+        (set) => set.models ?? [],
+      );
+      const selected = new Set([
+        ...variants.map((v) => v.path),
+        ...levels.flatMap((level) => [level.exact, level.base]),
+      ]);
       const edited = indexMotions(motions, assetFiles.folder, sources);
       const models = new Map<string, ConvertedAsset>();
       const placed = new Set(
@@ -159,8 +171,25 @@ export async function compileScenes(
         const readModelAnimation = linked.has(path);
         const recipe = voxel && path.endsWith(".voxel");
         const layers = previews?.get(path);
-        if (!layers && !sidecar && !readModelAnimation && !(voxel && placed.has(path))) continue;
-        const content = recipe ? new Blob([await readText(file)]) : Bun.file(file);
+        if (
+          !selected.has(path) &&
+          !layers &&
+          !sidecar &&
+          !readModelAnimation &&
+          !(voxel && placed.has(path))
+        )
+          continue;
+        if (selected.has(path)) {
+          const bytes = await Bun.file(file).bytes();
+          selectedBytes.set(file, bytes);
+          recordBakeInput?.(problemFile(project, file), bytes);
+        }
+        const frozen = selectedBytes.get(file);
+        const content = frozen
+          ? new Blob([frozen])
+          : recipe
+            ? new Blob([await readText(file)])
+            : Bun.file(file);
         const result = await assets
           .convert(path, content, {
             project,
@@ -187,9 +216,35 @@ export async function compileScenes(
         if (layers) await checkEffectModel(path, result, layers);
         models.set(path, result);
       }
+      await verifyLevels(levels, models);
+      for (const variant of variants) {
+        const asset = models.get(variant.path);
+        if (!asset)
+          throw new Error(target + " preparationSets " + variant.id + ": missing " + variant.path);
+        const descriptor = readModelDescriptor3D(variant.path, await asset.file.content.json());
+        validateModelSelection3D(
+          target + " preparationSets " + variant.id + " " + variant.path,
+          descriptor,
+          variant,
+        );
+      }
       return { assets: models, animations };
     },
   );
+  const preparationInputs: string[] = [];
+  const presentation =
+    authoring.preparationSets &&
+    (await presentationModule(
+      authoring.preparationSets,
+      sources,
+      target,
+      selectedBytes,
+      (file, bytes) => {
+        const path = problemFile(project, file);
+        preparationInputs.push(path);
+        recordBakeInput?.(path, bytes);
+      },
+    ));
   const root = realpathSync(project.root);
   // Keep the bytes validated above even if a source is saved during importer work.
   const effectFiles = new Map<string, string>();
@@ -202,7 +257,10 @@ export async function compileScenes(
     .filter(isProjectInput);
   if (
     recordBakeInput &&
-    (authoring.navigation3D?.length || modules?.has("collision") || documents.effects.size)
+    (presentation ||
+      authoring.navigation3D?.length ||
+      modules?.has("collision") ||
+      documents.effects.size)
   ) {
     for (const file of authoringSources) {
       const bytes = authoring.files.get(join(root, file));
@@ -211,8 +269,9 @@ export async function compileScenes(
   }
   return {
     ...documents,
+    ...(presentation && { presentationModule: presentation }),
     effectFiles,
-    authoringSources,
+    authoringSources: [...authoringSources, ...preparationInputs],
     playedByCode: playedByCode(project, documents.effects),
   };
 }

@@ -1,11 +1,12 @@
 import type { AssetsApi } from "@takten/assets";
 import { spatialViewsForPreparation } from "@takten/camera";
 import type { App } from "@takten/core";
-import type { EntityId, World } from "@takten/ecs";
+import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
 import { defaultResidency, type ResidencyPolicy } from "@takten/graphics3d";
 import { logger } from "@takten/log";
 import { trackRenderTimeline } from "@takten/render";
 import type {
+  RenderVariant,
   ModelSurfaceOptions,
   PhysicalResourceLedger,
   QualityTier,
@@ -19,14 +20,25 @@ import type {
   RenderFrameDiagnostic,
 } from "@takten/render";
 import { Container, Sprite, Texture, type Renderer } from "pixi.js";
-import type { OrthographicCamera, PerspectiveCamera, Scene } from "three";
+import {
+  Box3,
+  Vector3,
+  WebGLRenderer,
+  WebGLRenderTarget,
+  Mesh,
+  DirectionalLight,
+  type OrthographicCamera,
+  PerspectiveCamera,
+  Scene,
+} from "three";
 
 import type { PixiPlatform } from "../backend";
 import type { ViewOutput } from "../compositor";
 import type { FrameCounter } from "../stats";
 import { checkTargetOrder } from "../targetOrder";
+import { yieldWarmupTask } from "../warmupTask";
 import type { SpatialDevice } from "./device";
-import { modelDescriptor, registerModels } from "./models";
+import { modelDescriptor, modelInstance, registerModels } from "./models";
 import { prepareIds, SpatialPicker } from "./pick";
 import { SpatialMaterials } from "./programs";
 import { SpatialScene } from "./scene";
@@ -51,7 +63,7 @@ interface Output {
 }
 
 const matches = (a: View3D, b: View3D) =>
-  a.camera === b.camera && a.cameraWorld === b.cameraWorld && (a.seat ?? 0) === (b.seat ?? 0);
+  a.camera === b.camera && a.cameraWorld === b.cameraWorld && a.seat === b.seat;
 
 /** GPU error scopes belong to the shared device. Pop before yielding to unrelated work. */
 async function validatePass(gpu: GPUDevice | undefined, submit: () => void | Promise<unknown>) {
@@ -114,7 +126,7 @@ export class SpatialFrame {
         throw new Error("[render-pixi] residency." + name + " must be an integer >= " + minimum);
     }
     this.materials = new SpatialMaterials(app);
-    this.models = registerModels(assets, platform, app, this.policy.maxLoads);
+    this.models = registerModels(assets, platform, app, this.policy);
     this.timeline = trackRenderTimeline(app);
   }
 
@@ -203,6 +215,7 @@ export class SpatialFrame {
     const batches = draw ? scene.batchStats() : [];
     this.work.push({
       batches,
+      ...(draw && { selection: scene.selection }),
       camera: view.camera,
       world: view.cameraWorld ? "presentation" : "game",
       ...(target !== undefined && { target }),
@@ -356,6 +369,133 @@ export class SpatialFrame {
     }
   }
 
+  /** Use the loader's shared materials, textures and geometry without entering a live World. */
+  async prepareModel(
+    variant: RenderVariant,
+    handle: number,
+    tier: QualityTier,
+    signal: AbortSignal,
+    current: () => boolean,
+    pin: (release: () => void) => void,
+    gpu?: GPUDevice,
+  ) {
+    const generation = this.generation;
+    const model = modelInstance(this.assets, handle, variant.scene ?? "");
+    if (!generation || !model) {
+      model?.dispose();
+      throw new Error("No current model or device");
+    }
+    const { device } = generation;
+    const { renderer } = device;
+    const scene = new Scene();
+    const camera = new PerspectiveCamera(60, 1, 0.01, 100);
+    const check = () => {
+      if (
+        signal.aborted ||
+        !current() ||
+        this.generation !== generation ||
+        device.renderer !== renderer ||
+        !model.current()
+      )
+        throw new Error("Preparation invalidated");
+    };
+    let sun: DirectionalLight | undefined;
+    const key = {};
+    const shadows = renderer.shadowMap.enabled;
+    try {
+      check();
+      scene.add(model.root);
+      model.root.userData = { world: this.app.world, entity: NULL_ENTITY, modelInstance: model };
+      const box = new Box3().setFromObject(model.root);
+      if (box.isEmpty()) throw new Error("Selected scene has no drawable surface");
+      const center = box.getCenter(new Vector3());
+      const radius = Math.max(0.01, box.getSize(new Vector3()).length());
+      camera.position.copy(center);
+      camera.position.z += radius * 2;
+      camera.near = radius / 10;
+      camera.far = radius * 4;
+      camera.updateProjectionMatrix();
+      camera.updateMatrixWorld();
+      if (variant.passes.includes("shadow")) {
+        sun = new DirectionalLight();
+        sun.position.copy(camera.position);
+        sun.target.position.copy(center);
+        sun.castShadow = true;
+        const shadow = sun.shadow.camera;
+        shadow.left = shadow.bottom = -radius;
+        shadow.top = shadow.right = radius;
+        shadow.near = camera.near;
+        shadow.far = camera.far;
+        shadow.updateProjectionMatrix();
+        sun.shadow.mapSize.setScalar(tier === "high" ? 2048 : 1024);
+        scene.add(sun, sun.target);
+        model.root.traverse((part) => {
+          if (part instanceof Mesh) part.castShadow = part.receiveShadow = true;
+        });
+      }
+      await generation.scene.stageRequired(model, check);
+      check();
+      await validatePass(gpu, () => {
+        renderer.shadowMap.enabled = !!sun;
+        device.enter();
+        try {
+          if ("extensions" in renderer && !renderer.extensions.has("KHR_parallel_shader_compile")) {
+            renderer.compile(scene, camera);
+            return;
+          }
+          return renderer.compileAsync(scene, camera);
+        } finally {
+          device.leave();
+          renderer.shadowMap.enabled = shadows;
+        }
+      });
+      check();
+      await validatePass(gpu, () => {
+        const previous = renderer.shadowMap.enabled;
+        try {
+          renderer.shadowMap.enabled = !!sun;
+          device.draw(scene, camera, key, 4, 4, {
+            quality: tier,
+            clearColor: 0,
+            clearAlpha: 0,
+            exposure: 1,
+            filmic: false,
+          });
+          if (variant.passes.includes("pick"))
+            prepareIds(device, scene, camera, this.app.world, pin);
+        } finally {
+          renderer.shadowMap.enabled = previous;
+        }
+      });
+      if (gpu) await gpu.queue.onSubmittedWorkDone();
+      else if (renderer instanceof WebGLRenderer) {
+        // A dependent read orders completion after the last upload, resolve and pick.
+        const target = new WebGLRenderTarget(1, 1);
+        try {
+          device.enter();
+          let read;
+          try {
+            renderer.setRenderTarget(target);
+            renderer.clear();
+            read = renderer.readRenderTargetPixelsAsync(target, 0, 0, 1, 1, new Uint8Array(4));
+          } finally {
+            device.leave();
+          }
+          await read;
+        } finally {
+          target.dispose();
+        }
+      }
+      check();
+    } finally {
+      device.release(key);
+      sun?.dispose();
+      camera.dispose();
+      scene.dispose();
+      model.dispose();
+    }
+  }
+
   async prepare(
     size: RenderSize,
     quality: QualityTier,
@@ -388,10 +528,18 @@ export class SpatialFrame {
             this.textureOf,
             this.visible,
             this.materials,
+            undefined,
+            this.policy,
           );
     try {
       device.beginFrame(0, quality);
-      scene.beginFrame(1);
+      const active = views.map(({ view }) => view);
+      scene.beginFrame(1, active);
+      while (scene.pending) {
+        await yieldWarmupTask();
+        if (!current()) return;
+        scene.beginFrame(1, active);
+      }
       checkTargetOrder(
         views.flatMap(({ target }) => target ?? []),
         (view) => (view.kind === "3d" ? scene.reads(view) : []),
@@ -486,7 +634,7 @@ export class SpatialFrame {
     const vp = out.viewport ?? view.viewport;
     const width = Math.max(1, Math.round(vp.width * out.pixelRatio));
     const height = Math.max(1, Math.round(vp.height * out.pixelRatio));
-    const prepared = scene.prepareView(view, destination);
+    const prepared = scene.prepareView(view, destination, width, height);
     const restore = this.measuring ? scene.observeFallbacks() : undefined;
     const screen = destination === undefined && !out.capture;
     const detach = screen ? this.overlay?.(prepared.scene, prepared.camera) : undefined;

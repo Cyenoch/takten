@@ -1322,3 +1322,104 @@ describe("loading", () => {
       }),
     ));
 });
+
+test("scoped prefetch shares work and terminally revokes replaced or closed evidence", () =>
+  runTest(
+    Effect.gen(function* () {
+      const assets = yield* createAssets;
+      const { loader, finish, unloaded } = manualLoader();
+      const load = spyOn(loader, "load");
+      const binding = assets.setLoader("image", loader);
+      const handle = assets.declare("image", "dawn");
+      const group = { id: "sky", revision: "1", roots: [{ asset: "image", path: "dawn" }] };
+      expect(assets.status(handle).state).toBe("released");
+      const a = yield* Scope.make();
+      const first = yield* assets.prefetch(group).pipe(Scope.provide(a), Effect.forkChild);
+      const b = yield* Scope.make();
+      const second = yield* assets.prefetch(group).pipe(Scope.provide(b), Effect.forkChild);
+      while (!load.mock.calls.length) yield* Effect.yieldNow;
+      yield* Scope.close(a, Exit.void);
+      expect(Exit.isFailure(yield* Fiber.await(first))).toBe(true);
+      finish("dawn");
+      const ready = yield* Fiber.join(second);
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(ready.inspect()).toEqual({ kind: "ready", evidence: [handle] });
+      binding.replace("dawn", () => "new image");
+      expect(ready.inspect().kind).toBe("invalidated");
+      expect(unloaded).toEqual([]);
+      yield* Scope.close(b, Exit.void);
+      expect(unloaded).toEqual(["image of dawn"]);
+      const closed = yield* Effect.scoped(assets.prefetch(group));
+      expect(closed.inspect().kind).toBe("invalidated");
+    }),
+  ));
+
+test.each(["whenLoaded", "whenLoaded all", "retain"])(
+  "%s takes ownership of an in-flight speculative transfer",
+  (reader) =>
+    runTest(
+      Effect.gen(function* () {
+        const assets = yield* createAssets;
+        const { loader, finish } = manualLoader();
+        const started = yield* Deferred.make<void>();
+        const binding = assets.setLoader("image", {
+          ...loader,
+          load: (path, needs) =>
+            Deferred.succeed(started, undefined).pipe(Effect.andThen(loader.load(path, needs))),
+        });
+        const handle = assets.declare("image", "sky");
+        const scope = yield* Scope.make();
+        const prefetch = yield* assets
+          .prefetch({ id: "day", revision: "1", roots: [{ asset: "image", path: "sky" }] })
+          .pipe(Scope.provide(scope), Effect.forkChild);
+        yield* Deferred.await(started);
+        const release = reader === "retain" ? assets.retain([handle]) : undefined;
+        const waiter = !release
+          ? yield* Effect.forkChild(
+              assets.whenLoaded(reader === "whenLoaded" ? [handle] : undefined),
+              { startImmediately: true },
+            )
+          : undefined;
+        yield* Scope.close(scope, Exit.void);
+        expect(Exit.isFailure(yield* Fiber.await(prefetch))).toBe(true);
+        release?.();
+        expect(assets.status(handle).state).toBe("pending");
+        expect(waiter?.pollUnsafe()).toBeUndefined();
+        finish("sky");
+        if (waiter) yield* Fiber.join(waiter);
+        else yield* assets.whenLoaded([handle]);
+        expect(assets.status(handle).state).toBe("loaded");
+        expect(binding.get(handle)).toBe("image of sky");
+      }),
+    ),
+);
+
+test("closing the last prefetch scope interrupts transfer and permits a fresh request", () =>
+  runTest(
+    Effect.gen(function* () {
+      const assets = yield* createAssets;
+      const started = yield* Deferred.make<void>();
+      const interrupted = yield* Deferred.make<void>();
+      const binding = assets.setLoader("image", {
+        load: () =>
+          Deferred.isDoneUnsafe(interrupted)
+            ? Effect.succeed("fresh")
+            : Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Effect.never),
+                Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)),
+              ),
+        unload() {},
+      });
+      const handle = assets.declare("image", "sky");
+      const group = { id: "day", revision: "1", roots: [{ asset: "image", path: "sky" }] };
+      const scope = yield* Scope.make();
+      const request = yield* assets.prefetch(group).pipe(Scope.provide(scope), Effect.forkChild);
+      yield* Deferred.await(started);
+      yield* Scope.close(scope, Exit.void);
+      expect(Exit.isFailure(yield* Fiber.await(request))).toBe(true);
+      expect(assets.status(handle).state).toBe("released");
+      yield* Deferred.await(interrupted);
+      yield* assets.prefetch(group);
+      expect(binding.get(handle)).toBe("fresh");
+    }),
+  ));

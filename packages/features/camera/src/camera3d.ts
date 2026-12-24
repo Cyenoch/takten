@@ -11,7 +11,7 @@ import {
   type World,
 } from "@takten/ecs";
 import type { App, Plugin } from "@takten/core";
-import { view3D, type RenderSize } from "@takten/render";
+import { view3D, type SpatialRange, type RenderSize } from "@takten/render";
 import { sampleTransform3D } from "@takten/transform";
 import { provideSpatialCameras } from "./layer";
 import { LocalCamera, type CameraLocalState, type LocalChoice, type OrbitInput } from "./local";
@@ -60,6 +60,34 @@ function spatialCameras(world: World, presentation: boolean) {
     impulse(app: App, camera: EntityId, state: CameraLocalState) {
       return queueShake(app, world, camera, state, destinationOf(camera));
     },
+    setRange(
+      camera: EntityId,
+      state: CameraLocalState,
+      value: SpatialRange | null,
+      destination: number | "canvas",
+    ) {
+      if (!world.isAlive(camera) || !world.has(camera, Camera3D)) return;
+      if (destination !== (cameraTarget(world, camera)?.texture ?? "canvas")) return;
+      if (!value) {
+        state.range = undefined;
+        return;
+      }
+      const { far, horizonStart, horizonEnd, shadowFadeStart, shadowDistance, shadowStrength } =
+        value;
+      const check = (key: keyof SpatialRange, valid: boolean) => {
+        if (!valid || !Number.isFinite(value[key]))
+          throw new RangeError(
+            "[camera] entity " + camera + ": invalid range." + key + " = " + value[key],
+          );
+      };
+      check("far", far > world.getField(camera, Camera3D, "near"));
+      check("horizonStart", horizonStart >= 0);
+      check("horizonEnd", horizonEnd > horizonStart && horizonEnd <= far);
+      check("shadowFadeStart", shadowFadeStart >= 0);
+      check("shadowDistance", shadowDistance > shadowFadeStart && shadowDistance <= far);
+      check("shadowStrength", shadowStrength >= 0 && shadowStrength <= 1);
+      state.range = { destination, value: { ...value } };
+    },
     orbit(app: App, camera: EntityId, state: CameraLocalState, input: OrbitInput) {
       if (!world.isAlive(camera) || !world.has(camera, Camera3D)) return;
       const destination = destinationOf(camera);
@@ -78,11 +106,24 @@ function spatialCameras(world: World, presentation: boolean) {
         if (!cam.active) continue;
         const target = cameraTarget(world, camera);
         if (!target && local.cameras && !local.cameras.includes(camera)) continue;
-        const { projection: kind, near, far, clearColor, layerMask } = cam;
+        const { projection: kind, near, clearColor, layerMask } = cam;
+        const state = local.stateOf(camera);
+        const destination = target?.texture ?? "canvas";
+        const override = state?.range?.destination === destination ? state.range.value : undefined;
+        const far = override?.far ?? cam.far;
         const authored = view3D({
           camera,
           ...(presentation && { cameraWorld: world }),
-          seat: local.stateOf(camera)?.seat,
+          seat: state?.seat,
+          ...(override && {
+            range: {
+              horizonStart: override.horizonStart,
+              horizonEnd: override.horizonEnd,
+              shadowDistance: override.shadowDistance,
+              shadowFadeStart: override.shadowFadeStart,
+              shadowStrength: override.shadowStrength,
+            },
+          }),
           viewport: viewportOf(cam, target ?? size),
           clearColor,
           layerMask,

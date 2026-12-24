@@ -29,21 +29,30 @@ export function* assetFields(
 export function sceneAssets(
   scenes: Iterable<Pick<SceneData, "entities" | "presentation">>,
   expand?: ExpandAsset,
+  eagerOnly = false,
 ): AssetValue[] {
   const found = new Map<string, AssetValue>();
   const seen = new Set<string>();
   const visit = (asset: AssetValue) => {
     const key = JSON.stringify([asset.asset, asset.path]);
-    if (seen.has(key)) return;
+    if (seen.has(key)) {
+      if (!asset.deferred && found.get(key)?.deferred)
+        found.set(key, { asset: asset.asset, path: asset.path });
+      return;
+    }
     seen.add(key);
     const inner = expand?.(asset);
-    const own = { asset: asset.asset, path: asset.path };
+    const own = {
+      asset: asset.asset,
+      path: asset.path,
+      ...(asset.deferred && { deferred: true as const }),
+    };
     if (!inner) found.set(key, own);
     for (const each of inner ?? []) {
       if (each.asset === asset.asset && each.path === asset.path) found.set(key, own);
       else visit(each);
     }
   };
-  for (const asset of assetFields(scenes)) visit(asset);
+  for (const asset of assetFields(scenes)) if (!eagerOnly || !asset.deferred) visit(asset);
   return [...found].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, asset]) => asset);
 }

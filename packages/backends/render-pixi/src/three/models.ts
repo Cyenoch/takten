@@ -9,8 +9,11 @@ import {
 import type { App } from "@takten/core";
 import { Read, type EntityId, type World } from "@takten/ecs";
 import {
+  defaultResidency,
+  type ResidencyPolicy,
   Model3D,
   ModelAnimation3D,
+  VisibilityRange3D,
   Surface3D,
   sampleModelPose3D,
   type ModelPose3D,
@@ -25,8 +28,14 @@ import {
   type AnimationAction,
 } from "three";
 
-import { Semaphore } from "effect";
-import { loadModel, localResources, type ModelFiles, type ModelSource } from "./modelLoader";
+import { Effect, Semaphore } from "effect";
+import {
+  ModelBudget,
+  loadModel,
+  localResources,
+  type ModelFiles,
+  type ModelSource,
+} from "./modelLoader";
 
 interface ModelReplacement {
   readonly clips: ReadonlyMap<string, ClipData>;
@@ -117,7 +126,7 @@ function validatePose(
   }
 }
 
-function checkConsumers(world: World, label: string, assets: AssetsApi) {
+function checkConsumers(world: World, label: string, assets: AssetsApi, indexed: boolean) {
   const consumers = world.query(Read(Model3D));
   return (
     handle: number,
@@ -125,6 +134,10 @@ function checkConsumers(world: World, label: string, assets: AssetsApi) {
     proposed?: ReadonlyMap<EntityId, ModelBindingData>,
   ) => {
     consumers.each((entity, model) => {
+      const base =
+        indexed && world.has(entity, VisibilityRange3D)
+          ? world.getField(entity, VisibilityRange3D, "base")
+          : 0;
       const location = `${path} ${label} entity ${entity}`;
       if (model.source === handle && model.skin && model.skin !== handle) {
         const skin = models.get(assets)?.get(model.skin);
@@ -139,7 +152,7 @@ function checkConsumers(world: World, label: string, assets: AssetsApi) {
           );
         return;
       }
-      if ((model.skin || model.source) !== handle) return;
+      if ((model.skin || model.source) !== handle && base !== handle) return;
       const animation = world.has(entity, ModelAnimation3D)
         ? world.get(entity, ModelAnimation3D)
         : undefined;
@@ -165,18 +178,39 @@ export function registerModels(
   assets: AssetsApi,
   files: ModelFiles,
   app: App,
-  maxLoads = 2,
+  policy: ResidencyPolicy = defaultResidency,
 ): LoaderBinding<ModelSource> {
   const simulation = app.components.has(Model3D.name)
-    ? checkConsumers(app.world, "world", assets)
+    ? checkConsumers(app.world, "world", assets, app.components.has(VisibilityRange3D.name))
     : undefined;
   const presentation =
     app.hasPresentation && app.presentationComponents.has(Model3D.name)
-      ? checkConsumers(app.presentation, "presentation", assets)
+      ? checkConsumers(
+          app.presentation,
+          "presentation",
+          assets,
+          app.presentationComponents.has(VisibilityRange3D.name),
+        )
       : undefined;
-  const loads = Semaphore.makeUnsafe(maxLoads);
+  const loads = Semaphore.makeUnsafe(policy.maxLoads);
+  const budget = new ModelBudget(policy);
+  let requests = 0;
   const binding = assets.setLoader("model3d", {
-    load: (path) => loads.withPermit(loadModel(files, path)),
+    load: (path) =>
+      Effect.suspend(() => {
+        if (requests >= policy.maxLoads + policy.maxQueuedGroups)
+          return Effect.fail(
+            new Error(path + ": model queue capacity " + policy.maxQueuedGroups + " exceeded"),
+          );
+        requests++;
+        return loads.withPermit(loadModel(files, path, budget)).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              requests--;
+            }),
+          ),
+        );
+      }),
     unload: release,
     inUse: (source) => source.references > 1,
     byteSize: (source) => source.bytes,

@@ -14,8 +14,10 @@ import {
 import { Assets, assetsPlugin, createAssets, type AssetRegistry } from "@takten/assets";
 import { Camera3D, cameraPlugin } from "@takten/camera";
 import { buildApp, createApp } from "@takten/core";
+import { entitySlot } from "@takten/ecs";
 import { runTest } from "@takten/core/testing";
 import {
+  VisibilityRange3D,
   graphics3D,
   defaultResidency,
   Model3D,
@@ -30,6 +32,7 @@ import { configureLogging, ringSink } from "@takten/log";
 import { compileParticleProgram, Particles, particlesPlugin } from "@takten/particles";
 import { PlatformError } from "@takten/platform";
 import {
+  DEFAULT_LAYERS,
   headlessRender,
   PhysicalResourceLedger,
   registerRenderComponents,
@@ -38,11 +41,18 @@ import {
   view3D,
 } from "@takten/render";
 import { spritePlugin } from "@takten/sprite";
-import { addTransform3D, transformPlugin } from "@takten/transform";
-import { Deferred, Effect } from "effect";
+import {
+  addTransform3D,
+  reparent3D,
+  refreshTransform3D,
+  Transform3D,
+  transformPlugin,
+} from "@takten/transform";
+import { Cause, Deferred, Effect, Exit, Fiber, Scope } from "effect";
 import {
   ClampToEdgeWrapping,
   InstancedMesh,
+  Mesh,
   LinearFilter,
   LinearMipmapLinearFilter,
   MeshStandardMaterial,
@@ -59,6 +69,12 @@ import { modelDescriptor, modelInstance, registerModels } from "./models";
 import { SpatialPicker } from "./pick";
 import type { SpatialDevice } from "./device";
 import { SpatialScene } from "./scene";
+import { PixiRender } from "../backend";
+import {
+  createMockOpenWebGPU,
+  createMockWebGPUPlatform,
+  withHeadlessDomAdapter,
+} from "../renderTestHarness";
 
 const path = "actor.glb";
 
@@ -157,6 +173,7 @@ function fixture() {
     materials: ["Shell"],
     clips: gltf.animations.map(({ name }) => ({ name, duration: 1 })),
     nodeNames: ["Actor", "Joint"],
+    imageBytes: 4,
     bounds: null,
   };
   const padded = new Float32Array([100, 200, ...data, 300]);
@@ -245,7 +262,7 @@ const surfaceScene = Effect.fnUntraced(function* (
   policy = defaultResidency,
 ) {
   const app = yield* buildApp(
-    createApp({ maxEntities: 40, stepRate: 4, rollback: true })
+    createApp({ maxEntities: 40, presentationEntities: 16, stepRate: 4, rollback: true })
       .use(transformPlugin)
       .use(assetsPlugin)
       .use(spritePlugin)
@@ -255,7 +272,7 @@ const surfaceScene = Effect.fnUntraced(function* (
       .use(headlessRender()),
   );
   const assets = yield* createAssets;
-  const loader = registerModels(assets, files, app);
+  const loader = registerModels(assets, files, app, policy);
   const scene = new SpatialScene(
     app,
     assets,
@@ -1400,5 +1417,377 @@ test("two model sources share one admission budget and a destroyed pending actor
       scene.beginFrame(1, [crowdView]);
       expect(scene.pending).toBe(false);
       expect(shown()).toEqual(actors.slice(0, 2));
+    }),
+  ));
+
+test("a deferred model refines only the requesting view, retaining the resident batch", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor } = fixture();
+      Object.assign(descriptor.gltf, {
+        nodes: [{ name: "body", mesh: 0 }, { name: "joint" }],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+        animations: [],
+        skins: [],
+      });
+      descriptor.clips = [];
+      const gate = yield* Deferred.make<void>();
+      const {
+        app,
+        scene,
+        assets,
+        source: base,
+      } = yield* surfaceScene({
+        ...files,
+        fetchText: (file: string) =>
+          Effect.gen(function* () {
+            if (file !== path) yield* Deferred.await(gate);
+            return JSON.stringify(descriptor).replaceAll(path, file);
+          }),
+      });
+      const source = assets.declare("model3d", "detail.glb");
+      yield* assets.whenLoaded([base]);
+      const world = app.presentation;
+      const chunk = world.spawn();
+      const ids = [-1, 0].map((x) => {
+        const id = world.spawn();
+        addTransform3D(world, id, { x });
+        world.add(id, Model3D, { source });
+        world.add(id, VisibilityRange3D, { base, chunk, deviation: 0.05, tolerance: 2 });
+        return id;
+      });
+      const sampled: number[][] = [];
+      const device = {
+        available: true,
+        enter() {},
+        leave() {},
+        retainCoverage() {},
+        renderer: {
+          setRenderTarget() {},
+          setClearColor() {},
+          clear() {},
+          render(selection: Scene) {
+            sampled.push(
+              selection.children.flatMap((node) =>
+                node instanceof Mesh ? [node.geometry.id] : [],
+              ),
+            );
+          },
+          async readRenderTargetPixelsAsync() {
+            const slot = entitySlot(ids[1]!);
+            return new Uint8Array([2, slot >> 8, slot & 255, 255]);
+          },
+        },
+      } as unknown as SpatialDevice;
+      const picker = new SpatialPicker(app, device, () => true);
+      yield* Effect.addFinalizer(() => Effect.sync(() => picker.dispose()));
+      const show = (height: number, expected: number, publish = false) => {
+        const { scene: picture, camera } = scene.prepareView(
+          crowdView,
+          undefined,
+          height * 2,
+          height,
+        );
+        const batches = picture.children.filter(
+          (root) => root.visible && root instanceof InstancedMesh,
+        );
+        expect(batches).toHaveLength(1);
+        expect(batches[0]!.userData.entities).toEqual(ids);
+        expect(batches[0]!.userData.modelInstance.path).toBe(assets.nameOf(expected));
+        expect(scene.selection.levels.map((l) => l.displayed)).toEqual([expected, expected]);
+        if (publish) {
+          picker.stage(crowdView, picture, camera, height * 2, height, 7);
+          picker.commit();
+        }
+        return (batches[0] as InstancedMesh).geometry.id;
+      };
+      scene.beginFrame(1, [crowdView]);
+      show(64, base);
+      expect(assets.status(source).state).toBe("released");
+      const low = show(128, base, true);
+      expect(assets.status(source).state).toBe("pending");
+      expect(scene.selection.levels[0]?.excessPx).toBeCloseTo(1.2);
+      yield* Deferred.succeed(gate, undefined);
+      yield* assets.whenLoaded([source]);
+      scene.beginFrame(1, [crowdView]);
+      const high = show(128, source);
+      expect(low).not.toBe(high);
+      const pick = () => Effect.promise(() => picker.pick(crowdView, 64, 32));
+      expect(yield* pick()).toMatchObject({ kind: "hit", entity: ids[1] });
+      show(64, base);
+      show(128, source, true);
+      expect(yield* pick()).toMatchObject({ kind: "hit", entity: ids[1] });
+      expect(sampled).toEqual([
+        [low, low],
+        [high, high],
+      ]);
+      world.add(ids[1]!, Surface3D, { slot: "Shell", kind: "basic", color: 0x335588 });
+      const parent = world.spawn();
+      addTransform3D(world, parent, { scaleX: 2, scaleY: 1.5 });
+      reparent3D(world, ids[0]!, parent, false);
+      const individual = () => {
+        scene.beginFrame(1, [crowdView]);
+        const { scene: picture, camera } = scene.prepareView(crowdView, 7, 256, 128);
+        const owners = picture.children.filter(
+          (node) => node.visible && node.userData.world === world,
+        );
+        expect(owners.every((node) => !(node instanceof InstancedMesh))).toBe(true);
+        picker.stage(crowdView, picture, camera, 256, 128, 7);
+        picker.commit();
+        return owners.map((node) => node.userData.entity);
+      };
+      expect(individual()).toEqual(ids);
+      expect(yield* pick()).toMatchObject({ kind: "hit", entity: ids[1] });
+      expect(sampled.at(-1)).toEqual([high, high]);
+      world.setField(parent, Transform3D, "x", 100);
+      refreshTransform3D(world, parent);
+      expect(individual()).toEqual([ids[1]]);
+      expect(yield* pick()).toMatchObject({ kind: "hit", entity: ids[1] });
+      expect(sampled.at(-1)).toEqual([high]);
+      world.destroyImmediate(ids[1]!);
+      expect(entitySlot(world.spawn())).toBe(entitySlot(ids[1]!));
+      expect((yield* pick()).kind).toBe("stale");
+    }),
+  ));
+
+test("a one-byte source miss fails before transfer and releasing a held clone restores capacity", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor } = fixture();
+      yield* captureErrors();
+      const bytes = descriptor.gltf.buffers[0]!.byteLength + descriptor.imageBytes;
+      let transfers = 0;
+      const { assets, source } = yield* surfaceScene(
+        {
+          ...files,
+          fetchText: (file: string) =>
+            Effect.succeed(JSON.stringify(descriptor).replaceAll(path, file)),
+          fetchBytes: () => {
+            transfers++;
+            return files.fetchBytes();
+          },
+        },
+        { ...defaultResidency, maxSourceBytes: bytes * 2 - 1 },
+      );
+      yield* assets.whenLoaded([source]);
+      const clone = modelInstance(assets, source, "")!;
+      const other = assets.asset("model3d", "spare.glb");
+      const miss = yield* Effect.flip(assets.whenLoaded([other]));
+      expect(miss.message).toContain("requires " + bytes + " bytes, available " + (bytes - 1));
+      expect(transfers).toBe(1);
+      clone.dispose();
+      assets.release([source]);
+      assets.advance(0);
+      assets.advance(0);
+      yield* assets.whenLoaded([other]);
+      expect(transfers).toBe(2);
+    }),
+  ));
+
+test("unseen variant preparation survives one reader leaving and rejects work from a lost generation", () =>
+  withHeadlessDomAdapter(() =>
+    runTest(
+      Effect.gen(function* () {
+        const { files } = fixture();
+        const { platform } = createMockWebGPUPlatform();
+        const opened = createMockOpenWebGPU().opened;
+        const gpu = opened.device!;
+        Object.assign(gpu, {
+          pushErrorScope() {},
+          async popErrorScope() {
+            return null;
+          },
+        });
+        Object.assign(gpu.queue, { async onSubmittedWorkDone() {} });
+        const app = yield* buildApp(
+          createApp({ presentationEntities: 8 })
+            .use(transformPlugin)
+            .use(assetsPlugin)
+            .use(spritePlugin)
+            .use(cameraPlugin)
+            .use(graphics3D())
+            .use({ name: "render-components", build: registerRenderComponents }),
+        );
+        let pending = Promise.withResolvers<void>();
+        let compiling = Promise.withResolvers<void>();
+        const draws: string[] = [];
+        const listeners = new Set<() => void>();
+        const loading = yield* Deferred.make<void>();
+        let fail = false;
+        let loads = 0;
+        const spatial = {
+          available: true,
+          onContextLoss(release: () => void) {
+            listeners.add(release);
+            return () => listeners.delete(release);
+          },
+          enter() {},
+          leave() {},
+          release() {},
+          dispose() {},
+          draw(scene: Scene) {
+            const mesh = scene.getObjectByName("body") as SkinnedMesh;
+            expect(mesh.castShadow).toBe(true);
+            draws.push("color");
+          },
+          renderer: {
+            shadowMap: { enabled: false },
+            compileAsync() {
+              compiling.resolve();
+              return pending.promise;
+            },
+            setRenderTarget() {},
+            setClearColor() {},
+            clear() {},
+            render(scene: Scene) {
+              if (fail) throw new Error("pick pass rejected");
+              expect(scene.children[0]).toBeInstanceOf(SkinnedMesh);
+              draws.push("pick");
+            },
+          },
+        } as unknown as SpatialDevice;
+        Object.assign(platform, files, {
+          fetchText(file: string) {
+            if (file === "pending.glb")
+              return Deferred.succeed(loading, undefined).pipe(Effect.andThen(Effect.never));
+            loads++;
+            return files.fetchText();
+          },
+        });
+        const render = yield* PixiRender.make(
+          app,
+          app.get(Assets),
+          platform,
+          DEFAULT_LAYERS,
+          { backend: "webgpu" },
+          async () => ({ ...opened, spatial }),
+          true,
+        );
+        const prime = (model = path) =>
+          render.prepare({
+            variants: [
+              {
+                kind: "model",
+                id: "display",
+                revision: "1",
+                path: model,
+                passes: ["color", "shadow", "pick"],
+              },
+            ],
+          });
+        const scope = yield* Scope.make();
+        const first = yield* prime().pipe(Scope.provide(scope), Effect.forkChild);
+        yield* Effect.promise(() => compiling.promise);
+        const other = yield* Effect.forkChild(prime());
+        yield* Scope.close(scope, Exit.void);
+        const cancelled = yield* Fiber.await(first);
+        expect(Exit.isFailure(cancelled) && Cause.hasInterruptsOnly(cancelled.cause)).toBe(true);
+        pending.resolve();
+        const ready = yield* Fiber.join(other);
+        expect(ready.inspect().kind).toBe("ready");
+        expect(draws).toEqual(["color", "pick"]);
+        expect(loads).toBe(1);
+        fail = true;
+        expect(yield* Effect.flip(prime())).toMatchObject({
+          reason: "execution",
+          subject: "display",
+          detail: expect.stringContaining("pick pass rejected"),
+        });
+        fail = false;
+        pending = Promise.withResolvers<void>();
+        compiling = Promise.withResolvers<void>();
+        const late = yield* Effect.forkChild(prime());
+        yield* Effect.promise(() => compiling.promise);
+        for (const notify of listeners) notify();
+        expect(ready.inspect().kind).toBe("invalidated");
+        const invalidated = yield* Fiber.await(late);
+        expect(Exit.findErrorOption(invalidated)).toMatchObject({
+          _tag: "Some",
+          value: { _tag: "PreparationFailure", reason: "invalidated", subject: "display" },
+        });
+        pending.resolve();
+        const renewed = yield* prime();
+        expect(renewed.inspect().kind).toBe("ready");
+        expect(draws).toEqual(["color", "pick", "color", "color", "pick"]);
+        const waiting = yield* Effect.forkChild(
+          prime("pending.glb").pipe(
+            Effect.catchTag("PreparationFailure", (error) => Effect.succeed(error.reason)),
+          ),
+        );
+        yield* Deferred.await(loading);
+        render.setQuality(render.quality === "high" ? "low" : "high");
+        expect(yield* Fiber.join(waiting)).toBe("invalidated");
+        const assets = app.get(Assets);
+        expect(assets.status(assets.declare("model3d", "pending.glb")).state).toBe("released");
+        expect(renewed.inspect().kind).toBe("invalidated");
+      }),
+    ),
+  ));
+
+test("a model decode in progress keeps the surviving prefetch reader and releases the image once", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, closed } = fixture();
+      const app = yield* buildApp(createApp().use(assetsPlugin));
+      const assets = app.get(Assets) as AssetRegistry;
+      const started = yield* Deferred.make<void>();
+      const done = yield* Deferred.make<void>();
+      let decodes = 0;
+      const loader = registerModels(
+        assets,
+        {
+          ...files,
+          loadImage: () =>
+            Effect.gen(function* () {
+              decodes++;
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(done);
+              return yield* files.loadImage();
+            }),
+        },
+        app,
+      );
+      const group = { id: "model", revision: "1", roots: [{ asset: "model3d", path }] };
+      const a = yield* Scope.make();
+      const b = yield* Scope.make();
+      const first = yield* assets.prefetch(group).pipe(Scope.provide(a), Effect.forkChild);
+      const second = yield* assets.prefetch(group).pipe(Scope.provide(b), Effect.forkChild);
+      yield* Deferred.await(started);
+      yield* Scope.close(a, Exit.void);
+      expect(Exit.isFailure(yield* Fiber.await(first))).toBe(true);
+      yield* Deferred.succeed(done, undefined);
+      expect((yield* Fiber.join(second)).inspect().kind).toBe("ready");
+      expect(decodes).toBe(1);
+      expect(closed()).toBe(0);
+      yield* Scope.close(b, Exit.void);
+      assets.advance(0);
+      assets.advance(0);
+      expect(closed()).toBe(1);
+      loader.release();
+      expect(closed()).toBe(1);
+    }),
+  ));
+
+test("a deforming member does not inherit a rigid chunk rejection", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { app, scene, assets, source } = yield* surfaceScene(fixture().files);
+      yield* assets.whenLoaded([source]);
+      const w = app.presentation;
+      const chunk = w.spawn();
+      const actor = w.spawn();
+      const box = w.spawn();
+      for (const id of [actor, box]) {
+        addTransform3D(w, id, { x: 100 });
+        w.add(id, VisibilityRange3D, { chunk, far: 10 });
+      }
+      w.add(actor, Model3D, { source });
+      w.add(box, Primitive3D);
+      scene.beginFrame(1, [crowdView]);
+      const { scene: picture } = scene.prepareView(crowdView);
+      const visible = picture.children.filter((node) => node.visible && node.userData.world === w);
+      expect(visible.map((node) => node.userData.entity)).toEqual([actor]);
+      expect(scene.selection.rejectedChunks).toBe(0);
+      expect((visible[0]!.getObjectByName("body") as SkinnedMesh).frustumCulled).toBe(false);
     }),
   ));

@@ -211,6 +211,9 @@ function expectedGroupOutputs(project: Project, group: FreshnessGroup): string[]
         ...(hasCollisionTools(project) ? [".takten/collision.ts"] : []),
         ".takten/documents.ts",
         ".takten/prefabs.ts",
+        ...(existsSync(join(project.root, ".takten/presentation.ts"))
+          ? [".takten/presentation.ts"]
+          : []),
         ".takten/animation.d.ts",
         ".takten/scene.schema.json",
         ".takten/prefab.schema.json",
@@ -379,7 +382,10 @@ export function detectStaleTypes(project: Project): TypesFreshnessResult {
     for (const key of Object.keys(recorded.inputs)) {
       if (!Object.hasOwn(currentInputs, key)) staleInputs.add(syntheticInputLabel(key, project));
     }
-    for (const relOut of expectedGroupOutputs(project, group)) {
+    for (const relOut of new Set([
+      ...expectedGroupOutputs(project, group),
+      ...Object.keys(recorded.outputs),
+    ])) {
       const diskHash = hashFileIfExists(resolve(project.root, relOut));
       if (diskHash === undefined || recorded.outputs[relOut] !== diskHash) {
         staleOutputs.add(relOut);

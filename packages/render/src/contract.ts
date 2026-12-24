@@ -1,6 +1,6 @@
 import { FRAME_ORDER, type App } from "@takten/core";
 import type { EntityId, World } from "@takten/ecs";
-import type { ModelDescriptor3D } from "@takten/assets";
+import { PreparationFailure, type Preparation, type ModelDescriptor3D } from "@takten/assets";
 import type { Mat2d, Vec2 } from "@takten/math";
 import type { PlatformError } from "@takten/platform";
 import { Context, Effect, Schema } from "effect";
@@ -121,6 +121,23 @@ export type SpatialRender =
       pick(view: View3D, x: number, y: number): Promise<SpatialPick>;
     });
 
+export interface RenderVariant {
+  readonly kind: "model" | "material" | "particle";
+  readonly id: string;
+  readonly revision: string;
+  readonly path: string;
+  readonly scene?: string;
+  readonly passes: readonly ("color" | "pick" | "shadow")[];
+}
+export interface RenderProof extends RenderVariant {
+  readonly backend: GpuBackend;
+  readonly deviceGeneration: number;
+  readonly tier: QualityTier;
+}
+export interface VariantRequest {
+  readonly variants: readonly RenderVariant[];
+}
+
 export interface RenderApi {
   readonly spatial: SpatialRender;
   /** What it draws with. Known once built, and can change later when a WebGPU device is lost. */
@@ -176,6 +193,10 @@ export interface RenderApi {
    * A shader that does not compile is reported as an error, as when it is drawn.
    */
   prepare(onProgress?: (fraction: number) => void): Effect.Effect<void, PlatformError>;
+  prepare(
+    request: VariantRequest,
+    onProgress?: (fraction: number) => void,
+  ): Preparation<readonly RenderProof[]>;
   /**
    * Whether the last frame left something out that the next ones will bring, like characters, which are drawn a few per
    * frame. Files that are still loading are not part of it, see `Assets.whenLoaded`.
@@ -390,7 +411,7 @@ export abstract class RenderBase implements RenderApi {
         next.kind !== view.kind ||
         next.camera !== view.camera ||
         next.cameraWorld !== view.cameraWorld ||
-        (next.seat ?? 0) !== (view.seat ?? 0)
+        next.seat !== view.seat
       )
         this.targetSamples.delete(texture);
     }
@@ -769,7 +790,35 @@ export abstract class RenderBase implements RenderApi {
     return readGlobalShaderParamValue(def, field, this._globalParamsBuffer, 0);
   }
 
-  prepare(_onProgress?: (fraction: number) => void): Effect.Effect<void, PlatformError> {
+  prepare(onProgress?: (fraction: number) => void): Effect.Effect<void, PlatformError>;
+  prepare(
+    request: VariantRequest,
+    onProgress?: (fraction: number) => void,
+  ): Preparation<readonly RenderProof[]>;
+  prepare(
+    request?: VariantRequest | ((fraction: number) => void),
+    onProgress?: (fraction: number) => void,
+  ): Effect.Effect<void, PlatformError> | Preparation<readonly RenderProof[]> {
+    if (typeof request !== "object") return this.prepareCurrent(request);
+    return this.prepareVariants(request, onProgress);
+  }
+
+  protected prepareVariants(
+    request: VariantRequest,
+    _onProgress?: (fraction: number) => void,
+  ): Preparation<readonly RenderProof[]> {
+    return Effect.fail(
+      new PreparationFailure({
+        subject: request.variants[0]?.id ?? "render",
+        reason: "capability",
+        detail: "No spatial device for variant preparation",
+      }),
+    );
+  }
+
+  protected prepareCurrent(
+    _onProgress?: (fraction: number) => void,
+  ): Effect.Effect<void, PlatformError> {
     return Effect.void;
   }
 

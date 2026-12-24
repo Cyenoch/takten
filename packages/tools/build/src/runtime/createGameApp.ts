@@ -152,7 +152,7 @@ const TEXT_SERVICE = Context.Service<{ readonly pin?: (text: string) => number }
 
 /** Scenes name sequences, which code defines, and files. */
 export function resolveWithAssets(app: App): ResolveAsset {
-  return (kind, path) => {
+  return (kind, path, deferred) => {
     if (kind === "string") {
       const text = app.tryGet(TEXT_SERVICE);
       if (!text?.pin) {
@@ -160,7 +160,7 @@ export function resolveWithAssets(app: App): ResolveAsset {
       }
       return text.pin(path);
     }
-    return resolveFileAsset(app.get(Assets), kind, path);
+    return resolveFileAsset(app.get(Assets), kind, path, deferred);
   };
 }
 

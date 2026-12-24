@@ -127,7 +127,14 @@ function compatibility(mesh: Mesh, draw: Drawable) {
     surface && !("program" in surface) && mesh === draw.root && !mesh.material.transparent
       ? [surface.layout, mesh.material.opacity, mesh.material.alphaTest].join("/")
       : mesh.material.id;
-  return [mesh.geometry.id, material, draw.layer, mesh.castShadow, mesh.receiveShadow].join("/");
+  return [
+    mesh.geometry.id,
+    material,
+    draw.layer,
+    mesh.layers.mask,
+    mesh.castShadow,
+    mesh.receiveShadow,
+  ].join("/");
 }
 
 /** Each set owns the buffers for one World or one ordered camera pass. */
@@ -280,6 +287,7 @@ export class Instances {
         while (capacity < count) capacity *= 2;
         const instanced = new InstancedMesh(mesh.geometry, mesh.material, capacity);
         if (tint) instanced.setColorAt(0, tint.material.color);
+        instanced.layers.mask = mesh.layers.mask;
         instanced.castShadow = mesh.castShadow;
         instanced.receiveShadow = mesh.receiveShadow;
         instanced.userData = { world, entities: [] };

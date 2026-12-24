@@ -247,12 +247,15 @@ function buildSelection(picture: ReturnType<typeof sample>, game: World) {
   return {
     scene,
     identities,
-    dispose() {
+    dispose(keepMaterials = false) {
       for (const skeleton of skeletons) skeleton.dispose();
-      for (const material of materials) material.dispose();
+      if (!keepMaterials) for (const material of materials) material.dispose();
       for (const proxy of scene.children) proxy.dispose();
       scene.clear();
       scene.dispose();
+    },
+    releaseMaterials() {
+      for (const material of materials) material.dispose();
     },
   };
 }
@@ -266,10 +269,17 @@ function drawId(device: SpatialDevice, scene: Scene, camera: Camera, target: Web
 }
 
 /** Compile the same coverage and deformation paths as a real request, without a readback. */
-export function prepareIds(device: SpatialDevice, scene: Scene, camera: Camera, game: World) {
+export function prepareIds(
+  device: SpatialDevice,
+  scene: Scene,
+  camera: Camera,
+  game: World,
+  pin?: (release: () => void) => void,
+) {
   const picture = sample(device, scene, camera);
   const selection = buildSelection(picture, game);
   const target = new WebGLRenderTarget(1, 1);
+  let retained = false;
   try {
     device.enter();
     try {
@@ -277,9 +287,13 @@ export function prepareIds(device: SpatialDevice, scene: Scene, camera: Camera, 
     } finally {
       device.leave();
     }
+    if (pin) {
+      pin(selection.releaseMaterials);
+      retained = true;
+    }
   } finally {
     target.dispose();
-    selection.dispose();
+    selection.dispose(retained);
     release(picture);
   }
 }
@@ -330,7 +344,7 @@ export class SpatialPicker {
     return (
       prior.camera === view.camera &&
       prior.cameraWorld === view.cameraWorld &&
-      (prior.seat ?? 0) === (view.seat ?? 0)
+      prior.seat === view.seat
     );
   }
 

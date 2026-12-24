@@ -1,6 +1,14 @@
 import { soundTrim } from "@takten/audio";
-import type { AssetsApi, LoaderBinding } from "@takten/assets";
+import {
+  prepared,
+  prepareScoped,
+  PreparationFailure,
+  type Preparation,
+  type AssetsApi,
+  type LoaderBinding,
+} from "@takten/assets";
 import type {
+  SoundProof,
   AudioDevice,
   AudioDeviceHost,
   AudioFeature,
@@ -68,6 +76,8 @@ interface Sound {
   readonly waiters: Set<SoundWaiter>;
   /** Voices that play it now. */
   users: number;
+  pins: number;
+  revision: number;
 }
 
 interface ContextDecodes {
@@ -114,6 +124,12 @@ export class Effects implements Pick<
   private readonly sounds = new Map<string, Sound>();
   private readonly voices = new Map<VoiceId, Voice>();
   private decodedBytes = 0;
+  private generation = 1;
+  private availability = 0;
+
+  suspendPreparation() {
+    this.availability++;
+  }
   private ctx: EffectsContext;
   private graph: BusGraph;
   private routes: VoiceEffects;
@@ -156,7 +172,7 @@ export class Effects implements Pick<
         this.sounds.delete(sound.path);
         this.free(sound);
       },
-      inUse: (sound) => sound.users > 0 || sound.deferred !== undefined,
+      inUse: (sound) => sound.pins > 0 || sound.users > 0 || sound.deferred !== undefined,
     });
   }
 
@@ -170,10 +186,94 @@ export class Effects implements Pick<
         decodingOn: undefined,
         waiters: new Set(),
         users: 0,
+        pins: 0,
+        revision: 0,
       };
       this.sounds.set(path, sound);
     }
     return sound;
+  }
+
+  prepareSounds(
+    handles: readonly number[],
+    output: "web" | "mini-context",
+    active: () => boolean,
+  ): Preparation<readonly SoundProof[]> {
+    return prepareScoped(
+      "sound pool",
+      Effect.gen({ self: this }, function* () {
+        const generation = this.generation;
+        const availability = this.availability;
+        const scope = yield* Effect.scope;
+        const available = () => active() && this.ctx.state === "running";
+        if (!available())
+          return yield* new PreparationFailure({
+            subject: output,
+            reason: "blocked",
+            detail: "Audio output needs a running context",
+          });
+        const { assets, maxDecodedBytes = Infinity } = this.options;
+        const sounds = handles.map((handle) => this.ensureSound(assets.nameOf(handle)));
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            for (const sound of sounds) sound.pins++;
+          }),
+          () =>
+            Effect.sync(() => {
+              if (this.generation !== generation) return;
+              for (const sound of sounds) sound.pins--;
+              this.trim();
+            }),
+        );
+        const files = yield* assets.prefetch({
+          id: "sound pool",
+          revision: String(generation),
+          roots: sounds.map((sound) => ({ asset: "sound", path: sound.path })),
+        });
+        const proofs: SoundProof[] = [];
+        for (const [i, sound] of sounds.entries()) {
+          if (!sound.buffer)
+            yield* Deferred.await(this.load(sound)).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new PreparationFailure({
+                    subject: sound.path,
+                    reason: "execution",
+                    detail: "Sound decode failed",
+                    cause,
+                  }),
+              ),
+            );
+          if (this.decodedBytes > maxDecodedBytes)
+            return yield* new PreparationFailure({
+              subject: sound.path,
+              reason: "capacity",
+              detail: this.decodedBytes + " decoded bytes require more than " + maxDecodedBytes,
+            });
+          proofs.push({
+            kind: "sound",
+            handle: handles[i]!,
+            output,
+            outputGeneration: generation,
+            revision: String(sound.revision),
+          });
+        }
+        return prepared(proofs, () => {
+          if (scope.state._tag === "Closed") return "scope closed";
+          if (this.generation !== generation || this.availability !== availability || !available())
+            return "audio output changed";
+          const source = files.inspect();
+          if (source.kind === "invalidated") return source.reason;
+          if (
+            sounds.some(
+              (sound, i) => !sound.buffer || String(sound.revision) !== proofs[i]!.revision,
+            )
+          )
+            return "decoded buffer changed";
+          return undefined;
+        });
+      }),
+    );
   }
 
   startVoice(id: VoiceId, start: VoiceStart): void {
@@ -296,6 +396,7 @@ export class Effects implements Pick<
   replaceContext(context: EffectsContext): void {
     if (context === this.ctx) return;
     const old = this.ctx;
+    this.generation++;
     this.ctx = context;
     this.interruptDecodes(old);
     this.disconnectGraph();
@@ -310,6 +411,7 @@ export class Effects implements Pick<
     this.decodedBytes = 0;
     for (const sound of this.sounds.values()) {
       sound.users = 0;
+      sound.pins = 0;
       sound.waiters.clear();
       if (sound.buffer || sound.deferred) wanted.add(sound);
       sound.buffer = undefined;
@@ -319,6 +421,7 @@ export class Effects implements Pick<
   }
 
   dispose(): void {
+    this.generation++;
     this.interruptDecodes(this.ctx);
     this.disconnectGraph();
     this.voices.clear();
@@ -488,6 +591,7 @@ export class Effects implements Pick<
             sound.deferred = undefined;
             if (Exit.isSuccess(exit)) {
               const buffer = exit.value;
+              sound.revision++;
               sound.buffer = buffer;
               this.decodedBytes += bytesOf(buffer);
               this.touch(sound);
@@ -539,7 +643,7 @@ export class Effects implements Pick<
     const { maxDecodedBytes = Infinity } = this.options;
     if (this.decodedBytes <= maxDecodedBytes) return;
     for (const sound of this.sounds.values()) {
-      if (!sound.buffer || sound.users > 0) continue;
+      if (!sound.buffer || sound.users > 0 || sound.pins > 0) continue;
       this.free(sound);
       if (this.decodedBytes <= maxDecodedBytes) return;
     }

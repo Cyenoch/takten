@@ -71,7 +71,33 @@ export const loadFiles = Effect.fn("Game.loadFiles")(function* (
   if (!assets) return;
   yield* assets.whenLoaded(handles).pipe(
     Effect.catchTags({
-      AssetLoadError: () => Effect.void,
+      AssetLoadError: (error) => {
+        if (!app.world.hasResource(Library)) return Effect.void;
+        const data = app.world.getResource(Library).active?.data;
+        if (!data || !app.hasPresentation) return Effect.void;
+        for (const entity of data.presentation?.entities ?? []) {
+          const base = entity.components.VisibilityRange3D?.base;
+          if (
+            base &&
+            typeof base === "object" &&
+            "asset" in base &&
+            error.failures.some((item) => item.kind === base.asset && item.path === base.path)
+          )
+            return Effect.fail(
+              new Error(
+                data.file +
+                  " entity " +
+                  entity.id +
+                  " required base " +
+                  base.path +
+                  ": " +
+                  error.message,
+                { cause: error },
+              ),
+            );
+        }
+        return Effect.void;
+      },
       NoLoaderError: (error) =>
         Effect.fail(
           new Error(error.files.map((file) => describe(app, file)).join("\n"), { cause: error }),

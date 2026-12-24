@@ -41,11 +41,22 @@ export type Projection3D =
       readonly far: number;
     };
 
+/** Forward depths in world units. The lens owns the effective far clip plane. */
+export interface SpatialRange {
+  readonly far: number;
+  readonly horizonStart: number;
+  readonly horizonEnd: number;
+  readonly shadowFadeStart: number;
+  readonly shadowDistance: number;
+  readonly shadowStrength: number;
+}
+
 export interface View3D extends CameraView {
   readonly kind: "3d";
   /** Rigid camera-to-world transform. The camera looks along local −Z with +Y up. */
   readonly pose: Readonly<Affine3D>;
   readonly projection: Projection3D;
+  readonly range?: Omit<SpatialRange, "far">;
 }
 
 export type View = View2D | View3D;

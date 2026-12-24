@@ -793,6 +793,19 @@ export interface RenderFrameDiagnostic {
       /** Unavailable when a draw's arguments are resident on the GPU. */
       readonly triangles?: number;
       /** Completed opaque spatial inputs shared by all consumers of this view. */
+      readonly selection?: {
+        readonly testedChunks: number;
+        readonly rejectedChunks: number;
+        readonly hiddenInteriors: number;
+        readonly omittedLights: number;
+        readonly levels: readonly {
+          readonly entity: number;
+          readonly requested: number;
+          readonly displayed: number;
+          readonly excessPx: number;
+          readonly fallback?: string;
+        }[];
+      };
       readonly batches?: readonly BatchStats[];
       readonly captures?: number;
       /** Shader sources omitted because the tier exhausted its shared scene captures. */

@@ -1018,3 +1018,14 @@ describe("effects", () => {
     expect(mixer.isPlaying(voice)).toBe(false);
   });
 });
+
+test("a stream-only host rejects preparation without opening a test stream", async () => {
+  const { mixer, streams, hit, dispose } = await setup();
+  try {
+    const failure = await Effect.runPromise(Effect.scoped(Effect.flip(mixer.prepareSounds([hit]))));
+    expect(failure).toMatchObject({ reason: "capability", subject: "mini-stream" });
+    expect(streams).toHaveLength(0);
+  } finally {
+    await dispose();
+  }
+});

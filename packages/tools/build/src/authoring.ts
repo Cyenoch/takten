@@ -38,6 +38,7 @@ export const authoringFile = (project: Project): string =>
 /** What `src/authoring.ts` exports, as the tools use it. */
 export interface LoadedAuthoring {
   /** The same recipe collection passed to particlesPlugin({ effects }). */
+  readonly preparationSets?: import("./sceneCompiler").PreparationSets;
   readonly particleEffects?: ParticleEffectsInput;
   readonly navigation3D?: readonly import("@takten/navigation/spatial/map").MapRecipe3D[];
   readonly registry: ComponentRegistry;
@@ -328,6 +329,7 @@ async function readAuthoring(
   if (known?.codeHash === codeHash) return { ...known, ...made };
 
   let registry: ComponentRegistry;
+  let preparationSets: LoadedAuthoring["preparationSets"];
   let navigation3D: LoadedAuthoring["navigation3D"];
   let authoredKinds: readonly DataKind[] = [];
   let commands: readonly Command[] = [];
@@ -345,6 +347,7 @@ async function readAuthoring(
           | "animationEvents"
           | "navigation3D"
           | "particleEffects"
+          | "preparationSets"
         >
       >;
       readonly __discovered?: readonly DiscoveredComponentRuntimeEntry[];
@@ -366,6 +369,7 @@ async function readAuthoring(
       const exported = imported.__authoring;
       if (!exported?.registry) throw new Error(`[authoring] ${file} does not export \`registry\``);
       registry = exported.registry;
+      preparationSets = exported.preparationSets;
       navigation3D = exported.navigation3D;
       authoredKinds = exported.dataKinds ?? [];
       commands = exported.commands ?? [];
@@ -422,6 +426,7 @@ async function readAuthoring(
     registry,
     dataKinds,
     commands: checked,
+    ...(preparationSets && { preparationSets }),
     ...(navigation3D && { navigation3D }),
     ...(animationEvents && { animationEvents }),
     ...(particleEffects && { particleEffects }),

@@ -95,3 +95,27 @@ test("invalid selectors and blend weights leave the document untouched", () => {
   }
   expect(session.documents).toBe(before);
 });
+
+test("opening endpoints and bounds are resolved per occurrence before committing edits", () => {
+  const entities = {
+    room: { domain: "presentation", Transform3D: {}, Interior3D: {} },
+    window: { domain: "presentation", Opening3D: { from: "room", width: 0.25, height: 0.5 } },
+  };
+  const document = parseDocument(JSON.stringify({ entities }), file, registry);
+  const session = new EditSession({ registry, documents: new Map([[file, document]]) });
+  const before = session.documents;
+  for (const fields of [{ width: 0 }, { u: 0.5 }, { to: "room" }]) {
+    expect(() =>
+      session.run(
+        "component.set",
+        { file, entity: "window", component: "Opening3D", fields },
+        "user:a",
+      ),
+    ).toThrow();
+    expect(session.documents).toBe(before);
+  }
+  expect(() =>
+    session.run("component.remove", { file, entity: "room", component: "Interior3D" }, "user:a"),
+  ).toThrow(/Interior3D/);
+  expect(session.documents).toBe(before);
+});

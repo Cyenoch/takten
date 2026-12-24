@@ -6,7 +6,11 @@ A light on one render layer. Directional and spot lights point along local −Z.
 
 ## Fields
 
-- `kind`: one of `"ambient"`, `"directional"`, `"point"`, `"spot"`. Default: `"ambient"`.
+- `kind`: one of `"ambient"`, `"directional"`, `"hemisphere"`, `"point"`, `"spot"`. Default: `"ambient"`.
+- `groundColor`: color as "#rrggbb". Default: `"#444444"`. Only has an effect if `kind` is `"hemisphere"`.
+- `priority`: integer. Default: `0`.
+- `shadowBias`: number. Default: `0`.
+- `lowShadow`: true or false. Default: `false`. Allow a single 1024-square shadow map on low quality.
 - `layer`: name from the project's `layer` list. Default: the one with index 0.
 - `color`: color as "#rrggbb". Default: `"#ffffff"`.
 - `intensity`: number of at least 0. Default: `1`.
@@ -16,6 +20,7 @@ A light on one render layer. Directional and spot lights point along local −Z.
 
 ### Shadows
 
+- `shadowNormalBias`: number of at least 0 in m. Default: `0`. Only has an effect if `castShadow` is `true`.
 - `castShadow`: true or false. Default: `false`. Only has an effect if `kind` is `"directional"`.
 - `shadowSize`: number of at least 0 in m. Default: `10`. Only has an effect if `castShadow` is `true`. Side length of the directional light's square shadow volume.
 - `shadowNear`: number of at least 0 in m. Default: `0.1`. Only has an effect if `castShadow` is `true`.

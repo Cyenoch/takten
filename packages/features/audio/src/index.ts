@@ -9,6 +9,7 @@ export {
   type EmitSoundOptions,
   type Obstruction,
 } from "./components";
+export type { SoundProof } from "./device";
 export { soundTrim, type SoundTrim } from "./device";
 export type {
   AudioOutput,

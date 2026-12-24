@@ -550,6 +550,45 @@ describe("Effects", () => {
 
   const settle = Effect.promise(() => new Promise((resolve) => setTimeout(resolve)));
 
+  test("prepared buffers survive pressure and a context replacement revokes both leases", () =>
+    runTest(
+      Effect.gen(function* () {
+        const { assets, effects, ctx, start, loaded } = yield* setupEffects(800);
+        const handles = ["a", "b"].map((path) => assets.asset("sound", path));
+        const prime = () => effects.prepareSounds(handles, "web", () => true);
+        const first = yield* prime();
+        const second = yield* prime();
+        const decodes = ctx.decodes;
+        start(1, "a");
+        start(2, "b");
+        expect(ctx.decodes).toBe(decodes);
+        const miss = yield* Effect.flip(
+          effects.prepareSounds([assets.asset("sound", "c")], "web", () => true),
+        );
+        expect(miss).toMatchObject({ reason: "capacity" });
+        expect(second.inspect().kind).toBe("ready");
+        const next = new FakeContext();
+        next.state = "running";
+        loaded.length = 0;
+        effects.replaceContext(next as unknown as AudioContext);
+        expect(first.inspect().kind).toBe("invalidated");
+        expect(second.inspect().kind).toBe("invalidated");
+        const restored = yield* prime();
+        expect(restored.inspect()).toMatchObject({
+          kind: "ready",
+          evidence: [{ outputGeneration: 2 }, { outputGeneration: 2 }],
+        });
+        expect(next.sources).toHaveLength(0);
+        expect(loaded.filter((path) => path === "a")).toHaveLength(1);
+        expect(loaded.filter((path) => path === "b")).toHaveLength(1);
+        const beforeUse = next.decodes;
+        start(3, "a");
+        start(4, "b");
+        expect(next.sources).toHaveLength(2);
+        expect(next.decodes).toBe(beforeUse);
+      }),
+    ));
+
   test("over the memory limit the sound unused for longest is decoded again when played", async () => {
     await runTest(
       Effect.gen(function* () {
@@ -848,5 +887,125 @@ test("binaural voices ramp reusable filters and feed a wet-only return on their 
       yield* dispose();
       for (const node of [panner, low, high, send, wetInput, wetOutput])
         expect(node.connected).toBeFalse();
+    }),
+  ));
+
+test("two preparation scopes pin every alternate without starting a voice", () =>
+  runTest(
+    Effect.gen(function* () {
+      const ctx = new FakeContext();
+      const gestures = new EventTarget();
+      const page = Object.assign(new EventTarget(), { hidden: false });
+      const backend = webAudio({
+        createContext: () => ctx as unknown as AudioContext,
+        loadBytes: () => Effect.succeed(new Uint8Array()),
+        gestures,
+        page,
+      });
+      const app = yield* buildApp(
+        createApp()
+          .use(assetsPlugin)
+          .use(transformPlugin)
+          .use(
+            audioPlugin({
+              backend,
+              sounds: { "cue.mp3": { others: [{ path: "alternate.mp3", weight: 2 }] } },
+            }),
+          ),
+      );
+      const mixer = app.get(AudioMixer);
+      const sound = app.get(Assets).asset("sound", "cue.mp3");
+      const blocked = yield* Effect.flip(mixer.prepareSounds([sound]));
+      expect(blocked).toMatchObject({ reason: "blocked" });
+      gestures.dispatchEvent(new Event("pointerdown"));
+      const scope = yield* Scope.make();
+      const a = yield* mixer.prepareSounds([sound]).pipe(Scope.provide(scope));
+      const b = yield* mixer.prepareSounds([sound]);
+      expect(a.inspect()).toMatchObject({
+        kind: "ready",
+        evidence: [{ handle: sound }, { output: "web" }],
+      });
+      yield* Scope.close(scope, Exit.void);
+      expect(a.inspect().kind).toBe("invalidated");
+      expect(b.inspect().kind).toBe("ready");
+      expect(ctx.sources).toHaveLength(0);
+      expect(ctx.decodes).toBe(2);
+      mixer.play(sound);
+      expect(ctx.decodes).toBe(2);
+      page.hidden = true;
+      page.dispatchEvent(new Event("visibilitychange"));
+      expect(b.inspect().kind).toBe("invalidated");
+    }),
+  ));
+
+test("preparation preserves pool variation, cooldown and concurrent voice admission", () =>
+  runTest(
+    Effect.gen(function* () {
+      const play = (warm: boolean) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ctx = new FakeContext();
+            ctx.state = "running";
+            const backend = webAudio({
+              createContext: () => ctx as unknown as AudioContext,
+              loadBytes: () => Effect.succeed(new Uint8Array()),
+              gestures: new EventTarget(),
+              page: Object.assign(new EventTarget(), { hidden: false }),
+            });
+            const starts: VoiceStart[] = [];
+            const app = yield* buildApp(
+              createApp()
+                .use(assetsPlugin)
+                .use(transformPlugin)
+                .use(
+                  audioPlugin({
+                    backend: {
+                      ...backend,
+                      create: (host) =>
+                        backend.create(host).pipe(
+                          Effect.tap((device) =>
+                            Effect.sync(() => {
+                              const start = device.startVoice.bind(device);
+                              device.startVoice = (id, options) => {
+                                starts.push(options);
+                                start(id, options);
+                              };
+                            }),
+                          ),
+                        ),
+                    },
+                    sounds: {
+                      "cue.mp3": {
+                        others: ["alternate.mp3"],
+                        limit: false,
+                        pitch: [0.9, 1.1],
+                        cooldown: 0.1,
+                        maxConcurrent: 2,
+                      },
+                    },
+                  }),
+                ),
+            );
+            const assets = app.get(Assets);
+            const mixer = app.get(AudioMixer);
+            const cue = assets.asset("sound", "cue.mp3");
+            if (warm) yield* mixer.prepareSounds([cue]);
+            else yield* assets.whenLoaded();
+            expect(starts).toHaveLength(0);
+            const attempt = () => mixer.isPlaying(mixer.play(cue));
+            expect(attempt()).toBe(true);
+            expect(attempt()).toBe(false);
+            app.frame(0.2);
+            expect(attempt()).toBe(true);
+            app.frame(0.2);
+            expect(attempt()).toBe(false);
+            ctx.sources[0]!.onended!();
+            expect(attempt()).toBe(true);
+            expect(ctx.decodes).toBe(2);
+            expect(starts[0]!.path).not.toBe(starts[1]!.path);
+            return starts;
+          }),
+        );
+      expect(yield* play(true)).toEqual(yield* play(false));
     }),
   ));

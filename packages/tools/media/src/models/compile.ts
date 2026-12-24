@@ -1,5 +1,5 @@
 import { Logger, NodeIO, type JSONDocument, type Node } from "@gltf-transform/core";
-import { readModelDescriptor3D } from "@takten/assets";
+import { imageSize, readModelDescriptor3D } from "@takten/assets";
 
 import { animationData, type AnimationInputs } from "./animationData";
 import {
@@ -110,6 +110,11 @@ export async function compileModel(path: string, bytes: Uint8Array, animation?: 
     clips,
     nodeNames,
     bounds: null,
+    imageBytes: files.slice(gltf.buffers?.length ?? 0).reduce((sum, file) => {
+      const size = imageSize(file.bytes);
+      if (!size) throw new Error(path + ": missing image dimensions for " + file.uri);
+      return sum + size.width * size.height * 4;
+    }, 0),
     resources: files.map(({ uri, path }) => ({ uri, path })),
   });
   return {

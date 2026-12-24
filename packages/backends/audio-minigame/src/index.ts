@@ -1,4 +1,4 @@
-import { Assets, type AssetsApi } from "@takten/assets";
+import { PreparationFailure, Assets, type AssetsApi } from "@takten/assets";
 import {
   DEFAULT_BUSES,
   type AudioBackend,
@@ -28,6 +28,7 @@ export type AudioPlatform = Pick<
   | "clock"
   | "createAudioStream"
   | "fetchBytes"
+  | "prepareAsset"
   | "getAudioContext"
   | "input"
   | "lifecycle"
@@ -141,7 +142,10 @@ const createDevice = (
           },
         },
         assets,
-        loadBytes: platform.fetchBytes,
+        loadBytes: (path) =>
+          platform.prepareAsset
+            ? platform.prepareAsset(path).pipe(Effect.andThen(() => platform.fetchBytes(path)))
+            : platform.fetchBytes(path),
         now: platform.clock.now,
         maxDecodedBytes,
         maxConcurrentDecodes,
@@ -207,6 +211,7 @@ const createDevice = (
       const { context } = output;
       if (!context) return;
       if (!suspended) return resume(context);
+      output.effects?.suspendPreparation();
       void suspend(context);
     };
 
@@ -242,6 +247,15 @@ const createDevice = (
       get maxVoices() {
         return output.effects ? Infinity : maxStreams - MUSIC_STREAMS;
       },
+      prepareSounds: (handles) =>
+        output.effects?.prepareSounds(handles, "mini-context", () => !isSuspended()) ??
+        Effect.fail(
+          new PreparationFailure({
+            subject: "mini-stream",
+            reason: "capability",
+            detail: "Streaming output cannot certify decoded residency",
+          }),
+        ),
       startVoice: (voice, start) => output.voices.startVoice(voice, start),
       setVoice: (voice, params, seconds) => output.voices.setVoice(voice, params, seconds),
       stopVoice: (voice, fade) => output.voices.stopVoice(voice, fade),

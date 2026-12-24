@@ -186,6 +186,15 @@ function buildEntities(
       }
       components[name] = out;
     }
+    const exact = components.Model3D?.source;
+    if (
+      components.VisibilityRange3D?.base &&
+      typeof exact === "object" &&
+      exact &&
+      "asset" in exact &&
+      !exact.inSteps
+    )
+      components.Model3D!.source = { ...exact, deferred: true };
     const parent = entity.parent === null ? -1 : indexOf(entity.parent);
     const hasRelations = Object.keys(relations).length > 0;
     return { id: entity.id, parent, ...(hasRelations && { relations }), components };

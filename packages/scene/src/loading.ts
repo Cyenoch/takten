@@ -30,7 +30,7 @@ declare const ENGINE_SPATIAL_SCENE: boolean;
 const log = logger("scene");
 
 const handlesOf = (scenes: Iterable<SceneData>, resolveAsset: ResolveAsset): number[] =>
-  sceneAssets(scenes)
+  sceneAssets(scenes, undefined, true)
     .filter(({ asset }) => isFileAsset(asset))
     .map(({ asset, path }) => resolveAsset(asset, path));
 

@@ -1,3 +1,4 @@
+import { heightfieldMesh } from "@takten/math";
 import type { GeometryShape3D, PhysicsDebug3D } from "@takten/physics3d";
 import {
   BoxGeometry,
@@ -23,18 +24,8 @@ function surface(shape: GeometryShape3D) {
     mesh.setIndex(Array.from(shape.indices));
     return mesh;
   }
-  const { rows, columns, heights, width, depth } = shape;
-  const vertices = [],
-    indices = [];
-  for (let x = 0; x <= columns; x++) {
-    for (let z = 0; z <= rows; z++) {
-      const i = x * (rows + 1) + z;
-      vertices.push((x / columns - 0.5) * width, heights[i]!, (z / rows - 0.5) * depth);
-      if (x < columns && z < rows)
-        indices.push(i, i + 1, i + rows + 1, i + 1, i + rows + 2, i + rows + 1);
-    }
-  }
-  mesh.setAttribute("position", new Float32BufferAttribute(vertices, 3));
+  const { positions, indices } = heightfieldMesh(shape);
+  mesh.setAttribute("position", new Float32BufferAttribute(positions, 3));
   mesh.setIndex(indices);
   return mesh;
 }

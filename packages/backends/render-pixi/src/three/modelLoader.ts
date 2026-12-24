@@ -1,3 +1,4 @@
+import type { ResidencyPolicy } from "@takten/graphics3d";
 import { DataReader, readModelDescriptor3D, type ModelDescriptor3D } from "@takten/assets";
 import type { LoadedImage, PlatformApi } from "@takten/platform";
 import { Effect } from "effect";
@@ -23,7 +24,10 @@ import { GLTFLoader, type GLTF } from "three/addons/loaders/GLTFLoader.js";
 import { clone } from "three/addons/utils/SkeletonUtils.js";
 import { shareModelTextures } from "./modelTextures";
 
-export type ModelFiles = Pick<PlatformApi, "fetchText" | "fetchBytes" | "loadImage">;
+export type ModelFiles = Pick<
+  PlatformApi,
+  "fetchText" | "fetchBytes" | "loadImage" | "prepareAsset"
+>;
 
 export interface ModelSource {
   readonly path: string;
@@ -220,7 +224,52 @@ async function parseModel(
 const failure = (part: string) => (cause: unknown) =>
   new Error(`${part}: ${String(cause)}`, { cause });
 
-export const loadModel = Effect.fn("Render.loadModel")(function* (files: ModelFiles, path: string) {
+/** Source reservations live until the last clone or held picture retires. */
+export class ModelBudget {
+  private source = 0;
+  private staging = 0;
+  private device = 0;
+  constructor(private readonly policy: ResidencyPolicy) {}
+  reserve(path: string, bytes: number, deviceBytes: number) {
+    for (const [domain, required, available] of [
+      ["source", bytes, this.policy.maxSourceBytes - this.source],
+      ["staging", bytes, this.policy.maxStagingBytes - this.staging],
+      ["estimated device", deviceBytes, this.policy.maxDeviceBytes - this.device],
+    ] as const) {
+      if (!Number.isSafeInteger(required) || required > available)
+        throw new Error(
+          path + " " + domain + " requires " + required + " bytes, available " + available,
+        );
+    }
+    this.source += bytes;
+    this.staging += bytes;
+    this.device += deviceBytes;
+    let state: "loading" | "resident" | "released" = "loading";
+    const publish = () => {
+      if (state === "loading") {
+        this.staging -= bytes;
+        state = "resident";
+      }
+    };
+    return {
+      publish,
+      release: () => {
+        if (state === "released") return;
+        publish();
+        state = "released";
+        this.source -= bytes;
+        this.device -= deviceBytes;
+      },
+    };
+  }
+}
+
+export const loadModel = Effect.fn("Render.loadModel")(function* (
+  files: ModelFiles,
+  path: string,
+  budget: ModelBudget,
+) {
+  if (files.prepareAsset) yield* files.prepareAsset(path);
   const text = yield* files.fetchText(path);
   const descriptor = yield* Effect.try({
     try: () => {
@@ -231,9 +280,26 @@ export const loadModel = Effect.fn("Render.loadModel")(function* (files: ModelFi
     catch: failure(path),
   });
   const gltf = new DataReader(descriptor.gltf, path);
+  const bufferBytes = gltf.optional(
+    "buffers",
+    (f) => f.list().reduce((sum, buffer) => sum + buffer.at("byteLength").integer(), 0),
+    0,
+  );
+  if (descriptor.imageBytes === undefined && gltf.optional("images", (f) => f.list().length, 0))
+    return yield* Effect.fail(
+      new Error(path + ": missing decoded image budget, rebuild the model"),
+    );
+  const imageBytes = descriptor.imageBytes ?? 0;
+  const textureCount = gltf.optional("textures", (f) => f.list().length, 0);
+  const reservation = yield* Effect.try({
+    try: () =>
+      budget.reserve(path, bufferBytes + imageBytes, bufferBytes + 2 * imageBytes * textureCount),
+    catch: failure(path),
+  });
   const resources = new Set<Disposable>();
   const sources = new Set<TexImageSource>();
   const dispose = () => {
+    reservation.release();
     for (const resource of resources) resource.dispose();
     for (const image of sources) if ("close" in image) image.close();
   };
@@ -265,6 +331,11 @@ export const loadModel = Effect.fn("Render.loadModel")(function* (files: ModelFi
         ),
       { concurrency: "unbounded" },
     );
+    const decoded = images.reduce((sum, image) => sum + image.width * image.height * 4, 0);
+    if (descriptor.imageBytes !== undefined && decoded !== descriptor.imageBytes)
+      return yield* Effect.fail(
+        new Error(path + ": decoded image byte count differs from descriptor"),
+      );
     const loader = new GLTFLoader();
     loader.register((parser) => ({
       name: "TAKTEN_platform",
@@ -303,15 +374,14 @@ export const loadModel = Effect.fn("Render.loadModel")(function* (files: ModelFi
       },
       catch: failure(path),
     }).pipe(Effect.uninterruptible);
-    const bytes =
-      buffers.reduce((sum, item) => sum + item.byteLength, 0) +
-      images.reduce((sum, image) => sum + image.width * image.height * 4, 0);
+    const bytes = bufferBytes + decoded;
     const shared = [...resources].filter(
       (item): item is BufferGeometry | Material =>
         item instanceof BufferGeometry || item instanceof Material,
     );
     const textures = shareModelTextures(shared.filter((item) => item instanceof Material));
     for (const texture of textures) resources.add(texture);
+    reservation.publish();
     return {
       path,
       descriptor,

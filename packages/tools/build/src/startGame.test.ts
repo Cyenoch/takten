@@ -76,7 +76,7 @@ class StartupRender extends RenderBase {
     super(DEFAULT_LAYERS, { width: 320, height: 180, pixelRatio: 1 });
   }
 
-  override prepare(onProgress?: (fraction: number) => void) {
+  protected override prepareCurrent(onProgress?: (fraction: number) => void) {
     const wait = this.waitForDrawable;
     return Effect.gen(function* () {
       yield* Effect.promise(wait);

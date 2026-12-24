@@ -32,6 +32,7 @@ import {
 import type { WebGPURenderer } from "three/webgpu";
 
 export interface ViewColor {
+  readonly quality?: QualityTier;
   readonly view?: import("@takten/render").View3D;
   readonly programs?: readonly SurfaceProgram[];
   readonly clearColor: number;
@@ -681,7 +682,7 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       transfer.volumes?.beginFrame();
     },
     draw(scene, camera, key, width, height, options) {
-      const tier = quality ?? pickQuality(caps());
+      const tier = options.quality ?? quality ?? pickQuality(caps());
       const profile = qualityRenderProfile(tier, caps().halfFloatTargets);
       const type = profile.linearHdr ? HalfFloatType : UnsignedByteType;
       let picture = pictures.get(key);

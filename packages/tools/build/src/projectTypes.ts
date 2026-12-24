@@ -105,6 +105,7 @@ export const TYPE_GENERATORS: Readonly<Record<TypeGenTarget, TypeGeneratorDeclar
     owns: (file) =>
       file === ".takten/documents.ts" ||
       file === ".takten/prefabs.ts" ||
+      file === ".takten/presentation.ts" ||
       file === ".takten/animation.d.ts" ||
       file === ".takten/scene.schema.json" ||
       file === ".takten/prefab.schema.json",
@@ -118,6 +119,7 @@ export const TYPE_GENERATORS: Readonly<Record<TypeGenTarget, TypeGeneratorDeclar
       !file.endsWith(".d.ts") &&
       file !== ".takten/documents.ts" &&
       file !== ".takten/prefabs.ts" &&
+      file !== ".takten/presentation.ts" &&
       file !== ".takten/migrations.gen.ts" &&
       file !== ".takten/shaders.gen.ts",
   },
@@ -259,6 +261,7 @@ async function writeWfcTypes(
 }
 
 export interface GeneratedDocuments extends CompiledDocuments {
+  readonly presentationModule?: string;
   /** Composition, particle and curve documents from this exact generation. */
   readonly effectFiles: ReadonlyMap<string, string>;
   /** Input paths of the registry bundle, for type freshness checks. */
@@ -372,7 +375,7 @@ const importPaths = (files: Iterable<readonly [string, string | readonly string[
     ]),
   );
 
-const OWN_MODULES = ["documents", "prefabs", "migrations.gen", "shaders.gen"];
+const OWN_MODULES = ["presentation", "documents", "prefabs", "migrations.gen", "shaders.gen"];
 
 /** Writes the modules of plugins, and removes those of plugins that are gone, so that importing one fails. */
 export async function writeModules(
@@ -891,6 +894,12 @@ export const writeGenerated = Effect.fn("Build.writeGenerated")(function* (
       }
       return;
     }
+    const presentation = documents.presentationModule;
+    yield* tryStep(() =>
+      presentation
+        ? writeRecorded(project, "presentation.ts", presentation, record)
+        : unlinkOwnedFile(project, "presentation.ts", record),
+    );
     yield* tryStep(() => writeRecorded(project, "prefabs.ts", documents.prefabTypes, record));
     yield* tryStep(() =>
       writeRecorded(

@@ -914,8 +914,14 @@ function finish(
       });
   });
   memo.registry.validateResolved(entities, (id, component, field, message) => {
-    const { file: origin, path: source } = location(id, component, field);
-    const path = jsonPointer([...source, component, ...(field ? [field] : [])]);
+    const mixed = !!entities.get(id)?.presentation?.[component];
+    const { file: origin, path: source } = location(id, component, field, mixed);
+    const path = jsonPointer([
+      ...source,
+      ...(mixed ? ["presentation", "components"] : []),
+      component,
+      ...(field ? [field] : []),
+    ]);
     // The source check already identified an unresolved catalog name at this field.
     const type = memo.registry.get(component)?.fields.get(field);
     const value = entities.get(id)?.components[component]?.[field];

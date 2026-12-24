@@ -1,4 +1,4 @@
-import { Assets } from "@takten/assets";
+import { Assets, PreparationFailure } from "@takten/assets";
 import { CurrentApp, type AppBuilder, type Capabilities } from "@takten/core";
 import { Context, Effect, Layer, type Scope } from "effect";
 
@@ -51,6 +51,15 @@ export function provideAudio<BA extends AppBuilder<any, any>, E, R>(
           assets,
           layout,
           new SoundTable(assets, sounds, groups, layout.names.length),
+          (handles) =>
+            device.prepareSounds?.(handles) ??
+            Effect.fail(
+              new PreparationFailure({
+                subject: "sound pool",
+                reason: "capability",
+                detail: device.output.path + " cannot certify decoded residency",
+              }),
+            ),
           levels,
           maxVoices,
           yield* CurrentApp,

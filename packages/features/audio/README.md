@@ -161,6 +161,10 @@ emitSound(world, pickup, { run: seat }); // the same from a simulation system
 
 Each start within `within` seconds of the previous one of its `run` (default 0) plays one `step` higher, up to `steps`; after a longer gap the run starts again. A start dropped by `cooldown`, `maxConcurrent`, or `limit` still climbs, so a burst stays a quick rising run.
 
+### Preparing a pool
+
+Use `yield* app.get(AudioMixer).prepareSounds([handle])` after the host unlocks audio. This pins the requested sound and all its `others` under the caller’s Effect scope. Preparation uses the backend decode limits and starts zero voices. A suspended output reports `blocked`, a silent or stream-only backend reports `capability` and a pool exceeding the decoded budget reports `capacity`. Reacquire after `lease.inspect()` reports invalidation, including after output replacement.
+
 ## Equal loudness
 
 `audioPlugin({ backend, levels: sounds })` with `import { sounds } from "@project/sounds"` plays every file at the loudness of the project; `@takten/media/audio` measures them when the project is built. The same option cuts off the silence that mp3 encoders add, on hosts that keep it. All files of one `Music` get the same gain, so layers and sections keep their balance.

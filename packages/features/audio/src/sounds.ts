@@ -255,6 +255,21 @@ export class SoundTable {
     return { sound: pick.sound, volume: pick.volume * base.volume, pitch: pick.pitch * base.pitch };
   }
 
+  /** Inspect pool membership without advancing the variation sequence. */
+  members(handle: number): readonly number[] {
+    const layers = this.layers.get(handle);
+    if (layers) {
+      const out: number[] = [];
+      for (const layer of layers) {
+        for (const clip of layer.pool.clips) {
+          if (!out.includes(clip.sound)) out.push(clip.sound);
+        }
+      }
+      return out;
+    }
+    return this.pools.get(handle)?.clips.map((clip) => clip.sound) ?? [handle];
+  }
+
   /** Whether a non-loop start is still within its configured minimum interval. */
   onCooldown(sound: number, from: number, duration: number | undefined, now: number): boolean {
     const seconds = this.cooldownSeconds.get(sound);

@@ -1673,3 +1673,12 @@ describe("music sections", () => {
     expect(device.calls.at(-1)).toMatchObject({ paths: ["fight-pads.mp3"], volumes: [1] });
   });
 });
+
+test("a silent mixer cannot certify audible readiness", async () => {
+  const { mixer, app } = setup();
+  const handle = app.get(Assets).asset("sound", "sfx/hit.mp3");
+  const failure = await Effect.runPromise(
+    Effect.scoped(Effect.flip(mixer.prepareSounds([handle]))),
+  );
+  expect(failure).toMatchObject({ reason: "capability" });
+});

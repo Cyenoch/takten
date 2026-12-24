@@ -912,7 +912,7 @@ export class NativeRender extends RenderBase {
     );
   }
 
-  override prepare(onProgress?: (fraction: number) => void): Effect.Effect<void> {
+  protected override prepareCurrent(onProgress?: (fraction: number) => void): Effect.Effect<void> {
     return Effect.sync(() => {
       this.registerBuiltinShaders();
       onProgress?.(1);

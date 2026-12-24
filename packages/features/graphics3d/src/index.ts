@@ -1,9 +1,16 @@
 import { camera3D } from "@takten/camera";
-import { FRAME_ORDER, type Plugin } from "@takten/core";
+import { FRAME_ORDER, type App, type Plugin } from "@takten/core";
+import type { Heightfield3D } from "@takten/math";
 import { Render } from "@takten/render";
 import { transform3D } from "@takten/transform";
 
 import {
+  Terrain3D,
+  VisibilityRange3D,
+  Interior3D,
+  Opening3D,
+  Fog3D,
+  Sky3D,
   Billboard3D,
   Environment3D,
   Light3D,
@@ -20,10 +27,21 @@ export * from "./surface";
 export * from "./particles";
 export { sampleModelAnimation3D, type ModelSample3D } from "./playback";
 
+const fields = new WeakMap<App, Readonly<Record<string, Heightfield3D>>>();
+export function terrainSource(app: App, name: string) {
+  const source = fields.get(app)?.[name];
+  if (!source) throw new Error("[graphics3D] unknown Terrain3D.source " + name);
+  return source;
+}
+
 /** Register spatial data before the renderer. Presentation storage keeps it out of game snapshots. */
 export function graphics3D({
   storage = "simulation",
-}: { storage?: "simulation" | "presentation" } = {}): Plugin {
+  terrain,
+}: {
+  storage?: "simulation" | "presentation";
+  terrain?: Readonly<Record<string, Heightfield3D>>;
+} = {}): Plugin {
   return {
     name: "graphics3D",
     requires: ["transform", "assets", "sprite", "camera"],
@@ -48,6 +66,11 @@ export function graphics3D({
       } else {
         b.presentationComponent(...components);
       }
+      if (terrain)
+        b.startup((app) => {
+          fields.set(app, terrain);
+        });
+      b.presentationComponent(Terrain3D, VisibilityRange3D, Interior3D, Opening3D, Fog3D, Sky3D);
       b.presentationFrame(
         "graphics3D.playback",
         presentationClocks(storage),
@@ -64,6 +87,10 @@ export interface ResidencyPolicy {
   readonly idleFrames: number;
   readonly maxLoads: number;
   readonly uploadBytesPerFrame: number;
+  readonly maxSourceBytes: number;
+  readonly maxDeviceBytes: number;
+  readonly maxStagingBytes: number;
+  readonly maxQueuedGroups: number;
 }
 
 export const defaultResidency: ResidencyPolicy = {
@@ -72,4 +99,8 @@ export const defaultResidency: ResidencyPolicy = {
   idleFrames: 120,
   maxLoads: 2,
   uploadBytesPerFrame: 2 * 1024 * 1024,
+  maxSourceBytes: 256 * 1024 * 1024,
+  maxDeviceBytes: 384 * 1024 * 1024,
+  maxStagingBytes: 128 * 1024 * 1024,
+  maxQueuedGroups: 128,
 };

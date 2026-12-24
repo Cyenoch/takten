@@ -86,6 +86,21 @@ The media cache in `.takten/cache/media` keys conversions by source bytes, impor
 
 Assign the source to a subpackage and await `platform.loadSubpackage(name)` before reading it. Every resource inherits that package, including remote delivery. The importer's output size includes the descriptor and its resources. Build reports attribute each file to the logical source and count local files against their package and total limits.
 
+### Declared preparation sets
+
+Export named sets in `src/authoring.ts`. Names become literal keys in the generated `@project/presentation` module. Each model entry selects a delivered scene and the required passes. Sound paths name mixer pools.
+
+```ts
+export const preparationSets = {
+  arrival: {
+    models: [{ id: "arch", path: "arch.glb", passes: ["color", "shadow", "pick"] }],
+    sounds: ["bell.mp3"],
+  },
+} as const;
+```
+
+Import `prepareVariants` from `@project/presentation` and use `const lease = yield* prepareVariants(app, "arrival")` in the Effect scope that owns the resources. Keep that scope open through first use. Check `lease.inspect()` after a device, quality or output change. The render service also accepts `prepare({ variants }, onProgress)` for model recipes with an ID, revision, path, optional scene and passes. The existing `prepare(onProgress)` warms current views.
+
 ## `@takten/build/play`
 
 Use `@takten/build/play` in project tests and screenshot scenarios to launch a real renderer WebView, drive deterministic inputs (`actions`, `keys`, `keyEvents`, `pointer`, `tap`, `uiFocus`, `uiClick`), wait conditionally (`waitUntil`, `waitForText`, `waitForFocus`, `waitForScene`), inspect entities/UI trees, and capture PNG screenshots (`shot`, `picture`):

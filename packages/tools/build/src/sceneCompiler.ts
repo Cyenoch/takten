@@ -43,7 +43,23 @@ import { validatePhysicsTracks } from "./physicsTracks";
 import { compileVisualEffects, type CompiledEffect } from "./visualEffects";
 
 /** What the build uses of `src/authoring.ts`. */
+export type PreparationSets = Readonly<
+  Record<
+    string,
+    {
+      readonly models?: readonly {
+        readonly id: string;
+        readonly path: string;
+        readonly scene?: string;
+        readonly passes: readonly ("color" | "pick" | "shadow")[];
+      }[];
+      readonly sounds?: readonly string[];
+    }
+  >
+>;
+
 export interface Authoring {
+  readonly preparationSets?: PreparationSets;
   readonly particleEffects?: ParticleEffectsInput;
   readonly navigation3D?: readonly import("@takten/navigation/spatial/map").MapRecipe3D[];
   readonly registry: ComponentRegistry;

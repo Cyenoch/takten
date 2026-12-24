@@ -99,7 +99,10 @@ export function webAudio(options: WebAudioOptions = {}): AudioBackend<never, Ass
           context: ctx,
           host,
           assets,
-          loadBytes,
+          loadBytes:
+            platform?.prepareAsset && !options.loadBytes
+              ? (path) => platform.prepareAsset!(path).pipe(Effect.andThen(() => loadBytes(path)))
+              : loadBytes,
           now: () => performance.now(),
           ...(options.maxConcurrentDecodes !== undefined && {
             maxConcurrentDecodes: options.maxConcurrentDecodes,
@@ -122,6 +125,7 @@ export function webAudio(options: WebAudioOptions = {}): AudioBackend<never, Ass
           // A context that already runs needed no gesture (the browser trusts the site).
           if (ctx.state === "running") unlocked = true;
           if (page.hidden || timelineSuspended) {
+            effects.suspendPreparation();
             ctx.suspend().catch(logStateError);
             return Promise.resolve(false);
           }
@@ -187,6 +191,10 @@ class WebAudioDevice implements AudioDevice {
     private readonly runMusic: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>,
     readonly setTimelineSuspended: (suspended: boolean) => Promise<boolean>,
   ) {}
+
+  prepareSounds(handles: readonly number[]) {
+    return this.effects.prepareSounds(handles, "web", () => !this.page.hidden);
+  }
 
   startVoice(voice: VoiceId, start: VoiceStart): void {
     this.effects.startVoice(voice, start);

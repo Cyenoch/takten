@@ -136,7 +136,12 @@ export function withAssetPaths<P extends PlatformApi>(
     | "wasmSubpackage"
     | "createAudioStream"
     | "loadSubpackage"
+    | "prepareAsset"
   > & { texturePath(path: string): string } = {
+    prepareAsset(path) {
+      const owner = packages.get(path);
+      return owner && !loaded.has(owner) ? located.loadSubpackage(owner) : Effect.void;
+    },
     loadImage: (path) => Effect.flatMap(locateFile(path), (file) => platform.loadImage(file)),
     loadFont: (path, ...options) =>
       Effect.try({

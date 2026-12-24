@@ -4,6 +4,7 @@ import {
   beforeAll,
   describe,
   expect,
+  spyOn,
   setDefaultTimeout,
   test,
 } from "bun:test";
@@ -19,7 +20,7 @@ import { headlessRender } from "@takten/render";
 import { buildApp, createApp } from "@takten/core";
 import { Particles, particlesPlugin } from "@takten/particles";
 import { transformPlugin } from "@takten/transform";
-import type { PlatformApi } from "@takten/platform";
+import { Platform, type PlatformApi } from "@takten/platform";
 import { headlessForTests } from "@takten/platform/testing";
 import {
   createHostEffect,
@@ -69,6 +70,7 @@ import {
   type StageOptions,
 } from "./index";
 import { withAssetPaths } from "./runtime/assetPaths";
+import { createGameApp, type GameModule } from "./runtime/createGameApp";
 import type { HeadlessGame } from "./runtime/headless";
 
 setDefaultTimeout(60_000);
@@ -4539,4 +4541,170 @@ export const client=host;`;
     expect(
       broken.problems.find((p) => p.target === target && p.severity === "error")?.message,
     ).toContain("surface." + target + ".ts");
+});
+
+test("a project can import an unseen preparation set before any view exists", async () => {
+  const ctx = await newProject(
+    "unseen-preparation",
+    [],
+    { "chime.mp3": new Uint8Array([1, 2, 3]) },
+    {},
+    {
+      "src/authoring.ts":
+        AUTHORING + 'export const preparationSets = {arrival:{sounds:["chime.mp3"]}};',
+      "src/main.ts": GAME + 'export {prepareVariants} from "@project/presentation";',
+    },
+  );
+  const project = ctx.project.current;
+  const file = join(project.root, ".takten/presentation.ts");
+  await ctx.build.generate();
+  const source = await Bun.file(file).text();
+  expect(source).toContain('"arrival"');
+  const bundle = await bundleCode(
+    project,
+    "headless",
+    'export {prepareVariants} from "../src/main";',
+    { externalEngine: true, keepRead: true },
+  );
+  expect(bundle.read.has(file)).toBe(true);
+  await Bun.write(join(project.root, "assets/chime.mp3"), new Uint8Array([4]));
+  await ctx.build.generate();
+  const next = await Bun.file(file).text();
+  expect(next).not.toBe(source);
+  await Bun.write(
+    join(project.root, "src/authoring.ts"),
+    AUTHORING + 'export const preparationSets = {arrival:{sounds:["missing.mp3"]}};',
+  );
+  await expect(ctx.build.generate()).rejects.toThrow(/arrival.*missing.mp3/);
+  expect(await Bun.file(file).text()).toBe(next);
+});
+
+test("a spatial build validates the delivered base and defers only the exact presentation part", async () => {
+  const plate = await Bun.file(
+    new URL("../../../backends/render-pixi/pixels/fixtures/vfx/fx/plate.glb", import.meta.url),
+  ).bytes();
+  const ctx = await newProject(
+    "spatial-base",
+    [{ use: "@takten/media/models" }],
+    { "base.glb": plate, "fine.glb": plate },
+    { subpackages: { detail: ["fine.glb"] } },
+    {
+      "src/main.ts":
+        SPATIAL_GAME +
+        `
+        import { Platform } from "@takten/platform";
+        import { headlessRender } from "@takten/render";
+        export const configure = options => Effect.gen(function* () {
+          const platform = yield* Platform;
+          return base(options).use(graphics3D({storage:"presentation"})).use(headlessRender({platform}));
+        });`,
+      "src/authoring.ts":
+        'import {ComponentRegistry} from "@takten/scene"; import {authoring as camera} from "@takten/camera/authoring"; import {authoring as graphics} from "@takten/graphics3d/authoring"; import {authoring as transform} from "@takten/transform/authoring"; export const registry = new ComponentRegistry({names:{layer:["main"]}}).use(transform,camera,graphics); export const preparationSets={display:{models:[{id:"fine",path:"fine.glb",passes:["color","pick"]}]}};',
+      "scenes/main.scene": JSON.stringify({
+        entities: {
+          plate: {
+            domain: "presentation",
+            Transform3D: {},
+            Model3D: { source: "fine.glb" },
+            VisibilityRange3D: { base: "base.glb", deviation: 0.1 },
+          },
+        },
+      }),
+    },
+  );
+  const generated = await ctx.build.generate();
+  const part = generated.data["scenes/main.scene"]!.presentation!.entities[0]!;
+  expect(part.components.Model3D?.source).toEqual({
+    asset: "model3d",
+    path: "fine.glb",
+    deferred: true,
+  });
+  expect(part.components.VisibilityRange3D?.base).toEqual({ asset: "model3d", path: "base.glb" });
+  expect(generated.modules?.get("presentation")).toContain('"fine.glb"');
+  const bundle = await bundleCode(
+    ctx.project.current,
+    "headless",
+    'export {prepareVariants} from "@project/presentation"; export {configure, inputs} from "../src/main";',
+    { externalEngine: true, modules: generated.modules },
+  );
+  const mod = await importCode<
+    GameModule & {
+      prepareVariants(
+        app: import("@takten/core").App,
+        name: "display",
+      ): import("@takten/assets").Preparation<unknown>;
+    }
+  >(bundle.entry);
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const app = yield* buildApp(createApp().use(assetsPlugin).use(headlessRender()));
+        const result = yield* Effect.flip(mod.prepareVariants(app, "display"));
+        expect(result).toMatchObject({ reason: "capability", subject: "fine" });
+        const unknown = yield* Effect.flip(mod.prepareVariants(app, "toString" as "display"));
+        expect(unknown).toMatchObject({
+          _tag: "PreparationFailure",
+          subject: "toString",
+          reason: "capability",
+        });
+        const requested: string[] = [];
+        let available = true;
+        const host = headlessForTests(
+          {
+            readFile: async (path) => {
+              requested.push(path);
+              if (!available) throw new Error("missing base");
+              return generated.models.assets.get(path)!.file.content.bytes();
+            },
+          },
+          yield* Effect.scope,
+        );
+        const start = () =>
+          createGameApp(mod, {
+            app: { maxEntities: 16, presentationEntities: 16 },
+            documents: generated.data,
+            names: { layer: ["main"] },
+            startScene: "scenes/main.scene",
+          }).pipe(
+            Effect.provideService(
+              Platform,
+              Object.assign(Object.create(host) as PlatformApi, { name: "web" }),
+            ),
+          );
+        const session = yield* start();
+        session.app.frame(0);
+        expect(requested).toEqual(["base.glb"]);
+        const files = session.app.get(Assets);
+        expect(files.status(files.declare("model3d", "fine.glb")).state).toBe("released");
+        available = false;
+        const log = spyOn(console, "error").mockImplementation(() => {});
+        try {
+          expect(String(yield* Effect.flip(start()))).toContain("required base base.glb");
+        } finally {
+          log.mockRestore();
+        }
+      }),
+    ),
+  );
+  await Bun.write(
+    ctx.project.current.entry,
+    SPATIAL_GAME +
+      `
+    import { pixiRender } from "@takten/render-pixi";
+    import { prepareVariants } from "@project/presentation";
+    export const configure = options => Effect.succeed(
+      base({...options,presentationEntities:16}).use(graphics3D({storage:"presentation"})).use(pixiRender({backend:"webgl2"}))
+    );
+    export const prepare = app => prepareVariants(app,"display");`,
+  );
+  for (const target of ["web", "wechat", "douyin"] as const) {
+    const result = await ctx.build.stage(target, join(temp, "spatial-base-" + target));
+    expect(result.problems).toEqual([]);
+    expect(result.modules.some((file) => file.endsWith("/three/visibility.ts"))).toBe(true);
+    const detail = result.files.filter((file) => file.asset === "fine.glb");
+    expect(detail.length).toBeGreaterThan(1);
+    if (target !== "web") {
+      for (const part of detail) expect(part.path).toStartWith("subpackages/detail/");
+    }
+  }
 });

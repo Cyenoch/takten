@@ -340,7 +340,7 @@ function sceneAssetsThere(
     `${path}, which is not in ${problemFile(project, project.assetsDir)}`;
   const problemOf = (
     file: string,
-    { asset: kind, path: name }: AssetValue,
+    { asset: kind, path: name, deferred }: AssetValue,
     embedded = false,
   ): string | undefined => {
     if (kind === "model3d") {
@@ -354,6 +354,7 @@ function sceneAssetsThere(
       const isFile = fileKinds.has(kind) || path.endsWith(".json");
       return isFile ? notThere(path) : undefined;
     }
+    if (deferred) return undefined;
     const own = embedded ? undefined : inSubpackages[file];
     if (own === undefined && !embedded && (file !== startScene || mode?.embedded)) return undefined;
     const there = subpackageOf(project, path);

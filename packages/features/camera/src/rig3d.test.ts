@@ -416,3 +416,57 @@ test("both clocks share the trauma budget and respect zero dolly and roll", () =
   expect(Math.abs(view(one).pose.m03)).toBeGreaterThan(0);
   expect(view(both).pose.m03).toBeCloseTo(view(one).pose.m03, 8);
 });
+
+test("range follows the published shot, including interrupted blends and held orthographic outputs", () => {
+  const { app, world, local, render, make, view } = setup();
+  const a = make(),
+    b = make(),
+    held = make();
+  world.set(held, Camera3D, { projection: "orthographic" });
+  world.add(held, RenderTarget2D, { texture: 7, everyFrames: 0 });
+  const range = {
+    far: 60,
+    horizonStart: 30,
+    horizonEnd: 50,
+    shadowFadeStart: 15,
+    shadowDistance: 25,
+    shadowStrength: 0.5,
+  };
+  local.show(a);
+  local.setRange3D(a, range);
+  local.setRange3D(b, { ...range, far: 120, horizonEnd: 90, shadowDistance: 55 });
+  local.setRange3D(held, range, { destination: 7 });
+  app.frame(0);
+  const original = view(held, 7);
+  const hash = world.stateHash();
+  for (const invalid of [
+    { far: NaN },
+    { far: 0.1 },
+    { horizonStart: 51 },
+    { shadowDistance: -1 },
+    { shadowStrength: 2 },
+  ])
+    expect(() => local.setRange3D(a, { ...range, ...invalid })).toThrow(/range/);
+  local.setRange3D(held, null, { destination: 7 });
+  app.frame(0);
+  expect(view(a).projection.far).toBe(60);
+  expect(world.stateHash()).toBe(hash);
+  const ray = screenRay3D(view(a), 10, 100)!;
+  expect(-ray.direction.z * ray.far).toBeCloseTo(60, 10);
+  local.show(b, { seconds: 0.2, clock: "real" });
+  app.frame(0);
+  app.frame(0.1);
+  expect(view(b).projection.far).toBeCloseTo(90);
+  expect(view(b).range).toMatchObject({ horizonEnd: 70, shadowDistance: 40 });
+  local.show(a, { seconds: 0.2 });
+  app.frame(0);
+  expect(view(a).projection.far).toBeCloseTo(90);
+  expect(view(a).range).toMatchObject({ horizonEnd: 70, shadowDistance: 40 });
+  render.resize(800, 400, 2);
+  app.frame(0);
+  expect(view(held, 7)).toBe(original);
+  world.set(held, RenderTarget2D, { width: 300 });
+  app.frame(0);
+  expect(view(held, 7).projection.far).toBe(1000);
+  expect(view(held, 7).range).toBeUndefined();
+});

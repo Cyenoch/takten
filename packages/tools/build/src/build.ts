@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, posix, resolve } from "node:path";
@@ -843,6 +843,7 @@ const createBuildService = (
       generated: ReadonlyMap<string, string> | undefined,
     ) => {
       const result = new Map(generated);
+      if (documents.presentationModule) result.set("presentation", documents.presentationModule);
       result.set("prefabs", documents.prefabTypes);
       result.set("documents", documentsModule(documentsInCode(project, documents.data), documents));
       return result;
@@ -1121,7 +1122,8 @@ const createBuildService = (
           isTable ||
           document !== null ||
           file.endsWith(".motion3d.json") ||
-          (inAssets && isAnimationAsset(file));
+          (inAssets &&
+            (isAnimationAsset(file) || existsSync(join(project.root, ".takten/presentation.ts"))));
         if (doc) {
           inputs.add("documents");
         }
@@ -1264,6 +1266,8 @@ const createBuildService = (
                 for (const file of inSubpackages) {
                   batchCompiled.set(sceneDataPath(file), JSON.stringify(documents.data[file]));
                 }
+                if (documents.presentationModule)
+                  batchModMap.set("presentation", documents.presentationModule);
                 batchModMap.set("prefabs", documents.prefabTypes);
                 batchModMap.set(
                   "documents",

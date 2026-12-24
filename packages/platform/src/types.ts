@@ -578,6 +578,8 @@ export interface PlatformApi {
   readonly httpSend: PlatformHttpSend;
   /** Dedicated local package acquired by loadWasm for this exact logical import, if assigned. */
   wasmSubpackage?(path: string): string | undefined;
+  /** Load the package owning a deferred visual or audio asset, if any. */
+  prepareAsset?(path: string): Effect.Effect<void, DownloadError>;
   /**
    * Instantiates a WASM module shipped with the game. Pass a path inside the game package, not a
    * remote URL or bytes: mini games can only instantiate from package files.

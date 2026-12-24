@@ -70,6 +70,18 @@ Use one drawable per entity with a `Transform3D`. Scale a unit `Primitive3D`, se
 
 On a billboard, `Surface3D.color` and `Surface3D.opacity` tint and fade the image selected by `Billboard3D.texture`. The billboard faces each camera and uses unlit alpha blending.
 
+## Streamed presentation parts
+
+Add `VisibilityRange3D` to a presentation drawable. Its `chunk` references a shared presentation part for coarse rejection. A zero reference keeps the occurrence independent. Distances are meters. Zero `far` and `shadowFar` disable the respective cutoffs. The renderer refits bounds using the full sampled transform and chooses instances separately per view.
+
+For a rigid model put the exact asset on `Model3D.source` and the required coarse asset on `VisibilityRange3D.base`. Supply a positive local `deviation` in meters. The build checks both directions against the delivered triangles by material slot. A view requests exact detail when the nearest distance falls below `minimumDistance` or the projected error exceeds `tolerance` physical pixels. Coarsening waits for `residence` successful refreshes and applies the fractional `hysteresis` margin. Frame diagnostics expose requested and displayed handles, temporary excess and fallback cause.
+
+An `Interior3D` is a transformed unit box centered at the origin. Its six references must cover the faces with opaque boxes for rejection. Set `zone` on enclosed drawables and bounded local lights. An `Opening3D` connects `from` to another zone or the exterior. Its center and size use the two remaining local axes in XYZ order, within [-0.5, 0.5]. Uncertain boundaries admit the zone. The opening describes visibility. The mesh supplies the actual hole.
+
+Supply centered heightfields with `graphics3D({ terrain: { ridge: field } })` and use `Terrain3D.source = "ridge"`. Tile cell ranges are half-open. Zero end indices extend to the outer boundary. Adjacent tiles use the same transform, boundary samples and normals even when their interior strides differ.
+
+A presentation camera can use `Sky3D` for its equirectangular background independently of `Environment3D` lighting. Yaw is in radians. WebGL2 built-in surfaces integrate `Fog3D` distance and height density in linear color. Density and falloff are inverse meters. WebGPU currently uses distance fog only. Low, medium and high quality retain up to 4, 8 and 16 point and spot lights per view, including particle lights. A low-tier directional shadow requires `lowShadow` and uses a single 1024-square map. Medium uses 1024 and high uses 2048.
+
 ## Spatial particles
 
 Bind a live particle program view once per play. String inputs select particle attributes. Coordinates and distances are in world units, angles in radians. A mesh without opacity or a custom material uses opaque instancing. Transparent draws are sorted separately for each view.

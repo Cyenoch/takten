@@ -18,20 +18,23 @@ function checkSelections(
   descriptor: ModelDescriptor3D,
   scenes: AssetContext["scenes"],
 ) {
-  for (const { file, entities } of Object.values(scenes ?? {})) {
-    for (const { id, components } of entities) {
+  for (const { file, entities, presentation } of Object.values(scenes ?? {})) {
+    for (const { id, components } of [...entities, ...(presentation?.entities ?? [])]) {
       const { Model3D: model, Surface3D: surface, ModelAnimation3D: animation } = components;
-      const source = model?.source;
       if (
-        !source ||
-        typeof source !== "object" ||
-        !("asset" in source) ||
-        source.asset !== "model3d" ||
-        source.path !== path
+        !model ||
+        ![model.source, components.VisibilityRange3D?.base].some(
+          (source) =>
+            source &&
+            typeof source === "object" &&
+            "asset" in source &&
+            source.asset === "model3d" &&
+            source.path === path,
+        )
       )
         continue;
       const location = `${file} entity "${id}"`;
-      const scene = model!.scene as string;
+      const scene = model.scene as string;
       validateModelSelection3D(location, descriptor, {
         scene,
         clip: animation?.clip as string | undefined,
@@ -69,6 +72,7 @@ export const modelsPlugin = definePlugin({
                 const voxel = path.endsWith(".voxel") ? voxelSource(path, bytes) : undefined;
                 const source = voxel ? new TextEncoder().encode(voxelKind.serialize(voxel)) : bytes;
                 const options = {
+                  descriptorVersion: 2,
                   path,
                   target,
                   readModelAnimation,

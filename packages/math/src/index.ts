@@ -1,4 +1,5 @@
 export * from "./detMath";
+export { heightfieldMesh, type Heightfield3D } from "./heightfield";
 export * from "./locomotion";
 export { createRng } from "./rng";
 export * as v2 from "./vec2";

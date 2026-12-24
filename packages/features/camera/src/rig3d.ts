@@ -355,8 +355,30 @@ function blendLens(a: Projection3D, b: Projection3D, t: number): Projection3D {
   return b;
 }
 
+function blendRange(source: View3D, target: View3D, t: number): View3D["range"] {
+  if (!source.range && !target.range) return undefined;
+  const endpoint = (view: View3D) =>
+    view.range ?? {
+      horizonStart: view.projection.far,
+      horizonEnd: view.projection.far,
+      shadowFadeStart: view.projection.far,
+      shadowDistance: view.projection.far,
+      shadowStrength: 1,
+    };
+  const a = endpoint(source);
+  const b = endpoint(target);
+  return {
+    horizonStart: v2.lerpScalar(a.horizonStart, b.horizonStart, t),
+    horizonEnd: v2.lerpScalar(a.horizonEnd, b.horizonEnd, t),
+    shadowFadeStart: v2.lerpScalar(a.shadowFadeStart, b.shadowFadeStart, t),
+    shadowDistance: v2.lerpScalar(a.shadowDistance, b.shadowDistance, t),
+    shadowStrength: v2.lerpScalar(a.shadowStrength, b.shadowStrength, t),
+  };
+}
+
 function interpolate(source: View3D, target: View3D, t: number): View3D {
-  if (t === 0) return { ...target, pose: source.pose, projection: source.projection };
+  if (t === 0)
+    return { ...target, pose: source.pose, projection: source.projection, range: source.range };
   if (t === 1) return target;
   const start = affine3D.decompose(source.pose);
   const end = affine3D.decompose(target.pose);
@@ -367,6 +389,7 @@ function interpolate(source: View3D, target: View3D, t: number): View3D {
   return view3D({
     ...target,
     pose,
+    range: blendRange(source, target, t),
     projection: blendLens(source.projection, target.projection, t),
   });
 }

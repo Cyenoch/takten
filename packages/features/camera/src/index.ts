@@ -39,6 +39,7 @@ import { visibilityFrame, VisibilityNotifier, VisibilityTracker } from "./visibi
 
 export { Camera2D, CameraShake, CameraTarget, CameraZone, FovMode } from "./components";
 export { CameraRig3D, cameraShot3D, type CameraShot3D } from "./rig3d";
+export type { SpatialRange } from "@takten/render";
 export { Camera3D, camera3D, spatialViewsForPreparation } from "./camera3d";
 export {
   LocalCamera,

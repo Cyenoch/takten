@@ -18,9 +18,11 @@ export interface EditorLiveTablesSource {
 /** Resolves asset references for scenes opened inside an editor app. */
 export function assetResolver({ game }: EditableProject, app: App): ResolveAsset {
   const custom = game.resolveAsset?.(app);
-  return (kind, path) => {
+  return (kind, path, deferred) => {
     if (kind === "string") return pinText(app.world, path);
-    return custom ? custom(kind, path) : resolveFileAsset(app.get(Assets), kind, path);
+    return custom
+      ? custom(kind, path, deferred)
+      : resolveFileAsset(app.get(Assets), kind, path, deferred);
   };
 }
 

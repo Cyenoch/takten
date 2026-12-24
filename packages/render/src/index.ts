@@ -24,6 +24,9 @@ export {
   RenderBase,
   trackRenderTimeline,
   type RenderApi,
+  type RenderVariant,
+  type RenderProof,
+  type VariantRequest,
   type SpatialPick,
   type SpatialRender,
   type RenderSize,
@@ -242,6 +245,7 @@ export {
   type View3D,
   type ViewRef,
   type Projection3D,
+  type SpatialRange,
 } from "./view";
 export {
   view3D,

@@ -17,6 +17,8 @@ export interface ModelDescriptor3D {
   readonly nodeNames: readonly string[];
   /** Unknown bounds must disable bounds-based rejection. */
   readonly bounds: null;
+  /** Peak decoded image bytes, one RGBA8 allocation per source. */
+  readonly imageBytes?: number;
 }
 
 export interface ModelSelection3D {
@@ -127,6 +129,9 @@ export function readModelDescriptor3D(path: string, value: unknown): ModelDescri
     clips,
     nodeNames,
     resources: readResources(path, root, gltf),
+    ...(root.has("imageBytes") && {
+      imageBytes: root.at("imageBytes").integer(0, Number.MAX_SAFE_INTEGER),
+    }),
     bounds: null,
   };
 }

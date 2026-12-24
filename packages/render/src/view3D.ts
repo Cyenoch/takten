@@ -4,7 +4,7 @@ import type { Projection3D, View3D } from "./view";
 
 export interface View3DInit extends Pick<
   View3D,
-  "viewport" | "clearColor" | "pose" | "projection"
+  "viewport" | "clearColor" | "pose" | "projection" | "range"
 > {
   readonly camera?: EntityId;
   readonly seat?: number;

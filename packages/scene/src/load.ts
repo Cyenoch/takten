@@ -30,7 +30,7 @@ import { isFileAsset } from "./sceneAssets";
  * `(kind, path) => kind === "sequence" ? assets.sequence(path) : assets.asset(kind, path)`.
  * Packages may add kinds of their own: `"string"` for `Text2D.text` is `pinText(world, path)`.
  */
-export type ResolveAsset = (kind: string, path: string) => number;
+export type ResolveAsset = (kind: string, path: string, deferred?: boolean) => number;
 
 export const SCENE_DATA_VERSION = 1;
 
@@ -73,6 +73,7 @@ export interface AssetValue {
   readonly path: string;
   /** Systems of the simulation read it. */
   readonly inSteps?: true;
+  readonly deferred?: true;
 }
 /** An entity field holds an index into `entities`, or null. */
 export type ScalarData = string | number | boolean | null | AssetValue | NamedValue;
@@ -265,7 +266,10 @@ export function resolveScalarFieldData(
     return value;
   }
   if (typeof value !== "object" || value === null) return value as ScalarLogicalValue;
-  if ("asset" in value) return options.resolveAsset(value.asset, value.path);
+  if ("asset" in value)
+    return value.deferred
+      ? options.resolveAsset(value.asset, value.path, true)
+      : options.resolveAsset(value.asset, value.path);
   const list = options.names?.[value.names];
   if (!list) {
     return fail(`${where} names a ${value.names}, but no names "${value.names}" were given`);
@@ -367,7 +371,8 @@ export function loadPresentation(
       {
         ...options,
         components,
-        resolveAsset(kind, path) {
+        resolveAsset(kind, path, deferred) {
+          if (deferred) return options.resolveAsset(kind, path, true);
           const handle = options.resolveAsset(kind, path);
           if (handle && isFileAsset(kind)) {
             handles.add(handle);
@@ -433,7 +438,8 @@ export function loadPrefab(data: SceneData, options: LoadOptions): CompiledPrefa
       ? options
       : {
           ...options,
-          resolveAsset(kind, path) {
+          resolveAsset(kind, path, deferred) {
+            if (deferred) return options.resolveAsset(kind, path, true);
             const handle = options.resolveAsset(kind, path);
             if (handle !== 0 && isFileAsset(kind)) {
               handles.add(handle);

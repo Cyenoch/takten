@@ -81,6 +81,12 @@ Both camera kinds use the same viewport fractions, `applySplitScreenLayout`, lay
 
 Canvas cameras draw in ascending order and then by entity slot. Active presentation views take priority over game views. The first canvas view is primary, with a full-canvas 2D fallback. Cameras with `RenderTarget2D` in either World draw to textures first, including when another camera is selected locally. For equal order and slot, the game target precedes the presentation target. Look up effects through `worldOfCamera(view, app.world)`.
 
+### Local 3D range
+
+Call `app.get(LocalCamera).setRange3D(camera, range, { seat, destination })` for game cameras or use `app.get(LocalCamera).presentation` for presentation cameras. The destination defaults to `"canvas"` and can be a named target handle. Pass `null` to restore the authored lens.
+
+All distances are forward depths in world units. Choose `far > near`, `0 <= horizonStart < horizonEnd <= far`, `0 <= shadowFadeStart < shadowDistance <= far` and `shadowStrength` in [0, 1]. A zero strength disables shadows. The tuple is validated before installation. A compatible blend starts from the last displayed sample. Read its effective far plane from `view.projection.far` and the other fields from `view.range`. Use `screenRay3D` for the corresponding off-axis ray distances.
+
 ## Visual-angle shake
 
 Set `local.visualShake` to author positional shake and the corner displacement caused by roll in visual degrees. Keep `CameraShake` on the camera and call `local.shake(trauma)` as before. Use `kickDegrees(dx, dy, camera?)` for directional impulses measured in visual degrees along the world axes.

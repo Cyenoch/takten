@@ -7,7 +7,13 @@ import { createAssets, type AssetRegistry, type AssetsApi } from "./registry";
 export class Assets extends Context.Service<Assets, AssetsApi>()("@takten/assets/Assets") {}
 
 /** Resolves an asset path or a registered texture sequence from authored data. */
-export function resolveFileAsset(assets: AssetsApi, kind: string, path: string): number {
+export function resolveFileAsset(
+  assets: AssetsApi,
+  kind: string,
+  path: string,
+  deferred = false,
+): number {
+  if (deferred) return assets.declare(kind, path);
   return kind === "sequence" ? assets.sequence(path) : assets.byPath(kind, path);
 }
 
@@ -99,6 +105,13 @@ export {
 } from "./model3d";
 export {
   AssetLoadError,
+  prepareScoped,
+  prepared,
+  PreparationFailure,
+  type AssetGroup,
+  type Prepared,
+  type Preparation,
+  type PreparationState,
   NO_ASSET,
   NoLoaderError,
   createAssets,

@@ -1,5 +1,16 @@
 import { MODEL_SELECTOR_BYTES } from "@takten/assets";
-import { bool, defineComponent, enumField, f32, f64, shortString, u32, u8 } from "@takten/ecs";
+import {
+  eid,
+  i32,
+  bool,
+  defineComponent,
+  enumField,
+  f32,
+  f64,
+  shortString,
+  u32,
+  u8,
+} from "@takten/ecs";
 
 const drawable = {
   /** Index in the project's render layers. */
@@ -60,7 +71,13 @@ export const Surface3D = defineComponent("Surface3D", {
 
 /** A light on one render layer. Directional and spot lights point along local −Z. */
 export const Light3D = defineComponent("Light3D", {
-  kind: enumField(["ambient", "directional", "point", "spot"]),
+  kind: enumField(["ambient", "directional", "point", "spot", "hemisphere"]),
+  groundColor: u32(0x444444),
+  priority: i32(0),
+  shadowBias: f32(0),
+  shadowNormalBias: f32(0),
+  /** Allow a single 1024-square shadow map on low quality. */
+  lowShadow: bool(false),
   layer: u8(0),
   color: u32(0xffffff),
   intensity: f32(1),
@@ -104,4 +121,80 @@ export const ModelAnimation3D = defineComponent("ModelAnimation3D", {
   playing2: bool(true),
   /** Second clip's share in the blend, from zero to one. */
   weight: f64(0),
+});
+
+/** Presentation-only membership and detail policy. Distances and local deviation are in meters. */
+export const VisibilityRange3D = defineComponent("VisibilityRange3D", {
+  /** Group placements by a common presentation part. Null groups only this occurrence. */
+  chunk: eid(),
+  /** Interior volume containing the whole drawable. Straddlers stay visible. */
+  zone: eid(),
+  near: f32(0),
+  /** Zero disables the distance cutoff. */
+  far: f32(0),
+  /** Always-resident rigid alternative to Model3D.source. */
+  base: u32(0),
+  minimumDistance: f32(0),
+  deviation: f32(0),
+  /** Maximum screen-space error in physical pixels. */
+  tolerance: f32(1),
+  hysteresis: f32(0.1),
+  /** Successful refreshes before lowering detail. */
+  residence: u32(0),
+  /** Independent shadow reach. Zero disables the cutoff. */
+  shadowFar: f32(0),
+});
+
+/** Interior of a transformed unit box. Only proven opaque walls can conceal it. */
+export const Interior3D = defineComponent("Interior3D", {
+  /** Six boundary parts in local axis order. */
+  left: eid(),
+  right: eid(),
+  bottom: eid(),
+  top: eid(),
+  back: eid(),
+  front: eid(),
+});
+
+/** A rectangular opening on a unit interior face. A null destination leads outside. */
+export const Opening3D = defineComponent("Opening3D", {
+  from: eid(),
+  to: eid(),
+  face: enumField(["left", "right", "bottom", "top", "back", "front"]),
+  /** Coordinates on the two remaining axes in XYZ order, relative to the zone center. */
+  u: f32(0),
+  v: f32(0),
+  width: f32(1),
+  height: f32(1),
+});
+
+/** A tile of a named centered heightfield. The upper cell bounds are exclusive. */
+export const Terrain3D = defineComponent("Terrain3D", {
+  source: shortString(MODEL_SELECTOR_BYTES),
+  x: u32(0),
+  z: u32(0),
+  /** Zero extends to the final column. */
+  endX: u32(0),
+  /** Zero extends to the final row. */
+  endZ: u32(0),
+  /** Interior sampling stride in cells. Edges always retain every sample. */
+  stride: u32(1),
+  ...drawable,
+});
+
+/** Camera atmosphere. Density and height falloff are inverse meters. */
+export const Fog3D = defineComponent("Fog3D", {
+  mode: enumField(["distance", "height", "combined"]),
+  color: u32(0xffffff),
+  density: f32(0),
+  start: f32(0),
+  baseY: f32(0),
+  falloff: f32(0),
+});
+
+/** Camera background independent of Environment3D.image lighting. */
+export const Sky3D = defineComponent("Sky3D", {
+  image: u32(0),
+  yaw: f32(0),
+  intensity: f32(1),
 });

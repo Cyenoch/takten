@@ -2,7 +2,7 @@ import type { App } from "@takten/core";
 import type { EntityId, World } from "@takten/ecs";
 import type { Vec2, Vec3 } from "@takten/math";
 import type { DisplayClass, PlatformApi } from "@takten/platform";
-import type { View2D, View3D, ViewRef } from "@takten/render";
+import type { SpatialRange, View2D, View3D, ViewRef } from "@takten/render";
 
 import { SpatialCameras } from "./components";
 import { LocalCamera } from "./layer";
@@ -101,6 +101,12 @@ export interface LocalCameraApi {
   /** Override an authored subject, e.g. bind a presentation camera to a simulation body. */
   bind3D(camera: EntityId, subject: Subject3D | null): void;
   orbit(camera: EntityId, input: OrbitInput): void;
+  /** Select a presentation range for this seat and output. Null restores the authored lens. */
+  setRange3D(
+    camera: EntityId,
+    range: SpatialRange | null,
+    address?: Pick<OrbitInput, "seat" | "destination">,
+  ): void;
   /** Route pointer input to a single zero-based local player, or null for every player. */
   setSeat(camera: EntityId, seat: number | null): void;
   /** The sole camera selected with `show()`, or null when showing all or multiple cameras. */
@@ -185,6 +191,7 @@ export interface CameraLocalState {
   shakeRevision: number;
   queued?: PendingShake3D;
   staged?: PendingShake3D;
+  range?: { destination: number | "canvas"; value: SpatialRange };
   target: EntityId | null;
   motion: CameraMotionOptions | undefined;
   insets: Insets | undefined;
@@ -319,6 +326,20 @@ export class LocalChoice implements LocalCameraApi {
       this.world.getResource(SpatialCameras).orbit(this.app, camera, state, input);
   }
 
+  setRange3D(
+    camera: EntityId,
+    range: SpatialRange | null,
+    address: Pick<OrbitInput, "seat" | "destination"> = {},
+  ): void {
+    const state = this.stateFor(camera);
+    if (address.seat !== undefined && state.seat !== undefined && address.seat !== state.seat)
+      return;
+    if (this.world.hasResource(SpatialCameras))
+      this.world
+        .getResource(SpatialCameras)
+        .setRange(camera, state, range, address.destination ?? "canvas");
+  }
+
   setSeat(camera: EntityId, seat: number | null): void {
     if (seat !== null && (!Number.isInteger(seat) || seat < 0)) {
       throw new Error(`[camera] entity ${camera}: seat must be a nonnegative integer or null`);
@@ -327,6 +348,7 @@ export class LocalChoice implements LocalCameraApi {
     if (state.seat !== (seat ?? undefined)) {
       state.orbit = undefined;
       resetShake(state);
+      state.range = undefined;
     }
     state.seat = seat ?? undefined;
   }

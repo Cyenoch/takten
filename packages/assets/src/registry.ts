@@ -7,11 +7,12 @@ import {
   Deferred,
   Effect,
   Exit,
+  Fiber,
   FiberMap,
   FiberSet,
   Option,
   Schema,
-  type Scope,
+  Scope,
 } from "effect";
 
 import { parseTexturePath, type RegionPath } from "./texturePath";
@@ -192,6 +193,70 @@ export interface LoaderBinding<T> {
   release(): void;
 }
 
+export interface AssetGroup {
+  readonly id: string;
+  readonly revision: string;
+  readonly roots: readonly { readonly asset: string; readonly path: string }[];
+}
+
+export class PreparationFailure extends Schema.TaggedError<PreparationFailure>()(
+  "PreparationFailure",
+  {
+    subject: Schema.String,
+    reason: Schema.Literals(["capacity", "blocked", "capability", "invalidated", "execution"]),
+    detail: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message() {
+    return this.subject + ": " + this.detail;
+  }
+}
+
+export type PreparationState<A> =
+  | { readonly kind: "ready"; readonly evidence: A }
+  | { readonly kind: "invalidated"; readonly reason: string };
+export interface Prepared<A> {
+  inspect(): PreparationState<A>;
+}
+export type Preparation<A> = Effect.Effect<
+  Prepared<A>,
+  AssetLoadError | NoLoaderError | PreparationFailure,
+  Scope.Scope
+>;
+
+/** Close a partially acquired set immediately on failure or interruption. */
+export function prepareScoped<A>(subject: string, acquire: Preparation<A>): Preparation<A> {
+  return Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const scope = yield* Scope.fork(yield* Effect.scope);
+      const task = yield* restore(acquire).pipe(Scope.provide(scope), Effect.forkIn(scope));
+      return yield* restore(Fiber.join(task)).pipe(
+        Effect.flatMap((lease) => {
+          const state = lease.inspect();
+          return state.kind === "ready"
+            ? Effect.succeed(lease)
+            : Effect.fail(
+                new PreparationFailure({ subject, reason: "invalidated", detail: state.reason }),
+              );
+        }),
+        Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
+      );
+    }),
+  );
+}
+
+/** Invalidation is terminal even if a later generation has identical inputs. */
+export function prepared<A>(evidence: A, invalidated: () => string | undefined): Prepared<A> {
+  let reason: string | undefined;
+  return {
+    inspect() {
+      reason ??= invalidated();
+      return reason === undefined ? { kind: "ready", evidence } : { kind: "invalidated", reason };
+    },
+  };
+}
+
 /**
  * Handles depend only on the kind and the name, never on the order of registration or on load timing,
  * so they are safe in components, state hashes and snapshots.
@@ -203,7 +268,11 @@ export interface AssetsApi {
   /** Handle of any other kind of file, e.g. `asset("sound", "jump.mp3")`. */
   asset<K extends string>(kind: K, path: AssetPath<K>): number;
   /** Handle of a path that comes from data (a document, markup, another file), so no type can check it. */
-  byPath(kind: string, path: string): number;
+  byPath(kind: string, path: string, deferred?: boolean): number;
+  /** Reserve a stable handle without starting I/O. */
+  declare(kind: string, path: string): number;
+  /** Hold one source generation, including transitive files, for the caller's scope. */
+  prefetch(group: AssetGroup): Preparation<readonly number[]>;
   /** Names a list of texture paths, e.g. the frames of a walk cycle. Redefining it differently throws. */
   defineSequence(name: string, texturePaths: readonly AssetPath<"texture">[]): number;
   /** Whether a sequence with that name has been defined. */
@@ -219,7 +288,7 @@ export interface AssetsApi {
    * Keeps these assets and their current dependencies resident, including across replacements.
    * Restarts released files. Call the returned function to release this hold, e.g. on scene exit.
    */
-  retain(handles: Iterable<number>): () => void;
+  retain(handles: Iterable<number>, speculative?: boolean): () => void;
   /**
    * Frees these assets and what they need, e.g. of a scene that was left, after a whole frame in which nothing used them;
    * those that were used in it stay. So does `keep`, e.g. the next scene, with what it needs, used or not. If some of
@@ -300,6 +369,8 @@ interface AssetEntry {
   value: unknown;
   /** Counts loads. Only the latest one counts. */
   load: number;
+  revision: number;
+  speculative: boolean;
   replacement: AssetReplacement | undefined;
   failure: LoadFailure | undefined;
   /** Handles it asked for while it loaded. */
@@ -383,6 +454,13 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
     /** Those with a `failure`. */
     const failing = new Set<AssetEntry>();
     const holds = new Set<readonly number[]>();
+    // Ordinary holds follow reloads. A prepared reader pins the exact installed value.
+    const pins = new Map<AssetEntry, Map<number, { readers: number; retire?: () => void }>>();
+    const retire = (entry: AssetEntry, unload: () => void) => {
+      const pin = pins.get(entry)?.get(entry.revision - 1);
+      if (pin) pin.retire = unload;
+      else unload();
+    };
     let signals: RetrySignals | undefined;
     let leaving: Leaving[] = [];
     /** For the start of the next frame: in between, the last one may be drawn again with the old values. */
@@ -562,6 +640,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
             members.some(
               (e) =>
                 retained.has(e) ||
+                pins.get(e)?.has(e.revision) ||
                 !isUnused(e) ||
                 (e.status === LOADED && inUse.call(loader, e.value)),
             )
@@ -587,6 +666,8 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         wakePause: undefined,
         value: undefined,
         load: 0,
+        revision: 0,
+        speculative: false,
         replacement: undefined,
         failure: undefined,
         needs: new Set(),
@@ -600,6 +681,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
 
     /** A value and what it needs always come together. */
     const install = (entry: AssetEntry, value: unknown, needs: ReadonlySet<number>) => {
+      entry.revision++;
       entry.value = value;
       entry.needs = needs;
       entry.loadingNeeds = undefined;
@@ -608,23 +690,28 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
       failing.delete(entry);
     };
 
-    const byPath = (kind: string, path: string): number => {
+    const declare = (kind: string, path: string): number => {
       if (kind === "texture") parseTexturePath(path);
       const handle = claim(assetKey(kind, path));
+      if (!entries.has(handle)) addEntry(handle, kind, path).status = RELEASED;
+      return handle;
+    };
+    const byPath = (kind: string, path: string, deferred = false): number => {
+      const handle = declare(kind, path);
+      if (deferred) return handle;
       asking?.add(handle);
-      const known = entries.get(handle);
-      if (known) {
-        use(known);
-      } else {
-        const entry = addEntry(handle, kind, path);
-        starters.get(kind)?.start(entry);
-      }
+      const entry = entries.get(handle)!;
+      entry.speculative = false;
+      use(entry);
       return handle;
     };
 
     const texture = (path: string): number => byPath("texture", path);
 
-    const whenLoaded = Effect.fn("Assets.whenLoaded")(function* (handles?: Iterable<number>) {
+    const waitLoaded = Effect.fn("Assets.whenLoaded")(function* (
+      handles: Iterable<number> | undefined,
+      speculative: boolean,
+    ) {
       const wanted = handles && [...handles];
       // Each failed or already-released asset is started once at the beginning of this wait;
       // if an asset is explicitly released mid-flight while waiting, do not restart it.
@@ -650,6 +737,8 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         }
         firstPass = false;
         const pending = all.filter((e) => e.status.state === "pending");
+        // An ordinary waiter adopts the transfer even if a speculative reader started it.
+        if (!speculative) for (const entry of pending) entry.speculative = false;
         if (pending.length === 0) break;
         const orphans = pending.filter((e) => !e.settled && !starters.has(e.kind));
         if (orphans.length > 0) {
@@ -672,7 +761,78 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
       }
     });
 
+    const hold = (handles: Iterable<number>, speculative = false) => {
+      const roots = [...handles];
+      const dependencies = closure(roots, true);
+      holds.add(roots);
+      for (const entry of dependencies) {
+        if (entry.status === RELEASED || !speculative) entry.speculative = speculative;
+        use(entry);
+      }
+      return () => {
+        if (!holds.delete(roots)) return;
+        const owned = closure(roots, true);
+        if ([...owned].some((e) => e.speculative && e.status === PENDING)) {
+          const retained = closure([...holds].flat(), true);
+          for (const entry of owned)
+            if (entry.speculative && entry.status === PENDING && !retained.has(entry))
+              releaseEntry(entry);
+        }
+        leaving.push({ handles: roots, keep: [], since: frame });
+      };
+    };
     return {
+      declare,
+      prefetch(group) {
+        return prepareScoped(
+          group.id,
+          Effect.gen(function* () {
+            const handles = group.roots.map(({ asset, path }) => declare(asset, path));
+            const scope = yield* Effect.scope;
+            yield* Effect.acquireRelease(
+              Effect.sync(() => hold(handles, true)),
+              (release) => Effect.sync(release),
+            );
+            const requested = handles.map((handle) => {
+              const entry = entries.get(handle)!;
+              return entry.revision + Number(entry.status !== LOADED);
+            });
+            yield* waitLoaded(handles, true);
+            const versions = yield* Effect.acquireRelease(
+              Effect.sync(() =>
+                [...closure(handles)].map((entry) => {
+                  const revision = entry.revision;
+                  let byVersion = pins.get(entry);
+                  if (!byVersion) pins.set(entry, (byVersion = new Map()));
+                  const pin = byVersion.get(revision) ?? { readers: 0 };
+                  pin.readers++;
+                  byVersion.set(revision, pin);
+                  return { entry, revision, pin };
+                }),
+              ),
+              (versions) =>
+                Effect.sync(() => {
+                  for (const { entry, revision, pin } of versions) {
+                    if (--pin.readers) continue;
+                    const byVersion = pins.get(entry)!;
+                    byVersion.delete(revision);
+                    if (!byVersion.size) pins.delete(entry);
+                    pin.retire?.();
+                  }
+                }),
+            );
+            return prepared(handles, () => {
+              if (closed || scope.state._tag === "Closed") return group.id + ": scope closed";
+              if (handles.some((h, i) => entries.get(h)?.revision !== requested[i]))
+                return group.id + ": source replaced";
+              for (const { entry, revision } of versions)
+                if (entry.status !== LOADED || entry.revision !== revision)
+                  return entry.path + ": residency changed";
+              return undefined;
+            });
+          }),
+        );
+      },
       asset: byPath,
       texture,
       byPath,
@@ -707,14 +867,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         if (!entry) throw new Error(`[assets] handle ${handle} is not a loadable asset`);
         return entry.status;
       },
-      retain(handles) {
-        const roots = [...handles];
-        closure(roots, true).forEach(use);
-        holds.add(roots);
-        return () => {
-          if (holds.delete(roots)) leaving.push({ handles: roots, keep: [], since: frame });
-        };
-      },
+      retain: hold,
       release(handles, keep = []) {
         const call = { handles: [...handles], keep: [...keep], since: frame };
         // An unknown handle throws here and not in a later frame.
@@ -763,8 +916,8 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
             continue;
           }
           install(entry, value, needs);
-          if (status === LOADED) loader.unload(old);
-          else {
+          if (status === LOADED) retire(entry, () => loader.unload(old));
+          if (status !== LOADED) {
             touch(entry);
             settle(entry);
           }
@@ -812,7 +965,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         }
         return true;
       },
-      whenLoaded,
+      whenLoaded: (handles) => waitLoaded(handles, false),
       retainedBytes() {
         let total = 0;
         const seenShared = new Set<unknown>();
@@ -983,9 +1136,9 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
             const { status, value: old } = entry;
             abandon(entry);
             install(entry, value, needs);
+            if (status === LOADED) retire(entry, () => loader.unload(old as T));
             touch(entry);
             settle(entry);
-            if (status === LOADED) loader.unload(old as T);
             return handle;
           },
           release() {
@@ -998,9 +1151,13 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
             swaps = swaps.filter(({ entry }) => entry.kind !== kind);
             for (const entry of entries.values()) {
               if (entry.kind !== kind) continue;
+              for (const pin of pins.get(entry)?.values() ?? []) {
+                pin.retire?.();
+                pin.retire = undefined;
+              }
               const { value, status } = entry;
               abandon(entry);
-              entry.status = PENDING;
+              entry.status = status === RELEASED ? RELEASED : PENDING;
               entry.needs = new Set();
               entry.value = undefined;
               entry.failure = undefined;
@@ -1016,7 +1173,8 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
           replace,
           release: binding.release,
         });
-        for (const entry of entries.values()) if (entry.kind === kind) start(entry);
+        for (const entry of entries.values())
+          if (entry.kind === kind && entry.status === PENDING) start(entry);
         return binding;
       },
     };

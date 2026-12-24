@@ -1,7 +1,7 @@
 import type { App } from "@takten/core";
 import type { Vec2, Vec3 } from "@takten/math";
 import type { EntityId } from "@takten/ecs";
-import type { AssetsApi } from "@takten/assets";
+import type { Preparation, AssetsApi } from "@takten/assets";
 import { logger, once } from "@takten/log";
 
 import { OPEN_LOWPASS, response } from "./acoustics";
@@ -11,6 +11,7 @@ import { BusGains, type DuckOptions, type SnapshotBus } from "./busGains";
 import { DEFAULT_MAX_DISTANCE, DEFAULT_MIN_DISTANCE, type Obstruction } from "./components";
 import type {
   VoiceAcoustics,
+  SoundProof,
   AudioDevice,
   AudioOutput,
   SoundLevels,
@@ -87,6 +88,7 @@ export interface PositionedPlayOptions extends Omit<PlayOptions, "pan"> {
  * rollback would repeat the sound.
  */
 export interface AudioMixerApi {
+  prepareSounds(handles: readonly number[]): Preparation<readonly SoundProof[]>;
   readonly output: AudioOutput;
   readonly lastObstruction: Measurement | undefined;
   /** Read-only snapshots of following emitters in both Worlds. */
@@ -263,6 +265,10 @@ export class Mixer implements AudioMixerApi {
   readonly obstructions: Obstructions;
   readonly sources: Sources;
   lastObstruction: Measurement | undefined;
+  prepareSounds(handles: readonly number[]): Preparation<readonly SoundProof[]> {
+    return this.preparePool([...new Set(handles.flatMap((handle) => this.sounds.members(handle)))]);
+  }
+
   get output() {
     return this.device.output;
   }
@@ -320,6 +326,7 @@ export class Mixer implements AudioMixerApi {
     assets: AssetsApi,
     { names, parents, effects }: BusLayout,
     sounds: SoundTable,
+    private readonly preparePool: NonNullable<AudioDevice["prepareSounds"]>,
     levels: SoundLevels,
     private readonly voiceLimit: number,
     private readonly app: App,

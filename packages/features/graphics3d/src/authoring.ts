@@ -3,6 +3,12 @@ import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
 import { Transform3D } from "@takten/transform";
 
 import {
+  Terrain3D,
+  VisibilityRange3D,
+  Interior3D,
+  Opening3D,
+  Fog3D,
+  Sky3D,
   Billboard3D,
   Environment3D,
   Light3D,
@@ -29,6 +35,7 @@ const shapes = {
   cylinder: { "zh-CN": "圆柱体" },
 };
 const lights = {
+  hemisphere: { "zh-CN": "半球光" },
   ambient: { "zh-CN": "环境光" },
   directional: { "zh-CN": "平行光" },
   point: { "zh-CN": "点光源" },
@@ -47,11 +54,88 @@ const intensity = { min: 0, title: { "zh-CN": "强度" } };
 
 export const authoring = defineBuiltinAuthoring({
   internal: ["ModelClock3D"],
+  validateResolved(entities, _registry, report) {
+    const visual = (id: string) => {
+      const entity = entities.get(id);
+      return entity?.presentation ?? entity?.components;
+    };
+    for (const [id, entity] of entities) {
+      const components = entity.presentation ?? entity.components;
+      const range = components.VisibilityRange3D;
+      if (range) {
+        if (range.far && Number(range.far) <= Number(range.near ?? 0))
+          report(id, "VisibilityRange3D", "far", "far must exceed near or be zero");
+        if (range.zone && !visual(String(range.zone))?.Interior3D)
+          report(id, "VisibilityRange3D", "zone", "expected an Interior3D part");
+        if (range.base && (!components.Model3D?.source || components.ModelAnimation3D))
+          report(id, "VisibilityRange3D", "base", "a base needs a rigid Model3D source");
+        if (range.base && !(Number(range.deviation) > 0))
+          report(id, "VisibilityRange3D", "deviation", "a base needs a positive deviation bound");
+      }
+      const opening = components.Opening3D;
+      if (!opening) continue;
+      for (const end of ["from", "to"]) {
+        const ref = opening[end];
+        if (end === "to" && !ref) continue;
+        if (!ref || !visual(String(ref))?.Interior3D || (end === "to" && ref === opening.from))
+          report(id, "Opening3D", end, "expected distinct Interior3D endpoints");
+      }
+      for (const [axis, size] of [
+        ["u", "width"],
+        ["v", "height"],
+      ] as const) {
+        if (Math.abs(Number(opening[axis] ?? 0)) + Number(opening[size] ?? 1) / 2 > 0.5)
+          report(id, "Opening3D", size, "opening exceeds the boundary face");
+      }
+    }
+  },
   groups: {
     graphics3d: { en: "3D", "zh-CN": "三维" },
     secondClip: { en: "Second clip", "zh-CN": "第二片段" },
   },
   components: [
+    [
+      VisibilityRange3D,
+      {
+        domain: "presentation",
+        fields: {
+          near: length,
+          far: length,
+          shadowFar: length,
+          base: { asset: "model3d", inSteps: false },
+          minimumDistance: length,
+          deviation: length,
+          tolerance: { min: 1e-9, unit: "px" },
+          hysteresis: { min: 0, max: 0.99999994 },
+        },
+      },
+    ],
+    [Terrain3D, { domain: "presentation", fields: { ...drawable, stride: { min: 1 } } }],
+    [Interior3D, { domain: "presentation" }],
+    [
+      Opening3D,
+      {
+        domain: "presentation",
+        fields: { width: { min: 1e-9, max: 1 }, height: { min: 1e-9, max: 1 } },
+      },
+    ],
+    [
+      Fog3D,
+      {
+        domain: "presentation",
+        fields: {
+          color: { color: true },
+          density: { min: 0 },
+          start: length,
+          baseY: { unit: "m" },
+          falloff: { min: 0 },
+        },
+      },
+    ],
+    [
+      Sky3D,
+      { domain: "presentation", fields: { image: texture, yaw: { angle: true }, intensity } },
+    ],
     [
       Primitive3D,
       {
@@ -132,9 +216,13 @@ export const authoring = defineBuiltinAuthoring({
     [
       Light3D,
       {
+        version: 2,
+        migrations: { 1: (fields) => fields },
         title: { "zh-CN": "三维光源" },
         fields: {
           kind: { title: { "zh-CN": "光源类型" }, enumTitles: lights },
+          groundColor: { color: true, onlyFor: { field: "kind", values: ["hemisphere"] } },
+          shadowNormalBias: shadowVolume,
           layer,
           color: { color: true },
           intensity,

@@ -1,3 +1,4 @@
+import type { Preparation } from "@takten/assets";
 import type { AudioFeature, BusEffect } from "./busEffects";
 import type { BusId } from "./buses";
 
@@ -125,7 +126,15 @@ export interface AudioDeviceHost {
  * What a backend implements. Buses, spatial math and event handling are shared and live in the mixer.
  * A device also registers the loader for assets of kind "sound" and releases it in `dispose`.
  */
+export interface SoundProof {
+  readonly kind: "sound";
+  readonly handle: number;
+  readonly revision: string;
+  readonly output: Exclude<AudioOutput["path"], "silent">;
+  readonly outputGeneration: number;
+}
 export interface AudioDevice {
+  prepareSounds?(handles: readonly number[]): Preparation<readonly SoundProof[]>;
   readonly output: AudioOutput;
   /** Host visibility or audio interruption can pause playback while App frames continue. */
   readonly hostSuspended?: boolean;

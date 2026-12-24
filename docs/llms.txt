@@ -85,11 +85,17 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 
 - [Billboard3D](components/Billboard3D.md): A textured quad facing each camera, sized in world units.
 - [Environment3D](components/Environment3D.md): Attach to a Camera3D to select image-based lighting and output for that view.
+- [Fog3D](components/Fog3D.md): Camera atmosphere.
+- [Interior3D](components/Interior3D.md): Interior of a transformed unit box.
 - [Light3D](components/Light3D.md): A light on one render layer.
 - [Model3D](components/Model3D.md): One instance of a model scene at the entity's Transform3D.
 - [ModelAnimation3D](components/ModelAnimation3D.md): Absolute playback controls for a Model3D.
+- [Opening3D](components/Opening3D.md): A rectangular opening on a unit interior face.
 - [Primitive3D](components/Primitive3D.md): A unit solid or XY plane at the entity's Transform3D.
+- [Sky3D](components/Sky3D.md): Camera background independent of Environment3D.image lighting.
 - [Surface3D](components/Surface3D.md): Material for a primitive or a local replacement for one material slot on a model.
+- [Terrain3D](components/Terrain3D.md): A tile of a named centered heightfield.
+- [VisibilityRange3D](components/VisibilityRange3D.md): Presentation-only membership and detail policy.
 
 ## Components of @takten/light2d
 
