@@ -2,7 +2,7 @@
 
 Survive a shrinking snowfield against 31 bots. Fresh tracks fade over 12 seconds. Watch the edges of your field of view, listen for gunfire and use the map to plan the next crossing.
 
-Run `bun packages/tools/cli/src/main.ts dev examples/frostline` from the repository root. Web play uses a centered 16:9 frame in landscape.
+Run `bun packages/tools/cli/src/main.ts dev examples/frostline --no-server` from the repository root. Web play uses a centered 16:9 frame in landscape.
 
 | Action                                   | Keyboard and mouse                  |
 | ---------------------------------------- | ----------------------------------- |
@@ -23,3 +23,9 @@ Run `bun test examples/frostline/src` for gameplay checks. [The effects scenario
 Build from the repository root with `bun run takten build examples/frostline --target server`. Run `bun examples/frostline/dist/server/server.js --verify` to enter the relay layout with seed 42, start through the room manager and print the third step's navigation, collision and gameplay projection. For a standalone executable, add `--aot` to the build and run the script named by `server.json` with `--verify`.
 
 The development host supplies `TICKET_SECRET` and receives the loopback URL over IPC. A standalone host reads `TICKET_SECRET`, `HOST` and `PORT` from its environment. The server prepares one waiting room with 32 authored slots and starts it when its first player connects. Ticket issuance belongs to the hosting application.
+
+## Predicted spatial profile
+
+[The online declaration](src/online.ts) binds the relay collision input and solver identity to [the shared layout](src/prediction.ts). The headless entry exports `openRoom(seed, options)` for an authenticated room transport. It exercises movement, visibility and action resolution. The interactive gameplay entry uses the offline rules.
+
+[Independent packet fixtures](src/prediction.test.ts) check the 55-byte input and the 189-byte reply in both directions. A command costs 12 bytes and a private checkpoint costs 112. At 60 sends per second a three-record input batch costs 5,340 application bytes per second. A snapshot starts at 163 bytes and an ordinary pose change adds 26. Run `bun packages/tools/cli/src/main.ts check examples/frostline --json` to compare all three client targets with the host.

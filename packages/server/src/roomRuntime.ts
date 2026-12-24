@@ -1,5 +1,6 @@
 import { buildApp, startLoop, type App, type AppBuildError, type AppBuilder } from "@takten/core";
 import {
+  configuredPrediction,
   hostGame,
   hostWorld,
   NetSessionError,
@@ -595,6 +596,7 @@ export type BootRoomHostOptions<P extends RoomRuntimePlatform, T extends ServerR
   readonly platformLayer: Layer.Layer<Platform>;
   readonly createTransport: () => T;
   readonly canStart: () => boolean;
+  readonly networkClock?: { now(): number };
   readonly closeReason?: string;
 } & (
   | {
@@ -669,9 +671,8 @@ export const bootRoomHost = <
       maxPlayers: options.maxPlayers,
       platform,
     };
-    const preparation = options.prepareApp
-      ? options.prepareApp(context)
-      : buildApp(options.buildApp(context));
+    const builder = options.prepareApp ? undefined : options.buildApp(context);
+    const preparation = options.prepareApp ? options.prepareApp(context) : buildApp(builder!);
     const app = yield* preparation.pipe(Effect.provide(platformCtx));
     if (
       options.prepareApp &&
@@ -711,7 +712,10 @@ export const bootRoomHost = <
                       return hostWorld(app, {
                         ...options.worldOptions,
                         transport,
-                        clock: platform.clock,
+                        clock:
+                          builder && configuredPrediction(builder)
+                            ? (options.networkClock ?? platform.clock)
+                            : platform.clock,
                         // HostWorld reserves seat 0 for the dedicated headless host, so N remote players require N + 1 slots (1..N).
                         maxPlayers: options.maxPlayers + 1,
                         maxSpectators: options.maxSpectators,

@@ -100,7 +100,10 @@ export function badConnection(
       if (isCut) heldBytes += copy.length;
       passInOrder(deliver, copy.length);
     },
-    waitingBytes: (peer) => transport.waitingBytes(peer) + heldBytes,
+    waitingBytes(peer) {
+      const sent = transport.waitingBytes(peer);
+      return sent === undefined ? undefined : sent + heldBytes;
+    },
     disconnect: (peer, reason) => passInOrder(() => transport.disconnect(peer, reason)),
     onEvent(listener) {
       listeners.add(listener);

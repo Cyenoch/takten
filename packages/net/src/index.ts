@@ -1,3 +1,32 @@
+export type { AuthorityInputs, ResolvedInput } from "./authorityInput";
+export {
+  definePredictedWorld,
+  type PredictionSpec,
+  type PredictedWorld,
+  type PredictionProfile,
+  type PredictionModel,
+  type PredictionStats,
+  type HostProjection,
+  type ClientPrediction,
+  type ActionIdentity,
+  type EventIdentity,
+  type SeatInput,
+  type InputFrame,
+  type SelfFrame,
+  type MotionSample3D,
+  type MotionField,
+  type MotionVector,
+  type MotionBits,
+  type RemoteMotion3D,
+} from "./prediction";
+export {
+  fixedLayout,
+  type FixedLayout,
+  type DecodeResult,
+  type LayoutField,
+  type LayoutValue,
+  type FieldRules,
+} from "./schemaCodec";
 export { actionsInput } from "./actionsInput";
 export {
   createHitHistory,
@@ -38,6 +67,7 @@ export {
   CONNECTION_TOO_SLOW,
   HOST,
   type PeerId,
+  type SendResult,
   type Transport,
   type TransportEvent,
 } from "./transport";
@@ -55,6 +85,7 @@ export {
   type WorldOptions,
 } from "./replication";
 export {
+  configuredPrediction,
   defineNetMessage,
   Networked,
   replicate,

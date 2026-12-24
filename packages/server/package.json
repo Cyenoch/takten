@@ -85,6 +85,7 @@
     "effect": "4.2.0"
   },
   "devDependencies": {
+    "@takten/ecs": "workspace:*",
     "drizzle-orm": "1.0.0-rc.6"
   },
   "peerDependencies": {

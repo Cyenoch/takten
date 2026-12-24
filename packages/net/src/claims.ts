@@ -624,7 +624,12 @@ export interface ClientClaimsOptions<R> {
 
 const attachedChannels = new WeakMap<object, Set<unknown>>();
 
-function attachChannel(session: object, channel: unknown, name: string): () => void {
+function attachChannel(
+  session: WorldClient | WorldHost,
+  channel: unknown,
+  name: string,
+): () => void {
+  if (session.predicted) throw new Error("[net] predicted sessions cannot attach claim channels");
   let set = attachedChannels.get(session);
   if (!set) {
     set = new Set();

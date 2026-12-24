@@ -54,7 +54,7 @@ import {
   type Bundle,
   type EntryModuleSpec,
 } from "./bundle";
-import { configureGame, type ConfiguredGame } from "./configuredGame";
+import { configureGame, inspectPrediction, type ConfiguredGame } from "./configuredGame";
 import { generatedEntry, generatedModule } from "./engineResolver";
 import { GeneratedFiles, type GeneratedFile } from "./generatedFiles";
 import { looseFiles } from "./headless";
@@ -1654,7 +1654,7 @@ const createBuildService = (
           try: () => buildTargetBudgetReport(output, code.buildId),
           catch: (cause) => cause,
         });
-        const featurePlan = buildFeaturePlan(output);
+        const featurePlan = buildFeaturePlan({ ...output, budgetReport });
         const featureChecks = buildFeatureChecks(output);
         const fullOutput: BuildOutput = {
           ...output,
@@ -2061,6 +2061,28 @@ const createBuildService = (
                         );
                       },
                     });
+                    if (serverCfg.prediction && target !== "api") {
+                      const path = resolveContainedServerEntry(
+                        project,
+                        "prediction",
+                        serverCfg.prediction,
+                      );
+                      if (!first.read.has(path))
+                        throw new ProblemError("missing host prediction", [
+                          {
+                            code: "prediction",
+                            severity: "error",
+                            file: relEntry,
+                            target,
+                            path: "/prediction/host",
+                            message: "host entry must import " + serverCfg.prediction,
+                          },
+                        ]);
+                      for (const platform of ["web", "wechat", "douyin"] as const) {
+                        if (platform === "web" || project.config.targets[platform])
+                          await inspectPrediction(project, platform, modMap, abortSignal);
+                      }
+                    }
                     const firstBytes = new Uint8Array(await first.entry.arrayBuffer());
                     const hasher = new Bun.CryptoHasher("sha256").update(target).update(firstBytes);
                     const inputHashes: Record<string, string> = {};

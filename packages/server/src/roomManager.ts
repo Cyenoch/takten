@@ -618,9 +618,11 @@ export function createRoomManager(
           }
 
           // 4. Advance single-layer fixed-step simulation while `running` or `draining`.
-          if (mayRoomStep(room.admission.state)) {
+          const stepping = mayRoomStep(room.admission.state);
+          if (stepping || (room.mode === "replication" && room.host.predicted)) {
             try {
-              room.platform.clock.advance(stepMs);
+              if (stepping) room.platform.clock.advance(stepMs);
+              else if (room.mode === "replication") room.host.pumpPrediction();
             } catch (error) {
               log.error("room simulation threw exception; isolating and closing room", {
                 roomId: room.roomId,
@@ -630,7 +632,7 @@ export function createRoomManager(
               break;
             }
 
-            if (room.app.lastStepMs > stepMs) {
+            if (stepping && room.app.lastStepMs > stepMs) {
               log.warn("room.step_overrun", {
                 roomId: room.roomId,
                 lastStepMs: room.app.lastStepMs,
@@ -778,6 +780,7 @@ export function createRoomManager(
                 options.transportFactory
                   ? options.transportFactory(roomId)
                   : new ServerWsTransport(roomId, options.rateLimit),
+              networkClock: { now: () => admission.lastKnownNowMs },
               canStart: () => mayRoomStep(admission.state),
             });
 

@@ -20,8 +20,12 @@ export type SplitNetTransportEvent =
 export interface SplitNetTransport {
   readonly onClientPhase?: NonNullable<PlatformSocket["onClientPhase"]>;
   readonly lossy: boolean;
-  send(peer: number, bytes: Uint8Array, reliable: boolean): void;
-  waitingBytes(peer: number): number;
+  send(
+    peer: number,
+    bytes: Uint8Array,
+    reliable: boolean,
+  ): void | "accepted" | "queued" | "dropped" | "closed";
+  waitingBytes(peer: number): number | undefined;
   disconnect(peer: number, reason: string): void;
   onEvent(listener: (event: SplitNetTransportEvent) => void): () => void;
   close(reason?: string): void;
@@ -153,17 +157,18 @@ export function createPlatformSocketNetTransport(
     ...(socket.onClientPhase && { onClientPhase: socket.onClientPhase }),
     lossy: options?.lossy ?? false,
     send(_peer, bytes, _reliable) {
-      if (closed) return;
+      if (closed) return "closed";
       const copy = new Uint8Array(bytes.byteLength);
       copy.set(bytes);
       if (!opened) {
         pendingOutbound.push(copy);
-        return;
+        return "queued";
       }
       socket.send(copy);
+      return "accepted";
     },
     waitingBytes() {
-      return socket.bufferedAmount ?? 0;
+      return socket.bufferedAmount;
     },
     disconnect(_peer, reason) {
       this.close(reason);

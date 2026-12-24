@@ -1,0 +1,500 @@
+import type { authorityInputs } from "./authorityInput";
+import { ByteWriter, type ByteReader } from "./bytes";
+import type { Peer } from "./replication";
+import type { ProjectedRecord } from "./replicas";
+import type { ActionIdentity, HostProjection, SeatInput, SelfFrame } from "./prediction";
+import {
+  PredictionLink,
+  type PredictionContext,
+  type PredictionSession,
+} from "./predictionSession";
+import {
+  MAX_U32,
+  WorldMessage,
+  readControl,
+  readInput,
+  readPrefix,
+  requireWire,
+  snapshotBytes,
+  validAction,
+  writeOutcome,
+  type CommandRecord,
+  type Part,
+} from "./predictionWire";
+import type { NetMessage } from "./replicationPlugin";
+import { decodeFixed, encodeFixed, type FixedLayout, type Values } from "./schemaCodec";
+import { sameBytes } from "./stream";
+import { isCongested } from "./transport";
+
+type Phase<S> =
+  | { kind: "loading" | "ready" | "ended" }
+  | { kind: "sending"; self: SelfFrame<S>; parts: ProjectedRecord[][]; next: number; since: number }
+  | { kind: "awaiting"; tick: number; death: boolean }
+  | { kind: "playing"; firstTick: number };
+
+class Seat<C, S> {
+  phase: Phase<S> = { kind: "loading" };
+  gen = 0;
+  /** Last generation announced on this connection by an accepted baseline. */
+  peerGen = 0;
+  ack = 0;
+  skipped = 0;
+  missing = 0;
+  deep = 0;
+  previous?: C;
+  actor = 0;
+  readonly records = new Map<number, CommandRecord<C>>();
+  readonly events: Uint8Array[] = [];
+  readonly staged: StagedEvent[] = [];
+  stagedBytes = 0;
+  overflow = false;
+  eventBytes = 0;
+  readonly link: PredictionLink;
+  constructor(
+    context: PredictionContext,
+    readonly peer: Peer,
+    readonly seat: number,
+  ) {
+    const { snapshotRate, stepRate } = context.profile;
+    this.link = new PredictionLink(context, peer, snapshotRate, stepRate);
+  }
+  depth() {
+    let n = 0;
+    while (this.records.has(this.ack + n + 1)) n++;
+    return n;
+  }
+  reset(gen: number) {
+    this.phase = { kind: "ready" };
+    this.gen = gen;
+    this.ack = this.skipped = this.missing = this.deep = 0;
+    this.previous = undefined;
+    this.records.clear();
+  }
+}
+
+interface StagedEvent {
+  readonly index: number;
+  readonly payload: Uint8Array;
+  readonly to: number;
+  readonly action: ActionIdentity;
+  readonly terminal?: string;
+}
+
+/** Session-local input timelines. No sequence is consumed until the committed step hook. */
+export class PredictionHost<C, S> implements PredictionSession {
+  private readonly seats = new Map<number, Seat<C, S>>();
+  private readonly generations = new Map<number, number>();
+  private readonly sequences = new Map<string, number>();
+  private readonly settled = new Set<string>();
+  private readonly retiring = new Set<number>();
+  private readonly candidates: { seat: Seat<C, S>; input: SeatInput<C> }[] = [];
+  private readonly recording: boolean;
+  private tick: number;
+  private due = false;
+  constructor(
+    private readonly ctx: PredictionContext,
+    private readonly command: FixedLayout<C>,
+    private readonly self: FixedLayout<S>,
+    private readonly projection: HostProjection<C, S>,
+    private readonly evidence: ReturnType<typeof authorityInputs<C>>,
+  ) {
+    this.recording = ctx.app.world.hasResource(evidence.authority.resource);
+    this.tick = ctx.app.stepIndex;
+  }
+  joined(peer: Peer) {
+    if (peer.role.phase === "player")
+      this.seats.set(peer.role.playerNum, new Seat(this.ctx, peer, peer.role.playerNum));
+  }
+  /** Delivery only takes ownership of a frozen entry after its part is accepted. */
+  retainsReplica(id: number) {
+    for (const { phase } of this.seats.values()) {
+      if (phase.kind !== "sending") continue;
+      for (let i = phase.next; i < phase.parts.length; i++) {
+        if (phase.parts[i]!.some((record) => record.id === id)) return true;
+      }
+    }
+    return false;
+  }
+  left(peer: Peer) {
+    if (peer.role.phase !== "player") return;
+    const seat = this.seats.get(peer.role.playerNum);
+    if (seat?.peer !== peer) return;
+    this.seats.delete(seat.seat);
+    this.retiring.add(seat.seat);
+    this.invalidate(seat);
+  }
+  private invalidate(s: Seat<C, S>) {
+    // The retiring generation may never publish another skipped bitmap.
+    const first = s.ack - s.missing + 1;
+    const last = Math.max(s.ack, ...s.records.keys());
+    if (last >= first) this.projection.invalidated?.(s.seat, s.gen, first, last);
+    s.records.clear();
+  }
+  private reset(s: Seat<C, S>, reason: number) {
+    if (s.gen) s.link.control(this.tick, s.gen, { op: "resync", reason });
+    this.invalidate(s);
+    const gen = (this.generations.get(s.seat) ?? 0) + 1;
+    if (gen > MAX_U32) throw new RangeError("[net] control generation exhausted");
+    this.generations.set(s.seat, gen);
+    s.reset(gen);
+  }
+  receive(peer: Peer, type: number, r: ByteReader) {
+    requireWire(
+      peer.role.phase === "player" &&
+        (type === WorldMessage.control || type === WorldMessage.input),
+      "only player input and control are permitted",
+    );
+    const s = this.seats.get(peer.role.playerNum);
+    if (!s || s.peer !== peer) return;
+    const h = readPrefix(r);
+    if (type === WorldMessage.control) {
+      const { op, gen, value } = readControl(r);
+      const probe = op === "ping" || op === "pong";
+      const expectedGen = probe ? s.peerGen : s.gen;
+      if (gen < expectedGen) return;
+      requireWire(gen === expectedGen && h.step <= this.tick, "invalid control generation or tick");
+      if (!s.link.valid(h)) return;
+      if (probe) return s.link.respond(h, op, value, this.tick, s.peerGen);
+      if (op === "ready") {
+        requireWire(
+          s.phase.kind === "loading" && value === this.ctx.profile.versionCode,
+          "unexpected ready or version",
+        );
+        s.link.accept(h);
+        this.projection.ready?.(s.seat);
+        this.reset(s, 0);
+      } else if (op === "baselineApplied") {
+        requireWire(
+          s.phase.kind === "awaiting" && s.phase.tick === value && h.step === value,
+          "unexpected baselineApplied tick",
+        );
+        s.link.accept(h);
+        if (s.phase.death) {
+          s.phase = { kind: "ended" };
+          return;
+        }
+        const firstTick = this.tick + 2;
+        s.phase = { kind: "playing", firstTick };
+        s.link.control(this.tick, s.gen, { op: "start", firstTick });
+        this.due = true;
+      } else {
+        requireWire(op === "resync" && !!gen, "unexpected host-only control");
+        s.link.accept(h);
+        this.reset(s, value);
+      }
+      return;
+    }
+    const batch = readInput(r, this.command);
+    if (batch.controlGen < s.gen) return;
+    requireWire(
+      batch.controlGen === s.gen && h.step <= this.tick && s.phase.kind === "playing",
+      "input outside active control",
+    );
+    if (!s.link.valid(h)) return;
+    const additions: CommandRecord<C>[] = [];
+    for (const record of batch.records) {
+      const seq = record.frame.inputSeq;
+      if (seq > s.ack + 8) {
+        this.reset(s, 1);
+        return;
+      }
+      const old = s.records.get(seq);
+      if (old) requireWire(sameBytes(old.bytes, record.bytes), "conflicting input " + seq);
+      else if (seq > s.ack) {
+        if (batch.suppressed)
+          requireWire(
+            sameBytes(
+              record.bytes.subarray(5),
+              encodeFixed(this.command, this.command.substitute()),
+            ),
+            "suppressed command must be neutral",
+          );
+        additions.push(record);
+      }
+    }
+    s.link.accept(h);
+    if (
+      batch.records.some(
+        (record) => record.frame.inputSeq <= s.ack && !s.records.has(record.frame.inputSeq),
+      )
+    )
+      this.due = true;
+    for (const record of additions) s.records.set(record.frame.inputSeq, record);
+    while (s.records.size > 64) s.records.delete(Math.min(...s.records.keys()));
+  }
+  beforeStep() {
+    this.candidates.length = 0;
+    for (const s of this.seats.values()) {
+      s.staged.length = s.stagedBytes = 0;
+      s.overflow = false;
+    }
+    const tick = this.ctx.app.stepIndex + 1;
+    const { world } = this.ctx.app;
+    if (this.recording) this.evidence.start(world, tick);
+    const seats = new Set([...this.retiring, ...this.seats.keys()]);
+    this.retiring.clear();
+    for (const seat of [...seats].sort((a, b) => a - b)) {
+      const s = this.seats.get(seat);
+      let input: SeatInput<C> = { kind: "inactive" };
+      if (s && s.phase.kind === "playing" && tick >= s.phase.firstTick) {
+        const inputSeq = s.ack + 1;
+        const record = s.records.get(inputSeq);
+        input = record
+          ? { kind: "command", frame: record.frame }
+          : {
+              kind: "substitute",
+              inputSeq,
+              held: this.command.substitute(s.missing < 2 ? s.previous : undefined),
+            };
+        this.candidates.push({ seat: s, input });
+      }
+      if (this.recording)
+        this.evidence.write(
+          world,
+          seat,
+          s?.gen ?? 0,
+          input,
+          this.projection.selectHistory?.(seat, tick, input),
+        );
+      this.projection.consume(seat, tick, input);
+    }
+  }
+  commit() {
+    this.tick = this.ctx.app.stepIndex;
+    const { snapshotRate, stepRate } = this.ctx.profile;
+    this.due ||=
+      Math.floor((this.tick * snapshotRate) / stepRate) >
+      Math.floor(((this.tick - 1) * snapshotRate) / stepRate);
+    for (const { seat: s, input } of this.candidates) {
+      if (s.peer.isGone) continue;
+      s.ack++;
+      s.skipped = ((s.skipped << 1) | Number(input.kind === "substitute")) >>> 0;
+      if (input.kind === "command") {
+        s.missing = 0;
+        s.previous = input.frame.command;
+      } else s.missing++;
+      s.deep = s.depth() >= 6 ? s.deep + 1 : 0;
+      if (s.missing === 3 || s.deep === 3 || s.ack === MAX_U32)
+        this.reset(s, s.missing === 3 ? 2 : 3);
+    }
+    this.candidates.length = 0;
+    for (const s of this.seats.values()) {
+      if (s.overflow) {
+        this.ctx.drop(s.peer, "reliable outcome capacity exceeded");
+        continue;
+      }
+      for (const event of s.staged) this.enqueue(event);
+      s.staged.length = 0;
+      this.flushEvents(s);
+    }
+  }
+  outcome(message: NetMessage, values: Values, to: number, action: ActionIdentity) {
+    const index = this.ctx.config.messages.indexOf(message);
+    if (index < 0 || !validAction(action) || !Number.isInteger(to) || to < 1 || to > 63)
+      throw new Error("[net] unregistered outcome, invalid recipient or action identity");
+    const payload = message.codec.encode(values, "outcome");
+    const terminal =
+      message.disposition && action.inputSeq
+        ? JSON.stringify([
+            to,
+            action.actorId,
+            action.controlGen,
+            action.inputSeq,
+            values[message.disposition],
+          ])
+        : undefined;
+    const event = { index, payload, to, action: { ...action }, terminal };
+    const s = this.seats.get(to);
+    if (!s || s.phase.kind === "loading") return;
+    if (this.ctx.app.isStepping) {
+      if (terminal && (this.settled.has(terminal) || s.staged.some((e) => e.terminal === terminal)))
+        return;
+      s.stagedBytes += 21 + payload.length;
+      if (s.events.length + s.staged.length >= 128 || s.eventBytes + s.stagedBytes > 16384)
+        s.overflow = true;
+      else s.staged.push(event);
+    } else this.enqueue(event);
+  }
+  private enqueue({ to, index, payload, action, terminal }: StagedEvent) {
+    const s = this.seats.get(to);
+    if (!s || s.phase.kind === "loading") return;
+    if (terminal) {
+      if (this.settled.has(terminal)) return;
+      this.settled.add(terminal);
+    }
+    const eventSeq = (this.sequences.get(s.peer.client) ?? 0) + 1;
+    const bytes = writeOutcome(index, { ...action, tick: this.tick, eventSeq }, payload);
+    if (eventSeq > MAX_U32 || s.events.length >= 128 || s.eventBytes + bytes.length > 16384) {
+      this.ctx.drop(s.peer, "reliable outcome capacity exceeded");
+      return;
+    }
+    this.sequences.set(s.peer.client, eventSeq);
+    s.events.push(bytes);
+    s.eventBytes += bytes.length;
+  }
+  private flushEvents(s: Seat<C, S>) {
+    while (s.events.length && !isCongested(this.ctx.transport(), s.peer.id)) {
+      const w = new ByteWriter().u8(WorldMessage.messages);
+      let count = 0;
+      for (const event of s.events) {
+        if (count && w.length + event.length > 1024) break;
+        w.raw(event);
+        count++;
+      }
+      if (!s.link.write(w.bytes())) return;
+      s.events.splice(0, count);
+      s.eventBytes -= w.length - 1;
+    }
+  }
+  private checkpoint(s: Seat<C, S>): SelfFrame<S> {
+    const { state, actorId, correction } = this.projection.readSelf(s.seat);
+    const actor = this.ctx.replicas.byId.get(actorId);
+    if ((!actor || actor.dead) && !(correction === "death" && actorId === s.actor))
+      throw new Error("[net] seat " + s.seat + " requires a live shared actor, got " + actorId);
+    return {
+      tick: this.tick,
+      controlGen: s.gen,
+      actorId,
+      ackInputSeq: s.ack,
+      skippedMask: s.skipped,
+      queuedTicks: s.depth(),
+      eventWatermark: this.sequences.get(s.peer.client) ?? 0,
+      correction: correction ?? "normal",
+      state,
+    };
+  }
+  private freeze(s: Seat<C, S>, self: SelfFrame<S>, records: ProjectedRecord[], now: number) {
+    const parts: ProjectedRecord[][] = [[]];
+    let size = this.ctx.profile.snapshotBytes;
+    for (const record of records) {
+      if (size + record.bytes.length > 4096 || parts.at(-1)!.length === 255) {
+        if (parts.length === 8)
+          throw new RangeError(
+            "[net] baseline exceeds 8 parts / 32768 bytes at actor " +
+              record.id +
+              " of " +
+              records.length +
+              " for seat " +
+              s.seat,
+          );
+        parts.push([]);
+        size = this.ctx.profile.snapshotBytes;
+      }
+      parts.at(-1)!.push(record);
+      size += record.bytes.length;
+    }
+    s.actor = self.actorId;
+    return (s.phase = {
+      kind: "sending" as const,
+      self: { ...self, state: decodeFixed(this.self, encodeFixed(this.self, self.state)) },
+      parts,
+      next: 0,
+      since: now,
+    });
+  }
+  private send(
+    s: Seat<C, S>,
+    self: SelfFrame<S>,
+    part: Part,
+    records: ProjectedRecord[],
+    now: number,
+  ) {
+    const bytes = snapshotBytes(
+      s.link.header(self.tick),
+      this.self,
+      self,
+      part,
+      records.map((r) => r.bytes),
+    );
+    if (!s.link.write(bytes)) return false;
+    this.ctx.replicas.acceptProjection(
+      s.peer.delivery,
+      records,
+      now,
+      part === "first" || part === "only",
+    );
+    return true;
+  }
+  frame() {
+    const now = this.ctx.now();
+    let scanned = false;
+    const due = this.due;
+    this.due = false;
+    for (const s of this.seats.values()) {
+      s.link.liveness(this.tick, s.peerGen);
+      if (s.peer.isGone) continue;
+      this.flushEvents(s);
+      if (s.phase.kind === "sending" && now - s.phase.since >= 1000) {
+        this.ctx.drop(s.peer, "baseline send timeout");
+        continue;
+      }
+      if (s.events.length || isCongested(this.ctx.transport(), s.peer.id)) {
+        this.due ||= due;
+        continue;
+      }
+      if (s.phase.kind === "loading" || s.phase.kind === "awaiting") continue;
+      if (s.phase.kind === "sending") {
+        const phase = s.phase;
+        const part = phase.next === phase.parts.length - 1 ? "last" : "middle";
+        if (
+          this.send(s, phase.self, part, phase.parts[phase.next]!, now) &&
+          ++phase.next === phase.parts.length
+        )
+          s.phase = {
+            kind: "awaiting",
+            tick: phase.self.tick,
+            death: phase.self.correction === "death",
+          };
+        continue;
+      }
+      if (s.phase.kind === "ready" ? this.projection.placed?.(s.seat) === false : !due) continue;
+      if (!scanned) {
+        this.ctx.scan(now);
+        scanned = true;
+      }
+      const self = this.checkpoint(s);
+      if (s.actor && s.actor !== self.actorId && s.phase.kind !== "ready") {
+        this.reset(s, 4);
+        continue;
+      }
+      const baseline = s.phase.kind === "ready";
+      const records = this.ctx.replicas.project(
+        s.peer.delivery,
+        s.seat,
+        self.actorId,
+        (eid, seat, known) => this.projection.priority(eid, seat, known),
+        baseline,
+        now,
+      );
+      if (baseline) {
+        const phase = this.freeze(s, self, records, now);
+        const only = phase.parts.length === 1;
+        if (this.send(s, phase.self, only ? "only" : "first", phase.parts[0]!, now)) {
+          s.peerGen = s.gen;
+          phase.next++;
+          if (only)
+            s.phase = { kind: "awaiting", tick: self.tick, death: self.correction === "death" };
+        } else s.phase = { kind: "ready" };
+        continue;
+      }
+      const selected: ProjectedRecord[] = [];
+      let size = this.ctx.profile.snapshotBytes;
+      for (const record of records) {
+        const limit = record.priority <= 1 || !selected.length ? 2048 : 1232;
+        if (size + record.bytes.length > limit || selected.length === 255) break;
+        selected.push(record);
+        size += record.bytes.length;
+      }
+      if (!this.send(s, self, "delta", selected, now)) this.due = true;
+      else if (self.correction === "death") s.phase = { kind: "ended" };
+    }
+  }
+  close() {
+    this.seats.clear();
+    this.retiring.clear();
+    this.generations.clear();
+    this.sequences.clear();
+    this.settled.clear();
+    this.candidates.length = 0;
+  }
+}

@@ -1,6 +1,6 @@
 # @takten/net
 
-Multiplayer for 2 to 4 players and a little beyond (at most 16 seats). One machine is the host, the others are its clients.
+One machine hosts the simulation. Input synchronization supports 16 seats. A dedicated replication host reserves seat zero and admits up to 63 remote players.
 
 | Mode          | Choose it for                                                  | What is sent                          | Needs                             |
 | ------------- | -------------------------------------------------------------- | ------------------------------------- | --------------------------------- |
@@ -226,6 +226,67 @@ const world = joinWorld(app, { transport, clock: platform.clock, onSpawn: addSpr
 - Messages arrive exactly once and in order. Those of one frame travel together. More than 1000 per second to one machine, after a burst of ten times as many, is an error where they are sent. With `defineNetMessage(name, schema, { reliable: false })` a message may get lost, but it never holds up others, and never arrives twice or after a newer one of its kind: for what the next one replaces anyway, like where a player points. `send` on a client reaches the host, which can pass it on. A shooter claims a hit, the host forwards it to the owner of the target, and the owner's machine subtracts the health.
 - When shared targets belong to the host and several players claim hits on the same target at once, use `defineClaimChannel(name, { claim, result })` in `replicationPlugin({ claims: [...] })` with `hostClaims(host, channel, { targetOf, settle })` and `joinClaims(client, channel)`. The host orders claims across all senders by arrival, deduplicates `(slot, seq)`, holds claims whose target has not spawned yet (`{ status: "pending" }`, `!host.wasShared(id)`) up to `maxPending`, `maxPendingPerSlot`, and `maxPendingSteps` (purging on `leave`, `reset`, and `close`), and broadcasts each `{ status: "settled", result, killerSlot }` reliably to every view with `order`, `claimSlot`, `claimSeq`, `killerSlot`, and `own` (`killerSlot === slot`), so a target dies and drops once while kill-attributed effects run only on the winner's machine.
 - Entity fields (`eid`) cannot be shared, because each machine has other entity ids. Use `Networked.id` and `world.entity(id)`.
+
+## Predicted worlds
+
+Declare the player's intent, private checkpoint and public columns in one portable module. Install the same plugin in each App. A command uses the ECS field default when input is missing. Mark the fields to keep for two steps with `hold: "movement"` or `hold: "facing"`. Scalars without a scale must be representable exactly as integers or finite floats of their declared width. A scaled integer stores `(value - origin) * scale` rounded to nearest with ties away from zero. Bounds, flag names and code order refer to the stored value.
+
+```ts
+import { createApp } from "@takten/core";
+import { defineComponent, f64, i8, i16, u8 } from "@takten/ecs";
+import { definePredictedWorld, fixedLayout, replicate } from "@takten/net";
+
+const Token = defineComponent("Token", { x: f64(), privateCount: u8() });
+const position = replicate(Token, {
+  fields: [["x", i16(), { scale: 100 }]],
+  interpolate: { x: "linear" },
+});
+export const world = definePredictedWorld({
+  version: "board-1",
+  stepRate: 30,
+  snapshotRate: 15,
+  command: fixedLayout([["move", i8(), { hold: "movement" }]]),
+  self: fixedLayout([
+    ["x", f64()],
+    ["count", u8()],
+  ]),
+  components: [position],
+  events: [],
+  model: () => ({
+    advance: (state, { command }, dt) => ({ ...state, x: state.x + dt * command.move }),
+  }),
+});
+export const remotePlayers = 4;
+export const client = () =>
+  createApp({ stepRate: world.profile.stepRate, deterministic: false, rollback: false }).use(
+    world.plugin,
+  );
+export const host = () => client().use(world.authority.plugin);
+```
+
+Set `server.prediction` in `takten.json` to this module's project-relative path. Import it from the actual client and server entries. `takten check --json` and MCP check inspect both builders and return `featurePlans[].prediction` with the artifact ID, both wire identities, rates and byte costs. Include selected `collisionInputs[scene]` from `@project/documents` and solver digests in `simulation`. Change `version` with game rules. A texture replacement can change an artifact ID independently of this handshake.
+
+Call `hostWorld` with the authenticated `resolvePeerAuth`, `maxPlayers: remotePlayers + 1` and `maxSpectators: 0`. Share actors on the host and call `world.bindHost(session, projection)`. The projection consumes one resolved command per seat, supplies the complete private state and returns one visibility priority per public actor. If placement takes several steps, return false from `placed(seat)` until it completes. Use `session.send(message, payload, seat, action)` after applying recipient policy. Set `disposition` on a terminal message to its action-kind field and preserve the original actor, generation and sequence across delayed outcomes.
+
+On the other end, call `world.bindClient(joinWorld(app, options))` once. After `firstTick` is defined, call `submit(command, displayedTick)` once per input step. Read `state()` for local prediction, `checkpoint()` for committed private state and `sampleRemote(id, displayedTick)` for a spatial declaration. A third `true` argument to `submit` suppresses new input. An absent public component yields no motion sample. Release the binding by closing its session or App scope.
+
+For replay, install `world.authority.plugin` and pass `world.authority.resource` in `createRecorder({ inputs, committed: true, ... })`. Simulation systems read `world.authority.read(app.world, seat)`, including substitutions, control generations and the optional `selectHistory` decision. Check `world.authority.verify(recording)` before playback through `ReplayPlayer` on the same simulation assembly. The recorder captures the complete Arena input and hashes each successful step.
+
+### Protocol 5, predicted replication
+
+Hello and Welcome carry the registered fingerprint and room fence. Each following ordered binary frame starts with one type byte. Types 5–7 use a 28-byte little-endian prefix including that byte, committed tick, send time, echo, echo age (u16), rate (u8), packet, newest receipt and the 32 preceding receipt bits. Other integers below are u32 unless marked. Only accepted writes enter the 64-packet receipt window.
+
+| Type | Contents after the prefix                                                                                                                                                      |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 5    | Generation, first sequence, count and suppression flag (u8 each), then 1–6 records of view tick, fraction (u8) and fixed command.                                              |
+| 6    | Generation, consumed sequence, skipped bitmap, contiguous depth and flags (u8 each), event watermark, self ID, fixed checkpoint, record count (u8), then whole public records. |
+| 7    | Operation (u8), generation and value. Operations 0–5 are ping, pong, ready, start, resync and baselineApplied.                                                                 |
+
+A public record begins with ID and flags (u8). Removal ends there. Entry adds owner zero, header version (u8 each) and kind (u16). A live record carries changed and present masks (u16), jump (u8), and each changed present component in slot order, with moving duration (u16) for interpolated slots. Deltas target 1,232 bytes and fit in 2,048. A baseline repeats its frozen checkpoint across at most eight 4 KiB parts within one second. Only a validated tail installs the complete view and acknowledges its tick.
+
+Type 4 has its own one-byte prefix followed by entries of index (u8), event sequence, tick, actor ID, control generation, original input sequence and fixed payload. The host flushes events before related state. Reliable messages fit in 2 KiB. Each peer has space for 128 events or 16 KiB and 64 inbound frames or 64 KiB.
+
+Use the codecs and replica helpers from `@takten/net/testing` to verify a game's packet fixtures. Compare the complete frame with an independently written byte sequence, including the timing and delivery headers. A packet receipt acknowledges delivery. Only a committed checkpoint acknowledges command consumption.
 
 ## Transports
 

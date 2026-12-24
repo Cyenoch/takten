@@ -207,6 +207,7 @@ export interface BoundedTargetSummary {
 }
 
 export interface BoundedFeaturePlan {
+  readonly prediction?: AuditReport["featurePlans"][number]["prediction"];
   readonly target: AuditTarget;
   readonly plugins: readonly string[];
   readonly authoring: readonly string[];
@@ -259,6 +260,7 @@ export function summarizeTargetReports(
       .filter((spec) => !spec.startsWith("."))
       .slice(0, BOUNDED_PACKAGE_IMPORTS),
     subpackages: plan.subpackages,
+    ...(plan.prediction && { prediction: plan.prediction }),
     simulationFingerprint: plan.simulationFingerprint,
   }));
   let filesPage: PagedFilesResult | undefined;

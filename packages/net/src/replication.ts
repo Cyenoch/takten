@@ -14,15 +14,12 @@ import {
   type NetMessage,
   type ReplicationConfig,
 } from "./replicationPlugin";
+import type { PredictionContext, PredictionSession } from "./predictionSession";
+import type { ActionIdentity, EventIdentity, PredictionProfile } from "./prediction";
+import { WorldMessage } from "./predictionWire";
 import type { Values } from "./schemaCodec";
 import { log } from "./session";
 import { HOST, isCongested, type PeerId, type Transport, type TransportEvent } from "./transport";
-
-/**
- * The first byte of what is sent. Not shared with `protocol.ts`: the fingerprints never match.
- * `messages` holds any number of game messages, one after the other.
- */
-const WorldMessage = { hello: 1, welcome: 2, state: 3, messages: 4 } as const;
 
 const MAX_PACKET_BYTES = { lossy: 1100, lossless: 16 * 1024 };
 /** Game messages to one machine. Who receives them allows a few more, because they can arrive closer together. */
@@ -114,9 +111,11 @@ export type WorldEvent =
   | { readonly type: "spectating" }
   | { readonly type: "lost"; readonly reason: string };
 
-type Handler = (values: Values, from: number) => void;
+type Handler = (values: Values, from: number, identity?: EventIdentity) => void;
 
-class Peer implements Source {
+export class Peer implements Source {
+  readonly inbound: Uint8Array[] = [];
+  inboundBytes = 0;
   clockOffset: number | undefined;
   interval = 50;
   /** Seconds of our own frames in which nothing we sent was answered. */
@@ -166,6 +165,8 @@ export abstract class WorldSession {
   private readonly listeners = new Set<(event: WorldEvent) => void>();
   private readonly stepListeners = new Set<() => void>();
   private readonly closeListeners = new Set<() => void>();
+  protected prediction?: PredictionSession;
+  private session?: ReplicationConfig["session"];
   private lastFrameAt: number;
   private lastUpdateAt = -Infinity;
   private lastMessagesAt = -Infinity;
@@ -181,7 +182,15 @@ export abstract class WorldSession {
     }
     this.config = config;
     this.clock = options.clock;
-    this.rate = checkedInteger("rate", options.rate ?? 20, 1, 60);
+    const profile = config.prediction;
+    if (profile && options.rate !== undefined && options.rate !== profile.snapshotRate)
+      throw new Error(
+        "[net] rate " +
+          options.rate +
+          " conflicts with predicted snapshotRate " +
+          profile.snapshotRate,
+      );
+    this.rate = checkedInteger("rate", options.rate ?? profile?.snapshotRate ?? 20, 1, 60);
     this.interval = 1000 / this.rate;
     this.delay = options.interpolationDelay;
     this.timeout = options.timeout ?? 5;
@@ -190,12 +199,60 @@ export abstract class WorldSession {
   }
 
   /** Commit only after the subclass has validated its options and subscribed. */
-  protected attach(): void {
-    this.config.session = {
+  protected activate(): void {
+    this.session = this.config.session = {
       beforeStep: () => this.beforeStep(),
       frame: () => this.frame(),
       close: () => this.close("the game was closed"),
     };
+  }
+
+  get predicted() {
+    return !!this.config.prediction;
+  }
+  protected abstract subscribe(): void;
+  protected abstract get role(): "host" | "client";
+  protected spawn(_eid: EntityId, _kind: number): void {}
+
+  /** @internal Called by a compiled declaration before subscribing to a transport. */
+  bindPrediction<T extends PredictionSession>(
+    role: "host" | "client",
+    profile: PredictionProfile,
+    make: (context: PredictionContext) => T,
+  ): T {
+    if (this.prediction) throw new Error("[net] prediction already bound");
+    if (!this.predicted) throw new Error("[net] ordinary replication cannot bind prediction");
+    if (!this.session || this.config.session !== this.session)
+      throw new Error("[net] closed prediction session");
+    try {
+      if (this.role !== role || profile !== this.config.prediction)
+        throw new Error("[net] wrong prediction role or declaration");
+      const binding = make({
+        app: this.app,
+        config: this.config,
+        profile,
+        replicas: this.replicas,
+        transport: () => this.transport,
+        now: () => this.clock.now(),
+        drop: (peer, reason) => this.drop(peer, reason),
+        spawn: (eid, kind) => this.spawn(eid, kind),
+        scan: (now) => {
+          this.beforeUpdate();
+          this.replicas.scan(HOST, now);
+        },
+        dispatch: ({ message, values, identity }) => {
+          for (const handler of this.handlers.get(message) ?? []) handler(values, HOST, identity);
+        },
+      });
+      this.prediction = binding;
+      if (binding.commit)
+        this.onClose(this.app.onAfterStep(() => binding.commit?.(), { committed: true }));
+      this.subscribe();
+      return binding;
+    } catch (error) {
+      this.close("failed to bind prediction");
+      throw error;
+    }
   }
 
   /** This machine's player number: 0 for the host, undefined until the host gave one. */
@@ -227,7 +284,7 @@ export abstract class WorldSession {
    */
   onMessage<S extends ComponentSchema>(
     message: NetMessage<S>,
-    handler: (values: ComponentSnapshot<S>, from: number) => void,
+    handler: (values: ComponentSnapshot<S>, from: number, identity: EventIdentity) => void,
   ): () => void {
     const key = message as unknown as NetMessage;
     this.indexOf(key);
@@ -254,15 +311,31 @@ export abstract class WorldSession {
   jump(eid: EntityId): void {
     const replica = this.replicas.of(eid);
     if (!replica) throw new Error(`[net] entity ${eid} is not shared`);
-    if (replica.owner === this.player) replica.jumps = (replica.jumps + 1) & 0xff;
+    if (replica.owner === this.player) {
+      replica.jumps = (replica.jumps + 1) & 0xff;
+      if (this.predicted)
+        replica.versions.forEach((v, i) => {
+          replica.versions[i] = v + 1;
+        });
+    }
   }
 
   /** Ends the session. The entities stay. */
   close(reason = "left the game"): void {
-    if (!this.config.session) return;
+    if (!this.session || this.config.session !== this.session) return;
     this.config.session = undefined;
+    this.session = undefined;
     try {
+      this.prediction?.close();
+      if (this.predicted) this.listeners.clear();
+      for (const peer of this.peers) {
+        peer.inbound.length = peer.inboundBytes = 0;
+        peer.delivery.resetParts();
+      }
       for (const listener of this.closeListeners) listener();
+      this.closeListeners.clear();
+      this.stepListeners.clear();
+      this.handlers.clear();
       for (const peer of this.peers) this.sendMessages(peer);
     } finally {
       this.transport.close(reason);
@@ -361,6 +434,30 @@ export abstract class WorldSession {
 
   /** Reads a message and drops the peer if it makes no sense. */
   protected handle(peer: Peer, bytes: Uint8Array): void {
+    if (this.predicted && peer.role.phase !== "pending_handshake") {
+      if (peer.inbound.length >= 64 || peer.inboundBytes + bytes.length > 65536) {
+        this.drop(peer, "inbound queue exceeds 64 frames or 65536 bytes");
+        return;
+      }
+      peer.inbound.push(new Uint8Array(bytes));
+      peer.inboundBytes += bytes.length;
+      return;
+    }
+    this.parse(peer, bytes);
+  }
+
+  private drain() {
+    for (const peer of this.peers) {
+      const batch = peer.inbound.splice(0);
+      peer.inboundBytes = 0;
+      for (const bytes of batch) {
+        if (peer.isGone || !this.session) break;
+        this.parse(peer, bytes);
+      }
+    }
+  }
+
+  private parse(peer: Peer, bytes: Uint8Array) {
     try {
       peer.link.accept(bytes, this.clock.now());
       const r = new ByteReader(bytes);
@@ -382,6 +479,12 @@ export abstract class WorldSession {
   }
 
   private beforeStep(): void {
+    if (this.predicted) {
+      this.drain();
+      this.prediction?.beforeStep?.();
+      for (const listener of this.stepListeners) listener();
+      return;
+    }
     const viewer = this.simulationViewer;
     if (viewer !== undefined) {
       const delayOf = ({ interval }: Source) => this.delay ?? 2 * interval + 30;
@@ -390,9 +493,19 @@ export abstract class WorldSession {
     for (const listener of this.stepListeners) listener();
   }
 
+  /** Service a waiting room without advancing simulation or running presentation callbacks. */
+  pumpPrediction(): void {
+    if (this.prediction && this.session) this.frame();
+  }
+
   private frame(): void {
     const now = this.clock.now();
     this.beforeFrame(now);
+    if (this.predicted) {
+      this.drain();
+      this.prediction?.frame();
+      return;
+    }
     const seconds = Math.min(0.25, (now - this.lastFrameAt) / 1000);
     this.lastFrameAt = now;
     for (const peer of Array.from(this.peers)) {
@@ -516,6 +629,9 @@ type PlayerSlot =
     };
 
 class HostWorld extends WorldSession {
+  protected get role() {
+    return "host" as const;
+  }
   readonly player = HOST;
   protected override readonly isVisible: WorldHostOptions["isVisible"];
   protected override readonly isVisibleSpectator: WorldHostOptions["isVisibleSpectator"];
@@ -535,6 +651,10 @@ class HostWorld extends WorldSession {
 
   constructor(app: App, options: WorldHostOptions) {
     super(app, options.transport, options);
+    if (this.predicted && (options.isVisible || !options.resolvePeerAuth || options.maxSpectators))
+      throw new Error(
+        "[net] predicted host requires resolvePeerAuth, priority only and maxSpectators=0",
+      );
     this.maxPlayers = checkedInteger("maxPlayers", options.maxPlayers ?? 8, 1, 64);
     const explicitMaxSpectators =
       options.maxSpectators !== undefined
@@ -548,7 +668,7 @@ class HostWorld extends WorldSession {
       }
       this.maxSpectators = 0;
     } else {
-      this.maxSpectators = explicitMaxSpectators ?? 4;
+      this.maxSpectators = explicitMaxSpectators ?? (this.predicted ? 0 : 4);
     }
     this.isVisible = options.isVisible;
     this.isVisibleSpectator = options.isVisibleSpectator;
@@ -581,8 +701,12 @@ class HostWorld extends WorldSession {
       1,
       256,
     );
+    this.activate();
+    if (!this.predicted) this.subscribe();
+  }
+
+  protected subscribe() {
     this.onClose(this.transport.onEvent((event) => this.receiveEvent(event)));
-    this.attach();
   }
 
   protected get peers(): Iterable<Peer> {
@@ -606,6 +730,9 @@ class HostWorld extends WorldSession {
    * Returns its id.
    */
   share(eid: EntityId, { owner = HOST, kind = 0 } = {}): number {
+    if (this.predicted && owner !== HOST)
+      throw new Error("[net] predicted entities are host-owned");
+    if (this.nextId > 0xffffffff) throw new RangeError("[net] network id exhausted");
     this.checkPlayer(owner);
     if (this.replicas.of(eid)) throw new Error(`[net] entity ${eid} is shared already`);
     const id = this.nextId++;
@@ -615,6 +742,7 @@ class HostWorld extends WorldSession {
 
   /** Lets another player decide about a shared entity. */
   setOwner(eid: EntityId, owner: number): void {
+    if (this.predicted) throw new Error("[net] predicted entities are host-owned");
     const replica = this.replicas.of(eid);
     if (!replica) throw new Error(`[net] entity ${eid} is not shared`);
     this.checkPlayer(owner);
@@ -634,7 +762,14 @@ class HostWorld extends WorldSession {
     message: NetMessage<S>,
     values: ComponentSnapshot<S>,
     to?: number,
+    action?: ActionIdentity,
   ): void {
+    if (this.predicted) {
+      if (!action || !to || !this.prediction?.outcome)
+        throw new Error("[net] predicted outcomes require a bound host, recipient and action");
+      this.prediction.outcome(message, values as Values, to, action);
+      return;
+    }
     for (const peer of this.peersById.values()) {
       if (peer.role.phase !== "player" && peer.role.phase !== "spectator") continue;
       if (to !== undefined && (peer.role.phase !== "player" || peer.role.playerNum !== to))
@@ -728,7 +863,11 @@ class HostWorld extends WorldSession {
       if (!replica.dead && !(world.isAlive(replica.eid) && world.has(replica.eid, Networked))) {
         replica.dead = true;
       }
-      if (replica.dead && this.replicas.isForgettable(replica, this.peersById.values())) {
+      if (
+        replica.dead &&
+        this.replicas.isForgettable(replica, this.peersById.values()) &&
+        !this.prediction?.retainsReplica?.(replica.id)
+      ) {
         this.replicas.delete(replica);
       }
     }
@@ -751,6 +890,7 @@ class HostWorld extends WorldSession {
       }
       case "player": {
         const playerNum = peer.role.playerNum;
+        if (this.prediction) return this.prediction.receive(peer, type, r);
         if (type === WorldMessage.state) {
           const arrival = this.readStateHeader(peer, r);
           if (!arrival) return;
@@ -789,6 +929,8 @@ class HostWorld extends WorldSession {
       return this.drop(peer, "the client runs another version of the game");
     }
 
+    if (this.predicted && (hello.spectator || auth?.role !== "player"))
+      return this.drop(peer, "predicted sessions require an authenticated player");
     if (auth) {
       const committed = this.committedGenByPlayer.get(auth.playerId) ?? 0;
       if (auth.connectionGen <= committed) {
@@ -864,7 +1006,7 @@ class HostWorld extends WorldSession {
         this.detachOldPeer(oldPeer, "connected again");
       }
       this.sendWelcome(peer, playerNum);
-      if (!existingSlot) {
+      if (!peer.isGone && !existingSlot) {
         log.info("Player {player} joined", { player: playerNum });
         this.emit({ type: "join", player: playerNum });
       }
@@ -919,12 +1061,15 @@ class HostWorld extends WorldSession {
       .u8(playerByte)
       .u64(this.fenceEpoch)
       .text(this.roomIncarnation);
-    this.transport.send(peer.id, welcome.bytes(), true);
+    this.prediction?.joined(peer);
+    const result = this.transport.send(peer.id, welcome.bytes(), true);
+    if (result === "dropped" || result === "closed") this.drop(peer, "welcome send declined");
   }
 
   private detachOldPeer(oldPeer: Peer, reason: string): void {
     this.peersById.delete(oldPeer.id);
     oldPeer.isGone = true;
+    this.prediction?.left(oldPeer);
     oldPeer.outbox.reliable.reset();
     oldPeer.outbox.unreliable.reset();
     this.replicas.detachSource(oldPeer);
@@ -1066,6 +1211,8 @@ class HostWorld extends WorldSession {
     if (!peer) return;
     this.peersById.delete(id);
     peer.isGone = true;
+    peer.inbound.length = peer.inboundBytes = 0;
+    this.prediction?.left(peer);
     this.replicas.detachSource(peer);
     if (peer.role.phase !== "player") return;
     const playerNum = peer.role.playerNum;
@@ -1173,8 +1320,22 @@ class ClientWorld extends WorldSession {
     this.fence = options.activeRoomFence;
     this.clientId = options.client ?? generateDefaultClientId(options.clock.now());
     this.host = this.newPeer(HOST);
-    this.connectActive(options.transport);
-    this.attach();
+    if (this.predicted) {
+      checkedInteger("Hello.client.length", this.clientId.length, 0, 255);
+      if (options.spectator) throw new Error("[net] predicted clients cannot spectate");
+    }
+    this.activate();
+    if (!this.predicted) this.subscribe();
+  }
+
+  protected get role() {
+    return "client" as const;
+  }
+  protected override spawn(eid: EntityId, kind: number) {
+    this.options.onSpawn?.(eid, kind);
+  }
+  protected subscribe() {
+    this.connectActive(this.transport);
   }
 
   get player(): number | undefined {
@@ -1205,13 +1366,14 @@ class ClientWorld extends WorldSession {
     transport: Transport,
     options?: { readonly roomId?: string; readonly resetFence?: boolean },
   ): void {
+    if (this.predicted && !this.config.session) throw new Error("[net] prediction binding closed");
     if (this.status !== "lost") {
       throw new Error(`[net] reconnect needs a lost connection, but the session is ${this.status}`);
     }
     this.cancelPending();
     if (options?.resetFence) this.fence = undefined;
     if (options?.roomId !== undefined) this.roomId = options.roomId;
-    this.clearReplicas();
+    if (!this.predicted) this.clearReplicas();
     this.transport = transport;
     this.host = this.newPeer(HOST);
     this.status = "joining";
@@ -1224,7 +1386,7 @@ class ClientWorld extends WorldSession {
    * a valid higher-epoch `welcome` promotes, at which point old transport & replicas are atomically cleared.
    */
   switchTransport(transport: Transport, options?: { readonly roomId?: string }): void {
-    if (!this.config.session) {
+    if (!this.config.session || (this.predicted && !this.prediction)) {
       throw new Error("[net] cannot switchTransport on a closed session");
     }
     const targetRoomId = options?.roomId ?? this.roomId;
@@ -1285,6 +1447,7 @@ class ClientWorld extends WorldSession {
 
   /** Tells the host. Others only hear of it if the host passes it on. */
   send<S extends ComponentSchema>(message: NetMessage<S>, values: ComponentSnapshot<S>): void {
+    if (this.predicted) throw new Error("[net] only the host sends predicted outcomes");
     if (this.status !== "playing") return;
     this.sendMessage(this.host, message as unknown as NetMessage, values as Values);
   }
@@ -1301,6 +1464,8 @@ class ClientWorld extends WorldSession {
     const unsub = this.unsubscribe;
     this.unsubscribe = () => {};
     unsub();
+    this.prediction?.left(peer);
+    peer.inbound.length = peer.inboundBytes = 0;
     this.status = "lost";
     this.reason = reason;
     this.number = undefined;
@@ -1321,7 +1486,11 @@ class ClientWorld extends WorldSession {
       if (roomIncarnation.length === 0) {
         throw new MalformedMessage("empty roomIncarnation");
       }
-      if (player === HOST || (player !== SPECTATOR_WELCOME && player >= 64)) {
+      if (
+        (this.predicted && player === SPECTATOR_WELCOME) ||
+        player === HOST ||
+        (player !== SPECTATOR_WELCOME && player >= 64)
+      ) {
         throw new MalformedMessage("an unexpected welcome");
       }
       if (peer.role.phase === "host") {
@@ -1335,12 +1504,14 @@ class ClientWorld extends WorldSession {
       this.promoteConnection(peer, player, targetRoomId, fenceEpoch, roomIncarnation);
     } else if (peer.role.phase !== "host") {
       // State and unreliable messages may overtake the welcome.
-      if (type !== WorldMessage.state && type !== WorldMessage.messages) {
+      if (this.predicted || (type !== WorldMessage.state && type !== WorldMessage.messages)) {
         throw new MalformedMessage("it did not say welcome");
       }
     } else if (!this.matchesActiveFence(peer.fence)) {
       // Unconditionally discard late state/messages from any superseded fence before readFromHost/readMessages.
       return;
+    } else if (this.prediction) {
+      this.prediction.receive(peer, type, r);
     } else if (type === WorldMessage.state) {
       const arrival = this.readStateHeader(peer, r);
       if (!arrival) return;
@@ -1385,7 +1556,7 @@ class ClientWorld extends WorldSession {
       this.transport = transport;
       this.unsubscribe = unsubscribe;
       this.host = peer;
-      this.clearReplicas();
+      if (!this.predicted) this.clearReplicas();
     } else {
       this.fence = nextFence;
       this.roomId = targetRoomId;
@@ -1403,6 +1574,7 @@ class ClientWorld extends WorldSession {
     } else {
       this.number = player;
       this.status = "playing";
+      this.prediction?.joined(peer);
       this.emit({ type: "start", player });
     }
   }
@@ -1438,13 +1610,18 @@ class ClientWorld extends WorldSession {
       client: this.clientId,
       spectator: this.options.spectator ?? false,
     });
-    transport.send(HOST, this.writer.bytes(), true);
+    const result = transport.send(HOST, this.writer.bytes(), true);
+    if (result === "closed" || result === "dropped")
+      this.drop(
+        this.pending?.transport === transport ? this.pending.host : this.host,
+        "hello send declined",
+      );
   }
 
   private connectActive(transport: Transport): void {
     const token = ++this.nextConnToken;
     this.activeConnToken = token;
-    this.unsubscribe = transport.onEvent((event) => {
+    const unsubscribe = transport.onEvent((event) => {
       if (token !== this.activeConnToken) return;
       if (event.type === "connect") {
         this.sendHello(transport);
@@ -1454,6 +1631,8 @@ class ClientWorld extends WorldSession {
         this.drop(this.host, event.reason);
       }
     });
+    if (token === this.activeConnToken) this.unsubscribe = unsubscribe;
+    else unsubscribe();
   }
 
   private cancelPending(reason = "cancelled", updateLostReason = false): void {

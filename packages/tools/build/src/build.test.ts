@@ -4470,3 +4470,73 @@ import { spatialEffects } from "@takten/animation/vfx/spatial";`;
     expect((await ctx.build.generate()).models.assets.has("plate.glb")).toBeTrue();
   });
 });
+
+test("prediction inspects portable roles before publication and preserves the previous build on incompatible target overrides", async () => {
+  const shared = `import {createApp} from '@takten/core';
+import {u8} from '@takten/ecs';
+import {fixedLayout,definePredictedWorld} from '@takten/net';
+import {surface} from './surface';
+export const remotePlayers=63;
+export const world=definePredictedWorld({version:'rules',simulation:[surface],command:fixedLayout([['axis',u8()]]),self:fixedLayout([['counter',u8()]]),stepRate:60,snapshotRate:30,components:[],events:[],model(){throw new Error('audit accessed client model');}});
+export const host=()=>createApp({stepRate:60,rollback:false,deterministic:false}).use(world.plugin);
+export const client=host;`;
+  const ctx = await newProject(
+    "prediction-check",
+    [],
+    {},
+    { server: { prediction: "src/online.ts" } },
+    {
+      "src/online.ts": shared,
+      "src/surface.ts": "export const surface='fixed-a';",
+      "src/main.ts": GAME + "export {client} from './online';",
+      "src/server/main.ts": "export {host} from '../online';",
+    },
+  );
+  const project = ctx.project.current;
+  const build = await ctx.build.run("web");
+  expect(build.featurePlan?.prediction?.client).toMatchObject({
+    remotePlayers: 63,
+    commandBytes: 1,
+    selfBytes: 1,
+    maxInputBytes: 74,
+  });
+  expect(build.featurePlan?.prediction?.host.fingerprint).toBe(
+    build.featurePlan?.prediction?.client.fingerprint,
+  );
+  const before = await Bun.file(join(build.outDir, "index.html")).text();
+  await Bun.write(join(project.root, "src/surface.web.ts"), "export const surface='fixed-b';");
+  await expect(ctx.build.run("web")).rejects.toThrow("expected host");
+  expect(await Bun.file(join(build.outDir, "index.html")).text()).toBe(before);
+  await rm(join(project.root, "src/surface.web.ts"));
+  const audit = await Effect.runPromise(ctx.host.service(AuditServiceKey));
+  for (const [source, problem] of [
+    [shared.replace("export const client=host;", ""), "prediction.client"],
+    [shared.replace("remotePlayers=63", "remotePlayers=64"), "1..63"],
+    [shared.replace("rollback:false", "rollback:true"), "rollback=false"],
+  ] as const) {
+    await Bun.write(join(project.root, "src/online.ts"), source);
+    const report = await Effect.runPromise(
+      audit.runReport({ targets: ["web"], revision: "checked" }),
+    );
+    expect(report.problems.find((p) => p.code === "prediction")).toMatchObject({
+      severity: "error",
+      file: "src/online.ts",
+      target: "web",
+      currentRevision: "checked",
+      message: expect.stringContaining(problem),
+    });
+  }
+  await Bun.write(join(project.root, "src/online.ts"), shared);
+  for (const target of ["wechat", "douyin"] as const)
+    await Bun.write(
+      join(project.root, "src/surface." + target + ".ts"),
+      "import {createRoomManager} from '@takten/server';export const surface=String(createRoomManager);",
+    );
+  const broken = await Effect.runPromise(
+    audit.runReport({ targets: ["wechat", "douyin"], revision: "checked" }),
+  );
+  for (const target of ["wechat", "douyin"])
+    expect(
+      broken.problems.find((p) => p.target === target && p.severity === "error")?.message,
+    ).toContain("surface." + target + ".ts");
+});

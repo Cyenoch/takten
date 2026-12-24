@@ -20,6 +20,9 @@ import { localSubpackages, resolveCodeSubpackages } from "./subpackages";
 export type AuditTarget = "web" | "wechat" | "douyin" | "headless";
 
 export interface FeaturePlan {
+  readonly prediction?: NonNullable<BuildOutput["configured"]["prediction"]> & {
+    readonly buildId: string;
+  };
   readonly target: AuditTarget;
   readonly plugins: readonly string[];
   readonly authoring: readonly string[];
@@ -728,6 +731,10 @@ export function buildFeaturePlan(output: BuildOutput): FeaturePlan {
     services: plan?.services ?? {},
     imports: [...importsSet].sort(),
     subpackages,
+    ...(output.configured.prediction &&
+      output.budgetReport && {
+        prediction: { ...output.configured.prediction, buildId: output.budgetReport.revision },
+      }),
     simulationFingerprint: computeSimulationFingerprint(output),
   };
 }

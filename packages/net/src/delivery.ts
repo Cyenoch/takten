@@ -69,6 +69,39 @@ export class Delivery {
     return this.answered < this.nextPacket - 1;
   }
 
+  /** Reserve nothing until the transport accepts a predicted frame. */
+  outgoing() {
+    if (this.nextPacket > 0xffffffff) throw new RangeError("[net] packet sequence exhausted");
+    return { packet: this.nextPacket, newest: this.newest, before: this.before >>> 0 };
+  }
+
+  accepted(told: readonly Told[], now: number): void {
+    this.sent(this.nextPacket++, told, now);
+  }
+
+  resetParts(): void {
+    this.parts.clear();
+    this.packets.clear();
+  }
+
+  validate({
+    packet,
+    newest,
+    before,
+  }: {
+    packet: number;
+    newest: number;
+    before: number;
+  }): boolean {
+    if (
+      !packet ||
+      newest >= this.nextPacket ||
+      (newest <= 32 && before >= 2 ** Math.max(0, newest - 1))
+    )
+      throw new MalformedMessage("invalid delivery packet or unsent acknowledgment");
+    return packet > this.newest;
+  }
+
   writeHeader(w: ByteWriter): number {
     const packet = this.nextPacket++;
     w.u32(packet).u32(this.newest).u32(this.before);
@@ -93,6 +126,10 @@ export class Delivery {
     if (newest >= this.nextPacket) {
       throw new MalformedMessage("it acknowledges a packet that was never sent");
     }
+    return this.receive({ packet, newest, before });
+  }
+
+  receive({ packet, newest, before }: { packet: number; newest: number; before: number }) {
     const hasAnswer = newest > this.answered;
     if (hasAnswer) this.answered = newest;
     this.acknowledge(newest);
@@ -101,7 +138,9 @@ export class Delivery {
     const skipped = packet - this.newest;
     // The previous newest one becomes bit `skipped - 1`.
     this.before =
-      skipped > 32 ? 0 : (skipped === 32 ? 0 : this.before << skipped) | (1 << (skipped - 1));
+      skipped > 32 || this.newest === 0
+        ? 0
+        : (skipped === 32 ? 0 : this.before << skipped) | (1 << (skipped - 1));
     this.newest = packet;
     return { isNewest: true, hasAnswer };
   }

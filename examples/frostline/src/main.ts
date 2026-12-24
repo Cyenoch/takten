@@ -35,6 +35,7 @@ import { speakers } from "./speakers";
 import { Cover3D } from "./models";
 import { stage } from "./stage";
 
+export { client, world as predictedWorld } from "./online";
 export const inputs = [controls.resource, ShotViews];
 export const startupSubpackages = ["valley", "models", "audio"];
 

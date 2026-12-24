@@ -1,9 +1,11 @@
 import { EcsError, type EntityId, type World } from "@takten/ecs";
 import { angleDelta } from "@takten/math";
 
-import { MalformedMessage, type ByteReader, type ByteWriter } from "./bytes";
+import { MalformedMessage, type ByteReader, ByteWriter } from "./bytes";
 import type { Delivery, Told } from "./delivery";
 import { Networked, type ReplicatedComponent } from "./replicationPlugin";
+import type { HostProjection } from "./prediction";
+import { requireWire, type PublicRecord } from "./predictionWire";
 import type { Values } from "./schemaCodec";
 import { sameBytes } from "./stream";
 import { HOST } from "./transport";
@@ -47,6 +49,13 @@ export interface Replica {
   source: Source | undefined;
 }
 
+export interface ProjectedRecord {
+  readonly id: number;
+  readonly bytes: Uint8Array;
+  readonly told: readonly Told[];
+  readonly priority: number;
+  readonly reset: boolean;
+}
 const HEADER_SLOT = 15;
 /** Told to a peer that has the entity and should no longer: it was destroyed, or is not visible to them any more. */
 const GONE_SLOT = 14;
@@ -92,11 +101,13 @@ export class Replicas {
   private readonly byEntity = new Map<EntityId, Replica>();
   private readonly recordBytes: number;
   private scannedAt = 0;
+  private readonly readers: readonly (((eid: EntityId) => Values) | undefined)[];
 
   constructor(
     private readonly world: World,
     private readonly components: readonly ReplicatedComponent[],
   ) {
+    this.readers = components.map((c) => c.bindColumns?.(world));
     this.recordBytes = 13 + components.reduce((sum, c) => sum + 2 + c.codec.byteLength, 0);
   }
 
@@ -182,7 +193,10 @@ export class Replicas {
     if (!world.isAlive(replica.eid)) return;
     this.components.forEach(({ def, codec }, i) => {
       const bytes = world.has(replica.eid, def)
-        ? codec.encode(world.get(replica.eid, def), `entity ${replica.eid}`)
+        ? codec.encode(
+            this.readers[i]?.(replica.eid) ?? world.get(replica.eid, def),
+            `entity ${replica.eid}`,
+          )
         : undefined;
       const known = replica.data[i];
       if (bytes === known || (bytes && known && sameBytes(bytes, known))) return;
@@ -286,6 +300,210 @@ export class Replicas {
     }
     w.patchU8(countAt, count);
     return next;
+  }
+
+  /** Plan without consuming delivery credit. Even a removal can be declined by the transport. */
+  project(
+    delivery: Delivery,
+    seat: number,
+    self: number,
+    priority: HostProjection<unknown, unknown>["priority"],
+    baseline: boolean,
+    now: number,
+  ): ProjectedRecord[] {
+    const result: ProjectedRecord[] = [];
+    for (const replica of this.byId.values()) {
+      const { id, eid, data, versions, jumps } = replica;
+      if (id === self) continue;
+      const known = !baseline && delivery.knows(keyOf(id, HEADER_SLOT));
+      const level = replica.dead ? "hidden" : priority(eid, seat, known);
+      if (level === "hidden") {
+        if (known)
+          result.push({
+            id,
+            priority: 0,
+            bytes: new ByteWriter().u32(id).u8(FLAG_GONE).bytes(),
+            told: [{ key: keyOf(id, GONE_SLOT), version: GONE_VERSION }],
+            reset: true,
+          });
+        continue;
+      }
+      const header = !known;
+      const told: Told[] = [];
+      if (header) told.push({ key: keyOf(id, HEADER_SLOT), version: replica.headerVersion });
+      let changed = 0,
+        present = 0;
+      versions.forEach((version, slot) => {
+        if (data[slot]) present |= 1 << slot;
+        const key = keyOf(id, slot);
+        if (header || delivery.isDue(key, version, now, 250)) {
+          changed |= 1 << slot;
+          told.push({ key, version });
+        }
+      });
+      if (!header && !changed) continue;
+      const w = new ByteWriter().u32(id).u8(header ? FLAG_HEADER : 0);
+      if (header) w.u8(HOST).u8(onWire(replica)).u16(replica.kind);
+      w.u16(changed).u16(present).u8(jumps);
+      data.forEach((bytes, slot) => {
+        if (bytes && changed & (1 << slot)) {
+          w.raw(bytes);
+          if (this.isInterpolated(slot))
+            w.u16(Math.min(65535, Math.max(0, now - replica.movingSince[slot]!)));
+        }
+      });
+      result.push({
+        id,
+        bytes: w.bytes(),
+        priority: { urgent: 1, near: 2, far: 3 }[level],
+        told,
+        reset: header,
+      });
+    }
+    return result.sort((a, b) => a.priority - b.priority || a.id - b.id);
+  }
+
+  acceptProjection(
+    delivery: Delivery,
+    records: readonly ProjectedRecord[],
+    now: number,
+    reset: boolean,
+  ) {
+    if (reset) delivery.resetParts();
+    for (const record of records) if (record.reset) forgetSlots(delivery, record.id);
+    delivery.accepted(
+      records.flatMap((r) => r.told),
+      now,
+    );
+  }
+
+  /** Check the entire candidate, including transient sparse capacity, before touching the Arena. */
+  prepareProjection(
+    records: readonly PublicRecord[],
+    self: number,
+    tick: number,
+    baseline: boolean,
+    spawned: (eid: EntityId, kind: number) => void,
+  ) {
+    const { world, byId } = this;
+    const ids = new Set([self]);
+    const remove: Replica[] = [];
+    const previousSelf = byId.get(self);
+    const replaceSelf = baseline && previousSelf?.data.some(Boolean);
+    if (replaceSelf && previousSelf) remove.push(previousSelf);
+    let additions = !previousSelf || replaceSelf ? 1 : 0;
+    for (const record of records) {
+      const { id } = record;
+      const current = byId.get(id);
+      requireWire(!ids.has(id), "duplicate actor " + id);
+      ids.add(id);
+      if (record.gone) {
+        requireWire(!baseline && current, "removal of unknown actor " + id);
+        remove.push(current);
+        continue;
+      }
+      if (!current) additions++;
+      requireWire(record.header || (!baseline && current), "missing entry for actor " + id);
+      if (current && record.header && !baseline)
+        requireWire(current.kind === record.header.kind, "changed kind for actor " + id);
+      if (!record.header && current) {
+        requireWire(
+          current.jumps === record.jump || !(record.present & ~record.changed),
+          "incomplete jump for actor " + id,
+        );
+        current.data.forEach((bytes, slot) => {
+          if (!(record.changed & (1 << slot)))
+            requireWire(
+              !!bytes === !!(record.present & (1 << slot)),
+              "missing component change for actor " + id,
+            );
+        });
+      }
+    }
+    if (baseline)
+      for (const replica of byId.values()) if (!ids.has(replica.id)) remove.push(replica);
+    requireWire(
+      world.aliveCount - remove.length + additions <= world.maxEntities,
+      "replica entity capacity exceeded",
+    );
+    this.components.forEach(({ def }, slot) => {
+      if (def.storage !== "sparse") return;
+      let count = world.stats().componentCounts[def.name] ?? 0;
+      for (const r of remove) if (world.has(r.eid, def)) count--;
+      for (const r of records) {
+        if (r.gone) continue;
+        const old = byId.get(r.id);
+        count += Number(!!(r.present & (1 << slot))) - Number(!!old && world.has(old.eid, def));
+      }
+      requireWire(count <= def.capacity, def.name + " sparse capacity exceeded");
+    });
+    return () => {
+      const born: Replica[] = [];
+      for (const r of remove) {
+        this.delete(r);
+        world.destroyImmediate(r.eid);
+      }
+      const ensure = (id: number, kind: number) => {
+        const old = byId.get(id);
+        if (old) return old;
+        const r = this.spawn(id, HOST, kind);
+        born.push(r);
+        return r;
+      };
+      ensure(self, 0);
+      // Release all absent components before adding, including moves between sparse rows.
+      for (const record of records) {
+        if (record.gone) continue;
+        const r = ensure(record.id, record.header?.kind ?? 0);
+        if (record.header || r.jumps !== record.jump) clearSamples(r);
+        r.jumps = record.jump;
+        if (record.header) r.headerVersion = record.header.version;
+        this.components.forEach(({ def }, i) => {
+          if (!(record.present & (1 << i)) && r.data[i]) {
+            world.remove(r.eid, def);
+            r.data[i] = undefined;
+            r.samples[i]!.length = 0;
+          }
+        });
+      }
+      for (const record of records) {
+        if (record.gone) continue;
+        const r = byId.get(record.id)!;
+        record.slots.forEach((slot, i) => {
+          if (!slot) return;
+          const def = this.components[i]!.def;
+          if (world.has(r.eid, def)) world.set(r.eid, def, slot.values);
+          else world.add(r.eid, def, slot.values);
+          r.data[i] = slot.bytes;
+          r.samples[i]!.push({ time: tick, values: slot.values });
+          if (r.samples[i]!.length > MAX_SAMPLES) r.samples[i]!.shift();
+        });
+      }
+      return () => {
+        for (const r of born) spawned(r.eid, r.kind);
+      };
+    };
+  }
+
+  sample(id: number, tick: number) {
+    const replica = this.byId.get(id);
+    if (!replica) return undefined;
+    const slots = replica.samples.map((samples, i) => {
+      let index = samples.length - 1;
+      while (index >= 0 && samples[index]!.time > tick) index--;
+      const a = samples[index],
+        b = samples[index + 1];
+      if (!a || !b) return a?.values;
+      const t = (tick - a.time) / (b.time - a.time);
+      const values = { ...a.values };
+      for (const [name, how] of this.components[i]!.interpolate) {
+        const from = a.values[name] as number,
+          to = b.values[name] as number;
+        values[name] = from + t * (how === "angle" ? angleDelta(from, to) : to - from);
+      }
+      return values;
+    });
+    return { slots, jump: replica.jumps };
   }
 
   /** Reads one packet of a client, about the entities it owns. */

@@ -1,5 +1,5 @@
 import { logger } from "@takten/log";
-import type { PeerAuth, PeerId, Transport, TransportEvent } from "@takten/net";
+import type { PeerAuth, PeerId, SendResult, Transport, TransportEvent } from "@takten/net";
 
 const log = logger("server");
 
@@ -158,14 +158,16 @@ export class ServerWsTransport implements ServerRoomTransport {
     return this.peersById.get(peer)?.auth;
   }
 
-  send(peer: PeerId, bytes: Uint8Array, _reliable: boolean): void {
-    if (this.closed) return;
+  send(peer: PeerId, bytes: Uint8Array, _reliable: boolean): SendResult {
+    if (this.closed) return "closed";
     const entry = this.peersById.get(peer);
-    if (!entry) return;
+    if (!entry) return "closed";
     try {
-      entry.socket.sendBinary(bytes);
+      const result = entry.socket.sendBinary(bytes);
+      return result === 0 ? "dropped" : result === -1 ? "queued" : "accepted";
     } catch {
       this.dropPeer(entry, WS_CLOSE_GOING_AWAY, "send failed");
+      return "closed";
     }
   }
 

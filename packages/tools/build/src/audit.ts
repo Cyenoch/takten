@@ -236,6 +236,48 @@ export const auditServicePlugin = definePlugin({
                 );
                 if (staged._tag === "Success") {
                   builds.push(staged.value);
+                  const { prediction } = staged.value.configured;
+                  if (prediction) {
+                    for (const role of ["host", "client"] as const) {
+                      const p = prediction[role];
+                      add([
+                        {
+                          code: "prediction",
+                          severity: "info",
+                          target,
+                          file: prediction.file,
+                          path: "/prediction/" + role,
+                          currentRevision: revision,
+                          message:
+                            role +
+                            " " +
+                            p.fingerprint +
+                            " · " +
+                            p.remotePlayers +
+                            " remote players (" +
+                            (p.remotePlayers + 1) +
+                            " host slots) · " +
+                            p.stepRate +
+                            "/" +
+                            p.snapshotRate +
+                            " Hz · bytes: command " +
+                            p.commandBytes +
+                            ", self " +
+                            p.selfBytes +
+                            ", components [" +
+                            p.componentBytes +
+                            "], outcomes [" +
+                            p.eventBytes +
+                            "], max input " +
+                            p.maxInputBytes +
+                            ", snapshot " +
+                            p.snapshotBytes +
+                            ", max record " +
+                            p.maxRecordBytes,
+                        },
+                      ]);
+                    }
+                  }
                   add([...staged.value.warnings, ...staged.value.problems]);
                   const report = staged.value.budgetReport
                     ? { ...staged.value.budgetReport, revision }
@@ -253,7 +295,11 @@ export const auditServicePlugin = definePlugin({
                   const targetProblems = problemsOf(Cause.squash(staged.cause)).map((problem) =>
                     problem.target !== undefined ? problem : { ...problem, target },
                   );
-                  add(targetProblems);
+                  add(
+                    targetProblems.map((p) =>
+                      project.config.server?.prediction ? { ...p, currentRevision: revision } : p,
+                    ),
+                  );
                   incomplete.push({
                     target: toAuditTarget(target),
                     reason: targetProblems[0]?.message ?? `staging failed for target "${target}"`,

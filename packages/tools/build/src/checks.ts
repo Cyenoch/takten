@@ -673,7 +673,9 @@ export function serverLeakCheck({
   modules,
   inputs,
   imports,
-}: BuildOutput): CheckResult[] {
+}:
+  | BuildOutput
+  | Pick<BuildOutput, "project" | "target" | "modules" | "inputs" | "imports">): CheckResult[] {
   const realCache = new Map<string, string>();
   const realOf = (path: string): string => {
     let hit = realCache.get(path);
@@ -1270,6 +1272,23 @@ export const buildChecks = definePlugin({
         const build = yield* BuildServiceKey;
         const assets = yield* AssetsServiceKey;
         yield* build.check("tools-code", toolsCode, "build-checks");
+        yield* build.check(
+          "prediction",
+          ({ configured, inputs, project }) => {
+            const file = configured.prediction?.file;
+            return file && !inputs.includes(realpathSync(join(project.root, file)))
+              ? [
+                  {
+                    severity: "error",
+                    file: problemFile(project, project.entry),
+                    path: "/prediction/client",
+                    message: "client entry must import " + file,
+                  },
+                ]
+              : [];
+          },
+          "build-checks",
+        );
         yield* build.check("server-leak", serverLeakCheck, "build-checks");
         yield* build.check("client-rpc-gate", clientRpcGate, "build-checks");
         yield* build.check("overrides", targetOverridesCheck, "build-checks");

@@ -880,6 +880,8 @@ const cloudflareTarget = Schema.Struct({
 const DEFAULT_SERVER_WATCH_DIRS = ["src/server", "src/api", "src/shared"] as const;
 
 const serverConfig = Schema.Struct({
+  /** Portable module exporting the host and client configuration for predicted replication. */
+  prediction: Schema.optionalKey(projectRelPath),
   entry: projectRelPath.pipe(Schema.withDecodingDefaultKey(Effect.succeed("src/server/main.ts"))),
   apiEntry: Schema.optionalKey(projectRelPath),
   gameEntry: Schema.optionalKey(projectRelPath),

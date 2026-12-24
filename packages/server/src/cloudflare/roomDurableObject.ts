@@ -263,7 +263,7 @@ function createCfSocketAdapter(
       if (outboundBytes + byteLength > maxOutboundBytes) {
         closeOnce(WS_CLOSE_POLICY_VIOLATION, "outbound backpressure limit exceeded");
         onBackpressureExceeded();
-        return -1;
+        return 0;
       }
       outboundBytes += byteLength;
       ws.send(data);

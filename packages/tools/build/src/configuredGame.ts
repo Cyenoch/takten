@@ -8,6 +8,8 @@ import {
   isMiniGameTarget,
   platformOf,
   problemFile,
+  resolveContainedServerEntry,
+  ProblemError,
   temporaryFolder,
   type Project,
   type Target,
@@ -32,6 +34,7 @@ export const formatPlace = ({ file, line }: CodePlace): string =>
 
 /** What the game did while it was loaded for a target and its `configure` was called, which builds nothing. */
 export interface ConfiguredGame {
+  readonly prediction?: PredictionAudit;
   readonly geometry3D?: Seen["geometry3D"];
   readonly transform3D?: true;
   readonly animation?: true;
@@ -168,6 +171,22 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("result"),
     seen: Schema.Struct({
+      prediction: Schema.optionalKey(
+        Schema.Struct({
+          fingerprint: Schema.String,
+          versionCode: Schema.Int,
+          stepRate: Schema.Int,
+          snapshotRate: Schema.Int,
+          commandBytes: Schema.Int,
+          selfBytes: Schema.Int,
+          componentBytes: Schema.Array(Schema.Int),
+          eventBytes: Schema.Array(Schema.Int),
+          maxInputBytes: Schema.Int,
+          snapshotBytes: Schema.Int,
+          maxRecordBytes: Schema.Int,
+          remotePlayers: Schema.Int,
+        }),
+      ),
       transform3D: Schema.optionalKey(Schema.Literal(true)),
       animation: Schema.optionalKey(Schema.Literal(true)),
       includedEffects: Schema.optionalKey(Schema.Array(Schema.String)),
@@ -369,6 +388,90 @@ async function run(
   }
 }
 
+export interface PredictionAudit {
+  readonly host: NonNullable<Seen["prediction"]>;
+  readonly client: NonNullable<Seen["prediction"]>;
+  readonly file: string;
+}
+
+/** Inspect portable role factories in distinct resolution graphs. Never evaluate the server entry. */
+export async function inspectPrediction(
+  project: Project,
+  target: Target,
+  modules: ReadonlyMap<string, string> | undefined,
+  signal?: AbortSignal,
+): Promise<PredictionAudit | undefined> {
+  const file = project.config.server?.prediction;
+  if (!file) return undefined;
+  const path = resolveContainedServerEntry(project, "prediction", file, target);
+  const issue = (role: string, message: string, place: CodePlace = { file }) =>
+    new ProblemError(message, [
+      {
+        severity: "error",
+        code: "prediction",
+        target,
+        ...place,
+        path: "/prediction/" + role,
+        message: role + " " + target + " " + message,
+      },
+    ]);
+  const inspect = async (role: "client" | "host") => {
+    const source = [
+      "export * as prediction from " + JSON.stringify(path) + ";",
+      'export { configuredPrediction } from "@takten/net";',
+      "export const role=" + JSON.stringify(role) + ";",
+      "export const seen=" + JSON.stringify(NOTHING_SEEN) + ";",
+    ].join("\n");
+    const bundle = await bundleCode(project, role === "host" ? "headless" : target, source, {
+      modules,
+      buildId: NO_BUILD_ID,
+      minify: false,
+      sourceMaps: true,
+      splitting: false,
+      define: { Bun: NO_BUN, "globalThis.Bun": "undefined" },
+    });
+    if (role === "client") {
+      const { serverLeakCheck } = await import("./checks");
+      for (const finding of serverLeakCheck({
+        project,
+        target,
+        modules: bundle.modules,
+        inputs: bundle.inputs,
+        imports: bundle.imports,
+      })) {
+        if (typeof finding === "string") throw issue(role, finding);
+        throw issue(role, finding.message, { file: finding.file ?? file });
+      }
+    }
+    await using temp = await temporaryFolder("prediction-audit-");
+    const entry = join(realpathSync(temp.path), "profile.mjs");
+    await Bun.write(entry, bundle.entry);
+    const { seen, failure } = await run(
+      entry,
+      target,
+      async (name) => {
+        throw new Error("prediction configuration requested " + name);
+      },
+      signal,
+    );
+    if (failure || !seen.prediction) {
+      const places = await placesIn(project, bundle, entry);
+      const own = places(failure?.stack ?? "").find(
+        (p) => !isAbsolute(p.file) && !p.file.startsWith(".takten/"),
+      );
+      throw issue(role, failure?.message ?? "missing declaration", own);
+    }
+    return seen.prediction;
+  };
+  const host = await inspect("host");
+  const client = await inspect("client");
+  for (const key of ["fingerprint", "stepRate", "snapshotRate", "remotePlayers"] as const) {
+    if (client[key] !== host[key])
+      throw issue("client", key + "=" + client[key] + ", expected host " + host[key]);
+  }
+  return { file, host, client };
+}
+
 /**
  * Loads the game as it ships to `target`, but readable, and calls `configure` with a platform of that name, which has the
  * files of the game and no device. What the game starts there ends with it.
@@ -384,6 +487,9 @@ export async function configureGame(
 ): Promise<ConfiguredGame> {
   signal?.throwIfAborted();
   const platform = platformOf(target);
+  const prediction = devFiles
+    ? undefined
+    : await inspectPrediction(project, target, modules, signal);
   const defaults = resolveBuildSibling(import.meta.dir, "runtime/runtimeDefaults.ts");
   const tableData = project.config.tables === undefined ? "undefined" : "{}";
   const layouts =
@@ -462,6 +568,7 @@ export { game, seen };`;
       ({ file: at }) => !isAbsolute(at) && !/(?:^|\/)(?:node_modules|\.takten)\//.test(at),
     );
   return {
+    ...(prediction && { prediction }),
     ...(seen.geometry3D && { geometry3D: seen.geometry3D }),
     ...(seen.transform3D && { transform3D: true }),
     ...(seen.graphics3D && { graphics3D: true }),

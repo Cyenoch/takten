@@ -13,6 +13,7 @@ import { isEffectAsset, isProjectInput } from "./projectFiles";
 import { playedByCode } from "./references";
 import type { GeneratedDocuments } from "./projectTypes";
 import {
+  collisionPlacements,
   compileDocuments,
   compileSceneData,
   type ExtraRunContent,
@@ -33,10 +34,16 @@ export async function compileServerDocuments(
   const paths = listDocumentInputs(project, /\.(?:scene|prefab)$/);
   const { registry, navigation3D: recipes = [] } = await loadAuthoring(project, modules);
   const { documents } = await loadDocuments(filesIn(project, project.root, paths), registry, paths);
+  const fixedOccurrences3D = collisionPlacements(documents, registry);
   const navigation3D = recipes.length
-    ? (await import("./navigation3d")).bakeDocumentMaps3D(recipes, documents, registry)
+    ? (await import("./navigation3d")).bakeMaps3D(recipes, fixedOccurrences3D)
     : undefined;
-  return { ...compileSceneData(documents, registry), ...(navigation3D && { navigation3D }) };
+  return {
+    ...compileSceneData(documents, registry),
+    fixedOccurrences3D,
+    geometry3D: registry.geometry3D,
+    ...(navigation3D && { navigation3D }),
+  };
 }
 
 /** Compiles all scenes, prefabs, animations, and managed data files as they are on disk now. */

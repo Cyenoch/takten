@@ -34,6 +34,8 @@ export interface RecorderOptions {
    * resource in `inputs` is missing from the World.
    */
   readonly strictInputs?: boolean;
+  /** Publish only after every step observer and cleanup hook succeeds. */
+  readonly committed?: true;
 }
 
 export interface Recorder {
@@ -178,7 +180,10 @@ export function createRecorder(options: RecorderOptions): Recorder {
         canRestore = !unrestorable(built);
         activeInputs = resolveInputs(built.world, inputs, strictInputs);
         startInput = readInputs(built.world, activeInputs);
-        built.onAfterStep(() => endStep(built, track as Track));
+        built.onAfterStep(
+          () => endStep(built, track as Track),
+          options.committed ? { committed: true } : undefined,
+        );
       });
       // Scenes are spawned after `build`, so the first step is the earliest moment the initial state is known.
       b.beforeStep("replay.beginStep", () => beginStep);
@@ -222,7 +227,7 @@ export function createRecorder(options: RecorderOptions): Recorder {
       return track?.firstStep ?? 0;
     },
     get length() {
-      return app && track ? app.stepIndex - track.firstStep : 0;
+      return app && track ? Math.min(track.steps.length, app.stepIndex - track.firstStep) : 0;
     },
     recording() {
       if (!app) throw new Error("[replay] the recorder's plugin was never added to an App");

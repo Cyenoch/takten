@@ -8,7 +8,7 @@ import { resolveBuildSibling } from "./sibling";
 export const DOCUMENTS = "@project/documents";
 
 export const DOC_STUBS: { readonly documents: string; readonly prefabs: string } = {
-  documents: `export const documents = {}; export const navigation3D = {}; export const names = {}; export const playedByCode = []; export * from "@project/prefabs";`,
+  documents: `export const documents = {}; export const collisionInputs = {}; export const navigation3D = {}; export const names = {}; export const playedByCode = []; export * from "@project/prefabs";`,
   prefabs: `export const prefabFiles = {}; export const sceneEntities = {};`,
 };
 

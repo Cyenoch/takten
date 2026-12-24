@@ -13,6 +13,8 @@ export type TransportEvent =
   /** The whole transport ended or never connected; for a client also when the host is gone. Always the last event. */
   | { readonly type: "close"; readonly reason: string };
 
+export type SendResult = "accepted" | "queued" | "dropped" | "closed";
+
 /**
  * Carries bytes between one host and its clients. A client has a single peer, `HOST`; it starts by connecting to it.
  * No event fires while the transport is being created, so a listener added right away misses nothing.
@@ -23,14 +25,14 @@ export interface Transport {
   /** Whether unreliable messages can be lost or overtake each other. Reliable ones never are. */
   readonly lossy: boolean;
   /**
-   * Done with `bytes` when it returns. Does nothing for a peer that is gone.
+   * Done with `bytes` when it returns. A synchronous void sender owns the bytes on return. Report dropped or closed when a write is declined.
    */
-  send(peer: PeerId, bytes: Uint8Array, reliable: boolean): void;
+  send(peer: PeerId, bytes: Uint8Array, reliable: boolean): void | SendResult;
   /**
-   * Bytes for this peer that have not left this machine yet, 0 if unknown. Sessions skip unreliable messages and hold
+   * Bytes for this peer that have not left this machine yet, undefined if unknown. Sessions skip unreliable messages and hold
    * back large states while it is high.
    */
-  waitingBytes(peer: PeerId): number;
+  waitingBytes(peer: PeerId): number | undefined;
   /** The peer is told the reason. The disconnect event follows, unless the peer was gone already. */
   disconnect(peer: PeerId, reason: string): void;
   onEvent(listener: (event: TransportEvent) => void): () => void;
@@ -45,5 +47,5 @@ const CONGESTED_BYTES = 64 * 1024;
 
 /** Whether to skip a message that the next one replaces anyway. */
 export function isCongested(transport: Transport, peer: PeerId): boolean {
-  return transport.waitingBytes(peer) > CONGESTED_BYTES;
+  return (transport.waitingBytes(peer) ?? 0) > CONGESTED_BYTES;
 }

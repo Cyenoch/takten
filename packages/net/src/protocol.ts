@@ -43,6 +43,15 @@ export interface Hello {
 }
 
 export function writeHello(w: ByteWriter, hello: Hello): void {
+  for (const [field, text] of [
+    ["fingerprint", hello.fingerprint],
+    ["client", hello.client],
+  ] as const) {
+    if (text.length > 255)
+      throw new RangeError(
+        "[net] Hello." + field + " has " + text.length + " UTF-16 units, maximum 255",
+      );
+  }
   w.u8(Message.hello).u32(MAGIC).u16(PROTOCOL);
   w.text(hello.fingerprint)
     .text(hello.client)
@@ -54,7 +63,11 @@ export function readHello(r: ByteReader): Hello | string {
   if (r.u32() !== MAGIC) throw new MalformedMessage("not an @takten/net client");
   const protocol = r.u16();
   if (protocol !== PROTOCOL) return `the client speaks protocol ${protocol}, the host ${PROTOCOL}`;
-  const hello = { fingerprint: r.text(), client: r.text(), spectator: r.u8() === 1 };
+  const fingerprint = r.text(),
+    client = r.text(),
+    spectator = r.u8();
+  if (spectator > 1) throw new MalformedMessage("invalid spectator flag");
+  const hello = { fingerprint, client, spectator: spectator === 1 };
   r.end();
   return hello;
 }

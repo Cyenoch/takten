@@ -1,8 +1,10 @@
 {
   "name": "frostline",
+  "server": { "entry": "src/server/main.ts", "prediction": "src/online.ts" },
   "orientation": "landscape",
-  "server": { "entry": "src/server/main.ts" },
   "targets": {
+    "wechat": {},
+    "douyin": {},
     "web": {
       "fit": "contain"
     }

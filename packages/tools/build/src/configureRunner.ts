@@ -4,6 +4,7 @@ import process from "node:process";
 import { Worker } from "node:worker_threads";
 import { VisualEffects, type configuredVfxSources } from "@takten/animation/vfx";
 import type { AnyAppBuilder, AnyPlugin, Capabilities } from "@takten/core";
+import type { PredictionProfile, configuredPrediction } from "@takten/net";
 import type { configuredParticles } from "@takten/particles";
 import { particleRecipeEntries } from "@takten/particles/authoring";
 import { Physics3D } from "@takten/physics3d";
@@ -32,6 +33,7 @@ export interface Failure {
 
 /** What the module in `configuredGame.ts` notes, where `stack` is that of the call. */
 export interface Seen {
+  readonly prediction?: PredictionProfile & { readonly remotePlayers: number };
   readonly geometry3D?: Capabilities["geometry3D"];
   readonly transform3D?: true;
   readonly animation?: true;
@@ -242,6 +244,13 @@ process.on("beforeExit", () => {
 async function configure(): Promise<void> {
   try {
     const code = (await import(bundle)) as {
+      readonly role?: "host" | "client";
+      readonly prediction?: {
+        readonly remotePlayers: number;
+        readonly host?: () => AnyAppBuilder;
+        readonly client?: () => AnyAppBuilder;
+      };
+      readonly configuredPrediction: typeof configuredPrediction;
       readonly game: GameModule;
       readonly configuredParticles: typeof configuredParticles;
       readonly configuredVfxSources: typeof configuredVfxSources;
@@ -250,6 +259,23 @@ async function configure(): Promise<void> {
       readonly defaultPlugins: readonly AnyPlugin[];
     };
     ({ seen } = code);
+    if (code.role) {
+      const { prediction, role } = code;
+      const configure = prediction?.[role];
+      if (typeof configure !== "function")
+        throw new Error("prediction." + role + " is missing, expected an AppBuilder factory");
+      const remotePlayers = prediction!.remotePlayers;
+      if (!Number.isInteger(remotePlayers) || remotePlayers < 1 || remotePlayers > 63)
+        throw new Error("remotePlayers=" + remotePlayers + " requires 1..63 (seat 0 reserved)");
+      const builder = configure();
+      const error = builder.checkCapabilities();
+      if (error) throw error;
+      const profile = code.configuredPrediction(builder);
+      if (!profile) throw new Error("prediction." + role + " must register a predicted world");
+      seen = { ...seen, prediction: { ...profile, remotePlayers } };
+      await finish();
+      return;
+    }
     const { includedEffects, startupSubpackages } = code.game;
     if (startupSubpackages !== undefined) {
       if (

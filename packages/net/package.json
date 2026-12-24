@@ -25,6 +25,10 @@
     "./synctest": {
       "types": "./src/syncTest.ts",
       "default": "./src/syncTest.ts"
+    },
+    "./testing": {
+      "types": "./src/replicationTesting.ts",
+      "default": "./src/replicationTesting.ts"
     }
   },
   "dependencies": {

@@ -159,6 +159,23 @@ export interface ExtraRunContent {
   readonly messages?: Readonly<Record<string, Readonly<Record<string, string>>>>;
 }
 
+export function collisionPlacements(
+  documents: DocumentSet,
+  registry: ComponentRegistry,
+  validate?: (file: string, entities: ReturnType<typeof resolveDocument>["entities"]) => void,
+) {
+  const fixed = new Map<string, readonly FixedOccurrence3D[]>();
+  for (const file of [...documents.keys()].sort()) {
+    const kind = documentKind(file);
+    if (!kind || (!validate && (!registry.geometry3D || kind !== "scene"))) continue;
+    const { entities } = resolveDocument(documents, registry, file);
+    if (registry.geometry3D && kind === "scene")
+      fixed.set(file, fixedOccurrences3D(entities, registry));
+    validate?.(file, entities);
+  }
+  return fixed;
+}
+
 /** Compiles the document data shared by client and server bundles. */
 export function compileSceneData(
   documents: DocumentSet,
@@ -236,15 +253,11 @@ export async function compileDocuments(
     },
   ]);
   const files = [...documents.keys()].filter((file) => documentKind(file) !== null).sort();
-  const fixed = new Map<string, readonly FixedOccurrence3D[]>();
-  for (const file of files) {
-    const { entities } = resolveDocument(documents, registry, file);
-    if (registry.geometry3D && documentKind(file) === "scene")
-      fixed.set(file, fixedOccurrences3D(entities, registry));
+  const fixed = collisionPlacements(documents, registry, (file, entities) => {
     validateModelDrivers(file, entities, compiled);
     if (registry.geometry3D || registry.get("KinematicDrive2D"))
       validatePhysicsTracks(file, entities, compiled, namedByData, assets.folder);
-  }
+  });
   const animations = new Map(
     Object.entries(compiled)
       .sort(([a], [b]) => (a < b ? -1 : 1))

@@ -69,7 +69,7 @@ export const relayTransport = Effect.fn("Net.relayTransport")(function* (
     emit({ type: "close", reason });
   };
   // Mini games do not tell.
-  const waitingBytes = () => socket.bufferedAmount ?? 0;
+  const waitingBytes = () => socket.bufferedAmount;
   const disconnect = (peer: PeerId, reason: string) => {
     if (socket.state !== "open") return;
     socket.send(writer.reset().u8(Frame.disconnect).u16(peer).text(reason).bytes());
@@ -117,9 +117,13 @@ export const relayTransport = Effect.fn("Net.relayTransport")(function* (
   const transport: Transport = {
     lossy: false,
     send(peer, bytes) {
-      if (socket.state !== "open") return;
-      if (waitingBytes() > GIVE_UP_ABOVE_BYTES) end(CONNECTION_TOO_SLOW);
-      else socket.send(writer.reset().u8(Frame.data).u16(peer).raw(bytes).bytes());
+      if (socket.state !== "open") return "closed";
+      if ((waitingBytes() ?? 0) > GIVE_UP_ABOVE_BYTES) {
+        end(CONNECTION_TOO_SLOW);
+        return "closed";
+      }
+      socket.send(writer.reset().u8(Frame.data).u16(peer).raw(bytes).bytes());
+      return "accepted";
     },
     waitingBytes,
     disconnect(peer, reason) {

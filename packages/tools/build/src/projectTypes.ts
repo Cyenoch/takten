@@ -8,6 +8,7 @@ import {
   engineTypePackages,
   generateProjectTaktenSchema,
   isMiniGameTarget,
+  sha256Hex,
   PLATFORM_TARGETS,
   writeIfChanged,
   type FileChange,
@@ -314,15 +315,27 @@ export function documentsModule(
     names: lists,
     playedByCode,
     navigation3D,
-  }: Pick<GeneratedDocuments, "names" | "playedByCode" | "navigation3D">,
+    geometry3D,
+    fixedOccurrences3D,
+  }: Pick<
+    GeneratedDocuments,
+    "names" | "playedByCode" | "navigation3D" | "geometry3D" | "fixedOccurrences3D"
+  >,
   target?: Target,
 ): string {
+  const collisionInputs = Object.fromEntries(
+    [...(fixedOccurrences3D ?? [])].map(([file, placements]) => [
+      file,
+      sha256Hex(JSON.stringify([geometry3D?.fingerprint, placements])),
+    ]),
+  );
   return `// Generated from *.scene and *.prefab; do not edit.
 import type { NameList, SceneData } from "@takten/scene/runtime";
 
 export * from "./prefabs";
 
 ${documentExports(data, navigation3D, target)}
+export const collisionInputs: Readonly<Record<string,string>> = ${JSON.stringify(collisionInputs)};
 
 /** For the option \`names\` of \`loadScene\` and \`loadPrefabs\`. */
 export const names: Readonly<Record<string, NameList>> = ${JSON.stringify(lists)};
@@ -340,6 +353,7 @@ export * from "./prefabs";
 
 export const documents: Readonly<Record<string, SceneData>> = {};
 export const navigation3D = {}; export const names = {};
+export const collisionInputs: Readonly<Record<string,string>> = {};
 export const playedByCode = [];
 `;
 export const NO_PREFABS = `// The scenes of the project have errors; do not edit.
