@@ -1351,6 +1351,32 @@ test("real WebView renders Launcher tabs and enforces [hidden] display:none acro
           sidebarHasCreateNav: false,
         });
 
+        // Verify New Project form controls share consistent height and full width alignment.
+        const createControlRects = (await view.evaluate(`(() => {
+          const nameRect = document.getElementById("create-name").getBoundingClientRect();
+          const parentRect = document.getElementById("create-parent").getBoundingClientRect();
+          const pickRect = document.getElementById("btn-pick-parent").getBoundingClientRect();
+          const tplEl = document.getElementById("create-template");
+          const tplRect = tplEl.getBoundingClientRect();
+          const tplWrapRect = tplEl.parentElement.getBoundingClientRect();
+          return {
+            nameHeight: Math.round(nameRect.height),
+            parentHeight: Math.round(parentRect.height),
+            pickHeight: Math.round(pickRect.height),
+            tplHeight: Math.round(tplRect.height),
+            nameWidth: Math.round(nameRect.width),
+            tplWidth: Math.round(tplRect.width),
+            tplWrapWidth: Math.round(tplWrapRect.width),
+          };
+        })()`)) as Record<string, number>;
+
+        expect(createControlRects.nameHeight).toBe(34);
+        expect(createControlRects.parentHeight).toBe(createControlRects.nameHeight);
+        expect(createControlRects.pickHeight).toBe(createControlRects.nameHeight);
+        expect(createControlRects.tplHeight).toBe(createControlRects.nameHeight);
+        expect(createControlRects.tplWidth).toBe(createControlRects.tplWrapWidth);
+        expect(createControlRects.tplWidth).toBe(createControlRects.nameWidth);
+
         // Switch to "Pinned" tab: #create-view returns to display: none, empty state renders cleanly!
         await view.evaluate(`document.querySelector('[data-nav="pinned"]').click()`);
         const pinnedTabDisplays = (await view.evaluate(`({

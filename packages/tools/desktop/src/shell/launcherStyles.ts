@@ -1118,20 +1118,71 @@ export const LAUNCHER_STYLES = `  :root {
     align-items: center;
   }
 
+  .create-pane > .field-row {
+    margin-top: 4px;
+  }
+
+  .create-pane .btn {
+    height: 34px;
+    padding: 0 14px;
+  }
+
   .text-input {
-    flex: 1;
-    height: 32px;
+    width: 100%;
+    min-width: 0;
+    height: 34px;
+    margin: 0;
     padding: 0 10px;
     border: 1px solid ${hexToRgba(CATPPUCCIN_MOCHA.text, 0.08)};
     border-radius: 8px;
     background: var(--bg-field);
     color: var(--ink-strong);
-    transition: border-color 120ms var(--ease-ui);
+    font-size: 13px;
+    transition: border-color 120ms var(--ease-ui), background-color 120ms var(--ease-ui);
+  }
+
+  .field-row > .text-input {
+    flex: 1 1 0%;
+    width: auto;
+  }
+
+  .text-input:hover {
+    border-color: ${hexToRgba(CATPPUCCIN_MOCHA.text, 0.14)};
   }
 
   .text-input:focus {
     outline: none;
     border-color: var(--accent);
+    background: ${hexToRgba(CATPPUCCIN_MOCHA.text, 0.085)};
+  }
+
+  .text-input::placeholder {
+    color: var(--subtle);
+  }
+
+  .field .select-wrap {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .field .select-wrap .sort-select {
+    width: 100%;
+    min-width: 0;
+    height: 34px;
+    margin: 0;
+    padding: 0 30px 0 10px;
+    color: var(--ink-strong);
+    font-size: 13px;
+  }
+
+  .field .select-wrap .sort-select:focus {
+    outline: none;
+    border-color: var(--accent);
+    background: ${hexToRgba(CATPPUCCIN_MOCHA.text, 0.085)};
+  }
+
+  .field .select-wrap .select-chevron {
+    right: 10px;
   }
 
   .path-preview {
@@ -1139,7 +1190,10 @@ export const LAUNCHER_STYLES = `  :root {
     font-size: 12px;
     color: var(--subtle);
     word-break: break-all;
-    min-height: 18px;
+  }
+
+  .path-preview:empty {
+    display: none;
   }
 
   .modal-backdrop {
@@ -1222,13 +1276,11 @@ export const LAUNCHER_STYLES = `  :root {
     .create-pane { padding: 12px; }
     .create-pane > .field-row { flex-wrap: wrap; }
     .field .field-row { flex-direction: column; align-items: stretch; }
-    .field .text-input { flex: none; min-width: 0; }
-    #create-template { width: 100%; min-width: 0; }
-    .field .select-wrap { min-width: 0; }
+    .field .field-row > .text-input { flex: none; width: 100%; }
   }
 
   @media (pointer: coarse) {
-    .icon-btn, .nav-btn, .sidebar-util-btn, .menu-item, .btn, .card-actions .btn, .search-input, .sort-select { min-height: 42px; }
+    .icon-btn, .nav-btn, .sidebar-util-btn, .menu-item, .btn, .card-actions .btn, .search-input, .sort-select, .text-input { min-height: 42px; }
     .icon-btn { width: 42px; }
   }
 
