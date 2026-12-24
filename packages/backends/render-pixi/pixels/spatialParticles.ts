@@ -1,3 +1,4 @@
+import { surfaceHandle } from "@takten/render";
 import type { PublishedAssets } from "@takten/build/runtime";
 import { VisualEffects, visualEffectsPlugin, type VfxDoc } from "@takten/animation/vfx";
 import { spatialEffects } from "@takten/animation/vfx/spatial";
@@ -9,7 +10,7 @@ import {
   Surface3D,
   Billboard3D,
 } from "@takten/graphics3d";
-import type { SpatialShader } from "@takten/render";
+import type { SurfaceProgram } from "@takten/render";
 import { Particles, particlesPlugin, compileParticleProgram } from "@takten/particles";
 import { addTransform3D } from "@takten/transform";
 import { Effect } from "effect";
@@ -17,8 +18,8 @@ import { check, close, shots } from "./report";
 import { makeApp } from "./scene";
 import { pixiParticles } from "../src/index";
 
-declare const TEST_ENERGY: SpatialShader;
-declare const TEST_SHARED_SPATIAL: SpatialShader;
+declare const TEST_ENERGY: SurfaceProgram;
+declare const TEST_SHARED_SPATIAL: SurfaceProgram;
 
 export async function programMaterials() {
   for (const space of ["planar", "spatial"] as const) {
@@ -386,7 +387,17 @@ export async function spatialParticles() {
     const { spatial } = render;
     if (spatial.kind !== "rendered") throw new Error("missing 3D renderer");
     world.flush();
-    spatial.setMaterial(world, billboard, TEST_ENERGY, { time: 0, map: texture, uniforms });
+    world.add(billboard, Surface3D, {
+      shader: surfaceHandle(TEST_ENERGY),
+      alphaMode: "blend",
+      color: 0xffffff,
+      sourceAlpha: "premultiplied",
+      wrapU: "repeat",
+      wrapV: "repeat",
+    });
+    spatial
+      .bindUniforms({ world: "game", entity: billboard }, TEST_ENERGY)
+      .commit({ time: 0, map: texture, uniforms });
     program.sample(0);
     s.frame();
     const energy = await s.pixels();

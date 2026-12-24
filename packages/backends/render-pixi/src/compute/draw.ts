@@ -1,3 +1,5 @@
+import { blendModes } from "@takten/render";
+import { setBlend } from "../three/blend";
 import { Color, Mesh, PlaneGeometry, WebGLCoordinateSystem, type Camera, type Scene } from "three";
 import { IndirectStorageBufferAttribute, NodeMaterial, StorageBufferAttribute } from "three/webgpu";
 import {
@@ -47,8 +49,7 @@ export function createBillboards(
   const geometry = new PlaneGeometry(1, 1);
   geometry.setIndirect(indirect);
   const material = new NodeMaterial();
-  material.transparent = true;
-  material.depthWrite = false;
+  setBlend(material, blendModes[output.blend ?? "normal"], output.sourceAlpha);
   material.toneMapped = false;
   const index = storage(sorted, "uvec4").toReadOnly().element(instanceIndex).z;
   const position = storage(attribute, "vec4").toReadOnly().element(index.mul(2)).xyz;

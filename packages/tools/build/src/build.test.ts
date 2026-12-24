@@ -1,3 +1,4 @@
+import { compileSpatialShaderSource } from "./shaders";
 import {
   afterAll,
   afterEach,
@@ -4710,4 +4711,29 @@ test("a spatial build validates the delivered base and defers only the exact pre
       for (const part of detail) expect(part.path).toStartWith("subpackages/detail/");
     }
   }
+});
+
+test("a managed lit entry reflects every reachable channel and rejects an indirect self-read", () => {
+  const source = `// @spatial pbr
+fn sampleBase(p:vec2<f32>)->vec4<f32>{return map(p);}
+fn effect(uv:vec2<f32>)->vec4<f32>{return sampleBase(uv);}
+fn materialFactors(uv:vec2<f32>)->vec2<f32>{return uv;}
+fn tangentNormal(uv:vec2<f32>)->vec3<f32>{return vec3<f32>(uv,1.0);}
+fn emission(uv:vec2<f32>)->vec3<f32>{return vec3<f32>(0.0);}`;
+  const compile = (text: string) => compileSpatialShaderSource(text, "stone.shader.wgsl");
+  const shader = compile(source);
+  expect(() =>
+    compile(source.replace("@spatial pbr", "@spatial pbr\n// @uniform roughness: f32")),
+  ).toThrow(/stone.shader.wgsl:2.*roughness/);
+  expect(shader).toMatchObject({
+    lighting: "pbr",
+    reads: ["map", "normal"],
+    channels: ["tangentNormal", "materialFactors", "emission"],
+  });
+  expect(() => compile(source.replace("map(p)", "source(p)"))).toThrow(
+    /stone.shader.wgsl.*opaqueColor/,
+  );
+  expect(() => compile(source.replace("return map(p);", "return vec4<f32>(depthGap);"))).toThrow(
+    /stone.shader.wgsl.*depth/,
+  );
 });

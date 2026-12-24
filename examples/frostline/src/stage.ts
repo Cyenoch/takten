@@ -121,7 +121,7 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
   });
   world.add(node({}), Light3D, { kind: "ambient", color: 0x8bb6f2, intensity: 0.86 });
   const landscape = outpost(app, context, view);
-  const reveal = cutaway(app, view, landscape.foreground);
+  const reveal = cutaway(app, camera);
   const tracks = snowTracks(app, view);
   const team = operators(app, view, portrait);
   const movement = app.components.has(Member.name)
@@ -303,10 +303,8 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
           width,
           height,
           hero,
-          round.heading,
           c,
           s,
-          frame.dt,
           reduced(),
           round.phase === "active" && panel() === "play",
         );

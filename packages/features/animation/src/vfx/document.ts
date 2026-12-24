@@ -25,13 +25,22 @@ function sourceFields(r: DataReader, space: VfxSpace) {
     return;
   }
   const kind = r.has("model") ? "model" : r.has("plane") ? "plane" : "billboard";
+  r.optional(
+    "blend",
+    (v) => v.oneOf(["normal", "add", "multiply", "screen", "erase", "subtract"]),
+    undefined,
+  );
+  r.optional("sourceAlpha", (v) => v.oneOf(["straight", "premultiplied"]), undefined);
   if (kind === "model") {
-    r.only(kind, "texture", "scene", "slot", "alphaMode");
-    if ((r.has("texture") || r.has("alphaMode")) && !r.has("slot"))
+    r.only(kind, "blend", "sourceAlpha", "texture", "scene", "slot", "alphaMode");
+    if (
+      (r.has("texture") || r.has("alphaMode") || r.has("blend") || r.has("sourceAlpha")) &&
+      !r.has("slot")
+    )
       r.at("slot").fail("model material overrides require a slot");
     for (const key of ["texture", "scene", "slot"]) r.optional(key, name, undefined);
-  } else if (kind === "plane") r.only(kind, "alphaMode");
-  else r.only(kind);
+  } else if (kind === "plane") r.only(kind, "alphaMode", "blend", "sourceAlpha");
+  else r.only(kind, "blend", "sourceAlpha");
   if (kind === "billboard" && typeof r.at(kind).value !== "string") {
     const book = r.at(kind).only("frames", "portableOnly", "review");
     const frames = book.at("frames").list();

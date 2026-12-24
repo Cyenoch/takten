@@ -1,8 +1,12 @@
+import { blendModes } from "@takten/render";
 import { Camera3D } from "@takten/camera";
 import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
 import { Transform3D } from "@takten/transform";
 
 import {
+  Cutaway3D,
+  Decal3D,
+  SurfaceOverride3D,
   Terrain3D,
   VisibilityRange3D,
   Interior3D,
@@ -164,11 +168,48 @@ export const authoring = defineBuiltinAuthoring({
         },
       },
     ],
+    [Cutaway3D, { fields: { feather: share, minCoverage: share } }],
+    [
+      Decal3D,
+      {
+        fields: {
+          texture,
+          layer,
+          normalMap: texture,
+          receiverMask: { ...layer, bits: true },
+          width: { min: 1e-9 },
+          height: { min: 1e-9 },
+          depth: { min: 1e-9 },
+          normalCos: { min: -1, max: 1 },
+          opacity: share,
+          alphaCutoff: share,
+          tint: { color: true },
+          blend: { enum: blendModes },
+        },
+      },
+    ],
+    [
+      SurfaceOverride3D,
+      {
+        fields: {
+          fields: { max: 63 },
+          tint: { color: true },
+          opacity: share,
+          roughness: share,
+          metalness: share,
+          emission: { min: 0 },
+          cutoff: share,
+        },
+      },
+    ],
     [
       Surface3D,
       {
+        version: 2,
+        migrations: { 1: (fields) => fields },
         title: { "zh-CN": "三维材质" },
         fields: {
+          blend: { enum: blendModes },
           slot: { title: { en: "Material slot", "zh-CN": "材质槽" } },
           kind: {
             title: { "zh-CN": "材质类型" },

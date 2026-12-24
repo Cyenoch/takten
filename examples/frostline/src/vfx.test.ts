@@ -7,10 +7,10 @@ import { buildApp, createApp } from "@takten/core";
 import { runTest } from "@takten/core/testing";
 import {
   Billboard3D,
+  Decal3D,
   graphics3D,
   Model3D,
   particleBindings3D,
-  Primitive3D,
   Surface3D,
 } from "@takten/graphics3d";
 import { detHypot } from "@takten/math";
@@ -335,7 +335,7 @@ test("tracks differentiate left/right stride splay, slide trenches, and cache ce
       expect(raycasts).toBe(2);
 
       const prints: { scaleX: number; scaleY: number; qy: number }[] = [];
-      app.presentation.query(Primitive3D, Transform3D).each((_, prim, pose) => {
+      app.presentation.query(Decal3D, Transform3D).each((_, prim, pose) => {
         if (!prim.visible) return;
         prints.push({ scaleX: pose.scaleX, scaleY: pose.scaleY, qy: pose.qy });
       });

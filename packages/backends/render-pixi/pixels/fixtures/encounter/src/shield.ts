@@ -8,7 +8,8 @@ import {
 import { Assets } from "@takten/assets";
 import type { App } from "@takten/core";
 import type { EntityId } from "@takten/ecs";
-import { Render } from "@takten/render";
+import { Surface3D } from "@takten/graphics3d";
+import { Render, surfaceHandle } from "@takten/render";
 import type { PlatformInput } from "@takten/platform";
 import { Guardian, Impact } from "./rules";
 
@@ -60,7 +61,8 @@ export function shield(app: App, owner: EntityId, shell: EntityId, input: Platfo
       unbind();
       listen();
       instance?.cancel();
-      if (spatial.kind === "rendered") spatial.clearMaterial(world, shell);
+      if (spatial.kind === "rendered" && world.isAlive(shell))
+        world.setField(shell, Surface3D, "shader", 0);
     },
     draw() {
       const play = active();
@@ -81,7 +83,18 @@ export function drawShield(
   const { spatial } = app.get(Render);
   if (spatial.kind !== "rendered") return;
   if (!shader.spatial) throw new Error(shieldFile + ": expected spatial shader shield");
-  spatial.setMaterial(app.presentation, shell, shader, {
+  const world = app.presentation;
+  const handle = surfaceHandle(shader);
+  if (world.getField(shell, Surface3D, "shader") !== handle)
+    world.set(shell, Surface3D, {
+      shader: handle,
+      color: 0xffffff,
+      opacity: 1,
+      sourceAlpha: "premultiplied",
+      wrapU: "repeat",
+      wrapV: "repeat",
+    });
+  spatial.bindUniforms({ world: "presentation", entity: shell }, shader).commit({
     ...vfxMaterialValues(shader, sample),
     ...(shader.spatial.map && { map }),
   });

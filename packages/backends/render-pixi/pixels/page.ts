@@ -16,7 +16,7 @@ import { PIXEL_CAMERA_SUITES, pixelCameraCost } from "./pixelCameraChecks";
 import { PROCGEN_SUITES } from "./procgenChecks";
 import { RELEASE_SUITES } from "./releaseChecks";
 import { check, results, shots } from "./report";
-import { spatialLenses, spatialMaterialError } from "./spatialLenses";
+import { spatialBlends, spatialLenses, spatialMaterialError } from "./spatialLenses";
 import { programMaterials, spatialParticles } from "./spatialParticles";
 import { SPATIAL_SCENE_SUITES } from "./spatialSceneChecks";
 import { SPATIAL_PICK_SUITES } from "./spatialPickChecks";
@@ -75,6 +75,7 @@ const ALL_SUITES: Record<string, () => Promise<unknown>> = {
   ...DEVICE_SUITES,
   ...SPATIAL_SCENE_SUITES,
   "spatial-lenses": spatialLenses,
+  "spatial-blends": spatialBlends,
   "spatial-material-error": spatialMaterialError,
   "spatial-particles": spatialParticles,
   "program-materials": programMaterials,

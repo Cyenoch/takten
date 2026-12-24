@@ -118,6 +118,7 @@ export class ShaderChecker {
     consts: readonly ConstDecl[],
     functions: readonly FnDecl[],
     private readonly spatial = false,
+    private readonly channels: readonly string[] = [],
   ) {
     this.pushScope();
     for (const c of consts) {
@@ -201,6 +202,27 @@ export class ShaderChecker {
     }
 
     this.checkFunction(effectFn, true);
+    for (const name of channels) {
+      const fn = this.fns.get(name)!;
+      const uv = fn.params[0]?.type;
+      const result = fn.returnType;
+      const size = name === "materialFactors" ? 2 : 3;
+      if (
+        fn.params.length !== 1 ||
+        uv?.kind !== "vec" ||
+        uv.size !== 2 ||
+        uv.scalar !== "f32" ||
+        result.kind !== "vec" ||
+        result.size !== size ||
+        result.scalar !== "f32"
+      )
+        throw new ShaderCompileError(
+          file,
+          fn.line,
+          name + " requires vec2<f32> UV and vec" + size + "<f32> result",
+        );
+      if (!this.checkedFns.has(name)) this.checkFunction(fn, true);
+    }
     for (const fn of functions) {
       if (fn.name !== "effect" && !this.checkedFns.has(fn.name)) {
         this.checkFunction(fn, false);
@@ -339,7 +361,7 @@ export class ShaderChecker {
         type: p.type,
         mutable: false,
         kind: "param",
-        surfaceUv: fn.name === "effect",
+        surfaceUv: fn.name === "effect" || this.channels.includes(fn.name),
       });
     }
     this.checkStmts(fn.body, trackBuiltins);

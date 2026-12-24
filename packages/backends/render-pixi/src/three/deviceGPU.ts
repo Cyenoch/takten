@@ -19,18 +19,34 @@ import {
 import {
   type Node,
   NodeMaterial,
+  MeshStandardNodeMaterial,
   PMREMGenerator,
   QuadMesh,
   WebGPUBackend,
   WebGPURenderer,
   type CubeRenderTarget,
 } from "three/webgpu";
-import { surfaceSettings, type SurfaceProgram } from "./programs";
+import { BlendMode } from "@takten/render";
+import type { ViewInputs } from "./viewMaterials";
+import { destinationInputs } from "./blend";
+import { surfaceSettings, type DeviceProgram } from "./programs";
 import {
   cameraProjectionMatrixInverse,
   getViewPosition,
   highpModelNormalViewMatrix,
+  positionWorld,
+  normalWorldGeometry,
+  faceDirection,
+  bool,
+  Fn,
+  Discard,
+  output,
+  attribute,
+  materialColor,
+  materialEmissive,
   normalViewGeometry,
+  normalMap,
+  float,
   positionLocal,
   positionView,
   positionViewDirection,
@@ -41,6 +57,7 @@ import {
   colorSpaceToWorking,
   renderOutput,
   texture,
+  premultiplyAlpha,
   unpremultiplyAlpha,
   uv,
   vertexColor,
@@ -106,7 +123,9 @@ function createDevice(
     return material;
   }
   const data = pass(straight);
-  const color = pass(colorSpaceToWorking(straight, SRGBColorSpace));
+  const decoded = colorSpaceToWorking(straight, SRGBColorSpace);
+  const color = pass(decoded);
+  const associated = pass(premultiplyAlpha(decoded));
   // r188 renderOutput unassociates before tone mapping and reassociates in the output space.
   const neutral = pass(renderOutput(linear, LinearToneMapping, SRGBColorSpace, false));
   const filmic = pass(renderOutput(linear, ACESFilmicToneMapping, SRGBColorSpace, false));
@@ -119,6 +138,65 @@ function createDevice(
     pixi,
     Target: RenderTarget,
     createProgram: createSurfaceGPU,
+    viewMaterial(source, { cut, decals, mode, instances }) {
+      const material = renderer.library.fromMaterial(source.clone());
+      if (instances) {
+        const coverage = attribute("tkCoverage", "vec2");
+        material.opacityNode = coverage.x;
+        material.alphaTestNode = coverage.y;
+      }
+      if (cut) {
+        const clip = uniform(cut.projection).mul(vec4(positionWorld, 1));
+        const circle = uniform(cut.circle),
+          raster = uniform(cut.raster),
+          edge = uniform(cut.edge);
+        const ndc = clip.xyz.div(clip.w);
+        const distance = ndc.xy.sub(circle.xy).mul(raster.xy).length().div(circle.w);
+        const pixel = ndc.xy.add(1).mul(raster.zw).floor();
+        const threshold = edge.z
+          .greaterThan(0.5)
+          .select(float(0.5), pixel.dot(vec2(0.06711, 0.00584)).fract().mul(52.982).fract());
+        const removed = edge.y.mul(
+          distance.smoothstep(edge.x.max(0.000001).oneMinus(), 1).oneMinus(),
+        );
+        const keep = clip.w
+          .lessThanEqual(0)
+          .or(ndc.z.greaterThanEqual(circle.z))
+          .or(distance.greaterThanEqual(1))
+          .or(removed.lessThanEqual(threshold));
+        material.maskNode = keep;
+        material.maskShadowNode = cut.edge.w ? keep : bool(true);
+        if (material.fragmentNode) {
+          const fragment = material.fragmentNode;
+          material.fragmentNode = Fn(() => {
+            Discard(keep.not());
+            return fragment;
+          })();
+        }
+      }
+      if (decals) installDecalsGPU(material, decals);
+      if (mode !== undefined) {
+        const dst = texture(undefined, screenUV);
+        destinationInputs.set(material, (image) => {
+          dst.value = image;
+        });
+        const src = (material.fragmentNode ?? material.outputNode ?? output) as Node<"vec4">;
+        const S =
+          material.fragmentNode && material.premultipliedAlpha
+            ? vec4(src.rgb.mul(src.a), src.a)
+            : src;
+        const rgb =
+          mode === BlendMode.Multiply
+            ? S.rgb.mul(dst.rgb).add(S.rgb.mul(dst.a.oneMinus())).add(dst.rgb.mul(S.a.oneMinus()))
+            : dst.rgb.sub(S.rgb).max(0);
+        const composite = vec4(rgb, S.a.add(dst.a.mul(S.a.oneMinus())));
+        if (material.fragmentNode) {
+          material.fragmentNode = composite;
+          material.premultipliedAlpha = false;
+        } else material.outputNode = composite;
+      }
+      return material;
+    },
     createFilter: () => new PMREMGenerator(renderer),
     caps: () => gpuCaps(pixi, platform),
     samples: antialias ? 4 : 0,
@@ -158,9 +236,9 @@ function createDevice(
       texture.sourceTexture = backend.get(owner).texture;
       return () => {};
     },
-    decode(source, isData) {
+    decode(source, role) {
       input.value = source;
-      quad.material = isData ? data : color;
+      quad.material = role === "data" ? data : role === "premultiplied" ? associated : color;
       quad.render(renderer);
     },
     encode(source, options) {
@@ -170,7 +248,7 @@ function createDevice(
       quad.render(renderer);
     },
     async dispose() {
-      for (const material of [color, data, neutral, filmic]) material.dispose();
+      for (const material of [color, associated, data, neutral, filmic]) material.dispose();
       await renderer.dispose();
     },
   });
@@ -197,15 +275,16 @@ export function probeMesh(spatial: SpatialDevice): Texture {
   }
 }
 
-function createSurfaceGPU(shader: SurfaceProgram["shader"], vertexColors = false): SurfaceProgram {
+function createSurfaceGPU(shader: DeviceProgram["shader"], vertexColors = false): DeviceProgram {
   if (!shader.wgsl)
     throw new Error(`[render-pixi] WebGPU ${shader.sourceFile}: missing prepared WGSL surface`);
-  const material = new NodeMaterial();
-  Object.assign(material, surfaceSettings);
+  const material = shader.lighting === "pbr" ? new MeshStandardNodeMaterial() : new NodeMaterial();
+  if (shader.lighting !== "pbr") Object.assign(material, surfaceSettings);
   material.name = shader.sourceFile;
   const time = uniform(0);
+  const transform = uniform(new Vector4(1, 1, 0, 0));
   const inputs: Record<string, Node> = {
-    tkUv: shader.spatial.uv ? uv() : vec2(0),
+    tkUv: shader.spatial.uv ? uv().mul(transform.xy).add(transform.zw) : vec2(0),
     localPosition: positionLocal,
     normalMatrix: highpModelNormalViewMatrix,
     viewNormal: shader.spatial.normal ? normalViewGeometry : vec3(0, 0, 1),
@@ -238,13 +317,60 @@ function createSurfaceGPU(shader: SurfaceProgram["shader"], vertexColors = false
   const tint = uniform(new Vector4(1, 1, 1, 1));
   const modulation = vertexColors ? tint.mul(vertexColor()) : tint;
   // The managed effect signature guarantees vec4<f32>. Three's native function type erases it.
-  const result = wgslFn<Record<string, Node>>(shader.wgsl)(inputs) as Node<"vec4">;
-  material.fragmentNode = result.mul(vec4(modulation.rgb, 1)).mul(modulation.a);
+  const entry = wgslFn<Record<string, Node>>(shader.wgsl);
+  const channels = shader.channels ?? [];
+  const sample = (index: number) =>
+    entry(channels.length ? { ...inputs, tkChannel: float(index) } : inputs) as Node<"vec4">;
+  const result = sample(0);
+  const emissionScale = uniform(1);
+  const cutoff = uniform(0);
+  const straight = uniform(0);
+  const opaque = uniform(false);
+  if (material instanceof MeshStandardNodeMaterial) {
+    const associated = straight.equal(0).and(opaque.not());
+    const albedo = associated.select(unpremultiplyAlpha(result), result);
+    material.colorNode = vec4(albedo.rgb.max(0), result.a.clamp()).mul(modulation);
+    // Three handles straight input in setupOutput. A pre-associated entry was unassociated for lighting.
+    material.outputNode = associated.select(premultiplyAlpha(output), output);
+    for (const [index, name] of channels.entries()) {
+      const value = sample(index + 1);
+      if (name === "emission")
+        material.emissiveNode = materialEmissive.add(value.rgb.max(0).mul(emissionScale));
+      if (name === "materialFactors") {
+        material.roughnessNode = value.x.clamp();
+        material.metalnessNode = value.y.clamp();
+      }
+      if (name === "tangentNormal")
+        material.normalNode = normalMap(value.xyz.normalize().mul(0.5).add(0.5));
+    }
+  } else {
+    const opacity = result.a.mul(modulation.a);
+    material.fragmentNode = Fn(() => {
+      Discard(opacity.lessThan(cutoff));
+      return vec4(
+        result.rgb
+          .mul(modulation.rgb)
+          .mul(opaque.or(straight.greaterThan(0)).select(float(1), modulation.a)),
+        opaque.select(float(1), opacity),
+      );
+    })();
+  }
   return {
     shader,
     material,
     tint: tint.value,
-    update(values, image) {
+    update(values, image, sampling) {
+      transform.value.set(
+        sampling?.uvScaleX ?? 1,
+        sampling?.uvScaleY ?? 1,
+        sampling?.uvOffsetX ?? 0,
+        sampling?.uvOffsetY ?? 0,
+      );
+      if (material instanceof MeshStandardNodeMaterial)
+        emissionScale.value = material.emissiveIntensity;
+      cutoff.value = material.alphaTest;
+      straight.value = Number(material.premultipliedAlpha);
+      opaque.value = !material.transparent;
       time.value = values.time;
       if (map && image) map.value = image;
       for (const { name, node } of params) {
@@ -259,3 +385,46 @@ function createSurfaceGPU(shader: SurfaceProgram["shader"], vertexColors = false
     },
   };
 }
+
+export function installDecalsGPU(
+  material: NodeMaterial,
+  decals: NonNullable<ViewInputs["decals"]>,
+) {
+  // materialColor includes map alpha when present. WGSL requests a vec4 input.
+  let base = material.colorNode ?? materialColor;
+  for (const run of decals.runs) {
+    const image = texture(run.color);
+    const table = texture(decals.table);
+    base = wgslFn<Record<string, Node>>(projectPaint)({
+      base,
+      world: positionWorld,
+      face: normalWorldGeometry.mul(faceDirection),
+      rows: table,
+      paint: image,
+      paintSampler: image,
+      limits: uniform(new Vector2(run.start, run.start + run.count)),
+    }) as Node<"vec4">;
+  }
+  material.colorNode = base;
+}
+
+const projectPaint = `fn projectPaint(base:vec4f,world:vec3f,face:vec3f,rows:texture_2d<f32>,paint:texture_2d<f32>,paintSampler:sampler,limits:vec2f)->vec4f {
+  var D=base.rgb;
+  let dx=dpdx(world); let dy=dpdy(world);
+  for(var i=i32(limits.x);i<i32(limits.y);i++) {
+    let box=mat4x4f(textureLoad(rows,vec2i(0,i),0),textureLoad(rows,vec2i(1,i),0),textureLoad(rows,vec2i(2,i),0),textureLoad(rows,vec2i(3,i),0));
+    let p=(box*vec4f(world,1.0)).xyz;
+    let axis=textureLoad(rows,vec2i(4,i),0);
+    let tint=textureLoad(rows,vec2i(5,i),0);
+    let params=textureLoad(rows,vec2i(6,i),0);
+    if(abs(p.x)>0.5 || abs(p.y)>0.5 || p.z>params.z || p.z< -1.0-params.z || dot(axis.xyz,face)<axis.w){continue;}
+    let c=textureSampleGrad(paint,paintSampler,p.xy+0.5,(box*vec4f(dx,0.0)).xy,(box*vec4f(dy,0.0)).xy)*tint;
+    if(c.a<params.x){continue;}
+    let S=c.rgb*c.a;
+    switch i32(params.y) {
+      case 0:{D=S+D*(1.0-c.a);} case 1:{D=S+D;} case 2:{D=S*D+D*(1.0-c.a);}
+      case 3:{D=S+D-S*D;} case 4:{D=D*(1.0-c.a);} default:{D=max(D-S,vec3f(0.0));}
+    }
+  }
+  return vec4f(D,base.a);
+}`;

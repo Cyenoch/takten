@@ -1,4 +1,4 @@
-// @spatial opaque
+// @spatial pbr
 // @uniform span: f32
 
 fn hash21(p: vec2<f32>) -> f32 {
@@ -62,5 +62,6 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
 
   let alpha = clamp(shadowMask + crestMask + glintMask, 0.0, 0.5);
   let premul = troughColor * shadowMask + crestColor * crestMask + glintColor * glintMask;
-  return vec4<f32>(premul, alpha);
+  let base = map(uv);
+  return vec4<f32>(base.rgb * (1.0 - alpha) + premul, base.a);
 }

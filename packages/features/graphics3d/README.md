@@ -70,6 +70,40 @@ Use one drawable per entity with a `Transform3D`. Scale a unit `Primitive3D`, se
 
 On a billboard, `Surface3D.color` and `Surface3D.opacity` tint and fade the image selected by `Billboard3D.texture`. The billboard faces each camera and uses unlit alpha blending.
 
+## Surface details and view-local openings
+
+Scale UVs with `uvScaleX/Y`, then translate with `uvOffsetX/Y`. Each axis independently supports `clamp`, `repeat` and `mirror` via `wrapU/V`. The renderer expands trimmed and rotated atlas regions before building isolated mip levels. Set `polygonOffsetFactor` and `polygonOffsetUnits` for coplanar draws. See [managed lit surfaces](../../render/README.md#spatial-surface-shaders) for program channels and writer lifetime.
+
+Add `SurfaceOverride3D` to modify an imported slot or the resolved component material. Leave `slot` empty to affect every slot. Combine `SurfaceField` bits in `fields`. Tint, opacity and emission multiply the source. Roughness, metalness and masked cutoff replace it. Select blending explicitly on the original slot or full surface to animate transparency.
+
+```ts
+world.add(actor, SurfaceOverride3D, {
+  slot: "Coat",
+  fields: SurfaceField.Tint | SurfaceField.Opacity,
+  tint: 0xffd080,
+  opacity: 0.7,
+});
+world.add(ceiling, Cutaway3D, { group: 2, shadow: "match", feather: 0.15 });
+const { spatial } = app.get(Render);
+if (spatial.kind === "rendered") {
+  spatial.setCutaway(
+    { world: "presentation", entity: camera, seat: 0 },
+    {
+      groups: 2,
+      at: { world: "game", entity: actor },
+      radiusPixels: 90,
+      fadeSeconds: 0.15,
+    },
+  );
+}
+```
+
+The radius uses logical viewport pixels. A point may also name a displayed socket and local offset. Supply a target texture in the view's `destination` for portraits. Pass `undefined` to clear. Only matching foreground surfaces are cut. The default shadow policy is `keep`. Devices with stencil-free spatial targets require an explicit `fallback: "dither"` for stencil requests. The dither threshold stays fixed in the original raster even when a pick uses a one-pixel camera.
+
+`Decal3D` projects from the local XY rectangle along negative Z through `depth` meters. `receiverMask` selects render layers and `normalCos` filters facing. The renderer applies projectors in ascending order with stable entity ties. A forward receiver uses its own fragment depth to reconstruct the world point and shades the combined base color once. Normal projection requires a lit WebGL2 receiver or an explicit `fallback: "color"`. Keep the texture runs within the per-receiver sampler budget. Recycle a bounded pool by setting `visible` to false when a mark expires.
+
+Three.js supplies material lighting, native instance buffers and shadow passes. Its DecalGeometry clips one input mesh. Evaluating projectors at the receiver preserves deformation, masking, and per-view coverage without a second geometry copy. The backend composes these inputs with the existing GLSL and WebGPU material hooks.
+
 ## Streamed presentation parts
 
 Add `VisibilityRange3D` to a presentation drawable. Its `chunk` references a shared presentation part for coarse rejection. A zero reference keeps the occurrence independent. Distances are meters. Zero `far` and `shadowFar` disable the respective cutoffs. The renderer refits bounds using the full sampled transform and chooses instances separately per view.

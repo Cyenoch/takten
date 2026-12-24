@@ -15,6 +15,7 @@ import {
   ModelAnimation3D,
   VisibilityRange3D,
   Surface3D,
+  SurfaceOverride3D,
   sampleModelPose3D,
   type ModelPose3D,
   type ModelSample3D,
@@ -126,7 +127,13 @@ function validatePose(
   }
 }
 
-function checkConsumers(world: World, label: string, assets: AssetsApi, indexed: boolean) {
+function checkConsumers(
+  world: World,
+  label: string,
+  assets: AssetsApi,
+  indexed: boolean,
+  overrides: boolean,
+) {
   const consumers = world.query(Read(Model3D));
   return (
     handle: number,
@@ -163,6 +170,14 @@ function checkConsumers(world: World, label: string, assets: AssetsApi, indexed:
         material: surface?.slot,
         blend: surface?.alphaMode === "blend",
       });
+      if (overrides && world.has(entity, SurfaceOverride3D)) {
+        const slot = world.getField(entity, SurfaceOverride3D, "slot");
+        if (slot)
+          validateModelSelection3D(location + " SurfaceOverride3D.slot", descriptor, {
+            scene: model.scene,
+            material: slot,
+          });
+      }
       const pose = proposed?.get(entity) ?? sampleModelPose3D(world, entity, 1);
       if (pose) validatePose(location, path, descriptor, model.scene, pose);
       if (animation?.clip2)
@@ -181,7 +196,13 @@ export function registerModels(
   policy: ResidencyPolicy = defaultResidency,
 ): LoaderBinding<ModelSource> {
   const simulation = app.components.has(Model3D.name)
-    ? checkConsumers(app.world, "world", assets, app.components.has(VisibilityRange3D.name))
+    ? checkConsumers(
+        app.world,
+        "world",
+        assets,
+        app.components.has(VisibilityRange3D.name),
+        app.components.has(SurfaceOverride3D.name),
+      )
     : undefined;
   const presentation =
     app.hasPresentation && app.presentationComponents.has(Model3D.name)
@@ -190,6 +211,7 @@ export function registerModels(
           "presentation",
           assets,
           app.presentationComponents.has(VisibilityRange3D.name),
+          app.presentationComponents.has(SurfaceOverride3D.name),
         )
       : undefined;
   const loads = Semaphore.makeUnsafe(policy.maxLoads);

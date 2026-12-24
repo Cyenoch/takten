@@ -167,7 +167,9 @@ Use `compilePlanarShaderSource(text, file)` and `compileSpatialShaderSource(text
 
 ## Spatial surface shaders
 
-Declare `// @spatial opaque` in a managed `.shader.wgsl` file. The [shield graph fixture](../backends/render-pixi/pixels/fixtures/encounter/assets/shield.vfx.json) declares a spatial material that compiles to the same typed `effect(uv: vec2<f32>) -> vec4<f32>` entry and scalar or vector uniforms as a planar shader. The build emits a `SpatialShader` for a transparent surface. Bind it to a `Primitive3D`, a `Billboard3D`, the `Surface3D.slot` of a `Model3D` or [spatial particles](../features/graphics3d/README.md#spatial-particles). Update the binding during presentation with the play’s clock in seconds.
+Use `// @spatial pbr` for a lit managed surface. Its `effect(uv: vec2<f32>) -> vec4<f32>` returns linear base RGB and coverage. Optional entries take the same UV. `tangentNormal` returns a nonzero tangent-space XYZ vector, `materialFactors` returns roughness and metalness in XY and `emission` returns linear emissive RGB. Fractions are clamped to [0, 1]. The backend normalizes the normal and adds nonnegative emission before fog and view exposure. The build follows helpers in every entry and rejects reads of the writing color or depth attachment.
+
+Declare `// @spatial opaque` in a managed `.shader.wgsl` file. The [shield graph fixture](../backends/render-pixi/pixels/fixtures/encounter/assets/shield.vfx.json) declares a spatial material that compiles to the same typed `effect(uv: vec2<f32>) -> vec4<f32>` entry and scalar or vector uniforms as a planar shader. The build emits a `SurfaceProgram` for a transparent surface. Bind it to a `Primitive3D`, a `Billboard3D`, the `Surface3D.slot` of a `Model3D` or [spatial particles](../features/graphics3d/README.md#spatial-particles). Update the binding during presentation with the play’s clock in seconds.
 
 ```ts
 import { SHIELD_SHADER } from "@project/shaders.gen";
@@ -175,27 +177,38 @@ import { vfxMaterialValues } from "@takten/animation/vfx";
 
 const { spatial } = app.get(Render);
 if (spatial.kind === "rendered") {
-  spatial.setMaterial(world, shell, SHIELD_SHADER, {
+  const world = app.presentation;
+  world.set(shell, Surface3D, {
+    shader: surfaceHandle(SHIELD_SHADER),
+    alphaMode: "blend",
+    sourceAlpha: "premultiplied",
+    wrapU: "repeat",
+    wrapV: "repeat",
+  });
+  const inputs = spatial.bindUniforms({ world: "presentation", entity: shell }, SHIELD_SHADER);
+  inputs.commit({
     ...vfxMaterialValues(SHIELD_SHADER, play.sample),
     map: glowTexture,
   });
 }
 ```
 
-Each impact contains a unit direction in the shell’s local frame and its own elapsed seconds. A negative age disables it. The layer weights control the rim, distortion, caustics and trailing light in that order. The renderer snapshots the complete sample and retains it until replacement, `spatial.clearMaterial(world, shell)`, removal of the drawable or a timeline change. Two Worlds can reuse the same entity ID.
+Each impact contains a unit direction in the shell’s local frame and its own elapsed seconds. A negative age disables it. The layer weights control the rim, distortion, caustics and trailing light in that order. Commit all uniforms at once or call `inputs.set(name, value)` for individual changes followed by `inputs.commit()`. The first commit needs every required input. Map and time can change with each commit. Release the writer and set `Surface3D.shader` to zero to return to the component material. Rebind after shader, slot, model, device or timeline replacement. The same writer API accepts a camera's `ShaderDef` for `PostShader`, which supplies its own map and clock.
 
-| Input                                          | Meaning                                                                                                            |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `localPosition`, `viewNormal`, `viewDirection` | Mesh position before the model transform, normalized view-space surface normal and direction toward the camera     |
-| `normalMatrix`                                 | Inverse transpose of the model-view linear transform, for converting local normals to view space                   |
-| `uTime`, `uSize`, `screenUv`                   | Supplied seconds, physical dimensions of this view and top-left normalized coordinates within the view             |
-| `source(p)`                                    | Completed opaque color in premultiplied linear light, clamped to this view                                         |
-| `depthGap`                                     | Nonnegative view-axis separation from the opaque surface behind this fragment in world units                       |
-| `map(p)`                                       | Repeated local coordinates on the texture handle supplied as `map` beside `time`, sampled as straight linear color |
+| Input                                          | Meaning                                                                                                                                |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `localPosition`, `viewNormal`, `viewDirection` | Mesh position before the model transform, normalized view-space surface normal and direction toward the camera                         |
+| `normalMatrix`                                 | Inverse transpose of the model-view linear transform, for converting local normals to view space                                       |
+| `uTime`, `uSize`, `screenUv`                   | Supplied seconds, physical dimensions of this view and top-left normalized coordinates within the view                                 |
+| `source(p)`                                    | Completed opaque color in premultiplied linear light, clamped to this view                                                             |
+| `depthGap`                                     | Nonnegative view-axis separation from the opaque surface behind this fragment in world units                                           |
+| `map(p)`                                       | Local coordinates with the selected axis wraps on the texture handle supplied as `map` beside `time`, sampled as straight linear color |
 
-Return premultiplied linear RGBA. The renderer depth-tests the surface against solids, blends without writing depth and applies the camera output transform once. Visible surfaces reading color or depth share one single-sample opaque pass per refreshed view. The final scene keeps its configured antialiasing. The HUD follows the camera post pass. Inspect `diagnostic.spatial.views[i].captures` for the count. A named target read by `map` must be written by an earlier view.
+Set `sourceAlpha` to match the returned linear RGBA. For built-in surfaces, billboards and particle outputs, the encoding applies to the tint after sRGB decoding. A premultiplied tint already includes its opacity. The renderer applies the texture's own coverage once, independently of tint opacity. A managed program receives straight color from `map` and chooses the encoding of its return value. Its tint and opacity modulate that result.
 
-For an in-memory edit, compile with `compileSpatialShaderSource(text, file)` from `@takten/build` in tooling and pass its result to the same `setMaterial` call. Keep the previous binding until compilation succeeds. The build owns the shader parser, line maps and both emitters. The backend uses Three’s ShaderMaterial on WebGL2 and its native WGSL function bindings on WebGPU.
+Blended surfaces, billboard images, particle outputs and spatial effect sources share `normal`, `add`, `multiply`, `screen`, `erase` and `subtract`. Multiply and subtract take a fresh single-sample copy for each individual draw. Use a single visible face or a single-pass plane for these modes. Resident compute outputs require the CPU variant for destination reads. The renderer depth-tests the surface against solids, blends without writing depth and applies the camera output transform once. Visible surfaces reading color or depth share one single-sample opaque pass per refreshed view. The HUD follows the camera post pass. Inspect `diagnostic.spatial.views[i].captures` for the count. A named target read by `map` must be written by an earlier view.
+
+For an in-memory edit, compile with `compileSpatialShaderSource(text, file)` from `@takten/build` in tooling and use the returned program with `surfaceHandle` and `bindUniforms`. Keep the previous binding until compilation succeeds. The build owns the shader parser, line maps and both emitters. The backend uses Three’s ShaderMaterial on WebGL2 and its native WGSL function bindings on WebGPU.
 
 Run `bun packages/backends/render-pixi/pixels/run.ts spatial-lenses` and repeat with `--webgpu` to check the project shader, scratch materials, shared capture, depth fade and HUD. The `spatial-material-error` group checks a driver rejection against the authored file and line. WebGPU preparation validates each distinct visible WGSL surface once before Three composes its pipeline.
 

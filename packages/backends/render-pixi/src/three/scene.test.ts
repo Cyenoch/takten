@@ -17,18 +17,38 @@ import {
   Light3D,
   Primitive3D,
   Surface3D,
+  Cutaway3D,
+  Decal3D,
+  SurfaceOverride3D,
+  SurfaceField,
   bindParticles3D,
   createRibbon3D,
   graphics3D,
 } from "@takten/graphics3d";
 import { type Heightfield3D, affine3D } from "@takten/math";
 import { compileParticleProgram, Particles, particlesPlugin } from "@takten/particles";
-import { effectLimits, headlessRender, Render, targetTexture, view3D } from "@takten/render";
+import {
+  BlendMode,
+  PostShader,
+  defineShader,
+  shaderHandle,
+  surfaceHandle,
+  effectLimits,
+  headlessRender,
+  Render,
+  targetTexture,
+  view3D,
+} from "@takten/render";
 import { spritePlugin } from "@takten/sprite";
 import { addTransform3D, ChildOf, Transform3D, transformPlugin } from "@takten/transform";
 import { Texture as PixiTexture } from "pixi.js";
 import {
   Color,
+  OneFactor,
+  ZeroFactor,
+  OneMinusSrcAlphaFactor,
+  OneMinusSrcColorFactor,
+  DoubleSide,
   DataTexture,
   DirectionalLight,
   Frustum,
@@ -39,9 +59,17 @@ import {
   MeshStandardMaterial,
   PointLight,
   ShaderLib,
+  ShaderMaterial,
   Vector3,
 } from "three";
 
+import { MeshBasicNodeMaterial, FunctionCallNode, OperatorNode } from "three/webgpu";
+import { faceDirection, normalWorldGeometry } from "three/tsl";
+import { createSurfaceGL } from "./deviceGL";
+import { installDecalsGPU } from "./deviceGPU";
+import { setBlend, destinationReaders } from "./blend";
+import { SpatialMaterials } from "./programs";
+import { cutSample } from "./cutaway";
 import { SpatialScene } from "./scene";
 
 function setup(
@@ -73,18 +101,31 @@ function setup(
       loss?.();
     },
     renderer: { shadowMap: { enabled: false } },
+    createProgram: createSurfaceGL,
     sample: () => map,
   };
   const map = new DataTexture(new Uint8Array(8 * 4 * 4), 8, 4);
   const assets = app.get(Assets);
+  const materials = new SpatialMaterials(app);
   const spatial = new SpatialScene(
     app,
     assets,
     device,
     () => PixiTexture.WHITE,
     (entity, of) => of === "presentation" || !hidden.has(entity),
+    materials,
   );
-  return { app, world: app.world, visuals: app.presentation, hidden, assets, spatial, device, map };
+  return {
+    app,
+    world: app.world,
+    visuals: app.presentation,
+    hidden,
+    assets,
+    spatial,
+    device,
+    map,
+    materials,
+  };
 }
 
 const view = view3D({
@@ -243,7 +284,9 @@ test("a lost beam endpoint retires just its branch, even on immediate slot reuse
   app.frame(0);
   spatial.beginFrame(1);
   const { scene } = spatial.prepareView(view);
-  expect(scene.children).toHaveLength(2);
+  const visible = scene.children.filter((mesh) => mesh.visible);
+  expect(visible).toHaveLength(1);
+  expect(visible[0]).toMatchObject({ count: 2 });
   const surviving = scene.children[1]!;
   expect(surviving.position.x).toBeCloseTo(0.5);
   world.destroyImmediate(points[1]!.entity);
@@ -305,7 +348,9 @@ test("one live program supplies independently tinted opaque instances, quads, li
   const { scene } = spatial.prepareView(view);
   expect(rows.count).toBe(2);
   const batches = scene.children.filter((o) => o instanceof InstancedMesh);
-  expect(batches).toHaveLength(2);
+  expect(batches).toHaveLength(3);
+  expect(batches[2]!.count).toBe(4);
+  expect(batches[2]!.userData.world).toBeUndefined();
   expect(batches[0]!.count).toBe(2);
   expect(batches[0]!.material).toBeInstanceOf(MeshStandardMaterial);
   expect(batches[1]!.material).toBeInstanceOf(MeshBasicMaterial);
@@ -352,6 +397,7 @@ test("one live program supplies independently tinted opaque instances, quads, li
   release();
   play.cancel();
   spatial.beginFrame(1);
+  spatial.prepareView(view);
   expect(scene.children).toHaveLength(0);
   spatial.dispose();
 });
@@ -953,4 +999,443 @@ test("shadow-only instances remain outside color and switch reach per view", () 
   expect(scene.children.some((node) => node.visible && node instanceof Mesh)).toBe(false);
   spatial.dispose();
   map.dispose();
+});
+
+test("camera, seat and texture isolate foreground coverage through fades, focus loss and device recovery", () => {
+  const { world, spatial, device, app } = setup("simulation", 16);
+  app.get(Render).setQuality("high");
+  const camera = world.spawn();
+  const roof = world.spawn(),
+    wall = world.spawn(),
+    focus = world.spawn(),
+    sun = world.spawn();
+  for (const id of [roof, wall]) {
+    addTransform3D(world, id, { z: 1 });
+    world.add(id, Primitive3D, { castShadow: true });
+  }
+  addTransform3D(world, sun);
+  world.add(sun, Light3D, { kind: "directional", castShadow: true, layer: 1 });
+  addTransform3D(world, focus);
+  world.add(roof, Cutaway3D, { group: 2, feather: 0.2, shadow: "match" });
+  const ref = { world: "game" as const, entity: camera, seat: 0 };
+  const request = {
+    at: { world: "game" as const, entity: focus },
+    radiusPixels: 32,
+    groups: 2,
+    fadeSeconds: 0.5,
+  };
+  spatial.cutaways.set(ref, request);
+  spatial.cutaways.set({ ...ref, seat: 1 }, { ...request, groups: 1 });
+  spatial.cutaways.advance(0.25);
+  const show = (seat = 0, destination?: number, pose = view.pose) => {
+    const { scene, programs } = spatial.prepareView(
+      { ...view, pose, camera, seat, layerMask: seat ? 1 : 3 },
+      destination,
+    );
+    const get = (id: EntityId) => scene.children.find((o) => o.userData.entity === id) as Mesh;
+    expect(programs).toHaveLength(0);
+    expect(cutSample.has(get(wall).material as MeshStandardMaterial)).toBe(false);
+    const root = get(roof);
+    return {
+      cut: cutSample.get(root.material as MeshStandardMaterial),
+      shadow: root.customDepthMaterial,
+    };
+  };
+  spatial.beginFrame(1);
+  const first = show();
+  expect(first.cut?.edge.y).toBeCloseTo(0.5);
+  expect(first.shadow).toBeDefined();
+  expect(device.renderer.shadowMap.enabled).toBe(true);
+  expect(show(1).cut).toBeUndefined();
+  expect(device.renderer.shadowMap.enabled).toBe(false);
+  expect(show(0, 23).cut).toBeUndefined();
+  spatial.cutaways.advance(0);
+  expect(show().cut?.edge).toEqual(first.cut!.edge);
+  for (const [x, z] of [
+    [1, 0],
+    [0, 1],
+    [-1, 0],
+    [0, -1],
+  ] as const) {
+    const pose = { ...view.pose, m00: z, m02: x, m20: -x, m22: z, m03: 5 * x, m23: 5 * z };
+    addTransform3D(world, roof, { x, z });
+    spatial.beginFrame(1);
+    expect(show(0, undefined, pose).cut?.circle.x).toBeCloseTo(0);
+    addTransform3D(world, roof, { x: -x, z: -z });
+    spatial.beginFrame(1);
+    expect(show(0, undefined, pose).cut).toBeUndefined();
+  }
+  addTransform3D(world, roof, { z: 1 });
+  world.set(roof, Cutaway3D, { shadow: "keep", mode: "stencil" });
+  spatial.beginFrame(1);
+  expect(() => show()).toThrow(/view .*group 2.*stencil/);
+  world.setField(roof, Cutaway3D, "fallback", "dither");
+  spatial.beginFrame(1);
+  expect(show().shadow).toBeUndefined();
+  expect(show().cut).toBeDefined();
+  device.lose();
+  spatial.beginFrame(1);
+  expect(show().cut).toBeUndefined();
+  spatial.cutaways.advance(0.125);
+  expect(show().cut?.edge.y).toBeCloseTo(0.25);
+  addTransform3D(world, focus, { z: 8 });
+  spatial.beginFrame(1);
+  expect(show().cut).toBeUndefined();
+  world.destroyImmediate(focus);
+  spatial.beginFrame(1);
+  expect(show().cut).toBeUndefined();
+  spatial.cutaways.set(ref, undefined);
+  expect(show().cut).toBeUndefined();
+  spatial.dispose();
+});
+
+const fieldProgram = {
+  name: "field",
+  sourceFile: "field.shader.wgsl",
+  sourceHash: "first",
+  lighting: "unlit",
+  reads: ["map"],
+  wgsl: "fn effect() {}",
+  uniforms: { gain: "float" },
+  spatial: { stage: "opaque", map: true, normal: false, color: false, depth: false, uv: true },
+  fragment: "precision highp float;",
+} as const;
+
+test("rollback expires only the restored world's surface and camera inputs", () => {
+  const { app, world, visuals, assets, spatial, materials } = setup();
+  const post = defineShader({
+    name: "exposure",
+    uniforms: { gain: "float" },
+    fragment: "vec4 effect(vec2 uv) { return source(uv) * gain; }",
+  });
+  const bind = (tag: "game" | "presentation", gain: number) => {
+    const owner = tag === "game" ? world : visuals;
+    const entity = owner.spawn();
+    addTransform3D(owner, entity);
+    owner.add(entity, Primitive3D, { kind: "plane" });
+    owner.add(entity, Surface3D, { shader: surfaceHandle(fieldProgram), texture: 23 });
+    const camera = owner.spawn();
+    owner.add(camera, PostShader, { shader: shaderHandle(assets, post) });
+    const surface = materials.bind({ world: tag, entity }, fieldProgram);
+    const filter = materials.bind({ world: tag, entity: camera }, post);
+    surface.commit({ uniforms: { gain } });
+    filter.commit({ uniforms: { gain } });
+    return { entity, camera, surface, filter };
+  };
+  const game = bind("game", 1);
+  const shown = bind("presentation", 2);
+  world.restore(world.snapshot());
+  expect(materials.current(world)?.has(game.entity)).toBe(false);
+  expect(materials.postInputs(world, game.camera)).toBeUndefined();
+  expect(() => game.surface.commit()).toThrow("stale");
+  expect(() => game.filter.commit()).toThrow("stale");
+  expect(materials.current(visuals)?.get(shown.entity)?.values?.uniforms.gain).toBe(2);
+  expect(materials.postInputs(visuals, shown.camera)?.[0]).toBe(2);
+  world.remove(game.entity, Surface3D);
+  spatial.beginFrame(1);
+  expect(spatial.prepareView(view).programs.map((program) => program.shader)).toEqual([
+    fieldProgram,
+  ]);
+  shown.surface.commit({ time: 3 });
+  shown.filter.commit({ uniforms: { gain: 4 } });
+  shown.filter.set("gain", NaN);
+  expect(() => shown.filter.commit()).toThrow(/gain/);
+  shown.filter.commit();
+  expect(materials.current(visuals)?.get(shown.entity)?.values?.time).toBe(3);
+  expect(materials.postInputs(visuals, shown.camera)?.[0]).toBe(4);
+  visuals.restore(visuals.snapshot());
+  expect(() => shown.surface.commit()).toThrow("stale");
+  expect(() => shown.filter.commit()).toThrow("stale");
+  const rebound = bind("presentation", 5);
+  app.advanceTimelineEpoch();
+  expect(() => rebound.surface.commit()).toThrow("stale");
+  expect(() => rebound.filter.commit()).toThrow("stale");
+  materials.dispose();
+  spatial.dispose();
+});
+
+test("one typed writer publishes a complete sample and expires on rebind, loss or entity recycling", () => {
+  const { world, materials } = setup();
+  const shader = fieldProgram;
+  const id = world.spawn();
+  world.add(id, Billboard3D, { texture: 23 });
+  world.add(id, Surface3D, { shader: surfaceHandle(shader), alphaMode: "blend" });
+  const owner = { world: "game" as const, entity: id };
+  const writer = materials.bind(owner, shader);
+  writer.set("gain", 2);
+  writer.commit({ time: 1 });
+  expect(materials.current(world)?.get(id)?.values).toEqual({
+    time: 1,
+    map: 23,
+    uniforms: { gain: 2 },
+  });
+  writer.set("gain", NaN);
+  expect(() => writer.commit()).toThrow(/field.shader.wgsl.*gain/);
+  expect(materials.current(world)?.get(id)?.values?.uniforms.gain).toBe(2);
+  writer.commit({ time: 2 });
+  expect(materials.current(world)?.get(id)?.values).toMatchObject({
+    time: 2,
+    uniforms: { gain: 2 },
+  });
+  const next = materials.bind(owner, shader);
+  next.commit({ map: 26, time: 2 });
+  expect(() => writer.set("gain", 3)).toThrow("stale");
+  writer.release();
+  expect(materials.current(world)?.get(id)?.values).toMatchObject({ map: 26, time: 2 });
+  materials.invalidateWriters();
+  expect(() => next.commit()).toThrow("stale");
+  const fresh = materials.bind(owner, shader);
+  world.destroyImmediate(id);
+  const again = world.spawn();
+  expect(entitySlot(again)).toBe(entitySlot(id));
+  expect(() => fresh.commit()).toThrow("stale");
+  materials.dispose();
+});
+
+test("98 transparent instances keep contiguous runs and opposite camera order with per-instance fades", () => {
+  const { world, spatial } = setup("simulation", 105);
+  const ids = Array.from({ length: 98 }, (_, i) => {
+    const id = world.spawn();
+    addTransform3D(world, id, { z: (i - 49) / 20 });
+    world.add(id, Primitive3D, { kind: "plane" });
+    world.add(id, Surface3D, {
+      kind: "basic",
+      alphaMode: "blend",
+      blend: Math.floor(i / 2) % 2 ? BlendMode.Add : BlendMode.Normal,
+      opacity: 0.5,
+    });
+    world.add(id, SurfaceOverride3D, { fields: SurfaceField.Opacity, opacity: (i + 1) / 100 });
+    return id;
+  });
+  spatial.beginFrame(1);
+  for (const reverse of [false, true]) {
+    const sign = reverse ? -1 : 1;
+    const { scene } = spatial.prepareView({
+      ...view,
+      seat: Number(reverse),
+      pose: { ...view.pose, m00: sign, m22: sign, m23: 5 * sign },
+    });
+    const batches = scene.children
+      .filter((o): o is InstancedMesh => o.visible && o instanceof InstancedMesh)
+      .sort((a, b) => a.renderOrder - b.renderOrder);
+    expect(batches).toHaveLength(49);
+    expect(batches.flatMap((o) => o.userData.entities)).toEqual(reverse ? ids.toReversed() : ids);
+    expect(batches[0]!.geometry.getAttribute("tkCoverage").getX(0)).toBeCloseTo(
+      reverse ? 0.49 : 0.005,
+    );
+    expect(batches[0]!.material).toMatchObject({ depthWrite: false, depthTest: true });
+  }
+  spatial.dispose();
+});
+
+test("a masked override replaces cutoff independently of inherited coverage and rejects an unknown slot", () => {
+  const { world, spatial } = setup();
+  const id = world.spawn();
+  addTransform3D(world, id);
+  world.add(id, Primitive3D, { kind: "plane" });
+  world.add(id, Surface3D, { alphaMode: "mask", alphaCutoff: 0.5, opacity: 0.75 });
+  world.add(id, SurfaceOverride3D, { fields: SurfaceField.Cutoff, cutoff: 0.25, opacity: 0 });
+  spatial.beginFrame(1);
+  const { scene } = spatial.prepareView(view);
+  const mesh = scene.children.find((o) => o instanceof Mesh)!;
+  expect(mesh.material).toMatchObject({
+    alphaTest: 0.25,
+    opacity: 0.75,
+    depthWrite: true,
+    transparent: false,
+  });
+  world.setField(id, SurfaceOverride3D, "slot", "Missing");
+  expect(() => spatial.beginFrame(1)).toThrow(
+    "entity " + id + " SurfaceOverride3D.slot missing: Missing",
+  );
+  spatial.dispose();
+});
+
+test("a double-sided receiver tests the visible side against the projector on both backends", () => {
+  const { world, assets, spatial, device, map } = setup();
+  const wall = world.spawn();
+  addTransform3D(world, wall);
+  world.add(wall, Primitive3D, { kind: "plane" });
+  world.add(wall, Surface3D, { kind: "basic", side: "double" });
+  const projector = world.spawn();
+  addTransform3D(world, projector, { z: 0.1 });
+  world.add(projector, Decal3D, { texture: targetTexture(assets, "print"), normalCos: 0.25 });
+  spatial.beginFrame(1);
+  const { scene } = spatial.prepareView(view);
+  const mesh = scene.children.find((o) => o.userData.entity === wall) as Mesh;
+  const material = mesh.material as MeshBasicMaterial;
+  expect(material.side).toBe(DoubleSide);
+  const shader = { ...ShaderLib.basic, uniforms: { ...ShaderLib.basic.uniforms } };
+  type Compile = Parameters<typeof material.onBeforeCompile>;
+  material.onBeforeCompile(shader as Compile[0], device.renderer as Compile[1]);
+  const glsl = shader.fragmentShader.replace(/\s/g, "");
+  expect(glsl).toContain("tkFace=normalize(cross(dFdx(tkP),dFdy(tkP)))");
+  expect(glsl).toContain("dot(axis.xyz,tkFace)<axis.w");
+  expect(glsl.match(/tkFace=/g)).toHaveLength(1);
+  const gpu = new MeshBasicNodeMaterial({ side: DoubleSide });
+  installDecalsGPU(gpu, {
+    table: map,
+    runs: [{ start: 0, count: 1, color: map }],
+    inverse: new Matrix4(),
+    size: new Vector3(128, 64, 0),
+  });
+  const paint = gpu.colorNode;
+  if (!(paint instanceof FunctionCallNode)) throw new Error("expected projected color");
+  const normal = paint.getParameters().face;
+  if (!(normal instanceof OperatorNode)) throw new Error("expected a signed receiver normal");
+  expect(normal.op).toBe("*");
+  expect(normal.aNode).toBe(normalWorldGeometry);
+  expect(normal.bNode).toBe(faceDirection);
+  gpu.dispose();
+  spatial.dispose();
+  map.dispose();
+});
+
+test("ten overlapping projectors filter by layer, preserve order, reject missing normal support and expire", () => {
+  const { world, spatial, assets } = setup("simulation", 16);
+  const floor = world.spawn();
+  addTransform3D(world, floor);
+  world.add(floor, Primitive3D, { kind: "plane" });
+  world.add(floor, Surface3D, { kind: "basic" });
+  const texture = targetTexture(assets, "ink");
+  const ids = Array.from({ length: 10 }, (_, i) => {
+    const id = world.spawn();
+    addTransform3D(world, id, { z: 0.1 });
+    world.add(id, Decal3D, { texture, layer: 1, receiverMask: 1, order: 10 - i, tint: i });
+    return id;
+  });
+  const show = (mask: number) => {
+    spatial.beginFrame(1);
+    const { scene } = spatial.prepareView({
+      ...view,
+      layerMask: mask,
+      projection: { ...view.projection, far: 130 },
+    });
+    const mesh = scene.children.find((o) => o instanceof Mesh)!;
+    return mesh.material as MeshBasicMaterial;
+  };
+  const base = show(1);
+  expect(show(3)).not.toBe(base);
+  world.setField(ids[0]!, Decal3D, "normalMap", texture);
+  expect(() => show(3)).toThrow("requires receiver normal support");
+  world.setField(ids[0]!, Decal3D, "fallback", "color");
+  expect(show(3)).not.toBe(base);
+  for (const id of ids) world.setField(id, Decal3D, "visible", false);
+  expect(show(3)).toBe(base);
+  spatial.dispose();
+});
+
+test("straight and premultiplied sources select distinct surface, billboard, program and CPU particle paths", () => {
+  const { app, world, spatial, materials, map, device } = setup("simulation", 16);
+  const associatedMap = map.clone();
+  Object.assign(device, {
+    sample: (_source: PixiTexture, role: string) =>
+      role === "premultiplied" ? associatedMap : map,
+  });
+  const program = app.get(Particles).programScene();
+  const play = program.play(
+    "paint",
+    compileParticleProgram({
+      emitters: [{ id: "ink", capacity: 1, lifetime: 1, bursts: [{ at: 0, count: 1 }] }],
+    }),
+  );
+  const encodings = ["straight", "premultiplied"] as const;
+  for (const sourceAlpha of encodings) {
+    const color = sourceAlpha === "straight" ? 0xffffff : 0xbcbcbc;
+    for (const kind of ["surface", "textured", "billboard", "program", "lit"] as const) {
+      const shader =
+        kind === "lit"
+          ? { ...fieldProgram, lighting: "pbr" as const, sourceHash: "lit" }
+          : fieldProgram;
+      const managed = kind === "program" || kind === "lit";
+      const entity = world.spawn();
+      addTransform3D(world, entity);
+      if (kind === "billboard") world.add(entity, Billboard3D, { texture: 23 });
+      else world.add(entity, Primitive3D, { kind: "plane" });
+      world.add(entity, Surface3D, {
+        kind: "basic",
+        color,
+        opacity: 0.5,
+        alphaMode: "blend",
+        sourceAlpha,
+        texture: kind === "textured" || managed ? 23 : 0,
+        shader: managed ? surfaceHandle(shader) : 0,
+      });
+      if (managed)
+        materials.bind({ world: "game", entity }, shader).commit({ uniforms: { gain: 1 } });
+    }
+    bindParticles3D(app, play.view("ink"), [
+      { kind: "billboard", color, opacity: 0.5, sourceAlpha },
+    ]);
+  }
+  program.sample(0);
+  app.frame(0);
+  spatial.beginFrame(1);
+  const { scene } = spatial.prepareView(view);
+  const meshes = scene.children.filter((o): o is Mesh => o instanceof Mesh && o.visible);
+  expect(meshes).toHaveLength(12);
+  for (const sourceAlpha of encodings) {
+    const draws = meshes.filter((mesh) =>
+      mesh.userData.particles
+        ? (mesh.material as MeshBasicMaterial).color.getHex() ===
+          (sourceAlpha === "straight" ? 0xffffff : 0xbcbcbc)
+        : world.getField(mesh.userData.entity, Surface3D, "sourceAlpha") === sourceAlpha,
+    );
+    expect(draws).toHaveLength(6);
+    for (const mesh of draws) {
+      const material = mesh.material;
+      expect(material).toMatchObject({
+        transparent: true,
+        premultipliedAlpha: sourceAlpha === "straight",
+      });
+      if (material instanceof MeshBasicMaterial && material.map)
+        expect(material.map).toBe(sourceAlpha === "straight" ? map : associatedMap);
+      if (material instanceof ShaderMaterial) expect(material.uniforms.tkMap!.value).toBe(map);
+    }
+  }
+  associatedMap.dispose();
+  materials.dispose();
+  spatial.dispose();
+  map.dispose();
+});
+
+test("transparent modes preserve coverage and isolate every destination reader", () => {
+  const { world, spatial } = setup("simulation", 16);
+  const modes = Object.values(BlendMode);
+  for (const blend of modes) {
+    const id = world.spawn();
+    addTransform3D(world, id, { z: blend * 0.1 });
+    world.add(id, Primitive3D, { kind: "plane" });
+    world.add(id, Surface3D, { kind: "basic", alphaMode: "blend", blend, opacity: 0.6 });
+  }
+  spatial.beginFrame(1);
+  const { scene } = spatial.prepareView(view);
+  const draws = scene.children
+    .filter((o): o is Mesh => o instanceof Mesh && o.visible)
+    .sort((a, b) => a.renderOrder - b.renderOrder);
+  const reads = destinationReaders(scene);
+  expect(reads).toEqual([draws[2]!, draws[5]!]);
+  for (const [i, draw] of draws.entries()) {
+    const material = draw.material as MeshBasicMaterial;
+    expect(material.depthWrite).toBe(false);
+    expect(material.depthTest).toBe(true);
+    expect(material.blendSrcAlpha).toBe(i === BlendMode.Erase ? ZeroFactor : OneFactor);
+    const copy = reads.includes(draw);
+    expect(material.blendDstAlpha).toBe(copy ? ZeroFactor : OneMinusSrcAlphaFactor);
+    expect(material.blendDst).toBe(
+      copy
+        ? ZeroFactor
+        : i === BlendMode.Screen
+          ? OneMinusSrcColorFactor
+          : i === BlendMode.Add
+            ? OneFactor
+            : OneMinusSrcAlphaFactor,
+    );
+  }
+  const material = reads[0]!.material as MeshBasicMaterial;
+  material.side = DoubleSide;
+  material.forceSinglePass = false;
+  expect(() => destinationReaders(scene)).toThrow("single-pass destination copy");
+  expect(() => setBlend(material, 6)).toThrow("unsupported blend");
+  spatial.dispose();
 });

@@ -1,4 +1,4 @@
-import { FRAME_ORDER, type App } from "@takten/core";
+import { FRAME_ORDER, type App, type WorldRef } from "@takten/core";
 import type { EntityId, World } from "@takten/ecs";
 import { PreparationFailure, type Preparation, type ModelDescriptor3D } from "@takten/assets";
 import type { Mat2d, Vec2 } from "@takten/math";
@@ -32,14 +32,16 @@ import {
   sameGlobalShaderParamsSchema,
   writeGlobalShaderParamsInto,
   type GlobalShaderParamsDef,
-  type SpatialShader,
-  type SpatialMaterialValues,
+  type SurfaceProgram,
+  type ShaderDef,
+  type UniformWriter,
   type Uniforms,
   type UniformValue,
 } from "./shader";
 import { validateSplitDividerConfig, type SplitDividerConfig } from "./splitDivider";
 import { emptyStats, type RenderStats } from "./stats";
 import type { TargetView } from "./target";
+import type { VisualPoint } from "./view3D";
 import {
   requireView2D,
   screenToWorld,
@@ -48,6 +50,7 @@ import {
   type View,
   type View2D,
   type View3D,
+  type ViewRef,
 } from "./view";
 
 /** Order of the render frame callbacks. Callbacks in between (0 by default) see this frame's views. */
@@ -102,6 +105,13 @@ interface ModelInspection {
   model(handle: number): ModelDescriptor3D | undefined;
 }
 
+export interface CutawayFocus {
+  readonly at: VisualPoint;
+  readonly groups: number;
+  readonly radiusPixels: number;
+  readonly fadeSeconds: number;
+}
+
 export type SpatialRender =
   | { readonly kind: "disabled" }
   | (ModelInspection & { readonly kind: "inspection" })
@@ -109,14 +119,11 @@ export type SpatialRender =
       readonly kind: "rendered";
       /** Capture the requested pose before emission, independently of camera preparation. */
       modelSurface(world: World, entity: EntityId, options: ModelSurfaceOptions): ModelSurface;
-      /** Override a primitive, billboard or a model's Surface3D.slot. Time is in seconds. */
-      setMaterial<U extends Uniforms>(
-        world: World,
-        entity: EntityId,
-        shader: SpatialShader<U>,
-        values: SpatialMaterialValues<NoInfer<U>>,
-      ): void;
-      clearMaterial(world: World, entity: EntityId): void;
+      bindUniforms<U extends Uniforms>(
+        owner: WorldRef,
+        shader: SurfaceProgram<U> | ShaderDef<U>,
+      ): UniformWriter<U>;
+      setCutaway(view: ViewRef, focus: CutawayFocus | undefined): void;
       /** Logical viewport coordinates, before camera post processing. */
       pick(view: View3D, x: number, y: number): Promise<SpatialPick>;
     });

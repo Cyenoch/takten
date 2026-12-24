@@ -5,7 +5,7 @@ import {
   type World,
 } from "@takten/ecs";
 import type { AssetsApi } from "@takten/assets";
-import { xxHash32Words } from "@takten/math";
+import { hashString, xxHash32Words } from "@takten/math";
 import { Effect } from "effect";
 
 import { Material, MAX_SHADER_PARAMS } from "./material";
@@ -99,11 +99,29 @@ export interface ShaderDef<U extends Uniforms = Uniforms> {
   readonly aotLayout?: ShaderUniformLayoutMeta;
 }
 
-/** Prepared transparent 3D surface. The compiler derives reads from reachable expressions. */
-export interface SpatialShader<U extends Uniforms = Uniforms> {
+export interface UniformWriter<U extends Uniforms> {
+  set<K extends keyof U & string>(name: K, value: UniformValue<U[K]>): void;
+  commit(sample?: {
+    readonly time?: number;
+    readonly map?: number;
+    readonly uniforms?: SpatialMaterialValues<U>["uniforms"];
+  }): void;
+  release(): void;
+}
+
+/** The managed program identity is independent of entity, map and per-play inputs. */
+export function surfaceHandle(shader: SurfaceProgram): number {
+  return hashString(shader.sourceFile + "#" + shader.name + ":" + shader.sourceHash) || 1;
+}
+
+/** Prepared 3D surface. The compiler derives reads from reachable expressions. */
+export interface SurfaceProgram<U extends Uniforms = Uniforms> {
   readonly name: string;
   readonly sourceFile: string;
   readonly sourceHash: string;
+  readonly lighting: "pbr" | "unlit";
+  readonly reads: readonly ("map" | "normal" | "opaqueColor" | "depth")[];
+  readonly channels?: readonly ("tangentNormal" | "materialFactors" | "emission")[];
   readonly spatial: {
     readonly stage: "opaque";
     readonly uv: boolean;
@@ -114,7 +132,7 @@ export interface SpatialShader<U extends Uniforms = Uniforms> {
   };
   readonly uniforms: U;
   readonly fragment: string;
-  readonly wgsl?: string;
+  readonly wgsl: string;
 }
 
 export interface SpatialMaterialValues<U extends Uniforms = Uniforms> {
@@ -272,7 +290,7 @@ function validateShaderDef<U extends Uniforms>(def: ShaderDef<U>): void {
   if (typeof def !== "object" || def === null || typeof def.name !== "string" || !def.name) {
     throw fail("shader definition requires a non-empty name");
   }
-  if (def.spatial !== undefined) throw fail("use spatial.setMaterial for a spatial shader");
+  if (def.spatial !== undefined) throw fail("use Surface3D.shader for a spatial shader");
   if (def.requiresMap !== undefined && typeof def.requiresMap !== "boolean")
     throw fail("requiresMap must be a boolean when provided");
   if (typeof def.fragment !== "string") {
@@ -990,7 +1008,7 @@ export function packShaderParams<U extends Uniforms>(
 
 /** Validate the complete sample before replacing any previous presentation binding. */
 export function sampleSpatialMaterial(
-  shader: SpatialShader,
+  shader: SurfaceProgram,
   values: SpatialMaterialValues,
 ): SpatialMaterialValues {
   const name = shader.sourceFile;

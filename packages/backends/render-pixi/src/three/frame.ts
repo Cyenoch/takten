@@ -11,7 +11,7 @@ import type {
   PhysicalResourceLedger,
   QualityTier,
   SpatialPick,
-  SpatialShader,
+  SurfaceProgram,
   TargetView,
   View,
   View3D,
@@ -40,6 +40,7 @@ import { yieldWarmupTask } from "../warmupTask";
 import type { SpatialDevice } from "./device";
 import { modelDescriptor, modelInstance, registerModels } from "./models";
 import { prepareIds, SpatialPicker } from "./pick";
+import { Cutaways } from "./cutaway";
 import { SpatialMaterials } from "./programs";
 import { SpatialScene } from "./scene";
 
@@ -84,7 +85,7 @@ async function validatePass(gpu: GPUDevice | undefined, submit: () => void | Pro
 }
 
 /** Three wraps the function in a larger shader. Check the original module while its line numbers are intact. */
-async function checkSurfaceModule(gpu: GPUDevice, shader: SpatialShader) {
+async function checkSurfaceModule(gpu: GPUDevice, shader: SurfaceProgram) {
   const code = shader.wgsl!;
   const module = gpu.createShaderModule({ code, label: shader.sourceFile });
   const info = await module.getCompilationInfo();
@@ -101,6 +102,7 @@ export class SpatialFrame {
   private readonly policy: ResidencyPolicy;
   private measuring = false;
   readonly materials: SpatialMaterials;
+  readonly cutaways: Cutaways;
   private completedStep: number | undefined;
   private timeline: () => boolean;
   private readonly work: NonNullable<RenderFrameDiagnostic["spatial"]>["views"][number][] = [];
@@ -126,6 +128,7 @@ export class SpatialFrame {
         throw new Error("[render-pixi] residency." + name + " must be an integer >= " + minimum);
     }
     this.materials = new SpatialMaterials(app);
+    this.cutaways = new Cutaways(app);
     this.models = registerModels(assets, platform, app, this.policy);
     this.timeline = trackRenderTimeline(app);
   }
@@ -149,6 +152,7 @@ export class SpatialFrame {
         this.materials,
         ledger,
         this.policy,
+        this.cutaways,
       ),
       picker: new SpatialPicker(this.app, device, () => this.timeline()),
     };
@@ -355,8 +359,9 @@ export class SpatialFrame {
     device.beginFrame(seconds, quality);
     const active = views.filter((view) => view.kind === "3d");
     for (const { view } of targets) if (view.kind === "3d") active.push(view);
+    this.cutaways.advance(seconds);
     scene.beginFrame(alpha, active);
-    picker.retain(active);
+    picker.retain(views, targets);
     for (let i = this.outputs.length - 1; i >= 0; i--) {
       const key = this.outputs[i]!;
       const retained =
@@ -534,6 +539,7 @@ export class SpatialFrame {
             this.materials,
             undefined,
             this.policy,
+            this.cutaways,
           );
     try {
       device.beginFrame(0, quality);
@@ -689,6 +695,8 @@ export class SpatialFrame {
     this.generation = undefined;
     if (!generation) return;
     this.outputs.length = 0;
+    this.cutaways.resetFade();
+    this.materials.invalidateWriters();
     generation.picker.dispose();
     generation.layer.destroy({ children: true });
     generation.scene.dispose();
@@ -698,6 +706,7 @@ export class SpatialFrame {
   dispose() {
     this.inspectors.clear();
     const closing = this.disconnect();
+    this.materials.dispose();
     this.models.release();
     return closing;
   }

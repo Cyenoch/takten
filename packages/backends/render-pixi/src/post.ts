@@ -115,6 +115,7 @@ export class PostRenderer {
     private readonly halfFloat: boolean,
     private readonly world?: World,
     private readonly globalGroup?: (def: GlobalShaderParamsDef) => UniformGroup,
+    private readonly postInputs?: (world: World, entity: EntityId) => Float32Array | undefined,
   ) {
     this.bloom = new BloomPass(targets, halfFloat);
   }
@@ -327,7 +328,11 @@ export class PostRenderer {
         const custom = this.shaderOf(effect.shader);
         const paramTarget = u[paramUniformName(custom)] as Float32Array;
         if (custom && world && camera !== undefined) {
-          const written = readShaderParamsInto(world, camera, PostShader, custom, paramTarget);
+          const published = this.postInputs?.(world, camera);
+          if (published) paramTarget.set(published);
+          const written =
+            published?.length ??
+            readShaderParamsInto(world, camera, PostShader, custom, paramTarget);
           paramTarget.fill(0, written);
         } else {
           paramTarget.fill(0);

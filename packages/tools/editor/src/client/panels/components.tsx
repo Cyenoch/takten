@@ -1224,7 +1224,7 @@ const Card = memo(function Card({
       !live &&
       targets[0]?.components.Model3D &&
       ((type.name === "Model3D" && field === "scene") ||
-        (type.name === "Surface3D" && field === "slot") ||
+        ((type.name === "Surface3D" || type.name === "SurfaceOverride3D") && field === "slot") ||
         (type.name === "ModelAnimation3D" && (field === "clip" || field === "clip2")));
     const isPictureAsset = !axes && isPictureFieldType(fileKinds, fieldType);
     const asset =

@@ -5,6 +5,9 @@ import { Render, registerSpatialPointSampler3D } from "@takten/render";
 import { transform3D } from "@takten/transform";
 
 import {
+  Cutaway3D,
+  Decal3D,
+  SurfaceOverride3D,
   Terrain3D,
   VisibilityRange3D,
   Interior3D,
@@ -56,6 +59,9 @@ export function graphics3D({
         Billboard3D,
         Model3D,
         Surface3D,
+        Cutaway3D,
+        Decal3D,
+        SurfaceOverride3D,
         Light3D,
         Environment3D,
         ModelAnimation3D,

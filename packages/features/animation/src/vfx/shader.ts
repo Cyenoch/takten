@@ -3,7 +3,7 @@ import {
   MAX_SHADER_UNIFORM_VECTORS,
   type ScalarUniformType,
   type ShaderDef,
-  type SpatialShader,
+  type SurfaceProgram,
   type SpatialMaterialValues,
 } from "@takten/render";
 import type { VfxGraph, VfxLibrary, Port } from "./library";
@@ -97,7 +97,7 @@ function fieldType(field: VfxField): Width {
 }
 
 export type VfxShaderBinding = Extract<ShaderNode, { op: "parameter" | "event" }>;
-export type VfxShader = (SpatialShader | ShaderDef) & {
+export type VfxShader = (SurfaceProgram | ShaderDef) & {
   readonly bindings: Readonly<Record<string, VfxShaderBinding>>;
 };
 

@@ -1,11 +1,11 @@
 import { DataError, type DataReader } from "@takten/assets";
-import type { QualityTier } from "@takten/render";
+import type { BlendOptions, QualityTier } from "@takten/render";
 import { readUse, type VfxUse } from "./library";
 import type { VfxDoc, VfxLayer } from "./types";
 
 export const VFX_TIERS = ["low", "medium", "high"] as const;
 
-export interface VfxProgramOutput {
+export interface VfxProgramOutput extends BlendOptions {
   readonly size: number;
   readonly color: number;
   readonly opacity?: number;
@@ -32,7 +32,13 @@ export function readProgramSource(source: DataReader, parameters: VfxDoc["parame
   if (source.has("fallbackReason")) source.at("fallbackReason").string();
   readUse(source.at("program"), parameters);
   if (source.has("output")) {
-    const output = source.at("output").only("size", "color", "opacity");
+    const output = source.at("output").only("size", "color", "opacity", "blend", "sourceAlpha");
+    output.optional(
+      "blend",
+      (v) => v.oneOf(["normal", "add", "multiply", "screen", "erase", "subtract"]),
+      undefined,
+    );
+    output.optional("sourceAlpha", (v) => v.oneOf(["straight", "premultiplied"]), undefined);
     output.at("size").number(Number.MIN_VALUE);
     output.at("color").integer(0, 0xffffff);
     output.optional("opacity", (v) => v.number(0, 1), 1);
@@ -66,6 +72,12 @@ export function selectVfxProfile(
     if (!("program" in source) || source.execution !== "compute") return layer;
     const enabled = source.computeTiers?.includes(quality) ?? true;
     if (compute && enabled && doc.space === "spatial") {
+      if (source.output?.blend === "multiply" || source.output?.blend === "subtract")
+        throw new DataError(
+          file,
+          ["layers", index, "source", "output", "blend"],
+          "resident particle profile requires CPU execution for destination reads",
+        );
       if (layer.material)
         throw new DataError(
           file,

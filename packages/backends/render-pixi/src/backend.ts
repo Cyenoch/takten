@@ -390,11 +390,11 @@ export class PixiRender extends RenderBase {
             if (!this.spatialFrame) throw new Error("[render-pixi] spatial renderer unavailable");
             return this.spatialFrame.modelSurface(world, entity, options);
           },
-          setMaterial: (world, entity, shader, values) => {
+          bindUniforms: (owner, shader) => {
             if (!this.spatialFrame) throw new Error("[render-pixi] spatial renderer unavailable");
-            this.spatialFrame.materials.set(world, entity, shader, values);
+            return this.spatialFrame.materials.bind(owner, shader);
           },
-          clearMaterial: (world, entity) => this.spatialFrame?.materials.clear(world, entity),
+          setCutaway: (view, focus) => this.spatialFrame?.cutaways.set(view, focus),
           pick: (view, x, y) =>
             this.spatialFrame?.pick(view, x, y) ??
             Promise.resolve({ kind: "unavailable", reason: "renderer closed" }),
@@ -1335,7 +1335,10 @@ export class PixiRender extends RenderBase {
     attachGlobalUbo(renderer, this.globalUbo);
     this.syncGlobalUbo();
     this.compositor = new Compositor(renderer, {
-      ...(this.spatialFrame && { drawSpatial: this.spatialFrame.draw }),
+      ...(this.spatialFrame && {
+        drawSpatial: this.spatialFrame.draw,
+        postInputs: (world, entity) => this.spatialFrame?.materials.postInputs(world, entity),
+      }),
       app: this.app,
       layers: this.layers,
       world: this.world,

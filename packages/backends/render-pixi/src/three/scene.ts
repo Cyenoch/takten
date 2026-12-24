@@ -2,6 +2,9 @@ import type { AssetsApi, ModelDescriptor3D } from "@takten/assets";
 import type { App } from "@takten/core";
 import { Read, type EntityId, type ReadonlyCursor, type World } from "@takten/ecs";
 import {
+  Cutaway3D,
+  Decal3D,
+  SurfaceOverride3D,
   Terrain3D,
   terrainSource,
   VisibilityRange3D,
@@ -36,6 +39,7 @@ import { transform3DRevision, sampleTransform3D } from "@takten/transform";
 import type { Texture } from "pixi.js";
 import {
   Vector3,
+  WebGPUCoordinateSystem,
   Box3,
   PointLight,
   SpotLight,
@@ -66,8 +70,11 @@ import { interiors, selectDetail, worldError, type Range, type DetailHistory } f
 import type { SpatialDevice } from "./device";
 import { hasShear, Instances, type Drawable } from "./instances";
 import { createLight, setShadow, updateLight, type SpatialLight } from "./lights";
-import { Surfaces, type SurfaceBinding } from "./materials";
-import { SpatialMaterials, type SurfaceProgram, type ProgramBinding } from "./programs";
+import { ViewMaterials } from "./viewMaterials";
+import { Decals } from "./decals";
+import { Cutaways } from "./cutaway";
+import { defaultSurface, modifySurface, Surfaces, type SurfaceBinding } from "./materials";
+import { SpatialMaterials, type DeviceProgram, type ProgramBinding } from "./programs";
 import { bytesOf, measureScene } from "./measure";
 import { textureStorage } from "./modelTextures";
 import { alignBeam, ParticleDraws } from "./particleOutputs";
@@ -212,7 +219,13 @@ function updateActor(
   data: ReadonlyCursor<typeof Model3D.schema>,
   slot: string,
   surface: SurfaceBinding | ProgramBinding | undefined,
+  world: World,
+  surfaces: Surfaces,
 ) {
+  const override = world.has(entity, SurfaceOverride3D)
+    ? world.get(entity, SurfaceOverride3D)
+    : undefined;
+  let matched = false;
   let found = false;
   const targets: Mesh[] | undefined = surface && "program" in surface ? [] : undefined;
   for (const { mesh, original } of actor.parts) {
@@ -220,7 +233,11 @@ function updateActor(
     mesh.castShadow = data.castShadow;
     mesh.receiveShadow = data.receiveShadow;
     const replace = (material: Material) => {
-      if (!surface || actor.model.slot(material) !== slot) return material;
+      const name = actor.model.slot(material);
+      const selected = override && (!override.slot || override.slot === name);
+      if (selected) matched = true;
+      if (!surface || name !== slot)
+        return selected ? surfaces.inherit(material, override) : material;
       if ("program" in surface) {
         const shader = surface.program.shader;
         for (const name of ["uv", "normal"] as const) {
@@ -239,12 +256,17 @@ function updateActor(
       found = true;
       return surface.material;
     };
-    mesh.material = !surface
-      ? original
-      : Array.isArray(original)
-        ? original.map(replace)
-        : replace(original);
+    mesh.material =
+      !surface && !override
+        ? original
+        : Array.isArray(original)
+          ? original.map(replace)
+          : replace(original);
   }
+  if (override && !matched)
+    throw new Error(
+      "[render-pixi] entity " + entity + " SurfaceOverride3D.slot missing: " + override.slot,
+    );
   if (surface && !found) {
     throw new Error(
       `[render-pixi] entity ${entity} Surface3D.slot "${slot}" missing in model ${data.skin || data.source} scene "${data.scene}"`,
@@ -276,6 +298,7 @@ function bindWorld(world: World, scene: Scene, indexed: boolean, ledger?: Physic
     primitives: world.query(Read(Primitive3D)),
     billboards: world.query(Read(Billboard3D)),
     models: world.query(Read(Model3D)),
+    decals: world.query(Read(Decal3D)),
     lights: world.query(Read(Light3D)),
     meshes: new Map<EntityId, Mesh>(),
     actors: new Map<EntityId, Actor>(),
@@ -295,6 +318,8 @@ function remove(root: Object3D): void {
 /** One flat ECS root per World and live entity. Imported hierarchies remain local to their root. */
 export class SpatialScene {
   private readonly scene = new Scene();
+  private readonly variants = new ViewMaterials();
+  private readonly decals = new Decals();
   private readonly atmosphereGL = new Atmosphere();
   private readonly fogGPU = new FogExp2(0, 0);
   private readonly detachLoss?: () => void;
@@ -504,7 +529,11 @@ export class SpatialScene {
       Partial<
         Pick<
           SpatialDevice,
-          "createProgram" | "onContextLoss" | "bindModelTextures" | "uploadModelTexture"
+          | "createProgram"
+          | "viewMaterial"
+          | "onContextLoss"
+          | "bindModelTextures"
+          | "uploadModelTexture"
         >
       > & {
         readonly renderer: { shadowMap: { enabled: boolean } };
@@ -514,6 +543,7 @@ export class SpatialScene {
     private readonly materials = new SpatialMaterials(app),
     private readonly ledger?: PhysicalResourceLedger,
     private readonly policy: ResidencyPolicy = defaultResidency,
+    readonly cutaways = new Cutaways(app),
   ) {
     this.epoch = app.timelineEpoch;
     this.uploadRemaining = policy.uploadBytesPerFrame;
@@ -531,6 +561,8 @@ export class SpatialScene {
     if (app.hasPresentation && app.presentationComponents.has(Primitive3D.name))
       this.worlds.push(bindWorld(app.presentation, this.scene, true, ledger));
     this.detachLoss = device.onContextLoss?.(() => {
+      this.materials.invalidateWriters();
+      this.cutaways.resetFade();
       this.clearResources();
     });
   }
@@ -553,6 +585,8 @@ export class SpatialScene {
   }
 
   beginFrame(alpha: number, views?: readonly View3D[]): void {
+    this.variants.begin();
+    this.decals.rows.length = 0;
     this.frame++;
     this.alpha = alpha;
     const reset =
@@ -632,6 +666,7 @@ export class SpatialScene {
         this.releaseGeometry(tile);
         this.tiles.delete(key);
       }
+    this.decals.pack();
     this.evictDormant();
     this.particles.sync(this.app, alpha, this.draws);
     this.surfaces.endFrame();
@@ -863,14 +898,50 @@ export class SpatialScene {
 
   private sync(state: WorldScene, alpha: number, views?: readonly View3D[]): void {
     const { world, lamps, actors, meshes, instances } = state;
-    const overrides = this.materials.current(world);
+    const bindings = this.materials.current(world);
     const programOf = (entity: EntityId): ProgramBinding | undefined => {
-      const sample = overrides?.get(entity);
-      return sample ? this.surfaces.program(sample) : undefined;
+      if (!world.has(entity, Surface3D) || !world.getField(entity, Surface3D, "shader")) return;
+      const sample = bindings?.get(entity);
+      if (!sample?.values)
+        throw new Error(
+          "[render-pixi] entity " + entity + " Surface3D.shader requires committed inputs",
+        );
+      const data = resolved(entity);
+      if (
+        (sample.shader.spatial.color || sample.shader.spatial.depth) &&
+        data.alphaMode !== "blend"
+      )
+        throw new Error(
+          sample.shader.sourceFile + ": opaque surface cannot read its own attachment",
+        );
+      return this.surfaces.program(
+        { shader: sample.shader, values: sample.values },
+        world.has(entity, Billboard3D) ||
+          (world.has(entity, Primitive3D) &&
+            world.getField(entity, Primitive3D, "kind") === "plane")
+          ? "plane"
+          : "mesh",
+        data.color,
+        data.opacity,
+        data.blend,
+        data.sourceAlpha,
+        data,
+      );
     };
     instances.beginFrame(this.frame);
     const of = world === this.app.world ? undefined : "presentation";
     const shown = (entity: EntityId) => this.visible(entity, of);
+    state.decals.each((entity, data) => {
+      if (!data.visible || !shown(entity)) return;
+      const pose = sampleDrawable3D(world, entity, alpha);
+      if (pose)
+        this.decals.rows.push({
+          entity,
+          domain: Number(world !== this.app.world),
+          data: world.get(entity, Decal3D),
+          pose: { ...pose },
+        });
+    });
     const seen = new Set<EntityId>();
     const meshFor = (
       entity: EntityId,
@@ -898,12 +969,24 @@ export class SpatialScene {
       mesh.frustumCulled = !hasShear(mesh.matrixWorld);
       return mesh;
     };
+    const resolved = (entity: EntityId) => {
+      const data = world.has(entity, Surface3D) ? world.get(entity, Surface3D) : defaultSurface;
+      if (data.slot && !world.has(entity, Model3D))
+        throw new Error("entity " + entity + " Surface3D.slot missing: " + data.slot);
+      if (!world.has(entity, SurfaceOverride3D)) return data;
+      const override = world.get(entity, SurfaceOverride3D);
+      if (override.slot && !world.has(entity, Model3D))
+        throw new Error("entity " + entity + " SurfaceOverride3D.slot missing: " + override.slot);
+      return !override.slot || override.slot === data.slot ? modifySurface(data, override) : data;
+    };
     const surfaceOf = (entity: EntityId, plane = false) =>
-      world.has(entity, Surface3D)
-        ? world.read(entity, Surface3D, (data) => this.surfaces.surface(data, plane))
+      world.has(entity, Surface3D) ||
+      (!world.has(entity, Model3D) && world.has(entity, SurfaceOverride3D))
+        ? this.surfaces.surface(resolved(entity), plane)
         : undefined;
 
     const submit = (entity: EntityId, draw: Drawable, mesh?: Mesh, exact?: number) => {
+      if (world.has(entity, Cutaway3D)) draw.mark = world.get(entity, Cutaway3D);
       if (!state.interiors || !world.has(entity, VisibilityRange3D)) {
         instances.add(entity, draw, mesh, this.draws);
         return;
@@ -987,7 +1070,7 @@ export class SpatialScene {
         this.tiles.set(key, geometry);
       }
       this.usedTiles.add(key);
-      const surface = surfaceOf(entity) ?? this.surfaces.surface();
+      const surface = programOf(entity) ?? surfaceOf(entity) ?? this.surfaces.surface();
       const root = meshFor(
         entity,
         this.trackGeometry(key, geometry),
@@ -1007,8 +1090,8 @@ export class SpatialScene {
       if (!transform) return;
       const surface =
         programOf(entity) ??
-        (world.has(entity, Surface3D)
-          ? world.read(entity, Surface3D, (tint) => this.surfaces.billboard(data.texture, tint))
+        (world.has(entity, Surface3D) || world.has(entity, SurfaceOverride3D)
+          ? this.surfaces.billboard(data.texture, resolved(entity))
           : this.surfaces.billboard(data.texture));
       const root = meshFor(
         entity,
@@ -1023,6 +1106,7 @@ export class SpatialScene {
         root,
         layer: data.layer,
         surface,
+        mark: world.has(entity, Cutaway3D) ? world.get(entity, Cutaway3D) : undefined,
         billboard: { width: data.width, height: data.height },
       });
     });
@@ -1081,6 +1165,8 @@ export class SpatialScene {
         data,
         surface ? world.getField(entity, Surface3D, "slot") : "",
         surface,
+        world,
+        this.surfaces,
       );
       this.trackSkeletons(actor);
       for (const { mesh } of parts) {
@@ -1130,7 +1216,7 @@ export class SpatialScene {
       this.disposeActor(actor);
       actors.delete(entity);
     }
-    instances.finish(this.draws, (mesh) => this.countBatch(mesh), this.surfaces);
+    instances.finish(this.draws, (mesh) => this.countBatch(mesh));
     seen.clear();
 
     state.lights.each((entity, data) => {
@@ -1200,6 +1286,10 @@ export class SpatialScene {
   }
 
   *reads(view: View3D): Iterable<number> {
+    for (const { data } of this.decals.rows)
+      if (showsLayer(view, data.layer))
+        for (const handle of [data.texture, data.normalMap])
+          if (handle && this.tracked(handle)) yield handle;
     const sky = this.atmosphere(view)?.sky?.image;
     if (sky && this.tracked(sky)) yield sky;
     const image = this.environment(view)?.image;
@@ -1255,6 +1345,8 @@ export class SpatialScene {
       data,
       draw.surface ? world.getField(entity, Surface3D, "slot") : "",
       draw.surface,
+      world,
+      this.surfaces,
     );
     for (const { mesh } of actor.parts)
       mesh.frustumCulled = !(
@@ -1298,7 +1390,7 @@ export class SpatialScene {
         camera,
         this.frustum,
         state.meshes,
-        (id) => !!custom?.has(id),
+        (id) => !!custom?.has(id) || world.has(id, Cutaway3D),
       );
       for (const [id, { light }] of state.lamps) {
         if (
@@ -1419,7 +1511,7 @@ export class SpatialScene {
           batch.add(entity, selected, mesh, this.selected);
         }
       }
-      batch.finish(this.selected, (mesh) => this.countBatch(mesh), this.surfaces);
+      batch.finish(this.selected, (mesh) => this.countBatch(mesh));
     }
   }
 
@@ -1429,6 +1521,7 @@ export class SpatialScene {
     width = view.viewport.width,
     height = view.viewport.height,
   ) {
+    this.variants.restore();
     const environment = this.environment(view);
     const { scene } = this;
     const key = viewKey(view, destination);
@@ -1480,7 +1573,7 @@ export class SpatialScene {
     }
     this.device.renderer.shadowMap.enabled = shadows;
     this.surfaces.beginView();
-    const programs: SurfaceProgram[] = [];
+    const programs: DeviceProgram[] = [];
     this.frustum.setFromProjectionMatrix(
       this.projectionView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse),
       camera.coordinateSystem,
@@ -1505,15 +1598,16 @@ export class SpatialScene {
       const feedback = destination && surface.handles.includes(destination);
       if ("program" in surface) {
         // A slot can be culled independently of the rest of the model.
+        if (feedback)
+          throw new Error(
+            surface.program.shader.sourceFile + ": cannot read writing attachment " + destination,
+          );
         const visible = targets
           ? targets.some((mesh) => mesh.visible && inView(mesh))
           : inView(root);
-        const handle = surface.handles[0];
-        const image = handle && visible && !feedback ? this.textureOf(handle) : undefined;
-        surface.material.visible = visible && !feedback && (!handle || !!image);
+        surface.material.visible = visible && this.surfaces.bind(surface);
         if (!targets) root.visible = surface.material.visible;
         if (!surface.material.visible) continue;
-        surface.program.update(surface.values, image && this.device.sample(image));
         programs.push(surface.program);
       } else root.visible = !feedback && this.surfaces.bind(surface);
     }
@@ -1547,9 +1641,39 @@ export class SpatialScene {
       this.transparent.set(key, (transparent = new Instances(this.scene, this.ledger)));
     transparent.beginFrame(this.frame);
     transparent.transparent(draws, camera, this.app.world, this.originalOrder, inView);
-    transparent.finish(undefined, (mesh) => this.countBatch(mesh));
-    this.activeTransparent = transparent;
+    const spans: Drawable[] = [];
+    transparent.finish(spans, (mesh) => this.countBatch(mesh));
     if (!gpu) this.atmosphereGL.bind(scene, view, fog);
+    const focus = this.cutaways.sample(
+      view,
+      destination,
+      this.projectionView,
+      this.alpha,
+      width,
+      height,
+      camera.coordinateSystem === WebGPUCoordinateSystem ? 0 : -1,
+    );
+    this.variants.apply(
+      [...draws, ...spans],
+      view,
+      focus,
+      this.decals,
+      this.projectionView,
+      width,
+      height,
+      (handle, data) => {
+        if (handle === destination) throw new Error("Decal3D cannot read writing target " + handle);
+        const texture = this.textureOf(handle);
+        return texture && this.device.sample(texture, data ? "data" : "color");
+      },
+      this.device.viewMaterial,
+    );
+
+    for (const [index, program] of programs.entries()) {
+      const material = this.variants.programMaterial(program.material);
+      if (material !== program.material) programs[index] = { ...program, material };
+    }
+    this.activeTransparent = transparent;
     return {
       scene,
       camera,
@@ -1560,6 +1684,8 @@ export class SpatialScene {
   }
 
   private clearResources() {
+    this.variants.dispose();
+    this.decals.dispose();
     for (const batch of this.transparent.values()) batch.dispose();
     this.transparent.clear();
     this.activeBatches.length = 0;

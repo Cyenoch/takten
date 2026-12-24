@@ -7,7 +7,13 @@ import {
   type ParticleRows3D,
   type RibbonPoint3D,
 } from "@takten/graphics3d";
-import { effectLimits, Render, type ParticleOutputDiagnostic, type View3D } from "@takten/render";
+import {
+  blendModes,
+  effectLimits,
+  Render,
+  type ParticleOutputDiagnostic,
+  type View3D,
+} from "@takten/render";
 import {
   Box3,
   BufferAttribute,
@@ -237,6 +243,9 @@ export class ParticleDraws {
       const h = Math.min(1, box.max.y) - Math.max(-1, box.min.y);
       if (w > 0 && h > 0) area += w * h;
     }
+    for (const mesh of this.scene.children)
+      if (mesh instanceof InstancedMesh && mesh.userData.particles && mesh.userData.entities)
+        add(mesh);
     for (const mesh of this.strips.values()) if (mesh.geometry.drawRange.count) add(mesh);
     for (const pool of this.objects.values())
       for (const mesh of pool) if (mesh instanceof Mesh) add(mesh);
@@ -307,7 +316,10 @@ export class ParticleDraws {
           trim(pool, count);
         } else {
           const batch =
-            binding.kind === "mesh" && binding.opacity === undefined && !binding.material;
+            binding.kind === "mesh" &&
+            binding.opacity === undefined &&
+            !binding.material &&
+            !binding.blend;
           const geometry = this.geometryFor(
             binding.kind === "mesh" ? (binding.shape ?? "box") : "plane",
           );
@@ -348,12 +360,16 @@ export class ParticleDraws {
       points -= count;
       this.trailPoints += count;
       stale.delete(binding);
+      const mode = blendModes[binding.material?.blend ?? binding.blend ?? "normal"];
+      const encoding = binding.material?.sourceAlpha ?? binding.sourceAlpha;
       const sample = sampleParticleMaterial3D(binding, requested - 1);
       const surface = sample
-        ? this.surfaces.program(sample, "strip")
+        ? this.surfaces.program(sample, "strip", 0xffffff, 1, mode, encoding)
         : this.surfaces.particle({
             texture: binding.texture,
             blend: true,
+            mode,
+            sourceAlpha: encoding,
             plane: true,
             vertexColors: true,
           });
@@ -444,15 +460,26 @@ export class ParticleDraws {
         position.addVectors(a, b).multiplyScalar(0.5);
         size.set(length, scalar(particles, row, binding.width), 1);
       } else transform(binding, row);
+      const mode = blendModes[binding.material?.blend ?? binding.blend ?? "normal"];
+      const encoding = binding.material?.sourceAlpha ?? binding.sourceAlpha;
       const sample = sampleParticleMaterial3D(binding, row);
       const color = scalar(particles, row, binding.color ?? 0xffffff);
       const opacity = scalar(particles, row, binding.opacity ?? 1);
       const surface = sample
-        ? this.surfaces.program(sample, shape === "plane" ? "plane" : "mesh", color, opacity)
+        ? this.surfaces.program(
+            sample,
+            shape === "plane" ? "plane" : "mesh",
+            color,
+            opacity,
+            mode,
+            encoding,
+          )
         : this.surfaces.particle({
             texture,
             lit,
             blend: true,
+            mode,
+            sourceAlpha: encoding,
             plane: shape === "plane",
             color,
             opacity,

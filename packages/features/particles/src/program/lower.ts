@@ -39,6 +39,8 @@ export function lowerParticles(
     );
   if (emitters.length > 64) return "particle compute exceeds 64 emitters";
   for (const [id, out] of Object.entries(options.outputs ?? {})) {
+    if (out.blend === "multiply" || out.blend === "subtract")
+      return id + ": resident particle profile requires CPU execution for destination reads";
     if (
       !emitters.some((e) => e.def.id === id) ||
       !(out.size > 0 && Number.isFinite(Math.fround(out.size))) ||

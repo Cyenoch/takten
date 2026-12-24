@@ -241,7 +241,15 @@ export const createVfxStage = Effect.fn("Vfx.stage")(function* (
           shaders.set(
             name,
             spatial
-              ? { ...common, spatial, sourceHash, sourceFile }
+              ? {
+                  ...common,
+                  spatial,
+                  sourceHash,
+                  sourceFile,
+                  lighting: shader.lighting!,
+                  channels: shader.channels,
+                  reads: shader.reads!,
+                }
               : { ...common, requiresMap: shader.builtins.map },
           );
         }

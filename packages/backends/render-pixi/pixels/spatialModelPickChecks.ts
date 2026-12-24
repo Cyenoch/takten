@@ -1,3 +1,4 @@
+import { surfaceHandle } from "@takten/render";
 import {
   Animations,
   animationPlugin,
@@ -8,10 +9,17 @@ import {
 } from "@takten/animation";
 import type { AssetRegistry, ModelDescriptor3D } from "@takten/assets";
 import type { PublishedAssets } from "@takten/build/runtime";
-import { Camera2D, Camera3D } from "@takten/camera";
+import { Camera2D, Camera3D, LocalCamera } from "@takten/camera";
 import { MAX_CAPACITY, entitySlot, type World } from "@takten/ecs";
-import { Light3D, Model3D, ModelAnimation3D, Primitive3D, Surface3D } from "@takten/graphics3d";
-import { RenderTarget2D, targetTexture, type SpatialShader } from "@takten/render";
+import {
+  Cutaway3D,
+  Light3D,
+  Model3D,
+  ModelAnimation3D,
+  Primitive3D,
+  Surface3D,
+} from "@takten/graphics3d";
+import { RenderTarget2D, targetTexture, type SurfaceProgram } from "@takten/render";
 import { Sprite } from "@takten/sprite";
 import { addTransform, addTransform3D } from "@takten/transform";
 import { Deferred, Effect } from "effect";
@@ -19,7 +27,7 @@ import { Deferred, Effect } from "effect";
 import { check, close, shots } from "./report";
 import { makeApp, type Scene } from "./scene";
 
-declare const TEST_PATTERN: SpatialShader;
+declare const TEST_PATTERN: SurfaceProgram;
 
 function pick(s: Scene, x: number, y: number) {
   const { spatial, views } = s.render;
@@ -214,7 +222,17 @@ async function fox() {
     await Effect.runPromise(assets.whenLoaded([map]));
     world.add(actor, Surface3D, { slot: "fox_material" });
     world.flush();
-    render.spatial.setMaterial(world, actor, TEST_PATTERN, { time: 0, map, uniforms: {} });
+    world.set(actor, Surface3D, {
+      shader: surfaceHandle(TEST_PATTERN),
+      alphaMode: "blend",
+      color: 0xffffff,
+      sourceAlpha: "premultiplied",
+      wrapU: "repeat",
+      wrapV: "repeat",
+    });
+    render.spatial
+      .bindUniforms({ world: "game", entity: actor }, TEST_PATTERN)
+      .commit({ time: 0, map, uniforms: {} });
     for (const [seconds, pose] of [
       [0, initial],
       [0.25, stride],
@@ -237,7 +255,6 @@ async function fox() {
         { mismatches, red, green },
       );
     }
-    render.spatial.clearMaterial(world, actor);
     world.remove(actor, Surface3D);
     s.frame();
     await sameColor(s, "clearing the slot restores the original material", stride);
@@ -479,7 +496,15 @@ async function modelParts() {
     await verify("the morphed triangle and both imported slots select their model", 64, 32);
     world.add(actor, Surface3D, { slot: "Green" });
     world.flush();
-    spatial.setMaterial(world, actor, TEST_PATTERN, {
+    world.set(actor, Surface3D, {
+      shader: surfaceHandle(TEST_PATTERN),
+      alphaMode: "blend",
+      color: 0xffffff,
+      sourceAlpha: "premultiplied",
+      wrapU: "repeat",
+      wrapV: "repeat",
+    });
+    spatial.bindUniforms({ world: "game", entity: actor }, TEST_PATTERN).commit({
       time: 0,
       map: assets.texture("white"),
       uniforms: {},
@@ -490,7 +515,6 @@ async function modelParts() {
       /pattern\.shader\.wgsl.*Green.*missing uv/.test(invalid.detail),
       invalid.detail,
     );
-    spatial.clearMaterial(world, actor);
     world.remove(actor, Surface3D);
     world.flush();
     function reload(weight: number) {
@@ -624,7 +648,102 @@ async function highestSlots() {
   }
 }
 
+async function cutawayPicks() {
+  const s = await makeApp(256, 128, { graphics3D: true });
+  const { world, render, assets } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    const { spatial } = render;
+    if (spatial.kind !== "rendered") throw new Error("expected spatial render");
+    const camera = (seat: number, portrait = false) => {
+      const id = world.spawn();
+      addTransform3D(world, id, { z: 4 });
+      world.add(id, Camera3D, {
+        projection: "orthographic",
+        height: 2,
+        viewportWidth: portrait ? 1 : 0.5,
+        viewportX: seat * 0.5,
+      });
+      if (!portrait) s.app.get(LocalCamera).setSeat(id, seat);
+      return { world: "game" as const, entity: id, seat };
+    };
+    const left = camera(0),
+      right = camera(1);
+    const held = { ...camera(0, true), destination: targetTexture(assets, "held-roof") };
+    world.add(held.entity, RenderTarget2D, {
+      texture: held.destination,
+      width: 128,
+      height: 128,
+      everyFrames: 0,
+    });
+    const plane = (z: number, color: number, scaleX = 2) => {
+      const id = world.spawn();
+      addTransform3D(world, id, { z, scaleX, scaleY: 2 });
+      world.add(id, Primitive3D, { kind: "plane" });
+      world.add(id, Surface3D, { kind: "basic", color });
+      return id;
+    };
+    const ground = plane(0, 0x00ff00),
+      roof = plane(1, 0xff0000),
+      wall = plane(2, 0x0000ff, 0.1);
+    world.add(roof, Cutaway3D, { mode: "clip", feather: 0 });
+    const focus = (x: number) => ({
+      at: { x, y: 0, z: 0 },
+      groups: 1,
+      radiusPixels: 38,
+      fadeSeconds: 0,
+    });
+    spatial.setCutaway(left, focus(-0.5));
+    spatial.setCutaway(right, focus(0.5));
+    spatial.setCutaway(held, focus(-0.5));
+    render.requestFrameDiagnostic();
+    s.frame();
+    const diagnostic = render.consumeFrameDiagnostic()?.spatial?.views;
+    const image = await s.pixels();
+    const colors = [32, 64, 96, 160, 192, 224].map((x) => image.at(x, 64));
+    const red = [255, 0, 0],
+      green = [0, 255, 0],
+      blue = [0, 0, 255];
+    check(
+      "two seat-local openings preserve an unmarked wall and ordinary depth",
+      close(colors, [green, blue, red, red, blue, green]) &&
+        diagnostic?.every((item) => item.captures === 0) === true,
+      { colors, diagnostic },
+    );
+    const picks = [];
+    for (const x of [32, 64, 96, 160, 192, 224]) {
+      const view = render.views.find((v) => v.seat === (x < 128 ? 0 : 1));
+      if (view?.kind !== "3d") throw new Error("missing seat");
+      const hit = await spatial.pick(view, x, 64);
+      picks.push(hit.kind === "hit" ? hit.entity : hit.kind);
+    }
+    check(
+      "displayed picks agree at every opening, wall and intact roof",
+      picks.join() === [ground, wall, roof, roof, wall, ground].join(),
+      picks,
+    );
+    spatial.setCutaway(held, undefined);
+    spatial.setCutaway(left, undefined);
+    s.frame();
+    const portrait = render.targetViews[0]?.view;
+    if (portrait?.kind !== "3d") throw new Error("missing target");
+    const frozen = await spatial.pick(portrait, 32, 64),
+      live = await pick(s, 32, 64);
+    check(
+      "the portrait keeps its opening after the canvas clears",
+      frozen.kind === "hit" &&
+        frozen.entity === ground &&
+        live.kind === "hit" &&
+        live.entity === roof,
+      { frozen: frozen.kind, live: live.kind },
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
 export const SPATIAL_MODEL_PICK_SUITES = {
+  "spatial-pick-cutaway": cutawayPicks,
   "spatial-pick-model-fox": fox,
   "spatial-pick-model-parts": modelParts,
   "spatial-pick-model-slots": highestSlots,

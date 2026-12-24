@@ -1,6 +1,10 @@
 import type { EntityId, World } from "@takten/ecs";
 import {
   DoubleSide,
+  BufferGeometry,
+  InstancedBufferAttribute,
+  MeshBasicMaterial,
+  MeshStandardMaterial,
   InstancedMesh,
   Mesh,
   SkinnedMesh,
@@ -12,10 +16,12 @@ import {
   type Sphere,
 } from "three";
 import type { BatchStats, PhysicalResourceLedger } from "@takten/render";
+import { destinationMode } from "./blend";
 import type { ProgramBinding } from "./programs";
-import type { SurfaceBinding, Surfaces } from "./materials";
+import type { SurfaceBinding } from "./materials";
 
 export interface Drawable {
+  mark?: import("./cutaway").Mark;
   readonly root: Object3D;
   readonly layer: number;
   readonly surface: SurfaceBinding | ProgramBinding | undefined;
@@ -26,7 +32,7 @@ export interface Drawable {
 }
 
 interface Member {
-  readonly world: World;
+  readonly world?: World;
   readonly entity: EntityId;
   readonly mesh: Mesh;
   readonly draw: Drawable;
@@ -67,6 +73,17 @@ function writeInstances(batch: InstancedMesh, members: Member[]): void {
         batch.instanceColor.needsUpdate = true;
       }
     }
+    const coverage = batch.geometry.getAttribute("tkCoverage");
+    if (coverage && draw.surface && !("program" in draw.surface)) {
+      const { opacity, alphaTest } = draw.surface.material;
+      if (
+        coverage.getX(index) !== Math.fround(opacity) ||
+        coverage.getY(index) !== Math.fround(alphaTest)
+      ) {
+        coverage.setXY(index, opacity, alphaTest);
+        coverage.needsUpdate = true;
+      }
+    }
     const matrix = mesh.matrixWorld;
     for (let j = 0; j < 16; j++) {
       if (attribute.array[index * 16 + j] === Math.fround(matrix.elements[j]!)) continue;
@@ -87,12 +104,15 @@ function writeInstances(batch: InstancedMesh, members: Member[]): void {
   }
   if (last !== -1 || batch.count !== members.length || !batch.boundingSphere) {
     batch.count = members.length;
+    batch.boundingBox = null;
     batch.computeBoundingSphere();
   }
 }
 
 interface Batch {
   mesh: InstancedMesh;
+  base?: MeshBasicMaterial | MeshStandardMaterial;
+  coverage?: InstancedBufferAttribute;
   id?: number;
   reallocations: number;
   lowFrames: number;
@@ -107,6 +127,7 @@ function fallback(mesh: Mesh, draw: Drawable) {
   if (mesh instanceof InstancedMesh) return "imported instances";
   if (mesh.morphTargetInfluences) return "morph targets";
   if (Array.isArray(mesh.material)) return "material groups";
+  if (destinationMode.has(mesh.material)) return "destination copy";
   if (draw.surface && "program" in draw.surface) return "custom program";
   if (
     mesh.material.transparent &&
@@ -124,10 +145,11 @@ function compatibility(mesh: Mesh, draw: Drawable) {
     throw new Error("[render-pixi] material groups require individual submission");
   const surface = draw.surface;
   const material =
-    surface && !("program" in surface) && mesh === draw.root && !mesh.material.transparent
-      ? [surface.layout, mesh.material.opacity, mesh.material.alphaTest].join("/")
+    surface && !("program" in surface) && mesh === draw.root && mesh.material === surface.material
+      ? surface.layout
       : mesh.material.id;
   return [
+    draw.mark && JSON.stringify(draw.mark),
     mesh.geometry.id,
     material,
     draw.layer,
@@ -203,22 +225,34 @@ export class Instances {
           : mesh.material.transparent && mesh.material.visible;
         if (!blended || !inView(mesh)) return;
         const { entity, world } = root.userData;
-        const reason = !world
-          ? "effect"
-          : (fallback(mesh, draw) ?? (root !== mesh ? "model hierarchy" : undefined));
+        const reason =
+          fallback(mesh, draw) ??
+          (root !== mesh
+            ? "model hierarchy"
+            : draw.displacedBounds
+              ? "displaced bounds"
+              : undefined);
         if (!originalOrder.has(mesh)) originalOrder.set(mesh, mesh.renderOrder);
         if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
         const depth = z
           .copy(mesh.geometry.boundingSphere!.center)
           .applyMatrix4(mesh.matrixWorld)
           .applyMatrix4(camera.matrixWorldInverse).z;
-        ordered.push({ draw, mesh, entity, world, depth, order: originalOrder.get(mesh)!, reason });
+        ordered.push({
+          draw,
+          mesh,
+          entity: entity ?? mesh.id,
+          world,
+          depth,
+          order: originalOrder.get(mesh)!,
+          reason,
+        });
       });
     }
     ordered.sort(
       (a, b) =>
-        a.order - b.order ||
         a.depth - b.depth ||
+        a.order - b.order ||
         Number(a.world !== game) - Number(b.world !== game) ||
         (a.entity ?? 0) - (b.entity ?? 0) ||
         a.mesh.id - b.mesh.id,
@@ -234,7 +268,8 @@ export class Instances {
         last = undefined;
         continue;
       }
-      const key = (world === game ? "game/" : "presentation/") + compatibility(mesh, draw);
+      const domain = !world ? "particle/" : world === game ? "game/" : "presentation/";
+      const key = domain + compatibility(mesh, draw);
       if (key !== last) {
         const index = runs.get(key) ?? 0;
         runs.set(key, index + 1);
@@ -246,11 +281,7 @@ export class Instances {
     }
   }
 
-  finish(
-    draws: Drawable[] | undefined,
-    onCreate: (mesh: InstancedMesh) => void,
-    surfaces?: Surfaces,
-  ): void {
+  finish(draws: Drawable[], onCreate: (mesh: InstancedMesh) => void): void {
     for (const [key, batch] of this.batches) {
       if ((this.groups.get(key)?.length ?? 0) < 2) this.drop(key, batch);
     }
@@ -258,18 +289,18 @@ export class Instances {
       const { mesh, draw, world } = members[0]!;
       const count = members.length;
       if (count === 1) {
-        draws?.push(draw);
+        if (Array.isArray(mesh.material) || !mesh.material.transparent) draws.push(draw);
+        else this.separate.push({ draw, reason: "transparent order or layout" });
         continue;
       }
       let batch = this.batches.get(key);
       const tint =
-        surfaces &&
         draw.surface &&
         !("program" in draw.surface) &&
         mesh === draw.root &&
         (batch?.mesh.instanceColor ||
           members.some((member) => member.mesh.material !== mesh.material))
-          ? surfaces.instanced(draw.surface)
+          ? draw.surface
           : undefined;
       let reallocations = 0;
       if (batch) {
@@ -285,16 +316,30 @@ export class Instances {
       if (!batch) {
         let capacity = 2;
         while (capacity < count) capacity *= 2;
-        const instanced = new InstancedMesh(mesh.geometry, mesh.material, capacity);
+        // Only a batch with independent tint/fade needs a private attribute layout.
+        const geometry = tint ? new BufferGeometry() : mesh.geometry;
+        const coverage = tint
+          ? new InstancedBufferAttribute(new Float32Array(capacity * 2), 2)
+          : undefined;
+        if (coverage) {
+          geometry.setIndex(mesh.geometry.index);
+          for (const [name, attribute] of Object.entries(mesh.geometry.attributes))
+            geometry.setAttribute(name, attribute);
+          geometry.setAttribute("tkCoverage", coverage);
+          geometry.setDrawRange(mesh.geometry.drawRange.start, mesh.geometry.drawRange.count);
+        }
+        const instanced = new InstancedMesh(geometry, mesh.material, capacity);
         if (tint) instanced.setColorAt(0, tint.material.color);
         instanced.layers.mask = mesh.layers.mask;
         instanced.castShadow = mesh.castShadow;
         instanced.receiveShadow = mesh.receiveShadow;
-        instanced.userData = { world, entities: [] };
+        instanced.userData = { world, entities: [], sourceGeometry: mesh.geometry };
         onCreate(instanced);
         this.scene.add(instanced);
         const created: Batch = {
           mesh: instanced,
+          coverage,
+          base: tint?.material.clone(),
           lowFrames: 0,
           lastFrame: this.frame,
           reallocations,
@@ -313,14 +358,37 @@ export class Instances {
         batch = created;
       }
       const instance = batch.mesh;
-      instance.material = tint?.material ?? mesh.material;
+      let surface = draw.surface;
+      if (batch.base && tint) {
+        const base = batch.base;
+        base.color.setHex(0xffffff);
+        base.opacity = 1;
+        base.alphaTest = 0;
+        if (tint.material.transparent) {
+          if (base.map !== tint.material.map) base.needsUpdate = true;
+          base.map = tint.material.map;
+          if (
+            base instanceof MeshStandardMaterial &&
+            tint.material instanceof MeshStandardMaterial
+          ) {
+            base.normalMap = tint.material.normalMap;
+            base.emissiveMap = tint.material.emissiveMap;
+          }
+        }
+        surface = { ...tint, material: base };
+      }
+      instance.material = batch.base ?? mesh.material;
       const attribute = instance.instanceMatrix;
       const colorVersion = instance.instanceColor?.version;
+      const coverageVersion = batch.coverage?.version;
       if (this.ledger?.tracking && !this.ledger.isLive(batch.id))
         batch.id = this.ledger.create({
           resourceClass: "buffer",
           owner: "spatial.instances:" + key,
-          bytes: attribute.array.byteLength + (instance.instanceColor?.array.byteLength ?? 0),
+          bytes:
+            attribute.array.byteLength +
+            (instance.instanceColor?.array.byteLength ?? 0) +
+            (batch.coverage?.array.byteLength ?? 0),
         });
       batch.lastFrame = this.frame;
       batch.submitted = 0;
@@ -333,10 +401,18 @@ export class Instances {
         (!batch.initialized || instance.instanceColor.version !== colorVersion)
       )
         batch.uploads += instance.instanceColor.array.byteLength;
+      if (batch.coverage && (!batch.initialized || batch.coverage.version !== coverageVersion))
+        batch.uploads += batch.coverage.array.byteLength;
       instance.userData.modelInstance = draw.root.userData.modelInstance;
+      instance.userData.particles = draw.root.userData.particles;
       instance.renderOrder = mesh.renderOrder;
       instance.visible = true;
-      draws?.push({ root: instance, layer: draw.layer, surface: tint ?? draw.surface });
+      draws.push({
+        mark: draw.mark,
+        root: instance,
+        layer: draw.layer,
+        surface,
+      });
     }
   }
 
@@ -381,7 +457,7 @@ export class Instances {
     for (const { draw, reason } of this.separate)
       if (draw.root.visible)
         out.push({
-          key: String(draw.root.userData.entity),
+          key: String(draw.root.userData.entity ?? draw.root.id),
           capacity: 1,
           instances: 1,
           draws: this.fallbackDraws.get(draw.root) ?? 0,
@@ -398,6 +474,14 @@ export class Instances {
 
   private drop(key: string, batch: Batch) {
     batch.mesh.removeFromParent();
+    if (batch.coverage) {
+      const geometry = batch.mesh.geometry;
+      geometry.setIndex(null);
+      for (const name of Object.keys(geometry.attributes))
+        if (name !== "tkCoverage") geometry.deleteAttribute(name);
+      geometry.dispose();
+      batch.base?.dispose();
+    }
     batch.mesh.dispose();
     if (batch.id !== undefined) this.ledger?.release(batch.id);
     this.batches.delete(key);

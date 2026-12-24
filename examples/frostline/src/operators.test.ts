@@ -11,7 +11,7 @@ import {
   presentationAnimation,
 } from "@takten/animation";
 import { Camera3D } from "@takten/camera";
-import { Billboard3D, Model3D, Surface3D } from "@takten/graphics3d";
+import { Billboard3D, Model3D, Cutaway3D } from "@takten/graphics3d";
 import { Render, RenderTarget2D } from "@takten/render";
 import { recordingFromBytes, ReplayPlayer, replayPlugin } from "@takten/replay";
 import { Transform3D } from "@takten/transform";
@@ -183,7 +183,7 @@ test("menu splash disables main 3D camera until deploy, lamps use billboards, an
     const { app, platform } = game;
     const cameras = app.presentation.query(Camera3D);
     const billboards = app.presentation.query(Billboard3D);
-    const fadedModels = app.presentation.query(Model3D, Surface3D);
+    const roofs = app.presentation.query(Model3D, Cutaway3D);
     const mainActive = () => {
       let active = false;
       cameras.each((id, cam) => {
@@ -197,17 +197,14 @@ test("menu splash disables main 3D camera until deploy, lamps use billboards, an
     game.frame(2);
     platform.input.emit({ type: "keyup", code: "Enter" });
     expect(mainActive()).toBe(true);
-    // 3 streetlamp halos + 1 relay beacon + 1 cutaway lens = 5 billboards.
+    // Three streetlamp halos and the relay beacon.
     expect(billboards.count()).toBeGreaterThanOrEqual(4);
     // Walk north near low cover (crate1 at (-3, 10), barricade1 at (1.5, 12.4)) and verify no non-foreground model fades.
     platform.input.emit({ type: "keydown", code: "KeyW" });
     game.frame(30);
     platform.input.emit({ type: "keyup", code: "KeyW" });
-    let lowCoverFaded = 0;
-    fadedModels.each((_, model, surface) => {
-      if (model.layer !== foregroundLayer && surface.alphaMode === "blend") lowCoverFaded++;
-    });
-    expect(lowCoverFaded).toBe(0);
+    expect(roofs.count()).toBeGreaterThan(0);
+    roofs.each((_, model) => expect(model.layer).toBe(foregroundLayer));
   } finally {
     await game.close();
   }

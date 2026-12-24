@@ -25,6 +25,23 @@ const spatialUniforms = new Set([
   "isOrthographic",
 ]);
 
+// MeshStandardMaterial binds these names in the same fragment stage as the lit entry.
+const standardUniforms = new Set([
+  "diffuse",
+  "emissive",
+  "roughness",
+  "metalness",
+  "opacity",
+  "alphaTest",
+  "normalMap",
+  "normalScale",
+  "emissiveMap",
+  "envMap",
+  "envMapIntensity",
+  "envMapRotation",
+  "receiveShadow",
+]);
+
 /** Compiles a single unified `.shader.wgsl` source string into GLSL ES 3.00, WGSL, layout metadata, and line maps. */
 export function compileShaderProgram(
   source: string,
@@ -60,6 +77,7 @@ export function compileShaderProgram(
       commentDirs.target !== "planar" &&
       (Object.hasOwn(SURFACE_INPUTS, decl.name) ||
         spatialUniforms.has(decl.name) ||
+        (commentDirs.target === "pbr" && standardUniforms.has(decl.name)) ||
         decl.name.startsWith("tk") ||
         decl.name === "taktenSurface")
     ) {
@@ -94,14 +112,31 @@ export function compileShaderProgram(
   const std140 = computeStd140Layout(uniformsMap, file, uniformLines);
   const uParams = computePackedParamLayout(uniformsMap, file, uniformLines, name);
   function variant(name: string, isSpatial: boolean): CompiledShader {
+    const pbr = commentDirs.target === "pbr";
+    const channels = (["tangentNormal", "materialFactors", "emission"] as const).filter(
+      (name) => pbr && program.functions.some((fn) => fn.name === name),
+    );
     const checker = new ShaderChecker(
       file,
       uniformsMap,
       program.consts,
       program.functions,
       isSpatial,
+      channels,
     );
     const spatial = checker.spatialInputs;
+    if (spatial && pbr) {
+      if (spatial.color || spatial.depth)
+        throw new ShaderCompileError(
+          file,
+          1,
+          "opaque PBR surface cannot read its own " + (spatial.color ? "opaqueColor" : "depth"),
+        );
+      spatial.normal = true;
+    }
+    const reads = (["map", "normal", "opaqueColor", "depth"] as const).filter(
+      (input) => spatial?.[input === "opaqueColor" ? "color" : input],
+    );
 
     const glsl = emitTargetCode(
       "glsl",
@@ -113,6 +148,7 @@ export function compileShaderProgram(
       spatial,
       uniformsMap,
       nodeLocations,
+      pbr ? channels : undefined,
     );
     const wgsl = emitTargetCode(
       "wgsl",
@@ -124,6 +160,7 @@ export function compileShaderProgram(
       spatial,
       uniformsMap,
       nodeLocations,
+      pbr ? channels : undefined,
     );
 
     return {
@@ -135,7 +172,7 @@ export function compileShaderProgram(
       uniformLines,
       std140,
       uParams,
-      ...(spatial && { spatial }),
+      ...(spatial && { spatial, lighting: pbr ? "pbr" : "unlit", reads, channels }),
       builtins: checker.usedBuiltins,
       fragment: glsl.code,
       wgsl: wgsl.code,
@@ -148,5 +185,5 @@ export function compileShaderProgram(
     const planar = variant(name, false);
     return { ...planar, surface: variant(name + "-spatial", true) };
   }
-  return variant(name, commentDirs.target === "spatial");
+  return variant(name, commentDirs.target !== "planar");
 }

@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { readVfx, VFX_SUFFIX, type VfxDoc } from "@takten/animation/vfx";
-import type { ShaderDef, SpatialShader } from "@takten/render";
+import type { ShaderDef, SurfaceProgram } from "@takten/render";
 import { isPlainRecord, type Project } from "@takten/tools-host";
 
 import { scanAssets } from "../assets";
@@ -100,13 +100,28 @@ export function compileShaderSource(source: string, file: string): CompiledShade
 }
 
 /** Prepare an in-memory material edit with the same checker and emitters as a project build. */
-export function compileSpatialShaderSource(source: string, file: string): SpatialShader {
+export function compileSpatialShaderSource(source: string, file: string): SurfaceProgram {
   const unit = compileShaderSource(source, file);
   const compiled = unit.surface ?? unit;
-  if (!compiled.spatial)
-    throw new ShaderCompileError(file, 1, "expected // @spatial opaque or // @material");
+  if (!compiled.spatial || !compiled.lighting || !compiled.reads)
+    throw new ShaderCompileError(
+      file,
+      1,
+      "expected // @spatial opaque, // @spatial pbr or // @material",
+    );
   const { name, sourceFile, sourceHash, uniforms, spatial, fragment, wgsl } = compiled;
-  return { name, sourceFile, sourceHash, uniforms, spatial, fragment, wgsl };
+  return {
+    name,
+    sourceFile,
+    sourceHash,
+    uniforms,
+    spatial,
+    fragment,
+    wgsl,
+    lighting: compiled.lighting,
+    channels: compiled.channels,
+    reads: compiled.reads,
+  };
 }
 
 /** Prepare the planar variant of an authored shader or shared surface for live preview. */

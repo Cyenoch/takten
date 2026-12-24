@@ -1,8 +1,9 @@
+import { surfaceHandle } from "@takten/render";
 import { ARC_SPATIAL_SHADER, LENS_SHADER } from "@project/shaders.gen";
 import { Assets } from "@takten/assets";
 import type { App } from "@takten/core";
 import type { EntityId } from "@takten/ecs";
-import { bindParticles3D, createRibbon3D, Primitive3D } from "@takten/graphics3d";
+import { bindParticles3D, createRibbon3D, Surface3D, Primitive3D } from "@takten/graphics3d";
 import { detCos, detSin, type Vec3 } from "@takten/math";
 import { Particles, type CompiledParticleProgram } from "@takten/particles";
 import { Render, type ModelSurface } from "@takten/render";
@@ -114,7 +115,8 @@ export function casts(
     release() {
       unbind();
       release();
-      if (spatial.kind === "rendered") spatial.clearMaterial(world, lens);
+      if (spatial.kind === "rendered" && world.isAlive(lens))
+        world.setField(lens, Surface3D, "shader", 0);
     },
     pose() {
       const g = app.world.get(owner, Guardian);
@@ -271,7 +273,11 @@ export function casts(
           scaleY: diameter,
           scaleZ: diameter,
         });
-        spatial.setMaterial(world, lens, LENS_SHADER, {
+        world.set(lens, Surface3D, {
+          shader: surfaceHandle(LENS_SHADER),
+          sourceAlpha: "premultiplied",
+        });
+        spatial.bindUniforms({ world: "presentation", entity: lens }, LENS_SHADER).commit({
           time,
           uniforms: { collapse: shock ? 0 : 1, energy },
         });

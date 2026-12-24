@@ -1,7 +1,13 @@
 import { vfxMaterialValues, type VfxShader } from "@takten/animation/vfx";
 import { Camera2D, Camera3D } from "@takten/camera";
 import { bindParticles3D, Primitive3D, Surface3D } from "@takten/graphics3d";
-import { RenderTarget2D, targetTexture, type SpatialShader } from "@takten/render";
+import {
+  BlendMode,
+  surfaceHandle,
+  RenderTarget2D,
+  targetTexture,
+  type SurfaceProgram,
+} from "@takten/render";
 import { addTransform3D, Transform3D } from "@takten/transform";
 import { compileParticleProgram, Particles, particlesPlugin } from "@takten/particles";
 import { pixiParticles } from "../src/index";
@@ -10,10 +16,82 @@ import { Effect } from "effect";
 import { check, close, shots } from "./report";
 import { makeApp } from "./scene";
 
-declare const TEST_SHIELD: SpatialShader & VfxShader;
-declare const TEST_SHARED_SPATIAL: SpatialShader;
-declare const TEST_PATTERN: SpatialShader;
-declare const TEST_LENS: SpatialShader;
+declare const TEST_SHIELD: SurfaceProgram & VfxShader;
+declare const TEST_SHARED_SPATIAL: SurfaceProgram;
+declare const TEST_PATTERN: SurfaceProgram;
+declare const TEST_LENS: SurfaceProgram;
+declare const TEST_BLEND: SurfaceProgram;
+
+export async function spatialBlends() {
+  const s = await makeApp(128, 64, { graphics3D: true });
+  const { world, render, assets } = s;
+  try {
+    const { spatial } = render;
+    if (spatial.kind !== "rendered") throw new Error("missing spatial renderer");
+    world.set(s.camera, Camera2D, { layerMask: 1 });
+    const camera = world.spawn();
+    addTransform3D(world, camera, { z: 4 });
+    world.add(camera, Camera3D, {
+      order: -1,
+      projection: "orthographic",
+      height: 1,
+      layerMask: 2,
+      clearColor: 0x808080,
+    });
+    world.add(camera, RenderTarget2D, {
+      texture: targetTexture(assets, "blends"),
+      width: 64,
+      height: 64,
+      clearAlpha: 0,
+    });
+    s.sprite("white", 96, 32, 64, 64);
+    for (const x of [32, 96]) s.sprite("target:blends", x, 32, 64, 64);
+    const source = world.spawn();
+    addTransform3D(world, source);
+    world.add(source, Primitive3D, { kind: "plane", layer: 1 });
+    world.add(source, Surface3D, { shader: surfaceHandle(TEST_BLEND), alphaMode: "blend" });
+    const input = spatial.bindUniforms({ world: "game", entity: source }, TEST_BLEND);
+    await Effect.runPromise(assets.whenLoaded());
+    // Composite the same transparent picture over black and white to measure both RGB and coverage.
+    for (const b of [1, 0.5]) {
+      world.setField(camera, RenderTarget2D, "clearAlpha", b);
+      const a = 0.5,
+        S = 0.125,
+        D = b * ((128 / 255 + 0.055) / 1.055) ** 2.4;
+      const rgb = [
+        S + D * (1 - a),
+        S + D,
+        S * D + S * (1 - b) + D * (1 - a),
+        S + D - S * D,
+        D * (1 - a),
+        Math.max(0, D - S),
+      ];
+      for (const mode of Object.values(BlendMode)) {
+        const coverage = mode === BlendMode.Erase ? b * (1 - a) : a + b * (1 - a);
+        const linear = Math.min(1, rgb[mode]! / coverage);
+        const encoded = linear < 0.0031308 ? linear * 12.92 : 1.055 * linear ** (1 / 2.4) - 0.055;
+        const expected = [0, 1].map((bg) => {
+          const value = Math.round(255 * (encoded * coverage + bg * (1 - coverage)));
+          return [value, value, value];
+        });
+        for (const sourceAlpha of ["straight", "premultiplied"] as const) {
+          world.set(source, Surface3D, { blend: mode, sourceAlpha });
+          const value = sourceAlpha === "straight" ? S / a : S;
+          input.commit({ uniforms: { ink: [value, value, value, a] } });
+          s.frame();
+          const image = await s.pixels();
+          const actual = [image.at(32, 32), image.at(96, 32)];
+          check(`spatial blend ${mode} ${sourceAlpha} over alpha ${b}`, close(actual, expected), {
+            actual,
+            expected,
+          });
+        }
+      }
+    }
+  } finally {
+    s.dispose();
+  }
+}
 
 export async function spatialLenses() {
   const s = await makeApp(640, 320, {
@@ -42,7 +120,17 @@ export async function spatialLenses() {
     plane(1, -0.5, -2, 0xffffff);
     const lenses = Array.from({ length: 10 }, (_, index) => {
       const id = plane(0, 0, index * 0.01, 0);
-      spatial.setMaterial(world, id, TEST_LENS, { time: 0, uniforms: { shift: [0.25, 0] } });
+      world.set(id, Surface3D, {
+        shader: surfaceHandle(TEST_LENS),
+        alphaMode: "blend",
+        color: 0xffffff,
+        sourceAlpha: "premultiplied",
+        wrapU: "repeat",
+        wrapV: "repeat",
+      });
+      spatial
+        .bindUniforms({ world: "game", entity: id }, TEST_LENS)
+        .commit({ time: 0, uniforms: { shift: [0.25, 0] } });
       return id;
     });
     s.sprite("white", 280, 120, 16, 16, 3, { tint: 0xff00ff });
@@ -94,7 +182,15 @@ export async function spatialLenses() {
       age: elapsed,
       values: { direction, strength: 1 },
     });
-    spatial.setMaterial(world, shell, TEST_SHIELD, {
+    world.set(shell, Surface3D, {
+      shader: surfaceHandle(TEST_SHIELD),
+      alphaMode: "blend",
+      color: 0xffffff,
+      sourceAlpha: "premultiplied",
+      wrapU: "repeat",
+      wrapV: "repeat",
+    });
+    spatial.bindUniforms({ world: "game", entity: shell }, TEST_SHIELD).commit({
       map,
       ...vfxMaterialValues(TEST_SHIELD, {
         age,
@@ -113,7 +209,17 @@ export async function spatialLenses() {
     });
     world.setField(shell, Primitive3D, "kind", "plane");
     world.set(shell, Transform3D, { z: -1.5, scaleX: 2, scaleY: 1 });
-    spatial.setMaterial(world, shell, TEST_LENS, { time: 0, uniforms: { shift: [0.25, 0] } });
+    world.set(shell, Surface3D, {
+      shader: surfaceHandle(TEST_LENS),
+      alphaMode: "blend",
+      color: 0xffffff,
+      sourceAlpha: "premultiplied",
+      wrapU: "repeat",
+      wrapV: "repeat",
+    });
+    spatial
+      .bindUniforms({ world: "game", entity: shell }, TEST_LENS)
+      .commit({ time: 0, uniforms: { shift: [0.25, 0] } });
     for (const projection of ["orthographic", "perspective"] as const) {
       const inset = projection === "perspective";
       world.set(camera, Camera3D, {
@@ -240,7 +346,15 @@ export async function spatialLenses() {
     plume.cancel();
     world.setField(shell, Primitive3D, "visible", true);
     world.setField(second, Camera3D, "active", false);
-    spatial.setMaterial(world, shell, TEST_SHARED_SPATIAL, {
+    world.set(shell, Surface3D, {
+      shader: surfaceHandle(TEST_SHARED_SPATIAL),
+      alphaMode: "blend",
+      color: 0xffffff,
+      sourceAlpha: "premultiplied",
+      wrapU: "repeat",
+      wrapV: "repeat",
+    });
+    spatial.bindUniforms({ world: "game", entity: shell }, TEST_SHARED_SPATIAL).commit({
       time: 0,
       map,
       uniforms: { intensity: 1, progress: 0, flow: 0 },
@@ -257,7 +371,17 @@ export async function spatialLenses() {
         ]),
       { shared, mapped },
     );
-    spatial.setMaterial(world, shell, TEST_PATTERN, { time: 0, map, uniforms: {} });
+    world.set(shell, Surface3D, {
+      shader: surfaceHandle(TEST_PATTERN),
+      alphaMode: "blend",
+      color: 0xffffff,
+      sourceAlpha: "premultiplied",
+      wrapU: "repeat",
+      wrapV: "repeat",
+    });
+    spatial
+      .bindUniforms({ world: "game", entity: shell }, TEST_PATTERN)
+      .commit({ time: 0, map, uniforms: {} });
     const uncaptured = frame();
     const repeated = await s.pixels();
     const tiles = [repeated.at(200, 100), repeated.at(360, 100), repeated.at(200, 140)];
@@ -273,20 +397,22 @@ export async function spatialLenses() {
     );
     let rejected = "";
     try {
-      spatial.setMaterial(world, shell, TEST_LENS, { time: 0, uniforms: { shift: [NaN, 0] } });
+      spatial
+        .bindUniforms({ world: "game", entity: shell }, TEST_PATTERN)
+        .commit({ time: NaN, map, uniforms: {} });
     } catch (error) {
       rejected = String(error);
     }
     const retained = frame();
     check(
       "a bad uniform preserves the previously accepted material",
-      rejected.includes("lens.shader.wgsl") &&
-        rejected.includes("shift") &&
+      rejected.includes("pattern.shader.wgsl") &&
+        rejected.includes("time") &&
         retained === 0 &&
         close([(await s.pixels()).at(200, 100)], [[255, 0, 0]]),
       { rejected, retained },
     );
-    spatial.clearMaterial(world, shell);
+    world.set(shell, Surface3D, { shader: 0, alphaMode: "opaque", color: 0 });
     const particles = s.app.get(Particles);
     const sparks = particles.effects.inline({
       max: 2,
@@ -306,7 +432,17 @@ export async function spatialLenses() {
     );
     const feedback = targetTexture(s.assets, "feedback");
     world.add(camera, RenderTarget2D, { texture: feedback, width: 64, height: 64 });
-    spatial.setMaterial(world, shell, TEST_PATTERN, { time: 0, map: feedback, uniforms: {} });
+    world.set(shell, Surface3D, {
+      shader: surfaceHandle(TEST_PATTERN),
+      alphaMode: "blend",
+      color: 0xffffff,
+      sourceAlpha: "premultiplied",
+      wrapU: "repeat",
+      wrapV: "repeat",
+    });
+    spatial
+      .bindUniforms({ world: "game", entity: shell }, TEST_PATTERN)
+      .commit({ time: 0, map: feedback, uniforms: {} });
     const log = ringSink();
     configureLogging({ level: "warning", sinks: [log] });
     try {
@@ -319,7 +455,17 @@ export async function spatialLenses() {
       const later = targetTexture(s.assets, "later");
       world.set(second, Camera3D, { active: true, layerMask: 2 });
       world.add(second, RenderTarget2D, { texture: later, width: 64, height: 64 });
-      spatial.setMaterial(world, shell, TEST_PATTERN, { time: 0, map: later, uniforms: {} });
+      world.set(shell, Surface3D, {
+        shader: surfaceHandle(TEST_PATTERN),
+        alphaMode: "blend",
+        color: 0xffffff,
+        sourceAlpha: "premultiplied",
+        wrapU: "repeat",
+        wrapV: "repeat",
+      });
+      spatial
+        .bindUniforms({ world: "game", entity: shell }, TEST_PATTERN)
+        .commit({ time: 0, map: later, uniforms: {} });
       const forward = await Effect.runPromise(Effect.flip(render.prepare()));
       check(
         "a material reading a later view fails before drawing",
@@ -329,7 +475,17 @@ export async function spatialLenses() {
       world.setField(camera, Camera3D, "layerMask", 1);
       const reverse = plane(0, 0, 0, 0);
       world.setField(reverse, Primitive3D, "layer", 1);
-      spatial.setMaterial(world, reverse, TEST_PATTERN, { time: 0, map: feedback, uniforms: {} });
+      world.set(reverse, Surface3D, {
+        shader: surfaceHandle(TEST_PATTERN),
+        alphaMode: "blend",
+        color: 0xffffff,
+        sourceAlpha: "premultiplied",
+        wrapU: "repeat",
+        wrapV: "repeat",
+      });
+      spatial
+        .bindUniforms({ world: "game", entity: reverse }, TEST_PATTERN)
+        .commit({ time: 0, map: feedback, uniforms: {} });
       const cycle = await Effect.runPromise(Effect.flip(render.prepare()));
       check(
         "a material cycle names both links before drawing",
@@ -367,7 +523,17 @@ export async function spatialMaterialError() {
       fragment: TEST_PATTERN.fragment.replace("return map(", "return invalidSample("),
       wgsl: TEST_PATTERN.wgsl!.replace("return map(", "return invalidSample("),
     };
-    spatial.setMaterial(world, shell, invalid, { time: 0, map, uniforms: {} });
+    world.add(shell, Surface3D, {
+      shader: surfaceHandle(invalid),
+      alphaMode: "blend",
+      color: 0xffffff,
+      sourceAlpha: "premultiplied",
+      wrapU: "repeat",
+      wrapV: "repeat",
+    });
+    spatial
+      .bindUniforms({ world: "game", entity: shell }, invalid)
+      .commit({ time: 0, map, uniforms: {} });
     configureLogging({ level: "warning", sinks: [ringSink()] });
     try {
       const failure = await Effect.runPromise(Effect.flip(render.prepare()));
@@ -383,7 +549,15 @@ export async function spatialMaterialError() {
         fragment: TEST_SHIELD.fragment.replace("0.68;", "invalidRimGain;"),
         wgsl: TEST_SHIELD.wgsl!.replace("0.68;", "invalidRimGain;"),
       };
-      spatial.setMaterial(world, shell, badGraph, {
+      world.set(shell, Surface3D, {
+        shader: surfaceHandle(badGraph),
+        alphaMode: "blend",
+        color: 0xffffff,
+        sourceAlpha: "premultiplied",
+        wrapU: "repeat",
+        wrapV: "repeat",
+      });
+      spatial.bindUniforms({ world: "game", entity: shell }, badGraph).commit({
         map,
         ...vfxMaterialValues(badGraph, {
           age: 0,
@@ -399,7 +573,17 @@ export async function spatialMaterialError() {
           graphFailure.detail.includes("definitions.shield.nodes.rimGain"),
         graphFailure.detail,
       );
-      spatial.setMaterial(world, shell, TEST_PATTERN, { time: 0, map, uniforms: {} });
+      world.set(shell, Surface3D, {
+        shader: surfaceHandle(TEST_PATTERN),
+        alphaMode: "blend",
+        color: 0xffffff,
+        sourceAlpha: "premultiplied",
+        wrapU: "repeat",
+        wrapV: "repeat",
+      });
+      spatial
+        .bindUniforms({ world: "game", entity: shell }, TEST_PATTERN)
+        .commit({ time: 0, map, uniforms: {} });
       await Effect.runPromise(render.prepare());
       s.frame();
       const recovered = (await s.pixels()).at(20, 20);

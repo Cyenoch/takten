@@ -1,6 +1,13 @@
 import type { App } from "@takten/core";
 import { entitySlot, type EntityId, type World } from "@takten/ecs";
-import { worldOfCamera, type SpatialPick, type View3D } from "@takten/render";
+import {
+  Render,
+  worldOfCamera,
+  type SpatialPick,
+  type View,
+  type View3D,
+  type TargetView,
+} from "@takten/render";
 import {
   Bone,
   Frustum,
@@ -21,6 +28,7 @@ import {
   type Texture,
 } from "three";
 
+import { installCut, cutSample, type CoverageSample } from "./cutaway";
 import type { SpatialDevice } from "./device";
 
 type Camera = OrthographicCamera | PerspectiveCamera;
@@ -46,7 +54,7 @@ type Coverage = Pick<
   | "transparent"
   | "alphaTest"
   | "visible"
-> & { map?: Texture | null; alphaMap?: Texture | null };
+> & { map?: Texture | null; alphaMap?: Texture | null; cut?: CoverageSample };
 
 export function idMaterial(original: Coverage, id: number) {
   const material = new MeshLambertMaterial({
@@ -78,6 +86,7 @@ interface Draw {
   material: Coverage | Coverage[];
   matrix: Matrix4;
   instances?: Float32Array;
+  coverage?: Float32Array;
   morph?: number[];
   skin?: {
     joints: Matrix4[];
@@ -110,12 +119,19 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera) {
       alphaTest,
       visible,
     } = material;
-    const masked = transparent || alphaTest > 0;
+    const masked = transparent || alphaTest > 0 || !!material.userData.instanceCoverage;
     const map = masked ? (material.map ?? null) : null;
     const alphaMap = masked ? (material.alphaMap ?? null) : null;
     if (map) textures.add(map);
     if (alphaMap) textures.add(alphaMap);
+    const cut = cutSample.get(material);
     const result = {
+      cut: cut && {
+        projection: cut.projection.clone(),
+        circle: cut.circle.clone(),
+        raster: cut.raster.clone(),
+        edge: cut.edge.clone(),
+      },
       side,
       vertexColors,
       opacity,
@@ -147,7 +163,7 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera) {
       const draw: Draw = {
         owner: owner.entities ? { ...owner, entities: owner.entities.slice() } : { ...owner },
         id: mesh.id,
-        geometry: mesh.geometry,
+        geometry: owner.entities ? mesh.userData.sourceGeometry : mesh.geometry,
         renderOrder: mesh.renderOrder,
         material: Array.isArray(mesh.material)
           ? mesh.material.map(coverage)
@@ -164,6 +180,9 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera) {
         };
       }
       if (mesh instanceof InstancedMesh) {
+        const attribute = mesh.geometry.getAttribute("tkCoverage");
+        if (attribute)
+          draw.coverage = new Float32Array(attribute.array.subarray(0, 2 * mesh.count));
         draw.instances = new Float32Array(mesh.instanceMatrix.array.subarray(0, 16 * mesh.count));
       }
       draws.push(draw);
@@ -191,10 +210,10 @@ function release(picture: ReturnType<typeof sample>) {
   for (const unpin of picture.releases) unpin();
 }
 
-function buildSelection(picture: ReturnType<typeof sample>, game: World) {
+function buildSelection(picture: ReturnType<typeof sample>, game: World, device: SpatialDevice) {
   const scene = new Scene();
   const identities = new Map<number, Owner>();
-  const materials: MeshLambertMaterial[] = [];
+  const materials: Material[] = [];
   const skeletons: Skeleton[] = [];
   // The renderer breaks equal transparent depths by object ID. Create proxies in that same order.
   const ordered = picture.draws.slice().sort((a, b) => a.id - b.id);
@@ -205,6 +224,7 @@ function buildSelection(picture: ReturnType<typeof sample>, game: World) {
     material,
     matrix,
     instances,
+    coverage: perInstance,
     morph,
     skin: binding,
   } of ordered) {
@@ -214,7 +234,21 @@ function buildSelection(picture: ReturnType<typeof sample>, game: World) {
       const id = ((owner.world === game ? 1 : 2) << 16) | entitySlot(entity);
       identities.set(id, { world: owner.world, entity });
       const variant = (original: Coverage) => {
-        const result = idMaterial(original, id);
+        const result = idMaterial(
+          perInstance
+            ? { ...original, opacity: perInstance[2 * i]!, alphaTest: perInstance[2 * i + 1]! }
+            : original,
+          id,
+        );
+        if (original.cut) {
+          if (device.viewMaterial) {
+            const masked = device.viewMaterial(result, { cut: original.cut });
+            materials.push(masked);
+            result.dispose();
+            return masked;
+          }
+          installCut(result, original.cut);
+        }
         materials.push(result);
         return result;
       };
@@ -277,7 +311,7 @@ export function prepareIds(
   pin?: (release: () => void) => void,
 ) {
   const picture = sample(device, scene, camera);
-  const selection = buildSelection(picture, game);
+  const selection = buildSelection(picture, game, device);
   const target = new WebGLRenderTarget(1, 1);
   let retained = false;
   try {
@@ -348,9 +382,15 @@ export class SpatialPicker {
     );
   }
 
-  retain(active: readonly View3D[]) {
+  retain(views: readonly View[], targets: readonly TargetView[]) {
     for (const display of this.displays) {
-      if (!active.some((view) => this.matches(display, view))) {
+      const { destination } = display.picture;
+      const matches = (view: View) => view.kind === "3d" && this.matches(display, view);
+      const retained =
+        destination === undefined
+          ? views.some(matches)
+          : targets.some((target) => target.texture === destination && matches(target.view));
+      if (!retained) {
         supersede(display);
         this.displays.delete(display);
         release(display.picture);
@@ -389,14 +429,9 @@ export class SpatialPicker {
   private publish(picture: Picture) {
     const { view, destination, width, height } = picture;
     for (const display of this.displays) {
-      if (!this.matches(display, view)) continue;
+      if (!this.matches(display, view) || display.picture.destination !== destination) continue;
       const prior = display.picture;
-      if (
-        destination !== undefined ||
-        prior.destination !== destination ||
-        prior.width !== width ||
-        prior.height !== height
-      )
+      if (destination !== undefined || prior.width !== width || prior.height !== height)
         supersede(display);
       display.picture = picture;
       release(prior);
@@ -407,7 +442,15 @@ export class SpatialPicker {
 
   async pick(view: View3D, x: number, y: number): Promise<SpatialPick> {
     if (!this.device.available) return { kind: "unavailable", reason: "spatial device lost" };
-    const display = Array.from(this.displays).find((entry) => this.matches(entry, view));
+    const candidates = Array.from(this.displays).filter((entry) => this.matches(entry, view));
+    const display =
+      candidates.length < 2
+        ? candidates[0]
+        : candidates.find(({ picture }) =>
+            picture.destination === undefined
+              ? this.app.get(Render).displayedViews.includes(view)
+              : this.app.get(Render).displayedTarget(picture.destination) === view,
+          );
     if (!display) return { kind: "unavailable", reason: "camera has no displayed sample" };
     const intent = supersede(display);
     const { picture } = display;
@@ -447,7 +490,7 @@ export class SpatialPicker {
         camera.aspect = picture.camera.aspect;
         camera.updateProjectionMatrix();
       }
-      const selection = buildSelection(picture, this.app.world);
+      const selection = buildSelection(picture, this.app.world, this.device);
       const target = new WebGLRenderTarget(1, 1);
       let bytes;
       try {

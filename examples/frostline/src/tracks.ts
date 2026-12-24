@@ -9,7 +9,7 @@ import {
   type Cursor,
   type EntityId,
 } from "@takten/ecs";
-import { Primitive3D, Surface3D } from "@takten/graphics3d";
+import { Decal3D } from "@takten/graphics3d";
 import { detAtan2, detCos, detSin, type Vec3 } from "@takten/math";
 import { onSceneLeave } from "@takten/scene/runtime";
 import { Transform3D } from "@takten/transform";
@@ -25,7 +25,7 @@ const SLOT_MASK = 0x1f;
 const RIGHT_BIT = 0x20;
 const SLIDE_BIT = 0x40;
 // Half-angle outward toe splay (~6.3 deg full yaw) keeps positive scale determinants
-// so masked prints remain GPU-instanced without flipping face winding.
+// so both projectors point down.
 const TOE_SPLAY = 0.055;
 
 export const Tracks = defineBinaryResource("Tracks", {
@@ -88,14 +88,12 @@ export function snowTracks(app: App, { world, node, assets }: Models) {
 
   function create() {
     const id = node({ y: 0.014, scaleX: 0.36, scaleY: 0.52 });
-    world.add(id, Primitive3D, { kind: "plane", receiveShadow: true });
-    world.add(id, Surface3D, { texture: boot, alphaMode: "mask", roughness: 1 });
+    world.add(id, Decal3D, { texture: boot, depth: 0.06, receiverMask: 1 });
     slots.push(id);
     return id;
   }
 
-  // Query the ground in view at 12 Hz. Prints share one masked texture
-  // and a few snow depths, so the renderer can instance each group.
+  // Query the ground at 12 Hz. The visible pool shares one projection texture.
   return (tick: number, x: number, z: number, canSee: CanSee) => {
     if (tick >= last && tick - last < 5) return;
     last = tick;
@@ -122,7 +120,7 @@ export function snowTracks(app: App, { world, node, assets }: Models) {
       if (!visible) continue;
 
       const id = slots[used] ?? create();
-      if (used >= shown) world.setField(id, Primitive3D, "visible", true);
+      if (used >= shown) world.setField(id, Decal3D, "visible", true);
       const meta = trail.slot.get(index);
       const isEnemy = (meta & SLOT_MASK) !== 0;
       const isRight = (meta & RIGHT_BIT) !== 0;
@@ -149,8 +147,9 @@ export function snowTracks(app: App, { world, node, assets }: Models) {
       }
       if (slotDepth[used] !== depth) {
         const color = isEnemy ? enemy : local;
-        world.set(id, Surface3D, {
-          color: color[depth]!,
+        world.set(id, Decal3D, {
+          order: stamp,
+          tint: color[depth]!,
           alphaCutoff: isSlide ? 0.1 + depth * 0.15 : 0.16 + depth * 0.16,
         });
         slotDepth[used] = depth;
@@ -158,7 +157,7 @@ export function snowTracks(app: App, { world, node, assets }: Models) {
       used++;
     }
     for (let i = used; i < shown; i++) {
-      world.setField(slots[i]!, Primitive3D, "visible", false);
+      world.setField(slots[i]!, Decal3D, "visible", false);
       slotIndex[i] = -1;
       slotDepth[i] = -1;
     }

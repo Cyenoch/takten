@@ -12,7 +12,7 @@ export interface ParticleComputeOptions extends ProgramPlayOptions {
   readonly outputs?: Readonly<
     Record<
       string,
-      {
+      import("@takten/render").BlendOptions & {
         readonly layer: number;
         readonly size: number;
         readonly color: number;

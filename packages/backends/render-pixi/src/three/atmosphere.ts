@@ -84,7 +84,10 @@ export class Atmosphere {
       return;
     if (bindings.get(material) === this) return;
     bindings.set(material, this);
-    material.onBeforeCompile = (shader) => {
+    const compile = material.onBeforeCompile;
+    const base = material.customProgramCacheKey();
+    material.onBeforeCompile = (shader, renderer) => {
+      compile.call(material, shader, renderer);
       Object.assign(shader.uniforms, this.uniforms);
       shader.vertexShader =
         "varying vec3 tkViewPoint;\n" +
@@ -100,7 +103,7 @@ export class Atmosphere {
           .replace("#include <opaque_fragment>", attenuation);
     };
     material.customProgramCacheKey = () =>
-      material.blending === AdditiveBlending ? "tk-atmosphere-add" : "tk-atmosphere";
+      base + (material.blending === AdditiveBlending ? "tk-atmosphere-add" : "tk-atmosphere");
     material.needsUpdate = true;
   }
   bind(scene: Scene, view: View3D, fog: ComponentSnapshot<typeof Fog3D.schema> | undefined) {

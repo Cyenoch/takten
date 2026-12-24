@@ -5,7 +5,7 @@ import {
   uniformSlots,
   type ArrayUniformKind,
   type ScalarUniformType,
-  type SpatialShader,
+  type SurfaceProgram,
   type UniformSlot,
   type UniformType,
   type Uniforms,
@@ -18,7 +18,7 @@ export const MAX_UNIFORM_BLOCK_SIZE = 16_384;
 export { MAX_SHADER_UNIFORM_VECTORS };
 
 export const SHADER_EXTENSION = ".shader.wgsl";
-export const SHADER_CACHE_VERSION = "v6";
+export const SHADER_CACHE_VERSION = "v7";
 
 export const SCALAR_BYTES: Readonly<Record<ScalarUniformType, number>> = {
   float: 4,
@@ -133,7 +133,10 @@ export interface MappedShaderLocation {
 export interface CompiledShader {
   readonly bindings?: import("@takten/animation/vfx").VfxShader["bindings"];
   readonly surface?: CompiledShader;
-  readonly spatial?: SpatialShader["spatial"];
+  readonly lighting?: SurfaceProgram["lighting"];
+  readonly reads?: SurfaceProgram["reads"];
+  readonly channels?: SurfaceProgram["channels"];
+  readonly spatial?: SurfaceProgram["spatial"];
   readonly name: string;
   readonly exportName: string;
   readonly sourceFile: string;

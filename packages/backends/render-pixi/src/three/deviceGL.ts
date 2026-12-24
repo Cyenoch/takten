@@ -15,6 +15,7 @@ import {
   NoBlending,
   PMREMGenerator,
   ShaderMaterial,
+  MeshStandardMaterial,
   WebGLRenderer,
   WebGLRenderTarget,
   type WebGLCubeRenderTarget,
@@ -23,7 +24,7 @@ import {
 import { FullScreenQuad } from "three/addons/postprocessing/Pass.js";
 import { WebGLContextLost, type RendererOptions } from "../device";
 import { gpuCaps } from "../gpuCaps";
-import { surfaceSettings, type SurfaceProgram } from "./programs";
+import { surfaceSettings, type DeviceProgram } from "./programs";
 import { spatialDevice, type SpatialDevice } from "./device";
 
 function attachment(gl: WebGL2RenderingContext): WebGLTexture {
@@ -159,6 +160,7 @@ export function openSpatialGL(
     source: { value: null as ThreeTexture | null },
     decode: { value: false },
     dataMap: { value: false },
+    associate: { value: false },
     filmic: { value: false },
     toneMappingExposure: { value: 1 },
   };
@@ -180,6 +182,7 @@ varying vec2 vUV;
 uniform sampler2D source;
 uniform bool decode;
 uniform bool dataMap;
+uniform bool associate;
 uniform bool filmic;
 void main() {
   vec4 c = texture2D(source, vUV);
@@ -190,6 +193,7 @@ void main() {
   c.rgb /= c.a;
   if (decode) {
     gl_FragColor = dataMap ? c : sRGBTransferEOTF(c);
+    if (associate) gl_FragColor.rgb *= c.a;
   } else {
     c.rgb = filmic ? ACESFilmicToneMapping(c.rgb) : LinearToneMapping(c.rgb);
     gl_FragColor = vec4(sRGBTransferOETF(c).rgb * c.a, c.a);
@@ -300,10 +304,11 @@ void main() {
       }
       return handle;
     },
-    decode(source, data) {
+    decode(source, role) {
       uniforms.source.value = source;
       uniforms.decode.value = true;
-      uniforms.dataMap.value = data;
+      uniforms.dataMap.value = role === "data";
+      uniforms.associate.value = role === "premultiplied";
       quad.render(renderer());
     },
     encode(source, options) {
@@ -330,11 +335,18 @@ void main() {
   return device;
 }
 
-function createSurfaceGL(shader: SurfaceProgram["shader"], vertexColors = false): SurfaceProgram {
+export function createSurfaceGL(
+  shader: DeviceProgram["shader"],
+  vertexColors = false,
+): DeviceProgram {
   const size = new Vector2();
   const tint = new Vector4(1, 1, 1, 1);
   const uniforms: Record<string, IUniform> = {
     tkBaseTint: { value: tint },
+    tkUvTransform: { value: new Vector4(1, 1, 0, 0) },
+    tkCutoff: { value: 0 },
+    tkOpaque: { value: false },
+    tkEmissionScale: { value: 1 },
     uSize: { value: size },
     uTime: { value: 0 },
     tkColor: { value: null },
@@ -344,15 +356,18 @@ function createSurfaceGL(shader: SurfaceProgram["shader"], vertexColors = false)
   };
   const names = Object.keys(shader.uniforms);
   for (const name of names) uniforms[name] = { value: null };
-  const material = new ShaderMaterial({
-    ...surfaceSettings,
-    name: shader.sourceFile,
-    vertexColors,
-    uniforms,
-    vertexShader: `#include <common>
+  const material =
+    shader.lighting === "pbr"
+      ? new MeshStandardMaterial({ name: shader.sourceFile, vertexColors })
+      : new ShaderMaterial({
+          ...surfaceSettings,
+          name: shader.sourceFile,
+          vertexColors,
+          uniforms,
+          vertexShader: `#include <common>
 #include <morphtarget_pars_vertex>
 #include <skinning_pars_vertex>
-uniform vec4 tkBaseTint;
+uniform vec4 tkBaseTint,tkUvTransform;
 varying vec2 tkUv;
 varying vec4 tkTint;
 varying vec3 localPosition, tkNormal, tkView;
@@ -368,20 +383,107 @@ void main() {
   #ifdef USE_COLOR_ALPHA
     tkTint *= color;
   #endif
-  tkUv = uv;
+  tkUv = uv*tkUvTransform.xy+tkUvTransform.zw;
   localPosition = transformed;
   tkNormal = normalMatrix * objectNormal;
   vec4 p = modelViewMatrix * vec4(transformed, 1.0);
   tkView = p.xyz;
   gl_Position = projectionMatrix * p;
 }`,
-    fragmentShader: shader.fragment,
-  });
+          fragmentShader:
+            shader.fragment +
+            `
+uniform float tkCutoff;
+uniform bool tkOpaque;
+void main() {
+  vec4 sampleColor = tkSurface() * tkTint;
+  if (sampleColor.a < tkCutoff) discard;
+  if (tkOpaque) {
+    sampleColor.a = 1.0;
+  } else {
+    #ifdef PREMULTIPLIED_ALPHA
+      sampleColor.rgb *= sampleColor.a;
+    #else
+      sampleColor.rgb *= tkTint.a;
+    #endif
+  }
+  gl_FragColor = sampleColor;
+}`,
+        });
+  if (material instanceof MeshStandardMaterial) {
+    material.customProgramCacheKey = () => shader.sourceHash;
+    material.onBeforeCompile = (stage) => {
+      Object.assign(stage.uniforms, uniforms);
+      stage.vertexShader =
+        `uniform vec4 tkBaseTint,tkUvTransform;
+        varying vec2 tkUv; varying vec4 tkTint;
+        varying vec3 localPosition,tkNormal,tkView;
+      ` +
+        stage.vertexShader.replace(
+          "#include <project_vertex>",
+          `#include <project_vertex>
+        tkUv=uv*tkUvTransform.xy+tkUvTransform.zw;
+        tkTint=tkBaseTint; localPosition=transformed;
+        tkNormal=transformedNormal; tkView=mvPosition.xyz;`,
+        );
+      const channels = shader.channels ?? [];
+      const factors = channels.includes("materialFactors")
+        ? "vec2 tkFactors=clamp(materialFactors(tkUv),0.0,1.0); roughnessFactor=tkFactors.x; metalnessFactor=tkFactors.y;"
+        : "";
+      const emission = channels.includes("emission")
+        ? "totalEmissiveRadiance+=tkEmissionScale*max(emission(tkUv),vec3(0.0));"
+        : "";
+      const normal = channels.includes("tangentNormal")
+        ? `
+        vec3 tkN=normalize(tangentNormal(tkUv));
+        vec3 tkViewDx=dFdx(tkView),tkViewDy=dFdy(tkView);
+        vec2 tkDu=dFdx(tkUv),tkDv=dFdy(tkUv);
+        vec3 tkT=cross(tkViewDy,normal)*tkDu.x+cross(normal,tkViewDx)*tkDv.x;
+        vec3 tkB=cross(tkViewDy,normal)*tkDu.y+cross(normal,tkViewDx)*tkDv.y;
+        normal=normalize(mat3(normalize(tkT),normalize(tkB),normal)*tkN);`
+        : "";
+      stage.fragmentShader =
+        shader.fragment +
+        "\nuniform float tkEmissionScale;\n" +
+        stage.fragmentShader
+          .replace(
+            "#include <color_fragment>",
+            `#include <color_fragment>
+          vec4 tkBase=tkSurface();
+          #if !defined(PREMULTIPLIED_ALPHA) && !defined(OPAQUE)
+            // Lighting operates on unassociated albedo, including metallic highlights.
+            tkBase.rgb=tkBase.a>0.0?tkBase.rgb/tkBase.a:vec3(0.0);
+          #endif
+          diffuseColor*=vec4(max(tkBase.rgb,vec3(0.0)),clamp(tkBase.a,0.0,1.0))*tkTint;`,
+          )
+          .replace(
+            "#include <premultiplied_alpha_fragment>",
+            `#ifndef OPAQUE
+              gl_FragColor.rgb *= gl_FragColor.a;
+            #endif`,
+          )
+          .replace(
+            "#include <emissivemap_fragment>",
+            `#include <emissivemap_fragment>
+          ${factors} ${emission} ${normal}`,
+          );
+    };
+  }
   return {
     shader,
     material,
     tint,
-    update(values, map) {
+    update(values, map, sampling) {
+      uniforms.tkUvTransform!.value.set(
+        sampling?.uvScaleX ?? 1,
+        sampling?.uvScaleY ?? 1,
+        sampling?.uvOffsetX ?? 0,
+        sampling?.uvOffsetY ?? 0,
+      );
+      if (material instanceof MeshStandardMaterial)
+        uniforms.tkEmissionScale!.value = material.emissiveIntensity;
+      uniforms.tkCutoff!.value = material.alphaTest;
+      uniforms.tkOpaque!.value = !material.transparent;
       uniforms.uTime!.value = values.time;
       uniforms.tkMap!.value = map;
       for (const name of names) uniforms[name]!.value = values.uniforms[name];

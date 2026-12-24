@@ -1,7 +1,7 @@
 import { defineBuiltinAuthoring } from "@takten/scene";
 
 import {
-  BlendMode,
+  blendModes,
   Bloom,
   ChromaticAberration,
   ColorAdjust,
@@ -43,14 +43,7 @@ export const authoring = defineBuiltinAuthoring({
         title: { "zh-CN": "材质" },
         fields: {
           blend: {
-            enum: {
-              normal: BlendMode.Normal,
-              add: BlendMode.Add,
-              multiply: BlendMode.Multiply,
-              screen: BlendMode.Screen,
-              erase: BlendMode.Erase,
-              subtract: BlendMode.Subtract,
-            },
+            enum: blendModes,
             enumTitles: {
               normal: { "zh-CN": "正常" },
               multiply: { "zh-CN": "正片叠底" },

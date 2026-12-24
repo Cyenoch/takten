@@ -13,6 +13,20 @@ export const BlendMode = {
   Subtract: 5,
 } as const;
 
+export const blendModes = {
+  normal: BlendMode.Normal,
+  add: BlendMode.Add,
+  multiply: BlendMode.Multiply,
+  screen: BlendMode.Screen,
+  erase: BlendMode.Erase,
+  subtract: BlendMode.Subtract,
+} as const;
+export type BlendName = keyof typeof blendModes;
+export interface BlendOptions {
+  readonly blend?: BlendName;
+  readonly sourceAlpha?: "straight" | "premultiplied";
+}
+
 /** Changes how the entity's `Sprite` is drawn. Sprites without one, or with only a blend mode, are batched. */
 export const Material = defineComponent("Material", {
   /** A `BlendMode`. */

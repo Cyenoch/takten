@@ -41,6 +41,11 @@ function checkSelections(
         material: surface?.slot as string | undefined,
         blend: surface?.alphaMode === "blend",
       });
+      if (components.SurfaceOverride3D?.slot)
+        validateModelSelection3D(location + " SurfaceOverride3D.slot", descriptor, {
+          scene,
+          material: String(components.SurfaceOverride3D.slot),
+        });
       if (animation?.clip2) {
         validateModelSelection3D(location + " ModelAnimation3D.clip2", descriptor, {
           scene,

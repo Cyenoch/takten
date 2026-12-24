@@ -25,6 +25,8 @@ import {
   Primitive3D,
   sampleModelPose3D,
   Surface3D,
+  SurfaceOverride3D,
+  SurfaceField,
   type ModelSample3D,
 } from "@takten/graphics3d";
 import { affine3D } from "@takten/math";
@@ -1789,5 +1791,63 @@ test("a deforming member does not inherit a rigid chunk rejection", () =>
       expect(visible.map((node) => node.userData.entity)).toEqual([actor]);
       expect(scene.selection.rejectedChunks).toBe(0);
       expect((visible[0]!.getObjectByName("body") as SkinnedMesh).frustumCulled).toBe(false);
+    }),
+  ));
+
+test("sparse slot changes preserve a sibling's imported samplers, skin and morph", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { world, scene, assets, source } = yield* surfaceScene(fixture().files);
+      yield* assets.whenLoaded([source]);
+      const first = world.spawn(),
+        second = world.spawn();
+      for (const id of [first, second]) {
+        addTransform3D(world, id);
+        world.add(id, Model3D, { source });
+      }
+      const show = () => {
+        scene.beginFrame(1);
+        const meshes: SkinnedMesh[] = [];
+        scene.prepareView(crowdView).scene.traverseVisible((node) => {
+          if (node instanceof SkinnedMesh) meshes.push(node);
+        });
+        return meshes;
+      };
+      const originals = show();
+      const original = originals[0]!.material as MeshStandardMaterial;
+      world.add(first, SurfaceOverride3D, {
+        slot: "Shell",
+        fields: SurfaceField.Tint | SurfaceField.Opacity,
+        tint: 0xff0000,
+        opacity: 0.5,
+        roughness: 0,
+      });
+      const changed = show();
+      const material = changed[0]!.material as MeshStandardMaterial;
+      expect(material.color.getHex()).toBe(0xff0000);
+      expect(material.opacity).toBeCloseTo(0.5);
+      expect(material.transparent).toBe(false);
+      expect(material.roughness).toBe(original.roughness);
+      expect(material.map).toBe(original.map);
+      expect(material.metalnessMap).toBe(original.metalnessMap);
+      expect(changed[1]!.material).toBe(original);
+      expect(original.color.getHex()).toBe(0xffffff);
+      expect(changed[0]!.skeleton).toBe(originals[0]!.skeleton);
+      expect(changed[0]!.morphTargetInfluences).toEqual([0.25]);
+      world.set(first, SurfaceOverride3D, {
+        slot: "",
+        fields: SurfaceField.Roughness | SurfaceField.Metalness | SurfaceField.Emission,
+        roughness: 0.25,
+        metalness: 0.75,
+        emission: 2,
+      });
+      expect(show()[0]!.material).toMatchObject({
+        roughness: 0.25,
+        metalness: 0.75,
+        emissiveIntensity: 2,
+        opacity: 1,
+      });
+      world.setField(first, SurfaceOverride3D, "slot", "Absent");
+      expect(show).toThrow("entity " + first + " SurfaceOverride3D.slot missing: Absent");
     }),
   ));

@@ -9,6 +9,7 @@ import {
   f64,
   shortString,
   u32,
+  u16,
   u8,
 } from "@takten/ecs";
 
@@ -67,6 +68,79 @@ export const Surface3D = defineComponent("Surface3D", {
   alphaMode: enumField(["opaque", "mask", "blend"]),
   opacity: f32(1),
   alphaCutoff: f32(0.5),
+  uvScaleX: f32(1),
+  uvScaleY: f32(1),
+  uvOffsetX: f32(),
+  uvOffsetY: f32(),
+  wrapU: enumField(["clamp", "repeat", "mirror"]),
+  wrapV: enumField(["clamp", "repeat", "mirror"]),
+  /** A BlendMode for blended fragments. */
+  blend: u8(),
+  sourceAlpha: enumField(["straight", "premultiplied"]),
+  polygonOffsetFactor: f32(),
+  polygonOffsetUnits: f32(),
+  /** Managed program identity from surfaceHandle. */
+  shader: u32(),
+});
+
+export const SurfaceField = {
+  Tint: 1,
+  Opacity: 2,
+  Roughness: 4,
+  Metalness: 8,
+  Emission: 16,
+  Cutoff: 32,
+} as const;
+
+/** Modify selected fields of the inherited material without replacing its maps or alpha mode. */
+export const SurfaceOverride3D = defineComponent(
+  "SurfaceOverride3D",
+  {
+    /** Empty selects all material slots. */
+    slot: shortString(MODEL_SELECTOR_BYTES),
+    /** Bitwise union of SurfaceField values. */
+    fields: u16(),
+    tint: u32(0xffffff),
+    opacity: f32(1),
+    roughness: f32(1),
+    metalness: f32(),
+    emission: f32(1),
+    cutoff: f32(0.5),
+  },
+  { storage: "sparse", capacity: 256 },
+);
+
+/** A box projecting toward local −Z onto opaque receivers on selected layers. */
+export const Decal3D = defineComponent("Decal3D", {
+  visible: bool(true),
+  layer: u8(),
+  texture: u32(),
+  width: f32(1),
+  height: f32(1),
+  depth: f32(0.25),
+  /** Bit i selects receiving render layer i. */
+  receiverMask: u32(0xffffffff),
+  normalCos: f32(0.2),
+  order: i32(),
+  tint: u32(0xffffff),
+  opacity: f32(1),
+  blend: u8(),
+  alphaCutoff: f32(),
+  normalMap: u32(),
+  /** Explicit permission to omit normals on a color-only receiver. */
+  fallback: enumField(["require", "color"]),
+  /** Comparison tolerance in normalized depth units. */
+  bias: f32(),
+});
+
+/** Foreground fragments eligible for a view's cutaway focus. */
+export const Cutaway3D = defineComponent("Cutaway3D", {
+  group: u32(1),
+  mode: enumField(["dither", "clip", "stencil"]),
+  feather: f32(0.1),
+  minCoverage: f32(),
+  shadow: enumField(["keep", "match"]),
+  fallback: enumField(["require", "dither"]),
 });
 
 /** A light on one render layer. Directional and spot lights point along local −Z. */

@@ -9,16 +9,18 @@ import type { VfxProgramOutput, VfxProgramSource } from "./profile";
 export const VFX_SUFFIX = ".vfx.json";
 export type VfxSpace = "planar" | "spatial";
 export type VfxParticleSource = { readonly recipe: string } | { readonly particle: string };
-export type VfxSpatialSource =
-  | {
-      readonly model: string;
-      readonly scene?: string;
-      readonly slot?: string;
-      readonly texture?: string;
-      readonly alphaMode?: "opaque" | "mask" | "blend";
-    }
-  | { readonly plane: string; readonly alphaMode?: "opaque" | "mask" | "blend" }
-  | { readonly billboard: string | VfxFlipbook };
+export type VfxSpatialSource = import("@takten/render").BlendOptions &
+  (
+    | {
+        readonly model: string;
+        readonly scene?: string;
+        readonly slot?: string;
+        readonly texture?: string;
+        readonly alphaMode?: "opaque" | "mask" | "blend";
+      }
+    | { readonly plane: string; readonly alphaMode?: "opaque" | "mask" | "blend" }
+    | { readonly billboard: string | VfxFlipbook }
+  );
 /** Frames divide a layer's half-open lifetime into equal intervals. */
 export interface VfxFlipbook {
   readonly frames: readonly string[];

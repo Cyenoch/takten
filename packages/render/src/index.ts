@@ -28,6 +28,7 @@ export {
   type RenderProof,
   type VariantRequest,
   type SpatialPick,
+  type CutawayFocus,
   type SpatialRender,
   type RenderSize,
   type TextureSize,
@@ -97,7 +98,7 @@ export {
   type LayerSpace,
   type Layers,
 } from "./layers";
-export { BlendMode, Material } from "./material";
+export { BlendMode, blendModes, type BlendName, type BlendOptions, Material } from "./material";
 export { MeshWriter, TextureWrap, type MeshData } from "./mesh";
 export {
   Bloom,
@@ -212,7 +213,9 @@ export {
   type GlobalShaderParamsLayout,
   type ScalarUniformType,
   type ShaderDef,
-  type SpatialShader,
+  type SurfaceProgram,
+  type UniformWriter,
+  surfaceHandle,
   type SpatialMaterialValues,
   sampleSpatialMaterial,
   type ShaderUniformLayoutMeta,

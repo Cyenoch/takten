@@ -87,6 +87,7 @@ export interface ViewOutput {
 }
 
 export interface CompositorOptions {
+  readonly postInputs?: (world: World, entity: EntityId) => Float32Array | undefined;
   readonly drawSpatial?: (view: View3D, out: ViewOutput, target: Texture) => void;
   readonly app: App;
   readonly layers: Layers;
@@ -268,6 +269,7 @@ export class Compositor {
       halfFloat,
       app.world,
       options.globalGroup,
+      options.postInputs,
     );
     canvasGroupPipe(renderer)?.setPool(this.targets);
     uiBackdropBlurPipe(renderer)?.setPool(this.targets);

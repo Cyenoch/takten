@@ -3,9 +3,11 @@ import type { EntityId, World } from "@takten/ecs";
 import type { Vec3 } from "@takten/math";
 import {
   Render,
+  blendModes,
   sampleSpatialMaterial,
   trackRenderTimeline,
-  type SpatialShader,
+  type SurfaceProgram,
+  type BlendOptions,
   type SpatialMaterialValues,
 } from "@takten/render";
 import { Transform3D, transform3DRevision } from "@takten/transform";
@@ -30,14 +32,14 @@ export type ParticlePoint3D =
 
 type Scalar = number | string;
 /** Strings read a live attribute. Ribbons take their uniform sample from the newest row. */
-export interface ParticleMaterial3D {
-  readonly shader: SpatialShader;
+export interface ParticleMaterial3D extends BlendOptions {
+  readonly shader: SurfaceProgram;
   /** Seconds. Defaults to particle age. */
   readonly time?: Scalar;
   readonly uniforms: Readonly<Record<string, Scalar | readonly number[]>>;
 }
 
-interface Appearance {
+interface Appearance extends BlendOptions {
   readonly material?: ParticleMaterial3D;
   readonly layer?: number;
   readonly order?: number;
@@ -82,10 +84,10 @@ export type ParticleOutput3D =
       readonly limit: number;
     };
 
-export interface Ribbon3DOptions {
+export interface Ribbon3DOptions extends BlendOptions {
   /** The sampler's clock drives uTime. */
-  readonly material?: {
-    readonly shader: SpatialShader;
+  readonly material?: BlendOptions & {
+    readonly shader: SurfaceProgram;
     readonly uniforms: SpatialMaterialValues["uniforms"];
   };
   readonly from: ParticlePoint3D;
@@ -168,6 +170,11 @@ function register(app: App, bindings: ParticleBinding3D[]) {
   for (const binding of bindings) {
     if (layers.defs[binding.layer ?? 0]?.space !== "world")
       throw new Error(`[graphics3D] ${binding.kind} requires a world layer`);
+    if (binding.kind !== "light") {
+      const blend = binding.material?.blend ?? binding.blend ?? "normal";
+      if (!Object.hasOwn(blendModes, blend))
+        throw new Error("[graphics3D] " + binding.kind + " unsupported blend: " + blend);
+    }
     if (binding.kind === "beam" || binding.kind === "strip") {
       for (const end of [binding.from, binding.to]) {
         if (

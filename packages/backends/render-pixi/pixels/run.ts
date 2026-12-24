@@ -131,6 +131,16 @@ const release = encounter || options.compare || positionals[0]?.startsWith("spat
 async function spatialFixtures(): Promise<Record<string, string>> {
   const selected = (name: string) => !options.compare && name.includes(positionals[0] ?? "");
   const fixtures: Record<string, string> = {};
+  if (selected("spatial-blends")) {
+    fixtures.TEST_BLEND = JSON.stringify(
+      compileSpatialShaderSource(
+        `// @spatial opaque
+// @uniform ink: vec4<f32>
+fn effect(uv: vec2<f32>) -> vec4<f32> { return ink; }`,
+        "scratch/blend.shader.wgsl",
+      ),
+    );
+  }
   if (selected("spatial-particles")) {
     const energy = `// @spatial opaque
 // @uniform power: f32

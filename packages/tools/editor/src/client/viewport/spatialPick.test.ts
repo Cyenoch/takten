@@ -43,8 +43,10 @@ test("a handle picked while a surface read is pending wins, even with the same s
   });
   const spatial: SpatialRender = {
     kind: "rendered",
-    setMaterial() {},
-    clearMaterial() {},
+    bindUniforms() {
+      throw new Error("unexpected program");
+    },
+    setCutaway() {},
     model: () => undefined,
     modelSurface() {
       throw new Error("unexpected surface request");
@@ -104,8 +106,10 @@ test("a displayed light selects the authored part and a delayed hit cannot cross
   const selection = new SpatialSelection(editor);
   const spatial: SpatialRender = {
     kind: "rendered",
-    setMaterial() {},
-    clearMaterial() {},
+    bindUniforms() {
+      throw new Error("unexpected program");
+    },
+    setCutaway() {},
     model: () => undefined,
     modelSurface() {
       throw new Error("unexpected surface request");

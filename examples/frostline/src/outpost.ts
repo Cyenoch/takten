@@ -1,16 +1,23 @@
 import { CRUST_SHADER } from "@project/shaders.gen";
 import type { App } from "@takten/core";
 import { Read, type EntityId } from "@takten/ecs";
-import { Billboard3D, Light3D, Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
+import {
+  Billboard3D,
+  Cutaway3D,
+  Light3D,
+  Model3D,
+  Primitive3D,
+  Surface3D,
+} from "@takten/graphics3d";
 import { detCos, detSin } from "@takten/math";
 import { Collider3D, createOverlapBuffer3D, Physics3D } from "@takten/physics3d";
-import { Render } from "@takten/render";
+import { Render, surfaceHandle } from "@takten/render";
 import { sourceOfPresentation, type SceneContext } from "@takten/scene/runtime";
 import { Transform3D } from "@takten/transform";
-import { Cover3D, flat, yaw, saturate, type Models } from "./models";
+import { Cover3D, flat, yaw, type Models } from "./models";
 import { foregroundLayer } from "./layers";
 import type { CanSee } from "./sight";
-import { foreshortening, mapSize, pitch, Supply, type Item } from "./state";
+import { foreshortening, mapSize, Supply, type Item } from "./state";
 
 export type Cover = {
   x: number;
@@ -21,13 +28,6 @@ export type Cover = {
   type: string;
 };
 
-export function canopyHeight(part: Cover) {
-  if (part.type === "relay") return 7.3;
-  if (part.type === "lodge") return 4.8;
-  return part.height;
-}
-
-const projection = detCos(pitch) / foreshortening;
 const apron = 8;
 
 export function outpost(app: App, context: SceneContext, view: Models) {
@@ -43,9 +43,11 @@ export function outpost(app: App, context: SceneContext, view: Models) {
   });
   const { spatial } = app.get(Render);
   if (spatial.kind === "rendered") {
-    const crust = node({ ...flat, y: 0.003, scaleX: span, scaleY: span });
-    world.add(crust, Primitive3D, { kind: "plane" });
-    spatial.setMaterial(world, crust, CRUST_SHADER, { time: 0, uniforms: { span } });
+    world.setField(snow, Surface3D, "shader", surfaceHandle(CRUST_SHADER));
+    const crust = spatial.bindUniforms({ world: "presentation", entity: snow }, CRUST_SHADER);
+    crust.set("span", span);
+    crust.commit();
+    context.onCleanup(crust.release);
   }
   // Repeat the close-up paint at full resolution instead of enlarging the valley texture.
   for (const [x, z, diameter] of [
@@ -100,11 +102,13 @@ export function outpost(app: App, context: SceneContext, view: Models) {
   const cover: Cover[] = [];
   const lights: Cover[] = [];
   const active = new Set<EntityId>();
-  const foreground: (Cover & { id: EntityId; alpha: number })[] = [];
+
   const dish = model("dish.voxel", { y: 3.84 });
   world.setField(dish, Model3D, "layer", foregroundLayer);
   const beacon = billboard("glow.png", { y: 3.52, z: 0.4 }, 1.5, 1.5, 0xff3018, 1, dish);
   world.setField(beacon, Billboard3D, "layer", foregroundLayer);
+  world.add(dish, Cutaway3D, { feather: 0.3 });
+  world.add(beacon, Cutaway3D, { feather: 0.3 });
   let lastBeaconAlpha = 1;
   let lastX = Infinity,
     lastZ = Infinity,
@@ -156,10 +160,9 @@ export function outpost(app: App, context: SceneContext, view: Models) {
       const { id } = placements.get(source)!;
       if (region.has(source)) continue;
       world.setField(id, Model3D, "visible", false);
-      if (world.has(id, Surface3D)) world.remove(id, Surface3D);
       active.delete(source);
     }
-    cover.length = lights.length = foreground.length = 0;
+    cover.length = lights.length = 0;
     let relayVisible = false;
     for (const source of region) {
       const placement = placements.get(source);
@@ -185,25 +188,13 @@ export function outpost(app: App, context: SceneContext, view: Models) {
         relayVisible = true;
       }
       if (type === "light") lights.push(part);
-      const tree = type === "tree";
-      const offset = world.getField(id, Transform3D, "x");
+
       const tall = part.height > 1.55;
       if (!active.has(source)) {
         world.setField(id, Model3D, "visible", true);
         active.add(source);
       }
-      // Only tall structures (> 1.55m) occlude the player and participate in roof fading.
-      if (tall) {
-        const canopy = tree ? part.height * 0.25 : type === "light" ? 1 : part.hx + offset;
-        foreground.push({
-          ...part,
-          x: part.x + offset,
-          hx: canopy,
-          hz: tree ? canopy : part.hz,
-          id,
-          alpha: world.has(id, Surface3D) ? world.getField(id, Surface3D, "opacity") : -1,
-        });
-      }
+      if (tall && !world.has(id, Cutaway3D)) world.add(id, Cutaway3D, { feather: 0.3 });
     }
     world.setField(dish, Model3D, "visible", relayVisible);
     world.setField(beacon, Billboard3D, "visible", relayVisible);
@@ -265,48 +256,6 @@ export function outpost(app: App, context: SceneContext, view: Models) {
           dist2 > 25,
       );
     });
-    // A foreground roof becomes a translucent outline of the same volume.
-    // Keep the silhouette, light source and physical obstruction at full size.
-    for (const part of foreground) {
-      const xDist = part.x - x,
-        zDist = part.z - z;
-      const dx = Math.abs(c * xDist + s * zDist);
-      const depth = c * zDist - s * xDist;
-      const halfWidth = part.hx * Math.abs(c) + part.hz * Math.abs(s);
-      const halfDepth = part.hz * Math.abs(c) + part.hx * Math.abs(s);
-      const top = canopyHeight(part);
-      const reach = top * projection;
-      const clearance = Math.min(
-        halfWidth + 0.76 - dx,
-        depth,
-        reach + halfDepth - depth,
-        part.hx + 0.76 + (Math.abs(s) * reach) / 2 - Math.abs(xDist + (s * reach) / 2),
-        part.hz + 0.76 + (Math.abs(c) * reach) / 2 - Math.abs(zDist - (c * reach) / 2),
-      );
-      const covered = clearance > 0;
-      if (covered) {
-        const alpha = Math.round((0.72 - 0.59 * saturate(clearance / 0.67)) * 16) / 16;
-        if (part.alpha < 0) {
-          world.add(part.id, Surface3D, {
-            slot: "Surface",
-            alphaMode: "blend",
-            color: 0x96b4ce,
-            opacity: alpha,
-          });
-          part.alpha = alpha;
-        } else if (part.alpha !== alpha) {
-          world.setField(part.id, Surface3D, "opacity", alpha);
-          part.alpha = alpha;
-        }
-      } else if (part.alpha >= 0) {
-        world.remove(part.id, Surface3D);
-        part.alpha = -1;
-      }
-      if (part.type === "relay") {
-        world.setField(dish, Model3D, "visible", !covered);
-        world.setField(beacon, Billboard3D, "visible", !covered);
-      }
-    }
     const used = { medic: 0, plate: 0, grenade: 0 };
     loot.each((source, { kind }, at) => {
       if (!canSee(at.x, at.z, 0.36)) return;
@@ -343,5 +292,5 @@ export function outpost(app: App, context: SceneContext, view: Models) {
       world.setField(beacon, Surface3D, "opacity", beaconAlpha);
     }
   }
-  return { cover, foreground, draw };
+  return { cover, draw };
 }

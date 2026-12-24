@@ -774,23 +774,26 @@ export function parseCommentDirectives(
 ): {
   readonly explicitName?: { readonly value: string; readonly line: number };
   readonly uniforms: readonly UniformDecl[];
-  readonly target: "planar" | "spatial" | "shared";
+  readonly target: "planar" | "spatial" | "shared" | "pbr";
 } {
-  let target: "planar" | "spatial" | "shared" = "planar";
+  let target: "planar" | "spatial" | "shared" | "pbr" = "planar";
   let explicitName: { readonly value: string; readonly line: number } | undefined;
   const uniforms: UniformDecl[] = [];
 
   for (const comment of lineComments) {
     const trimmed = comment.text.trim();
     if (trimmed.startsWith("@material") || trimmed.startsWith("@spatial")) {
-      if (target !== "planar" || (trimmed !== "@spatial opaque" && trimmed !== "@material")) {
+      if (
+        target !== "planar" ||
+        (trimmed !== "@spatial pbr" && trimmed !== "@spatial opaque" && trimmed !== "@material")
+      ) {
         throw new ShaderCompileError(
           file,
           comment.line,
-          `invalid material directive "${trimmed}": use // @material or // @spatial opaque exactly once`,
+          `invalid material directive "${trimmed}": use // @material or // @spatial opaque or // @spatial pbr exactly once`,
         );
       }
-      target = trimmed === "@material" ? "shared" : "spatial";
+      target = trimmed === "@material" ? "shared" : trimmed === "@spatial pbr" ? "pbr" : "spatial";
       continue;
     }
     const nameMatch = /^@name(?:\s*:|\s+|\(\s*)["']?([^"')\s]+)["']?\)?$/.exec(trimmed);

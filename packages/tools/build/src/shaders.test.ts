@@ -1380,7 +1380,7 @@ fn effect(uv: vec2<f32>) -> vec4<f32> { return map(fract(uv)) * gain; }`;
     color: false,
     depth: false,
   });
-  expect(() => defineShader(PULSE_SPATIAL_SHADER)).toThrow(/spatial.setMaterial/);
+  expect(() => defineShader(PULSE_SPATIAL_SHADER)).toThrow(/Surface3D.shader/);
   expect(() => compileShaderSource(source.replace("* gain", "* depthGap"), file)).toThrow(
     /pulse.shader.wgsl:3.*depthGap/,
   );

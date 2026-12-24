@@ -1,4 +1,4 @@
-import type { Uniforms, UniformType, SpatialShader } from "@takten/render";
+import type { Uniforms, UniformType, SurfaceProgram } from "@takten/render";
 
 import {
   emitContextOfType,
@@ -687,9 +687,10 @@ export function emitTargetCode(
   functions: readonly FnDecl[],
   definitions: ReadonlyMap<string, FnDecl>,
   reachableFns: ReadonlySet<string>,
-  spatial: SpatialShader["spatial"] | undefined,
+  spatial: SurfaceProgram["spatial"] | undefined,
   uniforms: Uniforms,
   nodeLocations?: ReadonlyMap<number, string>,
+  channels?: SurfaceProgram["channels"],
 ): { readonly code: string; readonly chunks: readonly GeneratedChunk[] } {
   const out = new LineBuilder();
   const parameters: Record<string, string> = {};
@@ -732,10 +733,7 @@ export function emitTargetCode(
         "vec4 source(vec2 p) { return texture2D(tkColor, vec2(p.x, 1.0-p.y)); }",
       );
     if (spatial.map)
-      prefix.push(
-        "uniform sampler2D tkMap;",
-        "vec4 map(vec2 p) { return texture2D(tkMap, fract(p)); }",
-      );
+      prefix.push("uniform sampler2D tkMap;", "vec4 map(vec2 p) { return texture2D(tkMap, p); }");
     if (spatial.depth)
       prefix.push(
         "uniform sampler2D tkDepth;",
@@ -749,7 +747,15 @@ export function emitTargetCode(
   if (spatial && target === "wgsl") {
     // Three's wgslFn reads the first signature. Helpers receive the same immutable inputs.
     const inputs = Object.entries(parameters).map(([name, type]) => `${name}: ${type}`);
+    if (channels?.length) inputs.unshift("tkChannel: f32");
     out.push(`fn taktenSurface(tkUv: vec2f, ${inputs.join(", ")}) -> vec4f {`, entry.line);
+    channels?.forEach((name, i) => {
+      const pad = name === "materialFactors" ? ",0.0,0.0" : ",0.0";
+      out.push(
+        `  if (tkChannel == ${i + 1}.0) { return vec4f(${name}(tkUv, ${fns.inputs.join(", ")})${pad}); }`,
+        entry.line,
+      );
+    });
     out.push(`  return effect(tkUv, ${fns.inputs.join(", ")});`, entry.line);
     out.push("}", entry.line);
     if (spatial.color)
@@ -759,7 +765,7 @@ export function emitTargetCode(
       );
     if (spatial.map)
       out.push(
-        "fn map(t: texture_2d<f32>, s: sampler, p: vec2f) -> vec4f { return textureSampleLevel(t, s, fract(p), 0.0); }",
+        "fn map(t: texture_2d<f32>, s: sampler, p: vec2f) -> vec4f { return textureSample(t, s, p); }",
         entry.line,
       );
   }
@@ -812,7 +818,7 @@ export function emitTargetCode(
   }
 
   if (spatial && target === "glsl") {
-    out.push("void main() {", entry.line);
+    out.push("vec4 tkSurface() {", entry.line);
     out.push("  vec2 coord = gl_FragCoord.xy / uSize;", entry.line);
     out.push("  screenUv = vec2(coord.x, 1.0-coord.y);", entry.line);
     out.push("  viewNormal = normalize(tkNormal);", entry.line);
@@ -827,7 +833,7 @@ export function emitTargetCode(
       );
       out.push("  depthGap = max(0.0, tkView.z - point.z / point.w);", entry.line);
     }
-    out.push("  gl_FragColor = effect(tkUv) * vec4(tkTint.rgb, 1.0) * tkTint.a;", entry.line);
+    out.push("  return effect(tkUv);", entry.line);
     out.push("}", entry.line);
   }
   return out.finish(sourceFile, !!spatial, nodeLocations);
@@ -849,7 +855,7 @@ export function renderShadersModule(shaders: readonly CompiledShader[]): {
 
   lines.push(
     "// Generated from project shaders and material graphs. Do not edit.",
-    `import type { ${[...new Set(shaders.map((shader) => (shader.spatial ? "SpatialShader" : "ShaderDef"))), "UniformSlot"].join(", ")} } from "@takten/render";`,
+    `import type { ${[...new Set(shaders.map((shader) => (shader.spatial ? "SurfaceProgram" : "ShaderDef"))), "UniformSlot"].join(", ")} } from "@takten/render";`,
     "",
     "declare const ENGINE_WEBGPU: boolean | undefined;",
     "",
@@ -900,7 +906,7 @@ export function renderShadersModule(shaders: readonly CompiledShader[]): {
 
   for (const shader of shaders) {
     const uniformEntries = Object.entries(shader.uniforms);
-    const definition = shader.spatial ? "SpatialShader" : "ShaderDef";
+    const definition = shader.spatial ? "SurfaceProgram" : "ShaderDef";
     if (shader.bindings) {
       lines.push(
         `export const ${shader.exportName}: ${definition} & import("@takten/animation/vfx").VfxShader = {`,
@@ -920,6 +926,9 @@ export function renderShadersModule(shaders: readonly CompiledShader[]): {
     if (shader.spatial) {
       lines.push(
         `  spatial: ${JSON.stringify(shader.spatial)},`,
+        `  lighting: ${JSON.stringify(shader.lighting)},`,
+        `  reads: ${JSON.stringify(shader.reads)},`,
+        `  channels: ${JSON.stringify(shader.channels)},`,
         `  sourceFile: ${JSON.stringify(shader.sourceFile)},`,
         `  sourceHash: ${JSON.stringify(shader.sourceHash)},`,
       );

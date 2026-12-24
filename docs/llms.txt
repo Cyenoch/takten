@@ -84,6 +84,8 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 ## Components of @takten/graphics3d
 
 - [Billboard3D](components/Billboard3D.md): A textured quad facing each camera, sized in world units.
+- [Cutaway3D](components/Cutaway3D.md): Foreground fragments eligible for a view's cutaway focus.
+- [Decal3D](components/Decal3D.md): A box projecting toward local −Z onto opaque receivers on selected layers.
 - [Environment3D](components/Environment3D.md): Attach to a Camera3D to select image-based lighting and output for that view.
 - [Fog3D](components/Fog3D.md): Camera atmosphere.
 - [Interior3D](components/Interior3D.md): Interior of a transformed unit box.
@@ -94,6 +96,7 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 - [Primitive3D](components/Primitive3D.md): A unit solid or XY plane at the entity's Transform3D.
 - [Sky3D](components/Sky3D.md): Camera background independent of Environment3D.image lighting.
 - [Surface3D](components/Surface3D.md): Material for a primitive or a local replacement for one material slot on a model.
+- [SurfaceOverride3D](components/SurfaceOverride3D.md): Modify selected fields of the inherited material without replacing its maps or alpha mode.
 - [Terrain3D](components/Terrain3D.md): A tile of a named centered heightfield.
 - [VisibilityRange3D](components/VisibilityRange3D.md): Presentation-only membership and detail policy.
 

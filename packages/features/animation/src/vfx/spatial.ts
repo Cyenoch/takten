@@ -6,7 +6,7 @@ import {
 } from "@takten/assets";
 import { bindParticles3D, Billboard3D, Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
 import { affine3D, detCos, detSin } from "@takten/math";
-import { effectLimits as limits, Render } from "@takten/render";
+import { blendModes, effectLimits as limits, Render } from "@takten/render";
 import {
   addTransform3D,
   currentTransform3D,
@@ -222,6 +222,8 @@ export const spatialEffects: SpatialFactory = (app) => {
         if (surface) {
           world.add(entity, Surface3D, {
             kind: "basic",
+            blend: blendModes[source.blend ?? "normal"],
+            sourceAlpha: source.sourceAlpha ?? "straight",
             side: "double",
             slot: "model" in source ? (source.slot ?? "") : "",
             texture: "billboard" in source ? 0 : cost.texture,
