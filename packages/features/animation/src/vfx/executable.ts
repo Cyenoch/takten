@@ -9,7 +9,7 @@ import type { QualityTier } from "@takten/render";
 import { readValue } from "./document";
 import type { VfxField, VfxValue, VfxValues } from "./types";
 
-interface Inputs {
+export interface Inputs {
   readonly parameters: VfxValues;
   readonly constraints: readonly (readonly [string, readonly [VfxField, string][]])[];
   readonly used: readonly string[];
@@ -40,11 +40,19 @@ export function literal(value: VfxValue, path: string) {
   return { x: value[0]!, y: value[1]!, z: value[2]! };
 }
 
+interface BoundInputs {
+  programs: Map<string, CompiledParticleProgram>;
+  programParameters: Set<string>;
+  uniforms: ReturnType<typeof bindParticleScalars> | undefined;
+  parameters: VfxValues;
+  bindParameters(input: VfxValues): Record<string, ReturnType<typeof literal>>;
+}
+
 export function bindVfxInputs(
   file: string,
   inputs: Inputs,
   shared: ReadonlyMap<string, CompiledParticleProgram>,
-) {
+): BoundInputs {
   for (const value of Object.values(inputs.parameters))
     if (Array.isArray(value)) Object.freeze(value);
   const programParameters = new Set<string>();

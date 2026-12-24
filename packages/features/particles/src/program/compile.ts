@@ -76,7 +76,7 @@ export interface ParticleProgram extends Stages {
   readonly emitters: readonly ProgramEmitter[];
 }
 
-interface Slot {
+export interface Slot {
   readonly index: number;
   readonly width: number;
   readonly unit?: string;

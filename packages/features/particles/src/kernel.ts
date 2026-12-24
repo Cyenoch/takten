@@ -83,7 +83,7 @@ const SKIN = 1e-3;
 /** Called with the place and velocity of every particle that ends. */
 export type DeathSink = (x: number, y: number, vx: number, vy: number, row: number) => void;
 
-interface EmissionCopy {
+export interface EmissionCopy {
   readonly kernel: ParticleKernel;
   readonly at: Readonly<Mat2d>;
   readonly previous: Mat2d;

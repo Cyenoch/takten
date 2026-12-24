@@ -11,7 +11,7 @@ export { NavAgent3D, setDestination3D, stopAgent3D } from "./agent";
 export type { MapRecipe3D, Endpoint3D, Clearance3D, NavigationAsset3D, Projection3D } from "./map";
 export { route3D, type RouteRequest3D, type Route3D } from "./search";
 
-export { Navigation3D };
+export { Navigation3D, type RouteLimits3D };
 
 export function navigation3DPlugin(
   asset: NavigationAsset3D,

@@ -5,7 +5,13 @@ import { mat2d, type Mat2d } from "@takten/math";
 
 import type { ParticleBudget, ParticlePriority } from "./budget";
 import { ParticleClock } from "./clock";
-import { controlledChildren, Playback, type PlaybackBatch, type Presentation } from "./emitters";
+import {
+  controlledChildren,
+  Playback,
+  type PlaybackBatch,
+  type PlaybackCopy,
+  type Presentation,
+} from "./emitters";
 import { checkLift, type ParticleEffect } from "./effect";
 import { whyMissing } from "./missing";
 import { mostAlive } from "./mostAlive";
@@ -62,12 +68,10 @@ interface Burst {
   readonly seed: number;
 }
 
-type Copy = ReturnType<Playback["batchCopy"]>;
-
 class Batch implements PlaybackBatch {
   readonly kind = "controlled";
   readonly requests: Burst[] = [];
-  readonly copies: Copy[] = [];
+  readonly copies: PlaybackCopy[] = [];
   tick = -1;
   admitted = 0;
   dropped = 0;
@@ -80,7 +84,7 @@ class Batch implements PlaybackBatch {
     private readonly budget: ParticleBudget,
   ) {}
 
-  admit(count: number): readonly Copy[] {
+  admit(count: number): readonly PlaybackCopy[] {
     let available = this.budget.remaining(this.priority);
     this.reason = undefined;
     if (
@@ -92,14 +96,14 @@ class Batch implements PlaybackBatch {
       return this.copies;
     }
     // A previous wave may have filled only some slots. Compare like costs after this tick's deaths.
-    const byCost = new Map<number, Copy[]>();
+    const byCost = new Map<number, PlaybackCopy[]>();
     for (const copy of this.copies) {
       const cost = Math.min(count, copy.kernel.remaining);
       const peers = byCost.get(cost);
       if (peers) peers.push(copy);
       else byCost.set(cost, [copy]);
     }
-    const selected: Copy[] = [];
+    const selected: PlaybackCopy[] = [];
     let capacity = this.budget.remaining("impact");
     for (const [cost, peers] of byCost) {
       const admitted = cost === 0 ? 0 : Math.min(peers.length, Math.floor(available / cost));

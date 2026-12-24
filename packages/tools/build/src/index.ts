@@ -340,7 +340,7 @@ export {
   syncTestHeadless,
   type HeadlessRun,
 } from "./headless";
-export { inspectNavigationMap } from "./runtime/inspectNavigation3d";
+export { inspectNavigationMap, type NavigationEvidence } from "./runtime/inspectNavigation3d";
 export type { BuildServices, DevServerServices } from "./services";
 export {
   inspectionQuery,

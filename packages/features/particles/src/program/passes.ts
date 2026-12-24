@@ -36,7 +36,7 @@ export interface ProgramWork {
   readonly work: number;
 }
 
-interface Rows {
+export interface Rows {
   readonly count: number;
   readonly columns: Float64Array[];
   runPass(stage: Stage): void;

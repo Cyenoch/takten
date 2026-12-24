@@ -13,7 +13,7 @@ import {
   type ProgramModule,
 } from "@takten/particles";
 import { compileVfxShaders } from "./shader";
-import { bindVfxInputs, literal } from "./executable";
+import { bindVfxInputs, literal, type Inputs } from "./executable";
 import { readValues } from "./document";
 import {
   stages,
@@ -36,6 +36,14 @@ interface Instance {
   readonly definition: VfxGraph | VfxEmitter;
 }
 
+interface CompiledGraphs extends ReturnType<typeof bindVfxInputs> {
+  locations: Map<string, string>;
+  dependencies: Set<string>;
+  definitions: Map<string, Set<string>>;
+  inputs: Inputs;
+  programData: Map<string, ParticleProgramData>;
+}
+
 /** Lower references to particle operations once per accepted revision, retaining source locations. */
 export function compileVfxGraphs(
   doc: VfxDoc,
@@ -43,7 +51,7 @@ export function compileVfxGraphs(
   libraries: ReadonlyMap<string, VfxLibrary>,
   parameters: VfxValues = {},
   quality: "low" | "medium" | "high" = "high",
-) {
+): CompiledGraphs {
   const programs = new Map<string, CompiledParticleProgram>();
   const programData = new Map<string, ParticleProgramData>();
   const locations = new Map<string, string>();

@@ -16,6 +16,7 @@ import {
   ParticleKernel,
   type DeathSink,
   type EmissionBatch,
+  type EmissionCopy,
   type EmitterState,
   type ParticleColumns,
   type ParticleWalls,
@@ -106,8 +107,12 @@ interface PlaybackOptions {
   readonly tuning?: BurstOptions;
 }
 
+export interface PlaybackCopy extends EmissionCopy {
+  readonly playback: Playback;
+}
+
 export interface PlaybackBatch extends EmissionBatch {
-  readonly copies: readonly ReturnType<Playback["batchCopy"]>[];
+  readonly copies: readonly PlaybackCopy[];
 }
 
 function deathChild(shared: Presentation, source: string | ParticleEffectDef, depth: number) {
@@ -302,7 +307,7 @@ export class Playback {
     this.seekToSeconds(other.played, matrix, amount);
   }
 
-  batchCopy(at: Readonly<Mat2d>, moving: boolean) {
+  batchCopy(at: Readonly<Mat2d>, moving: boolean): PlaybackCopy {
     Object.assign(this.at, at);
     return {
       playback: this,

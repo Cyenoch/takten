@@ -20,7 +20,7 @@ export interface Clearance3D {
 }
 
 export interface Endpoint3D {
-  point: Vec3;
+  point: [x: number, y: number, z: number];
   horizontal: number;
   vertical: number;
   floor?: number;
@@ -113,7 +113,7 @@ export function routeFilter(
 
 export interface Location3D {
   status: "located";
-  point: Vec3;
+  point: Endpoint3D["point"];
   floor: number;
   polygon: number;
 }

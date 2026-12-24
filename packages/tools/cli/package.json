@@ -21,6 +21,7 @@
   "dependencies": {
     "@effect/platform-bun": "4.2.0",
     "@takten/ecs": "workspace:*",
+    "@takten/animation": "workspace:*",
     "@takten/api-client": "workspace:*",
     "@takten/assets": "workspace:*",
     "@takten/audio-minigame": "workspace:*",
@@ -34,6 +35,7 @@
     "@takten/log": "workspace:*",
     "@takten/math": "workspace:*",
     "@takten/media": "workspace:*",
+    "@takten/navigation": "workspace:*",
     "@takten/physics2d": "workspace:*",
     "@takten/physics2d-box2d": "workspace:*",
     "@takten/physics2d-rapier": "workspace:*",

@@ -32,7 +32,7 @@ export interface RouteRequest3D {
 }
 
 export interface Waypoint3D {
-  point: Vec3;
+  point: Endpoint3D["point"];
   /** Index in the ordered list of authored crossings. */
   crossing?: number;
 }
