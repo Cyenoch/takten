@@ -19,6 +19,7 @@ export type RoomControl =
   | { readonly op: "ping" | "pong"; readonly nonce: number }
   | { readonly op: "ready"; readonly versionCode: number }
   | { readonly op: "start"; readonly firstTick: number }
+  | { readonly op: "retire"; readonly nextGen: number }
   | { readonly op: "resync"; readonly reason: number }
   | { readonly op: "baselineApplied"; readonly tick: number };
 
@@ -43,7 +44,7 @@ export function prefix(type: number, h: PacketHeader) {
   writeTiming(w, h);
   return w.u8(h.rate).u32(h.packet).u32(h.newest).u32(h.before);
 }
-const ops = ["ping", "pong", "ready", "start", "resync", "baselineApplied"] as const;
+const ops = ["ping", "pong", "ready", "start", "resync", "baselineApplied", "retire"] as const;
 export function controlBytes(h: PacketHeader, gen: number, c: RoomControl) {
   const value =
     "nonce" in c
@@ -54,7 +55,9 @@ export function controlBytes(h: PacketHeader, gen: number, c: RoomControl) {
           ? c.firstTick
           : c.op === "resync"
             ? c.reason
-            : c.tick;
+            : c.op === "retire"
+              ? c.nextGen
+              : c.tick;
   return prefix(WorldMessage.control, h).u8(ops.indexOf(c.op)).u32(gen).u32(value).bytes();
 }
 export function readControl(r: ByteReader) {
@@ -199,7 +202,13 @@ export function snapshotBytes<S>(
 ) {
   const flags =
     (part === "only" ? 3 : part === "first" ? 1 : part === "last" ? 2 : 0) |
-    (self.correction === "jump" ? 4 : self.correction === "death" ? 8 : 0);
+    (self.correction === "jump"
+      ? 4
+      : self.correction === "death"
+        ? 8
+        : self.correction === "observation"
+          ? 16
+          : 0);
   const w = prefix(WorldMessage.snapshot, header)
     .u32(self.controlGen)
     .u32(self.ackInputSeq)
@@ -230,7 +239,7 @@ export function readSnapshot<S>(
   requireWire(
     controlGen &&
       actorId &&
-      flags < 16 &&
+      (flags < 16 || (flags & ~3) === 16) &&
       queuedTicks <= 8 &&
       (ackInputSeq >= 32 || skippedMask < 2 ** ackInputSeq),
     "invalid snapshot metadata",
@@ -256,7 +265,16 @@ export function readSnapshot<S>(
     eventWatermark,
     actorId,
     state,
-    correction: flags & 8 ? "death" : part !== "delta" ? "baseline" : flags & 4 ? "jump" : "normal",
+    correction:
+      flags & 16
+        ? "observation"
+        : flags & 8
+          ? "death"
+          : part !== "delta"
+            ? "baseline"
+            : flags & 4
+              ? "jump"
+              : "normal",
   };
   return { self, part, first, last, records: readRecords(r, components, actorId) };
 }

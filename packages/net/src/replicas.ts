@@ -303,6 +303,13 @@ export class Replicas {
   }
 
   /** Plan without consuming delivery credit. Even a removal can be declined by the transport. */
+  clearView() {
+    for (const replica of this.byId.values()) {
+      this.delete(replica);
+      this.world.destroyImmediate(replica.eid);
+    }
+  }
+
   project(
     delivery: Delivery,
     seat: number,

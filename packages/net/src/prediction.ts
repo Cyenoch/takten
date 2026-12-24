@@ -27,7 +27,7 @@ export interface SelfFrame<S> {
   readonly skippedMask: number;
   readonly queuedTicks: number;
   readonly eventWatermark: number;
-  readonly correction: "normal" | "jump" | "baseline" | "death";
+  readonly correction: "normal" | "jump" | "baseline" | "death" | "observation";
   readonly state: S;
 }
 
@@ -42,6 +42,13 @@ export interface HostProjection<C, S> {
     readonly actorId: number;
     readonly state: S;
     readonly correction?: "jump" | "death";
+  };
+  /** Capture once at terminal retirement. Reconnecting owners get this row alone. */
+  result?(seat: number): { readonly actorId: number; readonly state: S };
+  /** Explicit allow-list for a suspended seat. Supply only fields authorized for this viewer. */
+  readonly observation?: {
+    readSelf(seat: number): { readonly actorId: number; readonly state: S };
+    priority(id: EntityId, seat: number, known: boolean): "hidden" | "urgent" | "near" | "far";
   };
   /** Notification after validating the committed player and loaded version. */
   ready?(seat: number): void;
@@ -313,7 +320,7 @@ export function definePredictedWorld<C, S, Cue>(
   const parts = [
     "prediction",
     PROTOCOL,
-    1,
+    2,
     version,
     spec.simulation ?? [],
     stepRate,

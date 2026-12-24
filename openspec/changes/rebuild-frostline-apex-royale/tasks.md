@@ -37,14 +37,19 @@ Every implementation commit requires a separate review session before commit. Th
 
 After 1.2, split by package owner. Coordinate the server and net declarations before landing either consumer. Keep all fixtures game-agnostic.
 
-- [ ] 2.1 [6.3 Astra high/xhigh] Extend managed reservations for authorized groups. Race a pair against a single for two places, retry both, change membership and disconnect during Hello. Verify one compatible placement or complete release.
-- [ ] 2.2 [6.3 Astra high/xhigh] Add restricted observation and fresh-life activation to the frozen seat path. Verify reconnect, revocation, old input, a late baseline and terminal settlement through independent clients.
+- [x] 2.1 [6.3 Astra high/xhigh] Extend managed reservations for authorized groups. Race a pair against a single for two places, retry both, change membership and disconnect during Hello. Verify one compatible placement or complete release.
+- [x] 2.2 [6.3 Astra high/xhigh] Add restricted observation and fresh-life activation to the frozen seat path. Verify reconnect, revocation, old input, a late baseline and terminal settlement through independent clients.
 - [x] 2.3 [6.3 Astra high/xhigh] Extend committed hit history with bounded subshape keys. Exercise reordered, missing, duplicate and excess shapes, life breaks, wrap and same-tick restore. Compare exact intersections with stationary physical shapes.
 - [x] 2.4 [6.3 Astra high/xhigh] Share static motor jump windows, achieved velocity, support normals and foot-anchored capsule changes. Compare 10,000 seeded steps and 1–16-step replay suffixes on slopes, low beams and ledges. Verify the twelve-command cost and position gates.
 - [x] 2.5 [6.3 Astra high/xhigh] Add collision-constrained XYZ controller prediction and transfer to motor intent. Verify a platform edge, lower floor, blocked travel and exactly one movement owner on the contact step.
 - [x] 2.6 [6.3 Astra high/xhigh] Integrate restorable route continuation in spatial navigation. Verify a 96-polygon route with a crossing at entry 32, invalidation, cold restore and hard exhaustion while fixed-capacity queries retain their contract.
 - [ ] 2.7 [6.3 Astra high/xhigh] Coordinate the separate general spatial streaming and LOD change. Confirm public chunk, instance, zone, fog, shadow, clip-range and preparation behavior with two cameras, delayed detail and device replacement before integrating the aerial view.
 - [ ] 2.8 [4 Neon] Update affected API references, authoring commands and existing consumers with each owner. Verify generated docs, single-shape callers, other motor users, ordinary room admission and unrelated 2D games through their normal entry points.
+
+### Verification for 2.1 and 2.2
+
+- `packages/server/src/roomAdmission.test.ts` raced two members against a single for two places, repeated both requests and rejected changed membership, revision, build and compatibility. It verified complete cancellation during Hello, expiry with a surviving unrelated reservation and individual ownership after freeze.
+- `packages/server/src/predictedRoom.test.ts` exercised independent clients across restricted observation, reconnect, fresh placement, old-generation input, delayed baseline delivery, revocation and terminal results. The bundled WebSocket fixture in `packages/server/src/server.test.ts` exercised recovery and settlement during drain.
 
 ### Verification for 2.3
 

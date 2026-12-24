@@ -118,7 +118,6 @@ export class ServerWsTransport implements ServerRoomTransport {
       log.warn("ws peer exceeded inbound rate limit", {
         roomId: this.roomId,
         peer: entry.peer,
-        playerId: entry.auth.playerId,
       });
       this.dropPeer(entry, WS_CLOSE_POLICY_VIOLATION, "rate limit exceeded");
       return;
@@ -129,7 +128,6 @@ export class ServerWsTransport implements ServerRoomTransport {
       log.warn("ws peer sent unexpected text frame", {
         roomId: this.roomId,
         peer: entry.peer,
-        playerId: entry.auth.playerId,
       });
       this.dropPeer(entry, WS_CLOSE_POLICY_VIOLATION, "binary frames required");
       return;

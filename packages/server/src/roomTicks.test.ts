@@ -423,7 +423,7 @@ test("a congested client still receives committed results before the next state"
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   ));
 
-test("automatic start samples the connection time and idle waiting rooms release all wakes", () =>
+test("automatic start samples the Hello time and idle waiting rooms release all wakes", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const transport = createInMemoryRoomTransport();
@@ -444,7 +444,15 @@ test("automatic start samples the connection time and idle waiting rooms release
       const ticket = yield* manager.issueJoinTicket({ roomId: "auto", playerId: "a" });
       const accepted = manager.acceptWsUpgrade("auto", ticket.token);
       if (!accepted.ok) throw accepted.error;
-      transport.connectClient(accepted.auth);
+      const { client } = transport.prepareClient(accepted.auth);
+      const local = yield* buildApp(builder({ seed: auto.seed, stepRate: 30 }));
+      transport.hostTransport.onEvent((event) => {
+        if (event.type !== "connect") return;
+        expect(auto.state.phase).toBe("waiting");
+        expect(auto.state.phase === "waiting" && auto.state.seats.size).toBe(0);
+      });
+      joinWorld(local, { transport: client, clock: auto.platform.clock, roomId: "auto" });
+      transport.network.advance(0);
       yield* TestClock.adjust("33 millis");
       expect(auto.app.stepIndex).toBe(0);
       yield* TestClock.adjust("1 millis");

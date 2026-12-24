@@ -4,6 +4,7 @@ import {
   type PeerAuth,
   type PeerId,
   type TransportEvent,
+  type Transport,
 } from "@takten/net";
 import { downloadError, type PlatformHttpSend } from "@takten/platform";
 import { Effect } from "effect";
@@ -129,6 +130,34 @@ export function createInMemoryRoomTransport(
       authByPeer.set(client.id, auth);
       network.advance(0);
       return { peer: client.id, client };
+    },
+  };
+}
+
+/** Adapt a freshly constructed client socket for bundled room integration tests. */
+export function testSocketTransport(socket: WebSocket): Transport {
+  socket.binaryType = "arraybuffer";
+  return {
+    lossy: false,
+    send: (_, bytes) => {
+      socket.send(bytes.slice());
+    },
+    waitingBytes: () => socket.bufferedAmount,
+    disconnect: () => socket.close(),
+    close: () => socket.close(),
+    onEvent(listener) {
+      const connect = () => listener({ type: "connect", peer: 0 });
+      const message = ({ data }: MessageEvent<ArrayBuffer>) =>
+        listener({ type: "message", peer: 0, bytes: new Uint8Array(data) });
+      const close = ({ reason }: CloseEvent) => listener({ type: "close", reason });
+      socket.addEventListener("open", connect);
+      socket.addEventListener("message", message);
+      socket.addEventListener("close", close);
+      return () => {
+        socket.removeEventListener("open", connect);
+        socket.removeEventListener("message", message);
+        socket.removeEventListener("close", close);
+      };
     },
   };
 }

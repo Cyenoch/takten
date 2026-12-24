@@ -82,6 +82,7 @@ export {
   type WorldEvent,
   type WorldHost,
   type WorldHostOptions,
+  type WorldAdmission,
   type WorldJoinOptions,
   type WorldOptions,
 } from "./replication";

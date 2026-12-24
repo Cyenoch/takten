@@ -131,3 +131,174 @@ test("managed prediction authenticates two tickets, resumes the same seat and se
     ).pipe(Effect.provide(TestClock.layer())),
   );
 });
+
+test("frozen seats retire private views, observe only permitted actors and activate a fresh baseline once", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const profile = definePredictedWorld({
+        version: "orchard",
+        stepRate: 20,
+        snapshotRate: 20,
+        command: fixedLayout([["move", i16()]]),
+        self: fixedLayout([["value", i16()]]),
+        components: [],
+        events: [],
+        model: () => ({ advance: (state, frame) => ({ value: state.value + frame.command.move }) }),
+      });
+      const configure = () =>
+        createApp({ stepRate: 20, deterministic: false, rollback: false }).use(profile.plugin);
+      const transport = createInMemoryRoomTransport(new MemoryNetwork({ lossy: false }));
+      const manager = yield* createRoomManager({
+        mode: "replication",
+        buildApp: configure,
+        stepRate: 20,
+        maxPlayers: 2,
+        maxSpectators: 0,
+        transportFactory: () => transport,
+      });
+      const room = yield* manager.createRoom({ ownerId: "one", start: "ready", minimumPlayers: 2 });
+      const { app, host, seats, roomId } = room;
+      const actors = [0, host.share(app.world.spawn()), host.share(app.world.spawn())];
+      const hidden = host.share(app.world.spawn());
+      const values = [0, 30, 90];
+      const actions: number[] = [];
+      let placed = true;
+      profile.bindHost(host, {
+        placed: (seat) => seat !== 1 || placed,
+        readSelf: (seat) => ({ actorId: actors[seat]!, state: { value: values[seat]! } }),
+        priority: () => "near",
+        observation: {
+          readSelf: () => ({ actorId: actors[2]!, state: { value: 4 } }),
+          priority: () => "hidden",
+        },
+        result: (seat) => ({ actorId: actors[seat]!, state: { value: values[seat]! } }),
+        consume(seat, _tick, input) {
+          if (input.kind !== "command") return;
+          actions.push(input.frame.command.move);
+          values[seat] = values[seat]! + input.frame.command.move;
+        },
+      });
+      const connect = Effect.fnUntraced(function* (playerId: string) {
+        const ticket = yield* manager.issueJoinTicket({ roomId, playerId });
+        const admitted = manager.acceptWsUpgrade(roomId, ticket.token);
+        if (!admitted.ok) throw admitted.error;
+        const { client, peer } = transport.prepareClient(admitted.auth);
+        const frames: Uint8Array[] = [];
+        const send = client.send.bind(client);
+        client.send = (to, bytes, reliable) => {
+          frames.push(bytes.slice());
+          send(to, bytes, reliable);
+        };
+        const local = yield* buildApp(configure());
+        const session = joinWorld(local, { transport: client, clock: room.platform.clock, roomId });
+        return { local, client, peer, frames, session, view: profile.bindClient(session) };
+      });
+      let a = yield* connect("one");
+      const b = yield* connect("two");
+      const pump = () => {
+        transport.network.advance(0);
+        host.pumpPrediction();
+        transport.network.advance(0);
+        a.local.frame(0);
+        b.local.frame(0);
+        transport.network.advance(0);
+      };
+      pump();
+      pump();
+      expect(a.view.state()).toBeUndefined();
+      expect(seats.activate(1)).toBe(false);
+      yield* manager.startRoom(roomId, "one");
+      pump();
+      expect(a.view.state()?.value).toBe(30);
+      expect(() => a.view.submit({ move: 1 }, 0)).toThrow("start");
+      pump();
+      expect(a.session.entity(hidden)).toBeDefined();
+      const old = a.view.submit({ move: 70 }, 0);
+      const oldInput = a.frames.find((bytes) => bytes[0] === 5)!;
+      placed = false;
+      expect(seats.observe(1)).toBe(true);
+      pump();
+      pump();
+      expect(a.view.checkpoint()).toMatchObject({
+        correction: "observation",
+        actorId: actors[2],
+        state: { value: 4 },
+      });
+      expect(a.session.entity(hidden)).toBeUndefined();
+      expect(b.session.entity(hidden)).toBeDefined();
+      expect(() => a.view.submit({ move: 3 }, 0)).toThrow("start");
+      a.session.close();
+      pump();
+      a = yield* connect("one");
+      pump();
+      pump();
+      expect(a.view.checkpoint()?.correction).toBe("observation");
+      expect(a.session.entity(hidden)).toBeUndefined();
+      values[1] = 12;
+      expect(seats.activate(1)).toBe(true);
+      expect(seats.activate(1)).toBe(false);
+      pump();
+      expect(a.view.checkpoint()).toBeUndefined();
+      placed = true;
+      pump();
+      expect(a.view.firstTick).toBeUndefined();
+      expect(a.view.state()?.value).toBe(12);
+      pump();
+      expect(a.view.submit({ move: 5 }, 0)).toMatchObject({ inputSeq: 1 });
+      expect(a.view.checkpoint()!.controlGen).toBeGreaterThan(old.controlGen);
+      a.client.send(0, oldInput, true);
+      pump();
+      yield* TestClock.adjust("100 millis");
+      pump();
+      expect(actions).toEqual([5]);
+      expect(values).toEqual([0, 17, 90]);
+      placed = false;
+      expect(seats.observe(1)).toBe(true);
+      pump();
+      pump();
+      const send = transport.send.bind(transport);
+      let late: Uint8Array | undefined;
+      transport.send = (peer, bytes, reliable) => {
+        if (peer === a.peer && bytes[0] === 6) {
+          late = bytes.slice();
+          return "accepted";
+        }
+        return send(peer, bytes, reliable);
+      };
+      placed = true;
+      expect(seats.activate(1)).toBe(true);
+      pump();
+      expect(late).toBeDefined();
+      transport.send = send;
+      placed = false;
+      expect(seats.retire(1)).toBe(true);
+      send(a.peer, late!, true);
+      pump();
+      pump();
+      expect(a.view.firstTick).toBeUndefined();
+      expect(a.view.checkpoint()).toMatchObject({ correction: "death", state: { value: 17 } });
+      expect(a.session.entity(hidden)).toBeUndefined();
+      expect(seats.activate(1)).toBe(false);
+      values[1] = 88;
+      a = yield* connect("one");
+      pump();
+      pump();
+      expect(a.view.state()?.value).toBe(17);
+      expect(a.view.firstTick).toBeUndefined();
+      const unused = yield* manager.issueJoinTicket({ roomId, playerId: "two" });
+      expect(seats.observe(2)).toBe(true);
+      pump();
+      pump();
+      expect(b.view.checkpoint()?.correction).toBe("observation");
+      yield* manager.kickPlayer(roomId, "one", "two");
+      pump();
+      expect(b.session.status).toBe("lost");
+      expect(b.view.state()).toBeUndefined();
+      expect(seats.activate(2)).toBe(false);
+      expect(manager.acceptWsUpgrade(roomId, unused.token).ok).toBe(false);
+      const after = yield* manager.issueJoinTicket({ roomId, playerId: "one" });
+      yield* manager.closeRoom(roomId);
+      expect(seats.activate(1)).toBe(false);
+      expect(manager.acceptWsUpgrade(roomId, after.token).ok).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  ));

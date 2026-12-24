@@ -1,6 +1,6 @@
 import { Senses3D } from "@takten/ai/spatial";
 import type { App } from "@takten/core";
-import { NULL_ENTITY, Read } from "@takten/ecs";
+import { NULL_ENTITY, Read, type EntityId } from "@takten/ecs";
 import { detAtan2, detCos, detHypot, detSin, type Vec3 } from "@takten/math";
 import { Navigation3D, NavAgent3D, setDestination3D } from "@takten/navigation/spatial";
 import { Transform3D } from "@takten/transform";
@@ -23,7 +23,7 @@ function archetypeGun(slot: number): Gun {
   return "rifle";
 }
 
-export function squad(app: App) {
+export function squad(app: App, controlled?: (id: EntityId) => boolean) {
   const { world } = app;
   const surface = app.get(Navigation3D);
   const bots = world.query(Tactics, Soldier, Read(Transform3D), Senses3D, Read(NavAgent3D));
@@ -49,6 +49,7 @@ export function squad(app: App) {
     const hasFrags = !frags.isEmpty();
     const stepsPerSecond = 1 / dt;
     bots.each((id, mind, bot, at, eyes, agent) => {
+      if (controlled?.(id)) return;
       if (round.elapsed === 1) {
         const gun = archetypeGun(bot.slot);
         bot.weapon = gun;

@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { i16 } from "@takten/ecs";
 import { buildApp, createApp, Time } from "@takten/core";
 import {
   blockInput,
   defineNetMessage,
+  definePredictedWorld,
+  fixedLayout,
   joinGame,
   joinWorld,
   NetSessionError,
@@ -35,7 +38,11 @@ import {
   UnauthorizedError,
   WS_CLOSE_POLICY_VIOLATION,
 } from "./index";
-import { createInMemoryRoomTransport, type InMemoryRoomTransport } from "./testing";
+import {
+  createInMemoryRoomTransport,
+  testSocketTransport,
+  type InMemoryRoomTransport,
+} from "./testing";
 
 function makeTestRoomApp(options: {
   readonly seed: number;
@@ -506,6 +513,10 @@ describe("@takten/server real Bun.serve integration (HTTP + chunked 413 + native
       // Concurrent replay race: 5 simultaneous upgrades with the exact same single-use ticket.
       // Synchronously consumed before server.upgrade -> strictly 1 succeeds, 4 fail!
       const wsBase = server.wsUrl("ws-room");
+      const ordinary = await fetch(
+        wsBase.replace("ws:", "http:") + "?ticket=" + encodeURIComponent(issued.token),
+      );
+      expect(ordinary.status).toBe(426);
       const attemptConnect = (protocols?: string[]) =>
         new Promise<{ readonly opened: boolean; readonly ws?: WebSocket }>((resolve) => {
           const ws = protocols
@@ -539,11 +550,12 @@ describe("@takten/server real Bun.serve integration (HTTP + chunked 413 + native
       const opened = raceResults.filter((r) => r.opened);
       expect(opened.length).toBe(1);
 
-      // Sequential replay is also rejected with 401.
+      expect((await attemptConnect()).opened).toBe(false);
+      // HTTP requests never enter the ticket authority.
       const replayRes = await fetch(
         `${server.url}/rooms/ws-room/ws?ticket=${encodeURIComponent(issued.token)}`,
       );
-      expect(replayRes.status).toBe(401);
+      expect(replayRes.status).toBe(426);
 
       // Verify room recorded connected seat and transport waitingBytes() returns numeric bufferedAmount.
       await expect
@@ -1380,72 +1392,159 @@ describe("@takten/server replicationPlugin + hostWorld rooms (RoomManager & Bund
     );
   });
 
-  test("createBundledServer hosts replication (hostWorld) rooms over real Bun WebSockets and drains cleanly", async () => {
-    const scope = Scope.makeUnsafe();
-    try {
-      const server = await Effect.runPromise(
-        createBundledServer({
+  test("two bundled clients recover frozen control and terminal results during drain", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const profile = definePredictedWorld({
+          version: "harvest",
+          stepRate: 20,
+          snapshotRate: 20,
+          command: fixedLayout([["amount", i16()]]),
+          self: fixedLayout([["score", i16()]]),
+          components: [],
+          events: [],
+          model: () => ({ advance: (state) => state }),
+        });
+        const build = () =>
+          createApp({ stepRate: 20, deterministic: false, rollback: false }).use(profile.plugin);
+        const server = yield* createBundledServer({
           port: 0,
           rooms: {
             mode: "replication",
-            buildApp: ({ seed, stepRate }) => makeTestReplicationApp({ seed, stepRate }),
+            buildApp: build,
             stepRate: 20,
             maxPlayers: 2,
-            drainTimeoutMs: 120,
-            settleTimeoutMs: 500,
-            ticketSecret: "bundled-world-secret",
+            maxSpectators: 0,
+            gracePeriodMs: 300,
           },
-        }).pipe(Scope.provide(scope)),
-      );
-
-      const room = await Effect.runPromise(
-        server.rooms.createRoom({ ownerId: "alice", roomId: "ws-world" }),
-      );
-      expect(room.mode).toBe("replication");
-
-      const tAlice = await Effect.runPromise(
-        server.rooms.issueJoinTicket({ roomId: "ws-world", playerId: "alice" }),
-      );
-      const tBob = await Effect.runPromise(
-        server.rooms.issueJoinTicket({ roomId: "ws-world", playerId: "bob" }),
-      );
-      // Both tickets are valid and receive seats 1 and 2 on upgrade.
-      const wsAlice = new WebSocket(
-        `${server.wsUrl("ws-world")}?ticket=${encodeURIComponent(tAlice.token)}`,
-      );
-      const wsBob = new WebSocket(
-        `${server.wsUrl("ws-world")}?ticket=${encodeURIComponent(tBob.token)}`,
-      );
-      await Promise.all([
-        new Promise<void>((resolve, reject) => {
-          wsAlice.onopen = () => resolve();
-          wsAlice.onerror = () => reject(new Error("alice ws failed"));
-        }),
-        new Promise<void>((resolve, reject) => {
-          wsBob.onopen = () => resolve();
-          wsBob.onerror = () => reject(new Error("bob ws failed"));
-        }),
-      ]);
-
-      await expect
-        .poll(() => room.state.phase === "waiting" && room.state.seats.size === 2, {
-          interval: 5,
-          timeout: 2000,
-          message: "seats 1 and 2 connected",
-        })
-        .toBe(true);
-      expect(room.state.phase === "waiting" && [...room.state.seats.keys()].sort()).toEqual([1, 2]);
-
-      const wsAliceClosed = new Promise<number>((resolve) => {
-        wsAlice.onclose = (ev) => resolve(ev.code);
-      });
-      await Effect.runPromise(server.drain("server_drain"));
-      expect(await wsAliceClosed).toBe(1001);
-      expect(room.state.phase).toBe("closed");
-    } finally {
-      await Effect.runPromise(Scope.close(scope, Exit.void));
-    }
-  });
+        });
+        const room = yield* server.rooms.createRoom({
+          roomId: "ws-world",
+          ownerId: "owner",
+          start: "ready",
+          minimumPlayers: 2,
+        });
+        const { host, app, roomId, seats } = room;
+        const actors = [0, host.share(app.world.spawn()), host.share(app.world.spawn())];
+        const scores = [0, 10, 20];
+        const ready = new Set<number>();
+        const released: number[] = [];
+        seats.onControlChange((event) => {
+          if (event.kind === "released") released.push(event.seat);
+        });
+        profile.bindHost(host, {
+          ready: (seat) => ready.add(seat),
+          readSelf: (seat) => ({ actorId: actors[seat]!, state: { score: scores[seat]! } }),
+          result: (seat) => ({ actorId: actors[seat]!, state: { score: scores[seat]! } }),
+          priority: () => "near",
+          consume(seat, _tick, input) {
+            if (input.kind === "command") scores[seat] = scores[seat]! + input.frame.command.amount;
+          },
+        });
+        const open = Effect.fnUntraced(function* (playerId: string) {
+          const { token } = yield* server.rooms.issueJoinTicket({ roomId, playerId });
+          const app = yield* buildApp(build());
+          const socket = new WebSocket(server.wsUrl(room.roomId), ["ticket." + token, "takten.v1"]);
+          const transport = testSocketTransport(socket);
+          const session = joinWorld(app, {
+            transport,
+            clock: room.platform.clock,
+            roomId: room.roomId,
+          });
+          const view = profile.bindClient(session);
+          const pump = () => {
+            host.pumpPrediction();
+            app.frame(0);
+          };
+          yield* Effect.promise(async () => {
+            await expect
+              .poll(
+                () => {
+                  pump();
+                  return session.status;
+                },
+                { interval: 5 },
+              )
+              .toBe("playing");
+          });
+          return { session, socket, view, pump };
+        });
+        const a = yield* open("a");
+        const b = yield* open("b");
+        const waitFor = (condition: () => boolean) =>
+          Effect.promise(async () => {
+            await expect.poll(condition, { interval: 5 }).toBe(true);
+          });
+        yield* waitFor(() => {
+          a.pump();
+          b.pump();
+          return ready.size === 2;
+        });
+        expect([a.session.player, b.session.player]).toEqual([1, 2]);
+        expect(a.view.state()).toBeUndefined();
+        yield* server.rooms.startRoom(roomId, "owner");
+        yield* waitFor(() => {
+          a.pump();
+          b.pump();
+          return !!a.view.firstTick && !!b.view.firstTick;
+        });
+        const closed = new Promise<number>((resolve) => {
+          a.socket.addEventListener("close", (ev) => resolve(ev.code));
+        });
+        const drain = yield* Effect.forkScoped(server.drain("server_drain"));
+        yield* waitFor(() => room.state.phase === "draining");
+        b.view.submit({ amount: 40 }, 0);
+        b.session.close();
+        yield* waitFor(
+          () =>
+            room.state.phase === "draining" && room.state.seats.get(2)?.status === "disconnected",
+        );
+        yield* TestClock.adjust("100 millis");
+        expect(scores[2]).toBe(20);
+        const back = yield* open("b");
+        yield* waitFor(() => {
+          back.pump();
+          return !!back.view.firstTick;
+        });
+        expect(back.view.checkpoint()).toMatchObject({
+          actorId: actors[2],
+          controlGen: 2,
+          state: { score: 20 },
+        });
+        const replacement = yield* open("b");
+        yield* waitFor(() => {
+          replacement.pump();
+          return !!replacement.view.firstTick;
+        });
+        expect(replacement.view.checkpoint()?.controlGen).toBe(3);
+        expect(seats.retire(2)).toBe(true);
+        const result = yield* open("b");
+        yield* waitFor(() => {
+          result.pump();
+          return result.view.checkpoint()?.correction === "death";
+        });
+        expect(result.view.firstTick).toBeUndefined();
+        expect(result.session.entity(1)).toBeUndefined();
+        const old = yield* server.rooms.issueJoinTicket({ roomId, playerId: "a" });
+        result.session.close();
+        yield* waitFor(
+          () =>
+            room.state.phase === "draining" && room.state.seats.get(2)?.status === "disconnected",
+        );
+        yield* TestClock.adjust("299 millis");
+        expect(released).toEqual([]);
+        yield* TestClock.adjust("1 millis");
+        expect(released).toEqual([2]);
+        expect(
+          (yield* Effect.flip(server.rooms.issueJoinTicket({ roomId, playerId: "b" })))._tag,
+        ).toBe("RoomCapacityError");
+        yield* server.rooms.closeRoom(roomId);
+        yield* Fiber.join(drain);
+        expect(yield* Effect.promise(() => closed)).toBe(1001);
+        expect(room.state.phase).toBe("closed");
+        expect(server.rooms.acceptWsUpgrade(roomId, old.token).ok).toBe(false);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+    ));
 
   test("rejects delayed ws.open after grace expiry or kickPlayer without seat hijack, seat-2 fallback, or ghost grace seat", async () => {
     const transports = new Map<string, InMemoryRoomTransport>();

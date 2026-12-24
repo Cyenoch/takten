@@ -9,6 +9,10 @@ import {
   ROOM_CONTAINER_TEMPLATES,
   savedBuildInputs,
 } from "@takten/build";
+import { createApp } from "@takten/core";
+import { buildTestApp } from "@takten/core/testing";
+import { joinWorld, replicationPlugin } from "@takten/net";
+import { testSocketTransport } from "@takten/server/testing";
 import { loadProject, sha256Hex } from "@takten/tools-host";
 
 import {
@@ -980,15 +984,30 @@ process.exit(0);
 `,
     );
 
-    const openRoomWs = (basePort: number, roomId: string, token: string) =>
-      new Promise<WebSocket>((resolveWs, rejectWs) => {
-        const ws = new WebSocket(`ws://127.0.0.1:${basePort}/rooms/${roomId}/ws`, [
-          "takten.v1",
-          `ticket.${token}`,
-        ]);
-        ws.addEventListener("open", () => resolveWs(ws), { once: true });
-        ws.addEventListener("error", (ev) => rejectWs(ev), { once: true });
+    const openRoomWs = async (basePort: number, roomId: string, token: string) => {
+      const app = buildTestApp(
+        createApp({ stepRate: 60 }).use(
+          replicationPlugin({ version: "spatial-room-1", components: [] }),
+        ),
+      );
+      const ws = new WebSocket(`ws://127.0.0.1:${basePort}/rooms/${roomId}/ws`, [
+        "takten.v1",
+        `ticket.${token}`,
+      ]);
+      const session = joinWorld(app, {
+        clock: performance,
+        transport: testSocketTransport(ws),
+        roomId,
       });
+      await new Promise<void>((resolve, reject) => {
+        session.onEvent((event) => {
+          if (event.type === "start") resolve();
+          if (event.type === "lost") reject(new Error(event.reason));
+        });
+        ws.addEventListener("error", reject, { once: true });
+      });
+      return session;
+    };
 
     interface Step1Snapshot {
       readonly step: number;

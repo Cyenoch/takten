@@ -43,10 +43,10 @@ Weapon intervals, reloads, recovery and transitions use 60 Hz steps. RPM equals 
 
 Build from the repository root with `bun run takten build examples/frostline --target server`. Run `bun examples/frostline/dist/server/server.js --verify` to enter the relay layout with seed 42, start through the room manager and print the third step's navigation, collision and gameplay projection. For a standalone executable, add `--aot` to the build and run the script named by `server.json` with `--verify`.
 
-The development host supplies `TICKET_SECRET` and receives the loopback URL over IPC. A standalone host reads `TICKET_SECRET`, `HOST` and `PORT` from its environment. The server prepares one waiting room with 32 authored slots and starts it when its first player connects. Ticket issuance belongs to the hosting application.
+The development host supplies `TICKET_SECRET` and receives the loopback URL over IPC. A standalone host reads `TICKET_SECRET`, `HOST` and `PORT` from its environment. The server prepares one waiting room with 32 authored slots and starts it when its first authenticated player confirms the loaded content. Ticket issuance belongs to the hosting application.
 
 ## Predicted spatial profile
 
-[The online declaration](src/online.ts) binds the relay collision input and solver identity to [the shared layout](src/prediction.ts). The headless entry exports `openRoom(seed, options)` for an authenticated room transport. It exercises movement, visibility and action resolution. The interactive gameplay entry uses the offline rules.
+[The online declaration](src/online.ts) binds the relay collision input and solver identity to [the shared layout](src/prediction.ts). The prepared host maps seats 1–32 to soldier slots 0–31. Each client waits for placement, baseline installation and the scheduled first input tick. Vacancies use bots. A disconnected soldier remains neutral during grace and returns to bot control on release. The interactive gameplay entry uses the offline rules.
 
 [Independent packet fixtures](src/prediction.test.ts) check the 55-byte input and the 189-byte reply in both directions. A command costs 12 bytes and a private checkpoint costs 112. At 60 sends per second a three-record input batch costs 5,340 application bytes per second. A snapshot starts at 163 bytes and an ordinary pose change adds 26. Run `bun packages/tools/cli/src/main.ts check examples/frostline --json` to compare all three client targets with the host.

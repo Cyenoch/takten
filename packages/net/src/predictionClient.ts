@@ -46,9 +46,10 @@ type Phase<S> =
 export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>, PredictionSession {
   private phase: Phase<S> = { kind: "joining" };
   private link?: PredictionLink;
-  private last?: SelfFrame<S>;
+  private last: SelfFrame<S> | undefined;
+  private minimumGen = 0;
   private stateAt = 0;
-  private bare?: S;
+  private bare: S | undefined;
   private gen = 0;
   private frontier = 0;
   private sent = 0;
@@ -99,7 +100,8 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
   joined(peer: Peer) {
     const { stepRate, snapshotRate, versionCode } = this.ctx.profile;
     this.link = new PredictionLink(this.ctx, peer, stepRate, snapshotRate);
-    this.gen = this.eventSeq = 0;
+    if (this.last?.correction === "observation") this.clearView();
+    this.minimumGen = this.gen = this.eventSeq = 0;
     this.dispositionKeys.clear();
     this.wait();
     this.link.control(0, 0, { op: "ready", versionCode });
@@ -108,9 +110,14 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     this.phase = { kind: "waiting" };
     this.records.length = this.sent = this.frontier = 0;
   }
+  private clearView() {
+    this.last = this.bare = undefined;
+    this.ctx.replicas.clearView();
+  }
   left(peer: Peer) {
     if (peer !== this.link?.peer) return;
     this.wait();
+    if (this.last?.correction === "observation") this.clearView();
     this.link = undefined;
   }
   resync(reason: number) {
@@ -199,11 +206,19 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     if (type === WorldMessage.control) {
       const { op, value, gen } = readControl(r);
       if (gen < this.gen) return;
-      requireWire(gen === this.gen, "unexpected control generation");
+      if (op !== "retire" && op !== "ping" && op !== "pong" && gen < this.minimumGen) return;
+      requireWire(op === "retire" || gen === this.gen, "unexpected control generation");
       if (!link.valid(h)) return;
       if (op === "ping" || op === "pong")
         return link.respond(h, op, value, this.last?.tick ?? 0, this.gen);
-      if (op === "start") {
+      if (op === "retire") {
+        requireWire(value > gen && value > this.minimumGen, "invalid retirement generation");
+        link.accept(h);
+        this.gen = gen;
+        this.minimumGen = value;
+        this.wait();
+        this.clearView();
+      } else if (op === "start") {
         requireWire(
           this.phase.kind === "installed" &&
             value > h.step &&
@@ -229,6 +244,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
       !!open,
     );
     if (
+      self.controlGen < this.minimumGen ||
       self.controlGen < this.gen ||
       (this.phase.kind === "waiting" && self.controlGen === this.gen)
     )
@@ -248,7 +264,8 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
           self.eventWatermark >= this.last.eventWatermark &&
           (this.phase.kind === "playing"
             ? self.ackInputSeq === Math.max(0, self.tick - this.phase.firstTick + 1)
-            : self.correction === "death" && self.ackInputSeq === this.last.ackInputSeq),
+            : (self.correction === "death" || self.correction === "observation") &&
+              self.ackInputSeq === this.last.ackInputSeq),
         "invalid delta boundary",
       );
       this.install(link, h, self, records, false, []);
@@ -337,7 +354,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     );
     let state = self.state;
     this.replayed = 0;
-    if (!baseline && self.correction !== "death") {
+    if (!baseline && self.correction !== "death" && self.correction !== "observation") {
       for (const { frame } of this.records)
         if (frame.inputSeq > self.ackInputSeq) {
           state = this.model.advance(state, frame, 1 / this.ctx.profile.stepRate, () => {});
@@ -363,7 +380,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
       this.records.length = this.sent = this.frontier = 0;
       this.phase = { kind: "installed" };
     }
-    if (self.correction === "death") {
+    if (self.correction === "death" || self.correction === "observation") {
       this.phase = { kind: "ended" };
       this.records.length = 0;
     }
@@ -382,6 +399,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     this.link?.liveness(this.gen ? (this.last?.tick ?? 0) : 0, this.gen);
   }
   close() {
+    if (this.last?.correction === "observation") this.clearView();
     this.wait();
     this.phase = { kind: "closed" };
     this.link = undefined;

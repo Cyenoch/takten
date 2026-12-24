@@ -411,6 +411,11 @@ export function applyRoomTransition(state: RoomState, event: RoomEvent): RoomTra
       if (state.phase !== "waiting" && state.phase !== "running" && state.phase !== "draining") {
         return invalidSync(state, event, `cannot join player while room is ${state.phase}`);
       }
+      if (state.spectators.has(event.playerId)) {
+        const spectators = new Map(state.spectators);
+        spectators.delete(event.playerId);
+        state = { ...state, spectators };
+      }
       const existing = findPlayerSeat(state, event.playerId);
       if (existing) {
         if (event.connectionGen < existing.connectionGen) {
@@ -522,6 +527,16 @@ export function applyRoomTransition(state: RoomState, event: RoomEvent): RoomTra
           event,
           `stale spectator connectionGen ${event.connectionGen} < ${existing.connectionGen}`,
         );
+      }
+      const prior = findPlayerSeat(state, event.playerId);
+      if (prior) {
+        const released = applyRoomTransition(state, {
+          type: "seat_released",
+          seat: prior.seat,
+          nowMs: event.nowMs,
+        });
+        if (!released.ok) return released;
+        return applyRoomTransition(released.state, event);
       }
       const nextSpectators = new Map(state.spectators);
       nextSpectators.set(event.playerId, {

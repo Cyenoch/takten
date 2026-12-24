@@ -62,14 +62,16 @@ function hitRank(kind: Match["hitKind"]) {
   return kind === "killed" ? 2 : kind === "broken" ? 1 : 0;
 }
 
-function matchStep(app: App, start: "menu" | "match") {
+type Controller = (app: App, id: EntityId) => "human" | "bot" | "observer" | "retired" | undefined;
+
+function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
   const { world } = app;
   const targets = bindTargets(app);
   const physics = app.get(Physics3D);
   const input = readInput(app, controls);
   const assets = app.tryGet(Assets);
   const players = world.query(Round, Soldier, Read(Transform3D));
-  const squadStep = squad(app);
+  const squadStep = squad(app, controller && ((id) => controller(app, id) === "human"));
   const assist = aimAssist(app);
   const tracks = world.resource(Tracks);
   const combatants = world.query(Soldier, Read(Transform3D), Read(CharacterMotor3D));
@@ -497,7 +499,8 @@ function matchStep(app: App, start: "menu" | "match") {
       forecast(round);
       if (sound && status !== round.ring && round.ring === "closing")
         emitSound(world, sound.storm, { volume: 0.34, priority: 3 });
-      const trigger = playerInput(player, hero, here, round);
+      const trigger =
+        controller?.(app, player) === undefined && playerInput(player, hero, here, round);
       squadStep(round, dt);
       explosives.advance(round, player, dt);
       const stormCadence = Math.max(1, Math.round(0.5 / dt));
@@ -581,9 +584,12 @@ function matchStep(app: App, start: "menu" | "match") {
           !targets.history.has(app.stepIndex)
         )
           return;
-        if (id === player) {
-          if (trigger) volley(round, id, actor, at, weapon);
+        const driver = controller?.(app, id);
+        if (driver === "human" || (driver === undefined && id === player)) {
+          if (driver === "human" ? actor.trigger === "held" : trigger)
+            volley(round, id, actor, at, weapon);
         } else {
+          if (!world.has(id, Tactics)) return;
           const burst = world.getField(id, Tactics, "burst");
           if (!burst) return;
           const target = world.getField(id, Tactics, "target");
@@ -613,7 +619,7 @@ function matchStep(app: App, start: "menu" | "match") {
     });
 }
 
-export function battle(start: "menu" | "match"): Plugin {
+export function battle(start: "menu" | "match", controller?: Controller): Plugin {
   return {
     name: "frostline",
     requires: ["navigation3d", "perception3d", "physics3d"],
@@ -621,7 +627,7 @@ export function battle(start: "menu" | "match"): Plugin {
       b.component(Round, Soldier, Tactics, Supply, Frag)
         .resource(Matches, Tracks, Targets, ShotViews)
         .event(Shot, Eliminated, Collected, Detonated);
-      b.system("update", "frostline.battle", (app) => matchStep(app, start));
+      b.system("update", "frostline.battle", (app) => matchStep(app, start, controller));
     },
   };
 }

@@ -3,6 +3,8 @@ import { buildApp, createApp, Time } from "@takten/core";
 import {
   blockInput,
   joinGame,
+  joinWorld,
+  replicationPlugin,
   netPlugin,
   type PeerId,
   type Transport,
@@ -1076,4 +1078,123 @@ describe("@takten/server/cloudflare createRoomDurableObject", () => {
     await do2.alarm?.();
     expect(storageMap.size).toBe(0);
   });
+});
+
+function replicationWorker() {
+  const roomId = "market";
+  const ticketSecret = crypto.randomUUID();
+  let now = 1000;
+  const tickets = createTicketAuthority({ secret: ticketSecret, now: () => now });
+  const buildAppForRoom = (version = "market") =>
+    createApp({ stepRate: 30 }).use(replicationPlugin({ version, components: [] }));
+  const { state, acceptedSockets } = createMockDurableObjectState(roomId);
+  const Room = createRoomDurableObject({
+    mode: "replication",
+    ticketSecret,
+    now: () => now,
+    enableIntervalTimer: false,
+    gracePeriodMs: 500,
+    buildApp: () => buildAppForRoom(),
+    webSocketPairFactory: createMockWebSocketPair,
+    createUpgradeResponse: () => new Response(null, { status: 200 }),
+  });
+  const worker = new Room(state, {});
+  const issue = (playerId = "member") =>
+    tickets.issue({
+      roomId,
+      roomInstanceId: "current",
+      playerId,
+      role: "player",
+      fenceEpoch: 2n,
+    }).token;
+  const request = (token: string) =>
+    worker.fetch(
+      new Request("https://example.test/rooms/market/ws", {
+        headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": "ticket." + token },
+      }),
+    );
+  const upgrade = async (token = issue()) => {
+    const response = await request(token);
+    expect(response.status).toBe(200);
+    const socket = acceptedSockets.at(-1)!;
+    return createClientTransportOverCfSocket(socket.peer!, socket, worker);
+  };
+  const scope = Scope.makeUnsafe();
+  async function join(transport: Awaited<ReturnType<typeof upgrade>>, version?: string) {
+    const app = await Effect.runPromise(
+      buildApp(buildAppForRoom(version)).pipe(Scope.provide(scope)),
+    );
+    const session = joinWorld(app, { transport, clock: { now: () => now }, roomId });
+    transport.emitConnect();
+    return session;
+  }
+  return {
+    worker,
+    scope,
+    acceptedSockets,
+    issue,
+    request,
+    upgrade,
+    join,
+    advance(ms: number) {
+      now += ms;
+    },
+  };
+}
+
+test("replication Worker retains the current peer through pending and rejected Hello", async () => {
+  const { worker, scope, acceptedSockets, upgrade, join, advance } = replicationWorker();
+  try {
+    const initial = await upgrade();
+    expect(worker.getState()?.phase).toBe("waiting");
+    const live = await join(initial);
+    expect(live.player).toBe(1);
+    const current = worker.getState();
+    expect(current?.phase).toBe("running");
+    const bad = await upgrade();
+    expect(live.status).toBe("playing");
+    expect((await join(bad, "mismatch")).status).toBe("lost");
+    expect(live.status).toBe("playing");
+    expect(worker.getState()).toEqual(current);
+    await upgrade();
+    advance(5000);
+    worker.stepOnce();
+    expect(acceptedSockets.at(-1)!.closedState.closed).toBe(true);
+    const next = await join(await upgrade());
+    expect(next.player).toBe(1);
+    expect(live.status).toBe("lost");
+    const running = worker.getState();
+    expect(running?.phase === "running" && running.seats.get(1)?.connectionGen).toBe(4);
+  } finally {
+    await worker.closeRoom();
+    await Effect.runPromise(Scope.close(scope, Exit.void));
+  }
+});
+
+test("replication Worker accepts a fresh external ticket after grace and rejects the earlier grant", async () => {
+  const { worker, scope, acceptedSockets, issue, request, upgrade, join, advance } =
+    replicationWorker();
+  try {
+    const first = await join(await upgrade());
+    const socket = acceptedSockets.at(-1)!;
+    const anchor = await join(await upgrade(issue("other")));
+    expect([first.player, anchor.player]).toEqual([1, 2]);
+    await worker.webSocketClose(socket, 1000, "left", true);
+    const stale = issue();
+    advance(500);
+    const fresh = issue();
+    advance(1);
+    worker.stepOnce();
+    const released = worker.getState();
+    expect(released?.phase === "running" && released.seats.has(1)).toBe(false);
+    expect((await request(stale)).status).toBe(409);
+    const back = await join(await upgrade(fresh));
+    expect(back.player).toBe(1);
+    const running = worker.getState();
+    expect(running?.phase === "running" && running.seats.get(1)?.connectionGen).toBeGreaterThan(1);
+    expect(anchor.status).toBe("playing");
+  } finally {
+    await worker.closeRoom();
+    await Effect.runPromise(Scope.close(scope, Exit.void));
+  }
 });

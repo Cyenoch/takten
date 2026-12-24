@@ -1,7 +1,7 @@
 import type { App } from "@takten/core";
 import type { EntityId } from "@takten/ecs";
 import type { ByteReader } from "./bytes";
-import type { Peer } from "./replication";
+import type { Peer, WorldAdmission } from "./replication";
 import type { Replicas } from "./replicas";
 import type { ActionIdentity, PredictionProfile } from "./prediction";
 import type { NetMessage, ReplicationConfig } from "./replicationPlugin";
@@ -17,6 +17,7 @@ import {
 
 export interface PredictionContext {
   readonly app: App;
+  readonly admission: WorldAdmission | undefined;
   readonly profile: PredictionProfile;
   readonly config: ReplicationConfig;
   readonly replicas: Replicas;
@@ -31,6 +32,7 @@ export interface PredictionSession {
   joined(peer: Peer): void;
   left(peer: Peer): void;
   receive(peer: Peer, type: number, r: ByteReader): void;
+  setSeatLife?(seat: number, life: "observing" | "active" | "retired"): boolean;
   retainsReplica?(id: number): boolean;
   beforeStep?(): void;
   commit?(): void;

@@ -3,13 +3,14 @@ import { AudioListener3D } from "@takten/audio/spatial3d";
 import { createGameApp } from "@takten/build/runtime";
 import { AppBuildError, createApp, type App } from "@takten/core";
 import type { EntityId } from "@takten/ecs";
-import { replicate, replicationPlugin } from "@takten/net";
+import { world as network } from "../online";
+import { bindControllers, controller, occupancy, roomControls } from "./controls";
 import { WasmError } from "@takten/platform";
 import { rapier3dWasm } from "@takten/physics3d-rapier";
 import { rapier3dIdentity } from "@takten/physics3d-rapier/identity";
 import { scenesPlugin } from "@takten/scene/runtime";
 import { RoomLoadFailure, warmServerInputs, type PreparedRoomOptions } from "@takten/server";
-import { transformPlugin, Transform3D } from "@takten/transform";
+import { transformPlugin } from "@takten/transform";
 import { Effect, type Redacted } from "effect";
 import { controls } from "../input";
 import { battle } from "../rules";
@@ -19,6 +20,7 @@ import { entrants, relay, Soldier } from "../state";
 export const relayRooms = Effect.fn("Frostline.rooms")(function* (
   ticketSecret: Redacted.Redacted<string>,
   afterStep?: (app: App) => void,
+  ready?: () => void,
 ) {
   const build = import.meta.env.BUILD_ID ?? "dev";
   const headless = yield* warmServerInputs({
@@ -31,6 +33,7 @@ export const relayRooms = Effect.fn("Frostline.rooms")(function* (
   const options: PreparedRoomOptions = {
     mode: "replication",
     maxPlayers: entrants,
+    maxSpectators: 0,
     stepRate: 60,
     worldOptions: { rate: 30 },
     ticketSecret,
@@ -40,7 +43,7 @@ export const relayRooms = Effect.fn("Frostline.rooms")(function* (
         new RoomLoadFailure({ roomId, stage, detail: `${relay} (${build}): ${input}` });
       return createGameApp(
         {
-          inputs: [controls.resource],
+          inputs: [controls.resource, network.authority.resource, occupancy.resource],
           configure: (app, start) =>
             Effect.try({
               try: () =>
@@ -52,13 +55,11 @@ export const relayRooms = Effect.fn("Frostline.rooms")(function* (
                     .resource(controls.resource, controls.history),
                   start,
                 )
-                  .use(battle("match"))
-                  .use(
-                    replicationPlugin({
-                      version: "relay/" + start.navigation3D?.relay?.digest,
-                      components: [replicate(Transform3D)],
-                    }),
-                  ),
+                  .use(network.plugin)
+                  .use(network.authority.plugin)
+                  .use(occupancy.plugin)
+                  .use(roomControls)
+                  .use(battle("match", controller)),
               catch: () => failure("build", "relay navigation and simulation configuration"),
             }),
         },
@@ -81,9 +82,10 @@ export const relayRooms = Effect.fn("Frostline.rooms")(function* (
     },
     bindRoom: (room) =>
       Effect.gen(function* () {
-        const { app, host, roomId } = room;
+        const { app, roomId } = room;
         const slots = new Map<number, EntityId>();
         app.world.query(Soldier).each((id, soldier) => slots.set(soldier.slot, id));
+        const ids: EntityId[] = [];
         for (let slot = 0; slot < entrants; slot++) {
           const id = slots.get(slot);
           if (id === undefined)
@@ -92,8 +94,12 @@ export const relayRooms = Effect.fn("Frostline.rooms")(function* (
               stage: "bind",
               detail: `${relay} (${build}): missing Soldier slot ${slot}`,
             });
-          host.share(id, { kind: slot });
+          ids.push(id);
         }
+        yield* Effect.acquireRelease(
+          Effect.sync(() => bindControllers(room, ids, ready)),
+          (dispose) => Effect.sync(dispose),
+        );
         if (afterStep) {
           yield* Effect.acquireRelease(
             Effect.sync(() => app.onAfterStep(() => afterStep(app), { committed: true })),

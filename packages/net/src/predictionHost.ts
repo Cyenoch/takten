@@ -27,7 +27,7 @@ import { sameBytes } from "./stream";
 import { isCongested } from "./transport";
 
 type Phase<S> =
-  | { kind: "loading" | "ready" | "ended" }
+  | { kind: "loading" | "ready" | "ended" | "retired" }
   | { kind: "sending"; self: SelfFrame<S>; parts: ProjectedRecord[][]; next: number; since: number }
   | { kind: "awaiting"; tick: number; death: boolean }
   | { kind: "playing"; firstTick: number };
@@ -83,6 +83,8 @@ interface StagedEvent {
 /** Session-local input timelines. No sequence is consumed until the committed step hook. */
 export class PredictionHost<C, S> implements PredictionSession {
   private readonly seats = new Map<number, Seat<C, S>>();
+  private readonly results = new Map<number, { actorId: number; state: S }>();
+  private readonly lives = new Map<number, "observing" | "retired">();
   private readonly generations = new Map<number, number>();
   private readonly sequences = new Map<string, number>();
   private readonly settled = new Set<string>();
@@ -102,8 +104,11 @@ export class PredictionHost<C, S> implements PredictionSession {
     this.tick = ctx.app.stepIndex;
   }
   joined(peer: Peer) {
-    if (peer.role.phase === "player")
-      this.seats.set(peer.role.playerNum, new Seat(this.ctx, peer, peer.role.playerNum));
+    if (peer.role.phase !== "player") return;
+    const seat = peer.role.playerNum;
+    const previous = this.seats.get(seat);
+    this.seats.set(seat, new Seat(this.ctx, peer, seat));
+    if (previous) this.invalidate(previous);
   }
   /** Delivery only takes ownership of a frozen entry after its part is accepted. */
   retainsReplica(id: number) {
@@ -130,13 +135,42 @@ export class PredictionHost<C, S> implements PredictionSession {
     if (last >= first) this.projection.invalidated?.(s.seat, s.gen, first, last);
     s.records.clear();
   }
-  private reset(s: Seat<C, S>, reason: number) {
-    if (s.gen) s.link.control(this.tick, s.gen, { op: "resync", reason });
+  setSeatLife(seat: number, life: "observing" | "active" | "retired") {
+    if (!this.ctx.admission || (life === "observing" && !this.projection.observation)) return false;
+    const previous = this.lives.get(seat) ?? "active";
+    if (previous === "retired" || previous === life) return false;
+    if (life === "retired" && this.projection.result) {
+      const { actorId, state } = this.projection.result(seat);
+      this.results.set(seat, {
+        actorId,
+        state: decodeFixed(this.self, encodeFixed(this.self, state)),
+      });
+    }
+    if (life === "active") this.lives.delete(seat);
+    else this.lives.set(seat, life);
+    const s = this.seats.get(seat);
+    if (s && s.phase.kind !== "loading") {
+      s.events.length = s.staged.length = s.eventBytes = s.stagedBytes = 0;
+      s.overflow = false;
+      this.reset(s, 0, true);
+    }
+    return true;
+  }
+  private reset(s: Seat<C, S>, reason: number, retire = false) {
+    if (!retire && s.gen) s.link.control(this.tick, s.gen, { op: "resync", reason });
     this.invalidate(s);
-    const gen = (this.generations.get(s.seat) ?? 0) + 1;
+    const gen =
+      this.ctx.admission?.controlGeneration(s.seat, s.gen !== 0) ??
+      (this.generations.get(s.seat) ?? 0) + 1;
     if (gen > MAX_U32) throw new RangeError("[net] control generation exhausted");
-    this.generations.set(s.seat, gen);
+    if (!this.ctx.admission) this.generations.set(s.seat, gen);
     s.reset(gen);
+    if (this.lives.get(s.seat) === "retired" && !this.results.has(s.seat))
+      s.phase = { kind: "retired" };
+    if (retire) {
+      s.actor = 0;
+      s.link.control(this.tick, s.peerGen, { op: "retire", nextGen: gen });
+    }
   }
   receive(peer: Peer, type: number, r: ByteReader) {
     requireWire(
@@ -155,22 +189,24 @@ export class PredictionHost<C, S> implements PredictionSession {
       requireWire(gen === expectedGen && h.step <= this.tick, "invalid control generation or tick");
       if (!s.link.valid(h)) return;
       if (probe) return s.link.respond(h, op, value, this.tick, s.peerGen);
+      if (s.phase.kind === "retired") return;
       if (op === "ready") {
         requireWire(
           s.phase.kind === "loading" && value === this.ctx.profile.versionCode,
           "unexpected ready or version",
         );
         s.link.accept(h);
-        this.projection.ready?.(s.seat);
+        requireWire(this.ctx.admission?.ready(peer.id) !== false, "ready refused");
         this.reset(s, 0);
+        this.projection.ready?.(s.seat);
       } else if (op === "baselineApplied") {
         requireWire(
           s.phase.kind === "awaiting" && s.phase.tick === value && h.step === value,
           "unexpected baselineApplied tick",
         );
         s.link.accept(h);
-        if (s.phase.death) {
-          s.phase = { kind: "ended" };
+        if (s.phase.death || this.lives.has(s.seat) || this.ctx.admission?.canPlace() === false) {
+          s.phase = { kind: this.lives.get(s.seat) === "retired" ? "retired" : "ended" };
           return;
         }
         const firstTick = this.tick + 2;
@@ -266,7 +302,7 @@ export class PredictionHost<C, S> implements PredictionSession {
       Math.floor((this.tick * snapshotRate) / stepRate) >
       Math.floor(((this.tick - 1) * snapshotRate) / stepRate);
     for (const { seat: s, input } of this.candidates) {
-      if (s.peer.isGone) continue;
+      if (s.peer.isGone || s.phase.kind !== "playing") continue;
       s.ack++;
       s.skipped = ((s.skipped << 1) | Number(input.kind === "substitute")) >>> 0;
       if (input.kind === "command") {
@@ -305,7 +341,7 @@ export class PredictionHost<C, S> implements PredictionSession {
         : undefined;
     const event = { index, payload, to, action: { ...action }, terminal };
     const s = this.seats.get(to);
-    if (!s || s.phase.kind === "loading") return;
+    if (!s || this.lives.has(to) || s.phase.kind === "loading") return;
     if (this.ctx.app.isStepping) {
       if (terminal && (this.settled.has(terminal) || s.staged.some((e) => e.terminal === terminal)))
         return;
@@ -317,7 +353,7 @@ export class PredictionHost<C, S> implements PredictionSession {
   }
   private enqueue({ to, index, payload, action, terminal }: StagedEvent) {
     const s = this.seats.get(to);
-    if (!s || s.phase.kind === "loading") return;
+    if (!s || this.lives.has(to) || s.phase.kind === "loading") return;
     if (terminal) {
       if (this.settled.has(terminal)) return;
       this.settled.add(terminal);
@@ -347,9 +383,15 @@ export class PredictionHost<C, S> implements PredictionSession {
     }
   }
   private checkpoint(s: Seat<C, S>): SelfFrame<S> {
-    const { state, actorId, correction } = this.projection.readSelf(s.seat);
+    const observing = this.lives.get(s.seat) === "observing";
+    const result = this.results.get(s.seat);
+    const { state, actorId, correction } = result
+      ? { ...result, correction: "death" as const }
+      : observing
+        ? { ...this.projection.observation!.readSelf(s.seat), correction: "observation" as const }
+        : this.projection.readSelf(s.seat);
     const actor = this.ctx.replicas.byId.get(actorId);
-    if ((!actor || actor.dead) && !(correction === "death" && actorId === s.actor))
+    if (!result && (!actor || actor.dead) && !(correction === "death" && actorId === s.actor))
       throw new Error("[net] seat " + s.seat + " requires a live shared actor, got " + actorId);
     return {
       tick: this.tick,
@@ -432,7 +474,8 @@ export class PredictionHost<C, S> implements PredictionSession {
         this.due ||= due;
         continue;
       }
-      if (s.phase.kind === "loading" || s.phase.kind === "awaiting") continue;
+      if (s.phase.kind === "loading" || s.phase.kind === "awaiting" || s.phase.kind === "retired")
+        continue;
       if (s.phase.kind === "sending") {
         const phase = s.phase;
         const part = phase.next === phase.parts.length - 1 ? "last" : "middle";
@@ -447,7 +490,13 @@ export class PredictionHost<C, S> implements PredictionSession {
           };
         continue;
       }
-      if (s.phase.kind === "ready" ? this.projection.placed?.(s.seat) === false : !due) continue;
+      if (
+        s.phase.kind === "ready"
+          ? this.ctx.admission?.canPlace() === false ||
+            (!this.lives.has(s.seat) && this.projection.placed?.(s.seat) === false)
+          : !due
+      )
+        continue;
       if (!scanned) {
         this.ctx.scan(now);
         scanned = true;
@@ -458,14 +507,18 @@ export class PredictionHost<C, S> implements PredictionSession {
         continue;
       }
       const baseline = s.phase.kind === "ready";
-      const records = this.ctx.replicas.project(
-        s.peer.delivery,
-        s.seat,
-        self.actorId,
-        (eid, seat, known) => this.projection.priority(eid, seat, known),
-        baseline,
-        now,
-      );
+      const records = this.results.has(s.seat)
+        ? []
+        : this.ctx.replicas.project(
+            s.peer.delivery,
+            s.seat,
+            self.actorId,
+            self.correction === "observation"
+              ? (eid, seat, known) => this.projection.observation!.priority(eid, seat, known)
+              : (eid, seat, known) => this.projection.priority(eid, seat, known),
+            baseline,
+            now,
+          );
       if (baseline) {
         const phase = this.freeze(s, self, records, now);
         const only = phase.parts.length === 1;
@@ -492,6 +545,8 @@ export class PredictionHost<C, S> implements PredictionSession {
   close() {
     this.seats.clear();
     this.retiring.clear();
+    this.lives.clear();
+    this.results.clear();
     this.generations.clear();
     this.sequences.clear();
     this.settled.clear();

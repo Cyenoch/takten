@@ -10,9 +10,7 @@ import { HttpEffect, HttpServerResponse } from "effect/http";
 import { randomBytes } from "../crypto";
 import {
   bootRoomHost,
-  createRoomAdmissionController,
   matchRoomRoutePath,
-  type RoomAdmissionController,
   type RoomHostOptions,
   type RoomRuntimePlatform,
   type RoomWorldOptions,
@@ -24,6 +22,7 @@ import {
   type RoomPolicy,
   type RoomState,
 } from "../roomState";
+import { RoomAdmissionController } from "../roomAdmission";
 import { extractTicketFromUpgrade, type JoinTicketPayload, verifyRoomTicket } from "../tickets";
 import {
   ServerWsTransport,
@@ -236,7 +235,7 @@ function randomNonZeroUint32(): number {
 function createCfSocketAdapter(
   ws: CfWebSocket,
   maxOutboundBytes: number,
-  onBackpressureExceeded: () => void,
+  onClosed: (code: number, reason: string) => void,
 ): CfSocketAdapter {
   let outboundBytes = 0;
   let closed = false;
@@ -249,6 +248,7 @@ function createCfSocketAdapter(
     } catch {
       // Ignore already-closed WebSocket
     }
+    onClosed(code ?? 1000, reason ?? "closed");
   };
 
   return {
@@ -262,7 +262,6 @@ function createCfSocketAdapter(
       const byteLength = data.byteLength;
       if (outboundBytes + byteLength > maxOutboundBytes) {
         closeOnce(WS_CLOSE_POLICY_VIOLATION, "outbound backpressure limit exceeded");
-        onBackpressureExceeded();
         return 0;
       }
       outboundBytes += byteLength;
@@ -429,7 +428,7 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
 
     private ensureStepTimer(): void {
       if (!enableIntervalTimer || this.stepTimer !== undefined) return;
-      if (!this.activeRoom || !mayRoomStep(this.activeRoom.admission.state)) return;
+      if (!this.activeRoom) return;
       this.stepTimer = setInterval(() => {
         this.stepOnce();
       }, stepMs);
@@ -481,6 +480,25 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
           policy,
         });
 
+        const admission = new RoomAdmissionController({
+          ticketOrder: "iat",
+          roomId,
+          fence: {
+            roomInstanceId,
+            roomIncarnation,
+            fenceEpoch,
+            ownerServerId,
+            ownerGen,
+            matchId: creatingTicket.matchId,
+            allowUnboundV1Ticket: mode === "rollback",
+          },
+          initialState,
+          initialNowMs: nowMs,
+          startPolicy: autoStart ? { autoStartAtPlayers: minPlayersToStart } : {},
+          gracePeriodMs,
+          now,
+        });
+
         const roomRef: { current?: ActiveDoRoom } = {};
         let booted:
           | {
@@ -497,6 +515,7 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
             const selectedPlatformLayer: Layer.Layer<Platform> =
               options.platformLayer ?? headlessPlatform(options.platformOptions);
             const result = yield* bootRoomHost<RoomDurableObjectPlatform, ServerWsTransport>({
+              admission,
               roomId,
               roomIncarnation,
               fenceEpoch,
@@ -553,20 +572,7 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
           throw readyState.error;
         }
 
-        const admission = createRoomAdmissionController({
-          roomId,
-          fence: {
-            roomInstanceId,
-            roomIncarnation,
-            fenceEpoch,
-            ownerServerId,
-            ownerGen,
-            allowUnboundV1Ticket: true,
-          },
-          initialState: readyState.state,
-          initialNowMs: readyNowMs,
-        });
-
+        admission.state = readyState.state;
         const room: ActiveDoRoom = {
           roomId,
           roomInstanceId,
@@ -582,10 +588,8 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
         };
         roomRef.current = room;
 
-        admission.bindTransportEvents(room.transport, {
-          gracePeriodMs,
-          ...(autoStart && { autoStartAtPlayers: minPlayersToStart }),
-          getNowMs: now,
+        admission.bindTransportEvents(room.transport, room.host, {
+          onStart: () => this.ensureStepTimer(),
         });
 
         this.activeRoom = room;
@@ -628,7 +632,10 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
     }
 
     async fetch(request: Request): Promise<Response> {
-      if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+      if (
+        request.method !== "GET" ||
+        request.headers.get("upgrade")?.toLowerCase() !== "websocket"
+      ) {
         return jsonError(426, {
           _tag: "UpgradeRequiredError",
           detail: "WebSocket upgrade required for room endpoint",
@@ -657,7 +664,7 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
         expectedRoomId: roomId,
         ...(existingRoom !== undefined && {
           expectedRoomInstanceId: existingRoom.admission.fence.roomInstanceId,
-          expectedFence: existingRoom.admission.getExpectedTicketFence(),
+          expectedFence: existingRoom.admission.fence,
         }),
         nowMs,
       });
@@ -684,13 +691,11 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
 
       // 2. Preview policy & capacity against existing room (if already running) BEFORE consuming jti
       if (this.activeRoom !== undefined) {
-        const preCheck = this.activeRoom.admission.previewAdmission(payload, nowMs, {
-          honorTicketConnectionGen: true,
-        });
+        const preCheck = this.activeRoom.admission.previewAdmission(payload, nowMs);
         if (!preCheck.ok) {
           return jsonError(preCheck.status, {
             _tag: preCheck.error._tag,
-            detail: preCheck.error.message,
+            detail: "room admission rejected",
           });
         }
       }
@@ -729,23 +734,20 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
       }
 
       // Validate BOTH player and spectator admission after bootRoom (handles cold-start & concurrent races)
-      const admitted = room.admission.admitTicketPayload(payload, now(), {
-        honorTicketConnectionGen: true,
-        reservePendingSeat: false,
-      });
+      const admitted = room.admission.admitTicketPayload(payload, now());
       if (!admitted.ok) {
         if (room.adaptersByWs.size === 0) {
           await this.releaseRoom("boot_rejected");
         }
         return jsonError(admitted.status, {
           _tag: admitted.error._tag,
-          detail: admitted.error.message,
+          detail: "room admission rejected",
         });
       }
 
       // If this player already has an open stale WebSocket, detach & close it cleanly first
       const previousWs = room.wsByPlayerId.get(payload.playerId);
-      if (previousWs !== undefined) {
+      if (mode === "rollback" && previousWs !== undefined) {
         const prevAdapter = room.adaptersByWs.get(previousWs);
         room.adaptersByWs.delete(previousWs);
         room.wsByPlayerId.delete(payload.playerId);
@@ -756,20 +758,25 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
       }
 
       // 4. Create WebSocketPair and accept via Cloudflare Durable Object WebSocket API
-      const [clientSocket, serverSocket] = webSocketPairFactory();
-      this.state.acceptWebSocket(serverSocket, [roomId, payload.playerId]);
+      let pair: readonly [CfWebSocket, CfWebSocket];
+      try {
+        pair = webSocketPairFactory();
+        this.state.acceptWebSocket(pair[1], [roomId, payload.playerId]);
+      } catch (error) {
+        room.admission.releasePendingUpgrade(admitted.auth);
+        if (!room.adaptersByWs.size) await this.releaseRoom("boot_rejected");
+        throw error;
+      }
+      const [clientSocket, serverSocket] = pair;
 
-      const adapter = createCfSocketAdapter(serverSocket, maxOutboundBytes, () => {
-        void this.webSocketClose(
-          serverSocket,
-          WS_CLOSE_POLICY_VIOLATION,
-          "outbound backpressure limit exceeded",
-          false,
-        );
+      const adapter = createCfSocketAdapter(serverSocket, maxOutboundBytes, (code, reason) => {
+        if (room.adaptersByWs.has(serverSocket))
+          void this.webSocketClose(serverSocket, code, reason, false);
       });
 
       const peer = room.transport.attachSocket(adapter, admitted.auth);
       if (peer === undefined || adapter.isClosed()) {
+        room.admission.releasePendingUpgrade(admitted.auth);
         adapter.close(WS_CLOSE_GOING_AWAY, "room rejected attachment");
         if (room.adaptersByWs.size === 0) {
           await this.releaseRoom("boot_rejected");
@@ -786,7 +793,7 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
       }
 
       room.adaptersByWs.set(serverSocket, adapter);
-      room.wsByPlayerId.set(payload.playerId, serverSocket);
+      if (mode === "rollback") room.wsByPlayerId.set(payload.playerId, serverSocket);
 
       const attachment: RoomDurableObjectAttachment = {
         roomId,
@@ -799,10 +806,8 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
       };
       serverSocket.serializeAttachment?.(attachment);
 
-      // Start fixed-step timer if match is active
-      if (mayRoomStep(room.admission.state)) {
-        this.ensureStepTimer();
-      }
+      // Waiting replication rooms also sweep pending Hello deadlines.
+      this.ensureStepTimer();
 
       const responseHeaders = new Headers();
       if (acceptedProtocol !== undefined) {
@@ -853,8 +858,8 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
         room.transport.handleClose(adapter, code, reason);
       }
 
-      // When all sockets have disconnected, stop stepping immediately and release resources cleanly
-      if (room.adaptersByWs.size === 0) {
+      // A superseding claim can be between admission and attachment during this close.
+      if (room.adaptersByWs.size === 0 && !room.admission.hasPending) {
         this.stopStepTimer();
         if (idleReleaseMs <= 0) {
           await this.releaseRoom("all_left");
@@ -926,7 +931,7 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
       room.admission.lastKnownNowMs = nowMs;
 
       // Release expired disconnected grace seats and invalidate stale connection generations
-      room.admission.releaseExpiredGraceSeats(nowMs, room.host);
+      room.admission.sweep(nowMs);
 
       if (!mayRoomStep(room.admission.state)) {
         return false;

@@ -292,6 +292,11 @@ export function createBundledServer<O extends BundledServerOptions>(
         // 2. Authoritative room WebSocket upgrade (`/rooms/:roomId` or `/rooms/:roomId/ws`)
         const roomId = matchRoomRoutePath(pathname, wsPathPrefix);
         if (roomId !== undefined) {
+          if (
+            request.method !== "GET" ||
+            request.headers.get("upgrade")?.toLowerCase() !== "websocket"
+          )
+            return jsonErrorResponse(426, { error: "WebSocket upgrade required" });
           const { ticket, acceptedProtocol } = extractTicketFromUpgrade(request);
           if (!ticket) {
             log.warn("ws upgrade rejected: missing ticket", {
@@ -322,35 +327,39 @@ export function createBundledServer<O extends BundledServerOptions>(
             });
             return jsonErrorResponse(admission.status, {
               _tag: admission.error._tag,
-              detail: admission.error.message,
+              detail: "room admission rejected",
             });
           }
 
-          const upgraded = server.upgrade(request, {
-            data: {
-              kind: "room",
-              roomId: admission.roomId,
-              auth: admission.auth,
-              transport: admission.transport,
-            },
-            ...(acceptedProtocol !== undefined && {
-              headers: {
-                "Sec-WebSocket-Protocol": acceptedProtocol,
-                ...(devOrigin && {
-                  "X-Takten-Room-Admission": encodeURIComponent(
-                    JSON.stringify({
-                      subjectId: admission.auth.playerId,
-                      roomId,
-                      roomIncarnation: rooms.getRoom(roomId)?.roomInstanceId,
-                      seat: admission.auth.seat,
-                    }),
-                  ),
-                }),
+          let upgraded = false;
+          try {
+            upgraded = server.upgrade(request, {
+              data: {
+                kind: "room",
+                roomId: admission.roomId,
+                auth: admission.auth,
+                transport: admission.transport,
               },
-            }),
-          });
+              ...(acceptedProtocol !== undefined && {
+                headers: {
+                  "Sec-WebSocket-Protocol": acceptedProtocol,
+                  ...(devOrigin && {
+                    "X-Takten-Room-Admission": encodeURIComponent(
+                      JSON.stringify({
+                        subjectId: admission.auth.playerId,
+                        roomId,
+                        roomIncarnation: rooms.getRoom(roomId)?.roomInstanceId,
+                        seat: admission.auth.seat,
+                      }),
+                    ),
+                  }),
+                },
+              }),
+            });
+          } finally {
+            if (!upgraded) rooms.releasePendingUpgrade(roomId, admission.auth);
+          }
           if (!upgraded) {
-            rooms.releasePendingUpgrade(roomId, admission.auth);
             return jsonErrorResponse(400, {
               _tag: "BadRequestError",
               error: "WebSocket upgrade failed",

@@ -17,6 +17,36 @@ Use `createRoomManager`, `roomManagerLayer` or the `rooms` option of `createBund
 3. In `bindRoom(room)`, use `room.host.share` and register subscriptions with `Effect.acquireRelease`. The private room is still creating. Return a `RoomLoadFailure` with its room ID, stage and a safe logical input name and build revision for expected failures. Keep paths and secrets out of diagnostics.
 4. Successful binding publishes a waiting room. Start it with `startRoom` or the player threshold. The manager drives its clock. Cancellation and drain interrupt outstanding setup and wait for scoped cleanup. On close, subscriptions release before the host, transport and App.
 
+## Authenticated replication seats
+
+The server consumes a bound single-use ticket on WebSocket upgrade. A claim holds its player seat or spectator place for at most five seconds, subject to earlier ticket, group and grace deadlines. A matching protocol 5 Hello commits the authenticated role, seat and connection generation together. Failed replacements leave the previous controller in place. The manager owns the grace clock and the host retains the actor until release.
+
+Choose a `RoomStartPolicy` in `createRoom`. The default `start: "open"` allows late entry and supports `autoStartAtPlayers` after Hello. Replication rooms can instead require a frozen roster.
+
+```ts
+const room =
+  yield * rooms.createRoom({ ownerId, maxPlayers: 8, start: "ready", minimumPlayers: 2 });
+const { seats } = room;
+yield *
+  Effect.acquireRelease(
+    Effect.sync(() => seats.onControlChange(queueChange)),
+    (off) => Effect.sync(off),
+  );
+// After the players confirm their loaded content, the owner decides when to start.
+yield * rooms.startRoom(room.roomId, ownerId);
+const roster = seats.roster();
+```
+
+Choose an integer minimum from 1 through the remote player capacity (1–63). Ordinary clients call `session.ready()` after loading. Predicted clients send the registered content version on binding. Disconnect and replacement clear readiness. Only the owner can freeze the connected, authorized, ready players. The immutable roster lists occupied seats and vacancies in ascending order, excluding host zero. Freezing retires all pending claims, unused grants and unselected peers. Issue a fresh ticket for the same principal to recover its frozen seat strictly before the grace deadline, including during drain.
+
+`onControlChange` reports joined, replaced, lost, resumed and released seats. Use the server-only player ID for authorization and the seat for simulation. Record control changes at the next step in seat order. Assign vacancies and released actors through game rules. Prediction uses a fresh generation, a complete placed baseline, its acknowledgement and an explicit first tick before accepting commands.
+
+### Group reservations
+
+Set `allocation: { region, build, compatibility }` on a ready room to require reservations. The trusted queue resolves the revision and authorized identities from authenticated sessions. Call `rooms.reserveGroup({ requestId, revision, members, region, build, compatibility })` on the server. A matching room reserves all distinct members together for 30 seconds. Identical retries return the original room and deadline. Each authenticated principal redeems its own `rooms.issueJoinTicket({ roomId, requestId, playerId })`. Derive `playerId` from that session. Keep membership and ticket issuance server-side.
+
+Cancel a failed preparation with `rooms.cancelGroup(requestId, revision)`. A pre-start loss or expiry releases that group. Freezing selects complete groups only. Recovery after freeze uses an individual ticket with the room and player ID.
+
 ## Managed replication timing
 
 The manager owns the sole App stepper for both replication construction paths. Supply a positive integral step rate and forward it to the App. At 60 Hz with `worldOptions.rate` set to 30, every second committed tick crosses a snapshot boundary. Each manual frame runs up to three due steps. Excess work carries over to a later turn. Waiting and explicitly paused rooms still service links. A running room keeps its deadlines through drain. Rollback sessions own their own stepper and Worker rooms use their platform driver.

@@ -390,7 +390,7 @@ test("registration checks protocol semantics, slot counts, layout budgets and fi
   expect(encoded(["low", "high"]).profile.maxInputBytes).toBe(74);
 });
 
-test("28-byte header and six controls have independent little-endian fixtures, ACK domains and timestamp wrap", () => {
+test("28-byte header and seven controls have independent little-endian fixtures, ACK domains and timestamp wrap", () => {
   const controls: RoomControl[] = [
     { op: "ping", nonce: 9 },
     { op: "pong", nonce: 9 },
@@ -398,6 +398,7 @@ test("28-byte header and six controls have independent little-endian fixtures, A
     { op: "start", firstTick: 9 },
     { op: "resync", reason: 9 },
     { op: "baselineApplied", tick: 9 },
+    { op: "retire", nextGen: 9 },
   ];
   const header = {
     step: 12,

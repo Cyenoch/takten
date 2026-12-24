@@ -127,3 +127,14 @@ export {
   type ServerSocketLike,
   type WsRateLimitOptions,
 } from "./wsTransport";
+
+export type {
+  AuthorizedGroup,
+  BoundPlayer,
+  FrozenRoster,
+  GroupReservation,
+  MatchSeats,
+  RoomAllocation,
+  RoomStartPolicy,
+  SeatChange,
+} from "./roomAdmission";

@@ -35,8 +35,6 @@ import {
 } from "./errors";
 import {
   bootRoomHost,
-  createRoomAdmissionController,
-  type RoomAdmissionController,
   type RoomAppContext,
   type RoomHostByMode,
   type RoomHostMode,
@@ -50,13 +48,20 @@ import {
   checkRoomPolicy,
   countConnectedPlayers,
   createInitialRoomState,
-  findPlayerSeat,
+  checkRoomPolicySync,
   mayRoomStep,
-  transitionRoom,
   type RoomPolicy,
   type RoomState,
   type SettleReason,
 } from "./roomState";
+import {
+  RoomAdmissionController,
+  type AuthorizedGroup,
+  type GroupReservation,
+  type MatchSeats,
+  type RoomAllocation,
+  type RoomStartPolicy,
+} from "./roomAdmission";
 import { RoomTicks } from "./roomTicks";
 import { createTicketAuthority, type IssuedTicket, type TicketAuthority } from "./tickets";
 import { MAX_UINT64 } from "./u64Codec";
@@ -213,18 +218,18 @@ export type RoomModeOf<O extends RoomManagerOptions> = O extends { readonly mode
   ? "replication"
   : "rollback";
 
-export interface CreateRoomInput {
+export type CreateRoomInput = RoomStartPolicy & {
   readonly ownerId: string;
   readonly roomId?: string;
   readonly seed?: number;
   readonly maxPlayers?: number;
   readonly maxSpectators?: number;
   readonly policy?: Partial<Omit<RoomPolicy, "ownerId">>;
-  /** Automatically transitions `waiting -> running` once this many players connect. */
-  readonly autoStartAtPlayers?: number;
-}
+  readonly allocation?: RoomAllocation;
+};
 
 export interface IssueRoomTicketInput {
+  readonly requestId?: string;
   readonly roomId: string;
   readonly playerId: string;
   readonly role?: "player" | "spectator";
@@ -245,6 +250,7 @@ interface ManagedRoomHandleBase {
 export type ManagedRoomHandle<M extends RoomHostMode = RoomHostMode> = ManagedRoomHandleBase &
   (M extends "replication"
     ? RoomHostByMode["replication"] & {
+        readonly seats: MatchSeats;
         readonly timing: RoomTicks["diagnostics"];
         /** Synchronously retire the current batch after this step. */
         readonly finishMatch: () => void;
@@ -288,6 +294,11 @@ export interface RoomManagerApi<M extends RoomHostMode = RoomHostMode> {
   readonly getRoom: (roomId: string) => ManagedRoomHandle<M> | undefined;
   readonly getRoomState: (roomId: string) => RoomState | undefined;
   readonly listRooms: () => readonly ManagedRoomHandle<M>[];
+  /** Trusted server operation. Resolve and authorize every member before reserving. */
+  readonly reserveGroup: (
+    request: AuthorizedGroup,
+  ) => Effect.Effect<GroupReservation, RoomCapacityError>;
+  readonly cancelGroup: (requestId: string, revision: number) => Effect.Effect<boolean>;
   readonly issueJoinTicket: (
     input: IssueRoomTicketInput,
   ) => Effect.Effect<
@@ -388,6 +399,7 @@ export function createRoomManager(
     const tickets =
       options.tickets ??
       createTicketAuthority({
+        now: () => clock.currentTimeMillisUnsafe(),
         secret: options.ticketSecret ?? bytesToHex(randomBytes(32)),
       });
 
@@ -417,6 +429,21 @@ export function createRoomManager(
       }
     };
 
+    const beginSettlement = (room: InternalRoom, reason: SettleReason) => {
+      const { admission } = room;
+      if (admission.state.phase === "closed" || admission.state.phase === "settling") return;
+      const nowMs = clock.currentTimeMillisUnsafe();
+      const settled = applyRoomTransition(admission.state, {
+        type: "begin_settle",
+        reason,
+        nowMs,
+        settleDeadlineMs: nowMs + settleTimeoutMs,
+      });
+      if (!settled.ok) throw settled.error;
+      admission.state = settled.state;
+      admission.clearReservations();
+    };
+
     const toHandle = (room: InternalRoom): ManagedRoomHandle => {
       const base = {
         roomId: room.roomId,
@@ -433,10 +460,14 @@ export function createRoomManager(
             ...base,
             mode: "replication",
             host: room.host,
+            seats: room.admission.seats,
             get timing() {
               return room.ticks.diagnostics;
             },
-            finishMatch: room.ticks.finishMatch,
+            finishMatch() {
+              beginSettlement(room, "match_ended");
+              room.ticks.finishMatch();
+            },
             get state() {
               return room.admission.state;
             },
@@ -457,20 +488,6 @@ export function createRoomManager(
      */
     const executeSettle = (room: InternalRoom, reason: SettleReason): Effect.Effect<void> =>
       Effect.gen(function* () {
-        const nowMs = yield* Clock.currentTimeMillis;
-        room.admission.lastKnownNowMs = nowMs;
-        if (room.admission.state.phase !== "settling" && room.admission.state.phase !== "closed") {
-          const settled = applyRoomTransition(room.admission.state, {
-            type: "begin_settle",
-            reason,
-            settleDeadlineMs: nowMs + settleTimeoutMs,
-            nowMs,
-          });
-          if (settled.ok) room.admission.state = settled.state;
-        }
-
-        room.admission.pendingUpgradeSeats.clear();
-
         let settleError: string | undefined;
         let timedOut = false;
 
@@ -597,6 +614,7 @@ export function createRoomManager(
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           if (!room.settlingStarted) {
+            beginSettlement(room, reason);
             if (room.mode === "replication") room.ticks.stop();
             room.settlingStarted = true;
             yield* Effect.forkDetach(executeSettle(room, reason));
@@ -605,12 +623,10 @@ export function createRoomManager(
         }),
       );
 
-    const checkRoom = (
-      room: Pick<InternalRoom, "admission" | "host">,
-    ): SettleReason | undefined => {
+    const checkRoom = (room: Pick<InternalRoom, "admission">): SettleReason | undefined => {
       const nowMs = clock.currentTimeMillisUnsafe();
       room.admission.lastKnownNowMs = nowMs;
-      room.admission.releaseExpiredGraceSeats(nowMs, room.host);
+      room.admission.sweep(nowMs);
       const state = room.admission.state;
       if (state.phase === "draining") {
         if (countConnectedPlayers(state) === 0) return "all_left";
@@ -747,6 +763,23 @@ export function createRoomManager(
               const seed = input.seed ?? (randomSeed || 1);
               const maxPlayers = input.maxPlayers ?? defaultMaxPlayers;
               const maxSpectators = input.maxSpectators ?? defaultMaxSpectators;
+              if (
+                (input.start === "ready" &&
+                  (mode !== "replication" ||
+                    !Number.isInteger(input.minimumPlayers) ||
+                    input.minimumPlayers < 1 ||
+                    input.minimumPlayers > maxPlayers ||
+                    input.autoStartAtPlayers !== undefined)) ||
+                (input.start !== "ready" &&
+                  (input.minimumPlayers !== undefined ||
+                    input.allocation !== undefined ||
+                    (input.start !== undefined && input.start !== "open")))
+              ) {
+                return {
+                  ok: false,
+                  error: new RoomCapacityError({ roomId, reason: "invalid room start policy" }),
+                };
+              }
               const policy: RoomPolicy = {
                 ownerId: input.ownerId,
                 visibility: input.policy?.visibility ?? "public",
@@ -791,7 +824,12 @@ export function createRoomManager(
             }
             const fenceEpoch = ++nextBundledRoomEpoch;
 
-            const admission = createRoomAdmissionController({
+            const admission = new RoomAdmissionController({
+              ticketOrder: "connectionGen",
+              startPolicy: input,
+              ...(input.allocation && { allocation: input.allocation }),
+              gracePeriodMs,
+              now: () => clock.currentTimeMillisUnsafe(),
               roomId,
               fence: {
                 roomInstanceId,
@@ -799,13 +837,15 @@ export function createRoomManager(
                 fenceEpoch,
                 ownerServerId: "bundled",
                 ownerGen: 1n,
-                allowUnboundV1Ticket: true,
+                matchId: roomInstanceId,
+                allowUnboundV1Ticket: mode === "rollback",
               },
               initialState: entry.state,
               initialNowMs: nowMs,
             });
 
             const booted = yield* bootRoomHost<HeadlessPlatform>({
+              admission,
               roomId,
               roomIncarnation: roomInstanceId,
               fenceEpoch,
@@ -850,7 +890,7 @@ export function createRoomManager(
             if (booted.mode === "replication") {
               const { app, host } = booted;
               const signal = Latch.makeUnsafe();
-              const lifecycle = { admission, host };
+              const lifecycle = { admission };
               const ticks = new RoomTicks(
                 app,
                 host,
@@ -885,12 +925,7 @@ export function createRoomManager(
             }
             yield* Effect.acquireRelease(
               Effect.sync(() =>
-                admission.bindTransportEvents(internal.transport, {
-                  gracePeriodMs,
-                  ...(input.autoStartAtPlayers !== undefined && {
-                    autoStartAtPlayers: input.autoStartAtPlayers,
-                  }),
-                  getNowMs: () => clock.currentTimeMillisUnsafe(),
+                admission.bindTransportEvents(internal.transport, internal.host, {
                   onStart: () => {
                     if (internal.mode === "replication") internal.ticks.start();
                   },
@@ -943,12 +978,75 @@ export function createRoomManager(
         }),
       );
 
+    const reserveGroup: RoomManagerApi["reserveGroup"] = (request) =>
+      Effect.gen(function* () {
+        const { requestId, revision, region, build, compatibility, members } = request;
+        const unavailable = new RoomCapacityError({
+          roomId: requestId,
+          reason: "incompatible or unavailable group reservation",
+        });
+        if (
+          isDraining() ||
+          !requestId ||
+          !region ||
+          !build ||
+          !compatibility ||
+          !Number.isSafeInteger(revision) ||
+          revision < 0 ||
+          !members.length ||
+          members.length > 63 ||
+          members.some((id) => !id) ||
+          new Set(members).size !== members.length
+        )
+          return yield* unavailable;
+        const now = clock.currentTimeMillisUnsafe();
+        for (const { admission } of activeRooms.values()) {
+          admission.sweep(now);
+          const group = admission.group(requestId);
+          if (!group) continue;
+          const prior = group.request;
+          if (
+            prior.revision !== revision ||
+            prior.region !== region ||
+            prior.build !== build ||
+            prior.compatibility !== compatibility ||
+            prior.members.length !== members.length ||
+            members.some((id, index) => id !== prior.members[index])
+          )
+            return yield* unavailable;
+          return { roomId: group.roomId, expiresAtMs: group.expiresAtMs };
+        }
+        for (const { admission } of activeRooms.values())
+          if (members.some((id) => admission.holds(id))) return yield* unavailable;
+        for (const { admission } of activeRooms.values()) {
+          const reservation = admission.reserveGroup(request, now);
+          if (reservation) return reservation;
+        }
+        return yield* unavailable;
+      });
+
+    const cancelGroup: RoomManagerApi["cancelGroup"] = (requestId, revision) =>
+      Effect.sync(() => {
+        for (const { admission } of activeRooms.values()) {
+          if (admission.group(requestId)?.request.revision === revision)
+            return admission.cancelGroup(requestId);
+        }
+        return false;
+      });
+
     const issueJoinTicket: RoomManagerApi["issueJoinTicket"] = (input) =>
       Effect.gen(function* () {
         const room = activeRooms.get(input.roomId);
         if (!room) return yield* new RoomNotFoundError({ roomId: input.roomId });
 
+        room.admission.sweep();
         const role = input.role ?? "player";
+        if (!input.playerId || (role !== "player" && role !== "spectator"))
+          return yield* new RoomPolicyError({
+            roomId: room.roomId,
+            playerId: input.playerId,
+            reason: "invalid principal or role",
+          });
         yield* checkRoomPolicy(
           room.roomId,
           room.admission.state.phase === "closed"
@@ -958,17 +1056,11 @@ export function createRoomManager(
           role === "player" ? "join_player" : "join_spectator",
         );
 
-        let reclaimSeat: number | undefined;
-        if (role === "player") {
-          const accepted = yield* canAcceptPlayerJoin(room.admission.state, input.playerId);
-          if (accepted.reclaim) reclaimSeat = accepted.seat;
-        } else {
-          yield* canAcceptSpectatorJoin(room.admission.state, input.playerId);
-        }
-
-        const nextPreviewConnGen =
-          (room.admission.connectionGenByPlayer.get(input.playerId) ?? 0) + 1;
-        return tickets.issue({
+        if (role === "player") yield* canAcceptPlayerJoin(room.admission.state, input.playerId);
+        else yield* canAcceptSpectatorJoin(room.admission.state, input.playerId);
+        const seat = room.admission.ticketSeat(input.playerId, role, input.requestId);
+        if (seat instanceof RoomCapacityError) return yield* seat;
+        const ticket = tickets.issue({
           roomId: room.roomId,
           roomInstanceId: room.roomInstanceId,
           roomIncarnation: room.roomInstanceId,
@@ -976,34 +1068,22 @@ export function createRoomManager(
           ownerServerId: "bundled",
           ownerGen: 1n,
           matchId: room.roomInstanceId,
-          connectionGen: nextPreviewConnGen,
+          connectionGen: room.admission.nextGeneration(input.playerId),
           playerId: input.playerId,
           role,
-          ...(reclaimSeat !== undefined && { seat: reclaimSeat }),
+          ...(seat !== undefined && { seat }),
         });
+        room.admission.recordGrant(ticket.payload);
+        return ticket;
       });
 
     const startRoom: RoomManagerApi["startRoom"] = (roomId, actorId) =>
       Effect.gen(function* () {
         const room = activeRooms.get(roomId);
         if (!room) return yield* new RoomNotFoundError({ roomId });
-        if (room.admission.state.phase === "closed") {
-          return yield* new InvalidRoomTransitionError({
-            roomId,
-            from: "closed",
-            event: "start",
-            detail: "room is closed",
-          });
-        }
-        yield* checkRoomPolicy(roomId, room.admission.state.policy, actorId, "start");
-        const nowMs = yield* Clock.currentTimeMillis;
-        room.admission.lastKnownNowMs = nowMs;
-        room.admission.state = yield* transitionRoom(room.admission.state, {
-          type: "start",
-          nowMs,
-        });
-        if (room.mode === "replication") room.ticks.start();
-        return room.admission.state;
+        const result = room.admission.start(actorId);
+        if ("_tag" in result) return yield* result;
+        return result;
       });
 
     const kickPlayer: RoomManagerApi["kickPlayer"] = (
@@ -1016,28 +1096,10 @@ export function createRoomManager(
         const room = activeRooms.get(roomId);
         if (!room) return yield* new RoomNotFoundError({ roomId });
         if (room.admission.state.phase === "closed") return;
-        yield* checkRoomPolicy(roomId, room.admission.state.policy, actorId, "kick");
-        const nowMs = yield* Clock.currentTimeMillis;
-        room.admission.lastKnownNowMs = nowMs;
-        const seat = findPlayerSeat(room.admission.state, targetPlayerId);
-        if (seat) {
-          room.admission.invalidatePlayerGenerations(targetPlayerId, seat.connectionGen);
-          if (seat.status === "connected") {
-            room.transport.disconnect(seat.peer, reason);
-          }
-          const released = applyRoomTransition(room.admission.state, {
-            type: "seat_released",
-            seat: seat.seat,
-            nowMs,
-          });
-          if (released.ok) room.admission.state = released.state;
-          room.host.kick(seat.seat, reason);
-          room.host.releaseSeat(seat.seat);
-        } else {
-          const spec = room.admission.state.spectators.get(targetPlayerId);
-          room.admission.invalidatePlayerGenerations(targetPlayerId, spec?.connectionGen ?? 0);
-          if (spec) room.transport.disconnect(spec.peer, reason);
-        }
+        const denied = checkRoomPolicySync(roomId, room.admission.state.policy, actorId, "kick");
+        if (denied) return yield* denied;
+        room.admission.sweep();
+        room.admission.revoke(targetPlayerId, reason);
       });
 
     const closeRoom: RoomManagerApi["closeRoom"] = (roomId, reason = "manual") =>
@@ -1065,7 +1127,7 @@ export function createRoomManager(
         token,
         roomId,
         room.roomInstanceId,
-        room.admission.getExpectedTicketFence(),
+        room.admission.fence,
       );
       if (!consumed.ok) {
         return { ok: false, status: 401, error: consumed.error };
@@ -1073,8 +1135,7 @@ export function createRoomManager(
 
       const admitted = room.admission.admitTicketPayload(
         consumed.payload,
-        room.admission.lastKnownNowMs,
-        { reservePendingSeat: true },
+        clock.currentTimeMillisUnsafe(),
       );
       if (!admitted.ok) {
         return admitted;
@@ -1187,6 +1248,8 @@ export function createRoomManager(
         creatingRooms.get(roomId)?.state ??
         closedStates.get(roomId),
       listRooms: () => Array.from(activeRooms.values(), toHandle),
+      reserveGroup,
+      cancelGroup,
       issueJoinTicket,
       startRoom,
       kickPlayer,
