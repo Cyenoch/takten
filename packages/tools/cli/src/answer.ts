@@ -197,6 +197,8 @@ const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   "--no-sensors",
   "--check",
   "--frozen",
+  "--aot",
+  "--room-container",
 ]);
 
 function parseBooleanFlag(args: readonly string[], name: string): boolean {

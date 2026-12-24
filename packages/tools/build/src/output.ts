@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   isServerTarget,
   platformOf,
+  ProblemError,
   type Problem,
   type ServerTarget,
   type Target,
@@ -37,10 +38,12 @@ const ownershipFor = (target: Target | ServerTarget): OwnershipMark => ({
   marker: buildMark(target),
 });
 
-const wrapPublishError = <A, E extends Error>(
-  effect: Effect.Effect<A, E>,
-): Effect.Effect<A, Error> =>
-  Effect.mapError(effect, (cause) => new Error(`[build] ${cause.message}`, { cause }));
+const wrapPublishError = <A, E>(effect: Effect.Effect<A, E>): Effect.Effect<A, Error> =>
+  Effect.mapError(effect, (cause) =>
+    cause instanceof ProblemError
+      ? cause
+      : new Error(`[build] ${cause instanceof Error ? cause.message : String(cause)}`, { cause }),
+  );
 
 /**
  * Runs a cancellable staging callback inside an uninterruptible release barrier so that on fiber
@@ -113,6 +116,7 @@ export function replaceOutput<
   outDir: string,
   target: Target | ServerTarget,
   write: (stagingDir: string, signal: AbortSignal) => Promise<T> | Effect.Effect<T, E, R>,
+  options?: { readonly verifyInputs?: () => void },
 ): Effect.Effect<T, E | Error, R> {
   return Effect.scoped(
     Effect.gen(function* () {
@@ -185,7 +189,17 @@ export function replaceOutput<
         publishOutput(
           { from: staging, to: outDir, ownership },
           {
-            beforeCommit: (place) => addRemoteFiles(place, result.remote),
+            beforeCommit: (place) =>
+              Effect.gen(function* () {
+                if (options?.verifyInputs) {
+                  yield* Effect.try({
+                    try: options.verifyInputs,
+                    catch: (cause) =>
+                      cause instanceof Error ? cause : new Error(String(cause), { cause }),
+                  });
+                }
+                yield* addRemoteFiles(place, result.remote);
+              }),
             afterCommit: (place) => dropRemoteFiles(place, result.remote),
           },
         ),

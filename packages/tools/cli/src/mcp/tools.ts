@@ -2,6 +2,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import {
   AssetsServiceKey,
+  BuildServiceKey,
   runHeadless,
   captureScreenshot,
   verifyPageCursor,
@@ -20,10 +21,11 @@ import { explainTiles, generateTiles, wfcExplainInput } from "@takten/procgen/au
 import { findSession, saveScope, type SessionAddress, type SessionCatalog } from "@takten/session";
 import { contentCatalog, openWebSocket, SessionClient, SOCKET_PATH } from "@takten/session/client";
 import { loopbackOrigin } from "@takten/session/loopback";
-import { watchFolder, type Project, type ToolHost } from "@takten/tools-host";
+import { problemsOf, watchFolder, type Project, type ToolHost } from "@takten/tools-host";
 import { Effect, Fiber, Predicate, Queue, Schema, Semaphore, Stream } from "effect";
 
 import { answerText, hashText } from "../answer";
+import { buildRoomContainerReceipt } from "../commands/build";
 import { bakeVfx, vfxBakeDescription } from "../commands/vfxBake";
 import { checkProjectReport, summarizeTargetReports } from "../checkProject";
 import { activeLayers } from "../modelLayers";
@@ -35,6 +37,7 @@ import {
   receiptFields,
   runFields,
   runReceipt,
+  savedInputs,
   snapshotFields,
   sourceHelp,
 } from "../snapshot";
@@ -122,6 +125,43 @@ const rectSchema = Schema.Struct({
   minY: Schema.Finite,
   maxX: Schema.Finite,
   maxY: Schema.Finite,
+});
+
+const roomContainerInput = Schema.Struct({
+  source: Schema.optionalKey(
+    Schema.Literals(["disk"]).annotate({
+      description: 'Must be "disk" (saved project files only; unsaved session inputs are refused).',
+    }),
+  ),
+  expectedRevision: Schema.optionalKey(
+    Schema.NonEmptyString.annotate({
+      description: "Require this exact saved project revision before exporting.",
+    }),
+  ),
+});
+
+const roomContainerReportSchema = Schema.Struct({
+  dockerfile: Schema.Literal("Dockerfile"),
+  ignore: Schema.Literal(".dockerignore"),
+  environment: Schema.Literal("ROOM_RUNTIME.md"),
+  compose: Schema.Literal("compose.room.yaml"),
+  runtimeFileCount: Schema.Int,
+  runtimeBytes: Schema.Int,
+  baseImage: Schema.NonEmptyString,
+  qualification: Schema.Literal("exported"),
+});
+
+const roomContainerOutput = Schema.Struct({
+  ...receiptFields,
+  target: Schema.Literal("server"),
+  context: Schema.NonEmptyString,
+  dir: Schema.NonEmptyString,
+  buildId: Schema.NonEmptyString,
+  script: Schema.NonEmptyString,
+  migrations: Schema.Int,
+  files: Schema.Int,
+  bytes: Schema.Int,
+  roomContainer: roomContainerReportSchema,
 });
 
 const log = logger("mcp");
@@ -679,7 +719,36 @@ export function projectTools(
           ]),
         ),
     }));
+    const buildRoomContainer: McpTool = {
+      ...defineTool(
+        "build_room_container",
+        'Exports a self-contained Docker room container context for target "server" from the current project\'s saved disk revision into its managed dist/server directory. Incompatible with AOT, non-server targets, and unsaved editor session inputs. Generates files only; does not build, push, or deploy a container image.',
+        roomContainerInput,
+        (selection) =>
+          Effect.gen(function* () {
+            yield* refresh;
+            const project = yield* host.project.current;
+            const inputs = yield* savedInputs(host, {
+              source: selection.source ?? "disk",
+              ...(selection.expectedRevision !== undefined && {
+                expectedRevision: selection.expectedRevision,
+              }),
+            });
+            const build = yield* host.service(BuildServiceKey);
+            const report = yield* build.runServer("server", undefined, {
+              roomContainer: true,
+              verifyInputs: inputs.verify,
+            });
+            return structured(buildRoomContainerReceipt(project.root, inputs.receipt, report));
+          }),
+        roomContainerOutput,
+      ),
+      cancellable: true,
+      diagnostic: (error) => answerText({ problems: problemsOf(error) }),
+    };
+
     const tools: readonly McpTool[] = [
+      buildRoomContainer,
       {
         ...defineTool(
           "vfx.inspect",
@@ -1321,6 +1390,7 @@ export function projectTools(
           // Two transports can share a pinned run. Its WebView accepts one evaluation at a time.
           if (Predicate.isObject(input) && typeof input.run === "string")
             return inProjectTurn(runTool(tool, input));
+          if (tool === buildRoomContainer) return inProjectTurn(runTool(tool, input));
           if (!sessionTools.has(tool)) return tool.run(input);
           return inProjectTurn(
             Effect.gen(function* () {

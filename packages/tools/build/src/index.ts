@@ -122,6 +122,28 @@ export {
   type TypeChangeInput,
 } from "./build";
 export {
+  inspectRoomContainerClosure,
+  isReservedContainerTemplatePath,
+  prepareStagedBundleArtifacts,
+  renderRoomContainerCompose,
+  renderRoomContainerDockerfile,
+  renderRoomContainerDockerignore,
+  renderRoomContainerRuntimeDoc,
+  ROOM_CONTAINER_BASE_IMAGE,
+  ROOM_CONTAINER_DEFAULTS,
+  ROOM_CONTAINER_TEMPLATES,
+  validateContainerRelativePath,
+  validateServerDelivery,
+  verifyRoomContainerClosure,
+  type InspectedRoomContainerClosure,
+  type RoomContainerManifest,
+  type RoomContainerManifestFile,
+  type RoomContainerReport,
+  type RoomContainerTemplateInput,
+  type ServerDelivery,
+  type StagedBundleArtifact,
+} from "./roomContainer";
+export {
   buildChecks,
   clientRpcGate,
   findDirectClientRpcReferences,

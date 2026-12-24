@@ -1,3 +1,4 @@
+import { relative } from "node:path";
 import {
   BuildServiceKey,
   formatBytes,
@@ -5,6 +6,9 @@ import {
   formatRemote,
   totalBytes,
   type AssetChange,
+  type ServerBuildReport,
+  type ServerDelivery,
+  type SnapshotReceipt,
 } from "@takten/build";
 import { logger } from "@takten/log";
 import {
@@ -47,6 +51,34 @@ function sizeReport(changes: readonly AssetChange[]): string[] {
 
 const BUILD_TARGETS = [...TARGETS, ...SERVER_TARGETS] as const;
 
+/** Computes the relative Docker build context path for a room container export. */
+export function relativeBuildContext(projectRoot: string, outDir: string): string {
+  const relContext = relative(projectRoot, outDir).replaceAll("\\", "/");
+  if (relContext === "") return ".";
+  if (relContext === ".." || relContext.startsWith("../")) return outDir;
+  return relContext;
+}
+
+/** Builds the bounded machine-readable receipt shared by CLI `--json` and MCP `build_room_container`. */
+export function buildRoomContainerReceipt(
+  projectRoot: string,
+  receipt: SnapshotReceipt,
+  report: ServerBuildReport,
+) {
+  return {
+    ...receipt,
+    target: "server" as const,
+    context: relativeBuildContext(projectRoot, report.outDir),
+    dir: report.outDir,
+    buildId: report.buildId,
+    script: report.script,
+    migrations: report.migrations.length,
+    files: report.files.length,
+    bytes: totalBytes(report.files),
+    roomContainer: report.roomContainer!,
+  };
+}
+
 export const buildCommand = definePlugin({
   name: "command-build",
   requires: [CliRegistryService, ToolHostKey, BuildServiceKey],
@@ -76,26 +108,57 @@ export const buildCommand = definePlugin({
               ),
               Flag.withDefault(false),
             ),
+            roomContainer: Flag.Boolean("room-container").pipe(
+              Flag.withDescription(
+                "Export a self-contained Docker room container context alongside dist/server (only valid for --target server; mutually exclusive with --aot)",
+              ),
+              Flag.withDefault(false),
+            ),
             json: jsonFlag,
           },
-          ({ source, expectedRevision, dir, target, out, appid, remoteUrl, aot, json }) =>
+          ({
+            source,
+            expectedRevision,
+            dir,
+            target,
+            out,
+            appid,
+            remoteUrl,
+            aot,
+            roomContainer,
+            json,
+          }) =>
             Effect.gen(function* () {
               const print = reserveStdout();
+              if (roomContainer && aot) {
+                return yield* new CliUsageError({
+                  message: "--room-container cannot be combined with --aot",
+                });
+              }
+              if (roomContainer && target !== "server") {
+                return yield* new CliUsageError({
+                  message: '--room-container is only valid for target "server"',
+                });
+              }
               if (aot && !isServerTarget(target) && target !== "native") {
                 return yield* new CliUsageError({
                   message: "--aot is only valid for server, api, game-server, or native targets",
                 });
               }
               const overrides = yield* resolveCliProjectOverrides({ target, appid, remoteUrl });
-              yield* host.project.open(
+              const project = yield* host.project.open(
                 Option.getOrElse(dir, () => "."),
                 overrides !== undefined ? { overrides } : undefined,
               );
               const inputs = yield* savedInputs(host, selectedInput(source, expectedRevision));
               const build = yield* host.service(BuildServiceKey);
               const outDirArg = Option.getOrUndefined(out);
+              const delivery: ServerDelivery = roomContainer ? { roomContainer: true } : { aot };
               const serverReport = isServerTarget(target)
-                ? yield* build.runServer(target, outDirArg, { aot, verifyInputs: inputs.verify })
+                ? yield* build.runServer(target, outDirArg, {
+                    ...delivery,
+                    verifyInputs: inputs.verify,
+                  })
                 : undefined;
               const clientReport = isServerTarget(target)
                 ? undefined
@@ -106,20 +169,26 @@ export const buildCommand = definePlugin({
               const report = serverReport ?? clientReport!;
               const { files, outDir, buildId, warnings } = report;
               if (json) {
-                const result = {
-                  ...inputs.receipt,
-                  target,
-                  dir: outDir,
-                  buildId,
-                  files: files.length,
-                  bytes: totalBytes(files),
-                  ...(clientReport?.effectPages && { effectPages: clientReport.effectPages }),
-                  ...(serverReport !== undefined && {
-                    migrations: serverReport.migrations.length,
-                    ...(serverReport.aot && { aot: true }),
-                  }),
-                  ...(clientReport?.target === "native" && { aot: true }),
-                };
+                const result =
+                  serverReport?.roomContainer !== undefined
+                    ? buildRoomContainerReceipt(project.root, inputs.receipt, serverReport)
+                    : {
+                        ...inputs.receipt,
+                        target,
+                        dir: outDir,
+                        buildId,
+                        files: files.length,
+                        bytes: totalBytes(files),
+                        ...(clientReport?.effectPages && {
+                          effectPages: clientReport.effectPages,
+                        }),
+                        ...(serverReport !== undefined && {
+                          script: serverReport.script,
+                          migrations: serverReport.migrations.length,
+                          ...(serverReport.aot && { aot: true }),
+                        }),
+                        ...(clientReport?.target === "native" && { aot: true }),
+                      };
                 const projectDir = Option.getOrElse(dir, () => ".");
                 const next_actions = warnings.some((w) => w.severity === "error")
                   ? nextActionsForProblems(["build", projectDir], warnings)
@@ -140,6 +209,17 @@ export const buildCommand = definePlugin({
                 logger("build").warn("{line}", { line });
               }
               if (serverReport !== undefined) {
+                if (serverReport.roomContainer !== undefined) {
+                  const rc = serverReport.roomContainer;
+                  const context = relativeBuildContext(project.root, outDir);
+                  print(
+                    `${target} (room-container, ${rc.qualification}): revision ${inputs.receipt.revision}, buildId ${buildId}, context ${context}, ${files.length} files (${formatBytes(totalBytes(files))}; runtime ${rc.runtimeFileCount} files, ${formatBytes(rc.runtimeBytes)}), ${serverReport.migrations.length} migrations, script ${serverReport.script}, base ${rc.baseImage} in ${outDir}`,
+                  );
+                  print(
+                    `templates: ${rc.dockerfile}, ${rc.ignore}, ${rc.environment}, ${rc.compose}`,
+                  );
+                  return;
+                }
                 print(
                   `${target}: ${files.length} files (${formatBytes(totalBytes(files))}), ${serverReport.migrations.length} migrations${serverReport.aot ? " (AOT)" : ""} in ${outDir}`,
                 );

@@ -55,7 +55,7 @@ import {
   type EntryModuleSpec,
 } from "./bundle";
 import { configureGame, type ConfiguredGame } from "./configuredGame";
-import { generatedEntry } from "./engineResolver";
+import { generatedEntry, generatedModule } from "./engineResolver";
 import { GeneratedFiles, type GeneratedFile } from "./generatedFiles";
 import { looseFiles } from "./headless";
 import { compileProjectI18n, managedLocaleFiles, type CompiledProjectI18n } from "./i18n";
@@ -89,6 +89,20 @@ import {
 import { isAnimationAsset } from "./projectFiles";
 import { selectEffectAssets } from "./references";
 import { renderChoice, rendererModules, type RenderChoice } from "./renderChoice";
+import {
+  inspectRoomContainerClosure,
+  prepareStagedBundleArtifacts,
+  renderRoomContainerCompose,
+  renderRoomContainerDockerfile,
+  renderRoomContainerDockerignore,
+  renderRoomContainerRuntimeDoc,
+  ROOM_CONTAINER_TEMPLATES,
+  validateServerDelivery,
+  type RoomContainerManifest,
+  type RoomContainerReport,
+  type ServerDelivery,
+  type StagedBundleArtifact,
+} from "./roomContainer";
 import { sceneDataPath } from "./runtime/sceneData";
 import { compileScenes, compileServerDocuments } from "./scenes";
 import { compileProjectShaders, isManagedShaderFile, type CompiledProjectShaders } from "./shaders";
@@ -256,6 +270,7 @@ export interface ServerBuildReport {
   readonly target: ServerTarget;
   readonly outDir: string;
   readonly entry: string;
+  readonly script: string;
   readonly buildId: string;
   readonly files: readonly OutputFile[];
   readonly migrations: readonly MigrationManifestEntry[];
@@ -263,13 +278,13 @@ export interface ServerBuildReport {
   readonly remote: readonly RemoteFile[];
   /** True when the target was compiled to a standalone current-platform executable with Bun AOT. */
   readonly aot: boolean;
+  /** Present only when the opted-in bundled room container export ran for `target: "server"`. */
+  readonly roomContainer?: RoomContainerReport;
 }
 
-export interface ServerBuildOptions {
+export type ServerBuildOptions = {
   readonly verifyInputs?: () => void;
-  /** Compile the bundled server entry to a standalone executable for the current platform with Bun AOT. */
-  readonly aot?: boolean;
-}
+} & ServerDelivery;
 
 /** Gets what a refused import says, and the rest goes on with the files as they are. Without it, that is an error. */
 export type OnRefused = (problems: readonly Problem[]) => void;
@@ -1908,51 +1923,59 @@ const createBuildService = (
         Effect.gen(function* () {
           const { root } = yield* currentProject();
           const outDir = out === undefined ? join(root, "dist", target) : resolve(out);
-          return yield* replaceOutput(outDir, target, (staging, signal) =>
-            Effect.gen(function* () {
-              const previousAppid = !isMiniGameTarget(target)
-                ? undefined
-                : yield* Effect.tryPromise({
-                    try: () => readAppid(outDir),
-                    catch: (cause) => cause,
-                  });
-              const {
-                dir: stagedDir,
-                problems,
-                ...report
-              } = yield* stage(target, staging, { previousAppid, release, signal }, recordImport);
-              if (problems.length > 0) {
-                const list = problems.map(formatProblem).join("\n");
-                return yield* Effect.fail(
-                  new ProblemError(`[build] ${target} build failed its checks:\n${list}`, [
-                    ...problems,
-                    ...report.warnings,
-                  ]),
-                );
-              }
-              const privateConfig = Bun.file(join(outDir, PRIVATE_CONFIG));
-              const hasPrivate = yield* Effect.tryPromise({
-                try: () => privateConfig.exists(),
-                catch: (cause) => cause,
-              });
-              if (hasPrivate) {
-                yield* runCancellablePromise(
-                  async (abortSignal) => {
-                    abortSignal.throwIfAborted();
-                    await Bun.write(join(stagedDir, PRIVATE_CONFIG), privateConfig);
-                  },
-                  (cause) => cause,
-                  signal,
-                );
-              }
-              if (verifyInputs) yield* Effect.try({ try: verifyInputs, catch: (cause) => cause });
-              return { ...report, outDir } as BuildReport<T>;
-            }),
+          return yield* replaceOutput(
+            outDir,
+            target,
+            (staging, signal) =>
+              Effect.gen(function* () {
+                const previousAppid = !isMiniGameTarget(target)
+                  ? undefined
+                  : yield* Effect.tryPromise({
+                      try: () => readAppid(outDir),
+                      catch: (cause) => cause,
+                    });
+                const {
+                  dir: stagedDir,
+                  problems,
+                  ...report
+                } = yield* stage(target, staging, { previousAppid, release, signal }, recordImport);
+                if (problems.length > 0) {
+                  const list = problems.map(formatProblem).join("\n");
+                  return yield* Effect.fail(
+                    new ProblemError(`[build] ${target} build failed its checks:\n${list}`, [
+                      ...problems,
+                      ...report.warnings,
+                    ]),
+                  );
+                }
+                const privateConfig = Bun.file(join(outDir, PRIVATE_CONFIG));
+                const hasPrivate = yield* Effect.tryPromise({
+                  try: () => privateConfig.exists(),
+                  catch: (cause) => cause,
+                });
+                if (hasPrivate) {
+                  yield* runCancellablePromise(
+                    async (abortSignal) => {
+                      abortSignal.throwIfAborted();
+                      await Bun.write(join(stagedDir, PRIVATE_CONFIG), privateConfig);
+                    },
+                    (cause) => cause,
+                    signal,
+                  );
+                }
+                return { ...report, outDir } as BuildReport<T>;
+              }),
+            verifyInputs !== undefined ? { verifyInputs } : undefined,
           );
         }),
       runServer: (target: ServerTarget, out?: string, options?: ServerBuildOptions) =>
         Effect.gen(function* () {
           const project = yield* currentProject();
+          yield* Effect.try({
+            try: () => validateServerDelivery(target, options),
+            catch: (cause) => cause,
+          });
+          const isRoomContainer = options?.roomContainer === true;
           const serverCfg = project.config.server;
           if (serverCfg === undefined) {
             return yield* Effect.fail(
@@ -1993,123 +2016,227 @@ const createBuildService = (
           });
 
           const outDir = out === undefined ? join(project.root, "dist", target) : resolve(out);
-          return yield* replaceOutput(outDir, target, (staging, signal) =>
-            runCancellablePromise(
-              (abortSignal) =>
-                withExclusive(async () => {
-                  abortSignal.throwIfAborted();
-                  // Compile all `@project/*` server-usable modules strictly in memory without touching workspace `.takten/`.
-                  const compiledMigrations = compileProjectMigrations(project);
-                  const modMap = new Map<string, string>([
-                    ["migrations.gen", compiledMigrations.code],
-                  ]);
-                  const i18n = await compileProjectI18n(project, "web");
-                  if (i18n) modMap.set("messages", i18n.messagesTs);
-                  const tables = await compileProjectTables(project, {
-                    ...(i18n !== undefined && { messageContracts: i18n.contract }),
-                    assetPathsByKind: Object.fromEntries(assetsService.kinds(project)),
-                    validateAssets: false,
-                  });
-                  if (tables) {
-                    modMap.set("tables", tables.tablesTs);
-                    modMap.set("tables.data", tables.tablesDataTs);
-                  }
-                  const moduleContext: ModuleContext = {
-                    target: "web",
-                    ...(i18n !== undefined && { i18n }),
-                  };
-                  for (const [name, { source }] of modules.entries()) {
-                    modMap.set(name, await source(project, moduleContext));
-                  }
-
-                  abortSignal.throwIfAborted();
-                  const first = await bundleServer(project, target, absEntry, {
-                    modules: modMap,
-                    async provideDocuments() {
-                      abortSignal.throwIfAborted();
-                      const data = await compileServerDocuments(project, modMap);
-                      modMap.set("prefabs", data.prefabTypes);
-                      modMap.set(
-                        "documents",
-                        documentsModule(data.data, { ...data, playedByCode: [] }),
-                      );
-                    },
-                  });
-                  const firstBytes = new Uint8Array(await first.entry.arrayBuffer());
-                  const hasher = new Bun.CryptoHasher("sha256").update(target).update(firstBytes);
-                  const inputHashes: Record<string, string> = {};
-                  for (const file of first.files) {
-                    if (file.kind !== "asset") continue;
-                    const name = file.path.replace(/^\.\//, "");
-                    const hash = Bun.SHA256.hash(await file.arrayBuffer(), "hex");
-                    inputHashes[name] = hash;
-                    hasher.update(JSON.stringify([name, hash]));
-                  }
-                  const buildId = hasher.digest("hex").slice(0, 16);
-
-                  abortSignal.throwIfAborted();
-                  let entryScript: string;
-                  let warnings: readonly Problem[] = [];
-                  if (options?.aot === true) {
-                    const executableName = process.platform === "win32" ? "server.exe" : "server";
-                    const compiled = await compileServerAot(project, target, absEntry, {
-                      outfile: join(staging, executableName),
-                      files: first.read,
-                      inputHashes,
-                      buildId,
-                      modules: modMap,
+          return yield* replaceOutput(
+            outDir,
+            target,
+            (staging, signal) =>
+              runCancellablePromise(
+                (abortSignal) =>
+                  withExclusive(async () => {
+                    abortSignal.throwIfAborted();
+                    // Compile all `@project/*` server-usable modules strictly in memory without touching workspace `.takten/`.
+                    const compiledMigrations = compileProjectMigrations(project);
+                    const modMap = new Map<string, string>([
+                      ["migrations.gen", compiledMigrations.code],
+                    ]);
+                    const i18n = await compileProjectI18n(project, "web");
+                    if (i18n) modMap.set("messages", i18n.messagesTs);
+                    const tables = await compileProjectTables(project, {
+                      ...(i18n !== undefined && { messageContracts: i18n.contract }),
+                      assetPathsByKind: Object.fromEntries(assetsService.kinds(project)),
+                      validateAssets: false,
                     });
-                    entryScript = executableName;
-                    warnings = compiled.warnings;
-                  } else {
-                    const bundled = await bundleServer(project, target, absEntry, {
-                      files: first.read,
-                      inputHashes,
-                      modules: modMap,
-                      buildId,
-                    });
-                    for (const file of bundled.files) {
-                      const relOut = file.path.replace(/^\.\//, "").replaceAll("\\", "/");
-                      await Bun.write(join(staging, relOut), file);
+                    if (tables) {
+                      modMap.set("tables", tables.tablesTs);
+                      modMap.set("tables.data", tables.tablesDataTs);
                     }
-                    entryScript = bundled.entry.path.replace(/^\.\//, "").replaceAll("\\", "/");
-                  }
-                  await Bun.write(
-                    join(staging, markedFile(target)),
-                    `${JSON.stringify(
-                      {
-                        description: buildMark(target),
-                        target,
+                    const moduleContext: ModuleContext = {
+                      target: "web",
+                      ...(i18n !== undefined && { i18n }),
+                    };
+                    for (const [name, { source }] of modules.entries()) {
+                      modMap.set(name, await source(project, moduleContext));
+                    }
+
+                    abortSignal.throwIfAborted();
+                    const first = await bundleServer(project, target, absEntry, {
+                      modules: modMap,
+                      async provideDocuments() {
+                        abortSignal.throwIfAborted();
+                        const data = await compileServerDocuments(project, modMap);
+                        modMap.set("prefabs", data.prefabTypes);
+                        modMap.set(
+                          "documents",
+                          documentsModule(data.data, { ...data, playedByCode: [] }),
+                        );
+                      },
+                    });
+                    const firstBytes = new Uint8Array(await first.entry.arrayBuffer());
+                    const hasher = new Bun.CryptoHasher("sha256").update(target).update(firstBytes);
+                    const inputHashes: Record<string, string> = {};
+                    const firstAssets = first.files
+                      .filter((file) => file.kind === "asset")
+                      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+                    for (const file of firstAssets) {
+                      const name = file.path.replace(/^\.\//, "");
+                      const hash = Bun.SHA256.hash(await file.arrayBuffer(), "hex");
+                      inputHashes[name] = hash;
+                      hasher.update(JSON.stringify([name, hash]));
+                    }
+                    const buildId = hasher.digest("hex").slice(0, 16);
+
+                    abortSignal.throwIfAborted();
+                    let entryScript: string;
+                    let warnings: readonly Problem[] = [];
+                    let roomContainerManifest: RoomContainerManifest | undefined;
+                    let roomContainerActiveEnvVars: ReadonlySet<string> | undefined;
+                    let roomContainerReport: RoomContainerReport | undefined;
+                    let effectiveMetafile = first.metafile;
+
+                    if (options?.aot === true) {
+                      const executableName = process.platform === "win32" ? "server.exe" : "server";
+                      const compiled = await compileServerAot(project, target, absEntry, {
+                        outfile: join(staging, executableName),
+                        files: first.read,
+                        inputHashes,
+                        buildId,
+                        modules: modMap,
+                      });
+                      entryScript = executableName;
+                      warnings = compiled.warnings;
+                    } else {
+                      const bundled = await bundleServer(project, target, absEntry, {
+                        files: first.read,
+                        inputHashes,
+                        modules: modMap,
+                        buildId,
+                      });
+                      effectiveMetafile = bundled.metafile;
+                      entryScript = bundled.entry.path.replace(/^\.\//, "").replaceAll("\\", "/");
+                      const rawArtifacts: StagedBundleArtifact[] = await Promise.all(
+                        bundled.files.map(async (file) => ({
+                          path: file.path.replace(/^\.\//, "").replaceAll("\\", "/"),
+                          bytes: new Uint8Array(await file.arrayBuffer()),
+                          kind: file.kind,
+                        })),
+                      );
+                      const stagedArtifacts = isRoomContainer
+                        ? prepareStagedBundleArtifacts(rawArtifacts)
+                        : rawArtifacts;
+                      for (const artifact of stagedArtifacts) {
+                        abortSignal.throwIfAborted();
+                        await Bun.write(join(staging, artifact.path), artifact.bytes);
+                      }
+                      if (isRoomContainer) {
+                        abortSignal.throwIfAborted();
+                        const inspected = inspectRoomContainerClosure({
+                          project,
+                          stagingDir: staging,
+                          entryScript,
+                          artifacts: stagedArtifacts,
+                          metafile: bundled.metafile,
+                          read: bundled.read,
+                        });
+                        roomContainerManifest = inspected.manifest;
+                        roomContainerActiveEnvVars = inspected.activeEnvVars;
+                      }
+                    }
+
+                    const migrationsModulePath = resolve(
+                      generatedModule(project, "migrations.gen"),
+                    );
+                    const migrationsBundled = Object.values(effectiveMetafile.outputs).some(
+                      (outMeta) =>
+                        Object.entries(outMeta.inputs).some(
+                          ([inputKey, usage]) =>
+                            usage.bytesInOutput > 0 && resolve(inputKey) === migrationsModulePath,
+                        ),
+                    );
+                    const effectiveMigrations = migrationsBundled
+                      ? compiledMigrations.manifest
+                      : [];
+
+                    abortSignal.throwIfAborted();
+                    await Bun.write(
+                      join(staging, markedFile(target)),
+                      `${JSON.stringify(
+                        {
+                          description: buildMark(target),
+                          target,
+                          entry: relEntry,
+                          script: entryScript,
+                          ...(options?.aot === true && {
+                            aot: true,
+                            platform: `${process.platform}-${process.arch}`,
+                          }),
+                          buildId,
+                          migrations: effectiveMigrations,
+                          ...(roomContainerManifest !== undefined && {
+                            roomContainer: roomContainerManifest,
+                          }),
+                        },
+                        null,
+                        2,
+                      )}\n`,
+                    );
+
+                    if (roomContainerManifest !== undefined) {
+                      abortSignal.throwIfAborted();
+                      const templateInput = {
+                        project,
                         entry: relEntry,
                         script: entryScript,
-                        ...(options?.aot === true && {
-                          aot: true,
-                          platform: `${process.platform}-${process.arch}`,
-                        }),
                         buildId,
-                        migrations: compiledMigrations.manifest,
-                      },
-                      null,
-                      2,
-                    )}\n`,
-                  );
-                  const { files } = await listFiles(staging, { origins: new Map() });
-                  options?.verifyInputs?.();
-                  return {
-                    target,
-                    outDir,
-                    entry: relEntry,
-                    buildId,
-                    files,
-                    migrations: compiledMigrations.manifest,
-                    warnings,
-                    remote: [],
-                    aot: options?.aot === true,
-                  };
-                }),
-              (cause) => cause,
-              signal,
-            ),
+                        migrations: effectiveMigrations,
+                        manifest: roomContainerManifest,
+                        ...(roomContainerActiveEnvVars !== undefined && {
+                          activeEnvVars: roomContainerActiveEnvVars,
+                        }),
+                      };
+                      await Bun.write(
+                        join(staging, ROOM_CONTAINER_TEMPLATES.dockerfile),
+                        renderRoomContainerDockerfile({
+                          script: entryScript,
+                          manifest: roomContainerManifest,
+                        }),
+                      );
+                      await Bun.write(
+                        join(staging, ROOM_CONTAINER_TEMPLATES.ignore),
+                        renderRoomContainerDockerignore(roomContainerManifest),
+                      );
+                      await Bun.write(
+                        join(staging, ROOM_CONTAINER_TEMPLATES.environment),
+                        renderRoomContainerRuntimeDoc(templateInput),
+                      );
+                      await Bun.write(
+                        join(staging, ROOM_CONTAINER_TEMPLATES.compose),
+                        renderRoomContainerCompose(templateInput),
+                      );
+                      roomContainerReport = {
+                        ...ROOM_CONTAINER_TEMPLATES,
+                        runtimeFileCount: roomContainerManifest.files.length,
+                        runtimeBytes: roomContainerManifest.files.reduce(
+                          (sum, file) => sum + file.bytes,
+                          0,
+                        ),
+                        baseImage: roomContainerManifest.baseImage,
+                        qualification: "exported",
+                      };
+                    }
+
+                    const { files } = await listFiles(staging, { origins: new Map() });
+                    return {
+                      target,
+                      outDir,
+                      entry: relEntry,
+                      script: entryScript,
+                      buildId,
+                      files,
+                      migrations: effectiveMigrations,
+                      warnings,
+                      remote: [],
+                      aot: options?.aot === true,
+                      ...(roomContainerReport !== undefined && {
+                        roomContainer: roomContainerReport,
+                      }),
+                    };
+                  }),
+                (cause) => cause,
+                signal,
+              ),
+            options?.verifyInputs !== undefined
+              ? { verifyInputs: options.verifyInputs }
+              : undefined,
           );
         }),
     };

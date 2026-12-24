@@ -1,6 +1,7 @@
 import type { SceneSelection } from "@takten/scene/runtime";
+import { parse } from "@babel/parser";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   buildLogProblem,
   ENGINE_ROOT,
@@ -895,7 +896,7 @@ export function failBundle(
   const details = logs.map(formatBuildLog).join("\n");
   throw new ProblemError(
     `[build] bundling ${project.root} for ${target} failed:\n${details}`,
-    logs.map((log) => buildLogProblem(project, log)),
+    logs.map((log) => ({ ...buildLogProblem(project, log), target })),
   );
 }
 
@@ -914,6 +915,7 @@ export interface ServerBundle {
   readonly entry: Bun.BuildArtifact;
   readonly files: readonly Bun.BuildArtifact[];
   readonly sourceMaps: ReadonlyMap<string, Bun.BuildArtifact>;
+  readonly metafile: Bun.BuildMetafile;
 }
 
 export interface ServerAotCompileOptions {
@@ -1200,6 +1202,65 @@ export async function compileNativeAot(
   };
 }
 
+function canonicalServerCommentLabel(project: Project, absPath: string): string {
+  const relProject = relative(project.root, absPath).replaceAll("\\", "/");
+  if (relProject !== "" && relProject !== ".." && !relProject.startsWith("../")) {
+    return relProject;
+  }
+  const relEngine = relative(ENGINE_ROOT, absPath).replaceAll("\\", "/");
+  if (relEngine !== "" && relEngine !== ".." && !relEngine.startsWith("../")) {
+    return `<takten>/${relEngine}`;
+  }
+  return problemFile(project, absPath);
+}
+
+async function normalizeServerArtifacts(
+  project: Project,
+  outputs: readonly Bun.BuildArtifact[],
+  metafile: Bun.BuildMetafile,
+): Promise<readonly Bun.BuildArtifact[]> {
+  // Babel CommentLine.value excludes the leading `//`, so Bun's `// <key>` has value ` ${key}`.
+  const commentMap = new Map<string, string>();
+  for (const key of Object.keys(metafile.inputs)) {
+    if (key === "bun" || key.startsWith("bun:") || key.startsWith("node:")) continue;
+    commentMap.set(` ${key}`, ` ${canonicalServerCommentLabel(project, resolve(key))}`);
+  }
+  return await Promise.all(
+    outputs.map(async (artifact) => {
+      if (!/\.[cm]?js$/i.test(artifact.path) || commentMap.size === 0) return artifact;
+      const text = await artifact.text();
+      const ast = parse(text, { sourceType: "module" });
+      const edits: Array<{ readonly start: number; readonly end: number; readonly value: string }> =
+        [];
+      for (const comment of ast.comments ?? []) {
+        if (comment.type !== "CommentLine") continue;
+        if (typeof comment.start !== "number" || typeof comment.end !== "number") continue;
+        const replacement = commentMap.get(comment.value);
+        if (replacement !== undefined && replacement !== comment.value) {
+          edits.push({ start: comment.start, end: comment.end, value: `//${replacement}` });
+        }
+      }
+      if (edits.length === 0) return artifact;
+      edits.sort((a, b) => a.start - b.start);
+      let normalized = "";
+      let cursor = 0;
+      for (const edit of edits) {
+        normalized += text.slice(cursor, edit.start) + edit.value;
+        cursor = edit.end;
+      }
+      normalized += text.slice(cursor);
+      const blob = new Blob([normalized], { type: artifact.type });
+      return Object.assign(blob, {
+        path: artifact.path,
+        kind: artifact.kind,
+        hash: artifact.hash,
+        loader: artifact.loader,
+        sourcemap: artifact.sourcemap,
+      }) as unknown as Bun.BuildArtifact;
+    }),
+  );
+}
+
 /**
  * Bundles a project's Bun server entry (`server`, `api`, or `game-server`) with `@project/migrations.gen`
  * compiled strictly in memory, without reading or mutating workspace `.takten/` when `modules` is passed.
@@ -1267,14 +1328,20 @@ export async function bundleServer(
       });
     }
   }
-  const entry = result.outputs.find((output) => output.kind === "entry-point");
+  const normalizedFiles = await normalizeServerArtifacts(
+    project,
+    result.outputs.filter((output) => output.kind !== "sourcemap"),
+    result.metafile,
+  );
+  const entry = normalizedFiles.find((output) => output.kind === "entry-point");
   if (!entry)
     throw new Error(`[build] Bun.build produced no entry output for ${target} (${entryPath})`);
   return {
     entry,
     read,
-    files: result.outputs.filter((output) => output.kind !== "sourcemap"),
+    files: normalizedFiles,
     sourceMaps: collectSourceMaps(result.outputs),
+    metafile: result.metafile,
   };
 }
 

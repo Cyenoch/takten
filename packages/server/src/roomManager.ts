@@ -132,6 +132,8 @@ interface BuilderRoomOptions {
   readonly tickets?: TicketAuthority;
   /** HMAC signing secret used when `tickets` is not provided. */
   readonly ticketSecret?: string | Redacted.Redacted<string>;
+  /** Optional headless platform configuration for `buildApp` rooms (e.g. `readFile` for staged WASM assets). */
+  readonly platformOptions?: HeadlessOptions;
   readonly prepareApp?: never;
   readonly bindRoom?: never;
   readonly headless?: never;
@@ -141,6 +143,7 @@ export type PreparedRoomOptions = RoomManagerBaseOptions &
   Extract<RoomModeOptions, { readonly mode: "replication" }> & {
     readonly buildApp?: never;
     readonly tickets?: never;
+    readonly platformOptions?: never;
     readonly ticketSecret: Redacted.Redacted<string>;
     readonly headless: Pick<HeadlessOptions, "readFile" | "wasmModules">;
     /** Return the fully loaded, unstepped App acquired in this room's Scope. */
@@ -765,7 +768,9 @@ export function createRoomManager(
               ...(options.mode === "replication"
                 ? options.worldOptions && { worldOptions: options.worldOptions }
                 : options.hostOptions && { hostOptions: options.hostOptions }),
-              platformLayer: headlessPlatform(options.headless),
+              platformLayer: headlessPlatform(
+                options.prepareApp ? options.headless : options.platformOptions,
+              ),
               ...(options.prepareApp
                 ? { prepareApp: options.prepareApp }
                 : { buildApp: options.buildApp }),
