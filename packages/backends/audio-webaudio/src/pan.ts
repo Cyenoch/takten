@@ -1,9 +1,10 @@
+import type { VoiceParams } from "@takten/audio";
 import type { EffectsContext } from "./context";
 import { Ramp } from "./ramp";
 
 export interface Panner {
   readonly output: AudioNode;
-  moveTo(pan: number, at: number, seconds: number): void;
+  moveTo(pan: number, at: number, seconds: number, relative?: VoiceParams["relative"]): void;
 }
 
 export const canPan = (ctx: EffectsContext): boolean =>
@@ -15,7 +16,25 @@ export function createPanner(
   input: AudioNode,
   channels: number,
   pan: number,
+  relative?: VoiceParams["relative"],
 ): Panner | undefined {
+  if (relative && ctx.createPanner) {
+    const output = ctx.createPanner();
+    output.panningModel = "HRTF";
+    output.rolloffFactor = 0;
+    const x = new Ramp(output.positionX, relative.x);
+    const y = new Ramp(output.positionY, relative.y);
+    const z = new Ramp(output.positionZ, relative.z);
+    input.connect(output);
+    return {
+      output,
+      moveTo(_, at, seconds, position) {
+        x.moveTo(position?.x ?? 0, at, seconds);
+        y.moveTo(position?.y ?? 0, at, seconds);
+        z.moveTo(position?.z ?? 0, at, seconds);
+      },
+    };
+  }
   const node = ctx.createStereoPanner?.();
   if (node) {
     const ramp = new Ramp(node.pan, pan);

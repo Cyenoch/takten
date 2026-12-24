@@ -65,8 +65,10 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 
 - [AudioListener2D](components/AudioListener2D.md): The ears.
 - [AudioListener3D](components/AudioListener3D.md): Hears along the local axes of a rigid Transform3D.
+- [AudioPortal3D](components/AudioPortal3D.md): Attach to a solid collider to transmit a fraction of the obstructed signal.
 - [AudioSource2D](components/AudioSource2D.md): A sound that follows its entity (torch, engine hum).
 - [AudioSource3D](components/AudioSource3D.md): Follows the displayed position of a Transform3D in metres.
+- [AudioZone3D](components/AudioZone3D.md): Spherical acoustic region in metres, centered on a displayed Transform3D.
 
 ## Components of @takten/camera
 

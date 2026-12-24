@@ -101,7 +101,7 @@ export function silentAudio(options: SilentAudioOptions = {}): SilentAudio {
           setVoice: (voice, params, seconds) => record({ type: "set", voice, seconds, ...params }),
           stopVoice: (voice, fade) => record({ type: "stop", voice, fade }),
           musicLookahead: 0.1,
-          supports: (feature) => !unsupported.includes(feature),
+          supports: (feature) => feature !== "voiceDelay" && !unsupported.includes(feature),
           openMusic: async (paths) => ({
             duration: Infinity,
             get position() {

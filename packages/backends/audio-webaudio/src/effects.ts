@@ -19,6 +19,7 @@ import { BusGraph, type BusGain } from "./buses";
 import type { EffectsContext } from "./context";
 import { DECLICK_SECONDS } from "./music";
 import { canPan, createPanner, type Panner } from "./pan";
+import { VoiceEffects, VoiceRoute } from "./voiceEffects";
 import { Ramp } from "./ramp";
 
 const log = logger("audio");
@@ -76,6 +77,7 @@ interface ContextDecodes {
 
 interface Playing {
   readonly source: AudioBufferSourceNode;
+  readonly route: VoiceRoute;
   readonly gain: Ramp;
   /** Factor for the volume. */
   readonly boost: number;
@@ -86,7 +88,9 @@ interface Playing {
 
 interface Voice {
   readonly start: VoiceStart;
+  readonly onset: number;
   params: VoiceParams;
+  waiter?: SoundWaiter;
   /** Undefined while the file is loading. */
   playing: Playing | undefined;
 }
@@ -112,6 +116,9 @@ export class Effects implements Pick<
   private decodedBytes = 0;
   private ctx: EffectsContext;
   private graph: BusGraph;
+  private routes: VoiceEffects;
+  /** Includes fading voices that have already left the logical voice set. */
+  private readonly connected = new Map<AudioBufferSourceNode, () => void>();
 
   static make(options: EffectsOptions): Effect.Effect<Effects, never, Scope.Scope> {
     return Effect.gen(function* () {
@@ -131,6 +138,7 @@ export class Effects implements Pick<
     this.fork = fork;
     this.ctx = options.context;
     this.graph = new BusGraph(this.ctx, options.host.busParents, options.busGains);
+    this.routes = new VoiceEffects(this.ctx, this.graph);
     this.loader = options.assets.setLoader<Sound, SoundDecodeError>("sound", {
       load: (path) =>
         Effect.gen({ self: this }, function* () {
@@ -179,7 +187,12 @@ export class Effects implements Pick<
       this.options.host.voiceEnded(id);
       return;
     }
-    const voice: Voice = { start, params: start, playing: undefined };
+    const voice: Voice = {
+      start,
+      params: start,
+      playing: undefined,
+      onset: this.ctx.currentTime + (start.delay ?? 0),
+    };
     this.voices.set(id, voice);
     if (sound.buffer) this.begin(id, voice, sound, sound.buffer);
     else this.beginWhenLoaded(id, voice, sound);
@@ -194,22 +207,32 @@ export class Effects implements Pick<
     const now = this.ctx.currentTime;
     const { gain, boost, pan, pitch, trim } = voice.playing;
     if (old.volume !== params.volume) gain.moveTo(params.volume * boost, now, seconds);
-    if (old.pan !== params.pan) pan?.moveTo(params.pan, now, seconds);
+    if (old.pan !== params.pan || old.relative !== params.relative)
+      pan?.moveTo(params.pan, now, seconds, params.relative);
+    voice.playing.route.update(params, old, now, seconds);
     if (old.pitch !== params.pitch) {
-      if (trim) {
+      if (trim && now > trim.since) {
         trim.remaining -= pitch.area(trim.since, now);
         trim.since = now;
       }
       pitch.moveTo(params.pitch, now, seconds);
-      if (trim) trim.gain.endBy(pitch.timeFor(trim.remaining, now), now, DECLICK_SECONDS);
+      if (trim) trim.gain.endBy(pitch.timeFor(trim.remaining, trim.since), now, DECLICK_SECONDS);
     }
   }
 
   stopVoice(id: VoiceId, fadeSeconds: number): void {
-    const playing = this.voices.get(id)?.playing;
+    const voice = this.voices.get(id);
+    const playing = voice?.playing;
     this.voices.delete(id);
-    if (!playing) return;
+    if (!playing) {
+      if (voice?.waiter) this.sounds.get(voice.start.path)?.waiters.delete(voice.waiter);
+      return;
+    }
     const now = this.ctx.currentTime;
+    if (voice.onset > now) {
+      playing.source.stop(now);
+      return;
+    }
     const fade = Math.max(fadeSeconds, DECLICK_SECONDS);
     playing.gain.moveTo(0, now, fade);
     playing.source.stop(now + fade);
@@ -229,7 +252,10 @@ export class Effects implements Pick<
 
   /** Whether the context can play it on voices. */
   supports(feature: Exclude<AudioFeature, "musicEffects" | "musicLayers">): boolean {
-    if (feature === "pitch") return true;
+    if (feature === "pitch" || feature === "voiceDelay") return true;
+    if (feature === "voiceFilter") return !!this.ctx.createBiquadFilter;
+    if (feature === "voiceSend") return supportsEffect(this.ctx, "reverb");
+    if (feature === "hrtf") return !!this.ctx.createPanner;
     return feature === "pan" ? canPan(this.ctx) : supportsEffect(this.ctx, feature);
   }
 
@@ -272,11 +298,11 @@ export class Effects implements Pick<
     const old = this.ctx;
     this.ctx = context;
     this.interruptDecodes(old);
-    this.graph.dispose();
+    this.disconnectGraph();
     this.graph = new BusGraph(context, this.options.host.busParents, this.options.busGains);
+    this.routes = new VoiceEffects(context, this.graph);
     const wanted = new Set<Sound>();
     for (const voice of this.voices.values()) {
-      voice.playing?.source.stop();
       const sound = this.sounds.get(voice.start.path);
       if (voice.start.loop && sound) wanted.add(sound);
     }
@@ -294,11 +320,18 @@ export class Effects implements Pick<
 
   dispose(): void {
     this.interruptDecodes(this.ctx);
-    this.graph.dispose();
-    for (const voice of this.voices.values()) voice.playing?.source.stop();
+    this.disconnectGraph();
     this.voices.clear();
     this.loader.release();
     this.sounds.clear();
+  }
+
+  private disconnectGraph() {
+    for (const [source, release] of this.connected) {
+      source.stop();
+      release();
+    }
+    this.graph.dispose();
   }
 
   private decodesOf(ctx: EffectsContext): ContextDecodes {
@@ -329,7 +362,7 @@ export class Effects implements Pick<
       onDecoded: (buffer) => {
         sound.waiters.delete(waiter);
         if (this.voices.get(id) !== voice || voice.playing) return;
-        const late = now() - requestedAt > MAX_LATE_SECONDS * 1000;
+        const late = now() - requestedAt > (MAX_LATE_SECONDS + (voice.start.delay ?? 0)) * 1000;
         if (!voice.start.loop && (late || this.ctx.state !== "running")) this.end(id);
         else this.begin(id, voice, sound, buffer);
       },
@@ -341,6 +374,7 @@ export class Effects implements Pick<
         if (this.voices.get(id) === voice) this.end(id);
       },
     };
+    voice.waiter = waiter;
     sound.waiters.add(waiter);
     // If Assets already considers this handle loaded (its buffer was trimmed for memory), decode outside Assets.
     if (!sound.deferred && assets.status(voice.start.sound).state !== "pending") {
@@ -364,10 +398,12 @@ export class Effects implements Pick<
     source.buffer = buffer;
     source.loop = loop;
     const gainNode = ctx.createGain();
-    const panner = createPanner(ctx, gainNode, buffer.numberOfChannels, pan);
+    const panner = createPanner(ctx, gainNode, buffer.numberOfChannels, pan, voice.params.relative);
     // Panning takes 3 dB off a mono sound in the centre. It is to be as loud there as a stereo one.
-    const boost = panner && buffer.numberOfChannels === 1 ? Math.SQRT2 : 1;
+    const boost =
+      panner && !voice.params.relative && buffer.numberOfChannels === 1 ? Math.SQRT2 : 1;
     const now = ctx.currentTime;
+    const onset = Math.max(now, voice.onset);
     const trimNode = duration === undefined ? undefined : ctx.createGain();
     const rate = new Ramp(source.playbackRate, pitch);
     const envelope =
@@ -375,10 +411,17 @@ export class Effects implements Pick<
         ? {
             gain: new Ramp(trimNode.gain, 1),
             remaining: Math.max(0, Math.min(duration, buffer.duration - offset)),
-            since: now,
+            since: onset,
           }
         : undefined;
+    const route = new VoiceRoute(
+      this.routes,
+      panner?.output ?? gainNode,
+      voice.start.bus,
+      voice.params,
+    );
     voice.playing = {
+      route,
       source,
       gain: new Ramp(gainNode.gain, volume * boost),
       boost,
@@ -390,15 +433,22 @@ export class Effects implements Pick<
       source.connect(trimNode);
       trimNode.connect(gainNode);
     } else source.connect(gainNode);
-    const last = panner?.output ?? gainNode;
-    last.connect(this.busNode(voice.start.bus));
+    voice.waiter = undefined;
     this.touch(sound);
     sound.users++;
-    source.onended = () => {
-      last.disconnect();
-      // A replaced context no longer counts.
-      if (this.ctx !== ctx) return;
+    const release = () => {
+      this.connected.delete(source);
+      source.onended = null;
+      source.disconnect();
+      trimNode?.disconnect();
+      if (panner) gainNode.disconnect();
+      route.disconnect();
       sound.users--;
+    };
+    this.connected.set(source, release);
+    source.onended = () => {
+      if (!this.connected.has(source)) return;
+      release();
       this.trim();
       if (this.voices.get(id) === voice) this.end(id);
     };
@@ -407,8 +457,15 @@ export class Effects implements Pick<
       source.loopEnd = trim.start + trim.duration;
     }
     // Without a piece it ends by itself, but not only after the silence behind it.
-    source.start(0, offset, duration ?? rest);
-    if (envelope) envelope.gain.endBy(rate.timeFor(envelope.remaining, now), now, DECLICK_SECONDS);
+    try {
+      source.start(onset, offset, duration ?? rest);
+    } catch (error) {
+      release();
+      this.end(id);
+      throw error;
+    }
+    if (envelope)
+      envelope.gain.endBy(rate.timeFor(envelope.remaining, onset), now, DECLICK_SECONDS);
   }
 
   private end(id: VoiceId): void {

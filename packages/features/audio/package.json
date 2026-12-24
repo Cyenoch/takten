@@ -35,6 +35,8 @@
   },
   "devDependencies": {
     "@takten/audio-silent": "workspace:*",
-    "@takten/physics2d-builtin": "workspace:*"
+    "@takten/physics2d-builtin": "workspace:*",
+    "@takten/physics3d-rapier": "workspace:*",
+    "@takten/platform": "workspace:*"
   }
 }

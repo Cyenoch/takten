@@ -127,7 +127,13 @@ export class Device implements Physics3DDevice {
         const saved = withBinding(() => prepare(raw, tables, bytes, tick, max));
         let queries: Queries;
         try {
-          queries = new Queries(saved.native, "committed", this.queryWork, this.scratchCapacity);
+          queries = new Queries(
+            saved.native,
+            tables.colliders,
+            "committed",
+            this.queryWork,
+            this.scratchCapacity,
+          );
         } catch (error) {
           saved.native.free();
           throw error;
@@ -233,7 +239,13 @@ export class Device implements Physics3DDevice {
         };
       }
       native = new Native(raw);
-      this.queries = new Queries(native, "committed", this.queryWork, this.scratchCapacity);
+      this.queries = new Queries(
+        native,
+        tables.colliders,
+        "committed",
+        this.queryWork,
+        this.scratchCapacity,
+      );
       this.native = native;
     } catch (error) {
       native?.free();
@@ -274,7 +286,7 @@ export class Device implements Physics3DDevice {
       withBinding(() => {
         for (const row of rows.values()) createCollider(native, row, catalog, "world");
       });
-      queries = new Queries(native, "preview", this.queryWork, this.scratchCapacity);
+      queries = new Queries(native, colliders, "preview", this.queryWork, this.scratchCapacity);
     } catch (error) {
       native.free();
       throw error;
@@ -659,6 +671,8 @@ export class Device implements Physics3DDevice {
       if (tCommit !== undefined && tAfterCommit !== undefined)
         this.captureMs += tAfterCommit - tCommit;
       publish(world, staged);
+      for (const [entity, { groundSurface }] of characters)
+        world.setField(entity, CharacterController3D, "groundSurface", groundSurface);
       const changes = world.resource(Physics3DChanges).lastUnstable;
       for (let bit = 0; bit < 16; bit++) {
         if (this.assembly.unstableLayers & (1 << bit)) changes.set(bit, step);

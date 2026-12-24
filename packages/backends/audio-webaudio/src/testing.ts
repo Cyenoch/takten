@@ -62,17 +62,25 @@ function checkTime(at: number): void {
 }
 
 function fakeParam() {
+  const moves: { value: number; at: number }[] = [];
+  const ramp = (value: number, at: number) => {
+    checkTime(at);
+    moves.push({ value, at });
+  };
   return {
     value: 0,
+    moves,
     cancelScheduledValues() {},
     setValueAtTime: (_value: number, at: number) => checkTime(at),
-    linearRampToValueAtTime: (_value: number, at: number) => checkTime(at),
+    linearRampToValueAtTime: ramp,
+    exponentialRampToValueAtTime: ramp,
   };
 }
 
-function fakeNode() {
+export function fakeNode() {
   const node = {
     connected: false,
+    targets: new Set<unknown>(),
     gain: fakeParam(),
     pan: fakeParam(),
     playbackRate: fakeParam(),
@@ -82,10 +90,12 @@ function fakeNode() {
     attack: fakeParam(),
     release: fakeParam(),
     connect: <T>(to: T): T => {
+      node.targets.add(to);
       node.connected = true;
       return to;
     },
     disconnect() {
+      node.targets.clear();
       node.connected = false;
     },
   };

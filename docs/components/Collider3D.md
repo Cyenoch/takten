@@ -16,6 +16,7 @@ One shape in the local frame, attached to the nearest RigidBody3D on this entity
 - `friction`: number of at least 0. Default: `0.5`.
 - `restitution`: number from 0 to 1. Default: `0`.
 - `sensor`: true or false. Default: `false`. Report intersections without a physical response.
+- `surface`: integer from 0 to 65535. Default: `0`. Project-defined surface tag. Zero denotes an untagged shape.
 - `membership`: names from the project's `physics3d` list, separated by spaces. Default: index 0. Collision layers occupied by this shape.
 - `filter`: names from the project's `physics3d` list, separated by spaces. Default: all. Layers to interact with. Both shapes must admit the other.
 - `geometry`: string. Default: `""`. Only has an effect if `shape` is `"hull"` or `"trimesh"` or `"heightfield"`. Use a shape name from the project's geometryCatalog3D for hulls, fixed triangle surfaces and fixed heightfields. An empty name selects no geometry. ECS stores its index or -1.

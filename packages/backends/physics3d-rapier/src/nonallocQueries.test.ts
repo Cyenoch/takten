@@ -132,6 +132,12 @@ test("reusable queries honor first-commit boundary, queued mutations, slot reuse
       expect(hit.collider).toBe(first);
       expect(hit.distance).toBeCloseTo(1.5, 4);
 
+      app.world.set(first, Collider3D, { surface: 32768 });
+      expect(preview.rayFirst(origin, right, 10, hit)).toBeTrue();
+      expect(hit.surface).toBe(32768);
+      expect(physics.rayFirst(origin, right, 10, hit)).toBeTrue();
+      expect(hit.surface).toBe(0);
+
       // Queue removal, slot-reusing creation, and teleport; gameplay still sees step 1 until commit.
       app.world.destroyImmediate(first);
       const replacement = body(app, { ...origin, x: 6 }, box);

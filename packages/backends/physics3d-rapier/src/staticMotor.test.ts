@@ -48,7 +48,7 @@ function body(
 }
 
 function course(app: App) {
-  const floor = body(app, { ...origin, y: -0.5 }, { hx: 40, hz: 40 });
+  const floor = body(app, { ...origin, y: -0.5 }, { hx: 40, hz: 40, surface: 512 });
   const wall = body(app, { ...origin, x: 0.625 }, { hx: 0.125, hy: 3, hz: 20 });
   const player = body(
     app,
@@ -83,6 +83,7 @@ test("the committed placement may be grounded and its first dash slides once at 
       expect(placed).toMatchObject({
         phase: "placement",
         grounded: true,
+        groundSurface: 512,
         center: { x: 0, z: 0 },
         velocity: { x: 0, y: -0.3, z: 0 },
       });
@@ -381,6 +382,7 @@ function authoritative(app: App, id: EntityId) {
     velocity: { x: vx, y: vy, z: vz },
     phase,
     grounded,
+    groundSurface: app.world.getField(id, CharacterController3D, "groundSurface"),
     achieved,
     support,
     supportNormal,

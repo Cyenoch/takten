@@ -3,10 +3,10 @@ import { Read, type EntityId, type World, type ComponentSnapshot } from "@takten
 import { GlobalTransform2D } from "@takten/transform";
 import type { BusId } from "./buses";
 import { AudioActivation2D, AudioSource2D } from "./components";
-import type { AudioOutput, VoiceId } from "./device";
+import type { AudioOutput, VoiceId, VoiceParams } from "./device";
 import type { Mixer, LoopClock } from "./mixer";
 import type { Probe, Measurement } from "./obstruction";
-import { locate, type Dimension, type ListenersOf, type Location, type Point } from "./spatial";
+import type { Dimension, ListenersOf, Location, Point } from "./spatial";
 import type { spatialAudio3D } from "./spatial3d";
 
 /** Smooth changes in position and obstruction across display frames. */
@@ -25,6 +25,7 @@ interface Activation extends Probe {
   location: Location;
   transport: Transport;
   measurement: Measurement;
+  params: VoiceParams;
   /** A change of ear invalidates the hit, but the activation keeps its place in the queue. */
   lastQuery: number;
   frame: number;
@@ -107,8 +108,9 @@ export class Sources {
     const key = `${world}/${dimension}/${entity}`;
     let item = this.active.get(key);
     const { sound, loop, bus, pitch, minDistance, maxDistance } = source;
-    const location = locate(
-      this.mixer.listeners.get(dimension),
+    const location = this.mixer.locate(
+      sound,
+      dimension,
       at,
       minDistance,
       maxDistance,
@@ -126,7 +128,7 @@ export class Sources {
       item = undefined;
     }
     if (!item) {
-      const origin = { step: this.app.stepIndex, nth: entity };
+      const origin = { step: tick, nth: entity };
       item = {
         world,
         dimension,
@@ -141,6 +143,7 @@ export class Sources {
         transport: { kind: "virtual" },
         clock: loop ? this.mixer.loop(sound, origin, bus as BusId, pitch) : undefined,
         measurement: { status: "disabled", gain: 1 },
+        params: { volume: 0, pitch, pan: 0 },
       };
       this.active.set(key, item);
     }
@@ -149,10 +152,15 @@ export class Sources {
     item.at = at;
     item.location = location;
     item.obstruction =
-      source.occludedGain === 1 || source.volume === 0
+      (source.occludedGain === 1 &&
+        !source.occludedLowpassHz &&
+        !this.mixer.needsObstruction(sound, dimension)) ||
+      source.volume === 0
         ? undefined
         : {
             occludedGain: source.occludedGain,
+            occludedLowpassHz: source.occludedLowpassHz,
+            occlusionSmooth: source.occlusionSmooth,
             layers: source.layers,
             mask: source.mask,
             body: source.body || (world === "game" ? entity : undefined),
@@ -189,13 +197,20 @@ export class Sources {
   }
 
   refreshVirtualRates() {
-    for (const { source, clock, transport } of this.active.values()) {
+    for (const { source, clock, transport, params } of this.active.values()) {
       if (clock && (transport.kind !== "playing" || !this.mixer.isPlaying(transport.voice)))
-        clock.change(
-          this.mixer.effectivePitch(source.bus as BusId, source.pitch * clock.variant.pitch),
-          0,
-        );
+        this.setRates(clock, source.bus as BusId, params.pitch, 0);
     }
+  }
+
+  private setRates(clock: LoopClock, bus: BusId, pitch: number, seconds: number) {
+    clock.change(this.mixer.effectivePitch(bus, pitch * clock.variant.pitch), seconds);
+    if (clock.layers)
+      for (const layer of clock.layers.values())
+        layer.change(
+          this.mixer.effectivePitch(layer.bus ?? bus, pitch * layer.variant.pitch),
+          seconds,
+        );
   }
 
   pause(fade: number) {
@@ -230,28 +245,26 @@ export class Sources {
         (a.dimension === b.dimension ? 0 : a.dimension === "2d" ? -1 : 1),
     );
     for (const item of pending) {
-      item.measurement = this.mixer.obstructions.measure(item);
+      item.measurement = this.mixer.measure(item);
       if (item.measurement.age === 0) item.lastQuery = this.frame;
       const { source, clock, transport } = item;
       const { volume, pitch, priority, bus, loop, sound } = source;
-      const params = {
-        volume: volume * item.location.gain * item.measurement.gain,
+      const params = this.mixer.response(
+        sound,
+        item.location,
+        item.at,
+        item.measurement,
+        volume,
         pitch,
-        pan: item.location.pan,
-      };
+      );
+      item.params = params;
       if (clock)
-        clock.change(
-          this.mixer.effectivePitch(bus as BusId, pitch * clock.variant.pitch),
-          transport.kind === "playing" ? glide : 0,
-        );
+        this.setRates(clock, bus as BusId, params.pitch, transport.kind === "playing" ? glide : 0);
       if (!play) {
         if (!loop) item.transport = { kind: "consumed" };
         continue;
       }
-      if (
-        params.volume === 0 ||
-        this.mixer.gain(bus as BusId, params.volume, clock?.variant.sound ?? sound) === 0
-      ) {
+      if (params.volume === 0 || !this.mixer.sourceAudible(sound, bus as BusId, clock)) {
         // Once the bus is silent, a second fade could outlive a quick unmute.
         this.stop(item, params.volume === 0 ? glide : 0);
         if (!loop) item.transport = { kind: "consumed" };
@@ -261,8 +274,10 @@ export class Sources {
         const voice = this.mixer.play(
           sound,
           { ...params, bus: bus as BusId, loop, priority },
-          { step: this.app.stepIndex, nth: item.entity },
+          { step: item.tick, nth: item.entity },
           clock,
+          item.location,
+          item.measurement,
         );
         if (this.mixer.isPlaying(voice)) item.transport = { kind: "playing", voice };
         else if (!loop) item.transport = { kind: "consumed" };
@@ -275,30 +290,41 @@ export class Sources {
       const { at, location, measurement, transport, world, dimension, entity, source, clock } =
         item;
       const ear = location.listener;
-      const listener = ear && ("right" in ear ? { ...ear, right: { ...ear.right } } : { ...ear });
+      const listener =
+        ear &&
+        ("right" in ear
+          ? { ...ear, right: { ...ear.right }, up: { ...ear.up }, forward: { ...ear.forward } }
+          : { ...ear });
       const playing =
         transport.kind === "playing" ? this.mixer.voiceMix(transport.voice) : undefined;
       const disposition = playing ? "playing" : clock ? "virtual" : "consumed";
-      const volume = source.volume * location.gain * measurement.gain;
+      const params = item.params;
       return {
         world,
         dimension,
         entity,
         at: { ...at },
-        location: { ...location, listener },
+        location: {
+          ...location,
+          listener,
+          relative: location.relative && { ...location.relative },
+        },
         obstruction: { ...measurement },
         disposition,
         offset: clock?.offset ?? 0,
         output: { ...this.mixer.output },
         gain:
           playing?.gain ??
-          this.mixer.gain(source.bus as BusId, volume, clock?.variant.sound ?? source.sound) *
-            (clock?.variant.volume ?? 1),
+          this.mixer.gain(
+            source.bus as BusId,
+            params.volume,
+            clock?.variant.sound ?? source.sound,
+          ) * (clock?.variant.volume ?? 1),
         rate:
           playing?.rate ??
           this.mixer.effectivePitch(
             source.bus as BusId,
-            source.pitch * (clock?.variant.pitch ?? 1),
+            params.pitch * (clock?.variant.pitch ?? 1),
           ),
       };
     });
@@ -308,9 +334,8 @@ export class Sources {
     this.auditioning?.stop();
     const item = this.active.get(`${world}/${dimension}/${entity}`);
     if (!item || this.app.executionPhase !== "paused_idle") return;
-    const { source, location, measurement } = item;
-    const volume = source.volume * location.gain * measurement.gain;
-    if (!volume || item.transport.kind === "playing") return;
+    const { source, location, measurement, params } = item;
+    if (!params.volume || item.transport.kind === "playing") return;
     const stop = () => {
       const current = this.auditioning;
       if (current?.stop !== stop) return;
@@ -324,14 +349,14 @@ export class Sources {
         source.sound,
         {
           bus: source.bus as BusId,
-          volume,
-          pan: location.pan,
-          pitch: source.pitch,
+          ...params,
           loop: source.loop,
           priority: source.priority,
         },
         "audition",
         item.clock,
+        location,
+        measurement,
       );
       if (!this.mixer.isPlaying(voice)) return false;
       this.auditioning = { kind: "playing", item, voice, stop };

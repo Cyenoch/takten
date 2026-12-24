@@ -26,7 +26,13 @@ import {
   emitSound,
   type AudioPluginOptions,
 } from "./index";
-import { AudioSource3D, AudioListener3D, emitSound3D, spatialAudio3D } from "./spatial3d";
+import {
+  AudioZone3D,
+  AudioSource3D,
+  AudioListener3D,
+  emitSound3D,
+  spatialAudio3D,
+} from "./spatial3d";
 
 function setup(
   options: Partial<AudioPluginOptions> = {},
@@ -69,6 +75,8 @@ function setup(
 }
 const position = { x: 4, y: 0, z: 0 };
 const right = { x: 1, y: 0, z: 0 };
+const up = { x: 0, y: 1, z: 0 };
+const forward = { x: 0, y: 0, z: -1 };
 const range = { minDistance: 2, maxDistance: 6 };
 function planar(world: World, x = 0, y = 0) {
   const entity = world.spawn();
@@ -112,7 +120,7 @@ test("3D distance, overhead, rigid orientation and coincidence are independent o
   }
   expect(() => mixer.playAt(sound, position, { maxDistance: Infinity })).toThrow(/maxDistance/);
   expect(() =>
-    mixer.setListenerPoses3D([{ seat: 1, ...position, right: { x: 2, y: 0, z: 0 } }]),
+    mixer.setListenerPoses3D([{ seat: 1, ...position, up, forward, right: { x: 2, y: 0, z: 0 } }]),
   ).toThrow(/unit/);
   world.set(ear, Transform3D, { scaleX: 2 });
   app.frame(0);
@@ -204,9 +212,9 @@ test("submitted seats replace cached ears immediately, copy values and expire on
   mixer.playAt(sound, at);
   mixer.setListenerPoses([pose]);
   mixer.playAt(sound, at);
-  mixer.setListenerPoses3D([{ ...position, x: 6, seat: 0, right }]);
+  mixer.setListenerPoses3D([{ ...position, x: 6, seat: 0, right, up, forward }]);
   mixer.playAt3D(sound, position);
-  mixer.setListenerPoses3D([{ ...position, x: 0, seat: 0, right }]);
+  mixer.setListenerPoses3D([{ ...position, x: 0, seat: 0, right, up, forward }]);
   mixer.playAt3D(sound, position);
   app.frame(0);
   mixer.playAt(sound, at);
@@ -699,4 +707,241 @@ test("a pitch glide integrates across a muted interval and consumes no voice unt
   mixer.setMuted(DEFAULT_BUSES.sfx, false);
   app.frame(0);
   expect(starts().at(-1)?.from).toBeCloseTo(2.195);
+});
+
+test("displayed ears project height and distinguish rear sources through a camera turn", () => {
+  const { app, world, mixer, sound } = setup();
+  const ear = actor(world);
+  world.add(ear, AudioListener3D);
+  world.add(ear, Camera3D);
+  const source = actor(world);
+  world.add(source, AudioSource3D, { sound });
+  const sample = (y: number, z: number) => {
+    world.set(source, Transform3D, { y, z });
+    app.frame(0);
+    return mixer.inspectSources()[0]!.location;
+  };
+  const above = sample(3, -3);
+  expect(above.listener).toMatchObject({ right, up });
+  world.set(ear, Transform3D, { qx: Math.SQRT1_2, qw: Math.SQRT1_2 });
+  const pitched = sample(3, 0);
+  expect(pitched.elevation).toBe("above");
+  expect(pitched.elevationAngle).toBeCloseTo(0);
+  expect(pitched.relative?.z).toBeCloseTo(-3);
+  world.set(ear, Transform3D, { qx: 0, qw: 1 });
+  expect(above).toMatchObject({ dy: 3, elevation: "above", azimuth: 0 });
+  expect(above.elevationAngle).toBeCloseTo(Math.PI / 4);
+  expect(sample(0, 3).elevation).toBe("level");
+  expect(Math.abs(sample(-3, 3).azimuth)).toBeCloseTo(Math.PI);
+  expect(sample(-3, 3).elevation).toBe("below");
+  world.set(ear, Transform3D, { qy: 1, qw: 0 });
+  mixer.listenToViews([{ world: "game", camera: ear }]);
+  const rear = sample(0, 3);
+  expect(rear.azimuth).toBeCloseTo(0);
+  expect(rear.listener).toMatchObject({ forward: { z: 1 }, up: { y: 1 }, right: { x: -1 } });
+  expect(() =>
+    mixer.setListenerPoses3D([{ ...position, seat: 0, right, up: right, forward }]),
+  ).toThrow(/basis/);
+});
+
+test("height response, air absorption and zone priority share one spatial sample", () => {
+  const { app, world, mixer, sound, starts, trace } = setup({
+    sounds: {
+      "hit.wav": {
+        limit: false,
+        acoustics: {
+          hrtf: true,
+          aboveThreshold: 2,
+          belowThreshold: 0.5,
+          above: { gain: 0.5, pitch: 1.25, lowpassHz: 3000 },
+          below: { highpassHz: 300 },
+          airAbsorptionHz: 2000,
+        },
+      },
+    },
+  });
+  world.add(actor(world), AudioListener3D);
+  world.add(actor(world), AudioZone3D, { radius: 10, blend: 1, reverbSend: 0.2 });
+  world.add(actor(world, 5), AudioZone3D, {
+    radius: 2,
+    blend: 2,
+    priority: 2,
+    reverbSend: 0.8,
+    lowpassHz: 1500,
+  });
+  const source = actor(world, 4);
+  world.add(source, AudioSource3D, { sound, ...range });
+  app.frame(0);
+  expect(starts()[0]?.reverbSend).toBeCloseTo(0.5);
+  expect(starts()[0]?.relative).toEqual({ x: 4, y: 0, z: 0 });
+  world.set(source, Transform3D, { x: 5 });
+  app.frame(0);
+  const next = trace.calls.find((c) => c.type === "set");
+  expect(next).toMatchObject({ lowpassHz: 1500 });
+  if (next?.type === "set") expect(next.reverbSend).toBeCloseTo(0.8);
+  mixer.playAt3D(sound, { x: 0, y: 4, z: 0 }, range);
+  expect(starts().at(-1)).toMatchObject({ pitch: 1.25, volume: 0.25, lowpassHz: 3000 });
+  mixer.playAt3D(sound, { x: 0, y: -1, z: 0 }, range);
+  expect(starts().at(-1)?.highpassHz).toBe(300);
+  mixer.playAt3D(sound, { x: 0, y: 1.5, z: 0 }, range);
+  expect(starts().at(-1)?.pitch).toBe(1);
+  mixer.playAt3D(sound, { x: 0, y: 0, z: -4 }, range);
+  expect(starts().at(-1)?.lowpassHz).toBeCloseTo(12025);
+});
+
+test("reduced output keeps spatial attenuation and pan without DSP or binaural parameters", () => {
+  const { app, world, mixer, sound, starts } = setup(
+    { sounds: { "hit.wav": { acoustics: { hrtf: true, airAbsorptionHz: 2000 } } } },
+    undefined,
+    silentAudio({ unsupported: ["voiceFilter", "hrtf", "voiceSend"] }),
+  );
+  world.add(actor(world), AudioListener3D);
+  world.add(actor(world), AudioZone3D, { reverbSend: 1 });
+  app.frame(0);
+  mixer.playAt3D(sound, position, range);
+  expect(starts()[0]).toMatchObject({ volume: 0.5, pan: 1 });
+  expect(starts()[0]?.lowpassHz).toBeUndefined();
+  expect(starts()[0]?.relative).toBeUndefined();
+  expect(starts()[0]?.reverbSend).toBeUndefined();
+});
+
+test("a stolen layered loop resumes each bus at its own rate without repeating the delay", () => {
+  const { app, world, mixer, sound, starts, trace } = setup({
+    maxVoices: 2,
+    sounds: {
+      "hit.wav": {
+        layers: [
+          { path: "near.wav", pitch: [2, 2] },
+          { path: "other.wav", bus: DEFAULT_BUSES.master, delayMs: 50 },
+          { path: "overflow.wav" },
+        ],
+      },
+    },
+  });
+  world.add(actor(world), AudioListener3D);
+  world.add(actor(world, 1), AudioSource3D, { sound });
+  app.frame(0);
+  expect(trace.played()).toEqual(["near.wav"]);
+  app.frame(0.1);
+  expect(trace.played()).toEqual(["near.wav", "other.wav"]);
+  const other = app.get(Assets).asset("sound", "other.wav");
+  const thief = mixer.play(other, { loop: true, priority: 2 });
+  expect(trace.calls.filter((c) => c.type === "stop")).toHaveLength(2);
+  mixer.setPlaybackRate(DEFAULT_BUSES.sfx, 0.5);
+  app.frame(0.5);
+  mixer.stop(thief);
+  app.frame(0);
+  expect(
+    starts()
+      .slice(-2)
+      .map((s) => s.path),
+  ).toEqual(["near.wav", "other.wav"]);
+  expect(starts().at(-2)?.from).toBeCloseTo(0.7);
+  expect(starts().at(-1)?.from).toBeCloseTo(0.55);
+});
+
+test("layer seeds use the event ordinal and declared index even when a preceding layer is gated", () => {
+  function run(gate: number) {
+    const { app, world, starts } = setup(
+      {
+        sounds: {
+          "hit.wav": {
+            limit: false,
+            layers: [
+              { path: "a.wav", minDistance: gate },
+              { path: "b.wav", pitch: [0.8, 1.2], others: ["c.wav"] },
+            ],
+          },
+        },
+      },
+      (w, id) => {
+        for (let i = 0; i < 2; i++) emitSound3D(w, id, { at: position });
+      },
+    );
+    world.add(actor(world), AudioListener3D);
+    app.frame(1 / 60);
+    app.frame(1 / 60);
+    return starts()
+      .filter((s) => s.path !== "a.wav")
+      .map(({ path, pitch }) => ({ path, pitch }));
+  }
+  const first = run(0);
+  expect(first).toHaveLength(4);
+  expect(new Set(first.map((s) => s.pitch)).size).toBe(4);
+  expect(first[0]?.path).not.toBe(first[1]?.path);
+  expect(run(5)).toEqual(first);
+});
+
+test("a layered loop enters range at its virtual phase and hears an independent bus during a mute", () => {
+  const { app, world, mixer, sound, starts } = setup({
+    sounds: {
+      "hit.wav": {
+        layers: [
+          { path: "a.wav", bus: DEFAULT_BUSES.master, delayMs: 50, pitch: [2, 2] },
+          { path: "b.wav" },
+        ],
+      },
+    },
+  });
+  world.add(actor(world), AudioListener3D);
+  const id = actor(world, 20);
+  world.add(id, AudioSource3D, { sound });
+  app.frame(0);
+  mixer.setMuted(DEFAULT_BUSES.sfx, true);
+  world.set(id, Transform3D, { x: 1 });
+  app.frame(0.5);
+  expect(starts()[0]?.path).toBe("a.wav");
+  expect(starts()[0]?.from).toBeCloseTo(0.9);
+  expect(mixer.inspectSources()[0]?.gain).toBe(1);
+  mixer.setMuted(DEFAULT_BUSES.master, true);
+  app.frame(0);
+  expect(mixer.inspectSources()[0]?.disposition).toBe("virtual");
+});
+
+test("a paused audition releases its handle after the last delayed clip on a frame-clock output", () => {
+  const { app, world, mixer, sound, trace } = setup({
+    sounds: { "hit.wav": { layers: [{ path: "a.wav" }, { path: "b.wav", delayMs: 30 }] } },
+  });
+  const id = actor(world);
+  world.add(id, AudioSource3D, { sound, loop: false });
+  app.setExecutionPhase("paused_idle");
+  app.frame(0);
+  let ended = 0;
+  mixer.audition(id, "3d", "game", () => ended++);
+  expect(trace.played()).toEqual(["a.wav"]);
+  app.frame(0.04);
+  expect(trace.played()).toEqual(["a.wav", "b.wav"]);
+  expect(ended).toBe(1);
+});
+
+test("rollback keeps a pending layer once and an expired event cancels the entire cue", () => {
+  let expired = false;
+  const { app, world, trace } = setup(
+    {
+      sounds: {
+        "hit.wav": { limit: false, layers: [{ path: "a.wav" }, { path: "b.wav", delayMs: 40 }] },
+      },
+    },
+    (w, id) => {
+      if (w.tick === 1) emitSound3D(w, id, { at: position, until: () => expired });
+    },
+  );
+  world.add(actor(world), AudioListener3D);
+  app.step();
+  const before = world.snapshot();
+  app.step();
+  app.frame(0);
+  expect(trace.played()).toEqual(["a.wav"]);
+  world.restore(before);
+  app.step();
+  app.frame(0);
+  app.frame(0.045);
+  expect(trace.played()).toEqual(["a.wav", "b.wav"]);
+  world.restore(before);
+  app.notifyTimelineSeek(-3);
+  app.step();
+  app.frame(0);
+  expired = true;
+  app.frame(0.05);
+  expect(trace.played()).toEqual(["a.wav", "b.wav", "a.wav"]);
 });

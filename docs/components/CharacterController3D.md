@@ -13,6 +13,7 @@ Move a kinematic body with one solid capsule. Additional child colliders must be
 - `stepHeight`: number of at least 0 in m. Default: `0`. Maximum step height in metres. Zero disables stepping.
 - `stepWidth`: number of at least 0 in m. Default: `0.2`. Minimum landing width in metres.
 - `snap` (Ground snap): number of at least 0 in m. Default: `0`. Snap distance to the ground in metres. Zero disables snapping.
+- `groundSurface`: integer from 0 to 65535. Default: `0`. System state. Read only. Current supporting collider surface, zero while airborne.
 
 ## Example
 

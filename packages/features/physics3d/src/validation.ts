@@ -143,6 +143,7 @@ export function validateCollider3D(
   range(name, "density", c.density, at);
   range(name, "friction", c.friction, at);
   range(name, "restitution", c.restitution, at, 1);
+  mask(name, "surface", c.surface, 0xffff, at);
   mask(name, "membership", c.membership, 0xffff, at);
   mask(name, "filter", c.filter, 0xffff, at);
   switch (c.shape) {
@@ -291,7 +292,7 @@ export function validateMotorState3D(at: Location, state: MotorState3D, revision
 }
 
 export function validateCharacterController3D(
-  c: ReadonlyCursor<typeof CharacterController3D.schema>,
+  c: Omit<ReadonlyCursor<typeof CharacterController3D.schema>, "groundSurface">,
   at: Location,
 ): void {
   const name = "CharacterController3D";

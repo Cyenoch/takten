@@ -1,5 +1,5 @@
 import type { EntityId } from "@takten/ecs";
-import type { Vec2, Vec3 } from "@takten/math";
+import { detAtan2, detHypot, type Vec2, type Vec3 } from "@takten/math";
 import { checkDistances } from "./components";
 
 export type ListenMode = "nearest" | "viewport-pan";
@@ -22,6 +22,9 @@ export interface ListenerPose2D extends Listener, Seat {}
 export interface ListenerPose3D extends Readonly<Vec3>, Seat {
   /** Unit vector along the listener's local +X. */
   readonly right: Readonly<Vec3>;
+  readonly up: Readonly<Vec3>;
+  /** Listener-local -Z. */
+  readonly forward: Readonly<Vec3>;
 }
 
 export type Ear = (Listener | Omit<ListenerPose3D, "seat">) & {
@@ -42,12 +45,31 @@ export interface Spatialized {
   readonly pan: number;
 }
 
+export type Elevation = "above" | "level" | "below";
+
 export interface Location extends Spatialized {
+  /** World height difference in metres. */
+  readonly dy: number;
+  readonly elevation: Elevation;
+  /** Listener-relative radians above the horizontal plane. */
+  readonly elevationAngle: number;
+  /** Radians from forward toward right, in [-pi, pi]. */
+  readonly azimuth: number;
+  /** Listener-space metres, with negative Z ahead. */
+  readonly relative?: Readonly<Vec3>;
   readonly distance: number;
   readonly listener?: Ear;
 }
 
-export const CENTERED: Location = { gain: 1, pan: 0, distance: 0 };
+export const CENTERED: Location = {
+  gain: 1,
+  pan: 0,
+  distance: 0,
+  dy: 0,
+  elevation: "level",
+  elevationAngle: 0,
+  azimuth: 0,
+};
 
 const clampPan = (pan: number): number => Math.max(-1, Math.min(1, pan));
 
@@ -65,7 +87,7 @@ export function spatialize(
   maxDistance: number,
 ): Spatialized {
   const dx = x - listener.x;
-  const gain = attenuation(Math.hypot(dx, y - listener.y), minDistance, maxDistance);
+  const gain = attenuation(detHypot(dx, y - listener.y), minDistance, maxDistance);
   const pan = listener.panDistance > 0 ? clampPan(dx / listener.panDistance) : 0;
   return { gain, pan };
 }
@@ -86,7 +108,7 @@ function nearest<T extends Listener | Ear>(
   let best: T | undefined;
   let distance = Infinity;
   for (const ear of listeners) {
-    const d = Math.hypot(x - ear.x, y - ear.y, "z" in ear ? z - ear.z : 0);
+    const d = detHypot(detHypot(x - ear.x, y - ear.y), "z" in ear ? z - ear.z : 0);
     if (d < distance) {
       best = ear;
       distance = d;
@@ -117,26 +139,47 @@ export function locate(
   min: number,
   max: number,
   where?: string,
+  aboveThreshold = 1,
+  belowThreshold = 1,
 ): Location {
   checkDistances(min, max, where);
   if (!heard) return CENTERED;
   const { best, distance } = nearest(heard.listeners, at.x, at.y, at.z ?? 0);
-  if (!best) return { gain: 0, pan: 0, distance: 0 };
+  if (!best) return { ...CENTERED, gain: 0 };
   const dx = at.x - best.x;
-  let local = 0;
-  if ("right" in best) {
-    const { right } = best;
-    if (distance > 0)
-      local = clampPan(
-        (dx * right.x + (at.y - best.y) * right.y + ((at.z ?? 0) - best.z) * right.z) / distance,
-      );
-  } else if (best.panDistance > 0) local = clampPan(dx / best.panDistance);
+  const gain = attenuation(distance, min, max);
+  if (!("right" in best)) {
+    const local = best.panDistance > 0 ? clampPan(dx / best.panDistance) : 0;
+    return {
+      ...CENTERED,
+      gain,
+      distance,
+      pan: viewportPan(local, heard.mode, best.viewportCenterX),
+      listener: best,
+    };
+  }
+  const dy = at.y - best.y;
+  const dz = (at.z ?? 0) - best.z;
+  const project = (axis: Readonly<Vec3>) => dx * axis.x + dy * axis.y + dz * axis.z;
+  const x = project(best.right);
+  const y = project(best.up);
+  const front = project(best.forward);
+  const horizontal = detHypot(x, front);
   return {
-    gain: attenuation(distance, min, max),
-    pan: viewportPan(local, heard.mode, best.viewportCenterX),
+    gain,
     distance,
     listener: best,
+    dy,
+    elevation: dy > aboveThreshold ? "above" : dy < -belowThreshold ? "below" : "level",
+    elevationAngle: distance ? detAtan2(y, horizontal) : 0,
+    azimuth: horizontal ? detAtan2(x, front) : 0,
+    relative: { x, y, z: -front },
+    pan: viewportPan(distance ? clampPan(x / distance) : 0, heard.mode, best.viewportCenterX),
   };
+}
+
+function unit(v: Readonly<Vec3>) {
+  return !!v && Math.abs(v.x * v.x + v.y * v.y + v.z * v.z - 1) < 1e-6;
 }
 
 export function submitted(
@@ -157,16 +200,28 @@ export function submitted(
     )
       throw new RangeError(`[audio] seat ${seat}: invalid listener position or viewportCenterX`);
     if ("right" in pose) {
-      const { right, z } = pose;
+      const { right, up, forward, z } = pose;
       if (
         dimension !== "3d" ||
         !Number.isFinite(z) ||
-        !(Math.abs(Math.hypot(right.x, right.y, right.z) - 1) < 1e-6)
+        !unit(right) ||
+        !unit(up) ||
+        !unit(forward) ||
+        Math.abs(right.x * up.x + right.y * up.y + right.z * up.z) > 1e-6 ||
+        Math.abs(right.z * up.y - right.y * up.z - forward.x) > 1e-6 ||
+        Math.abs(right.x * up.z - right.z * up.x - forward.y) > 1e-6 ||
+        Math.abs(right.y * up.x - right.x * up.y - forward.z) > 1e-6
       )
         throw new RangeError(
-          `[audio] seat ${seat}: expected a finite position and unit right vector`,
+          `[audio] seat ${seat}: expected a finite position and orthonormal unit basis`,
         );
-      return { ...pose, world: "presentation", right: { ...right } };
+      return {
+        ...pose,
+        world: "presentation",
+        right: { ...right },
+        up: { ...up },
+        forward: { ...forward },
+      };
     }
     if (dimension !== "2d" || !(pose.panDistance >= 0 && Number.isFinite(pose.panDistance)))
       throw new RangeError(`[audio] seat ${seat}: invalid panDistance`);

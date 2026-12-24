@@ -5,12 +5,14 @@ import {
   defineEvent,
   eid,
   f32,
+  i16,
   u16,
   Read,
   type EntityId,
   type World,
 } from "@takten/ecs";
-import { affine3D, type Vec3 } from "@takten/math";
+import { affine3D, type Affine3D, type Vec3 } from "@takten/math";
+import { createHitBuffer3D } from "@takten/physics3d";
 import { Render } from "@takten/render";
 import { GlobalTransform3D, sampleTransform3D, transform3D } from "@takten/transform";
 
@@ -22,6 +24,7 @@ import {
   writeSound,
   type EmitSoundOptions,
 } from "./components";
+import type { Zone } from "./acoustics";
 import type { Ear, ListenersOf } from "./spatial";
 
 const AudioActivation3D = defineComponent("AudioActivation3D", activationFields);
@@ -34,6 +37,20 @@ export const AudioSource3D = defineComponent("AudioSource3D", {
   minDistance: f32(1),
   maxDistance: f32(10),
 });
+
+/** Spherical acoustic region in metres, centered on a displayed Transform3D. */
+export const AudioZone3D = defineComponent("AudioZone3D", {
+  radius: f32(5),
+  /** Fade width inside the radius, in metres. */
+  blend: f32(1),
+  priority: i16(),
+  reverbSend: f32(),
+  /** Optional tint in Hz, zero leaves the spectrum open. */
+  lowpassHz: f32(),
+});
+
+/** Attach to a solid collider to transmit a fraction of the obstructed signal. */
+export const AudioPortal3D = defineComponent("AudioPortal3D", { transmission: f32(0.5) });
 
 /** Hears along the local axes of a rigid Transform3D. */
 export const AudioListener3D = defineComponent("AudioListener3D", {
@@ -81,17 +98,32 @@ export interface ListeningView {
   readonly body?: EntityId;
 }
 
+function axes(pose: Readonly<Affine3D>) {
+  return {
+    right: { x: pose.m00, y: pose.m10, z: pose.m20 },
+    up: { x: pose.m01, y: pose.m11, z: pose.m21 },
+    forward: { x: -pose.m02, y: -pose.m12, z: -pose.m22 },
+  };
+}
+
 const registration: Plugin = {
   name: "audio3D",
   includes: [transform3D()],
   build(b) {
-    b.component(AudioSource3D, AudioListener3D, AudioActivation3D).event(PlaySound3D);
+    b.component(
+      AudioSource3D,
+      AudioListener3D,
+      AudioActivation3D,
+      AudioZone3D,
+      AudioPortal3D,
+    ).event(PlaySound3D);
   },
 };
 
 /** Pass to audioPlugin to include 3D transforms, following sources and simulation cues. */
 export const spatialAudio3D = {
   registration,
+  createHitBuffer3D,
   event: PlaySound3D,
   source: AudioSource3D,
   activation: AudioActivation3D,
@@ -99,6 +131,44 @@ export const spatialAudio3D = {
   position(world: World, entity: EntityId, alpha: number) {
     const pose = sampleTransform3D(world, entity, alpha);
     return { x: pose.m03, y: pose.m13, z: pose.m23 };
+  },
+  transmission(world: World, id: EntityId) {
+    if (!world.isAlive(id) || !world.has(id, AudioPortal3D)) return 0;
+    const value = world.getField(id, AudioPortal3D, "transmission");
+    if (!(value >= 0 && value <= 1))
+      throw new RangeError(`[audio] AudioPortal3D entity ${id}: invalid transmission`);
+    return value;
+  },
+  zones(world: World) {
+    const query = world.query(Read(AudioZone3D), Read(GlobalTransform3D));
+    return (alpha: number, out: Zone[]) =>
+      query.each((entity, zone) => {
+        const { radius, blend, priority, reverbSend, lowpassHz } = zone;
+        if (!(
+          radius > 0 &&
+          blend >= 0 &&
+          Number.isFinite(radius + blend) &&
+          reverbSend >= 0 &&
+          reverbSend <= 1 &&
+          lowpassHz >= 0 &&
+          lowpassHz <= 24000
+        ))
+          throw new RangeError(
+            `[audio] AudioZone3D entity ${entity}: invalid radius, blend, reverbSend or lowpassHz`,
+          );
+        const pose = sampleTransform3D(world, entity, alpha);
+        out.push({
+          entity,
+          radius,
+          blend,
+          priority,
+          reverbSend,
+          lowpassHz,
+          x: pose.m03,
+          y: pose.m13,
+          z: pose.m23,
+        });
+      });
   },
   listeners(world: World, of: ListenersOf) {
     const query = world.query(Read(AudioListener3D), Read(GlobalTransform3D));
@@ -119,7 +189,7 @@ export const spatialAudio3D = {
           x: pose.m03,
           y: pose.m13,
           z: pose.m23,
-          right: { x: pose.m00, y: pose.m10, z: pose.m20 },
+          ...axes(pose),
         });
       });
       return result;
@@ -145,7 +215,7 @@ export const spatialAudio3D = {
       x: pose.m03,
       y: pose.m13,
       z: pose.m23,
-      right: { x: pose.m00, y: pose.m10, z: pose.m20 },
+      ...axes(pose),
     };
   },
 };

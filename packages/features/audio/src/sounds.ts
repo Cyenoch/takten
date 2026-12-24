@@ -1,22 +1,40 @@
+import { checkProfile, type AcousticProfile } from "./acoustics";
 import type { AssetsApi } from "@takten/assets";
 import { createRng, xxHash32Words } from "@takten/math";
 
+import type { BusId } from "./buses";
+import type { Elevation, Location } from "./spatial";
 import type { VoiceId } from "./device";
 import { LimitWindow, type SoundLimit } from "./limits";
 
-/** How a sound that is heard often varies, and how often it may start. */
-export interface SoundConfig {
+interface Variation {
   /** Files that may play in its place. Each is as likely as the sound itself unless it has a `weight` (default 1). */
   readonly others?: readonly (string | { readonly path: string; readonly weight?: number })[];
   /** Lowest and highest factor for the pitch, e.g. `[0.95, 1.05]`. */
   readonly pitch?: readonly [number, number];
   /** Lowest and highest factor for the volume. */
   readonly volume?: readonly [number, number];
+}
+
+export interface SoundLayer extends Variation {
+  readonly path: string;
+  readonly delayMs?: number;
+  readonly minDistance?: number;
+  readonly maxDistance?: number;
+  readonly bus?: BusId;
+  readonly elevation?: Elevation;
+  readonly occluded?: boolean;
+}
+
+/** How a sound varies and how often it may start. Explicit layers replace the implicit clip. */
+export interface SoundConfig extends Variation {
+  readonly acoustics?: AcousticProfile;
+  readonly layers?: readonly SoundLayer[];
   /** Every sound has the default limit; `false` lifts it. Pieces of one file are counted apart. Loops do not count. */
   readonly limit?: SoundLimit | false;
   /** Minimum seconds between starts of this sound (`>= 0`). Loops do not count; throttled starts drop without boosting. */
   readonly cooldown?: number;
-  /** Maximum number of voices of this sound playing at once (`>= 1`). */
+  /** Maximum number of simultaneous cues, each including all its layers (`>= 1`). */
   readonly maxConcurrent?: number;
   /** Shares the limit of that name with other sounds, on top of its own. */
   readonly group?: string;
@@ -64,7 +82,72 @@ const SAME = [1, 1] as const;
 export const soundKey = (sound: number, from: number, duration = 0): string =>
   `${sound} ${from} ${Math.max(0, duration)}`;
 
+interface LayerPool {
+  readonly layer: SoundLayer;
+  readonly index: number;
+  readonly pool: Pool;
+}
+
+function makePool(
+  assets: AssetsApi,
+  path: string,
+  { others = [], pitch = SAME, volume = SAME }: Variation,
+): Pool {
+  const [minPitch, maxPitch] = pitch;
+  if (!(
+    Number.isFinite(minPitch) &&
+    Number.isFinite(maxPitch) &&
+    minPitch > 0 &&
+    maxPitch >= minPitch
+  )) {
+    throw new Error(
+      `[audio] pitch of "${path}": must be [low, high] with 0 < low <= high, got [${minPitch}, ${maxPitch}]`,
+    );
+  }
+  const [minVolume, maxVolume] = volume;
+  if (!(
+    Number.isFinite(minVolume) &&
+    Number.isFinite(maxVolume) &&
+    minVolume >= 0 &&
+    maxVolume >= minVolume
+  )) {
+    throw new Error(
+      `[audio] volume of "${path}": must be [low, high] with 0 <= low <= high, got [${minVolume}, ${maxVolume}]`,
+    );
+  }
+  const clips = [path, ...others].map((clip) => {
+    const { path: file, weight = 1 } = typeof clip === "string" ? { path: clip } : clip;
+    if (!(Number.isFinite(weight) && weight > 0)) {
+      throw new Error(`[audio] others of "${path}": "${file}" has weight ${weight}`);
+    }
+    return { sound: assets.byPath("sound", file), weight };
+  });
+  return {
+    clips,
+    pitch,
+    volume,
+    last: { simulation: undefined, code: undefined },
+    plays: 0,
+  };
+}
+
 export class SoundTable {
+  readonly layers = new Map<number, LayerPool[]>();
+  readonly conditional = new Set<number>();
+
+  eligible(sound: number, location: Location, occluded: boolean) {
+    return this.layers
+      .get(sound)
+      ?.filter(
+        ({ layer }) =>
+          location.distance >= (layer.minDistance ?? 0) &&
+          location.distance < (layer.maxDistance ?? Infinity) &&
+          (layer.elevation === undefined || layer.elevation === location.elevation) &&
+          (layer.occluded === undefined || layer.occluded === occluded),
+      );
+  }
+
+  readonly profiles = new Map<number, AcousticProfile>();
   private readonly pools = new Map<number, Pool>();
   private readonly limits = new Map<number, { own: SoundLimit | false; group?: LimitWindow }>();
   private readonly windows = new Map<string, LimitWindow>();
@@ -81,6 +164,7 @@ export class SoundTable {
     assets: AssetsApi,
     sounds: Readonly<Record<string, SoundConfig>>,
     groups: Readonly<Record<string, SoundLimit>>,
+    busCount: number,
   ) {
     const groupWindows = new Map(
       Object.entries(groups).map(([name, limit]) => [name, new LimitWindow(`"${name}"`, limit)]),
@@ -97,6 +181,10 @@ export class SoundTable {
         rise,
       } = config;
       const id = assets.byPath("sound", path);
+      if (config.acoustics) {
+        checkProfile(path, config.acoustics);
+        this.profiles.set(id, config.acoustics);
+      }
       const shared = group === undefined ? undefined : groupWindows.get(group);
       if (group !== undefined && !shared) {
         throw new Error(`[audio] "${path}" is in the group "${group}", which is not in \`groups\``);
@@ -120,28 +208,6 @@ export class SoundTable {
         }
         this.concurrencyLimits.set(id, maxConcurrent);
       }
-      const [minPitch, maxPitch] = pitch;
-      if (!(
-        Number.isFinite(minPitch) &&
-        Number.isFinite(maxPitch) &&
-        minPitch > 0 &&
-        maxPitch >= minPitch
-      )) {
-        throw new Error(
-          `[audio] pitch of "${path}": must be [low, high] with 0 < low <= high, got [${minPitch}, ${maxPitch}]`,
-        );
-      }
-      const [minVolume, maxVolume] = volume;
-      if (!(
-        Number.isFinite(minVolume) &&
-        Number.isFinite(maxVolume) &&
-        minVolume >= 0 &&
-        maxVolume >= minVolume
-      )) {
-        throw new Error(
-          `[audio] volume of "${path}": must be [low, high] with 0 <= low <= high, got [${minVolume}, ${maxVolume}]`,
-        );
-      }
       if (rise) {
         const { within, step, steps } = rise;
         if (!(within > 0 && step > 0 && Number.isInteger(steps) && steps >= 1)) {
@@ -151,21 +217,42 @@ export class SoundTable {
         }
         this.rises.set(id, { rise, runs: new Map() });
       }
-      const clips = [path, ...others].map((clip) => {
-        const { path: file, weight = 1 } = typeof clip === "string" ? { path: clip } : clip;
-        if (!(Number.isFinite(weight) && weight > 0)) {
-          throw new Error(`[audio] others of "${path}": "${file}" has weight ${weight}`);
-        }
-        return { sound: assets.byPath("sound", file), weight };
-      });
-      this.pools.set(id, {
-        clips,
-        pitch,
-        volume,
-        last: { simulation: undefined, code: undefined },
-        plays: 0,
-      });
+      if (config.layers) {
+        if (!config.layers.length || others.length)
+          throw new Error("[audio] " + path + ": supply nonempty layers with others on each layer");
+        const layers = config.layers.map((layer, index) => {
+          const { minDistance = 0, maxDistance = Infinity, delayMs = 0, bus } = layer;
+          if (
+            !layer.path ||
+            !(
+              minDistance >= 0 &&
+              minDistance < maxDistance &&
+              (layer.maxDistance === undefined || Number.isFinite(maxDistance)) &&
+              delayMs >= 0 &&
+              Number.isFinite(delayMs)
+            ) ||
+            (bus !== undefined && !(Number.isInteger(bus) && bus >= 0 && bus < busCount))
+          )
+            throw new RangeError(
+              "[audio] " + path + " layer " + index + ": invalid path, distance, delayMs or bus",
+            );
+          return { layer, index, pool: makePool(assets, layer.path, layer) };
+        });
+        this.layers.set(id, layers);
+        if (layers.some(({ layer }) => layer.occluded !== undefined)) this.conditional.add(id);
+      }
+      this.pools.set(id, makePool(assets, path, { others, pitch, volume }));
     }
+  }
+
+  layerVariant(
+    sound: number,
+    origin: SoundOrigin | "audition" | undefined,
+    layer: LayerPool,
+    base: Pick,
+  ) {
+    const pick = this.pick(sound, origin, layer);
+    return { sound: pick.sound, volume: pick.volume * base.volume, pitch: pick.pitch * base.pitch };
   }
 
   /** Whether a non-loop start is still within its configured minimum interval. */
@@ -232,6 +319,8 @@ export class SoundTable {
     for (const { group } of this.limits.values()) group?.reset();
     for (const { runs } of this.rises.values()) runs.clear();
     this.lastStart.clear();
+    for (const layers of this.layers.values())
+      for (const { pool } of layers) pool.last.simulation = undefined;
     for (const pool of this.pools.values()) pool.last.simulation = undefined;
   }
 
@@ -250,11 +339,12 @@ export class SoundTable {
    * Chooses by hash, so a replay sounds the same, and the World's random numbers are never touched. Never the file that
    * was heard last for this sound, if there is another.
    */
-  pick(sound: number, origin: SoundOrigin | "audition" | undefined): Pick {
-    const pool = this.pools.get(sound);
+  pick(sound: number, origin: SoundOrigin | "audition" | undefined, layer?: LayerPool): Pick {
+    const pool = layer?.pool ?? this.pools.get(sound);
     if (!pool) return { sound, volume: 1, pitch: 1 };
     const simulation = origin && origin !== "audition";
     const seed = simulation ? [sound, origin.step, origin.nth] : [sound, pool.plays];
+    if (layer) seed.push(layer.index);
     if (origin === undefined) pool.plays++;
     const random = createRng(xxHash32Words(Uint32Array.from(seed)));
     const { clips } = pool;

@@ -59,11 +59,41 @@ mixer.listenToViews([{ world: "presentation", camera }]);
 
 A listener looks down local −Z. A sound directly above it pans to the center. Attenuation is linear from 1 to 10 metres by default. Distances must be finite with `0 ≤ minDistance < maxDistance`. A view uses its published pose. Add `destination: texture` to select the last drawn texture sample. A lost explicit 3D lock silences positioned playback until rebound or released with `listenToViews(null)` or `listenTo3D(null, "nearest", world)`. Automatic listening prefers presentation entities and falls back to the game World.
 
-Use `mixer.setListenerPoses([{ seat: 0, x, y, panDistance: 600, viewportCenterX: 0.25 }], "viewport-pan")` immediately before impacts. For `setListenerPoses3D`, supply `z` and a unit `right` vector in place of `panDistance`. Each call copies and replaces that dimension's set until the next frame, restore, seek or explicit release with `null`. An empty set mutes positioned sounds. The loudest seat wins, then the nearest, then stable identity. Explicit planar lists preserve caller order on ties. Viewport mode uses 55% local pan and 45% viewport center mapped to stereo. Every event, immediate play and follower gets at most one voice.
+Use `mixer.setListenerPoses([{ seat: 0, x, y, panDistance: 600, viewportCenterX: 0.25 }], "viewport-pan")` immediately before impacts. For `setListenerPoses3D`, supply `z` and orthonormal `right`, `up` and `forward` vectors in place of `panDistance`. Each call copies and replaces that dimension's set until the next frame, restore, seek or explicit release with `null`. An empty set mutes positioned sounds. The loudest seat wins, then the nearest, then stable identity. Explicit planar lists preserve caller order on ties. Viewport mode uses 55% local pan and 45% viewport center mapped to stereo. Each cue selects one listener for all its layers.
+
+### Acoustic profiles and layers
+
+Configure a cue by its sound path in `sounds`. An explicit `layers` array replaces the single clip. Play the cue through the ordinary event, mixer or source entry points.
+
+```ts
+const sounds = {
+  "signal.wav": {
+    acoustics: {
+      hrtf: true,
+      aboveThreshold: 2,
+      belowThreshold: 1,
+      above: { gain: 0.9, pitch: 1.02, lowpassHz: 8000 },
+      below: { highpassHz: 220 },
+      airAbsorptionHz: 2400,
+    },
+    layers: [
+      { path: "signal.wav", others: ["alternate.wav"], pitch: [0.98, 1.02] },
+      { path: "detail.wav", maxDistance: 5, volume: [0.4, 0.6] },
+      { path: "tail.wav", delayMs: 12, elevation: "above", occluded: true },
+    ],
+  },
+} as const;
+```
+
+Each start tests the distance interval `[minDistance, maxDistance)`, height band and obstruction together. A layer can select its own `bus`. Cooldown and `maxConcurrent` count cues. Each admitted layer reserves a voice, in declaration order. Stop, fade and `until` act on the whole cue. Web Audio schedules delays on the context clock. Other outputs dispatch on the first playback frame reaching the delay.
+
+`inspectSources()` exposes `location.dy` in world metres, `elevation` (above, level or below), `elevationAngle` and `azimuth` in listener-relative radians, and `relative` with negative Z ahead. Height thresholds default to one metre each. Air absorption interpolates from an open low-pass to the configured frequency over the attenuation range.
+
+Place `AudioZone3D` from `@takten/audio/spatial3d` on a `Transform3D`. Its radius and inner blend width use metres. The stronger of the listener and emitter weights applies the zone once. Higher priorities blend over lower ones. Its `reverbSend` feeds a shared wet return on the voice bus. `lowpassHz` tints the source. Check `voiceFilter`, `voiceSend` and `hrtf` with `mixer.supports`. The silent device traces these controls unless disabled. Native output and mini-game streams retain supported gain, pan and rate controls. Mini-game contexts use the available Web Audio nodes.
 
 ### Obstruction and recovery
 
-Pass `obstruction: { planar: Physics2D, spatial: Physics3D, budget: 8, maxAge: 4 }` with the services used by your game. A source with `occludedGain < 1` tests the segment to the winning listener. Immediate and event options accept `obstruction: { occludedGain, layers, mask, body }`. Sensors and endpoint bodies are excluded. Bind a presentation endpoint to its game body explicitly with `body`. Zero length and out-of-range segments cost nothing.
+Pass `obstruction: { planar: Physics2D, spatial: Physics3D, budget: 8, maxAge: 4 }` with the services used by your game. A source with `occludedGain < 1`, `occludedLowpassHz` or an obstruction condition tests the segment to the winning listener. Use `occlusionSmooth` in seconds on a following source for exponential transitions. An `AudioPortal3D` on a hit collider transmits a fraction from zero to one through that surface. Immediate and event options accept `obstruction: { occludedGain, occludedLowpassHz, layers, mask, body }`. Sensors and endpoint bodies are excluded. Bind a presentation endpoint to its game body explicitly with `body`. Zero length and out-of-range segments cost nothing.
 
 `mixer.inspectSources()` returns snapshots. A clear reading means a measured path, blocked gives the collider, uncommitted means physics has yet to step. Deferred readings report age in frames when available and apply the last reading only up to `maxAge`. Continuous sources rotate in order of their last query before bursts. Switching listeners discards the old reading and keeps the source's place in the rotation. A deferred transient starts unoccluded. `mixer.lastObstruction` reports the latest positioned request.
 

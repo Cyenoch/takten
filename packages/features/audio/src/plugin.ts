@@ -34,7 +34,7 @@ export interface AudioPluginOptions<E = never, R = never> {
   readonly maxVoices?: number;
   /**
    * By sound file: `{ "sfx/hit1.mp3": { others: ["sfx/hit2.mp3"], pitch: [0.95, 1.05], group: "hits" } }`. Whenever that
-   * sound is played, one of the files is. All of them are loaded at the start.
+   * sound is played, one file per eligible layer is chosen. All are loaded at the start.
    */
   readonly sounds?: Readonly<Record<string, SoundConfig>>;
   /** Makes the files equally loud: `sounds` from `@project/sounds`, which `@takten/media/audio` generates. */
@@ -60,7 +60,8 @@ export function audioPlugin<E = never, R = never>(
   const { backend, buses = DEFAULT_BUSES, maxVoices = 32 } = options;
   const { sounds = {}, groups = {}, levels = {} } = options;
   const layout = layoutOf(buses);
-  if (!(maxVoices >= 1)) throw new Error(`[audio] maxVoices must be at least 1, got ${maxVoices}`);
+  if (!(Number.isSafeInteger(maxVoices) && maxVoices >= 1))
+    throw new Error(`[audio] maxVoices must be at least 1 and a whole number, got ${maxVoices}`);
   return {
     name: "audio",
     requires: ["assets", "transform"],
@@ -225,6 +226,7 @@ export function audioPlugin<E = never, R = never>(
               stepAuditionRemaining = 0;
               ending.stopAll(PAUSE_FADE_SECONDS);
               sources.update(alpha, PAUSE_FADE_SECONDS, false);
+              if (phase === "paused_idle") mixer.updateAudition();
               return;
             }
 

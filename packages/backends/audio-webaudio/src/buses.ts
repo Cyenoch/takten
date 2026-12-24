@@ -1,6 +1,6 @@
 import type { AudioDeviceHost, BusEffect, BusId } from "@takten/audio";
 
-import { createEffect, type EffectNode } from "./busEffects";
+import { createEffect, createReverb, type EffectNode } from "./busEffects";
 import type { EffectsContext } from "./context";
 import { Ramp } from "./ramp";
 
@@ -19,6 +19,7 @@ interface Bus {
   readonly gain: Ramp;
   effects: readonly BusEffect[];
   chain: readonly EffectNode[];
+  reverb?: EffectNode;
 }
 
 /** The buses as a Web Audio graph, with a limiter behind the master. */
@@ -64,6 +65,15 @@ export class BusGraph {
     return this.at(bus).input;
   }
 
+  wetInput(id: BusId): AudioNode {
+    const bus = this.at(id);
+    if (!bus.reverb) {
+      bus.reverb = createReverb(this.ctx, { type: "reverb", seconds: 1.2, wet: 1 }, true);
+      bus.reverb.output.connect(bus.input);
+    }
+    return bus.reverb.input;
+  }
+
   setGain(bus: BusId, gain: number, seconds: number): void {
     this.at(bus).gain.moveTo(gain, this.ctx.currentTime, Math.max(seconds, GLIDE_SECONDS));
   }
@@ -90,6 +100,12 @@ export class BusGraph {
   }
 
   dispose(): void {
+    for (const bus of this.buses) {
+      bus.reverb?.dispose();
+      for (const effect of bus.chain) effect.dispose();
+      bus.input.disconnect();
+      bus.fader.disconnect();
+    }
     this.output.disconnect();
   }
 

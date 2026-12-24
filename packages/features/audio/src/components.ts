@@ -21,9 +21,13 @@ export const sourceFields = {
   pitch: f32(1),
   /** See `PlayOptions.priority`. */
   priority: i8(0),
-  /** Gain through a solid, 1 disables obstruction. */
+  /** Gain through a solid. Set below 1 to enable attenuation. */
   occludedGain: f32(1),
 
+  /** Blocked cutoff in Hz, zero leaves the spectrum open. */
+  occludedLowpassHz: f32(),
+  /** Time constant in seconds for changing obstruction. */
+  occlusionSmooth: f32(),
   /** Optional game body to exclude from the segment. */
   body: eid(),
 };
@@ -96,6 +100,8 @@ export const PlaySound = defineEvent(
 
 export interface Obstruction {
   readonly occludedGain: number;
+  readonly occludedLowpassHz?: number;
+  readonly occlusionSmooth?: number;
   readonly layers?: number;
   readonly mask?: number;
   readonly body?: import("@takten/ecs").EntityId;

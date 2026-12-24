@@ -281,20 +281,53 @@ test("queries see a complete commit, including removed lifetimes, until the next
     expect(overlap()[0]!.body).toBe(moving);
   }));
 
+test("casts report the committed child surface and clear reusable misses across restore", () =>
+  scenario((app, physics) => {
+    const owner = body(app, { ...origin, x: 3 }, null);
+    const id = child(app, owner, { ...box, surface: 65535 });
+    const hit = createHitBuffer3D();
+    app.step();
+    const saved = app.world.snapshot();
+    app.world.set(id, Collider3D, { surface: 31 });
+    expect(physics.ray(origin, right, 5)[0]?.surface).toBe(65535);
+    expect(physics.sweepFirst(sphere, origin, right, 5, hit)).toBeTrue();
+    expect(hit.surface).toBe(65535);
+    app.step();
+    expect(physics.rayFirst(origin, right, 5, hit)).toBeTrue();
+    expect(hit.surface).toBe(31);
+    expect(physics.rayFirst(origin, right, 1, hit)).toBeFalse();
+    expect(hit.surface).toBe(0);
+    app.world.restore(saved);
+    expect(physics.sweep(sphere, { ...origin, x: 3 }, right, 1)[0]?.surface).toBe(65535);
+  }));
+
 test("the capsule keeps its skin while walking and snaps down to a lower floor", () =>
   scenario((app, physics) => {
     const player = character(app, { ...origin, y: 0.81 }, { snap: 0.25 });
     const floor = body(app, { ...origin, y: -0.2 }, { ...box, hx: 3, hy: 0.2, hz: 2 });
     const step = body(app, { x: 4, y: -0.34, z: 0 }, { ...box, hx: 1, hy: 0.2, hz: 2 });
     app.step();
+    app.world.set(floor, Collider3D, { surface: 17 });
+    app.world.set(step, Collider3D, { surface: 49152 });
     physics.displace(player, { x: 0.25, y: -0.05, z: 0 });
     app.step();
     expect(app.world.get(player, Transform3D).y).toBeCloseTo(0.81, 2);
     expect(physics.character(player)!.support).toBe(floor);
+    const surface = () => app.world.get(player, CharacterController3D).groundSurface;
+    expect(surface()).toBe(17);
     physics.displace(player, { x: 3.25, y: -0.02, z: 0 });
     app.step();
     expect(app.world.get(player, Transform3D).y).toBeCloseTo(0.67, 2);
     expect(physics.character(player)!.support).toBe(step);
+    expect(surface()).toBe(49152);
+    const saved = app.world.snapshot();
+    physics.displace(player, { ...origin, y: 2 });
+    app.step();
+    expect(physics.character(player)).toMatchObject({ grounded: false, groundSurface: 0 });
+    expect(surface()).toBe(0);
+    app.world.restore(saved);
+    expect(surface()).toBe(49152);
+    expect(physics.character(player)?.groundSurface).toBe(49152);
   }));
 
 test("casts sort tied children by lifetime and share overlap filtering without changing state", () =>
@@ -333,7 +366,14 @@ test("casts sort tied children by lifetime and share overlap filtering without c
     ).toEqual([b, sensor]);
     for (const hits of [physics.ray(origin, right, 0), physics.sweep(sphere, origin, right, 0)]) {
       expect(hits).toEqual([
-        { collider: self, body: self, sensor: false, distance: 0, initialOverlap: true },
+        {
+          collider: self,
+          body: self,
+          sensor: false,
+          surface: 0,
+          distance: 0,
+          initialOverlap: true,
+        },
       ]);
     }
     expect(app.world.stateHash()).toBe(hash);

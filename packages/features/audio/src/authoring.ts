@@ -3,7 +3,7 @@ import { Transform2D, Transform3D } from "@takten/transform";
 
 import { AudioListener2D, AudioSource2D } from "./index";
 
-import { AudioListener3D, AudioSource3D } from "./spatial3d";
+import { AudioPortal3D, AudioZone3D, AudioListener3D, AudioSource3D } from "./spatial3d";
 
 const viewportCenterX = {
   min: 0,
@@ -44,6 +44,8 @@ const sourceFields = (unit: string) =>
       step: 0.05,
       title: { en: "Obstructed gain", "zh-CN": "遮挡音量" },
     },
+    occludedLowpassHz: { min: 0, max: 24000, unit: "Hz", title: { "zh-CN": "遮挡低通频率" } },
+    occlusionSmooth: { min: 0, unit: "s", title: { "zh-CN": "遮挡平滑时间" } },
     mask: { advanced: true, title: { "zh-CN": "遮挡检测掩码", en: "Obstruction mask" } },
     layers: { advanced: true, title: { "zh-CN": "音源所属层", en: "Source layers" } },
     body,
@@ -61,6 +63,8 @@ export const authoring = defineBuiltinAuthoring({
         if (!(min >= 0 && min < max && Number.isFinite(max)))
           report(id, source.name, "maxDistance", "Expected 0 <= minDistance < maxDistance");
       }
+      if (components.AudioZone3D && !components.Transform3D)
+        report(id, "AudioZone3D", "", "Expected a Transform3D");
       if ((components.AudioSource3D || components.AudioListener3D) && !components.Transform3D)
         report(
           id,
@@ -88,6 +92,26 @@ export const authoring = defineBuiltinAuthoring({
     }
   },
   components: [
+    [
+      AudioPortal3D,
+      {
+        title: { "zh-CN": "声学开口" },
+        fields: { transmission: { min: 0, max: 1, title: { "zh-CN": "透声比例" } } },
+      },
+    ],
+    [
+      AudioZone3D,
+      {
+        title: { "zh-CN": "声学区域" },
+        fields: {
+          radius: { min: 0.001, unit: "m", title: { "zh-CN": "半径" } },
+          blend: { min: 0, unit: "m", title: { "zh-CN": "过渡宽度" } },
+          priority: { step: 1 },
+          reverbSend: { min: 0, max: 1, title: { "zh-CN": "混响发送量" } },
+          lowpassHz: { min: 0, max: 24000, unit: "Hz", title: { "zh-CN": "低通频率" } },
+        },
+      },
+    ],
     [AudioSource2D, { title: { "zh-CN": "音源" }, fields: sourceFields("px") }],
     [
       AudioSource3D,

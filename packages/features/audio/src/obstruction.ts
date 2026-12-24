@@ -1,7 +1,10 @@
+import { detExp } from "@takten/math";
+import { OPEN_LOWPASS } from "./acoustics";
+import type { spatialAudio3D } from "./spatial3d";
 import type { App } from "@takten/core";
-import { NULL_ENTITY, type EntityId } from "@takten/ecs";
+import type { EntityId } from "@takten/ecs";
 import type { Physics2D } from "@takten/physics2d";
-import type { HitBuffer3D, Physics3D } from "@takten/physics3d";
+import type { Physics3D } from "@takten/physics3d";
 import type { Obstruction } from "./components";
 import type { Dimension, Location, Point } from "./spatial";
 
@@ -17,6 +20,7 @@ export interface Measurement {
   readonly obstacle?: EntityId;
   readonly age?: number;
   readonly gain: number;
+  readonly lowpassHz?: number;
 }
 
 export interface Probe {
@@ -24,7 +28,14 @@ export interface Probe {
   readonly at: Point;
   readonly location: Location;
   obstruction?: Obstruction;
-  sample?: { key: string; frame: number; obstacle?: EntityId; provider: object };
+  sample?: {
+    key: string;
+    frame: number;
+    obstacle?: EntityId;
+    provider: object;
+    amount?: number;
+    time: number;
+  };
 }
 
 const disabled: Measurement = { status: "disabled", gain: 1 };
@@ -37,15 +48,7 @@ export class Obstructions {
   private readonly budget: number;
   private readonly maxAge: number;
   private readonly rayDir = { x: 0, y: 0, z: 0 };
-  private readonly rayHit: HitBuffer3D = {
-    collider: NULL_ENTITY,
-    body: NULL_ENTITY,
-    sensor: false,
-    distance: 0,
-    initialOverlap: false,
-    point: { x: 0, y: 0, z: 0 },
-    normal: { x: 0, y: 0, z: 0 },
-  };
+  private readonly rayHit;
   private readonly exclude: EntityId[] = [];
   private readonly filter: {
     layers: number | undefined;
@@ -56,7 +59,9 @@ export class Obstructions {
   constructor(
     private readonly app: App,
     private readonly options: ObstructionOptions = {},
+    private readonly spatialAudio?: typeof spatialAudio3D,
   ) {
+    this.rayHit = spatialAudio?.createHitBuffer3D();
     this.budget = options.budget ?? 8;
     this.maxAge = options.maxAge ?? 4;
     if (
@@ -78,24 +83,36 @@ export class Obstructions {
     this.reserved = 0;
   }
 
-  measure(probe: Probe): Measurement {
+  available(dimension: Dimension) {
+    return Boolean(dimension === "3d" ? this.options.spatial : this.options.planar);
+  }
+
+  measure(probe: Probe, now: number): Measurement {
     const {
       location: { listener, distance, gain },
       at,
       dimension,
       obstruction,
     } = probe;
-    if (
-      !obstruction ||
-      obstruction.occludedGain === 1 ||
-      !listener ||
-      distance === 0 ||
-      gain === 0
-    ) {
+    if (!obstruction || !listener || distance === 0 || gain === 0) {
       probe.sample = undefined;
       return disabled;
     }
-    const { layers, mask, body, occludedGain } = obstruction;
+    const {
+      layers,
+      mask,
+      body,
+      occludedGain,
+      occludedLowpassHz = 0,
+      occlusionSmooth = 0,
+    } = obstruction;
+    if (!(
+      occlusionSmooth >= 0 &&
+      Number.isFinite(occlusionSmooth) &&
+      occludedLowpassHz >= 0 &&
+      occludedLowpassHz <= 24000
+    ))
+      throw new RangeError("[audio] invalid occlusionSmooth or occludedLowpassHz");
     if (!(occludedGain >= 0 && occludedGain <= 1))
       throw new RangeError("[audio] occludedGain must be between 0 and 1");
     const planar =
@@ -134,21 +151,45 @@ export class Obstructions {
         this.rayDir.x = (at.x - listener.x) / distance;
         this.rayDir.y = (at.y - listener.y) / distance;
         this.rayDir.z = (at.z! - listener.z) / distance;
-        obstacle = spatial.rayFirst(listener, this.rayDir, distance, this.rayHit, this.filter)
-          ? this.rayHit.collider
+        const hit = this.rayHit!;
+        obstacle = spatial.rayFirst(listener, this.rayDir, distance, hit, this.filter)
+          ? hit.collider
           : undefined;
       } else if (planar) {
         obstacle = planar.raycast(listener.x, listener.y, at.x, at.y, this.filter)?.entity;
       }
-      probe.sample = { key, provider, frame: this.frame, obstacle };
+      probe.sample = {
+        key,
+        provider,
+        frame: this.frame,
+        obstacle,
+        amount: probe.sample?.amount,
+        time: probe.sample?.time ?? now,
+      };
     }
     const age = probe.sample ? this.frame - probe.sample.frame : undefined;
     const obstacle = age !== undefined && age <= this.maxAge ? probe.sample?.obstacle : undefined;
+    const transmission =
+      obstacle && spatial ? this.spatialAudio!.transmission(this.app.world, obstacle) : 0;
+    const target = obstacle === undefined ? 0 : 1 - transmission;
+    const sample = probe.sample;
+    let amount = target;
+    if (sample) {
+      if (occlusionSmooth && sample.amount !== undefined && age! <= this.maxAge) {
+        const decay = detExp(-Math.min(708, (now - sample.time) / occlusionSmooth));
+        amount += (sample.amount - target) * decay;
+        if (Math.abs(amount - target) < 1e-6) amount = target;
+      }
+      sample.amount = amount;
+      sample.time = now;
+    }
     return {
       status: age !== 0 ? "deferred" : obstacle === undefined ? "clear" : "blocked",
       age,
       obstacle,
-      gain: obstacle === undefined ? 1 : occludedGain,
+      gain: occludedGain * amount + (1 - amount),
+      ...(occludedLowpassHz &&
+        amount && { lowpassHz: OPEN_LOWPASS + (occludedLowpassHz - OPEN_LOWPASS) * amount }),
     };
   }
 }

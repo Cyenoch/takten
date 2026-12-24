@@ -631,10 +631,13 @@ describe("effects", () => {
       replace(limited);
       await settle();
       expect(mixer.supports("lowpass")).toBe(false);
+      for (const feature of ["voiceFilter", "voiceSend", "hrtf"] as const)
+        expect(mixer.supports(feature)).toBeFalse();
       expect(limited.sources).toHaveLength(1);
       const next = filtered();
       replace(next.context);
       await settle();
+      expect(mixer.supports("voiceFilter")).toBeTrue();
       expect(next.frequencies.map((frequency) => frequency.value)).toEqual(
         expect.arrayContaining([250, 900]),
       );
@@ -691,6 +694,8 @@ describe("effects", () => {
       });
       expect(first.state).toBe("suspended");
       expect(mixer.supports("pitch")).toBe(false);
+      for (const feature of ["voiceFilter", "voiceSend", "hrtf", "voiceDelay"] as const)
+        expect(mixer.supports(feature)).toBeFalse();
       expect(mixer.isPlaying(transient)).toBe(false);
       expect(mixer.isPlaying(quieter)).toBe(false);
       first.sources[0]?.onended?.();
@@ -850,7 +855,17 @@ describe("effects", () => {
         recovery: "seek",
       });
       mixer.setListenerPoses([{ seat: 0, x: 0, y: 0, panDistance: 50 }]);
-      const voice = mixer.playAt(hit, { x: 50, y: 0 }, { loop: true })!;
+      const voice = mixer.playAt(
+        hit,
+        { x: 50, y: 0 },
+        {
+          loop: true,
+          lowpassHz: 2400,
+          highpassHz: 120,
+          reverbSend: 0.5,
+          relative: { x: 1, y: 2, z: 3 },
+        },
+      )!;
       for (const next of [split, limited]) {
         platform.hide();
         platform.setAudioContext(next as unknown as AudioContext);

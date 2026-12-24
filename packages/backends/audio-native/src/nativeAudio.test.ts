@@ -188,6 +188,8 @@ describe("nativeAudio", () => {
     expect(device.supports("musicLayers")).toBe(true);
     expect(device.supports("lowpass")).toBe(false);
     expect(device.supports("reverb")).toBe(false);
+    for (const feature of ["voiceFilter", "voiceSend", "hrtf", "voiceDelay"] as const)
+      expect(device.supports(feature)).toBeFalse();
 
     // Load sound effect via registered asset loader
     const soundLoader = assets.loaders.get("sound")!;
@@ -213,6 +215,10 @@ describe("nativeAudio", () => {
 
     // Play voice with out-of-range params clamped + non-zero `from` seek
     device.startVoice(10 as VoiceId, {
+      relative: { x: 2, y: 3, z: -4 },
+      lowpassHz: 2400,
+      highpassHz: 125,
+      reverbSend: 0.3,
       sound: soundId,
       path: "sfx/hit.wav",
       bus: DEFAULT_BUSES.sfx,

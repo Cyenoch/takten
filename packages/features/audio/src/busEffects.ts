@@ -41,7 +41,16 @@ export type BusEffect =
  * What a host may lack. `musicEffects`: bus effects also apply to music. `musicLayers`: the layers of a music section
  * play in step.
  */
-export type AudioFeature = BusEffect["type"] | "pan" | "pitch" | "musicEffects" | "musicLayers";
+export type AudioFeature =
+  | BusEffect["type"]
+  | "pan"
+  | "pitch"
+  | "musicEffects"
+  | "musicLayers"
+  | "voiceFilter"
+  | "voiceSend"
+  | "hrtf"
+  | "voiceDelay";
 
 /** Throws for values that would be silent, deafening or rejected by the host without saying which effect it was. */
 export function checkEffect(effect: BusEffect): void {

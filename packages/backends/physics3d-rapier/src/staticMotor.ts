@@ -131,6 +131,7 @@ export function checkpoint(
         : Object.freeze({ x: motor.vx, y: motor.vy, z: motor.vz }),
     phase: motor.phase,
     grounded: motion.grounded,
+    groundSurface: motion.groundSurface,
     source: motor.source,
     jumpHeld: levels.jumpHeld,
     buffered: levels.buffered,

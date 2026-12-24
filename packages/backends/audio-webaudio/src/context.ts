@@ -1,5 +1,7 @@
 /** What sounds need of an AudioContext. What a host lacks is left out, and `supports` tells. */
 export interface EffectsContext {
+  readonly sampleRate?: number;
+  createPanner?(): PannerNode;
   readonly currentTime: number;
   readonly state: string;
   readonly destination: AudioNode;

@@ -19,6 +19,7 @@ export type {
   SoundLevel,
   SoundLevels,
   VoiceId,
+  VoiceAcoustics,
   VoiceParams,
   VoiceStart,
 } from "./device";
@@ -38,13 +39,16 @@ export { audioPlugin, type AudioPluginOptions } from "./plugin";
 export {
   spatialize,
   spatializeMany,
+  type Elevation,
+  type Location,
   type ListenMode,
   type Listener,
   type ListenerPose2D,
   type ListenerPose3D,
   type Spatialized,
 } from "./spatial";
-export type { SoundConfig, SoundRise } from "./sounds";
+export type { AcousticProfile, ElevationCue } from "./acoustics";
+export type { SoundConfig, SoundLayer, SoundRise } from "./sounds";
 export type { ListenerTarget } from "./listeners";
 export type { Measurement, ObstructionOptions } from "./obstruction";
 export type { SourceEvidence } from "./sources";

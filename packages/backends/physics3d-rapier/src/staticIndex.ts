@@ -58,7 +58,13 @@ export class StaticIndex {
         createCollider(native, row, catalog);
       }
       native.indexFixed();
-      this.queries = new Queries(native, "static", undefined, scratchCapacity);
+      this.queries = new Queries(
+        native,
+        { rows: this.surfaces },
+        "static",
+        undefined,
+        scratchCapacity,
+      );
     } catch (error) {
       native.free();
       throw error;

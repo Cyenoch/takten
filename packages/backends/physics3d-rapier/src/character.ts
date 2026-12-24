@@ -1,9 +1,9 @@
 import type { RawKinematicCharacterController } from "@dimforge/rapier3d-deterministic/rapier_wasm3d";
-import { NULL_ENTITY, type EntityId, type ReadonlyCursor } from "@takten/ecs";
+import { NULL_ENTITY, type EntityId } from "@takten/ecs";
 import { affine3D, detCos, detHypot, type Quaternion, type Vec3 } from "@takten/math";
 import {
   Physics3DValidationError,
-  type CharacterController3D,
+  type MotorProfile3D,
   type CharacterMotion3D,
   type QueryFilter3D,
 } from "@takten/physics3d";
@@ -16,7 +16,7 @@ export interface CharacterInput {
   readonly entity: EntityId;
   /** The single solid capsule, which may be a child. */
   readonly collider: EntityId;
-  readonly settings: ReadonlyCursor<typeof CharacterController3D.schema>;
+  readonly settings: MotorProfile3D["settings"];
   readonly dt: number;
   readonly velocity: Vec3;
   readonly displacement: Vec3;
@@ -49,6 +49,7 @@ export class CharacterPlan {
   heightDelta = 0;
   readonly motion = {
     grounded: false,
+    groundSurface: 0,
     support: NULL_ENTITY,
     supportBody: NULL_ENTITY,
     supportPoint: { ...stationary },
@@ -488,6 +489,7 @@ export function finishCharacter(
   const hit = groundBelow(queries, input, 0, lift, 0, groundTolerance + lift);
   const { supportPoint, supportNormal } = motion;
   motion.halfHeight = queries.character.scratchShape.halfHeight;
+  motion.groundSurface = hit?.surface ?? 0;
   if (!hit) {
     motion.grounded = false;
     motion.support = motion.supportBody = NULL_ENTITY;

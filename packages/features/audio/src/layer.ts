@@ -50,7 +50,7 @@ export function provideAudio<BA extends AppBuilder<any, any>, E, R>(
           device,
           assets,
           layout,
-          new SoundTable(assets, sounds, groups),
+          new SoundTable(assets, sounds, groups, layout.names.length),
           levels,
           maxVoices,
           yield* CurrentApp,

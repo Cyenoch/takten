@@ -12,6 +12,7 @@ import type {
   QueryShape3D,
 } from "@takten/physics3d";
 
+import type { Tables } from "./definitions";
 import type { Native } from "./native";
 import {
   analyticRayNormal,
@@ -66,6 +67,7 @@ export class Queries implements PhysicsQueries3D {
 
   constructor(
     private readonly native: Native,
+    private readonly definitions: Pick<Tables["colliders"], "rows">,
     readonly source: QueryScratch["source"] = "committed",
     private readonly work: QueryWorkCounters = createQueryWorkCounters(),
     scratchCapacity = DEFAULT_QUERY_SCRATCH_CAPACITY,
@@ -357,6 +359,7 @@ export class Queries implements PhysicsQueries3D {
     out.collider = bestCollider;
     out.body = bestBody;
     out.sensor = bestSensor;
+    out.surface = this.definitions.rows.get(bestCollider)!.data.surface;
     out.distance = bestDistance;
     out.initialOverlap = bestInitialOverlap;
     if (bestInitialOverlap) {
@@ -758,6 +761,7 @@ export class Queries implements PhysicsQueries3D {
     out.collider = bestCollider;
     out.body = bestBody;
     out.sensor = bestSensor;
+    out.surface = this.definitions.rows.get(bestCollider)!.data.surface;
     out.distance = bestDistance;
     out.initialOverlap = bestInitialOverlap;
     if (bestInitialOverlap) {
@@ -823,7 +827,14 @@ export class Queries implements PhysicsQueries3D {
       work.narrowTests++;
       if (colliders.coContainsPoint(handle, start)) {
         work.jsAllocs++;
-        hits.push({ collider, body, sensor: sensorFlag === 1, distance: 0, initialOverlap: true });
+        hits.push({
+          collider,
+          body,
+          sensor: sensorFlag === 1,
+          surface: this.definitions.rows.get(collider)!.data.surface,
+          distance: 0,
+          initialOverlap: true,
+        });
         continue;
       }
       const cast = colliders.coCastRayAndGetNormal(handle, start, velocity, distance, true);
@@ -838,6 +849,7 @@ export class Queries implements PhysicsQueries3D {
           collider,
           body,
           sensor: sensorFlag === 1,
+          surface: this.definitions.rows.get(collider)!.data.surface,
           distance: travel,
           initialOverlap: false,
           normal: vector(this.scratch.buffer),
@@ -957,7 +969,14 @@ export class Queries implements PhysicsQueries3D {
         colliders.coIntersectsShape(handle, geometry, this.scratch.rayOrigin, rotation)
       ) {
         work.jsAllocs++;
-        hits.push({ collider, body, sensor: sensorFlag === 1, distance: 0, initialOverlap: true });
+        hits.push({
+          collider,
+          body,
+          sensor: sensorFlag === 1,
+          surface: this.definitions.rows.get(collider)!.data.surface,
+          distance: 0,
+          initialOverlap: true,
+        });
         continue;
       }
       const cast = colliders.coCastShape(
@@ -989,6 +1008,7 @@ export class Queries implements PhysicsQueries3D {
         collider,
         body,
         sensor: sensorFlag === 1,
+        surface: this.definitions.rows.get(collider)!.data.surface,
         distance: travel,
         initialOverlap: false,
         point,

@@ -10,7 +10,7 @@ import { Deferred, Effect, Exit, Fiber, Scope } from "effect";
 import { TestClock } from "effect/testing";
 
 import { Effects, webAudio, type LoadBytes } from "./index";
-import { FakeContext } from "./testing";
+import { FakeContext, fakeNode } from "./testing";
 
 const BUS_PARENTS = [0, 0, 0] as BusId[];
 
@@ -756,3 +756,97 @@ describe("Effects", () => {
     );
   });
 });
+
+test("binaural voices ramp reusable filters and feed a wet-only return on their own bus", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { assets, start, ctx, device, tap, dispose } = yield* setup();
+      const filter = () =>
+        Object.assign(fakeNode(), {
+          type: "",
+          frequency: fakeNode().gain,
+          Q: fakeNode().gain,
+        });
+      const filters: ReturnType<typeof filter>[] = [];
+      const panner = Object.assign(fakeNode(), {
+        panningModel: "",
+        rolloffFactor: 1,
+        positionX: fakeNode().gain,
+        positionY: fakeNode().gain,
+        positionZ: fakeNode().gain,
+      });
+      Object.assign(ctx, {
+        sampleRate: 48000,
+        createBiquadFilter() {
+          const node = filter();
+          filters.push(node);
+          return node;
+        },
+        createPanner: () => panner,
+        createDelay: () => ({ ...fakeNode(), delayTime: fakeNode().gain }),
+      });
+      tap();
+      const params = {
+        ...start(false),
+        delay: 0.012,
+        lowpassHz: 3200,
+        highpassHz: 180,
+        reverbSend: 0.45,
+        relative: { x: 2, y: 1, z: -3 },
+      };
+      yield* assets.whenLoaded();
+      ctx.currentTime = 2;
+      expect(device.supports("hrtf")).toBeTrue();
+      expect(device.supports("voiceFilter")).toBeTrue();
+      expect(device.supports("voiceSend")).toBeTrue();
+      device.startVoice(voice(1), params);
+      expect(ctx.sources[0]?.startAt).toBeCloseTo(2.012);
+      expect(panner.panningModel).toBe("HRTF");
+      expect(panner.rolloffFactor).toBe(0);
+      expect(panner.positionZ.value).toBe(-3);
+      const low = filters.find((f) => f.frequency.value === 3200)!;
+      const high = filters.find((f) => f.frequency.value === 180)!;
+      expect(low.type).toBe("lowpass");
+      expect(high.type).toBe("highpass");
+      expect(panner.targets.has(low)).toBeTrue();
+      expect(low.targets.has(high)).toBeTrue();
+      const send = ctx.gains.find((node) => node.gain.value === 0.45)!;
+      expect(high.targets.has(send)).toBeTrue();
+      const bus = ctx.gains[4]!;
+      expect(high.targets.has(bus)).toBeTrue();
+      const wetInput = ctx.gains.find((node) => send.targets.has(node))!;
+      const wetOutput = ctx.gains.find((node) => node !== high && node.targets.has(bus))!;
+      expect(wetInput.targets.has(wetOutput)).toBeFalse();
+      expect(wetInput.targets.size).toBeGreaterThan(1);
+      for (const node of [panner, low, high, send, wetInput, wetOutput])
+        expect(node.connected).toBeTrue();
+      const count = filters.length;
+      ctx.currentTime = 3;
+      device.setVoice(
+        voice(1),
+        {
+          ...params,
+          lowpassHz: 1600,
+          highpassHz: 90,
+          reverbSend: 0.7,
+          relative: { x: -1, y: 0, z: 2 },
+        },
+        0.1,
+      );
+      expect(low.frequency.moves.at(-1)).toEqual({ value: 1600, at: 3.1 });
+      expect(high.frequency.moves.at(-1)).toEqual({ value: 90, at: 3.1 });
+      expect(send.gain.moves.at(-1)).toEqual({ value: 0.7, at: 3.1 });
+      expect(panner.positionX.moves.at(-1)).toEqual({ value: -1, at: 3.1 });
+      expect(filters.length).toBe(count);
+      ctx.sources[0]!.onended!();
+      for (const node of [panner, low, high, send]) expect(node.connected).toBeFalse();
+      device.startVoice(voice(2), params);
+      expect(filters.length).toBe(count);
+      expect(low.frequency.value).toBe(3200);
+      device.stopVoice(voice(2), 0.5);
+      expect(ctx.sources[1]!.stopAt).toBeLessThan(3.012);
+      yield* dispose();
+      for (const node of [panner, low, high, send, wetInput, wetOutput])
+        expect(node.connected).toBeFalse();
+    }),
+  ));

@@ -94,6 +94,7 @@ export interface MotorState3D {
   readonly velocity: Readonly<Vec3>;
   readonly phase: "placement" | "supported" | "rising" | "falling";
   readonly grounded: boolean;
+  readonly groundSurface: number;
   readonly source: "motor" | "velocity";
   readonly jumpHeld: boolean;
   readonly buffered: number;
@@ -115,7 +116,7 @@ export interface MotorState3D {
 
 /** Settings used at a completed physics boundary, independent of pending edits. */
 export interface MotorProfile3D {
-  readonly settings: ReadonlyCursor<typeof CharacterController3D.schema>;
+  readonly settings: Omit<ReadonlyCursor<typeof CharacterController3D.schema>, "groundSurface">;
   readonly dt: number;
   readonly acceleration: number;
   readonly braking: number;

@@ -152,6 +152,7 @@ export function clearHit(out: HitBuffer3D) {
   out.collider = NULL_ENTITY;
   out.body = NULL_ENTITY;
   out.sensor = false;
+  out.surface = 0;
   out.distance = 0;
   out.initialOverlap = false;
   out.point.x = 0;

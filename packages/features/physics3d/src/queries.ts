@@ -29,6 +29,7 @@ export interface OverlapHit3D {
 }
 
 export interface CastHit3D extends OverlapHit3D {
+  readonly surface: number;
   /** Travel in metres along the normalized direction. */
   readonly distance: number;
   readonly initialOverlap: boolean;
@@ -47,6 +48,7 @@ export interface HitBuffer3D {
   collider: EntityId;
   body: EntityId;
   sensor: boolean;
+  surface: number;
   distance: number;
   initialOverlap: boolean;
   point: Vec3;
@@ -72,6 +74,7 @@ export function createHitBuffer3D(): HitBuffer3D {
     collider: NULL_ENTITY,
     body: NULL_ENTITY,
     sensor: false,
+    surface: 0,
     distance: 0,
     initialOverlap: false,
     point: { x: 0, y: 0, z: 0 },
@@ -151,6 +154,7 @@ export interface CharacterMotion3D {
   readonly achieved: Vec3;
   readonly normals: readonly Vec3[];
   readonly grounded: boolean;
+  readonly groundSurface: number;
   /** Supporting collider and body, or NULL_ENTITY in the air. */
   readonly support: EntityId;
   readonly supportBody: EntityId;

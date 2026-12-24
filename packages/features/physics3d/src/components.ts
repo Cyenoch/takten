@@ -71,6 +71,8 @@ export const Collider3D = defineComponent("Collider3D", {
   restitution: f32(),
   /** Report intersections without a physical response. */
   sensor: bool(),
+  /** Project-defined surface tag. Zero denotes an untagged shape. */
+  surface: u16(),
   /** Collision layers occupied by this shape. */
   membership: u16(1),
   /** Layers to interact with. Both shapes must admit the other. */
@@ -143,6 +145,8 @@ export const CharacterController3D = defineComponent(
     stepWidth: f32(0.2),
     /** Snap distance to the ground in metres. Zero disables snapping. */
     snap: f32(),
+    /** Current supporting collider surface, zero while airborne. */
+    groundSurface: u16(0, { authoring: { role: "state" } }),
   },
   { storage: "sparse", slotOrder: true, capacity: 64 },
 );

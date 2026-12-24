@@ -31,7 +31,16 @@ export function soundTrim(level: SoundLevel | undefined, seconds: number): Sound
   return { start: Math.min(delay, seconds - duration), duration };
 }
 
-export interface VoiceParams {
+export interface VoiceAcoustics {
+  readonly lowpassHz?: number;
+  readonly highpassHz?: number;
+  /** Wet gain, 0 to 1. */
+  readonly reverbSend?: number;
+  /** Opt into binaural panning using listener-space metres (-Z ahead). */
+  readonly relative?: Readonly<import("@takten/math").Vec3>;
+}
+
+export interface VoiceParams extends VoiceAcoustics {
   /** Linear gain. */
   readonly volume: number;
   /** Playback rate; 2 is one octave up. */
@@ -41,6 +50,8 @@ export interface VoiceParams {
 }
 
 export interface VoiceStart extends VoiceParams {
+  /** Seconds until onset on devices with voiceDelay. */
+  readonly delay?: number;
   /** Asset handle of kind "sound". */
   readonly sound: number;
   readonly path: string;

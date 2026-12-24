@@ -19,7 +19,7 @@ import { compare, measuredPair } from "./contacts";
 import { motion } from "./step";
 
 const header = 8;
-const magic = 0x33504403;
+const magic = 0x33504404;
 const pairWords = 12;
 const characterWords = 32; // eight vectors, ids, height, flags and normal count
 const profileWords = 27; // seven f64 motor fields, six control words and seven f32 settings
@@ -444,6 +444,7 @@ export function prepare(
         id,
         motion({
           grounded,
+          groundSurface: grounded ? colliders.get(support)!.data.surface : 0,
           support,
           supportBody,
           pending,

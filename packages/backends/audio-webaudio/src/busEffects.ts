@@ -102,7 +102,11 @@ const DAMPING = 5000;
  * A feedback delay network: eight delay lines that feed each other, each turned down so that all fall by 60 dB in the
  * given time. Made of plain nodes because WeChat has no convolver, and so that it sounds the same everywhere.
  */
-function createReverb(ctx: EffectsContext, effect: EffectOf<"reverb">): EffectNode {
+export function createReverb(
+  ctx: EffectsContext,
+  effect: EffectOf<"reverb">,
+  wetOnly = false,
+): EffectNode {
   const input = ctx.createGain();
   const output = ctx.createGain();
   const level = ctx.createGain();
@@ -135,7 +139,7 @@ function createReverb(ctx: EffectsContext, effect: EffectOf<"reverb">): EffectNo
   });
   const wet = new Ramp(level.gain, levelOf(effect));
   merger?.connect(level);
-  input.connect(output);
+  if (!wetOnly) input.connect(output);
   level.connect(output);
   return {
     input,

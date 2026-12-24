@@ -19,7 +19,13 @@ export class Ramp {
     param.value = value;
   }
 
-  /** `at` may lie ahead; a move that is under way goes on until then. */
+  reset(value: number) {
+    this.param.cancelScheduledValues(0);
+    this.param.value = this.from = this.to = value;
+    this.startAt = this.endAt = 0;
+  }
+
+  /** A future move preserves any glide already in progress. */
   moveTo(value: number, at: number, seconds: number): void {
     const current = this.valueAt(at);
     const { param } = this;

@@ -1,3 +1,4 @@
+import type { Zone } from "./acoustics";
 import type { App } from "@takten/core";
 import { Read, type EntityId, type World } from "@takten/ecs";
 import { GlobalTransform2D } from "@takten/transform";
@@ -64,6 +65,8 @@ export class Listeners {
   private cache: Partial<Record<Dimension, LocatedListeners | null>> = {};
   private readonly game;
   private readonly presentation;
+  private readonly readZones;
+  private regions?: Zone[];
   private alpha = 1;
   private epoch = -1;
   private restored = -1;
@@ -76,6 +79,8 @@ export class Listeners {
       "2d": planar(world, of),
       "3d": spatial?.listeners(world, of),
     });
+    this.readZones = spatial && [spatial.zones(app.world)];
+    if (spatial && app.hasPresentation) this.readZones!.push(spatial.zones(app.presentation));
     this.game = readers(app.world, "game");
     this.presentation = app.hasPresentation ? readers(app.presentation, "presentation") : undefined;
   }
@@ -83,6 +88,7 @@ export class Listeners {
   reset() {
     this.poses = {};
     this.cache = {};
+    this.regions = undefined;
     this.epoch = this.app.timelineEpoch;
     this.restored = this.app.world.restoreCount;
     if (this.app.hasPresentation) this.presentationRestore = this.app.presentation.restoreCount;
@@ -91,6 +97,17 @@ export class Listeners {
   sample(alpha: number) {
     this.alpha = alpha;
     this.cache = {};
+    this.regions = undefined;
+  }
+
+  zones() {
+    this.sync();
+    if (!this.regions) {
+      const zones: Zone[] = [];
+      for (const read of this.readZones ?? []) read(this.alpha, zones);
+      this.regions = zones.sort((a, b) => a.priority - b.priority || b.entity - a.entity);
+    }
+    return this.regions;
   }
 
   private sync() {
