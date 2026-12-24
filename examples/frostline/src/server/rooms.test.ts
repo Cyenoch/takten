@@ -6,14 +6,16 @@ import { joinWorld, MemoryNetwork } from "@takten/net";
 import { headlessPlatform } from "@takten/platform/headless";
 import { enterScene, provideScenes } from "@takten/scene/runtime";
 import { createInMemoryRoomTransport } from "@takten/server/testing";
-import { Member } from "../royale/match";
+import { Life, Match, Member } from "../royale/match";
+import { Inventory } from "../royale/items";
+import { addTransform3D, Transform3D } from "@takten/transform";
 import { command } from "../prediction";
 import { Navigation3D } from "@takten/navigation/spatial";
 import { CharacterMotor3D, Physics3D } from "@takten/physics3d";
 import { createRoomManager } from "@takten/server";
 import { Effect, Redacted } from "effect";
 import { TestClock } from "effect/testing";
-import { relay, relayEntity, Soldier } from "../state";
+import { relay, relayEntity, Soldier, Frag } from "../state";
 import { relayProjection } from "./projection";
 
 async function offline(seed: number, steps: number) {
@@ -70,7 +72,7 @@ test("interleaved relay rooms follow their own offline traces across the other r
         expect(room.app.stepIndex).toBe(0);
         expect(room.host.entity(1)).toBe(relayEntity(room.app.world, "player"));
         expect(room.host.entity(32)).toBeDefined();
-        expect(room.host.entity(33)).toBeUndefined();
+        expect(room.host.entity(33)).toBe(room.app.world.query(Match).first());
         expect(room.platform.sockets).toHaveLength(0);
       }
       yield* manager.startRoom("a", "a");
@@ -98,7 +100,7 @@ test("interleaved relay rooms follow their own offline traces across the other r
   );
 }, 30000);
 
-test("ready relay seats use their placed soldiers and one motor writer until grace ends", async () => {
+test("ready relay seats use their placed soldiers and one motor writer across bot takeover", async () => {
   const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
   await game.close();
   const { relayRooms } = await import("./rooms");
@@ -110,7 +112,6 @@ test("ready relay seats use their placed soldiers and one motor writer until gra
       const manager = yield* createRoomManager({
         ...options,
         transportFactory: () => transport,
-        gracePeriodMs: 100,
       });
       const room = yield* manager.createRoom({
         ownerId: "host",
@@ -129,16 +130,23 @@ test("ready relay seats use their placed soldiers and one motor writer until gra
         provideScenes(local, Object.values(documents), { names, resolveAsset: () => 0 });
         enterScene(local, relay);
         local.step();
+        const wire = transport.prepareClient(admitted.auth).client;
+        const packets: Uint8Array[] = [];
+        const send = wire.send.bind(wire);
+        wire.send = (peer, bytes, reliable) => {
+          if (bytes[0] === 5) packets.push(bytes.slice());
+          send(peer, bytes, reliable);
+        };
         const session = joinWorld(local, {
-          transport: transport.prepareClient(admitted.auth).client,
+          transport: wire,
           clock: room.platform.clock,
           roomId,
         });
         const view = network.bindClient(session);
-        return { local, session, view };
+        return { local, session, view, wire, packets };
       });
       const one = yield* join("one");
-      const two = yield* join("two");
+      let two = yield* join("two");
       const pump = () => {
         transport.network.advance(0);
         host.pumpPrediction();
@@ -160,32 +168,92 @@ test("ready relay seats use their placed soldiers and one motor writer until gra
       expect(app.world.get(second, Member)).toMatchObject({
         seat: 2,
         slot: 1,
+        generation: 1,
         controller: "human",
       });
       expect(app.world.get(host.entity(3)!, Member).controller).toBe("bot");
       expect(two.view.checkpoint()?.actorId).toBe(2);
       expect(two.view.firstTick).toBeUndefined();
       pump();
+      const cues: string[] = [];
+      two.view.onCue((cue) => cues.push(cue));
       const origin = two.view.firstTick!;
       expect(origin).toBeGreaterThan(app.stepIndex);
       expect(two.view.submit(move, app.stepIndex)).toMatchObject({ controlGen: 1, inputSeq: 1 });
       pump();
+      const ack = two.view.checkpoint()!.ackInputSeq;
+      expect(two.view.checkpoint()!.state.armor).not.toBe(17);
+      app.world.setField(second, Soldier, "armor", 17);
       while (app.stepIndex < origin - 1) {
         yield* TestClock.adjust("17 millis");
         expect(app.world.getField(second, Soldier, "rifle")).toBe(ammo);
       }
+      pump();
+      expect(two.view.checkpoint()).toMatchObject({ ackInputSeq: ack, state: { armor: 17 } });
+      expect(cues).toEqual(["fire"]);
+      expect(two.view.state()!.armor).toBe(17);
       yield* TestClock.adjust("17 millis");
       expect(app.stepIndex).toBe(origin);
       expect(app.world.getField(second, Soldier, "rifle")).toBe(ammo - 1);
       expect(app.world.get(second, CharacterMotor3D)).toMatchObject({ desiredX: 4.65, owner: 4 });
+      const stale = two.packets.at(-1)!;
+      const w = app.world;
+      const first = host.entity(1)!;
+      w.query(Soldier).each((id, actor) => {
+        if (id !== second && id !== first) actor.health = 0;
+      });
+      const squad = w.getField(second, Member, "squad");
+      expect(
+        (yield* Effect.result(manager.issueJoinTicket({ roomId, playerId: "late" })))._tag,
+      ).toBe("Failure");
       two.session.close();
+      one.session.close();
       pump();
       yield* TestClock.adjust("17 millis");
-      expect(app.world.get(second, Member)).toMatchObject({ controller: "human", generation: 0 });
+      expect(app.world.get(second, Member)).toMatchObject({
+        controller: "bot",
+        seat: 2,
+        generation: 2,
+      });
       expect(app.world.getField(second, Soldier, "trigger")).toBe("ready");
-      yield* TestClock.adjust("100 millis");
-      expect(app.world.get(second, Member)).toMatchObject({ controller: "bot", seat: 0 });
-      expect(host.players.map((player) => player.player)).toEqual([0, 1]);
+      yield* TestClock.adjust(29950);
+      expect(app.stepIndex).toBeGreaterThan(1790);
+      const shell = w.spawn();
+      addTransform3D(w, shell, { x: 3, y: 4, z: 3 });
+      w.add(shell, Frag, { owner: second, fuse: 45, vx: 4 });
+      const deadline = app.stepIndex + 600;
+      w.set(second, Life, { phase: "downed", bleedOutAt: deadline, downedHealth: 73 });
+      w.set(second, Inventory, { revision: 9, backpack: "pack-4" });
+      yield* TestClock.adjust(32);
+      two = yield* join("two");
+      pump();
+      pump();
+      pump();
+      expect(two.view.checkpoint()).toMatchObject({
+        actorId: 2,
+        controlGen: 2,
+        state: { kitRevision: 9, backpack: "pack-4", lifePhase: "downed", bleedOutAt: deadline },
+      });
+      expect(w.getField(second, Member, "controller")).toBe("bot");
+      two.wire.send(0, stale, true);
+      pump();
+      yield* TestClock.adjust(1);
+      expect(
+        (yield* Effect.result(manager.issueJoinTicket({ roomId, playerId: "one" })))._tag,
+      ).toBe("Failure");
+      const remaining = w.getField(second, Soldier, "rifle");
+      yield* TestClock.adjust(50);
+      expect(w.get(second, Member)).toMatchObject({
+        controller: "human",
+        seat: 2,
+        generation: 3,
+        squad,
+      });
+      expect(w.getField(first, Member, "controller")).toBe("bot");
+      expect(w.get(second, Life)).toMatchObject({ bleedOutAt: deadline, downedHealth: 73 });
+      expect(w.getField(second, Soldier, "rifle")).toBe(remaining);
+      expect(w.getField(shell, Frag, "owner")).toBe(second);
+      expect(w.getField(shell, Transform3D, "x")).toBeGreaterThan(3);
       yield* manager.closeRoom(roomId);
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );

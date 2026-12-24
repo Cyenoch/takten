@@ -22,6 +22,8 @@ import {
 import { rapier3dIdentity } from "@takten/physics3d-rapier/identity";
 import { Physics3D, type StaticMotor3D } from "@takten/physics3d";
 import { entrants, guns, slots, packs, weapons, Soldier } from "./state";
+import { Inventory, Weapon, Shield } from "./royale/items";
+import { Life, layoutRevision } from "./royale/match";
 import { releaseTick } from "./grenades";
 
 const buttons = [
@@ -86,6 +88,21 @@ export const checkpoint = fixedLayout(
     ["slot", u8(), { max: entrants - 1 }],
     ["activeThrowSeq", u32()],
     ["flags", u8(2), { flags: ["grounded", "alive", "released", "requireNeutral"] }],
+    ["squad", u8()],
+    ["life", Life.schema.life],
+    ["lifePhase", Life.schema.phase],
+    ["bleedOutAt", Life.schema.bleedOutAt],
+    ["downedHealth", Life.schema.downedHealth],
+    ["kitRevision", Inventory.schema.revision],
+    ["backpack", Inventory.schema.backpack],
+    ["helmet", Inventory.schema.helmet],
+    ["active", Inventory.schema.active],
+    ["items", Inventory.schema.items],
+    ["quantities", Inventory.schema.quantities],
+    ["guns", fixedArray(Weapon.schema.gun, 2)],
+    ["loaded", fixedArray(Weapon.schema.loaded, 2)],
+    ["protection", fixedArray(Shield.schema.item, 2)],
+    ["charges", fixedArray(Shield.schema.charge, 2)],
   ],
   {
     version: "alive-iff-positive-health-v1",
@@ -115,12 +132,13 @@ const linear = {
 export const Pose = defineComponent("PublicPose", { ...motion, yaw: f64() });
 export const Action = defineComponent("PublicAction", {
   slot: u8(),
+  squad: u8(),
   weapon: u8(1),
   flags: u8(),
   phase: u8(),
   startTick: u32(),
 });
-const Round = defineComponent("PublicRound", {
+export const PublicRound = defineComponent("PublicRound", {
   stage: u8(),
   ring: u8(),
   alive: u8(),
@@ -143,6 +161,7 @@ const pose = replicate(Pose, {
 const action = replicate(Action, {
   fields: [
     ["slot", u8(), { max: entrants - 1 }],
+    ["squad", u8()],
     ["weapon", u8(), equipment],
     [
       "flags",
@@ -156,7 +175,7 @@ const action = replicate(Action, {
 export const components = [
   pose,
   action,
-  replicate(Round, {
+  replicate(PublicRound, {
     fields: [
       ["stage", u8()],
       ["ring", u8(), { codes: ["waiting", "closing", "final"] }],
@@ -353,8 +372,8 @@ function advance(
 }
 export function spatialWorld(surface: string) {
   return definePredictedWorld<Command, Self, Cue>({
-    version: "relay-2",
-    simulation: [surface, rapier3dIdentity.sha256],
+    version: "royale-3",
+    simulation: [layoutRevision, surface, rapier3dIdentity.sha256],
     stepRate: 60,
     snapshotRate: 30,
     command,

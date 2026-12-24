@@ -67,12 +67,21 @@ After 1.2, split by package owner. Coordinate the server and net declarations be
 
 After 1.3, parallelize offline composition and host wiring. Integrate 2.1–2.3 when the respective paths are ready.
 
-- [ ] 3.1 [6.3 Astra high/xhigh] Separate portable simulation, offline, prepared server and predicted client entry points. Move round state off the player. Verify slot swaps, loss of the first actor, two isolated rooms and a local match with networking disabled.
-- [ ] 3.2 [6.3 Astra high/xhigh] Bind the shared 60/30 Hz declaration, 33 host slots, private checkpoint, visible fields and outcomes. Measure maximum input, snapshot and baseline sizes, reject a changed fingerprint and test same-ACK correction without duplicate feedback.
-- [ ] 3.3 [6.3 Astra medium] Implement invitations, party readiness, mode and No-Fill constraints, a visible 15-second queue and cancellation. Check incompatible builds, changed parties, late assignment and zero ready players.
-- [ ] 3.4 [6.3 Astra high/xhigh] Freeze the roster and assign bot controllers. Verify partial and full rosters, odd voluntary singles, premade pairs, No-Fill isolation, no post-lock newcomers and an offline bot partner.
-- [ ] 3.5 [6.3 Astra medium] Implement committed bot takeover and authorized return. Race recovery before and at the 30-second boundary and verify old controls, current kit, downed deadlines and projectiles.
-- [ ] 3.6 [4 Neon] Document local, online and paired development entry paths. Exercise the shared development launcher with two independent identities, an interrupted load, restart and successful re-entry.
+- [x] 3.1 [6.3 Astra high/xhigh] Separate portable simulation, offline, prepared server and predicted client entry points. Move round state off the player. Verify slot swaps, loss of the first actor, two isolated rooms and a local match with networking disabled.
+- [x] 3.2 [6.3 Astra high/xhigh] Bind the shared 60/30 Hz declaration, 33 host slots, private checkpoint, visible fields and outcomes. Measure maximum input, snapshot and baseline sizes, reject a changed fingerprint and test same-ACK correction without duplicate feedback.
+- [x] 3.3 [6.3 Astra medium] Implement invitations, party readiness, mode and No-Fill constraints, a visible 15-second queue and cancellation. Check incompatible builds, changed parties, late assignment and zero ready players.
+- [x] 3.4 [6.3 Astra high/xhigh] Freeze the roster and assign bot controllers. Verify partial and full rosters, odd voluntary singles, premade pairs, No-Fill isolation, no post-lock newcomers and an offline bot partner.
+- [x] 3.5 [6.3 Astra medium] Implement committed bot takeover and authorized return. Race recovery before and at the 30-second boundary and verify old controls, current kit, downed deadlines and projectiles.
+- [x] 3.6 [4 Neon] Document local, online and paired development entry paths. Exercise the shared development launcher with two independent identities, an interrupted load, restart and successful re-entry.
+
+### Verification for 3.1–3.6
+
+- `offline.test.ts` ran all three entries without sockets, checked the Duos bot partner and destroyed the first actor while the round advanced. `server/rooms.test.ts` matched two interleaved prepared rooms to independent offline traces, including disposal.
+- `prediction.test.ts` measured 140 B for six commands, 172 B for private state, 223 B per empty snapshot, 1,197 B for the round and 24 new poses with actions, and 1,470 B for the complete 31-opponent baseline in one part. A changed fingerprint failed admission. A same-ACK armor correction replayed a pending shot with one cue.
+- `server/lobby.test.ts` exercised a private invitation, party consent and invalidation, cancellation followed by a late claim, incompatible builds, an empty 15-second window, swapped seats, full Duos, odd willing singles and No-Fill isolation. The prepared room rejected a newcomer after lock.
+- Two disconnected seats raced the 30-second cutoff. At 29,999 ms the returning owner received the same squad, backpack revision, downed HP and bleed-out deadline. An earlier generation's fire packet spent no ammo and an airborne grenade kept moving. At 30,000 ms the other owner could no longer claim a seat.
+- `paired.test.ts` used `startDevServer` and the paired Web launcher. It interrupted loading, restarted with a fresh generation, verified separate authenticated seats in one playing room and reconnected B to the same seat. The [play instructions](../../../examples/frostline/README.md#play-from-the-repository-root) cover all three paths.
+- Measurements cover the current Relay scene and its live command set. The 512 m terrain, carrier presentation, final catalog interactions and full-room performance qualification remain with the owning integration sections.
 
 ## 4. Valley, cover and loot
 

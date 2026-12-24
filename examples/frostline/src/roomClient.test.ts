@@ -1,3 +1,6 @@
+import { Platform } from "@takten/platform";
+import { UiApi, type InspectedNode } from "@takten/ui";
+import { createInMemoryRoomTransport, webHandlerToHttpSend } from "@takten/server/testing";
 import { expect, test } from "bun:test";
 import { createTestGame } from "@takten/build/testing";
 import { Assets } from "@takten/assets";
@@ -5,8 +8,8 @@ import { Primitive3D, Surface3D } from "@takten/graphics3d";
 import { CameraRig3D } from "@takten/camera";
 import { Render } from "@takten/render";
 import { sampleTransform3D } from "@takten/transform";
-import { createRoomManager } from "@takten/server";
-import { Effect, Redacted } from "effect";
+import { createBundledServer, createRoomManager } from "@takten/server";
+import { Clock, Effect, Redacted } from "effect";
 import { TestClock } from "effect/testing";
 
 for (const rtt of [20, 50, 100, 120])
@@ -190,3 +193,126 @@ for (const rtt of [20, 50, 100, 120])
     },
     30000,
   );
+
+test("a disconnected queued client sees the cancellation and can ready and queue again", async () => {
+  const { configure } = await import("./main");
+  const { admission } = await import("./server/admission");
+  const { relayRooms } = await import("./server/rooms");
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const queue = admission(true, yield* Clock.Clock);
+      const transport = createInMemoryRoomTransport();
+      const options = yield* relayRooms(
+        Redacted.make(crypto.randomUUID()),
+        undefined,
+        queue.ready,
+        queue.parties,
+      );
+      const rooms = yield* createRoomManager({ ...options, transportFactory: () => transport });
+      const room = yield* rooms.createRoom({
+        ownerId: "server",
+        roomId: "relay",
+        start: "ready",
+        minimumPlayers: 2,
+        allocation: queue.allocation,
+      });
+      const { apiLayer, start } = queue.bind(rooms, room, () => server.wsUrl(room.roomId));
+      const server = yield* createBundledServer({ rooms, apiLayer });
+      yield* Effect.forkScoped(start);
+      const httpSend = webHandlerToHttpSend(server.webHandler);
+      yield* Effect.promise(async () => {
+        const game = await createTestGame(import.meta.dir, {
+          record: false,
+          configure: (options, start) =>
+            Effect.gen(function* () {
+              const platform = yield* Platform;
+              return yield* configure(options, start, { options: "paired" }).pipe(
+                Effect.provideService(
+                  Platform,
+                  Object.assign(Object.create(platform) as typeof platform, {
+                    httpSend: (request: Parameters<typeof httpSend>[0]) =>
+                      httpSend({ ...request, url: server.url + request.url }),
+                  }),
+                ),
+              );
+            }),
+        });
+        try {
+          const { app, platform } = game;
+          const ui = app.get(UiApi);
+          function find(node: InspectedNode, label: string): InspectedNode | undefined {
+            if (node.label === label || node.text === label) return node;
+            for (const child of node.children) {
+              const found = find(child, label);
+              if (found) return found;
+            }
+            return undefined;
+          }
+          const waitFor = async (label: string) => {
+            await expect
+              .poll(
+                () => {
+                  game.frame();
+                  return !!find(ui.inspect(), label);
+                },
+                { timeout: 3000 },
+              )
+              .toBe(true);
+            return find(ui.inspect(), label)!;
+          };
+          await expect.poll(() => platform.sockets.length).toBe(1);
+          const socket = platform.sockets[0]!;
+          const prior = queue.parties()[0]!;
+          const admitted = rooms.acceptWsUpgrade(
+            room.roomId,
+            socket.protocols[0]!.slice("ticket.".length),
+          );
+          if (!admitted.ok) throw admitted.error;
+          const { client } = transport.prepareClient(admitted.auth);
+          client.onEvent((event) => {
+            if (event.type === "message") socket.send(event.bytes);
+            if (event.type === "disconnect") socket.close();
+          });
+          socket.accept("takten.v1");
+          function pump() {
+            game.frame();
+            for (const bytes of socket.received.splice(0)) {
+              if (typeof bytes === "string") throw new Error("Expected binary frame");
+              client.send(0, bytes, true);
+            }
+            transport.network.advance(0);
+            room.host.pumpPrediction();
+            transport.network.advance(0);
+          }
+          pump();
+          pump();
+          expect(room.host.players.map((p) => p.player)).toEqual([0, 1]);
+          client.disconnect(0, "interrupted load");
+          pump();
+          pump();
+          await waitFor("Party disconnected");
+          for (const label of ["Ready", "Queue"]) {
+            const { rect } = await waitFor(label);
+            const { scale } = ui.viewport();
+            for (const type of ["pointerdown", "pointerup"] as const) {
+              platform.input.emit({
+                type,
+                pointerType: "touch",
+                id: 10,
+                x: (rect.x + rect.width / 2) * scale,
+                y: (rect.y + rect.height / 2) * scale,
+                buttons: type === "pointerdown" ? 1 : 0,
+              });
+              game.frame();
+            }
+            if (label === "Ready") await waitFor("Unready");
+          }
+          await expect.poll(() => platform.sockets.length).toBe(2);
+          expect(queue.parties()[0]!.requestId).not.toBe(prior.requestId);
+        } finally {
+          await game.close();
+        }
+      });
+    }).pipe(Effect.scoped),
+  );
+}, 15000);

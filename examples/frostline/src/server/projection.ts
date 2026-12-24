@@ -4,7 +4,7 @@ import { Navigation3D } from "@takten/navigation/spatial";
 import { Physics3D } from "@takten/physics3d";
 import { currentSceneContext } from "@takten/scene/runtime";
 import { Transform3D } from "@takten/transform";
-import { Round, Soldier, relayEntity } from "../state";
+import { Round, Soldier } from "../state";
 
 /** A common gameplay trace for offline and replicated Worlds with different Arena layouts. */
 export function relayProjection(app: App) {
@@ -23,7 +23,7 @@ export function relayProjection(app: App) {
       soldier.armor,
     ];
   });
-  const round = world.get(relayEntity(world, "player"), Round);
+  const round = world.get(world.query(Round).first(), Round);
   const hit = physics.ray({ x: 0, y: 1, z: 0 }, { x: 0, y: 0, z: -1 }, 10, { layers: 1 })[0];
   return {
     scene: scene?.file,

@@ -16,7 +16,6 @@ import { affine3D } from "@takten/math";
 import { Collider3D, Physics3D, RigidBody3D } from "@takten/physics3d";
 import { effectLimits, Render } from "@takten/render";
 import { addTransform3D, Transform3D } from "@takten/transform";
-import { Effect } from "effect";
 
 import { Soldier } from "../state";
 import { Action, Aim, Motion } from "./control";
@@ -26,13 +25,6 @@ async function deploy() {
   const game = await createTestGame(import.meta.dir, {
     seed: 42,
     record: false,
-    configure: (options, start) =>
-      Effect.gen(function* () {
-        const { configure } = yield* Effect.promise(() => import("../main"));
-        const builder = yield* configure(options, start);
-        const { royaleLayout } = yield* Effect.promise(() => import("./layout"));
-        return builder.component(...royaleLayout.components).event(...royaleLayout.events);
-      }),
   });
   const { world, presentation } = game.app;
   game.app.get(Render).setQuality("low");
@@ -43,14 +35,18 @@ async function deploy() {
   });
   expect(actors).toHaveLength(32);
   for (const [slot, id] of actors.entries()) {
-    const squad = world.spawn();
-    world.add(squad, Squad, { id: slot });
-    world.add(id, Member, { actor: slot + 1, slot, squad });
-    world.add(id, Life);
-    world.add(id, Motion, { phase: "descending", yaw: -Math.PI / 2 });
-    world.add(id, Action);
-    world.add(id, Aim, { endZ: -200 });
-    world.add(id, Inventory);
+    if (!world.has(id, Member)) {
+      const squad = world.spawn();
+      world.add(squad, Squad, { id: slot });
+      world.add(id, Member, { actor: slot + 1, slot, squad });
+    }
+    if (!world.has(id, Life)) world.add(id, Life);
+    if (world.has(id, Motion)) world.set(id, Motion, { phase: "descending", yaw: -Math.PI / 2 });
+    else world.add(id, Motion, { phase: "descending", yaw: -Math.PI / 2 });
+    if (!world.has(id, Action)) world.add(id, Action);
+    if (world.has(id, Aim)) world.set(id, Aim, { endZ: -200 });
+    else world.add(id, Aim, { endZ: -200 });
+    if (!world.has(id, Inventory)) world.add(id, Inventory);
   }
   game.platform.input.emit({ type: "keydown", code: "Enter" });
   game.frame(2);
@@ -340,6 +336,7 @@ test("slide surface, rescue eligibility and contact normal drive the live batche
       kind: "recovering",
       target: box,
       targetLife: 4,
+      generation: world.getField(hero, Member, "generation"),
       start: world.tick,
       completeAt: world.tick + 360,
     });

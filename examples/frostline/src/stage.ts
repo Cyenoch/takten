@@ -206,7 +206,7 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
   );
 
   function draw(frame: FrameInfo) {
-    app.world.read(player, Round, (round) =>
+    app.world.read(app.world.query(Round).first(), Round, (round) =>
       app.world.read(player, Soldier, (hero) => {
         // Skip 3D scene & shadow rendering while the opaque landing splash covers the screen.
         if (round.phase === "menu") {

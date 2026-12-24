@@ -37,7 +37,7 @@ export function hud(app: App, platform: PlatformApi, portrait: number) {
         reduced: poll(() => platform.getDisplay?.().reducedMotion ?? false),
         toggleLanguage: () => zh.update((v) => !v),
       };
-      const match = pollStore(() => app.world.get(player, Round));
+      const match = pollStore(() => app.world.get(app.world.query(Round).first(), Round));
       const hero = pollStore(() => app.world.get(player, Soldier));
       const menu = combatMenus(app, match, hero, prompts, mode);
       function resume() {

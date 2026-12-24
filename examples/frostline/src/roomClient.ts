@@ -25,6 +25,7 @@ import { canonicalYaw } from "./control";
 import { aimPull, aimStick, controls, firePull, stopPull } from "./input";
 import { mix } from "./mix";
 import { models } from "./models";
+import { onlineLobby } from "./royale/onlineLobby";
 import { world } from "./online";
 import { outpost } from "./outpost";
 import { command, events, Pose, type Command, type Self } from "./prediction";
@@ -141,13 +142,9 @@ function enter(
   app: App,
   context: SceneContext,
   platform: PlatformApi,
-  options: WorldJoinOptions,
-  ready?: (view: RelayClient) => void,
+  session: ReturnType<typeof joinWorld>,
+  client: RelayClient,
 ) {
-  const session = joinWorld(app, options);
-  const client = world.bindClient(session);
-  context.onCleanup(() => session.close());
-  ready?.(client);
   session.onMessage(events[0], ({ action, result, objectId }, _, id) => {
     if (action !== 1 && action !== 2) return;
     client.resolveCue(
@@ -469,19 +466,31 @@ function enter(
 
 export function roomClient(
   platform: PlatformApi,
-  options: WorldJoinOptions,
+  options: WorldJoinOptions | "online" | "paired",
   ready?: (view: RelayClient) => void,
 ): Plugin {
   return {
     name: "relay.client",
     build(b) {
       const active = new WeakMap<App, ReturnType<typeof enter>>();
+      const lobbies = new WeakMap<App, () => void>();
       b.startup((app) =>
         onSceneEnter(app, ({ file, context }) => {
           if (file !== relay) return;
-          active.set(app, enter(app, context, platform, options, ready));
+          const play = (session: ReturnType<typeof joinWorld>, client: RelayClient) => {
+            active.set(app, enter(app, context, platform, session, client));
+            ready?.(client);
+          };
+          if (typeof options === "string")
+            lobbies.set(app, onlineLobby(app, context, platform, options === "paired", play));
+          else {
+            const session = joinWorld(app, options);
+            context.onCleanup(() => session.close());
+            play(session, world.bindClient(session));
+          }
           context.onCleanup(() => {
             active.delete(app);
+            lobbies.delete(app);
           });
         }),
       );
@@ -490,7 +499,10 @@ export function roomClient(
       });
       b.presentationFrame(
         "relay.prediction",
-        (app) => (frame) => active.get(app)?.draw(frame.steps, frame.realDt),
+        (app) => (frame) => {
+          lobbies.get(app)?.();
+          active.get(app)?.draw(frame.steps, frame.realDt);
+        },
         // After routed input.poll and before the camera reads the presentation basis.
         FRAME_ORDER.views - 1.5,
       );

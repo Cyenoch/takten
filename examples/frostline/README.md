@@ -4,7 +4,13 @@ Survive a shrinking snowfield against 31 bots. Fresh tracks fade over 12 seconds
 
 The startup package `valley` includes the offline HUD alongside its artwork. The `models` package includes the effect assets. Both are loaded before the relay scene opens.
 
-Run `bun packages/tools/cli/src/main.ts dev examples/frostline --no-server` from the repository root. Web play uses a centered 16:9 frame in landscape.
+## Play from the repository root
+
+- **Local** — Run `bun packages/tools/cli/src/main.ts dev examples/frostline --no-server`. Open the printed URL and choose Deploy for Solo. Append `?duos` for a bot partner or `?duos&no-fill` to enter Duos alone. Local play opens no room socket.
+- **Online** — Run `bun packages/tools/cli/src/main.ts dev examples/frostline` and append `?online` to the printed Web URL. Each tab receives its own guest identity. Choose Solo or Duos. In Duos, select No-Fill to play alone or enter the other player's displayed ID and select Invite. The recipient accepts with Join. Both players select Ready, then the leader selects Queue. Cancel releases the whole party before launch.
+- **Paired development** — Run `bun packages/tools/cli/src/main.ts dev examples/frostline --room-peers 2`. Open the complete printed link once. A and B automatically queue as independent guests. Both must finish loading. Switch focus to move each operator, then use Reconnect B to exercise recovery. Restart the launcher and open its new link to discard an interrupted run.
+
+Web play uses a centered 16:9 frame in landscape.
 
 | Action                                   | Keyboard and mouse                  |
 | ---------------------------------------- | ----------------------------------- |
@@ -24,7 +30,7 @@ Run `bun test examples/frostline/src` for gameplay checks. [The effects scenario
 
 ## Royale content contract
 
-The [shared layout](src/royale/layout.ts) registers a separate match entity, roster, actor and item data for the upcoming rules. Relay already reads the [districts](tables/sites.csv) through `app.get(Tables)` and `@project/tables`. Relay uses the original `x` and `z` columns. The [512 m valley](scenes/valley.scene) uses `valleyX` and `valleyZ`. Its 0–20 m terraces, roads, approaches and chart contours share the [valley profile](src/royale/valley.ts). Each district expands the station footprint by 2.5 on XZ while preserving the 3.2 m storeys. The named ground-floor, upper-floor and roof branches group the physical parts and their visuals.
+The [shared layout](src/royale/layout.ts) registers a separate match entity, roster, actor and item data for the match. Relay already reads the [districts](tables/sites.csv) through `app.get(Tables)` and `@project/tables`. Relay uses the original `x` and `z` columns. The [512 m valley](scenes/valley.scene) uses `valleyX` and `valleyZ`. Its 0–20 m terraces, roads, approaches and chart contours share the [valley profile](src/royale/valley.ts). Each district expands the station footprint by 2.5 on XZ while preserving the 3.2 m storeys. The named ground-floor, upper-floor and roof branches group the physical parts and their visuals.
 
 Run `bun examples/frostline/scripts/valley.ts` from the repository root after editing the station, profile, routes or site coordinates. This compiles the scene and its Navigation3D surface into the valley subpackage. The [field plugin](src/royale/field.ts) stocks the anchors at scene entry, reads bot ownership from the roster and responds to the active ring's waiting phases. The [valley tests](src/royale/valley.test.ts) launch this layout directly and compare its shipped navigation digest with a new bake.
 
@@ -49,14 +55,16 @@ Build from the repository root with `bun run takten build examples/frostline --t
 
 For local play, `takten dev` supplies a loopback proxy, ephemeral credentials and guest access. The [multiplayer module](src/multiplayer.ts) is available through `multiplayer()` from the game entry. In a player Scope, yield `login({ provider: "guest" })` and `join(directory, requestId)`. A join completes after baseline installation and the scheduled start. Yield `recover` on connection loss and `result()` after closure. Close the Scope on leave.
 
+For paired development (`--room-peers 2`), the development host supplies `TICKET_SECRET` and receives the loopback URL over IPC. The server prepares one waiting room with 32 authored slots; the first compatible party opens a 15-second window and starts early at 32 ready players. At the deadline the manager freezes complete ready parties and assigns each vacancy to a bot.
+
 For standalone hosting, replace the sample HTTPS and WSS domains in [takten.json](takten.json) and rebuild. Set `REGION=cn`, `API_ORIGIN` and `ROOM_ORIGIN` to match the build. Supply the allowed HTTPS `CLIENT_ORIGIN`, listener `HOST` and `PORT`, a writable `DATABASE_URL`, an `ACCESS_KEY_ID` and two distinct high-entropy keys of at least 32 bytes in `TICKET_SECRET` and `ACCESS_TOKEN_SECRET`. Enable guests explicitly with `ALLOW_GUEST=true` or configure a provider with both `WECHAT_APP_ID` and `WECHAT_APP_SECRET` or both `DOUYIN_APP_ID` and `DOUYIN_APP_SECRET`. HTTPS and WSS registration, host Origin behavior and binary negotiation of `takten.v1` still need verification on each mini-game host.
 
 The server prepares one room with 32 authored slots. Two authenticated, ready players start the simulation. Seat grace lasts 30 seconds and the idle limit is 60 seconds. Allow 240 seconds for shutdown, including up to 210 seconds of play and 5 seconds of settlement. The server records each player's survival status at the committed terminal step, or an interrupted outcome on early shutdown. Restart with the same database and signing configuration to read committed results.
 
 ## Predicted spatial profile
 
-[The online declaration](src/online.ts) binds the relay collision input and solver identity to [the shared layout](src/prediction.ts). The room manager and `openRoom(seed, options)` use the same host simulation and control binding, mapping seats 1–32 to soldier slots 0–31 with bots filling vacancies and grace-period neutrality. After admission, pass `configureRoom(options)` from [the game entry](src/main.ts) as the game configuration with the authenticated join transport. The default configuration runs the offline match.
+[The shared declaration](src/online.ts) runs 60 simulation steps and 30 snapshots per second. The dedicated host occupies seat zero. Player seats 1–32 map to slots 0–31. [The scene entry](src/royale/composition.ts) gives the match its own entity. [The prepared host](src/server/rooms.ts) and `configureOffline(mode)` use that layout. `configureRoom(options)` accepts an already authenticated transport for an embedded predicted client.
 
-Local seat zero drives the actor selected by the host. Profile `relay-2` carries the actor slot in private byte 106, after three input buffers, to select the matching static motor. The camera, weapon, listener and feedback use the same corrected display root. The host owns damage, pellet outcomes and projectile identity. [Room tests](src/roomClient.test.ts) exercise ticket admission, two display rates, delayed throws and trigger rearming through a foreground transition.
+The host publishes the round and visible poses. The private checkpoint carries the local slot, motor, life, squad, kit and action state. On disconnect a bot takes over at the next committed step. Return before 30 seconds to reclaim the same actor after a new baseline and control generation. At expiry the bot keeps control.
 
-[Independent packet fixtures](src/prediction.test.ts) check the 55-byte input and the 189-byte reply in both directions. A command costs 12 bytes and a private checkpoint costs 112. At 60 sends per second a three-record input batch costs 5,340 application bytes per second. A snapshot starts at 163 bytes and an ordinary pose change adds 26. Run `bun packages/tools/cli/src/main.ts check examples/frostline --json` to compare all three client targets with the host.
+[Packet fixtures](src/prediction.test.ts) measure the `royale-3` profile. One command costs 12 bytes and a six-command batch costs 140 bytes. A 172-byte checkpoint brings the snapshot header and private state to 223 bytes. With all 31 other actors visible and a round record, the full baseline occupies one 1,470-byte part. A 1,197-byte ordinary packet carries the round and 24 newly visible actors. The delivery scheduler defers the remaining seven.

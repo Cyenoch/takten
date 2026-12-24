@@ -66,7 +66,7 @@ test("two thumbs can walk, aim while moving, push through the fire ring and pull
     expect(z()).toBeLessThan(start);
     touch("pointermove", 2, 542, 294);
     game.frame(10);
-    expect(app.world.getField(player, Round, "heading")).toBe(0);
+    expect(app.world.getField(app.world.query(Round).first(), Round, "heading")).toBe(0);
     expect(hero().weapon).toBe("rifle");
     const remaining = hero().rifle;
     expect(remaining).toBeLessThan(29);
@@ -166,7 +166,7 @@ test("touch UI deploys, respects mini-game capsule clearance, opens overlays wit
     // 2. Deploy by tapping DEPLOY on touch screen.
     tapNode("DEPLOY");
     const player = () => relayEntity(app.world, "player");
-    expect(app.world.getField(player(), Round, "phase")).toBe("active");
+    expect(app.world.getField(app.world.query(Round).first(), Round, "phase")).toBe("active");
 
     // 2b. In-game top-right Backpack & Pause buttons stay clear below the mini-game occluded capsule,
     // while top-left Tactical map stays at its normal top edge.
@@ -258,13 +258,13 @@ test("touch UI deploys, respects mini-game capsule clearance, opens overlays wit
     game.frame(4);
     tapNode("RESTART");
     game.frame(4);
-    expect(app.world.getField(player(), Round, "phase")).toBe("active");
-    expect(app.world.getField(player(), Round, "elapsed")).toBeLessThan(15);
+    expect(app.world.getField(app.world.query(Round).first(), Round, "phase")).toBe("active");
+    expect(app.world.getField(app.world.query(Round).first(), Round, "elapsed")).toBeLessThan(15);
 
     tapNode("Pause");
     tapNode("TITLE");
     game.frame(4);
-    expect(app.world.getField(player(), Round, "phase")).toBe("menu");
+    expect(app.world.getField(app.world.query(Round).first(), Round, "phase")).toBe("menu");
   } finally {
     visualPrefs.cameraShake = initialShake;
     cameraShake.set(initialShake);

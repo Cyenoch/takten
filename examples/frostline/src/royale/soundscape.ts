@@ -187,7 +187,7 @@ export function soundscape(app: App, context: SceneContext, view: Models, player
     if (app.executionPhase === "paused_idle" || app.executionPhase === "scrub_resim") return;
     const pose = sampleTransform3D(world, listener, alpha);
     const ear = { x: pose.m03, y: pose.m13, z: pose.m23 };
-    world.read(player, Round, (round) =>
+    world.read(world.query(Round).first(), Round, (round) =>
       world.read(player, CharacterMotor3D, (motor) => {
         const floor = floorAt(world, motor.support);
         const active = round.phase === "active";

@@ -27,7 +27,7 @@ import { rangerLayer, studioLayer } from "./layers";
 import { releaseTick } from "./grenades";
 import { scarf } from "./scarf";
 import type { CanSee } from "./sight";
-import { entrants, Soldier, duration, packs, type Match } from "./state";
+import { relayEntity, entrants, Soldier, duration, packs, type Match } from "./state";
 
 const stance = {
   walking: 0,
@@ -167,7 +167,7 @@ export function operators(app: App, view: Models, portrait: number) {
             : carbine;
       guns.set(gun.id, { ...base, model: assets.byPath("model3d", gun.model), muzzle: gun.id });
     }
-  const relayActors = royale ? undefined : app.world.query(Read(CharacterMotor3D), Read(Soldier));
+  const relayActors = app.world.query(Read(CharacterMotor3D), Read(Soldier));
   const members = royale
     ? app.world.query(
         Read(CharacterMotor3D),
@@ -235,10 +235,12 @@ export function operators(app: App, view: Models, portrait: number) {
       legYaw: 0,
     };
   }
-  const skins = Array.from({ length: entrants }, (_, i) => outfit(i === 0));
-  const closeup = portraitCamera(view, skins[0]!.body, portrait);
-  const flutter = scarf(view, skins[0]!.body);
+  const localSlot = app.world.getField(relayEntity(app.world, "player"), Soldier, "slot");
+  const skins = Array.from({ length: entrants }, (_, i) => outfit(i === localSlot));
+  const closeup = portraitCamera(view, skins[localSlot]!.body, portrait);
+  const flutter = scarf(view, skins[localSlot]!.body);
   const visible = new Map<EntityId, ReturnType<typeof outfit>>();
+  const presented = new Set<EntityId>();
   const motion = { time: 0, angle: 0, forward: 0, lateral: 0 };
   const wallOrigin = { x: 0, y: 1.31, z: 0 };
   const wallDir = { x: 0, y: 0, z: 0 };
@@ -254,7 +256,7 @@ export function operators(app: App, view: Models, portrait: number) {
       world.setField(part, Model3D, "visible", false);
     world.setField(skin.halo, Primitive3D, "visible", false);
     world.setField(skin.shadow, Primitive3D, "visible", false);
-    if (skin === skins[0]) flutter.show(false);
+    if (skin === skins[localSlot]) flutter.show(false);
     visible.delete(id);
   }
   function draw(round: Match, canSee: CanSee, { alpha, dt }: FrameInfo, inspecting: boolean) {
@@ -264,14 +266,30 @@ export function operators(app: App, view: Models, portrait: number) {
       if (
         !sim.isActive(id) ||
         !sim.has(id, CharacterMotor3D) ||
-        (royale ? !sim.has(id, Member) || !sim.has(id, Inventory) : !sim.has(id, Soldier))
+        (!sim.has(id, Soldier) && (!royale || !sim.has(id, Member) || !sim.has(id, Inventory)))
       )
         hide(id);
     }
-    relayActors?.each((id, motor, actor) => present(id, motor, actor.slot, { actor }));
-    members?.each((id, motor, member, travel, life, action, kit, aim) =>
-      present(id, motor, member.slot, { travel, life: life.phase, action, kit, aim }),
-    );
+    presented.clear();
+    members?.each((id, motor, member, travel, life, action, kit, aim) => {
+      const hasSoldier = sim.has(id, Soldier);
+      const royaleDriven =
+        !hasSoldier ||
+        travel.phase !== "walking" ||
+        travel.since > 0 ||
+        aim.endX !== 0 ||
+        aim.endZ !== 0 ||
+        action.kind !== "idle" ||
+        kit.guns.get(0) !== 0 ||
+        kit.guns.get(1) !== 0 ||
+        life.phase !== "alive";
+      if (!royaleDriven) return;
+      presented.add(id);
+      present(id, motor, member.slot, { travel, life: life.phase, action, kit, aim });
+    });
+    relayActors.each((id, motor, actor) => {
+      if (!presented.has(id)) present(id, motor, actor.slot, { actor });
+    });
     function present(
       id: EntityId,
       motor: ReadonlyCursor<typeof CharacterMotor3D.schema>,
@@ -293,7 +311,7 @@ export function operators(app: App, view: Models, portrait: number) {
       const action = member?.action;
       const aim = member?.aim;
       const kit = member?.kit;
-      const hero = slot === 0;
+      const hero = slot === localSlot;
       const pose = sampleTransform3D(sim, id, alpha);
       const phase =
         life === "downed" ? "crawling" : (travel?.phase ?? (actor?.dash ? "sliding" : "walking"));
@@ -513,7 +531,7 @@ export function operators(app: App, view: Models, portrait: number) {
     return modelSocketOf(animation, skin.body, point === "muzzle" ? skin.actions.muzzle : point);
   }
   function trail(dt: number) {
-    const knot = modelPoseOf(animation, skins[0]!.body)?.sockets.get("knot");
+    const knot = modelPoseOf(animation, skins[localSlot]!.body)?.sockets.get("knot");
     if (knot) flutter.animate(knot, motion.time, dt, motion.angle, motion.forward, motion.lateral);
   }
   return { draw, recoil, socket, trail, visible: (id: EntityId) => visible.has(id) };

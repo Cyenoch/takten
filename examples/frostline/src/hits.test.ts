@@ -125,7 +125,7 @@ test("later pellets can hit the next living target after the first pellet elimin
     game.step();
     expect(shots[0]).toMatchObject({ victim: near, damage: 1, lethal: true });
     expect(shots.slice(1).map((shot) => shot.victim)).toEqual(Array(7).fill(far));
-    expect(world.get(player, Round).damage).toBe(127);
+    expect(world.get(world.query(Round).first(), Round).damage).toBe(127);
     expect(world.get(player, Soldier).scatter).toBe(5);
   } finally {
     await game.close();
@@ -184,9 +184,9 @@ test("a recorded shot replays from its moving target prefix with the live muzzle
       hitReason: "requested",
     });
     expect(world.get(player, Soldier).rifle).toBe(29);
-    expect(world.get(player, Round).damage).toBe(24);
-    expect(world.get(player, Round).hitAt).toBe(0);
-    expect(world.get(player, Round).hitSlot).toBe(0);
+    expect(world.get(world.query(Round).first(), Round).damage).toBe(24);
+    expect(world.get(world.query(Round).first(), Round).hitAt).toBe(0);
+    expect(world.get(world.query(Round).first(), Round).hitSlot).toBe(0);
     expect(world.get(bot, Soldier).armor).toBe(26);
     const hash = world.stateHash();
     const recording = recordingFromBytes(game.recording());

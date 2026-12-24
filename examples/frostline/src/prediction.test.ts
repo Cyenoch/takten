@@ -12,7 +12,17 @@ import {
   readSnapshot,
   snapshotBytes,
 } from "@takten/net/testing";
-import { transition, command, checkpoint, components, Pose, spatialWorld, yaw } from "./prediction";
+import {
+  transition,
+  command,
+  checkpoint,
+  components,
+  Pose,
+  Action,
+  PublicRound,
+  spatialWorld,
+  yaw,
+} from "./prediction";
 
 function hex(s: string) {
   return new Uint8Array(Buffer.from(s.replaceAll(/\s/g, ""), "hex"));
@@ -27,18 +37,20 @@ const snapshot = hex(
     "00".repeat(8) +
     "01" +
     "00".repeat(8) +
-    "03 01 0c000000 00 0100 0100 00 8fff 0000 6400 0000 0000 0000 0000 0000",
+    "03 00 01000000" +
+    "00".repeat(55) +
+    "01 0c000000 00 0100 0100 00 8fff 0000 6400 0000 0000 0000 0000 0000",
 );
 
 test("reference command, canonical overlap sizes and application traffic", () => {
   const { profile } = spatialWorld("relay");
   expect(profile).toMatchObject({
     commandBytes: 12,
-    selfBytes: 112,
-    componentBytes: [14, 8, 24, 16, 8],
+    selfBytes: 172,
+    componentBytes: [14, 9, 24, 16, 8],
     eventBytes: [28, 36, 35, 27, 27, 27, 31, 31, 29, 24, 25],
     maxInputBytes: 140,
-    snapshotBytes: 163,
+    snapshotBytes: 223,
   });
   const h = {
     step: 10,
@@ -87,7 +99,7 @@ test("reference command, canonical overlap sizes and application traffic", () =>
   expect(diagonal.x * diagonal.x + diagonal.z * diagonal.z).toBeCloseTo(36, 8);
 });
 
-test("a real component delta reproduces the 189-byte reference, including the signed coordinate and duration", () => {
+test("a real component delta reproduces the 249-byte reference, including the signed coordinate and duration", () => {
   const def = spatialWorld("relay");
   const app = buildTestApp(
     createApp({ stepRate: 60, rollback: false, deterministic: false }).use(def.plugin),
@@ -137,7 +149,7 @@ test("a real component delta reproduces the 189-byte reference, including the si
     "delta",
     records.map((r) => r.bytes),
   );
-  expect(encoded.length).toBe(189);
+  expect(encoded.length).toBe(249);
   expect(encoded).toEqual(snapshot);
   const r = new ByteReader(snapshot);
   expect(r.u8()).toBe(6);
@@ -149,7 +161,7 @@ test("a real component delta reproduces the 189-byte reference, including the si
   if (first.gone) throw new Error("missing pose");
   expect(first.slots[0]!.values.x).toBe(-1.13);
   expect(first.slots[1]).toBeUndefined();
-  expect(() => checkpoint.encode({ ...state, health: 0 }, new Uint8Array(112))).toThrow("flags");
+  expect(() => checkpoint.encode({ ...state, health: 0 }, new Uint8Array(172))).toThrow("flags");
   expect(() =>
     command.encode({ ...command.substitute(), throwRange: 13 }, new Uint8Array(12)),
   ).toThrow("throwRange");
@@ -193,4 +205,52 @@ test("aim just west of north wraps through zero in a private checkpoint", () => 
   const bytes = new Uint8Array(checkpoint.byteLength);
   checkpoint.encode(state, bytes);
   expect(state.yaw).toBe(0);
+});
+
+test("the dense circle fits one baseline and defers replaceable poses at the ordinary send limit", () => {
+  const def = spatialWorld("relay");
+  const app = buildTestApp(
+    createApp({ stepRate: 60, rollback: false, deterministic: false }).use(def.plugin),
+  );
+  const replicas = new Replicas(app.world, components);
+  for (let slot = 0; slot < 32; slot++) {
+    const id = app.world.spawn();
+    app.world.add(id, Pose, { x: slot / 5 });
+    app.world.add(id, Action, { slot });
+    replicas.add(slot + 1, id, 0, slot);
+  }
+  const round = app.world.spawn();
+  app.world.add(round, PublicRound, { alive: 32 });
+  replicas.add(33, round, 0, 32);
+  replicas.scan(0, 0);
+  const records = replicas.project(
+    new Delivery(),
+    1,
+    1,
+    (id) => (id === round ? "urgent" : "near"),
+    true,
+    0,
+  );
+  expect(records).toHaveLength(32);
+  const h = { step: 1, sentAt: 10, echo: 0, echoAge: 0, rate: 30, packet: 1, newest: 0, before: 0 };
+  const self = {
+    tick: 1,
+    controlGen: 1,
+    actorId: 1,
+    ackInputSeq: 0,
+    skippedMask: 0,
+    queuedTicks: 0,
+    eventWatermark: 0,
+    correction: "normal" as const,
+    state: checkpoint.substitute(),
+  };
+  const bytes = records.map((record) => record.bytes);
+  const baseline = snapshotBytes(h, checkpoint, self, "only", bytes);
+  expect(baseline.length).toBe(1470);
+  expect(baseline.length).toBeLessThanOrEqual(4096);
+  const delta = (n: number) =>
+    snapshotBytes(h, checkpoint, self, "delta", bytes.slice(0, n)).length;
+  expect(delta(25)).toBe(1197);
+  expect(delta(26)).toBeGreaterThan(1232);
+  expect(delta(32)).toBeLessThanOrEqual(2048);
 });

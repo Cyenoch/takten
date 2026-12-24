@@ -103,7 +103,7 @@ for (const visible of [true, false]) {
       addTransform3D(world, frag, { x: 0, y: 0.12, z: 22 });
       world.add(frag, Frag, { fuse: 1 });
       game.step();
-      const round = world.get(player, Round);
+      const round = world.get(world.query(Round).first(), Round);
       game.step();
       game.app.frame(0);
       const feedback = (node: UiNode): number[] =>
@@ -138,13 +138,12 @@ test("live grenades finish cleanly after round end instead of freezing mid-air",
   const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
   try {
     const { world } = game.app;
-    const player = relayEntity(world, "player");
     game.platform.input.emit({ type: "keydown", code: "Enter" });
     game.step(4);
     const frag = world.spawn();
     addTransform3D(world, frag, { x: 0, y: 1.5, z: 10 });
     world.add(frag, Frag, { vx: 4, vy: 2, vz: 0, fuse: 5 });
-    world.setField(player, Round, "phase", "victory");
+    world.setField(world.query(Round).first(), Round, "phase", "victory");
     const startX = world.getField(frag, Transform3D, "x");
     game.step(2);
     expect(world.getField(frag, Transform3D, "x")).toBeGreaterThan(startX);
@@ -235,15 +234,13 @@ test("bots have weapon variety, evade nearby live grenades, and restart/title ac
     game.step(2);
     platform.input.emit({ type: "keyup", code: uiKey("restart") });
     game.step(2);
-    const restartedPlayer = relayEntity(world, "player");
-    expect(world.getField(restartedPlayer, Round, "phase")).toBe("active");
+    expect(world.getField(world.query(Round).first(), Round, "phase")).toBe("active");
 
     platform.input.emit({ type: "keydown", code: uiKey("title") });
     game.step(2);
     platform.input.emit({ type: "keyup", code: uiKey("title") });
     game.step(2);
-    const titlePlayer = relayEntity(world, "player");
-    expect(world.getField(titlePlayer, Round, "phase")).toBe("menu");
+    expect(world.getField(world.query(Round).first(), Round, "phase")).toBe("menu");
   } finally {
     await game.close();
   }

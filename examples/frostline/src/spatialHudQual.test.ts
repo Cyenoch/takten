@@ -211,8 +211,9 @@ test("Frostline spatial HUD enforces rounded minimap clipping, offscreen safe bo
     const player = relayEntity(app.world, "player");
     // Place storm at stage 4 (nextRadius = 9m, route 1 = [69, -38]) and place player ~34m away
     // so the safe zone is offscreen and inside the orthographic camera's near..far depth across all 360° turns.
+    const match = app.world.query(Round).first();
     app.world.set(player, Transform3D, { x: 35, z: -38 });
-    app.world.set(player, Round, {
+    app.world.set(match, Round, {
       ring: "closing",
       stage: 4,
       route: 1,
@@ -329,10 +330,11 @@ test("Frostline simulation hashes are bit-identical with HUD enabled versus HUD 
         }
       }
       const player = relayEntity(app.world, "player");
+      const match = app.world.query(Round).first();
       return {
         hashes,
         soldier: { ...app.world.get(player, Soldier) },
-        round: { ...app.world.get(player, Round) },
+        round: { ...app.world.get(match, Round) },
       };
     } finally {
       await game.close();

@@ -3,11 +3,11 @@ import { migrations } from "@project/migrations.gen";
 import { roomManifest } from "@project/rooms";
 import { Closed, Unavailable } from "@takten/api-client/rooms";
 import { buildApp } from "@takten/core";
-import type { EntityId } from "@takten/ecs";
 import { configureLogging } from "@takten/log";
 import { hostWorld, type WorldHostOptions } from "@takten/net";
 import { enterScene, provideScenes } from "@takten/scene/runtime";
 import {
+  createBundledServer,
   createRoomManager,
   matchDirectoryLayer,
   regionalConfig,
@@ -22,13 +22,14 @@ import {
 } from "@takten/server/auth";
 import { composeMigrations, DbPoolHealth, runMigrations } from "@takten/server/db";
 import { bunSqlClientLayer } from "@takten/server/db/bun";
-import { Config, ConfigProvider, Effect, Redacted } from "effect";
+import { Clock, Config, ConfigProvider, Effect, Redacted } from "effect";
 import { SqlClient } from "effect/sql";
 import { host, remotePlayers, world as network } from "../online";
 import { relay, Soldier } from "../state";
 import { bindPlayers } from "./players";
 import { relayProjection } from "./projection";
 import { headlessPlatform } from "@takten/platform/headless";
+import { admission } from "./admission";
 import { relayRooms, warmRelay } from "./rooms";
 
 /** Headless projection for an authenticated room transport. The room owner drives the fixed steps. */
@@ -41,9 +42,7 @@ export const openRoom = Effect.fn("Frostline.openRoom")(function* (
   const session = hostWorld(app, { ...options, maxPlayers: remotePlayers + 1, maxSpectators: 0 });
   provideScenes(app, Object.values(documents), { names, resolveAsset: () => 0 });
   enterScene(app, relay);
-  const slots = new Map<number, EntityId>();
-  app.world.query(Soldier).each((id, actor) => slots.set(actor.slot, id));
-  bindPlayers(app, session, slots);
+  bindPlayers(app, session);
   return { app, session, fingerprint: network.fingerprint };
 });
 
@@ -62,6 +61,35 @@ const verify = Effect.gen(function* () {
   yield* rooms.drain();
   process.stdout.write(JSON.stringify(projection) + "\n");
 });
+
+const pairedProgram = Effect.gen(function* () {
+  const ticketSecret = yield* Config.Redacted("TICKET_SECRET");
+  const queue = admission(process.env.TAKTEN_ROOM_PEERS === "2", yield* Clock.Clock);
+  const options = yield* relayRooms(ticketSecret, undefined, queue.ready, queue.parties);
+  const rooms = yield* createRoomManager({ ...options, idleTimeoutMs: Infinity });
+  const room = yield* rooms.createRoom({
+    roomId: "relay",
+    ownerId: "server",
+    start: "ready",
+    minimumPlayers: queue.minimumPlayers,
+    allocation: queue.allocation,
+  });
+  let wsUrl: () => string;
+  const { apiLayer, start } = queue.bind(rooms, room, () => wsUrl());
+  const server = yield* createBundledServer({
+    pairedDevelopment: true,
+    apiLayer,
+    rooms,
+    hostname: yield* Config.String("HOST").pipe(Config.withDefault("127.0.0.1")),
+    port: yield* Config.Int("PORT").pipe(Config.withDefault(0)),
+    installSignalHandlers: true,
+  });
+  wsUrl = () => server.wsUrl(room.roomId);
+  process.send?.({ type: "takten:server-ready", url: server.url });
+  yield* Effect.raceFirst(start, room.closed);
+  yield* room.closed;
+});
+
 const program = Effect.gen(function* () {
   const config = yield* regionalConfig(roomManifest);
   const database = Config.Redacted("DATABASE_URL");
@@ -177,8 +205,13 @@ const program = Effect.gen(function* () {
 
 if (import.meta.main) {
   configureLogging({ level: "info" });
+  const entry = process.argv.includes("--verify")
+    ? verify
+    : process.env.TAKTEN_ROOM_PEERS
+      ? pairedProgram
+      : program;
   await Effect.runPromise(
-    Effect.scoped(process.argv.includes("--verify") ? verify : program).pipe(
+    Effect.scoped(entry).pipe(
       Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ preserveEmptyStrings: true }))),
     ),
   );

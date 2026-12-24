@@ -4,6 +4,7 @@ import { NULL_ENTITY, Read, type EntityId } from "@takten/ecs";
 import { detAtan2, detCos, detHypot, detSin, type Vec3 } from "@takten/math";
 import { Navigation3D, NavAgent3D, setDestination3D } from "@takten/navigation/spatial";
 import { Transform3D } from "@takten/transform";
+import { Member } from "./royale/match";
 import { blastRadius } from "./grenades";
 import { Frag, isGun, packs, Soldier, Tactics, type Fighter, type Gun, type Match } from "./state";
 
@@ -90,6 +91,9 @@ export function squad(app: App, controlled?: (id: EntityId) => boolean) {
       const target =
         eyes.visible &&
         world.isActive(eyes.target) &&
+        world.has(eyes.target, Soldier) &&
+        (!world.getField(id, Member, "squad") ||
+          world.getField(id, Member, "squad") !== world.getField(eyes.target, Member, "squad")) &&
         world.getField(eyes.target, Soldier, "health") > 0
           ? eyes.target
           : NULL_ENTITY;

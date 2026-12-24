@@ -184,7 +184,12 @@ test("a live slide follows the supporting floor and the storm resumes with one s
     const mixer = app.get(AudioMixer);
     platform.input.emit({ type: "keydown", code: "Enter" });
     game.frame(16);
-    world.set(player, Round, { ring: "final", centerX: 0, centerZ: 0, radius: 18 });
+    world.set(world.query(Round).first(), Round, {
+      ring: "final",
+      centerX: 0,
+      centerZ: 0,
+      radius: 18,
+    });
     platform.input.emit({ type: "keydown", code: "ShiftLeft" });
     game.frame(6);
     expect(world.getField(player, CharacterMotor3D, "support")).toBe(support);
@@ -208,7 +213,7 @@ test("a live slide follows the supporting floor and the storm resumes with one s
     app.frame(0);
     app.frame(0);
     expect(playing()).toHaveLength(1);
-    world.setField(player, Round, "radius", 105);
+    world.setField(world.query(Round).first(), Round, "radius", 105);
     game.frame(2);
     expect(playing()).toHaveLength(0);
   } finally {

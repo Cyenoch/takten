@@ -1,28 +1,29 @@
 import type { App } from "@takten/core";
-import { NULL_ENTITY, type EntityId } from "@takten/ecs";
+import { NULL_ENTITY } from "@takten/ecs";
 import type { WorldHost } from "@takten/net";
 import { Physics3D } from "@takten/physics3d";
 import type { ManagedRoomHandle } from "@takten/server";
 import { Transform3D } from "@takten/transform";
-import { muzzleHeight } from "../sight";
+import { muzzleHeight, spotted } from "../sight";
 import { world } from "../online";
-import { Action, Pose, events } from "../prediction";
-import { Member } from "../royale/match";
-import { Shot, entrants, sight, Soldier } from "../state";
+import { Action, Pose, events, PublicRound } from "../prediction";
+import { freezeRoster, roster, type Party } from "../royale/roster";
+import { Match, Member } from "../royale/match";
+import { Shot, entrants, Round, Soldier } from "../state";
 import { Control, readActor, ActionOutcome, botSeat, humanSeat, occupancy } from "../control";
 
 export function bindPlayers(
   app: App,
   host: WorldHost,
-  slots: Map<number, EntityId>,
   room?: ManagedRoomHandle<"replication">,
-  ready?: () => void,
+  ready?: (seat: number) => void,
+  parties?: () => readonly Party[],
 ) {
   const w = app.world;
-  const actors = Array.from({ length: entrants }, (_, slot) => {
-    const id = slots.get(slot)!;
+  const match = w.query(Match).first();
+  const actors = w.get(match, Match).roster.map((id, slot) => {
     const actorId = host.share(id, { kind: slot });
-    w.add(id, Member, { actor: actorId, slot });
+    w.setField(id, Member, "actor", actorId);
     w.add(id, Control);
     w.add(id, Pose);
     w.add(id, Action, { slot });
@@ -63,23 +64,56 @@ export function bindPlayers(
       },
     );
   });
-  const released = new Set<number>();
+  w.add(match, PublicRound);
+  host.share(match, { kind: entrants });
+  const offRound = app.onAfterStep(
+    () => {
+      w.read(match, Round, (r) =>
+        w.set(match, PublicRound, {
+          stage: r.stage,
+          ring: r.ring === "waiting" ? 0 : r.ring === "closing" ? 1 : 2,
+          alive: r.alive,
+          route: r.route,
+          elapsed: r.elapsed,
+          endTick: r.elapsed + r.countdown,
+          x: r.centerX,
+          z: r.centerZ,
+          nextX: r.nextX,
+          nextZ: r.nextZ,
+          radius: r.radius,
+          nextRadius: r.nextRadius,
+        }),
+      );
+    },
+    { committed: true },
+  );
+  const absent = new Set<number>();
   const retired = new Set<number>();
-  const offSeats = room
-    ? room.seats.onControlChange((event) => {
-        if (event.kind === "released" && room.seats.roster()) released.add(event.seat);
-      })
-    : undefined;
-  const offBefore = room
-    ? host.onBeforeStep(() => {
-        const roster = room.seats.roster();
-        if (!roster) return;
-        const bindings = occupancy.bytes(w);
-        bindings.fill(botSeat);
-        for (const { seat } of roster.players)
-          if (!released.has(seat)) bindings[seat - 1] = humanSeat;
-      })
-    : undefined;
+  const offSeats = room?.seats.onControlChange((event) => {
+    if (!room.seats.roster()) return;
+    if (event.kind === "released") absent.add(event.seat);
+    else if (event.kind === "lost") absent.add(event.player.seat);
+  });
+  const offBefore = host.onBeforeStep(() => {
+    const frozen = room?.seats.roster();
+    if (!frozen) return;
+    if (w.getField(match, Match, "phase") === "loading") {
+      const ids = new Set(frozen.players.map((player) => player.playerId));
+      const groups =
+        parties?.().filter((group) => group.members.every((id) => ids.has(id))) ??
+        frozen.players.map(({ playerId }) => ({ members: [playerId], mode: "solo" as const }));
+      freezeRoster(w, match, roster(groups[0]!.mode, groups, frozen.players));
+      for (const { seat, controlGen } of frozen.players)
+        w.setField(actors[seat - 1]!.id, Control, "generation", controlGen);
+    }
+    const bindings = occupancy.bytes(w);
+    bindings.fill(botSeat);
+    for (const { seat } of frozen.players) {
+      if (absent.has(seat) && world.authority.read(w, seat).input.kind !== "inactive")
+        absent.delete(seat);
+      if (!absent.has(seat)) bindings[seat - 1] = humanSeat;
+    }
+  });
   function readSelf(seat: number) {
     const { id, actorId } = actors[seat - 1]!;
     const state = readActor(app, id);
@@ -91,11 +125,23 @@ export function bindPlayers(
     readSelf,
     result: readSelf,
     priority(id, seat) {
-      if (!w.getField(id, Soldier, "health")) return "hidden";
+      if (id === match) return "urgent";
+      if (!w.isAlive(id) || !w.getField(id, Soldier, "health")) return "hidden";
       const self = actors[seat - 1]!.id;
-      const dx = w.getField(id, Transform3D, "x") - w.getField(self, Transform3D, "x");
-      const dz = w.getField(id, Transform3D, "z") - w.getField(self, Transform3D, "z");
-      return dx * dx + dz * dz <= sight * sight ? "near" : "hidden";
+      const squad = w.getField(self, Member, "squad");
+      if (squad && squad === w.getField(id, Member, "squad")) return "urgent";
+      return w.read(self, Soldier, (actor) =>
+        spotted(
+          app.get(Physics3D),
+          w.getField(self, Transform3D, "x"),
+          w.getField(self, Transform3D, "z"),
+          actor,
+          w.getField(id, Transform3D, "x"),
+          w.getField(id, Transform3D, "z"),
+        ),
+      )
+        ? "near"
+        : "hidden";
     },
     consume() {},
   });
@@ -105,7 +151,7 @@ export function bindPlayers(
           const roster = room.seats.roster();
           if (!roster) return;
           for (const { seat } of roster.players) {
-            if (released.has(seat) || retired.has(seat)) continue;
+            if (absent.has(seat) || retired.has(seat)) continue;
             const id = actors[seat - 1]!.id;
             if ((!w.isAlive(id) || !w.getField(id, Soldier, "health")) && room.seats.retire(seat))
               retired.add(seat);
@@ -115,6 +161,7 @@ export function bindPlayers(
       )
     : undefined;
   const dispose = () => {
+    offRound();
     offAfter?.();
     offBefore?.();
     offSeats?.();

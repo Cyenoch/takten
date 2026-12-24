@@ -1,7 +1,7 @@
 import { documents, names, navigation3D } from "@project/documents";
 import { createGameApp } from "@takten/build/runtime";
 import { AppBuildError, type App } from "@takten/core";
-import type { EntityId } from "@takten/ecs";
+import type { Party } from "../royale/roster";
 import { bindPlayers } from "./players";
 import { host as hostBuilder, world as network } from "../online";
 import { occupancy } from "../control";
@@ -11,7 +11,8 @@ import { rapier3dIdentity } from "@takten/physics3d-rapier/identity";
 import { RoomLoadFailure, warmServerInputs, type PreparedRoomOptions } from "@takten/server";
 import { Effect, type Redacted } from "effect";
 import { controls } from "../input";
-import { entrants, relay, relayEntity, Round, Soldier } from "../state";
+import { entrants, relay, Round } from "../state";
+import { NULL_ENTITY } from "@takten/ecs";
 
 export const warmRelay = () =>
   warmServerInputs({
@@ -25,6 +26,8 @@ export const warmRelay = () =>
 export const relayRooms = Effect.fn("Frostline.rooms")(function* (
   ticketSecret: Redacted.Redacted<string>,
   afterStep?: (app: App) => void,
+  ready?: (seat: number) => void,
+  parties?: () => readonly Party[],
 ) {
   const build = import.meta.env.BUILD_ID ?? "dev";
   const headless = yield* warmRelay();
@@ -32,8 +35,9 @@ export const relayRooms = Effect.fn("Frostline.rooms")(function* (
     mode: "replication",
     maxPlayers: entrants,
     maxSpectators: 0,
-    stepRate: 60,
-    worldOptions: { rate: 30 },
+    stepRate: network.profile.stepRate,
+    gracePeriodMs: 30000,
+    worldOptions: { rate: network.profile.snapshotRate },
     ticketSecret,
     headless,
     prepareApp({ roomId, seed, stepRate }) {
@@ -67,28 +71,20 @@ export const relayRooms = Effect.fn("Frostline.rooms")(function* (
     },
     bindRoom: (room) =>
       Effect.gen(function* () {
-        const { app, roomId } = room;
-        const slots = new Map<number, EntityId>();
-        app.world.query(Soldier).each((id, soldier) => slots.set(soldier.slot, id));
-        for (let slot = 0; slot < entrants; slot++) {
-          const id = slots.get(slot);
-          if (id === undefined)
-            return yield* new RoomLoadFailure({
-              roomId,
-              stage: "bind",
-              detail: `${relay} (${build}): missing Soldier slot ${slot}`,
-            });
-        }
+        const { app } = room;
         yield* Effect.acquireRelease(
-          Effect.sync(() => bindPlayers(app, room.host, slots, room)),
+          Effect.sync(() => bindPlayers(app, room.host, room, ready, parties)),
           (dispose) => Effect.sync(dispose),
         );
         yield* Effect.acquireRelease(
           Effect.sync(() =>
             app.onAfterStep(
               () => {
-                const phase = app.world.getField(relayEntity(app.world, "player"), Round, "phase");
-                if (phase === "victory" || phase === "defeat") room.finishMatch();
+                const match = app.world.query(Round).first();
+                if (match !== NULL_ENTITY) {
+                  const phase = app.world.getField(match, Round, "phase");
+                  if (phase === "victory" || phase === "defeat") room.finishMatch();
+                }
                 afterStep?.(app);
               },
               { committed: true },

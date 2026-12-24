@@ -92,6 +92,7 @@
       },
       "devDependencies": {
         "@takten/media": "workspace:*",
+        "@takten/tools-host": "workspace:*",
       },
     },
     "packages/api-client": {

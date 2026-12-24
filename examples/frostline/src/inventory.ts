@@ -11,6 +11,8 @@ import { mix } from "./mix";
 import { controls } from "./input";
 import {
   Collected,
+  relayEntity,
+  Soldier,
   Supply,
   slots,
   isGun,
@@ -117,6 +119,14 @@ export function inventory(app: App) {
   const pin = assets?.asset("sound", "frag-pin.wav");
   const swap = assets?.asset("sound", "swap.wav");
   const nearby = nearbyLoot(app);
+  function local(actor: Fighter) {
+    const id = relayEntity(world, "player");
+    return (
+      world.isActive(id) &&
+      world.has(id, Soldier) &&
+      actor.slot === world.getField(id, Soldier, "slot")
+    );
+  }
   const dropOrigin = { x: 0, y: 0.46, z: 0 };
   const dropDir = { x: 0, y: 0, z: 0 };
   const dropHit = createHitBuffer3D();
@@ -130,7 +140,7 @@ export function inventory(app: App) {
   function restore(round: Match, actor: Fighter, item: "medic" | "plate") {
     if (item === "medic") actor.health = Math.min(100, actor.health + 45);
     else actor.armor = Math.min(75, actor.armor + 45);
-    if (actor.slot === 0) {
+    if (local(actor)) {
       report(round, item, "restored");
       const finish = item === "plate" ? equipPlate : healed;
       if (finish !== undefined) emitSound(world, finish, { bus: mix.gear, volume: 0.31 });
@@ -140,7 +150,7 @@ export function inventory(app: App) {
   function equip(round: Match, actor: Fighter, next: Equipment) {
     if (actor.weapon === next) return;
     if (!isGun(next) && !actor[next]) {
-      if (actor.slot === 0) report(round, next, "empty");
+      if (local(actor)) report(round, next, "empty");
       return;
     }
     actor.weapon = next;
@@ -149,7 +159,7 @@ export function inventory(app: App) {
     actor.cooldown = Math.max(10, actor.cooldown);
     actor.heat = 0;
     actor.recoil = 0;
-    if (swap !== undefined && actor.slot === 0)
+    if (swap !== undefined && local(actor))
       emitSound(world, swap, { bus: mix.weapons, volume: 0.24, priority: 1 });
   }
 
@@ -232,12 +242,12 @@ export function inventory(app: App) {
   function use(round: Match, actor: Fighter, item: Item) {
     if (actor.busy || actor.dash || !actor[item]) return false;
     if (item !== "grenade" && !canRestore(actor, item)) {
-      if (actor.slot === 0) report(round, item, "unneeded");
+      if (local(actor)) report(round, item, "unneeded");
       return false;
     }
     actor.busy = packs[item].duration;
     const sound = item === "grenade" ? pin : kit;
-    if (sound !== undefined && actor.slot === 0)
+    if (sound !== undefined && local(actor))
       emitSound(world, sound, {
         bus: item === "grenade" ? mix.weapons : mix.gear,
         volume: 0.29,
@@ -251,7 +261,7 @@ export function inventory(app: App) {
       restore(round, actor, item);
     }
     equip(round, actor, actor.lastGun);
-    if (actor.slot === 0) actor.trigger = "blocked";
+    if (local(actor)) actor.trigger = "blocked";
   }
   return { update, use, finish };
 }

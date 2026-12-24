@@ -40,6 +40,7 @@ import { roomClient, type RelayClient } from "./roomClient";
 import { world as predicted } from "./online";
 import type { WorldJoinOptions } from "@takten/net";
 
+import type { Entry } from "./royale/roster";
 export { client, world as predictedWorld } from "./online";
 export const multiplayer = Effect.fn("Frostline.multiplayer")(function* () {
   const platform = yield* Platform;
@@ -56,10 +57,21 @@ const decodeValley = Schema.decodeUnknownEffect(
 export const configure = Effect.fn("Frostline.configure")(function* (
   options: AppOptions,
   start: GameStart,
-  room?: { options: WorldJoinOptions; ready?: (view: RelayClient) => void },
+  room?: { options: WorldJoinOptions | "paired" | "online"; ready?: (view: RelayClient) => void },
+  mode?: Entry,
 ) {
   const platform = yield* Platform;
   const headless = platform.name === "headless";
+  if (!room && !mode && platform.name === "web" && typeof location !== "undefined") {
+    const query = new URLSearchParams(location.search);
+    if (
+      process.env.NODE_ENV === "development" &&
+      location.pathname.startsWith("/_engine/room-dev/peer/")
+    )
+      room = { options: "paired" };
+    else if (query.has("online")) room = { options: "online" };
+    else if (query.has("duos")) mode = query.has("no-fill") ? "duos_no_fill" : "duos";
+  }
   const ui = uiPlugin({
     platform,
     theme,
@@ -109,7 +121,9 @@ export const configure = Effect.fn("Frostline.configure")(function* (
         obstruction: { spatial: Physics3D },
       }),
     )
-    .use(valley ? subpackages.valley.valleyField : battle(room ? "client" : "menu"))
+    .use(
+      valley ? subpackages.valley.valleyField : battle(room ? "client" : "menu", undefined, mode),
+    )
     .use(graphics3D({ storage: "presentation" }))
     .presentationComponent(Cover3D, OperatorAim)
     .use(visualEffectsPlugin({ platform, spatial: spatialEffects }))
@@ -220,4 +234,8 @@ export const configure = Effect.fn("Frostline.configure")(function* (
 /** Use with the authenticated transport returned by the room admission flow. */
 export function configureRoom(options: WorldJoinOptions, ready?: (view: RelayClient) => void) {
   return (app: AppOptions, start: GameStart) => configure(app, start, { options, ready });
+}
+
+export function configureOffline(mode: Entry) {
+  return (app: AppOptions, start: GameStart) => configure(app, start, undefined, mode);
 }
