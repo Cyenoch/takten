@@ -11,7 +11,7 @@ Build plugins for fonts, sounds, textures, GLB and voxel models, Aseprite drawin
 
 ## `@takten/media/collision`
 
-Register `{ "use": "@takten/media/collision" }` in `takten.json`. Keep one named output per `*.collision.json`, with a project-relative source. Put collision-only sources outside the assets folder so they stay out of game downloads. [Sunshift's ramp](../../../examples/physics3d/collision/gangway.collision.json) reads the rigid `Ramp` node in the `Harbor` scene.
+Register `{ "use": "@takten/media/collision" }` in `takten.json`. Keep one named output per `*.collision.json`, with a project-relative source. Put collision-only sources outside the assets folder so they stay out of game downloads. For example, a ramp recipe reads the rigid `Ramp` node in the `Harbor` scene:
 
 ```json
 {
@@ -117,7 +117,7 @@ Each logical model path serves a version 1 JSON descriptor in development and re
 - `maxTextureBytes` limits `textureBytes`, the decoded RGBA atlas at four bytes per pixel. `pngBytes` measures the encoded image.
 - `inverseBindBytes` and `animationBytes` measure separate accessor payloads. `keyTimeBytes` is part of `animationBytes`. `bufferBytes` includes the image and binary padding. Adding `containerBytes` gives `glbBytes` for the standalone file.
 
-The [Foxfire example](../../../examples/spatial/README.md#animate-the-owl-and-fox) uses a skinned owl, a separately painted head and an imported fox. The GLB export carries visual takes. Keep the motion document for sockets and the [game clips](../../features/animation/README.md#game-clips-for-3d-models) for gameplay cues, masks and state transitions. Release builds package compiled model data and private resources for the selected renderer.
+The GLB export carries visual takes. Keep the motion document for sockets and the [game clips](../../features/animation/README.md#game-clips-for-3d-models) for gameplay cues, masks and state transitions. Release builds package compiled model data and private resources for the selected renderer.
 
 ### Bake a sprite strip
 

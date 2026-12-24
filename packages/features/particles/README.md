@@ -157,7 +157,7 @@ Use `particles.onClear(listener)` to cancel pending timeline entries, including 
 
 ## Planar materials
 
-Attach a [Material](../../render/README.md#materials-and-shaders) component to a `ParticleEmitter` to shade all its quads with the entity’s uniforms. For independent burst and trail bindings, prepare a material once and pass it to `burst` or each copy in `control`. This example uses the [energy shader](../../../examples/vfx/assets/shaders/energy.shader.wgsl) and a recipe with a trail.
+Attach a [Material](../../render/README.md#materials-and-shaders) component to a `ParticleEmitter` to shade all its quads with the entity’s uniforms. For independent burst and trail bindings, prepare a material once and pass it to `burst` or each copy in `control`. This example uses the [energy shader fixture](../../backends/render-pixi/pixels/fixtures/encounter/assets/shaders/energy.shader.wgsl) and a recipe with a trail.
 
 ```ts
 import { particleMaterial, Particles } from "@takten/particles";
@@ -375,8 +375,8 @@ plume?.sample(elapsedTicks, source);
 
 Create one handle per cast. Sample the elapsed integer tick before drawing and call
 `release()` when the cast ends. Tick zero hides and clears the field. On WebGL2 and
-headless runs the handle is `undefined`. The [duel](../../../examples/vfx/src/volumes.ts)
-uses camera-facing particles on those profiles. They can be viewed from any orbit angle
+headless runs the handle is `undefined`. Camera-facing particles provide a portable
+fallback on those profiles; they can be viewed from any orbit angle
 but approximate smoke as separate layers without interior depth.
 
 Each visible view integrates through the axis-aligned world box from the near plane to

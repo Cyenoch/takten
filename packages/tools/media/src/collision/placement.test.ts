@@ -291,7 +291,7 @@ test.each(["hull", "trimesh"] as const)(
   "same-name %s refresh updates the accepted geometry through undo and cold reopen",
   async (kind) => {
     const bytes = await Bun.file(
-      new URL("../../../../../examples/spatial/assets/head.voxel", import.meta.url),
+      new URL("../../tests/fixtures/head.voxel", import.meta.url),
     ).bytes();
     const recipe = { kind, name: "head", source: "head.voxel" };
     const original = await bake(file, recipe, bytes);
@@ -364,9 +364,7 @@ test.each(["hull", "trimesh"] as const)(
 );
 
 async function decompositionRefresh(destination: typeof target) {
-  const bytes = await Bun.file(
-    new URL("../../../../../examples/spatial/assets/head.voxel", import.meta.url),
-  ).bytes();
+  const bytes = await Bun.file(new URL("../../tests/fixtures/head.voxel", import.meta.url)).bytes();
   const recipe = {
     kind: "decompose",
     requestedParts: 1,
@@ -444,9 +442,7 @@ test.each([scene, prefab])(
 test("save all rechecks a same-name hull refresh after external child removal", async () => {
   await using root = await temporaryFolder("collision-save-");
   const disk = (path: string) => Bun.file(join(root.path, path));
-  const bytes = await Bun.file(
-    new URL("../../../../../examples/spatial/assets/head.voxel", import.meta.url),
-  ).bytes();
+  const bytes = await Bun.file(new URL("../../tests/fixtures/head.voxel", import.meta.url)).bytes();
   const recipe = { kind: "hull", name: "head", source: "head.voxel" } as const;
   const first = await bake(file, recipe, bytes);
   const body = { Transform3D: {}, RigidBody3D: { type: "fixed" } };
@@ -867,7 +863,7 @@ test("collision tools refresh a live and cold voxel project and publish only the
           await Bun.write(path(file), JSON.stringify(initial));
           await Bun.write(
             path(initial.source),
-            Bun.file(new URL("../../../../../examples/spatial/assets/head.voxel", import.meta.url)),
+            Bun.file(new URL("../../tests/fixtures/head.voxel", import.meta.url)),
           );
         });
         const host = yield* createHostEffect();

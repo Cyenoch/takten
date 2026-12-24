@@ -293,7 +293,7 @@ editor.viewportHandles(
 
 ### Spatial editing
 
-Register `graphics3D()` before the renderer and include the authoring definitions from `@takten/transform/authoring`, `@takten/camera/authoring` and `@takten/graphics3d/authoring`. For GLB and voxel models, add `@takten/media/models` to the project plugins. See `examples/spatial`.
+Register `graphics3D()` before the renderer and include the authoring definitions from `@takten/transform/authoring`, `@takten/camera/authoring` and `@takten/graphics3d/authoring`. For GLB and voxel models, add `@takten/media/models` to the project plugins. See `examples/frostline`.
 
 - Choose **3D** or **2D** in the viewport. Drag to orbit, right-drag to pan and scroll to dolly. Press **F** to frame the selection or **Shift+F** to frame everything. Switch between perspective and orthographic projection. Select an active game camera and toggle the camera button to preview its view and return to the inspection pose.
 - Click a surface or a marker for an empty transform, camera or light. Use **Q** to select, **W** to move, **E** to rotate and **R** to scale. Choose **Local** or **World**. Snap compares the handle with the nearest candidate within five logical pixels. Hold Command or Control to bypass it. A drag commits one undo step. Escape, lost capture, a competing revision or a transform that requires shear discards the preview.
@@ -301,7 +301,7 @@ Register `graphics3D()` before the renderer and include the authoring definition
 
 #### Paint and deliver a voxel model
 
-Open `assets/head.voxel` in [Foxfire](../../../examples/spatial/README.md#edit-one-eye). Select the part to edit and a palette swatch. Drag to draw, Alt-drag to orbit, right-drag to pan and scroll to zoom. On an empty grid, choose a plane and layer for the first stroke. Use a slice to reach a covered cell. Select a color role to change every use, or remap only the selected cells. The [voxel recipes](../voxel/README.md#edit-recipes) cover repeated parts, stamps, extrusion and protected regions.
+Open a `.voxel` asset in Assets. Select the part to edit and a palette swatch. Drag to draw, Alt-drag to orbit, right-drag to pan and scroll to zoom. On an empty grid, choose a plane and layer for the first stroke. Use a slice to reach a covered cell. Select a color role to change every use, or remap only the selected cells. The [voxel recipes](../voxel/README.md#edit-recipes) cover repeated parts, stamps, extrusion and protected regions.
 
 In **Parts**, use the arrow keys to move between parts and fold branches. Press **F2** to edit a label. Scroll the tree horizontally to inspect long names. The controls below stay in place.
 
@@ -317,7 +317,7 @@ Choose **Animate** from a model or its placement. A selected voxel part leads to
 
 Select a joint, move the playhead and adjust a local transform under **Pose**. **Key** writes that channel. **Auto Key** records subsequent changes. Drag selected keys together or use **Curve** to inspect interpolation. Compare neighboring poses with **Ghosts** and check the trajectory with **Path**. Save, reopen the take and scrub it to check the result. If the imported skeleton changes, inspect the target mapping before **Confirm remap**.
 
-**Game** links a take to a game clip or state machine and previews its parameters. The [owl and fox](../../../examples/spatial/README.md#animate-the-owl-and-fox) show how a socket follows the head, how a transition responds to movement and how to sample a head turn from the CLI. The [runtime guide](../../features/animation/README.md#game-clips-for-3d-models) describes masks, cues, root movement and fixed-step playback.
+**Game** links a take to a game clip or state machine and previews its parameters. The [runtime guide](../../features/animation/README.md#game-clips-for-3d-models) describes masks, cues, root movement and fixed-step playback.
 
 #### 3D physics
 
@@ -338,7 +338,7 @@ In a scene with a `navigation3D` recipe, open **Navigation** in the 3D toolbar. 
 - During Play, enable **Display → 3D Navigation** and choose an agent from the panel or hierarchy. Green arrows indicate open links and red arrows indicate closed links. The lower blue arrow shows requested horizontal velocity and the upper green arrow shows the current motor’s solved velocity when the agent controls it. Each arrow represents one second of motion.
 - Pause and scrub the timeline to inspect the committed route, traversal action, pending searches and node budget at a step. For an agent with `Senses3D`, check the last sight sample, pending reason, blocking body and the position and step of the latest sight or noise. The perception row counts sight rays and queued hearing checks.
 
-In [Sunshift](../../../examples/physics3d/README.md), the initial query follows the one-way lift. Reverse it to see the partial return route. Start Play, focus the game and press **P** to dispatch 32 workers. Select a worker and walk the courier onto the pressure plate with **W**. Pause and rewind across the gate opening to compare the lift state and the worker's earlier movement and perception.
+In [Frostline](../../../examples/frostline/README.md), open **Navigation** in the 3D toolbar to inspect walkable floors and test routes across the outpost, or start Play and enable **Display → 3D Navigation** to inspect agents, velocity vectors and perception while scrubbing the timeline.
 
 ## Poses
 

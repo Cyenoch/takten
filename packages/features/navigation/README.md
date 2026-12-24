@@ -180,7 +180,7 @@ We keep our own code for every part. Measured on an Apple M5 Pro in Bun, with ot
 
 ## Multi-level maps
 
-Use `@takten/navigation/spatial` for 3D. In the project's authoring module export one recipe per map. The [harbor](../../../examples/physics3d/src/authoring.ts) has a complete example.
+Use `@takten/navigation/spatial` for 3D. In the project's authoring module export one recipe per map. [Frostline](../../../examples/frostline/src/authoring.ts) has a complete example.
 
 ```ts
 import type { MapRecipe3D } from "@takten/navigation/spatial";

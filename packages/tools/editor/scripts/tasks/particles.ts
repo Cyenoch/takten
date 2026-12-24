@@ -155,7 +155,7 @@ export function tasks(person: Person): readonly Task[] {
     {
       title: "changed shared curve and gradient update the open scene preview at once",
       run: async () => {
-        const copy = await TestEditor.open("lampwright");
+        const copy = await TestEditor.open("workbench");
         try {
           const curveFile = copy.file("assets/live-scale.curve.json");
           const gradientFile = copy.file("assets/live-tint.gradient.json");

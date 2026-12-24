@@ -20,7 +20,7 @@ beforeAll(async () => {
   });
   await Bun.write(
     join(project, "assets/Fox.glb"),
-    Bun.file(join(import.meta.dir, "../../../../examples/spatial/assets/Fox.glb")),
+    Bun.file(join(import.meta.dir, "../../media/tests/fixtures/Fox.glb")),
   );
   const authoring = join(project, "src/authoring.ts");
   await Bun.write(

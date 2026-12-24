@@ -1,6 +1,6 @@
 # @takten/physics3d-rapier
 
-Select `physics3dPlugin({ backend: rapierPhysics3d() })` after the transform plugin. See the [runnable headless entry and gameplay API](../../features/physics3d/README.md) and [Sunshift](../../../examples/physics3d). The backend instantiates its WASM through the current platform during App construction. Each App owns a separate Rapier world and releases it with the App scope.
+Select `physics3dPlugin({ backend: rapierPhysics3d() })` after the transform plugin. See the [runnable headless entry and gameplay API](../../features/physics3d/README.md) and [Frostline](../../../examples/frostline). The backend instantiates its WASM through the current platform during App construction. Each App owns a separate Rapier world and releases it with the App scope.
 
 ## Version and compatibility
 

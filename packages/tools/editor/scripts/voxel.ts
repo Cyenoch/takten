@@ -95,6 +95,7 @@ try {
   await key("Meta+s");
   await until("Undo the whole stroke", async () => (await read()).parts.body!.ops.length === 0);
   await key("Meta+Shift+z");
+  await page.waitFor({ css: '[data-voxel-workspace][aria-busy="false"]' });
   await click(button(t.voxel.delivery));
   await page.waitFor({ css: workspace + " img" });
   await click(button(t.voxel.export));

@@ -8,8 +8,8 @@ for (const zh of [false, true]) {
     ? "Takten · 开源 TypeScript 游戏引擎"
     : "Takten · Open-source TypeScript game engine";
   const description = zh
-    ? "Takten 是开源的 2D 与 3D 游戏引擎。试玩 Frostline 和 Emberfall，体验可视化编辑、动画混合与确定性回放。"
-    : "Explore the visual editor, animation blending and deterministic replays in Takten, an open-source 2D and 3D engine. Play Frostline and Emberfall.";
+    ? "Takten 是开源的 2D 与 3D 游戏引擎。试玩 Frostline，体验可视化编辑、动画混合与确定性回放。"
+    : "Explore the visual editor, animation blending and deterministic replays in Takten, an open-source 2D and 3D engine. Play Frostline.";
   const html = renderToString(<Site zh={zh} />);
   await Bun.write(
     zh ? "website/dist/zh/index.html" : "website/dist/index.html",

@@ -1,4 +1,7 @@
-import { resolve } from "node:path";
+import { symlinkSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { expect, test } from "bun:test";
 import { perceptionStats3D, Senses3D } from "@takten/ai/spatial";
 import { createTestGame } from "@takten/build/testing";
@@ -8,14 +11,22 @@ import { Collider3D, RigidBody3D } from "@takten/physics3d";
 import type { PixiRender } from "@takten/render-pixi";
 import { addTransform3D, Transform3D } from "@takten/transform";
 import { Color, LineSegments, Object3D, PerspectiveCamera, Scene } from "three";
+import { writeHarborFixture } from "../../../../cli/tests/fixtures/harbor/writeHarborFixture";
 import { ink } from "./physicsShapes";
 import { inspectAgent, navigationMap, showNavigation } from "./navigationOverlay";
 
+const repoNodeModules = resolve(import.meta.dir, "../../../node_modules");
+
+async function createHarborFixture(): Promise<string> {
+  const project = await mkdtemp(join(tmpdir(), "takten-nav-overlay-"));
+  symlinkSync(repoNodeModules, join(project, "node_modules"));
+  await writeHarborFixture(project, "harbor-overlay");
+  return project;
+}
+
 test("inspecting the paused harbor patrol follows rewind without changing the route or perception queues", async () => {
-  const game = await createTestGame(
-    resolve(import.meta.dir, "../../../../../../examples/physics3d"),
-    { seed: 42, record: false },
-  );
+  const fixtureDir = await createHarborFixture();
+  const game = await createTestGame(fixtureDir, { seed: 42, record: false });
   try {
     const { app } = game;
     const { world } = app;
@@ -105,5 +116,6 @@ test("inspecting the paused harbor patrol follows rewind without changing the ro
     expect(overlays.size).toBe(0);
   } finally {
     await game.close();
+    await rm(fixtureDir, { recursive: true, force: true });
   }
 }, 30000);

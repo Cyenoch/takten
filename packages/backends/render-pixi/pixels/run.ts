@@ -75,7 +75,7 @@ async function publishAtlas(root: string, out: string, astc: boolean) {
   if (fox) {
     await Bun.write(
       join(root, "assets/Fox.glb"),
-      Bun.file(join(import.meta.dir, "../../../../examples/spatial/assets/Fox.glb")),
+      Bun.file(join(import.meta.dir, "../../../tools/media/tests/fixtures/Fox.glb")),
     );
   }
   for (const name of PACKED) {
@@ -156,7 +156,7 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
     !selected("spatial-particles")
   )
     return fixtures;
-  const project = await loadProject(join(import.meta.dir, "../../../../examples/vfx"));
+  const project = await loadProject(join(import.meta.dir, "fixtures/encounter"));
   const compiled = compileProjectShaders(project, { cache: false })!;
   const module = join(temp, "shaders.gen.ts");
   await Bun.write(module, compiled.code);
@@ -181,9 +181,7 @@ const fixture = encounter
         Effect.gen(function* () {
           const host = yield* createHostEffect();
           yield* host.host.loadAll(buildTools.map((plugin) => ({ plugin })));
-          const project = yield* host.project.open(
-            join(import.meta.dir, "../../../../examples/vfx"),
-          );
+          const project = yield* host.project.open(join(import.meta.dir, "fixtures/encounter"));
           const build = yield* host.service(BuildServiceKey);
           const assets = yield* host.service(AssetsServiceKey);
           const web = yield* build.stage("web", join(temp, "web"), { release: true });

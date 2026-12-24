@@ -1,5 +1,13 @@
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -17,7 +25,143 @@ import {
 
 setDefaultTimeout(90_000);
 
-const LAMPWRIGHT = resolve(import.meta.dir, "../../../../examples/lampwright");
+function createFixtureProject(project: string): void {
+  const write = (rel: string, text: string) => {
+    const file = join(project, rel);
+    mkdirSync(resolve(file, ".."), { recursive: true });
+    writeFileSync(file, text);
+  };
+  write(
+    "takten.json",
+    JSON.stringify(
+      {
+        name: "check-fixture",
+        startScene: "scenes/cellar.scene",
+        i18n: { dir: "locales", source: "en", locales: ["zh-CN"], module: "src/messages.ts" },
+        tables: "src/tables.ts",
+        plugins: [
+          { use: "@takten/build/navigation", config: { scenes: ["scenes/glasshouse.scene"] } },
+        ],
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  write("tsconfig.json", JSON.stringify({ extends: "./.takten/tsconfig.json" }, null, 2) + "\n");
+  write(
+    "src/components.ts",
+    `import { bool, defineComponent, f64 } from "@takten/ecs";
+export const Lamp = defineComponent("Lamp", { lit: bool(false), energy: f64(0) });
+`,
+  );
+  write(
+    "src/authoring.ts",
+    `import { authoring as light2d } from "@takten/light2d/authoring";
+import { DEFAULT_LAYERS } from "@takten/render";
+import { ComponentRegistry, defineAuthoring } from "@takten/scene";
+import { authoring as transform } from "@takten/transform/authoring";
+import { Lamp } from "./components";
+export const registry = new ComponentRegistry({
+  names: { layer: DEFAULT_LAYERS.defs.map((l) => l.name), light2d: ["walls"] },
+}).use(
+  transform,
+  light2d,
+  defineAuthoring({ components: [[Lamp, { fields: { lit: { state: true }, energy: { state: true } } }]] }),
+);
+`,
+  );
+  write(
+    "src/tables.ts",
+    `import { col, defineDatabase, defineTable } from "@takten/tables/schema";
+const lamps = defineTable("lamps", {
+  columns: {
+    id: col.id(),
+    nameKey: col.message(),
+    lightRadius: col.num({ min: 1 }),
+    energy: col.num({ min: 0 }),
+    note: col.devNote(),
+  },
+});
+export default defineDatabase({ tables: { lamps } });
+`,
+  );
+  write(
+    "src/messages.ts",
+    `import { defineI18n } from "@takten/i18n";
+import { localePaths, localeSubpackages, sourceCatalog, type MessageParamsMap } from "@project/messages";
+export const Texts = defineI18n<MessageParamsMap>()({
+  source: "en",
+  catalog: sourceCatalog,
+  locales: localePaths,
+  subpackages: localeSubpackages,
+});
+`,
+  );
+  write(
+    "src/main.ts",
+    `import { assetsPlugin } from "@takten/assets";
+import { createApp } from "@takten/core";
+import { light2dPlugin } from "@takten/light2d";
+import { meshNavigation, navigationPlugin } from "@takten/navigation";
+import { Platform } from "@takten/platform";
+import { headlessRender } from "@takten/render";
+import { pixiRender } from "@takten/render-pixi";
+import { scenesPlugin } from "@takten/scene/runtime";
+import { spritePlugin } from "@takten/sprite";
+import { transformPlugin } from "@takten/transform";
+import { Effect } from "effect";
+import { Lamp } from "./components";
+export const inputs = [];
+export const configure = Effect.fn("CheckFixture.configure")(function* () {
+  const platform = yield* Platform;
+  return createApp()
+    .component(Lamp)
+    .use(scenesPlugin)
+    .use(transformPlugin)
+    .use(assetsPlugin)
+    .use(spritePlugin)
+    .use(light2dPlugin)
+    .use(navigationPlugin({ backend: meshNavigation() }))
+    .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender());
+});
+`,
+  );
+  write("locales/en.messages", JSON.stringify({ "lamp.oil.name": "Oil Lamp" }, null, 2) + "\n");
+  write("locales/zh-CN.messages", JSON.stringify({ "lamp.oil.name": "油灯" }, null, 2) + "\n");
+  write(
+    "tables/lamps.csv",
+    "id,nameKey,lightRadius,energy,note\noil,lamp.oil.name,180,1.2,Starter\n",
+  );
+  write(
+    "prefabs/lamp.prefab",
+    JSON.stringify({
+      root: "lamp",
+      entities: { lamp: { Transform2D: {}, Lamp: {}, PointLight2D: { range: 520 } } },
+    }),
+  );
+  write(
+    "scenes/cellar.scene",
+    JSON.stringify({
+      entities: {
+        "lamp-1": {
+          prefab: "prefabs/lamp",
+          overrides: { lamp: { Transform2D: { x: 100, y: 100 } } },
+        },
+      },
+    }),
+  );
+  write(
+    "scenes/glasshouse.scene",
+    JSON.stringify({
+      entities: {
+        "lamp-2": {
+          prefab: "prefabs/lamp",
+          overrides: { lamp: { Transform2D: { x: 200, y: 200 } } },
+        },
+      },
+    }),
+  );
+}
 
 let tempDir: string;
 beforeAll(() => {
@@ -42,10 +186,7 @@ function runCheckProject(project: string): Promise<Problem[]> {
 
 test("checkProject typechecks scripts/tsconfig.json when scripts has its own tsconfig", async () => {
   const project = join(tempDir, "lampwright-scripts-check");
-  cpSync(LAMPWRIGHT, project, {
-    recursive: true,
-    filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-  });
+  createFixtureProject(project);
   await Bun.write(
     join(project, "scripts/tsconfig.json"),
     JSON.stringify({ extends: "../.takten/tsconfig.scripts.json" }, null, 2) + "\n",
@@ -65,10 +206,7 @@ test("checkProject typechecks scripts/tsconfig.json when scripts has its own tsc
 
 test("checkProject succeeds on a clean checkout with no .takten directory and materializes .takten/takten.schema.json idempotently", async () => {
   const project = join(tempDir, "lampwright-clean-checkout");
-  cpSync(LAMPWRIGHT, project, {
-    recursive: true,
-    filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-  });
+  createFixtureProject(project);
 
   const problems = await runCheckProject(project);
   expect(problems.filter((p) => p.severity === "error")).toEqual([]);
@@ -107,10 +245,7 @@ test("checkProject succeeds on a clean checkout with no .takten directory and ma
 
 test("checkProject propagates unexpected EACCES error from ensureTypes instead of returning green", async () => {
   const project = join(tempDir, "lampwright-eacces-check");
-  cpSync(LAMPWRIGHT, project, {
-    recursive: true,
-    filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-  });
+  createFixtureProject(project);
   const engineDir = join(project, ".takten");
   mkdirSync(engineDir);
   chmodSync(engineDir, 0o555);
@@ -124,10 +259,7 @@ test("checkProject propagates unexpected EACCES error from ensureTypes instead o
 
 test("checkProject reports truthful scene validation status when bundle errors vs warnings occur", async () => {
   const project = join(tempDir, "lampwright-scene-reporting");
-  cpSync(LAMPWRIGHT, project, {
-    recursive: true,
-    filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-  });
+  createFixtureProject(project);
 
   // 1. Clean build never emits bogus "scenes were not checked" message.
   const cleanProblems = await runCheckProject(project);
@@ -196,10 +328,7 @@ test("checkProject reports truthful scene validation status when bundle errors v
 
 test("checkProject formats staleOutputs cleanly without empty 'because  changed' and skips tsc in frozen mode when .takten/ is missing", async () => {
   const project = join(tempDir, "lampwright-stale-outputs-missing-frozen");
-  cpSync(LAMPWRIGHT, project, {
-    recursive: true,
-    filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-  });
+  createFixtureProject(project);
 
   // 1. Frozen check on missing `.takten/` skips tsc so no TS5058/TS6053/TS2307 cascade errors appear.
   const frozenMissing = await Effect.runPromise(
@@ -238,10 +367,7 @@ test("checkProject formats staleOutputs cleanly without empty 'because  changed'
 
 test("checkProject supports frozenTypes staleness check and ignoreUnusedAssets rules", async () => {
   const project = join(tempDir, "lampwright-frozen-ignore");
-  cpSync(LAMPWRIGHT, project, {
-    recursive: true,
-    filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-  });
+  createFixtureProject(project);
   await Bun.write(join(project, "assets/scratch-unused.png"), "unused-bytes");
   await Bun.write(join(project, "assets/keep-me.png"), "unused-bytes-2");
 
@@ -303,10 +429,7 @@ test("parseAuditTargets, checkProjectReport, and summarizeTargetReports propagat
   expect(() => parseAuditTargets(["invalid"])).toThrow(/Invalid audit target/);
 
   const project = join(tempDir, "lampwright-multi-target-report");
-  cpSync(LAMPWRIGHT, project, {
-    recursive: true,
-    filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-  });
+  createFixtureProject(project);
 
   const report = await Effect.runPromise(
     Effect.scoped(
@@ -343,10 +466,7 @@ test("parseAuditTargets, checkProjectReport, and summarizeTargetReports propagat
 
 test("CLI check enforces --files-target, --limit bounds, failing mini game beside passing web, and exit 1 on stale cursor", async () => {
   const project = join(tempDir, "lampwright-cli-parity");
-  cpSync(LAMPWRIGHT, project, {
-    recursive: true,
-    filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-  });
+  createFixtureProject(project);
   await Bun.write(
     join(project, "assets/bad_mobile.glsl"),
     `#version 300 es\nout vec4 color;\nvoid main() { color = vec4(1.0); }\n`,

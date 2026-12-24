@@ -4,5 +4,9 @@ declare module "@project/shaders.gen" {
 }
 
 declare module "@project/documents" {
+  export const documents: Readonly<Record<string, import("@takten/scene/runtime").SceneData>>;
   export const names: Readonly<Record<string, import("@takten/scene/runtime").NameList>>;
+  export const navigation3D: Readonly<
+    Record<string, import("@takten/navigation/spatial").NavigationAsset3D>
+  >;
 }

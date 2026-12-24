@@ -122,13 +122,13 @@ Use **Bake** in the effect preview, `takten vfx-bake <request> [dir] --json`, or
 }
 ```
 
-The example samples `examples/vfx` at 0 through 23/24 seconds. For a spatial bake, use one noninteractive layer in its own document or a subject contribution explicitly listed in `bakeable`. Capture square frames at a rate that gives a whole number of samples. Aim an orthographic camera at the origin from positive Z with X = 0. Omitting the camera selects height 6 and pitch 0. Perspective `fov` is available for inspection.
+The example samples a spatial VFX document at 0 through 23/24 seconds. For a spatial bake, use one noninteractive layer in its own document or a subject contribution explicitly listed in `bakeable`. Capture square frames at a rate that gives a whole number of samples. Aim an orthographic camera at the origin from positive Z with X = 0. Omitting the camera selects height 6 and pitch 0. Perspective `fov` is available for inspection.
 
 Set `trace` to replay recorded inputs and `compareAt` to inspect another time. Review shows the live layer on the left and decoded atlas playback on the right over black and white. CLI JSON carries a base64 PNG in `result.comparison.png` and MCP returns a PNG image block. Capture allows up to 120 frames and 32 MiB of raw pixels. The default page limit is four 2048-pixel pages, adjustable with `maxPages` and `maxPageSize`.
 
 Repeat the request with `accept` containing the returned `candidateHash`, the review's `revision` as `expectedRevision` and a unique `idempotencyKey`. The active project owner checks the reviewed inputs and preceding selection, then switches `.takten/exports/vfx/manifest.json` to the complete generation. The last 256 publication keys return their original receipts on identical retries. Changing the request under a retained key conflicts. A superseded generation expires with its last receipt. For a portable build, copy the accepted `generation` byte for byte to a project file such as `reviews/plume.vfx-bake.json` and use its `candidateHash` as the review SHA-256.
 
-Bind the accepted atlas regions in sample order as [`billboard.frames`](../../../examples/vfx/assets/defeat.vfx.json). Set `review.height` to the camera's `orthographicHeight`. For this capture the full 256 × 256 frame covers 6 × 6 world units in preview and in the game. Leave `scale` at its default of 1 to match the live effect. Remove any scale key that previously compensated for the camera height.
+Bind the accepted atlas regions in sample order as `billboard.frames` in the `.vfx.json` document. Set `review.height` to the camera's `orthographicHeight`. For this capture the full 256 × 256 frame covers 6 × 6 world units in preview and in the game. Leave `scale` at its default of 1 to match the live effect. Remove any scale key that previously compensated for the camera height.
 
 ### Voxel models and motion
 
@@ -157,12 +157,12 @@ For an empty or over-budget model, request `voxel.preview` with `stage: "source"
 
 Motion preview and export check linked game clips and both playback selectors against the final delivered model. If a repair fixes a broken binding, `previousStripUnavailable` explains why the strip only includes the repaired model. Compare `overlap` (source) with `deliveredOverlap` at the requested frame times. Review the coverage and `deliveryTolerance` before accepting a result. Set `allowedOverlaps: []` to reject penetration or incomplete coverage, or specify allowed part pairs and their `maxDepth` in meters. Intervals between samples remain unchecked.
 
-Use `motion.inspect` with `{"topic":"layers","model":"owl.voxel"}` to inspect authored playback, including resolved prefab overrides (`stage: "authored"`). Select a playback boundary for the actual contributions (`stage: "active"`).
+Use `motion.inspect` with `{"topic":"layers","model":"owl.voxel"}` to inspect authored playback, including resolved prefab overrides (`stage: "authored"`). Select a playback boundary for the actual contributions (`stage: "active"`). Note that recorded inspection (`recording`) reads the deterministic game World only; presentation-world animations (such as Frostline's `stride.voxel` presentation rigs) appear in a live MCP `run` or an isolated simulation using the JSON request `step` field once the animated actor is active in the scene (rather than idle on the title menu).
 
 ```sh
-echo '{"topic":"layers","model":"owl.voxel","step":3}' | takten motion inspect - examples/spatial --json
-takten run examples/spatial --steps 12 --record owl.replay
-echo '{"topic":"layers","model":"owl.voxel","recording":"owl.replay","step":3}' | takten motion inspect - examples/spatial --json
+echo '{"topic":"layers","model":"owl.voxel","step":3}' | takten motion inspect - ./my-game --json
+takten run ./my-game --steps 12 --record owl.replay
+echo '{"topic":"layers","model":"owl.voxel","recording":"owl.replay","step":3}' | takten motion inspect - ./my-game --json
 ```
 
 An isolated simulation accepts `scene`, `seed` and up to 3600 steps. In MCP pass `run` from `run_start` to sample the current step without advancing it. An optional `step` must match the run. A recording requires `step` and covers the game World only. MCP recording paths are project-relative. With an open replay, pass `{"op":"motion.layers","step":3,"query":{"model":"owl.voxel"}}` to `replay_query`.
@@ -192,10 +192,10 @@ To measure a surface in a displayed 3D view, pass `--step 30 --pick-x 110 --pick
 Use `takten query physics3d.inspect [dir]` or MCP `physics3d.inspect`. The default `shapes` query reads the selected document. Each collider includes its resolved prefab ID, nearest body, world pose, shape, geometry name and layer bits. A joint includes both resolved body IDs, local settings and world anchors. Check `diagnostics` for invalid overrides. Use `--scene` to select a file and `--expected-revision` to pin the project. Planar overlaps use `physics.overlaps`.
 
 ```sh
-bun packages/tools/cli/src/main.ts query physics3d.inspect examples/physics3d --limit 5 --json
-bun packages/tools/cli/src/main.ts query physics3d.inspect examples/physics3d --step 30 --query '{"kind":"ray","origin":{"x":-6.6,"y":5,"z":0.3},"direction":{"x":0,"y":-1,"z":0},"distance":10,"filter":{"layers":1,"sensors":false}}' --json
-bun packages/tools/cli/src/main.ts run examples/physics3d --steps 60 --record harbor.replay
-bun packages/tools/cli/src/main.ts query physics3d.inspect examples/physics3d --recording harbor.replay --step 60 --query '{"kind":"stats"}' --json
+bun packages/tools/cli/src/main.ts query physics3d.inspect examples/frostline --limit 5 --json
+bun packages/tools/cli/src/main.ts query physics3d.inspect examples/frostline --step 30 --query '{"kind":"ray","origin":{"x":0,"y":5,"z":0},"direction":{"x":0,"y":-1,"z":0},"distance":10,"filter":{"layers":1,"sensors":false}}' --json
+bun packages/tools/cli/src/main.ts run examples/frostline --steps 60 --record frostline.replay
+bun packages/tools/cli/src/main.ts query physics3d.inspect examples/frostline --recording frostline.replay --step 60 --query '{"kind":"stats"}' --json
 ```
 
 Pass the same JSON object as MCP `query`. For example, call `physics3d.inspect` with `{"step":30,"query":{"kind":"pairs"}}` to start an isolated simulation. Supply `{"run":"run-1","query":{"kind":"pairs"}}` with the handle from `run_start` to read the current commit. An optional `step` on that handle must match its current boundary. For a recording, pass `recording` and `step`. MCP paths are project-relative. For an existing `replay_open` handle, send `{"op":"physics3d.inspect","step":30,"query":{"kind":"stats"}}` as the `replay_query` operation.
@@ -218,10 +218,10 @@ Read `source`, `snapshot` and `revision` with each page. Runtime results include
 Use `takten query navigation3d.inspect [dir]` or pass the same `query` object to MCP `navigation3d.inspect`. The default `map` query reads the baked surface of the selected project snapshot. Select a scene with `--scene` or name a map with `query.map` when several match. Read `profile` for the agent's clearance, `digest` for the baked map and `revision` for the project.
 
 ```sh
-bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/physics3d --limit 5 --json
-bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/physics3d --query '{"kind":"locate","map":"patrol","endpoint":{"point":[8,4,0],"horizontal":0.4,"vertical":0.2}}' --json
-bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/physics3d --query '{"kind":"route","from":{"point":[8,4,0],"horizontal":0.4,"vertical":0.2},"to":{"point":[1.5,0.7,0],"horizontal":0.3,"vertical":0.2},"partial":true}' --json
-bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/physics3d --step 3 --query '{"kind":"map"}' --json
+bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/frostline --limit 5 --json
+bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/frostline --query '{"kind":"locate","endpoint":{"point":[0,0,0],"horizontal":0.5,"vertical":0.5}}' --json
+bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/frostline --query '{"kind":"route","from":{"point":[0,0,0],"horizontal":0.5,"vertical":0.5},"to":{"point":[2,0,0],"horizontal":0.5,"vertical":0.5},"partial":true}' --json
+bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/frostline --step 3 --query '{"kind":"map"}' --json
 ```
 
 | Query kind | Result                                                                                                                                                                                                                                                                                                                     |
@@ -232,13 +232,13 @@ bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/physics3d
 | `agents`   | Active agents with their full numeric lifetimes, goals, corridors, next corners, traversal actions, requested and solved XZ velocity, and available senses.                                                                                                                                                                |
 | `senses`   | Active observers, including those without a navigation agent. Read `sampled` for the last completed sight check and `pending` and `deferred` for unfinished checks. `evidence` identifies the last remembered source (`sight`, `noise` or `none`), alongside `blocker`, `target` and `lastStep`.                           |
 
-For `agents` or `senses`, select a simulation with `--step`, a recording with `--recording` and `--step`, or a live MCP `run`. Filter either query by `lifetime`. In the harbor, call `run_start`, then `run_frames` with `{"run":"run-1","frames":6,"keys":{"KeyP":true}}`, substituting the returned handle. Read `navigation3d.inspect` with `{"run":"run-1","query":{"kind":"agents"}}` to see the 32 workers. Runtime results include the current `step`, `hash`, link `mapRevision`, navigation `limits` and `stats`. The agent and observer pages also report `perception` usage and limits when installed.
+For `agents` or `senses`, select a simulation with `--step`, a recording with `--recording` and `--step`, or a live MCP `run`. Filter either query by `lifetime`. Runtime results include the current `step`, `hash`, link `mapRevision`, navigation `limits` and `stats`. The agent and observer pages also report `perception` usage and limits when installed.
 
 Use `--expected-revision` to pin the project. Pass `nextCursor` as `--cursor` or MCP `cursor` with the same source, revision, state, query and limit. Restoring a live run invalidates its cursors. The default page has up to 50 rows, with a maximum of 100. Each request allows 3,600 simulated steps, 60 seconds and 128 KiB of output.
 
 ### Inspect a visual effect
 
-Save this request as `shield.json` and run `takten vfx-inspect shield.json examples/vfx --source disk --json`. Use `-` to read standard input. MCP `vfx.inspect` accepts the same object and optional `source` and `expectedRevision` fields. Choose `session` to sample accepted unsaved changes in an open editor.
+Save this request as `shield.json` and run `takten vfx-inspect shield.json ./my-game --source disk --json`. Use `-` to read standard input. MCP `vfx.inspect` accepts the same object and optional `source` and `expectedRevision` fields. Choose `session` to sample accepted unsaved changes in an open editor.
 
 ```json
 {
@@ -312,14 +312,14 @@ Each MCP server allows four inspections with a five-minute idle timeout. Inputs 
 
 For a second replay, supply `compare.reference` with up to 100 ordered samples. Each sample includes `step` and `hash`. Add the matching `lifetime` and `values` from a seek to attribute a difference to a field. A matching sample at 10 followed by a mismatch at 20 gives `firstDifference.from = 11` and `through = 20`. Consecutive observations can identify an exact boundary even if the final states agree.
 
-#### Replay regression in Lampwright
+#### Replay regression in Frostline
 
-Run these commands from the repository root. The last command can run again after editing the game. It tests a specific lamp's radius against the captured input, allowing earlier intentional changes.
+Run these commands from the repository root. The last command can run again after editing the game. It tests a specific entity field against the captured input, allowing earlier intentional changes.
 
 ```sh
-bun packages/tools/cli/src/main.ts run examples/lampwright --scene scenes/cellar.scene --steps 40 --record cellar.replay
-bun packages/tools/cli/src/main.ts replay-inspect cellar.replay examples/lampwright --query '{"op":"verify","mode":"exact"}' --json
-bun packages/tools/cli/src/main.ts replay-inspect cellar.replay examples/lampwright --query '{"op":"verify","mode":"candidate","assertion":{"step":40,"entity":"lamp-1/lamp","field":"PointLight2D.range","equals":520}}' --json
+bun packages/tools/cli/src/main.ts run examples/frostline --steps 40 --record relay.replay
+bun packages/tools/cli/src/main.ts replay-inspect relay.replay examples/frostline --query '{"op":"verify","mode":"exact"}' --json
+bun packages/tools/cli/src/main.ts replay-inspect relay.replay examples/frostline --query '{"op":"verify","mode":"candidate","assertion":{"step":40,"entity":"player","field":"Soldier.slot","equals":0}}' --json
 ```
 
 Exact verification requires a matching build and stops at the original fault. Candidate verification uses a fresh launch with compatible input and layout, requires an assertion at or beyond the recorded fault, and reports the original outcome separately from the candidate. A false or unevaluated assertion, missing baseline evidence, incompatible setup or insufficient input returns `passed: false` and a nonzero CLI exit. A fault report ending at 37 needs additional captured inputs for an assertion at 40.
@@ -620,11 +620,11 @@ takten dev ./my-room-game --room-peers 2
 The same command verifies exported Editor attempts and binary problem reports. The default project input includes accepted Editor changes when a session is attached. Use `--source disk` to verify saved inputs, or `--source session --expected-revision <revision>` to require a particular live snapshot.
 
 ```sh
-takten run examples/lampwright --steps 71 --record title.replay
-takten replay title.replay examples/lampwright --json
-takten run examples/lampwright --scene scenes/cellar.scene --steps 71 --record room.replay
-takten replay room.replay examples/lampwright --source disk
-takten replay edited.takten-repro examples/lampwright --json
+takten run examples/frostline --steps 71 --record run.replay
+takten replay run.replay examples/frostline --json
+takten run examples/frostline --scene scenes/relay.scene --steps 71 --record direct.replay
+takten replay direct.replay examples/frostline --source disk
+takten replay edited.takten-repro examples/frostline --json
 ```
 
 `result.checked` gives inclusive boundaries `from` and `through`, or `null` if verification could not start. A cursor of 66 with an available end of 71 leaves five steps after the Editor's paused frame. The CLI checks the available end and reports a missing suffix. Raw step numbers identify the input consumed. Edited boundary numbers identify the state after applying edits on arrival.
@@ -837,11 +837,11 @@ Projects inside this repository's workspace (`samples/`) also need a `package.js
 
 ## Field sources and edit impact
 
-From the repository root, inspect the first lamp in the cellar, then preview a shared change.
+From a project directory (or replacing `examples/frostline` with your project path), inspect a field's override chain and preview a shared prefab edit:
 
 ```fish
-echo '{"file":"scenes/cellar.scene","entity":"lamp-1/lamp","component":"PointLight2D","field":"range"}' | bun run takten explain - examples/lampwright --json
-echo '{"commands":[{"name":"component.set","input":{"file":"prefabs/lamp.prefab","entity":"lamp","component":"PointLight2D","fields":{"range":560}}}],"limit":2}' | bun run takten impact - examples/lampwright --json
+echo '{"file":"scenes/relay.scene","entity":"player","component":"Soldier","field":"slot"}' | bun run takten explain - examples/frostline --json
+echo '{"commands":[{"name":"component.set","input":{"file":"prefabs/lamp.prefab","entity":"lamp","component":"PointLight2D","fields":{"range":560}}}],"limit":2}' | takten impact - ./my-game --json
 ```
 
 MCP tools `explain` and `impact` take the same JSON objects. Use `source` in MCP or
@@ -874,13 +874,13 @@ const place: AuthoringScript<typeof project> = ({ seed }) => [
 export default place;
 ```
 
-From the repository root, preview [Lampwright's twelve linked lights](../../../examples/lampwright/scripts/place-lamps.author.ts). Save the plan outside the project so writing it keeps the reviewed revision valid. Read the plan before applying it.
+From a project directory with `scripts/place-lamps.author.ts`, preview an authoring script. Save the plan outside the project so writing it keeps the reviewed revision valid. Read the plan before applying it.
 
 ```fish
 set plan (mktemp)
-echo '{"script":"scripts/place-lamps.author.ts","seed":7,"args":{"spacing":160}}' | bun run takten script - examples/lampwright --trust-scripts --json > $plan
+echo '{"script":"scripts/place-lamps.author.ts","seed":7,"args":{"spacing":160}}' | takten script - ./my-game --trust-scripts --json > $plan
 cat $plan
-bun run takten script $plan examples/lampwright --trust-scripts --apply --json
+takten script $plan ./my-game --trust-scripts --apply --json
 ```
 
 In the Editor, open **Preview Authoring Script** from the command palette, choose the module and seed, then inspect the plan. Start MCP with `takten mcp [dir] --trust-scripts` to enable `script_preview` (same JSON input) and `script_apply` (pass the result as `plan`). The host grants trust. A request can only name a module inside that project. Preview runs trusted project code with local privileges for up to two seconds. The limits are 1,024 commands and 1 MiB of result data. Keep the script free of side effects. Undo covers returned commands only.

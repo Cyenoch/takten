@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { constants, cpSync, realpathSync, symlinkSync } from "node:fs";
+import { constants, cpSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { openWebView } from "@takten/tools-host";
 import { Schema } from "effect";
 
@@ -33,7 +33,7 @@ afterAll(() => rm(temp, { recursive: true, force: true }));
 
 const { engine, newProject } = cliIn(() => temp);
 
-/** A copy of the engine with its examples, so that nothing else that runs sees a change of it. */
+/** A copy of the engine with a minimal fixture project, so nothing else sees a change of it. */
 let copiedEngine: string | undefined;
 function engineCopy(): string {
   if (copiedEngine !== undefined) return copiedEngine;
@@ -46,15 +46,64 @@ function engineCopy(): string {
     mode: constants.COPYFILE_FICLONE,
     filter: copyFilter,
   });
-  cpSync(join(checkout, "examples"), join(copy, "examples"), {
-    recursive: true,
-    verbatimSymlinks: true,
-    mode: constants.COPYFILE_FICLONE,
-    filter: copyFilter,
-  });
   cpSync(join(checkout, "THIRD_PARTY_NOTICES.md"), join(copy, "THIRD_PARTY_NOTICES.md"));
   symlinkSync(join(checkout, "node_modules"), join(copy, "node_modules"));
   cpSync(join(checkout, "package.json"), join(copy, "package.json"));
+  const fixture = join(copy, "fixtures/camera-2d");
+  const writeFixture = (rel: string, text: string) => {
+    const target = join(fixture, rel);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, text);
+  };
+  writeFixture(
+    "takten.json",
+    JSON.stringify({ name: "camera-2d", startScene: "scenes/country.scene" }),
+  );
+  writeFixture(
+    "scenes/country.scene",
+    JSON.stringify({
+      entities: {
+        camera: { Transform2D: {}, Camera2D: { viewHeight: 1700 } },
+      },
+    }),
+  );
+  writeFixture(
+    "src/authoring.ts",
+    `import { authoring as camera } from "@takten/camera/authoring";
+import { DEFAULT_LAYERS } from "@takten/render";
+import { authoring as render } from "@takten/render/authoring";
+import { ComponentRegistry } from "@takten/scene";
+import { authoring as transform } from "@takten/transform/authoring";
+export const registry = new ComponentRegistry({
+  names: { layer: DEFAULT_LAYERS.defs.map((l) => l.name) },
+}).use(transform, render, camera);
+`,
+  );
+  writeFixture(
+    "src/main.ts",
+    `import { assetsPlugin } from "@takten/assets";
+import { cameraPlugin } from "@takten/camera";
+import { createApp } from "@takten/core";
+import { Platform } from "@takten/platform";
+import { headlessRender } from "@takten/render";
+import { pixiRender } from "@takten/render-pixi";
+import { scenesPlugin } from "@takten/scene/runtime";
+import { spritePlugin } from "@takten/sprite";
+import { transformPlugin } from "@takten/transform";
+import { Effect } from "effect";
+export const inputs = [];
+export const configure = Effect.fn("Camera2D.configure")(function* () {
+  const platform = yield* Platform;
+  return createApp()
+    .use(scenesPlugin)
+    .use(transformPlugin)
+    .use(assetsPlugin)
+    .use(spritePlugin)
+    .use(cameraPlugin)
+    .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender());
+});
+`,
+  );
   copiedEngine = realpathSync(join(copy, "packages"));
   // What the tools of the copy import must be the copy as well: the tests change it.
   const host = Bun.resolveSync("@takten/tools-host", join(copiedEngine, "tools/cli/src"));
@@ -76,7 +125,7 @@ async function writeKeepingTime(file: string, text: string): Promise<void> {
 const CHANGED = "the engine changed after the tools started";
 
 test("takten dev shows a restart instruction even while the page is loading", async () => {
-  const project = join(engineCopy(), "../examples/mapmaker");
+  const project = join(engineCopy(), "../fixtures/camera-2d");
   const servers: Bun.Subprocess[] = [];
   // The start-screen bundle uses this file, but authoring runs without it.
   const source = join(engineCopy(), "tools/build/src/runtime/start/web.ts");
@@ -193,7 +242,7 @@ test("takten dev shows a restart instruction even while the page is loading", as
 }, 180_000);
 
 test("takten dev: a rule of the engine that changes is not used by the server that runs, but by the next one", async () => {
-  const project = join(engineCopy(), "../examples/mapmaker");
+  const project = join(engineCopy(), "../fixtures/camera-2d");
   const servers: Bun.Subprocess[] = [];
   const serve = () => serveCopy(servers, "dev", project);
   // The scene's camera has a viewHeight of 1700.
@@ -228,7 +277,7 @@ test("takten dev: a rule of the engine that changes is not used by the server th
 
 // The server has the engine in memory from its start, long before it first reads the project's code.
 test("takten dev: the engine is compared with the one that the server started with, by content and not by time", async () => {
-  const project = join(engineCopy(), "../examples/mapmaker");
+  const project = join(engineCopy(), "../fixtures/camera-2d");
   const servers: Bun.Subprocess[] = [];
   const table = join(engineCopy(), "commands/src/table.ts");
   const text = await Bun.file(table).text();
@@ -260,7 +309,7 @@ const isClearedError = (message: unknown) =>
   message.clearError === true;
 
 test("takten editor: a file of the engine that the project's code shares is followed, and a change of it asks for a restart", async () => {
-  const project = join(engineCopy(), "../examples/mapmaker");
+  const project = join(engineCopy(), "../fixtures/camera-2d");
   const servers: Bun.Subprocess[] = [];
   const camera = join(engineCopy(), "features/camera/src/authoring.ts");
   const rule = await Bun.file(camera).text();
@@ -320,9 +369,9 @@ test("takten editor: a file of the engine that the project's code shares is foll
 }, 180_000);
 
 test("takten editor: a file of the engine that the project's code comes to share after the file changed is followed as well", async () => {
-  const project = join(engineCopy(), "../examples/mapmaker");
+  const project = join(engineCopy(), "../fixtures/camera-2d");
   const servers: Bun.Subprocess[] = [];
-  // Nothing of Mapmaker imports the animation package.
+  // Nothing in the fixture imports the animation package.
   const clips = join(engineCopy(), "features/animation/src/authoring.ts");
   const rule = await Bun.file(clips).text();
   const authoring = join(project, "src/authoring.ts");

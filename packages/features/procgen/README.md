@@ -185,7 +185,7 @@ const allow = (x: number, y: number) =>
 waveFunctionCollapse({ ...crypt.options, ...size, allow });
 ```
 
-With the rules of `examples/mapmaker`, which also join all rooms, 49 of 50 seeds worked: 0.4 s (median), 3.8 s at most. Other rooms appear in the space between; allow only walls, doors and floor there if that is too much.
+With crypt WFC rules that also join all rooms, 49 of 50 seeds worked: 0.4 s (median), 3.8 s at most. Other rooms appear in the space between; allow only walls, doors and floor there if that is too much.
 
 **Only a few of something.** Weights hardly help: an islet in the sample came back 17 to 20 times on 48x32 cells, also at a tenth of its weight. What is not in the sample never appears. To have a few, give the thing a tile that stands once in it and nowhere else in the sample, such as a rock in the middle of the islet, and count that tile: with `{ name: "few islets", count: ["rock"], max: 3 }` each of 10 maps had 3 pieces of land below 10 cells, in 64 ms instead of 49. The constraint counts tiles, not islets.
 
@@ -403,8 +403,6 @@ Listing `wfcKind` in `dataKinds` of `src/authoring.ts` registers the commands th
 - When it fails it changes nothing, and the error is the explanation and what to change, e.g. which cell not to keep.
 - It stops at 64x64 cells per call, and after a fixed amount of work, and then suggests a smaller region. The amount is counted and not timed, so the same input gives the same result on every machine.
 - The tool `explain_tiles` of `takten mcp` says for one cell which tiles were possible and what removed the others, and changes nothing. Without a cell it lists the seams of the region.
-
-`examples/mapmaker` is a project with both.
 
 `terrainTiles` gives the tiles of one block. Generation works on square neighbours: on hexagonal grids noise, points and terrains are fine, but "connected" means four neighbours.
 

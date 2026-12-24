@@ -15,7 +15,7 @@ export function expect(what: string, is: string, wanted: string): void {
 
 export type Person = ReturnType<typeof personAt>;
 
-/** Somebody does this, in lampwright with `scenes/cellar` open. It throws if something is wrong. */
+/** Somebody does this, in the workbench fixture with `scenes/cellar` open. It throws if something is wrong. */
 export interface Task {
   readonly title: string;
   readonly run: () => Promise<void>;

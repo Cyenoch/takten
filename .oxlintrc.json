@@ -833,8 +833,6 @@
         "examples/**/src/server/**",
         "examples/**/src/adapters/**",
         "examples/device-check/**",
-        "examples/tether/src/netPlayer.ts",
-        "examples/tether/src/testGame.ts",
         "**/*.test.ts",
         "**/*.test.tsx",
         "**/tests/**",

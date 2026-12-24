@@ -1794,7 +1794,7 @@ async function collisionProject(name: string) {
   const { root } = ctx.project.current;
   await Bun.write(
     join(root, source),
-    Bun.file(new URL("../../../../examples/physics3d/collision/gangway.glb", import.meta.url)),
+    Bun.file(new URL("../../media/tests/fixtures/gangway.glb", import.meta.url)),
   );
   const update = (x: number) =>
     Bun.write(

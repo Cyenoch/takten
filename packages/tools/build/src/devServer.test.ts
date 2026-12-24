@@ -124,10 +124,28 @@ test("an independent types command cannot invalidate an unchanged first page", a
 });
 
 test("code-only models and their private resources follow successful dev pages", async () => {
-  const root = join(temp, "code-model");
-  for (const dir of ["takten.json", "src", "assets", "scenes", "motions"]) {
-    await cp(join(ENGINE_ROOT, "../examples/spatial", dir), join(root, dir), { recursive: true });
-  }
+  const root = await newProject("code-model", {
+    "takten.json": JSON.stringify({
+      name: "code-model",
+      plugins: [{ use: "@takten/media/models" }],
+    }),
+    "src/main.ts": `import { createApp } from "@takten/core";
+import { assetsPlugin } from "@takten/assets";
+import { cameraPlugin } from "@takten/camera";
+import { graphics3D } from "@takten/graphics3d";
+import { pixiRender } from "@takten/render-pixi";
+import { spritePlugin } from "@takten/sprite";
+import { transformPlugin } from "@takten/transform";
+import { Effect } from "effect";
+export const modelFile = "head.voxel";
+export const configure = () => Effect.succeed(createApp().use(transformPlugin).use(assetsPlugin).use(spritePlugin).use(cameraPlugin).use(graphics3D()).use(pixiRender()));
+`,
+    "scenes/main.scene": JSON.stringify({ entities: {} }),
+  });
+  await Bun.write(
+    join(root, "assets/head.voxel"),
+    Bun.file(join(ENGINE_ROOT, "tools/media/tests/fixtures/head.voxel")),
+  );
   const plugin = join(root, "plugins/pending.ts");
   const pendingPlugin = `import { definePlugin } from "@takten/tools-host";
 import { Effect, Layer } from "effect";

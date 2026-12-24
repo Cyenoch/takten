@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { chmod, cp } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { chmod } from "node:fs/promises";
+import { join } from "node:path";
 import { regionPath } from "@takten/assets";
 import { openEditor } from "@takten/editor";
 import { ComponentRegistry } from "@takten/scene";
@@ -49,7 +49,7 @@ export const dataKinds = [vfxKind];`,
   );
   await Bun.write(
     join(root, "assets/glow.png"),
-    Bun.file(join(import.meta.dir, "../../../../examples/vfx/assets/glow.png")),
+    Bun.file(join(import.meta.dir, "../../../backends/render-pixi/pixels/fixtures/vfx/glow.png")),
   );
   return root;
 }
@@ -167,10 +167,45 @@ export const hand = {
 test("a transparent WebGL2 capture reports the unavailable live volume and rejects its bake", async () => {
   await using temp = await temporaryFolder("takten-plume-");
   const root = join(temp.path, "game");
-  await cp(join(import.meta.dir, "../../../../examples/vfx"), root, {
-    recursive: true,
-    filter: (path) => ![".takten", "node_modules", "dist"].includes(basename(path)),
-  });
+  await Bun.write(join(root, "takten.json"), JSON.stringify({ name: "plume" }));
+  await Bun.write(join(root, "scenes/main.scene"), JSON.stringify({ entities: {} }));
+  await Bun.write(
+    join(root, "assets/plume.vfx.json"),
+    JSON.stringify({
+      formatVersion: 2,
+      space: "spatial",
+      lifetime: { kind: "sustained", tail: 0 },
+      layers: [],
+    }),
+  );
+  await Bun.write(join(root, "src/main.ts"), game("plume.vfx.json"));
+  await Bun.write(
+    join(root, "src/authoring.ts"),
+    `import { vfxKind } from "@takten/animation/authoring";
+import type { VfxSubject } from "@takten/animation/vfx";
+import { Render } from "@takten/render";
+import { ComponentRegistry } from "@takten/scene";
+export const registry = new ComponentRegistry();
+export const dataKinds = [vfxKind];
+export const vfxSubjects: Record<string, VfxSubject> = {
+  "plume.vfx.json": {
+    contributions: ["plume"],
+    bakeable: ["plume"],
+    mount(app) {
+      return (_sample, muted) => {
+        if (muted.has("plume")) return { plume: "muted" };
+        return {
+          plume:
+            app.get(Render).backend === "webgpu"
+              ? true
+              : "live volume requires WebGPU",
+        };
+      };
+    },
+  },
+};
+`,
+  );
   const settings = {
     file: "assets/plume.vfx.json",
     layers: ["plume"],

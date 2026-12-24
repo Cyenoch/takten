@@ -87,7 +87,7 @@ The fixed order is `update` → `kinematicDrive` → `characterMotion` → `phys
 
 Set `place: true` on the binding to teleport on the next sample. First binding, reassignment and an open path wrap also place the deck and clear old support and interpolation. Closed seams stay continuous. After a physics pause, absolute targets resume by placement and clips use only the current delta. Losing a driver or removing the binding clears its velocity. Reusing an entity slot requires an explicit assignment of the new ID.
 
-Inspect `phase`, `sampleStep` and `targetX/Y/Rotation` against `solvedStep` and `solvedX/Y/Rotation` after physics. The [shuttle example](../../../examples/shuttle/README.md) runs both sources together.
+Inspect `phase`, `sampleStep` and `targetX/Y/Rotation` against `solvedStep` and `solvedX/Y/Rotation` after physics. Both path and clip sources can run together in the same world.
 
 ## Static ground
 

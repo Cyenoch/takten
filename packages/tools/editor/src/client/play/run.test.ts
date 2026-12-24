@@ -1,3 +1,5 @@
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createGameApp, getSubpackage, type GameModule } from "@takten/build/runtime";
 import { createTestGame } from "@takten/build/testing";
@@ -62,7 +64,7 @@ import {
   type UiNode,
 } from "@takten/ui";
 import { Effect, Exit, Layer, Scope } from "effect";
-import { beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 
 import { compileEditorTestModule, EDITOR_TEST_BUILD_TIMEOUT_MS } from "../../ui/testBundle";
 import {
@@ -94,9 +96,71 @@ import { spawnedName } from "./spawned";
 import { Timeline } from "./timeline";
 import { playEvents } from "./replayEvents";
 
-const LAMPWRIGHT = resolve(import.meta.dir, "../../../../../../examples/lampwright");
-const LAMPWRIGHT_MAIN: string = resolve(LAMPWRIGHT, "src/main.ts");
 const SCENE = "scenes/cellar.scene";
+const REPO_NODE_MODULES = resolve(import.meta.dir, "../../../node_modules");
+let debugFixtureRoot: string | undefined;
+let debugFixtureMain: string;
+
+afterAll(() => {
+  if (debugFixtureRoot) rmSync(debugFixtureRoot, { recursive: true, force: true });
+});
+
+async function ensureDebugFixture(): Promise<string> {
+  if (debugFixtureRoot) return debugFixtureRoot;
+  debugFixtureRoot = mkdtempSync(join(tmpdir(), "takten-play-debug-"));
+  symlinkSync(REPO_NODE_MODULES, join(debugFixtureRoot, "node_modules"));
+  debugFixtureMain = resolve(debugFixtureRoot, "src/main.ts");
+  await Bun.write(
+    join(debugFixtureRoot, "takten.json"),
+    JSON.stringify({ name: "play-debug-fixture", startScene: SCENE }),
+  );
+  await Bun.write(
+    join(debugFixtureRoot, SCENE),
+    JSON.stringify({
+      entities: {
+        actor: { Transform2D: { x: 100, y: 120 } },
+        beacon: { Transform2D: { x: 300, y: 240 } },
+      },
+    }),
+  );
+  await Bun.write(
+    join(debugFixtureRoot, "src/authoring.ts"),
+    `import { ComponentRegistry } from "@takten/scene";
+import { authoring as transform } from "@takten/transform/authoring";
+export const registry = new ComponentRegistry().use(transform);
+`,
+  );
+  await Bun.write(
+    debugFixtureMain,
+    `import { createApp, type AppOptions } from "@takten/core";
+import { Platform } from "@takten/platform";
+import { headlessRender } from "@takten/render";
+import { scenesPlugin } from "@takten/scene/runtime";
+import { Transform2D, transformPlugin } from "@takten/transform";
+import { Effect } from "effect";
+
+export const inputs = [];
+
+export const configure = Effect.fn("PlayDebugFixture.configure")(function* (options: AppOptions) {
+  const platform = yield* Platform;
+  const builder = createApp({ maxEntities: 64, deterministic: true, rollback: true, ...options })
+    .use(scenesPlugin)
+    .use(transformPlugin)
+    .use(headlessRender({ platform }));
+  builder.system("update", "fixture.move", ({ world }) => {
+    const actors = world.query(Transform2D);
+    return () => {
+      actors.each((_, t) => {
+        t.x += 1.5;
+      });
+    };
+  });
+  return builder;
+});
+`,
+  );
+  return debugFixtureRoot;
+}
 
 let buildPlaySubpackageWiring: typeof BuildPlaySubpackageWiringType;
 let createPlaySubpackageDataFiles: typeof CreatePlaySubpackageDataFilesType;
@@ -131,20 +195,22 @@ beforeAll(async () => {
 async function withEditorDebug(
   now: () => number = () => performance.now(),
 ): Promise<GameModule["configure"]> {
+  await ensureDebugFixture();
   return (options, start) =>
     Effect.gen(function* () {
       // Not before the test game generated the modules that it imports.
-      const { configure } = (yield* Effect.promise(() => import(LAMPWRIGHT_MAIN))) as GameModule;
+      const { configure } = (yield* Effect.promise(() => import(debugFixtureMain))) as GameModule;
       const platform = yield* Platform;
       const timed = { clock: { ...platform.clock, now } };
       return (yield* configure(options, start)).use(editorDebugPlugin(timed));
     });
 }
 
-test("600 steps of lampwright with and without debug recording produce identical state hashes", async () => {
+test("600 steps with and without debug recording produce identical state hashes", async () => {
+  const project = await ensureDebugFixture();
   const configure = await withEditorDebug();
-  const plain = await createTestGame(LAMPWRIGHT, { seed: 7, scene: SCENE, record: false });
-  const recorded = await createTestGame(LAMPWRIGHT, {
+  const plain = await createTestGame(project, { seed: 7, scene: SCENE, record: false });
+  const recorded = await createTestGame(project, {
     seed: 7,
     scene: SCENE,
     record: false,
@@ -167,12 +233,13 @@ test("600 steps of lampwright with and without debug recording produce identical
 
 test("debug recording reads the clock a fixed number of times a frame and keeps a fixed number of frames", async () => {
   // What it costs in time is measured by `bun run bench:engine`; here only what cannot depend on the machine.
+  const project = await ensureDebugFixture();
   let reads = 0;
   const configure = await withEditorDebug(() => {
     reads++;
     return reads * 0.01;
   });
-  const game = await createTestGame(LAMPWRIGHT, {
+  const game = await createTestGame(project, {
     seed: 7,
     scene: SCENE,
     record: false,

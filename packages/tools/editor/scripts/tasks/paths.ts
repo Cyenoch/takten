@@ -1,4 +1,5 @@
-import { existsSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync } from "node:fs";
+import { dirname } from "node:path";
 import { bakeCurve2d, mat2d, sampleCurve2d, type Vec2 } from "@takten/math";
 import type { PathDef } from "@takten/path";
 
@@ -7,10 +8,11 @@ import { expect, inspector, PLAY, t, type Person, type Task } from "../person";
 
 const CELLAR = "scenes/cellar.scene";
 
-/** Opens a temporary copy of lampwright augmented with `@takten/path` (authoring, pathKind and pathPlugin). */
+/** Opens a temporary copy of the workbench fixture augmented with `@takten/path` (authoring, pathKind and pathPlugin). */
 async function openPathProject(): Promise<TestEditor> {
-  const lab = await TestEditor.open("lampwright");
+  const lab = await TestEditor.open("workbench");
   const link = lab.file("node_modules/@takten/path");
+  mkdirSync(dirname(link), { recursive: true });
   if (!existsSync(link)) symlinkSync("../../../../packages/features/path", link);
 
   const authPath = lab.file("src/authoring.ts");

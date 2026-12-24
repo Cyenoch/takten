@@ -12,7 +12,7 @@ This backend implements [`@takten/render`](https://github.com/Cyenoch/takten/tre
 
 ## Mixed 2D and 3D frames
 
-Install [`graphics3D()`](https://github.com/Cyenoch/takten/tree/main/packages/features/graphics3d) in the game configuration and select the Pixi renderer. The [Foxfire example](https://github.com/Cyenoch/takten/tree/main/examples/spatial) uses a screen camera, a transparent portrait and a screen-space HUD. Pixi owns presentation. Three renders the spatial views into linear targets on the same WebGL2 context or WebGPU device. The resolved colors return to the normal Pixi viewport, effects and UI passes. Mixed WebGPU frames submit at the actual boundaries between renderers. The single-submit optimization above applies to planar games.
+Install [`graphics3D()`](https://github.com/Cyenoch/takten/tree/main/packages/features/graphics3d) in the game configuration and select the Pixi renderer. The [Frostline example](https://github.com/Cyenoch/takten/tree/main/examples/frostline) combines 3D views with a screen-space HUD. Pixi owns presentation. Three renders the spatial views into linear targets on the same WebGL2 context or WebGPU device. The resolved colors return to the normal Pixi viewport, effects and UI passes. Mixed WebGPU frames submit at the actual boundaries between renderers. The single-submit optimization above applies to planar games.
 
 Call `render.prepare(onProgress)` after loading the scene. The first half of progress covers Pixi. The second half compiles the spatial views and draws small offscreen color, transfer and selection passes. Preparation publishes neither a camera image nor a pick and advances no simulation time. A failed shader reports the backend, camera, pass and driver error through `PlatformError`. Wait for a complete displayed frame before requesting a screenshot.
 
@@ -94,7 +94,7 @@ The 3D camera, box and 2D sprite fixture built with Bun 1.5.0 on macOS arm64 and
 
 A separate run loaded a GLB with instanced and animated meshes through the host file and image APIs and observed a model texture upload on both targets. The simulated WebGL2 context records calls.
 
-The official WeChat and Douyin simulators also ran [Foxfire](../../../examples/spatial/README.md) with SDKs 3.18.1 and 4.33.0 respectively. Both displayed the skinned model and portrait and accepted taps on the 3D stone, its projected number and Restart. Mobile GPU precision and performance still need physical-device measurements.
+The official WeChat and Douyin simulators also ran a 3D skinned-model showcase with SDKs 3.18.1 and 4.33.0 respectively, displaying skinned models and portrait views and handling 3D picking. Mobile GPU precision and performance still need physical-device measurements.
 
 ## Limits
 

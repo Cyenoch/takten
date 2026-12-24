@@ -147,7 +147,7 @@ export function tasks(person: Person): readonly Task[] {
         await key("Escape");
 
         // Verify Text2D has the nine-place control and does NOT offer the anchor viewport tool.
-        const textLab = await TestEditor.open("lampwright");
+        const textLab = await TestEditor.open("workbench");
         try {
           const authFile = textLab.file("src/authoring.ts");
           const authSrc = await Bun.file(authFile).text();

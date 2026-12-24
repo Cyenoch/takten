@@ -127,9 +127,7 @@ export default defineDatabase({ tables: { factions, units, constants } });
     const repoRoot = resolve(import.meta.dir, "../../../../..");
     const exampleDirs = [
       join(repoRoot, "examples/device-check"),
-      join(repoRoot, "examples/tether"),
-      join(repoRoot, "examples/mapmaker"),
-      join(repoRoot, "examples/lampwright"),
+      join(repoRoot, "examples/frostline"),
     ];
 
     const allDiagnostics = await Effect.runPromise(
@@ -912,13 +910,23 @@ export default definePlugin({
     }
   });
 
-  test("synthesizes real engine plugin Config schema from examples/lampwright", async () => {
-    const repoRoot = resolve(import.meta.dir, "../../../../..");
-    const lampwrightDir = join(repoRoot, "examples/lampwright");
+  test("synthesizes real engine plugin Config schema from a project using @takten/build/navigation", async () => {
+    const navProjectDir = await createTempProject(
+      "real-nav-plugin-schema",
+      {
+        name: "real-nav-plugin-schema",
+        startScene: "scenes/main.scene",
+        plugins: [{ use: "@takten/build/navigation", config: { scenes: ["scenes/main.scene"] } }],
+      },
+      {
+        "scenes/main.scene": JSON.stringify({ entities: {} }),
+        "src/main.ts": "export const configure = () => {};\n",
+      },
+    );
 
     const synthesized = await Effect.runPromise(
       Effect.gen(function* () {
-        const project = yield* Effect.tryPromise(() => loadProject(lampwrightDir));
+        const project = yield* Effect.tryPromise(() => loadProject(navProjectDir));
         const specs = yield* loadProjectPluginSpecs(project);
         return yield* synthesizeTaktenSchema(
           specs.map((spec) => ({

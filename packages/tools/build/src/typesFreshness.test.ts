@@ -1,5 +1,5 @@
 import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
-import { cpSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createHostEffect } from "@takten/tools-host";
@@ -9,24 +9,95 @@ import { BuildServiceKey, buildTools, detectStaleTypes } from "./index";
 
 setDefaultTimeout(30_000);
 
-const examples = resolve(import.meta.dir, "../../../../examples");
+const mediaFixtures = resolve(import.meta.dir, "../../media/tests/fixtures");
 const tempDir = mkdtempSync(join(tmpdir(), "takten-types-freshness-"));
 
 afterAll(() => {
   rmSync(tempDir, { recursive: true, force: true });
 });
 
-function copyExample(example: string, name: string) {
+async function createTablesProject(name: string) {
   const root = join(tempDir, name);
-  cpSync(join(examples, example), root, {
-    recursive: true,
-    filter: (path) => !/\/(?:\.takten|dist|node_modules)$/.test(path),
-  });
+  mkdirSync(root, { recursive: true });
+  await Bun.write(
+    join(root, "takten.json"),
+    JSON.stringify({
+      name: "tables-fixture",
+      startScene: "scenes/main.scene",
+      i18n: { dir: "locales", source: "en", locales: ["zh-CN"], module: "src/messages.ts" },
+      tables: "src/tables.ts",
+    }),
+  );
+  await Bun.write(
+    join(root, "src/tables.ts"),
+    `import { col, defineDatabase, defineTable } from "@takten/tables/schema";
+const lamps = defineTable("lamps", {
+  columns: {
+    id: col.id(),
+    nameKey: col.message(),
+    lightRadius: col.num({ min: 1 }),
+    energy: col.num({ min: 0 }),
+    note: col.devNote(),
+  },
+});
+export default defineDatabase({ tables: { lamps } });
+`,
+  );
+  await Bun.write(
+    join(root, "src/messages.ts"),
+    `import { defineI18n } from "@takten/i18n";
+import { localePaths, localeSubpackages, sourceCatalog, type MessageParamsMap } from "@project/messages";
+export const Texts = defineI18n<MessageParamsMap>()({
+  source: "en",
+  catalog: sourceCatalog,
+  locales: localePaths,
+  subpackages: localeSubpackages,
+});
+`,
+  );
+  await Bun.write(join(root, "src/main.ts"), `export const configure = () => {};\n`);
+  await Bun.write(
+    join(root, "locales/en.messages"),
+    `${JSON.stringify({ "lamp.oil.name": "Oil Lamp" }, null, 2)}\n`,
+  );
+  await Bun.write(
+    join(root, "locales/zh-CN.messages"),
+    `${JSON.stringify({ "lamp.oil.name": "油灯" }, null, 2)}\n`,
+  );
+  await Bun.write(
+    join(root, "tables/lamps.csv"),
+    `id,nameKey,lightRadius,energy,note\noil,lamp.oil.name,180,1.2,Starter lamp\n`,
+  );
+  await Bun.write(join(root, "scenes/main.scene"), JSON.stringify({ entities: {} }));
+  return root;
+}
+
+async function createCollisionProject(name: string) {
+  const root = join(tempDir, name);
+  mkdirSync(root, { recursive: true });
+  await Bun.write(
+    join(root, "takten.json"),
+    JSON.stringify({
+      name: "collision-fixture",
+      startScene: "scenes/main.scene",
+      plugins: [{ use: "@takten/media/collision" }],
+    }),
+  );
+  await Bun.write(join(root, "src/main.ts"), `export const configure = () => {};\n`);
+  await Bun.write(join(root, "scenes/main.scene"), JSON.stringify({ entities: {} }));
+  await Bun.write(
+    join(root, "collision/gangway.collision.json"),
+    Bun.file(join(mediaFixtures, "gangway.collision.json")),
+  );
+  await Bun.write(
+    join(root, "collision/gangway.glb"),
+    Bun.file(join(mediaFixtures, "gangway.glb")),
+  );
   return root;
 }
 
 test("detectStaleTypes distinguishes missing, fresh, and stale inputs across CSV tables, schemas, messages, and scenes", async () => {
-  const root = copyExample("lampwright", "freshness-cycle");
+  const root = await createTablesProject("freshness-cycle");
 
   await Effect.runPromise(
     Effect.scoped(
@@ -115,7 +186,7 @@ test("detectStaleTypes distinguishes missing, fresh, and stale inputs across CSV
 });
 
 test("freshness follows collision recipes, referenced files outside assets and the published catalog", async () => {
-  const root = copyExample("physics3d", "collision");
+  const root = await createCollisionProject("collision");
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {

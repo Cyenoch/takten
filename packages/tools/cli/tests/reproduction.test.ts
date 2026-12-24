@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { recordingFromBytes, type Recording } from "@takten/replay";
 import { buildReproduction, type ReproV2 } from "@takten/report";
 import { cliIn, SCENE } from "./testbed";
@@ -42,9 +42,69 @@ async function check(project: string, bundle: ReproV2 | object) {
   return { code: result.code, ...JSON.parse(result.stdout) };
 }
 
-test("Lampwright normal and direct runs retain the cursor at 66 and verify through 71", async () => {
-  const root = resolve(import.meta.dir, "../../../../examples/lampwright");
+test("normal and direct scene launches retain the cursor at 66 and verify through 71", async () => {
+  const root = join(temp, "repro-direct");
   const file = "scenes/cellar.scene";
+  await Bun.write(
+    join(root, "takten.json"),
+    JSON.stringify({ name: "repro-direct", startScene: file }),
+  );
+  await Bun.write(
+    join(root, file),
+    JSON.stringify({ entities: { hero: { Transform2D: { x: 120, y: 80 } } } }),
+  );
+  await Bun.write(
+    join(root, "src/authoring.ts"),
+    `import { ComponentRegistry } from "@takten/scene";
+import { authoring as transform } from "@takten/transform/authoring";
+export const registry = new ComponentRegistry().use(transform);
+`,
+  );
+  await Bun.write(
+    join(root, "src/main.ts"),
+    `import { createApp, type AppOptions } from "@takten/core";
+import { defineBinaryResource, u32, u8 } from "@takten/ecs";
+import { Platform } from "@takten/platform";
+import { headlessRender } from "@takten/render";
+import { scenesPlugin } from "@takten/scene/runtime";
+import { Transform2D, transformPlugin } from "@takten/transform";
+import { Effect } from "effect";
+
+const Run = defineBinaryResource("Run", { stage: u8(0), steps: u32(0) });
+
+export const inputs = [];
+
+export const configure = Effect.fn("ReproDirect.configure")(function* (
+  options: AppOptions,
+  { scene }: { readonly scene?: string | undefined } = {},
+) {
+  const platform = yield* Platform;
+  const builder = createApp({ maxEntities: 64, deterministic: true, rollback: true, ...options })
+    .resource(Run)
+    .use(scenesPlugin)
+    .use(transformPlugin)
+    .use(headlessRender({ platform }));
+  builder.startup((app) => {
+    const run = app.world.resource(Run);
+    run.stage = scene ? 1 : 0;
+    run.steps = 0;
+  });
+  builder.system("update", "repro.step", ({ world }) => {
+    const actors = world.query(Transform2D);
+    return () => {
+      const run = world.resource(Run);
+      run.steps += 1;
+      if (run.stage === 1) {
+        actors.each((_, t) => {
+          t.x += 1;
+        });
+      }
+    };
+  });
+  return builder;
+});
+`,
+  );
   const initial = [];
   for (const direct of [false, true]) {
     const path = join(temp, "lamp.replay");

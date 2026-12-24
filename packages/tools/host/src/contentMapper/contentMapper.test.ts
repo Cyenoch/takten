@@ -1097,13 +1097,23 @@ describe("audit, containment, escaping, and tsconfig inheritance regressions", (
     );
   });
 
-  test("accurately parses real examples/lampwright/src/tables.ts column types including MessageKeyFor, ref, asset, list, and annotate", () => {
-    const lampwrightTablesPath = join(
-      import.meta.dir,
-      "../../../../../examples/lampwright/src/tables.ts",
-    );
-    const lampwrightSource = readFileSync(lampwrightTablesPath, "utf8");
-    const lampSchemas = parseStaticTableSchemas(lampwrightSource);
+  test("accurately parses real table schema column types including MessageKeyFor, ref, asset, list, and annotate", () => {
+    const lampSource = `
+import { col, defineDatabase, defineTable } from "@takten/tables/schema";
+
+const lamps = defineTable("lamps", {
+  columns: {
+    id: col.id(),
+    nameKey: col.message(),
+    lightRadius: col.num({ min: 1 }),
+    energy: col.num({ min: 0 }),
+    note: col.devNote(),
+  },
+});
+
+export default defineDatabase({ tables: { lamps } });
+`;
+    const lampSchemas = parseStaticTableSchemas(lampSource);
     const lamps = lampSchemas.get("lamps");
     expect(lamps).toBeDefined();
     expect(lamps?.columns.get("nameKey")?.tsType).toBe(

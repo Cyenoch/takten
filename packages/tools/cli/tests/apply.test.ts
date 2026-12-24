@@ -423,7 +423,7 @@ export const dataKinds = [vfxKind, vfxLibraryKind, curveKind];`,
     const source = "head.voxel";
     await Bun.write(
       join(project, source),
-      Bun.file(new URL("../../../../examples/spatial/assets/head.voxel", import.meta.url)),
+      Bun.file(new URL("../../media/tests/fixtures/head.voxel", import.meta.url)),
     );
     const recipe = { source, name: "head", kind: "decompose", requestedParts: 4 };
     await Bun.write(join(project, file), JSON.stringify({ source, name: "head", kind: "hull" }));

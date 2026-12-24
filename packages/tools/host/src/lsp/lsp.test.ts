@@ -11,6 +11,7 @@ import {
   chmodSync,
   cpSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -37,10 +38,121 @@ import type { TsApiModules } from "./tsApi";
 
 setDefaultTimeout(30_000);
 
-const EXAMPLE = resolve(import.meta.dir, "../../../../../examples/lampwright");
 const CLI = resolve(import.meta.dir, "../../../cli/src/main.ts");
-/** The example with types of its own, so that no other test has to have generated them in the checkout. */
+/** Self-contained fixture project with types of its own, so no other test depends on checkout artifacts. */
 let LAMPWRIGHT: string;
+
+function writeLspFixture(root: string): void {
+  const write = (rel: string, text: string) => {
+    const target = join(root, rel);
+    mkdirSync(resolve(target, ".."), { recursive: true });
+    writeFileSync(target, text);
+  };
+  write(
+    "takten.json",
+    JSON.stringify({ name: "lsp-fixture", startScene: "scenes/cellar.scene" }, null, 2) + "\n",
+  );
+  write("tsconfig.json", JSON.stringify({ extends: "./.takten/tsconfig.json" }, null, 2) + "\n");
+  write("scenes/cellar.scene", JSON.stringify({ entities: {} }, null, 2) + "\n");
+  write(
+    "src/components.ts",
+    [
+      'import { bool, defineComponent, f64, u32, u8 } from "@takten/ecs";', // 1
+      "", // 2
+      "", // 3
+      "", // 4
+      "", // 5
+      "", // 6
+      "", // 7
+      "", // 8
+      "", // 9
+      "", // 10
+      "", // 11
+      "", // 12
+      "export const StrikePhase = { none: 0, swing: 1, hits: 2, recover: 3 } as const;", // 13
+      "", // 14
+      'export const Hero = defineComponent("Hero", {', // 15
+      "  faceX: f64(1),", // 16
+      "  faceY: f64(0),", // 17
+      "  strike: u8(StrikePhase.none),", // 18
+      "  dash: u8(0),", // 19
+      "  dashWait: u8(0),", // 20
+      "});", // 21
+      "", // 22
+      "", // 23
+      "", // 24
+      "", // 25
+      "/** Whatever can be hit. For the hero, `hp` is the flame. */", // 26
+      'export const Vital = defineComponent("Vital", {', // 27
+      "  hp: u8(2),", // 28
+      "  max: u8(2),", // 29
+      "  safe: u8(0),", // 30
+      "  pushX: f64(0),", // 31
+      "  pushY: f64(0),", // 32
+      "  /** Share of a push it takes. */", // 33
+      "  light: f64(1),", // 34
+      "  hitBy: u32(0),", // 35
+      "});", // 36
+      ...Array.from({ length: 36 }, () => ""), // 37..72
+      "/** Opens when every lamp of the room burns. */", // 73
+      'export const Gate = defineComponent("Gate", { open: bool(false) });', // 74
+      "", // 75
+      "/** Next to an ambient light. */", // 76
+      'export const Dark = defineComponent("Dark", { energy: f64(1), dawn: f64(3) });', // 77
+      "",
+    ].join("\n"),
+  );
+  write(
+    "src/combat.ts",
+    [
+      'import type { World } from "@takten/ecs";',
+      'import { Vital } from "./components";',
+      "export function damage(world: World) {",
+      "  const q1 = world.query(Vital);",
+      "  const q2 = world.query(Vital);",
+      "  const q3 = world.query(Vital);",
+      "  const q4 = world.query(Vital);",
+      "  const q5 = world.query(Vital);",
+      "  const q6 = world.query(Vital);",
+      "  const q7 = world.query(Vital);",
+      "  const q8 = world.query(Vital);",
+      "  const q9 = world.query(Vital);",
+      "  const q10 = world.query(Vital);",
+      "  return q1.count() + q2.count() + q3.count() + q4.count() + q5.count() + q6.count() + q7.count() + q8.count() + q9.count() + q10.count();",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  write(
+    "src/authoring.ts",
+    [
+      'import { ComponentRegistry, defineAuthoring } from "@takten/scene";',
+      'import { authoring as transform } from "@takten/transform/authoring";',
+      'import { Dark, Gate, Hero, Vital } from "./components";',
+      "export const registry = new ComponentRegistry().use(",
+      "  transform,",
+      "  defineAuthoring({ components: [[Hero], [Vital], [Gate], [Dark]] }),",
+      ");",
+      "",
+    ].join("\n"),
+  );
+  write(
+    "src/main.ts",
+    [
+      'import { createApp } from "@takten/core";',
+      'import { transformPlugin } from "@takten/transform";',
+      'import { Effect } from "effect";',
+      'import { damage } from "./combat";',
+      "export const useDamage = damage;",
+      "export const configure = () => Effect.succeed(createApp().use(transformPlugin));",
+      "",
+    ].join("\n"),
+  );
+  write(
+    "scripts/paint.ts",
+    "export function ellipse(rx: number, ry: number) { return rx * ry; }\n",
+  );
+}
 
 function runWithLsp<A, E>(
   options: string | ProjectLspOptions,
@@ -55,10 +167,7 @@ let tempDir: string;
 beforeAll(() => {
   tempDir = mkdtempSync(join(tmpdir(), "engine-lsp-test-"));
   LAMPWRIGHT = join(tempDir, "lampwright-example");
-  cpSync(EXAMPLE, LAMPWRIGHT, {
-    recursive: true,
-    filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-  });
+  writeLspFixture(LAMPWRIGHT);
   const types = Bun.spawnSync([process.execPath, CLI, "types", LAMPWRIGHT], { stderr: "pipe" });
   if (types.exitCode !== 0) throw new Error(`takten types failed: ${types.stderr.toString()}`);
 });
@@ -2911,6 +3020,8 @@ test("diagnostics skip hidden directories (.archived, .agents, .claude, .codex) 
     project,
     Effect.gen(function* () {
       const lsp = yield* ProjectLsp;
+      const unpulled = yield* SubscriptionRef.get(lsp.diagnostics);
+      yield* startupDiagnostics(lsp, unpulled);
       const initial = yield* lsp.refreshDiagnostics();
       // Narrowing exclude in tsconfig.json drops previously reported diagnostics on the next notify.
       yield* Effect.promise(() =>
@@ -2963,6 +3074,8 @@ test("actively opened excluded TS file retains live diagnostics across refresh a
     project,
     Effect.gen(function* () {
       const lsp = yield* ProjectLsp;
+      const unpulled = yield* SubscriptionRef.get(lsp.diagnostics);
+      yield* startupDiagnostics(lsp, unpulled);
       const beforeOpen = yield* lsp.refreshDiagnostics();
 
       // Open the unincluded file and verify live diagnostics appear and survive refreshDiagnostics().

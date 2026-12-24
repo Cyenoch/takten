@@ -759,7 +759,7 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
       join(project, "takten.json"),
       JSON.stringify({ name: "code-ws-test", plugins: [{ use: "@takten/media/collision" }] }),
     );
-    const example = join(ENGINE_ROOT, "../examples/physics3d/collision");
+    const example = join(ENGINE_ROOT, "tools/media/tests/fixtures");
     mkdirSync(join(project, "collision"));
     copyFileSync(join(example, "gangway.glb"), join(project, source));
     const insensitive = isCaseInsensitiveRoot(project);

@@ -35,43 +35,19 @@ export async function atmosphere(host: HTMLElement, signal: AbortSignal) {
     return app.stage.addChild(new Sprite({ texture, anchor: 0.5 }));
   }
 
-  const flame = light();
-  const horizon = light();
   const sparks = Array.from({ length: 64 }, light);
   let seconds = 0;
   app.ticker.add(({ deltaMS }) => {
     seconds += deltaMS / 1000;
-    const snow = host.dataset.game === "frostline";
-    flame.visible = horizon.visible = !snow;
-    flame.tint = horizon.tint = 0xffbb51;
-    const x = 1216;
-    const y = 425;
-    flame.position.set(x, y);
-    flame.scale.set(1.6 + 0.15 * detSin(5 * seconds) + 0.09 * detSin(11 * seconds));
-    flame.alpha = 0.68 + 0.14 * detSin(7 * seconds);
-    horizon.position.set(970, 282);
-    horizon.scale.set(4.2, 1.3);
-    horizon.alpha = 0.28 + 0.16 * detSin(seconds * 1.7);
-
     for (const [i, spark] of sparks.entries()) {
       const near = i < 16;
       const depth = near ? 1 : ((i % 5) + 1) / 5;
       const phase = (i * 0.618 + seconds * (near ? 0.33 : 0.05 + 0.045 * depth)) % 1;
       const sway = detSin(i + seconds * depth) * 24 * depth;
       spark.alpha = detSin(phase * Math.PI) * (0.8 + 0.2 * detSin(i + seconds * 3));
-      spark.scale.set(0.09 + depth * 0.2);
-      spark.tint = snow ? 0xd5efff : 0xffbc56;
-      if (snow) {
-        spark.scale.set(0.045 + depth * 0.12);
-        spark.position.set(((i * 283 + phase * 370) % 1792) - 60 + sway, phase * 1010 - 32);
-      } else if (near) {
-        spark.position.set(x + phase * sway, y - phase * (92 + i * 4));
-      } else {
-        spark.position.set(
-          390 + ((i * 283) % 1240) + sway,
-          840 - ((i * 97) % 340) - phase * 280 * depth,
-        );
-      }
+      spark.tint = 0xd5efff;
+      spark.scale.set(0.045 + depth * 0.12);
+      spark.position.set(((i * 283 + phase * 370) % 1792) - 60 + sway, phase * 1010 - 32);
     }
   });
 

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { cp, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -9,6 +9,7 @@ import { recordingFromBytes } from "@takten/replay";
 import { Effect } from "effect";
 import { serveMcpEffect } from "../src/mcp/server";
 import { projectTools, type ProjectTools } from "../src/mcp/tools";
+import { writeHarborFixture } from "./fixtures/harbor/writeHarborFixture";
 import { cliIn, connectAgent, openTestTools } from "./testbed";
 
 const tool = "navigation3d.inspect";
@@ -19,10 +20,7 @@ const route = { kind: "route", from: upper, to: lower, partial: true };
 async function harbor() {
   const root = await mkdtemp(join(tmpdir(), "takten-nav-inspection-"));
   const project = join(root, "physics3d");
-  for (const file of ["assets", "collision", "scenes", "src", "takten.json"])
-    await cp(join(import.meta.dir, "../../../../examples/physics3d", file), join(project, file), {
-      recursive: true,
-    });
+  await writeHarborFixture(project, "harbor-nav");
   return {
     project,
     ...cliIn(() => root),

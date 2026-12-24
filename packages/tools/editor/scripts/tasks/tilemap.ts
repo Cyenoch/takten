@@ -72,7 +72,7 @@ export function tasks(_person: Person): readonly Task[] {
     {
       title: "sort tile layers from menu and keyboard, keep other maps intact, undo byte for byte",
       run: async () => {
-        const copy = await TestEditor.open("lampwright");
+        const copy = await TestEditor.open("workbench");
         try {
           const cellarMapFile = copy.file("assets/cellar.tilemap.json");
           const otherMapFile = copy.file("assets/glasshouse.tilemap.json");
@@ -182,7 +182,7 @@ export function tasks(_person: Person): readonly Task[] {
     {
       title: "delete a tile layer across scene and prefab, refuse blockers, undo byte for byte",
       run: async () => {
-        const copy = await TestEditor.open("lampwright");
+        const copy = await TestEditor.open("workbench");
         try {
           // Add a 3rd layer "decor" shown by 2 scene entities (decor-a, decor-b) and 1 prefab entity (decor-p),
           // plus a 4th layer "guarded" whose entity has a child entity to test child blocking.

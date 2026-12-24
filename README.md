@@ -17,7 +17,7 @@
   <a href="docs/llms.txt">Reference</a>
 </p>
 
-![Lampwright paused in the Takten editor, with the entity tree in light mode, the Inspector in dark mode, and recorded movement on the timeline.](docs/images/editor.png)
+![The Takten editor with the entity tree in light mode, the Inspector in dark mode, and recorded movement on the timeline.](docs/images/editor.png)
 
 > **Work in progress.** Takten is in active development. Public APIs, interfaces, and engine design may change at any time, including changes that require updates to game code or project files.
 
@@ -47,27 +47,23 @@ You can also use [the ECS on its own](packages/ecs/README.md#quick-start) with `
 
 ## 3D in Takten
 
-For rigid bodies, characters and collisions, run `bun run takten dev examples/physics3d --no-server`. The [physics plugin](packages/features/physics3d/README.md) runs the same fixed steps with a renderer or in a headless game. The [Rapier backend](packages/backends/physics3d-rapier/README.md) covers rollback costs and mini-game packaging.
-
-[Foxfire](examples/spatial/README.md) follows a fox through a clearing. Tap the glowing stone to move the fox, or press its number. Both inputs record the same command for replay. An owl opens its wings as the fox runs. A second camera draws a live portrait of the [animated fox](examples/spatial/README.md#art).
-
-![Foxfire after the first catch, with the fox on stone 2 and a gold firefly above stone 3.](docs/images/foxfire.png)
+[Frostline](examples/frostline/README.md) is the flagship 3D showcase: a deterministic 32-combatant snow-outpost battle royale combining voxel models, skeletal animation blending, 3D physics (Rapier), 3D navigation, spatial audio, dynamic weather and mini-game subpackage splitting.
 
 Run the game from the repository root.
 
 ```sh
 bun install
-bun run takten dev examples/spatial
+bun run takten dev examples/frostline
 ```
 
-To edit the clearing, run `bun run takten editor examples/spatial`, open `scenes/meadow.scene` and select **3D** in the viewport.
+To edit the outpost, run `bun run takten editor examples/frostline`, open `scenes/relay.scene` and select **3D** in the viewport.
 
-To add 3D to a game, register [`graphics3D()`](packages/features/graphics3d/README.md#registration) after `cameraPlugin` and before the renderer. Three.js draws the 3D views and PixiJS composites them with sprites and UI on one GPU device. A 2D build omits the 3D renderer and models registered through `@takten/media/models`.
+To add 3D to a game, register [`graphics3D()`](packages/features/graphics3d/README.md#registration) after `cameraPlugin` and before the renderer. Three.js draws the 3D views and PixiJS composites them with sprites and UI on one GPU device. A 2D build omits the 3D renderer and models registered through `@takten/media/models`. For rigid bodies, characters and collisions, see the [3D physics plugin](packages/features/physics3d/README.md) and the [Rapier backend](packages/backends/physics3d-rapier/README.md).
 
-- **Bring in a model.** Enable [`@takten/media/models`](packages/tools/media/README.md#taktenmediamodels), drop a self-contained GLB into the [3D viewport](packages/tools/editor/README.md#spatial-editing) and preview its animation clips.
-- **Build and paint a prop.** Open `assets/head.voxel` in Assets. [Move one eye](examples/spatial/README.md#edit-one-eye), inspect the 12-triangle result in **Delivery**, then place it in the scene. The [CLI and MCP tools](packages/tools/cli/README.md#voxel-models-and-motion) can review the same change by part, color and budget.
-- **Animate a model.** Open `owl.voxel` or `Fox.glb` and choose **Animate**. [Bind the wings or key a head turn](examples/spatial/README.md#animate-the-owl-and-fox), then use a [game clip](packages/features/animation/README.md#game-clips-for-3d-models) for events, layers and transitions.
-- **Choose a target.** Use WebGL2 on the web and in WeChat and Douyin Mini Games. Browser WebGPU is opt-in. The native desktop example uses a 2D configuration.
+- **Bring in a model.** Enable [`@takten/media/models`](packages/tools/media/README.md#taktenmediamodels), drop a self-contained GLB or `.voxel` model into the [3D viewport](packages/tools/editor/README.md#spatial-editing) and preview its animation clips.
+- **Build and paint a prop.** Open a `.voxel` asset in Assets, edit parts and palette colors, inspect triangle budgets in **Delivery**, then place it in the scene. The [CLI and MCP tools](packages/tools/cli/README.md#voxel-models-and-motion) can review the same change by part, color and budget.
+- **Animate a model.** Open a rigged `.voxel` or `.glb` model and choose **Animate**, then use a [game clip](packages/features/animation/README.md#game-clips-for-3d-models) for events, layers and transitions.
+- **Choose a target.** Use WebGL2 on the web and in WeChat and Douyin Mini Games. Browser WebGPU is opt-in.
 - **Upgrade existing code.** Check `view.kind` before using 2D coordinates. Custom renderers declare `RenderApi.spatial`. See the [mixed-view migration guide](packages/render/README.md#migrating-to-mixed-views).
 
 ## How Takten works
@@ -117,35 +113,31 @@ Try this prompt on a new `my-game` project:
 
 - **Live editor cooperation.** If the project is open in the editor, edits appear there as one unsaved agent undo step; otherwise they are written to disk. Run `save` before `run_start`, `run`, `screenshot`, `check`, or `audit_render` when edits are still unsaved.
 - **Project docs for agents.** Run `bunx takten@alpha docs` inside your project to generate `.takten/docs/llms.txt` with your game's own components and commands. Built-in entries live in [docs/llms.txt](docs/llms.txt).
-- **Inside this repo.** Use `bun run takten mcp examples/lampwright` instead of `bunx takten@alpha mcp`. See the [CLI and MCP guide](packages/tools/cli/README.md#editing-from-outside-the-editor) for full details and editing rules.
+- **Inside this repo.** Use `bun run takten mcp examples/frostline` instead of `bunx takten@alpha mcp`. See the [CLI and MCP guide](packages/tools/cli/README.md#editing-from-outside-the-editor) for full details and editing rules.
 
 ## Examples
 
-To try Lampwright, run these commands from the repository root with Bun 1.5.0.
+To try Frostline, run these commands from the repository root with Bun 1.5.0.
 
 ```sh
 bun install
-bun run takten editor examples/lampwright
+bun run takten editor examples/frostline
 ```
 
 In the editor window, press **Play**. Pause the game and scrub the timeline to inspect an earlier step.
 
-| Project                                         | What to try                                                                                  |
-| ----------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| [Lampwright](examples/lampwright/README.md)     | Carry a flame through a cellar. Watch how walls cast shadows and enemies coordinate attacks. |
-| [Tether](examples/tether/README.md)             | Swing a weight at another player. Play on one keyboard or over the network with rollback.    |
-| [Mapmaker](examples/mapmaker/README.md)         | Press Space to generate another tilemap from a painted sample.                               |
-| [Foxfire](examples/spatial/README.md)           | Chase fireflies with a 3D fox. Paint the owl, animate its wings and replay the hunt.         |
-| [Sunshift](examples/physics3d/README.md)        | Push a crate onto a plate, cross the moving lift and fire a flare on the rooftop.            |
-| [Device Check](examples/device-check/README.md) | Test input, audio, and rendering on phones and mini-game hosts.                              |
+| Project                                         | What to try                                                                                                           |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| [Frostline](examples/frostline/README.md)       | 3D snow-outpost battle royale with 31 rivals, skeletal animation blending, 3D navigation, Rapier physics and weather. |
+| [Device Check](examples/device-check/README.md) | Test input, audio, and rendering on phones and mini-game hosts.                                                       |
 
 ## Source ownership
 
-In Lampwright, where would you change a lamp?
+Where does a value live in a Takten project?
 
-- **Every lamp** inherits a light range of `520` from the [lamp prefab](examples/lampwright/prefabs/lamp.prefab).
-- **One lamp** gets its position from the [cellar scene](examples/lampwright/scenes/cellar.scene). Select `lamp-2` to see its overrides at `x = 2352`, `y = 344`.
-- **Whether a lamp is lit** changes during play. The [room systems](examples/lampwright/src/rooms.ts) update the [Lamp component](examples/lampwright/src/components.ts). Stopping play leaves the prefab intact.
+- **Shared defaults** live in a `.prefab` file (for example, a lamp prefab setting `PointLight2D.range = 520`).
+- **Per-instance overrides** live in a `.scene` file (for example, overriding one instance's position or light range).
+- **Runtime state** changes during play through deterministic systems and resets when Play stops, leaving source prefabs and scenes intact.
 
 <details>
 <summary>How defaults, variants, and overrides resolve</summary>
@@ -169,7 +161,7 @@ Every editable value has one authoritative source at each override level. Editor
 
 For example, set the range on one lamp to `600`, then change the prefab range to `560`. That lamp keeps its range of `600`. Revert its override to inherit `560`.
 
-The [authoring registry](examples/lampwright/src/authoring.ts) marks `lit`, `glow`, and `energy` as runtime state. The [hero](examples/lampwright/src/hero.ts) can light a lamp and [enemies](examples/lampwright/src/foes.ts) can put it out.
+Fields marked `{ state: true }` in `src/authoring.ts` belong to runtime simulation systems rather than authored scene data.
 
 </details>
 
@@ -265,7 +257,7 @@ packages/
   features/    one package per feature contract (transform, sprite, camera, graphics3d, physics2d, tilemap, ...)
   backends/    implementations of feature contracts (render-pixi, physics2d-box2d, physics2d-rapier, audio-*, ...)
   tools/       host, build, session, cli, editor, desktop, media, voxel, release, relay, save-server
-examples/      device-check, lampwright, mapmaker, spatial, tether
+examples/      frostline, device-check
 docs/          generated component/command docs (llms.txt, commands/, components/) and the specification catalog (specs/)
 openspec/      canonical specifications (specs/) and change proposals (changes/)
 ```
@@ -379,9 +371,9 @@ The pages in [docs](docs/llms.txt) come from these entries and the doc comments 
 bun run check                                            # typecheck + bun lint + format:check + docs:check
 bun run test                                             # all package and example tests
 bun run bench:engine                                     # engine workloads, including WebGL2 and WebGPU on macOS
-bun packages/tools/cli/src/main.ts dev examples/lampwright
-bun packages/tools/cli/src/main.ts editor examples/mapmaker
-bun packages/tools/cli/src/main.ts check examples/lampwright
+bun packages/tools/cli/src/main.ts dev examples/frostline
+bun packages/tools/cli/src/main.ts editor examples/frostline
+bun packages/tools/cli/src/main.ts check examples/frostline
 ```
 
 [Apache 2.0 license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Security](SECURITY.md)

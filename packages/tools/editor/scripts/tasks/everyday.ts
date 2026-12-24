@@ -26,7 +26,7 @@ export function tasks(person: Person): readonly Task[] {
         const before = await valueOf("Position X");
         await fill(input("Position X"), "600");
         expect("x", await valueOf("Position X"), "600");
-        await key("Escape");
+        await editor.focusCanvas();
         await key("Meta+z");
         expect("x after undo", await valueOf("Position X"), before);
       },

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { cp, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { loadAuthoring } from "@takten/build";
 import { openEditor } from "@takten/editor";
 import { openWebView } from "@takten/tools-host";
@@ -9,14 +9,109 @@ import { serializeDocument } from "@takten/scene";
 import { openWebSocket, SessionClient, SOCKET_PATH } from "@takten/session/client";
 import { cliIn, connectAgent, openTestTools } from "./testbed";
 
-test("Editor, CLI and MCP follow the same eight Lampwright occurrences through preview, commit and undo", async () => {
+async function createLampProject(root: string): Promise<void> {
+  await Bun.write(
+    join(root, "takten.json"),
+    JSON.stringify({ name: "lamp-inspect", startScene: "scenes/cellar.scene" }),
+  );
+  await Bun.write(
+    join(root, "src/authoring.ts"),
+    `import { authoring as light2d } from "@takten/light2d/authoring";
+import { DEFAULT_LAYERS } from "@takten/render";
+import { ComponentRegistry } from "@takten/scene";
+import { authoring as transform } from "@takten/transform/authoring";
+export const registry = new ComponentRegistry({
+  names: { layer: DEFAULT_LAYERS.defs.map((l) => l.name), light2d: ["walls"] },
+}).use(transform, light2d);
+`,
+  );
+  await Bun.write(
+    join(root, "src/main.ts"),
+    `import { createApp } from "@takten/core";
+import { light2dPlugin } from "@takten/light2d";
+import { Platform } from "@takten/platform";
+import { headlessRender } from "@takten/render";
+import { pixiRender } from "@takten/render-pixi";
+import { scenesPlugin } from "@takten/scene/runtime";
+import { transformPlugin } from "@takten/transform";
+import { Effect } from "effect";
+export const inputs = [];
+export const configure = Effect.fn("LampInspect.configure")(function* () {
+  const platform = yield* Platform;
+  return createApp()
+    .use(scenesPlugin)
+    .use(transformPlugin)
+    .use(light2dPlugin)
+    .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender());
+});
+`,
+  );
+  await Bun.write(
+    join(root, "prefabs/lamp.prefab"),
+    JSON.stringify({
+      root: "lamp",
+      entities: {
+        lamp: {
+          Transform2D: {},
+          PointLight2D: { color: "#ffb860", energy: 0.48, range: 520 },
+        },
+      },
+    }),
+  );
+  await Bun.write(
+    join(root, "scenes/cellar.scene"),
+    JSON.stringify({
+      entities: {
+        ambient: { Transform2D: {} },
+        "lamp-1": {
+          prefab: "prefabs/lamp",
+          overrides: { lamp: { Transform2D: { x: 1120, y: 344 } } },
+        },
+        "lamp-2": {
+          prefab: "prefabs/lamp",
+          overrides: { lamp: { Transform2D: { x: 2352, y: 344 } } },
+        },
+        "lamp-3": {
+          prefab: "prefabs/lamp",
+          overrides: { lamp: { Transform2D: { x: 800, y: 760 } } },
+        },
+        "lamp-4": {
+          prefab: "prefabs/lamp",
+          overrides: { lamp: { Transform2D: { x: 1900, y: 760 } } },
+        },
+      },
+    }),
+  );
+  await Bun.write(
+    join(root, "scenes/glasshouse.scene"),
+    JSON.stringify({
+      entities: {
+        "lamp-5": {
+          prefab: "prefabs/lamp",
+          overrides: { lamp: { Transform2D: { x: 640, y: 240 } } },
+        },
+        "lamp-6": {
+          prefab: "prefabs/lamp",
+          overrides: { lamp: { Transform2D: { x: 1280, y: 240 } } },
+        },
+        "lamp-7": {
+          prefab: "prefabs/lamp",
+          overrides: { lamp: { Transform2D: { x: 640, y: 720 } } },
+        },
+        "lamp-8": {
+          prefab: "prefabs/lamp",
+          overrides: { lamp: { Transform2D: { x: 1280, y: 720 } } },
+        },
+      },
+    }),
+  );
+}
+
+test("Editor, CLI and MCP follow the same eight prefab occurrences through preview, commit and undo", async () => {
   const temp = await mkdtemp(join(tmpdir(), "takten-inspect-"));
   try {
     const root = join(temp, "game");
-    await cp(resolve(import.meta.dir, "../../../../examples/lampwright"), root, {
-      recursive: true,
-      filter: (path) => !/(?:\.takten|dist)$/.test(path),
-    });
+    await createLampProject(root);
     const tools = await openTestTools(root);
     const live = await tools.serveLive({ port: 0, authoring: await loadAuthoring(tools.project) });
     const socket = new URL(SOCKET_PATH, live.url);
@@ -174,10 +269,7 @@ test("Inspector targets overridden axes, restores selection on cancel and refres
   const temp = await mkdtemp(join(tmpdir(), "takten-inspector-"));
   try {
     const root = join(temp, "game");
-    await cp(resolve(import.meta.dir, "../../../../examples/lampwright"), root, {
-      recursive: true,
-      filter: (path) => !/(?:\.takten|dist)$/.test(path),
-    });
+    await createLampProject(root);
     const tools = await openTestTools(root);
     const editor = await openEditor(tools.host, 0);
     const agent = await connectAgent(root);

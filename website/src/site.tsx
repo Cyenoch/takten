@@ -150,7 +150,7 @@ export function Site({ zh }: { zh: boolean }) {
           role="region"
           aria-label={zh ? "示例游戏" : "Featured games"}
           onKeyDown={(e) => {
-            if (e.metaKey || e.altKey || e.ctrlKey) return;
+            if (games.length <= 1 || e.metaKey || e.altKey || e.ctrlKey) return;
             if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
               e.preventDefault();
               const delta = e.key === "ArrowRight" ? 1 : -1;
@@ -167,12 +167,19 @@ export function Site({ zh }: { zh: boolean }) {
             }
           }}
           onPointerDown={(e) => {
-            if (!e.isPrimary || e.button !== 0 || (e.target as Element).closest("a,button")) return;
+            if (
+              games.length <= 1 ||
+              !e.isPrimary ||
+              e.button !== 0 ||
+              (e.target as Element).closest("a,button")
+            )
+              return;
             e.currentTarget.setPointerCapture(e.pointerId);
             origin.current = { x: e.clientX, time: e.timeStamp, pointer: e.pointerId };
           }}
           onPointerMove={(e) => {
             if (
+              games.length <= 1 ||
               origin.current?.pointer !== e.pointerId ||
               matchMedia("(prefers-reduced-motion: reduce)").matches
             )
@@ -298,20 +305,24 @@ export function Site({ zh }: { zh: boolean }) {
                   <Icon name={motion === "playing" ? "pause" : "play"} size={18} />
                 </button>
               )}
-              <button
-                {...stylex.props(styles.action, styles.round)}
-                onClick={() => step(-1)}
-                aria-label={zh ? "上一个示例" : "Previous game"}
-              >
-                <Icon name="back" size={20} />
-              </button>
-              <button
-                {...stylex.props(styles.action, styles.round)}
-                onClick={() => step(1)}
-                aria-label={zh ? "下一个示例" : "Next game"}
-              >
-                <Icon name="forward" size={20} />
-              </button>
+              {games.length > 1 && (
+                <>
+                  <button
+                    {...stylex.props(styles.action, styles.round)}
+                    onClick={() => step(-1)}
+                    aria-label={zh ? "上一个示例" : "Previous game"}
+                  >
+                    <Icon name="back" size={20} />
+                  </button>
+                  <button
+                    {...stylex.props(styles.action, styles.round)}
+                    onClick={() => step(1)}
+                    aria-label={zh ? "下一个示例" : "Next game"}
+                  >
+                    <Icon name="forward" size={20} />
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -340,8 +351,8 @@ export function Site({ zh }: { zh: boolean }) {
               height="860"
               alt={
                 zh
-                  ? "放大查看 Lampwright 的场景树、灯光和时间轴"
-                  : "Enlarge the Lampwright scene tree, lighting and timeline in Takten"
+                  ? "放大查看 Takten 编辑器中的场景树、灯光和时间轴"
+                  : "Enlarge the scene tree, lighting and timeline in the Takten editor"
               }
             />
           </a>

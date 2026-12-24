@@ -225,9 +225,7 @@ test("mask pieces keep source identities through fractional pivot and unit edits
 });
 
 test("voxel contact ignores paint and delivery, bounded decomposition never truncates", async () => {
-  const head = await Bun.file(
-    new URL("../../../../../examples/spatial/assets/head.voxel", import.meta.url),
-  ).json();
+  const head = await Bun.file(new URL("../../tests/fixtures/head.voxel", import.meta.url)).json();
   const encode = () => new TextEncoder().encode(JSON.stringify(head));
   const voxel = { ...recipe, source: "head.voxel" };
   const initial = await bake(file, voxel, encode());

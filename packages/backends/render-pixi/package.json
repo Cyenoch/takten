@@ -42,6 +42,7 @@
     "@takten/physics2d": "workspace:*",
     "@takten/physics2d-box2d": "workspace:*",
     "@takten/procgen": "workspace:*",
+    "@takten/replay": "workspace:*",
     "@takten/tools-host": "workspace:*",
     "sharp": "0.35.6"
   },

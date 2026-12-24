@@ -6,14 +6,14 @@ import { Effect } from "effect";
 
 import { editorDebugPlugin } from "../src/client/play/debug";
 
-/** What the editor's per-frame debug recording costs a frame of lampwright, against the same game without it. */
-const LAMPWRIGHT = resolve(import.meta.dir, "../../../../examples/lampwright");
-const SCENE = "scenes/cellar.scene";
+/** What the editor's per-frame debug recording costs a frame of frostline, against the same game without it. */
+const FROSTLINE = resolve(import.meta.dir, "../../../../examples/frostline");
+const SCENE = "scenes/relay.scene";
 
 const configure: NonNullable<TestGameOptions["configure"]> = (options, start) =>
   Effect.gen(function* () {
     // Not before the test game generated the modules that it imports.
-    const game = (yield* Effect.promise(() => import(resolve(LAMPWRIGHT, "src/main.ts")))) as {
+    const game = (yield* Effect.promise(() => import(resolve(FROSTLINE, "src/main.ts")))) as {
       readonly configure: NonNullable<TestGameOptions["configure"]>;
     };
     const platform = yield* Platform;
@@ -22,7 +22,7 @@ const configure: NonNullable<TestGameOptions["configure"]> = (options, start) =>
   });
 
 async function frameMs(withDebug: boolean): Promise<number> {
-  const game = await createTestGame(LAMPWRIGHT, {
+  const game = await createTestGame(FROSTLINE, {
     seed: 7,
     scene: SCENE,
     record: false,
@@ -47,6 +47,6 @@ for (let round = 0; round < 5; round++) {
 }
 overheads.sort((a, b) => a - b);
 console.log(
-  `editor debug recording: median ${(overheads[2] as number).toFixed(3)} ms per frame of lampwright ` +
+  `editor debug recording: median ${(overheads[2] as number).toFixed(3)} ms per frame of frostline ` +
     `(min ${(overheads[0] as number).toFixed(3)}, max ${(overheads[4] as number).toFixed(3)}; budget 0.2)`,
 );

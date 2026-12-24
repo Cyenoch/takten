@@ -14,9 +14,7 @@ import {
 import { applyMotion, inspectMotion } from "../src/models/motion";
 import { compileModel } from "../src/models/compile";
 
-const fox = await Bun.file(
-  new URL("../../../../examples/spatial/assets/Fox.glb", import.meta.url),
-).bytes();
+const fox = await Bun.file(new URL("./fixtures/Fox.glb", import.meta.url)).bytes();
 test("Fox inspection exposes the source hierarchy, skin and all supplied actions", async () => {
   const model = await inspectMotion(fox, "Fox.glb");
   expect(Object.values(model.targets).filter((node) => node.role === "joint")).toHaveLength(24);

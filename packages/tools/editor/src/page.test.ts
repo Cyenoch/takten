@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { chmodSync } from "node:fs";
-import { copyFile, cp, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -112,23 +112,140 @@ test("a project with a refused import opens, and the page knows the place until 
   }
 });
 
+const HARBOR_SCENE = resolve(ENGINE_ROOT, "tools/cli/tests/fixtures/harbor/harbor.scene");
+const MEDIA_FIXTURES = resolve(ENGINE_ROOT, "tools/media/tests/fixtures");
+const EDITOR_FIXTURES = resolve(import.meta.dir, "../tests/fixtures");
+
+function silentWav(): Uint8Array {
+  const buf = Buffer.alloc(46);
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(38, 4);
+  buf.write("WAVEfmt ", 8);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(8000, 24);
+  buf.writeUInt32LE(16000, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36);
+  buf.writeUInt32LE(2, 40);
+  return new Uint8Array(buf);
+}
+
 async function copyHarbor(name: string) {
   const project = join(root, name);
-  for (const file of ["src", "assets", "collision", "takten.json"]) {
-    await cp(resolve(ENGINE_ROOT, "../examples/physics3d", file), join(project, file), {
-      recursive: true,
-    });
-  }
+  await Bun.write(
+    join(project, "takten.json"),
+    JSON.stringify({
+      name: "harbor-page",
+      startScene: "scenes/harbor.scene",
+      plugins: [{ use: "@takten/media/collision" }],
+    }),
+  );
+  await Bun.write(join(project, "assets/lift.wav"), silentWav());
+  await Bun.write(
+    join(project, "collision/gangway.collision.json"),
+    Bun.file(join(MEDIA_FIXTURES, "gangway.collision.json")),
+  );
+  await Bun.write(
+    join(project, "collision/gangway.glb"),
+    Bun.file(join(MEDIA_FIXTURES, "gangway.glb")),
+  );
+  await Bun.write(
+    join(project, "src/harbor.ts"),
+    `import { DEFAULT_BUSES } from "@takten/audio";
+import { defineComponent, enumField, u32 } from "@takten/ecs";
+import { DEFAULT_LAYERS } from "@takten/render";
+export const names = {
+  bus: DEFAULT_BUSES,
+  layer: DEFAULT_LAYERS.defs.map((layer) => layer.name),
+  navigation: ["patrol"],
+  physics3d: ["harbor", "patrol"],
+};
+export const harbor = "scenes/harbor.scene";
+export const Delivery = defineComponent("Delivery", {
+  phase: enumField(["loading", "boarding", "riding", "aiming", "lit"]),
+  elapsed: u32(),
+  boarding: u32(),
+});
+`,
+  );
+  await Bun.write(
+    join(project, "src/geometry.ts"),
+    `import { baked } from "@project/collision";
+import { geometryCatalog3D } from "@takten/physics3d";
+export const geometry = geometryCatalog3D(baked);
+`,
+  );
+  await Bun.write(
+    join(project, "src/authoring.ts"),
+    `import { spatialAuthoring as ai } from "@takten/ai/authoring";
+import { authoring as audio } from "@takten/audio/authoring";
+import { authoring as camera } from "@takten/camera/authoring";
+import { authoring as graphics } from "@takten/graphics3d/authoring";
+import { spatialAuthoring as navigation } from "@takten/navigation/authoring";
+import type { MapRecipe3D } from "@takten/navigation/spatial";
+import { physics3dAuthoring } from "@takten/physics3d/authoring";
+import { ComponentRegistry, defineAuthoring } from "@takten/scene";
+import { authoring as transform } from "@takten/transform/authoring";
+import { geometry } from "./geometry";
+import { Delivery, harbor, names } from "./harbor";
+export const registry = new ComponentRegistry({ names }).use(
+  transform,
+  ai,
+  navigation,
+  audio,
+  camera,
+  graphics,
+  physics3dAuthoring(geometry),
+  defineAuthoring({
+    components: [[Delivery, { fields: { phase: { state: true }, elapsed: { state: true }, boarding: { state: true } } }]],
+  }),
+);
+export const navigation3D: MapRecipe3D[] = [
+  {
+    name: "patrol",
+    scene: harbor,
+    profile: { radius: 0.12, height: 0.4, climb: 0.11, slope: 38, cellSize: 0.1, cellHeight: 0.05 },
+    links: [
+      {
+        name: "lift",
+        action: "ride",
+        start: { point: [1.5, 0.7, 0], horizontal: 0.3, vertical: 0.2 },
+        end: { point: [5.5, 4, 0], horizontal: 0.3, vertical: 0.2 },
+      },
+    ],
+  },
+];
+`,
+  );
+  await Bun.write(
+    join(project, "src/main.ts"),
+    `import { createApp } from "@takten/core";
+import { Platform } from "@takten/platform";
+import { headlessRender } from "@takten/render";
+import { pixiRender } from "@takten/render-pixi";
+import { scenesPlugin } from "@takten/scene/runtime";
+import { transformPlugin } from "@takten/transform";
+import { Effect } from "effect";
+export const inputs = [];
+export const configure = Effect.fn("HarborPage.configure")(function* () {
+  const platform = yield* Platform;
+  return createApp()
+    .use(scenesPlugin)
+    .use(transformPlugin)
+    .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender());
+});
+`,
+  );
   return project;
 }
 
 test("Play captures an unsaved ramp transform as content while keeping the loaded code", async () => {
   const project = await copyHarbor("collision-play");
   const scene = "scenes/harbor.scene";
-  await Bun.write(
-    join(project, scene),
-    Bun.file(resolve(ENGINE_ROOT, "../examples/physics3d", scene)),
-  );
+  await Bun.write(join(project, scene), Bun.file(HARBOR_SCENE));
   const env = await createEditorTestHost(project);
   const opened = await openEditor(env.host, 0);
   const { origin } = new URL(opened.url);
@@ -182,7 +299,7 @@ test("a cold editor opens a scene with no walkable ground without publishing a p
       expect(await Bun.file(collision).exists()).toBe(false);
 
       const scene = "scenes/harbor.scene";
-      await copyFile(resolve(ENGINE_ROOT, "../examples/physics3d", scene), join(project, scene));
+      await Bun.write(join(project, scene), Bun.file(HARBOR_SCENE));
       const page = async () => {
         const refreshed = await fetch(origin);
         expect(refreshed.status).toBe(200);
@@ -691,10 +808,209 @@ test("nobody hears of the new name of a picture while its rename is at work, nor
 });
 
 async function copyMapmaker(destination: string): Promise<void> {
-  await cp(resolve(ENGINE_ROOT, "../examples/mapmaker"), destination, {
-    recursive: true,
-    filter: (src) => !src.includes("/node_modules") && !src.includes("/.takten"),
-  });
+  await Bun.write(
+    join(destination, "takten.json"),
+    JSON.stringify({ name: "mapmaker", startScene: "scenes/crypt.scene" }),
+  );
+  for (const file of [
+    "crypt.png",
+    "country.png",
+    "crypt.tileset.json",
+    "country.tileset.json",
+    "crypt.wfc.json",
+    "country.wfc.json",
+    "orchard.tilemap.json",
+    "country.tilemap.json",
+    "crypt.tilemap.json",
+  ]) {
+    await Bun.write(
+      join(destination, "assets", file),
+      Bun.file(join(EDITOR_FIXTURES, "mapmaker", file)),
+    );
+  }
+  for (const file of ["country.scene", "orchard.scene", "crypt.scene"]) {
+    await Bun.write(
+      join(destination, "scenes", file),
+      Bun.file(join(EDITOR_FIXTURES, "mapmaker", file)),
+    );
+  }
+  await Bun.write(
+    join(destination, "src/orchard.ts"),
+    `import { cellRandom, CHUNK_SIZE, parseCell, type TilemapGenerator } from "@takten/tilemap";
+const tree = parseCell("1:5,0");
+const grass = parseCell("1:0,0");
+const orchard: TilemapGenerator<number> = {
+  version: 1,
+  options: (r) => r.only("density").at("density").number(0, 1),
+  create:
+    ({ seed, options: density }) =>
+    (_layer, cx, cy) =>
+      Uint32Array.from({ length: CHUNK_SIZE * CHUNK_SIZE }, (_, index) => {
+        const x = cx * CHUNK_SIZE + (index % CHUNK_SIZE);
+        const y = cy * CHUNK_SIZE + Math.floor(index / CHUNK_SIZE);
+        return y !== 0 && x % 2 === 0 && cellRandom(seed, x, y) < density ? tree : grass;
+      }),
+};
+export const generators = { orchard };
+`,
+  );
+  await Bun.write(
+    join(destination, "src/authoring.ts"),
+    `import { authoring as camera } from "@takten/camera/authoring";
+import { generateTiles, wfcKind } from "@takten/procgen/authoring";
+import { DEFAULT_LAYERS } from "@takten/render";
+import { authoring as render } from "@takten/render/authoring";
+import { ComponentRegistry } from "@takten/scene";
+import {
+  authoring as tilemap,
+  tilemapCommands,
+  tilemapKindWithGenerators,
+  tilesetKind,
+} from "@takten/tilemap/authoring";
+import { authoring as transform } from "@takten/transform/authoring";
+import { generators } from "./orchard";
+export const registry: ComponentRegistry = new ComponentRegistry({
+  names: { layer: DEFAULT_LAYERS.defs.map((layer) => layer.name) },
+}).use(transform, render, camera, tilemap);
+export const maps = tilemapKindWithGenerators(generators);
+export const dataKinds = [tilesetKind, maps, wfcKind];
+export const commands = [...tilemapCommands, generateTiles];
+`,
+  );
+  await Bun.write(
+    join(destination, "src/main.ts"),
+    `import { assetsPlugin } from "@takten/assets";
+import { cameraPlugin } from "@takten/camera";
+import { createApp, type AppOptions } from "@takten/core";
+import { Platform } from "@takten/platform";
+import { wfcPlugin } from "@takten/procgen/tilemap";
+import { headlessRender } from "@takten/render";
+import { pixiRender, pixiTilemap } from "@takten/render-pixi";
+import { spritePlugin } from "@takten/sprite";
+import { tilemapPlugin } from "@takten/tilemap";
+import { transformPlugin } from "@takten/transform";
+import { Effect } from "effect";
+import { generators } from "./orchard";
+export const inputs = [];
+export const configure = Effect.fn("MapmakerFixture.configure")(function* (options: AppOptions) {
+  const platform = yield* Platform;
+  const app = createApp({ maxEntities: 64, deterministic: true, rollback: true, ...options })
+    .use(transformPlugin)
+    .use(assetsPlugin)
+    .use(spritePlugin)
+    .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender())
+    .use(cameraPlugin)
+    .use(tilemapPlugin({ files: platform, generators }))
+    .use(wfcPlugin({ files: platform }));
+  if (platform.name !== "headless") app.use(pixiTilemap());
+  return app;
+});
+`,
+  );
+}
+
+async function createLampPageFixture(project: string): Promise<void> {
+  await Bun.write(
+    join(project, "takten.json"),
+    JSON.stringify({ name: "lamp-page", startScene: "scenes/cellar.scene" }),
+  );
+  await Bun.write(
+    join(project, "assets/cellar.png"),
+    Bun.file(join(EDITOR_FIXTURES, "lamp-lit.png")),
+  );
+  await Bun.write(
+    join(project, "prefabs/lamp.prefab"),
+    JSON.stringify({
+      root: "lamp",
+      entities: { lamp: { Transform2D: {}, PointLight2D: { range: 520 } } },
+    }),
+  );
+  await Bun.write(
+    join(project, "scenes/cellar.scene"),
+    JSON.stringify({
+      entities: {
+        floor: { Transform2D: { x: 1200, y: 500 }, Sprite: { texture: "cellar.png" } },
+        "lamp-1": {
+          prefab: "prefabs/lamp",
+          overrides: { lamp: { Transform2D: { x: 200, y: 200 } } },
+        },
+        "lamp-2": {
+          prefab: "prefabs/lamp",
+          overrides: { lamp: { Transform2D: { x: 2400, y: 1200 } } },
+        },
+      },
+    }),
+  );
+  await Bun.write(join(project, "scenes/glasshouse.scene"), JSON.stringify({ entities: {} }));
+  await Bun.write(
+    join(project, "src/authoring.ts"),
+    `import { authoring as light2d } from "@takten/light2d/authoring";
+import { DEFAULT_LAYERS } from "@takten/render";
+import { ComponentRegistry } from "@takten/scene";
+import { authoring as sprite } from "@takten/sprite/authoring";
+import { authoring as transform } from "@takten/transform/authoring";
+export const registry = new ComponentRegistry({
+  names: { layer: DEFAULT_LAYERS.defs.map((l) => l.name), light2d: ["walls"] },
+}).use(transform, sprite, light2d);
+`,
+  );
+  await Bun.write(
+    join(project, "src/main.ts"),
+    `import { assetsPlugin } from "@takten/assets";
+import { createApp } from "@takten/core";
+import { light2dPlugin } from "@takten/light2d";
+import { Platform } from "@takten/platform";
+import { headlessRender } from "@takten/render";
+import { pixiRender } from "@takten/render-pixi";
+import { scenesPlugin } from "@takten/scene/runtime";
+import { spritePlugin } from "@takten/sprite";
+import { transformPlugin } from "@takten/transform";
+import { Effect } from "effect";
+export const inputs = [];
+export const configure = Effect.fn("LampPage.configure")(function* () {
+  const platform = yield* Platform;
+  return createApp()
+    .use(scenesPlugin)
+    .use(transformPlugin)
+    .use(assetsPlugin)
+    .use(spritePlugin)
+    .use(light2dPlugin)
+    .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender());
+});
+`,
+  );
+  await Bun.write(
+    join(project, "scripts/place-lamps.author.ts"),
+    `import type { AuthoringScript } from "@takten/commands";
+import { createRng } from "@takten/math";
+import type * as authoring from "../src/authoring";
+const placeLamps: AuthoringScript<typeof authoring> = ({ files, args, seed }) => {
+  const file = "scenes/cellar.scene";
+  if (!files[file]) throw new Error(\`Missing \${file}\`);
+  const spacing = args.spacing ?? 160;
+  if (typeof spacing !== "number" || spacing <= 0) throw new Error("Expected positive spacing");
+  const random = createRng(seed);
+  return Array.from({ length: 12 }, (_, i) => ({
+    name: "prefab.instantiate" as const,
+    input: {
+      file,
+      entity: \`hall-lamp-\${i + 1}\`,
+      prefab: "prefabs/lamp",
+      ...(i > 0 ? { parent: "hall-lamp-1" } : {}),
+      overrides: {
+        lamp: {
+          Transform2D: {
+            x: i === 0 ? 256 : i * spacing,
+            y: i === 0 ? 320 : Math.floor(random() * 32),
+          },
+        },
+      },
+    },
+  }));
+};
+export default placeLamps;
+`,
+  );
 }
 
 async function waitInView<T>(
@@ -744,11 +1060,7 @@ const CLICK_HELPER = `(() => {
 test("Editor script preview and apply share the live project revision and the user's undo step", async () => {
   const project = join(root, "script-plan");
   const script = "scripts/place-lamps.author.ts";
-  await cp(resolve(ENGINE_ROOT, "../examples/lampwright"), project, {
-    recursive: true,
-    filter: (src) =>
-      !src.includes("/node_modules") && !src.includes("/.takten") && !src.includes("/dist"),
-  });
+  await createLampPageFixture(project);
   const env = await createEditorTestHost(project);
   const { url, token, stop } = await openEditor(env.host, 0);
   const observer = await env.openSession();
@@ -1339,11 +1651,7 @@ async function openHiddenWorkspace(view: Bun.WebView, url: string, token: string
 
 test("the hidden workspace draws and fits the first scene before handing off without animation frames", async () => {
   const project = join(root, "scene-startup");
-  await cp(resolve(ENGINE_ROOT, "../examples/lampwright"), project, {
-    recursive: true,
-    filter: (src) =>
-      !src.includes("/node_modules") && !src.includes("/.takten") && !src.includes("/dist"),
-  });
+  await createLampPageFixture(project);
   const env = await createEditorTestHost(project);
   const { url, token, stop } = await openEditor(env.host, 0);
   try {

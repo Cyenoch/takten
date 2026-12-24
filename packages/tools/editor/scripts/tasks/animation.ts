@@ -400,7 +400,7 @@ export function tasks(person: Person): readonly Task[] {
     {
       title: "change keys of an imported clip, and what the import wrote stays",
       run: async () => {
-        const lab = await TestEditor.open("lampwright");
+        const lab = await TestEditor.open("workbench");
         try {
           const path = lab.file(clipFile("hero-idle"));
           const drawn = { keys: { 0: "hero-body.png", 0.4: "flame.png" } };
@@ -448,7 +448,7 @@ export function tasks(person: Person): readonly Task[] {
       title:
         "an axis that an import wrote can't be changed, the other one can, also of a linked pair",
       run: async () => {
-        const lab = await TestEditor.open("lampwright");
+        const lab = await TestEditor.open("workbench");
         try {
           const xs = { keys: { 0: 3, 0.4: 9 } };
           const heights = { keys: { 0: 1, 0.4: 1.5 } };
@@ -573,7 +573,7 @@ export function tasks(person: Person): readonly Task[] {
       title:
         "a clip with an unknown sprite sequence opens, shows the issue, and still plays and edits",
       run: async () => {
-        const lab = await TestEditor.open("lampwright");
+        const lab = await TestEditor.open("workbench");
         try {
           const path = lab.file(clipFile("hero-idle"));
           const clip: ClipDoc = {
@@ -662,7 +662,7 @@ export function tasks(person: Person): readonly Task[] {
 
 /** Lampwright in a copy of the checkout whose page lets a task read the world. */
 async function openWithProbe(): Promise<TestEditor> {
-  const lab = await TestEditor.open("lampwright");
+  const lab = await TestEditor.open("workbench");
   const path = join(lab.root, "packages/tools/editor/src/plugins/animation/index.ts");
   const code = await Bun.file(path).text();
   const made = "const editing = new ClipEditing(editor);";

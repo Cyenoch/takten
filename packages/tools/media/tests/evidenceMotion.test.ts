@@ -134,9 +134,7 @@ test("a sample immediately before a STEP key stays on the earlier pose", async (
 });
 
 test("an imported Fox uses its texture and deformed vertices in aligned before and after rows", async () => {
-  const fox = await Bun.file(
-    new URL("../../../../examples/spatial/assets/Fox.glb", import.meta.url),
-  ).bytes();
+  const fox = await Bun.file(new URL("./fixtures/Fox.glb", import.meta.url)).bytes();
   const options = {
     camera: "side",
     clip: "Walk",

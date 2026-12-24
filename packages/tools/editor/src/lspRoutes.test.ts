@@ -34,7 +34,177 @@ import { createEditorTestHost } from "./testing";
 
 setDefaultTimeout(90_000);
 
-const LAMPWRIGHT = resolve(import.meta.dir, "../../../../examples/lampwright");
+const EDITOR_FIXTURES = resolve(import.meta.dir, "../tests/fixtures");
+
+function writeLampLspFixture(project: string): void {
+  const write = (rel: string, text: string) => {
+    const file = join(project, rel);
+    mkdirSync(resolve(file, ".."), { recursive: true });
+    writeFileSync(file, text);
+  };
+  write(
+    "takten.json",
+    JSON.stringify({ name: "lamp-lsp-fixture", startScene: "scenes/cellar.scene" }, null, 2) + "\n",
+  );
+  write("tsconfig.json", JSON.stringify({ extends: "./.takten/tsconfig.json" }, null, 2) + "\n");
+  write("scenes/cellar.scene", JSON.stringify({ entities: {} }, null, 2) + "\n");
+  mkdirSync(join(project, "assets"), { recursive: true });
+  cpSync(join(EDITOR_FIXTURES, "lamp-lit.png"), join(project, "assets/lamp-lit.png"));
+  write(
+    "assets/idle.clip.json",
+    JSON.stringify(
+      {
+        loop: "loop",
+        length: 0.5,
+        tracks: { "Transform2D.x": { keys: { "0": 0 } } },
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  write(
+    "assets/hero.machine.json",
+    JSON.stringify(
+      {
+        parameters: { speed: 0 },
+        start: "idle",
+        states: { idle: { clip: "idle.clip.json" } },
+        transitions: {},
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  write(
+    "src/components.ts",
+    [
+      'import { bool, defineComponent, f64, u32, u8 } from "@takten/ecs";', // 1
+      ...Array.from({ length: 11 }, () => ""), // 2..12
+      "export const StrikePhase = { none: 0, swing: 1, hits: 2, recover: 3 } as const;", // 13
+      ...Array.from({ length: 12 }, () => ""), // 14..25
+      "/** Whatever can be hit. */", // 26
+      'export const Vital = defineComponent("Vital", {', // 27
+      "  hp: u8(2),", // 28
+      "  max: u8(2),", // 29
+      "  light: f64(1),", // 30
+      "  hitBy: u32(0),", // 31
+      "});", // 32
+      'export const Gate = defineComponent("Gate", { open: bool(false) });', // 33
+      "",
+    ].join("\n"),
+  );
+  write(
+    "src/combat.ts",
+    [
+      'import type { World } from "@takten/ecs";',
+      'import { Vital } from "./components";',
+      "export function damage(world: World) { return world.query(Vital).count(); }",
+      "",
+    ].join("\n"),
+  );
+  write(
+    "src/authoring.ts",
+    [
+      'import { animationKinds, authoring as animation } from "@takten/animation/authoring";',
+      'import { DEFAULT_LAYERS } from "@takten/render";',
+      'import { ComponentRegistry, defineAuthoring } from "@takten/scene";',
+      'import { authoring as sprite } from "@takten/sprite/authoring";',
+      'import { authoring as transform } from "@takten/transform/authoring";',
+      'import { Gate, Vital } from "./components";',
+      "export const registry = new ComponentRegistry({",
+      "  names: { layer: DEFAULT_LAYERS.defs.map((l) => l.name) },",
+      "}).use(",
+      "  transform,",
+      "  sprite,",
+      "  animation,",
+      "  defineAuthoring({ components: [[Vital], [Gate]] }),",
+      ");",
+      "export const dataKinds = animationKinds({ registry, events: [] });",
+      "",
+    ].join("\n"),
+  );
+  write(
+    "src/main.ts",
+    [
+      'import { createApp } from "@takten/core";',
+      'import { Platform } from "@takten/platform";',
+      'import { headlessRender } from "@takten/render";',
+      'import { pixiRender } from "@takten/render-pixi";',
+      'import { scenesPlugin } from "@takten/scene/runtime";',
+      'import { transformPlugin } from "@takten/transform";',
+      'import { Effect } from "effect";',
+      'import { damage } from "./combat";',
+      "export const useDamage = damage;",
+      "export const inputs = [];",
+      'export const configure = Effect.fn("LspFixture.configure")(function* () {',
+      "  const platform = yield* Platform;",
+      "  return createApp()",
+      "    .use(scenesPlugin)",
+      "    .use(transformPlugin)",
+      '    .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender());',
+      "});",
+      "",
+    ].join("\n"),
+  );
+}
+
+function writeWfcLspFixture(project: string): void {
+  mkdirSync(join(project, "assets"), { recursive: true });
+  mkdirSync(join(project, "scenes"), { recursive: true });
+  mkdirSync(join(project, "src"), { recursive: true });
+  writeFileSync(
+    join(project, "takten.json"),
+    JSON.stringify({ name: "wfc-lsp-fixture", startScene: "scenes/crypt.scene" }, null, 2) + "\n",
+  );
+  writeFileSync(
+    join(project, "tsconfig.json"),
+    JSON.stringify({ extends: "./.takten/tsconfig.json" }, null, 2) + "\n",
+  );
+  for (const file of ["crypt.png", "crypt.tileset.json", "crypt.wfc.json", "crypt.tilemap.json"]) {
+    cpSync(join(EDITOR_FIXTURES, "mapmaker", file), join(project, "assets", file));
+  }
+  cpSync(join(EDITOR_FIXTURES, "mapmaker/crypt.scene"), join(project, "scenes/crypt.scene"));
+  writeFileSync(
+    join(project, "src/authoring.ts"),
+    `import { authoring as camera } from "@takten/camera/authoring";
+import { wfcKind } from "@takten/procgen/authoring";
+import { DEFAULT_LAYERS } from "@takten/render";
+import { authoring as render } from "@takten/render/authoring";
+import { ComponentRegistry } from "@takten/scene";
+import { authoring as tilemap, tilemapKind, tilesetKind } from "@takten/tilemap/authoring";
+import { authoring as transform } from "@takten/transform/authoring";
+export const registry = new ComponentRegistry({
+  names: { layer: DEFAULT_LAYERS.defs.map((l) => l.name) },
+}).use(transform, render, camera, tilemap);
+export const dataKinds = [tilesetKind, tilemapKind, wfcKind];
+`,
+  );
+  writeFileSync(
+    join(project, "src/main.ts"),
+    `import { assetsPlugin } from "@takten/assets";
+import { cameraPlugin } from "@takten/camera";
+import { createApp } from "@takten/core";
+import { Platform } from "@takten/platform";
+import { wfcPlugin } from "@takten/procgen/tilemap";
+import { headlessRender } from "@takten/render";
+import { pixiRender } from "@takten/render-pixi";
+import { tilemapPlugin } from "@takten/tilemap";
+import { transformPlugin } from "@takten/transform";
+import { Effect } from "effect";
+export const inputs = [];
+export const configure = Effect.fn("WfcLspFixture.configure")(function* () {
+  const platform = yield* Platform;
+  return createApp()
+    .use(transformPlugin)
+    .use(assetsPlugin)
+    .use(cameraPlugin)
+    .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender())
+    .use(tilemapPlugin({ files: platform }))
+    .use(wfcPlugin({ files: platform }));
+});
+`,
+  );
+}
 
 let tempDir: string;
 beforeAll(() => {
@@ -71,10 +241,7 @@ async function withEditorHostPermit<T>(fn: () => Promise<T>): Promise<T> {
 
 test("editor LSP pushes live diagnostics on file edits, resolves cross-tsconfig symbols, and opens external editor at file:line:col", async () => {
   const project = join(tempDir, "lampwright");
-  cpSync(LAMPWRIGHT, project, {
-    recursive: true,
-    filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-  });
+  writeLampLspFixture(project);
   await Bun.write(
     join(project, "plugins/customRule.ts"),
     `export const CustomPluginComponent = "from-plugins-tsconfig";\n`,
@@ -188,10 +355,7 @@ test.concurrent(
   () =>
     withEditorHostPermit(async () => {
       const project = join(tempDir, "auth-and-bounds");
-      cpSync(LAMPWRIGHT, project, {
-        recursive: true,
-        filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-      });
+      writeLampLspFixture(project);
       const outsideFile = join(tempDir, "outside.ts");
       await Bun.write(outsideFile, "export const secret = 42;\n");
       symlinkSync(outsideFile, join(project, "src/escapeLink.ts"));
@@ -327,10 +491,7 @@ test.concurrent(
   () =>
     withEditorHostPermit(async () => {
       const project = join(tempDir, "lsp-unavailable-route");
-      cpSync(LAMPWRIGHT, project, {
-        recursive: true,
-        filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-      });
+      writeLampLspFixture(project);
       const hangTsc = join(project, "hang-tsc.sh");
       await Bun.write(hangTsc, "#!/bin/sh\nexec sleep 30\n");
       chmodSync(hangTsc, 0o755);
@@ -381,10 +542,7 @@ test.concurrent(
   () =>
     withEditorHostPermit(async () => {
       const project = join(tempDir, "lampwright-asset-sync");
-      cpSync(LAMPWRIGHT, project, {
-        recursive: true,
-        filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-      });
+      writeLampLspFixture(project);
       await Bun.write(
         join(project, "src/assetCheck.ts"),
         `import type { AssetPath } from "@takten/assets";\nexport const newSprite: AssetPath<"texture"> = "brand_new_icon.png";\n`,
@@ -443,10 +601,7 @@ test.concurrent(
   () =>
     withEditorHostPermit(async () => {
       const project = join(tempDir, "lampwright-new-file");
-      cpSync(LAMPWRIGHT, project, {
-        recursive: true,
-        filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-      });
+      writeLampLspFixture(project);
 
       const env = await createEditorTestHost(project);
       const { url: editorUrl, token, stop } = await openEditor(env.host, 0);
@@ -539,10 +694,7 @@ test.concurrent(
   () =>
     withEditorHostPermit(async () => {
       const project = join(tempDir, "lampwright-engine-regen");
-      cpSync(LAMPWRIGHT, project, {
-        recursive: true,
-        filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-      });
+      writeLampLspFixture(project);
       await Bun.write(
         join(project, "src/docsConsumer.ts"),
         `import { documents } from "@project/documents";\nexport const cellar = documents["scenes/cellar.scene"];\n`,
@@ -614,10 +766,7 @@ test.concurrent(
   () =>
     withEditorHostPermit(async () => {
       const project = join(tempDir, "lampwright-file-dir-swap");
-      cpSync(LAMPWRIGHT, project, {
-        recursive: true,
-        filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-      });
+      writeLampLspFixture(project);
       const swapPath = join(project, "src/reviewSwap.ts");
       await Bun.write(swapPath, `export const reviewVal = 1;\n`);
       await Bun.write(
@@ -679,10 +828,7 @@ test.concurrent(
   () =>
     withEditorHostPermit(async () => {
       const project = join(tempDir, "lampwright-engine-repair");
-      cpSync(LAMPWRIGHT, project, {
-        recursive: true,
-        filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-      });
+      writeLampLspFixture(project);
       await Bun.write(
         join(project, "src/docsRepairConsumer.ts"),
         `import { documents } from "@project/documents";\nexport const cellar = documents["scenes/cellar.scene"];\n`,
@@ -776,10 +922,7 @@ test.concurrent(
   () =>
     withEditorHostPermit(async () => {
       const project = join(tempDir, "lampwright-concurrent-engine-write");
-      cpSync(LAMPWRIGHT, project, {
-        recursive: true,
-        filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-      });
+      writeLampLspFixture(project);
       await Bun.write(
         join(project, "src/concurrentAssetCheck.ts"),
         `import type { AssetPath } from "@takten/assets";\nexport const concurrentSprite: AssetPath<"texture"> = "concurrent_icon.png";\n`,
@@ -849,10 +992,7 @@ test.concurrent(
   () =>
     withEditorHostPermit(async () => {
       const project = join(tempDir, "lampwright-routed-typegen");
-      cpSync(LAMPWRIGHT, project, {
-        recursive: true,
-        filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-      });
+      writeLampLspFixture(project);
 
       const env = await createEditorTestHost(project);
       const { url: editorUrl, token, stop } = await openEditor(env.host, 0);
@@ -941,10 +1081,7 @@ test.concurrent(
   () =>
     withEditorHostPermit(async () => {
       const project = join(tempDir, "lampwright-observed-engine-on-refresh-failure");
-      cpSync(LAMPWRIGHT, project, {
-        recursive: true,
-        filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-      });
+      writeLampLspFixture(project);
       await Bun.write(
         join(project, "src/batchRefreshFailCheck.ts"),
         `import type { AssetPath } from "@takten/assets";\nexport const batchSprite: AssetPath<"texture"> = "batch_icon.png";\n`,
@@ -1030,12 +1167,8 @@ test.concurrent(
   "in-place WAV replacement and Mapmaker WFC document edits both update their .takten outputs and live LSP diagnostics",
   () =>
     withEditorHostPermit(async () => {
-      const mapmakerSrc = resolve(import.meta.dir, "../../../../examples/mapmaker");
       const project = join(tempDir, "mapmaker-audio-wfc-live");
-      cpSync(mapmakerSrc, project, {
-        recursive: true,
-        filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-      });
+      writeWfcLspFixture(project);
 
       const wavTone = (seconds: number): Uint8Array => {
         const rate = 8_000;
@@ -1142,10 +1275,7 @@ test.concurrent(
   () =>
     withEditorHostPermit(async () => {
       const project = join(tempDir, "abandoned-request");
-      cpSync(LAMPWRIGHT, project, {
-        recursive: true,
-        filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-      });
+      writeLampLspFixture(project);
 
       let stall = true;
       const stalled = Promise.withResolvers<void>();
@@ -1236,10 +1366,7 @@ test.concurrent(
   () =>
     withEditorHostPermit(async () => {
       const project = join(tempDir, "resync-route");
-      cpSync(LAMPWRIGHT, project, {
-        recursive: true,
-        filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
-      });
+      writeLampLspFixture(project);
 
       const env = await createEditorTestHost(project);
       await Effect.runPromise((await env.build()).ensureTypes());

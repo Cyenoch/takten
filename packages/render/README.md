@@ -159,7 +159,7 @@ The same definition as JSON in a file loads with `assets.asset("shader", "dissol
 
 ### Sharing a shader between planar and spatial draws
 
-Mark a managed shader with `// @material` to compile both variants. The [energy shader](../../examples/vfx/assets/shaders/energy.shader.wgsl) exports `ENERGY_SHADER` for `Material` and [planar particles](../features/particles/README.md#planar-materials), and `ENERGY_SPATIAL_SHADER` for spatial bindings. The compiler checks the same source against both input sets and reports collisions with other shader names. A shared shader can use scalar and vector uniforms, `uv`, `uTime`, `uSize`, `screenUv`, `map` and `source`. Reserve view normals and depth for spatial files.
+Mark a managed shader with `// @material` to compile both variants. The [energy shader fixture](../backends/render-pixi/pixels/fixtures/encounter/assets/shaders/energy.shader.wgsl) exports `ENERGY_SHADER` for `Material` and [planar particles](../features/particles/README.md#planar-materials), and `ENERGY_SPATIAL_SHADER` for spatial bindings. The compiler checks the same source against both input sets and reports collisions with other shader names. A shared shader can use scalar and vector uniforms, `uv`, `uTime`, `uSize`, `screenUv`, `map` and `source`. Reserve view normals and depth for spatial files.
 
 Use `map(fract(uv))` for a repeating texture. Bind `map` when the shader reads it. A planar `source` samples the primary image, while a spatial `source` samples completed opaque color. For a planar scene input, draw a layer group to a named `RenderTarget2D` with an earlier camera and pass its texture as `map`. Keep the consuming material on a layer excluded by that camera’s mask. The renderer rejects a material reading its own target, a later target or a cycle before drawing the targets.
 
@@ -167,7 +167,7 @@ Use `compilePlanarShaderSource(text, file)` and `compileSpatialShaderSource(text
 
 ## Spatial surface shaders
 
-Declare `// @spatial opaque` in a managed `.shader.wgsl` file. The [shield graph](../../examples/vfx/assets/shield.vfx.json) declares a spatial material that compiles to the same typed `effect(uv: vec2<f32>) -> vec4<f32>` entry and scalar or vector uniforms as a planar shader. The build emits a `SpatialShader` for a transparent surface. Bind it to a `Primitive3D`, a `Billboard3D`, the `Surface3D.slot` of a `Model3D` or [spatial particles](../features/graphics3d/README.md#spatial-particles). Update the binding during presentation with the play’s clock in seconds.
+Declare `// @spatial opaque` in a managed `.shader.wgsl` file. The [shield graph fixture](../backends/render-pixi/pixels/fixtures/encounter/assets/shield.vfx.json) declares a spatial material that compiles to the same typed `effect(uv: vec2<f32>) -> vec4<f32>` entry and scalar or vector uniforms as a planar shader. The build emits a `SpatialShader` for a transparent surface. Bind it to a `Primitive3D`, a `Billboard3D`, the `Surface3D.slot` of a `Model3D` or [spatial particles](../features/graphics3d/README.md#spatial-particles). Update the binding during presentation with the play’s clock in seconds.
 
 ```ts
 import { SHIELD_SHADER } from "@project/shaders.gen";
