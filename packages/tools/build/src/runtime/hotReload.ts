@@ -13,6 +13,7 @@ import {
   ReplayError,
   ReplayPlayer,
   suspendInputHooks,
+  validateRecordingInputs,
   type Divergence,
   type Recorder,
   type Recording,
@@ -237,34 +238,28 @@ function validateHotReplay(
     );
   }
 
-  const checkSetup = (what: string, recorded: unknown, actual: unknown) => {
+  const checkSetup = (what: string, recorded: unknown, actual: unknown, hint = "") => {
     if (recorded === actual) return;
     throw new HotReplayError(
       "SETUP_MISMATCH",
-      `${what} is ${String(actual)}, the recording has ${String(recorded)}`,
+      `${what} is ${String(actual)}, the recording has ${String(recorded)}${hint}`,
       diagnostics,
     );
   };
   checkSetup("seed", recording.seed, app.options.seed ?? 1);
   checkSetup("step rate", recording.stepRate, app.options.stepRate ?? 60);
-  checkSetup("input", describeInputs(recording.inputs), describeInputs(inputs));
+  checkSetup(
+    "input",
+    describeInputs(recording.inputs),
+    describeInputs(inputs),
+    "; record a matching recording before replaying",
+  );
 
-  const expectedInputBytes = inputs.reduce((sum, def) => sum + def.byteLength, 0);
-  for (let i = 0; i < recording.steps.length; i++) {
-    const step = recording.steps[i];
-    if (
-      !step ||
-      !(step.input instanceof Uint8Array) ||
-      step.input.byteLength !== expectedInputBytes
-    ) {
-      const actualBytes =
-        step?.input instanceof Uint8Array ? String(step.input.byteLength) : typeof step?.input;
-      throw new HotReplayError(
-        "BAD_FORMAT",
-        `invalid masterInputs at step ${recording.firstStep + i}: expected ${expectedInputBytes} input bytes, got ${actualBytes}`,
-        diagnostics,
-      );
-    }
+  try {
+    validateRecordingInputs(recording, inputs);
+  } catch (error) {
+    if (!(error instanceof ReplayError)) throw error;
+    throw new HotReplayError(error.code, error.message, diagnostics);
   }
 
   const layoutChanged = actualLayoutHash !== recording.layoutHash;

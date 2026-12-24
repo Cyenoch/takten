@@ -42,9 +42,9 @@ import {
 const SPEED_SMOOTHING = 0.3;
 /** Seconds a camera takes to go over to the bounds of another zone. */
 const ZONE_SECONDS = 0.4;
-const RADIANS_PER_DEGREE = Math.PI / 180;
+export const RADIANS_PER_DEGREE = Math.PI / 180;
 const MAX_ESTIMATED_DISTANCE_PX = 3000;
-const MAX_VIEW_SHIFT = 0.06;
+export const MAX_VIEW_SHIFT = 0.06;
 const DISPLAYS = {
   phone: { diagonalCm: 15.5, distanceCm: 35 },
   tablet: { diagonalCm: 28, distanceCm: 45 },
@@ -53,7 +53,7 @@ const DISPLAYS = {
 };
 
 /** Logical pixels at the viewing distance. Multiply by tan(angle) for a displacement on the screen. */
-function viewingDistancePx(
+export function viewingDistancePx(
   visual: VisualShake,
   display: DisplayMetrics | undefined,
   devicePixelRatio: number,
@@ -261,9 +261,12 @@ export function viewsFrame(app: App) {
   const shown = app.hasPresentation ? viewsOf(app, render, app.presentation) : undefined;
   return (frame: FrameInfo) => {
     const size = render.size;
-    if (!(size.width > 0 && size.height > 0)) return;
     // Both every frame: the cameras that do not show now are where they would be when they show again.
     const display = platform?.getDisplay?.();
+    if (display?.reducedMotion || local.strength === 0) local.clearMotion();
+    if (shown && (display?.reducedMotion || local.presentation.strength === 0))
+      local.presentation.clearMotion();
+    if (!(size.width > 0 && size.height > 0)) return;
     const devicePixelRatio =
       display?.devicePixelRatio ??
       platform?.getViewport().devicePixelRatio ??
@@ -648,7 +651,13 @@ function viewsOf(app: App, render: RenderApi, world: World) {
         });
       found.push({ ...order, view });
     }
-    spatial?.collect(found, frame.alpha, size, local, { app, render, frame });
+    spatial?.collect(found, frame.alpha, size, local, {
+      app,
+      render,
+      frame,
+      display,
+      devicePixelRatio,
+    });
     if (shownCameras === null) {
       local.clearShown();
     } else {

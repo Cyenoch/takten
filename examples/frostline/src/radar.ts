@@ -4,7 +4,7 @@ import { readInput } from "@takten/input";
 import { detAtan2, detCos, detHypot, detSin, type Vec3 } from "@takten/math";
 import { Physics3D } from "@takten/physics3d";
 import type { PlatformApi } from "@takten/platform";
-import { MeshWriter, project3D } from "@takten/render";
+import { MeshWriter, projectUnclipped3D } from "@takten/render";
 import { Transform3D } from "@takten/transform";
 import {
   Box,
@@ -570,8 +570,8 @@ function throwGuide(app: App, player: EntityId, hero: Fighter) {
     const vpScale = ui.viewport.peek().scale;
     const projectPoint = (point: Vec3): { x: number; y: number } => {
       if (camera && camera.kind === "3d") {
-        const projected = project3D(camera, point);
-        if (projected.kind === "visible") {
+        const projected = projectUnclipped3D(camera, point);
+        if (projected.kind === "inside" || projected.kind === "outside") {
           return { x: projected.x / vpScale, y: projected.y / vpScale };
         }
       }

@@ -89,6 +89,20 @@ export function playTools(host: ToolHost): {
             description: "Touches the screen there for the first frame, in pixels of run_picture",
           }),
         ),
+        inputBlocks: Schema.optionalKey(
+          Schema.Array(
+            Schema.Struct({
+              seat: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 15 })),
+              layout: Schema.NonEmptyString.check(Schema.isMaxLength(65536)),
+              bytes: Schema.NonEmptyString.check(Schema.isMaxLength(131072)),
+            }),
+          )
+            .check(Schema.isMaxLength(16))
+            .annotate({
+              description:
+                "Validated per-seat action blocks (hex or base64) matched against the expected input layout signature and injected at the recorded capture boundary.",
+            }),
+        ),
       }),
       ({ run: name, frames, ...input }) =>
         Effect.gen(function* () {

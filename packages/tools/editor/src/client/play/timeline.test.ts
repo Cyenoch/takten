@@ -1,7 +1,15 @@
 import { defineComponent, defineRawResource, f32 } from "@takten/ecs";
 import { createApp, type App } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
-import { button, defineActions, inputPlugin } from "@takten/input";
+import {
+  button,
+  defineActions,
+  inputPlugin,
+  inputResource,
+  POINTER3D_TAG,
+  writePointer3DSample,
+} from "@takten/input";
+import { createRecorder, ReplayError, replayPlugin } from "@takten/replay";
 import { BodyType, Collider2D, physics2dPlugin, RigidBody2D, Velocity2D } from "@takten/physics2d";
 import {
   addTransform,
@@ -535,4 +543,98 @@ test("what the game stored between two steps is stored again when an edit replay
   timeline.takeOver();
   play(of, 45);
   expect(stored()).toEqual({ progress: "level 2", settings: "loud" });
+});
+
+test("Timeline labels v5 spatial pointer samples and rejects incompatible input recordings without mutating current state", () => {
+  const planeActions = defineActions(
+    { fire: button({ keys: ["Space"] }) },
+    {
+      worldPointer3D: {
+        mode: "plane",
+        plane: { point: { x: 0, y: 0, z: 0 }, normal: { x: 0, y: 1, z: 0 } },
+      },
+    },
+  );
+  const v4Actions = defineActions({ fire: button({ keys: ["Space"] }) }, { worldPointer: true });
+
+  // Build an incompatible v4 recording first.
+  const v4Recorder = createRecorder({
+    inputs: [inputResource(v4Actions)],
+    contentHash: "a",
+    codeHash: "b",
+  });
+  const v4App = buildTestApp(
+    createApp({ deterministic: true, rollback: true })
+      .use(replayPlugin)
+      .use(inputPlugin(v4Actions, headlessForTests().input))
+      .use(v4Recorder.plugin),
+  );
+  v4App.stepN(4);
+  const v4Recording = v4Recorder.recording();
+
+  // Build a v5 Timeline session and step with synthetic spatial pointer samples.
+  const timeline = new Timeline({
+    inputs: [inputResource(planeActions)],
+    contentHash: "a",
+    codeHash: "b",
+    checkpoints: { now: () => 0 },
+  });
+  const builder = createApp({ deterministic: true, rollback: true }).use(
+    inputPlugin(planeActions, headlessForTests().input),
+  );
+  for (const plugin of timeline.plugins) builder.use(plugin);
+  const app = buildTestApp(builder);
+  timeline.begin(app);
+
+  // Write a valid point sample and a miss sample across two steps with input.sample suspended.
+  app.setStepHookEnabled("input.sample", false);
+  const raw = app.world.rawResource(inputResource(planeActions));
+  raw.fill(0);
+  writePointer3DSample(
+    raw,
+    new DataView(raw.buffer, raw.byteOffset, raw.byteLength),
+    planeActions.layout.worldPointer3D,
+    "plane",
+    {
+      kind: "point",
+      position: { x: 3.5, y: 0, z: -2.25 },
+    },
+  );
+  app.step();
+  raw.fill(0);
+  for (const tag of [POINTER3D_TAG.miss, POINTER3D_TAG.outside, POINTER3D_TAG.noView]) {
+    raw[planeActions.layout.worldPointer3D] = tag;
+    app.step();
+  }
+
+  const labels = (timeline.inputSpans ?? []).map((span) => span.label);
+  expect(labels).toContain("pointer3d.point (3.5, 0, -2.25)");
+  expect(labels).toContain("pointer3d.miss");
+  expect(labels).toContain("pointer3d.outside");
+  expect(labels).toContain("pointer3d.noView");
+
+  const hashBefore = app.world.stateHash();
+  const stepBefore = timeline.step;
+  const endBefore = timeline.end;
+  const damaged = timeline.masterRecording();
+  const bytes = damaged.steps[0]!.input.slice();
+  bytes[planeActions.layout.worldPointer3D + 1] = 1;
+  expect(() =>
+    timeline.loadReplayRecording({ ...damaged, steps: [{ input: bytes, hash: 0 }] }),
+  ).toThrow(/invalid input/);
+
+  let caught: unknown;
+  try {
+    timeline.loadReplayRecording(v4Recording);
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(ReplayError);
+  expect((caught as ReplayError).code).toBe("LAYOUT_MISMATCH");
+  expect((caught as ReplayError).message).toContain(inputResource(planeActions).name);
+  expect((caught as ReplayError).message).toContain(inputResource(v4Actions).name);
+  // Current World and Timeline state remain untouched!
+  expect(app.world.stateHash()).toBe(hashBefore);
+  expect(timeline.step).toBe(stepBefore);
+  expect(timeline.end).toBe(endBefore);
 });

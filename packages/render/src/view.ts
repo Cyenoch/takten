@@ -1,5 +1,9 @@
+import type { WorldRef } from "@takten/core";
 import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
 import { mat2d, rectContains, type Affine3D, type Mat2d, type Rect, type Vec2 } from "@takten/math";
+
+/** Identifies a published or target camera view by World tag, full entity ID, seat, and optional texture destination. */
+export type ViewRef = WorldRef & { readonly seat: number; readonly destination?: number };
 
 /** What one camera shows this frame, already interpolated. */
 interface CameraView {

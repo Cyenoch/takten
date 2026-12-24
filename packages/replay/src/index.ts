@@ -21,6 +21,8 @@ export {
   DEFAULT_INPUT_HOOKS,
   ReplayCheckpoints,
   ReplayPlayer,
+  checkRecordingCompatible,
+  validateRecordingInputs,
   formatDivergence,
   suspendInputHooks,
   type Divergence,

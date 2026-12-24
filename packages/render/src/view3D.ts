@@ -51,6 +51,15 @@ export type Projected3D =
   | { readonly kind: "visible"; readonly x: number; readonly y: number; readonly depth: number }
   | { readonly kind: "clipped" };
 
+export type UnclippedProjection3D =
+  | {
+      readonly kind: "inside" | "outside";
+      readonly x: number;
+      readonly y: number;
+      readonly depth: number;
+    }
+  | { readonly kind: "behind" | "near" | "far" | "invalid" };
+
 /** World units across the viewport vertically at a given forward depth. */
 export function projectionSpan3D(projection: Projection3D, depth: number): number {
   if (projection.kind === "orthographic") return projection.height;
@@ -59,22 +68,58 @@ export function projectionSpan3D(projection: Projection3D, depth: number): numbe
   return 2 * depth * (detSin(half) / detCos(half));
 }
 
-/** Logical canvas pixels and forward depth in world units. */
-export function project3D(
+/**
+ * Logical canvas pixels (Y downward) and forward depth in world units without lateral viewport clipping.
+ * Distinguishes points inside the viewport, laterally outside it, behind the eye, nearer than `near`,
+ * beyond `far`, and non-finite/invalid inputs.
+ */
+export function projectUnclipped3D(
   { pose: m, projection, viewport }: View3D,
   point: Readonly<Vec3>,
-): Projected3D {
+): UnclippedProjection3D {
+  if (
+    !Number.isFinite(point.x) ||
+    !Number.isFinite(point.y) ||
+    !Number.isFinite(point.z) ||
+    !Number.isFinite(viewport.x) ||
+    !Number.isFinite(viewport.y) ||
+    !(viewport.width > 0 && Number.isFinite(viewport.width)) ||
+    !(viewport.height > 0 && Number.isFinite(viewport.height)) ||
+    !(projection.near > 0 && Number.isFinite(projection.near)) ||
+    !(projection.far > projection.near && Number.isFinite(projection.far))
+  ) {
+    return { kind: "invalid" };
+  }
   // The inverse of a rigid basis is its transpose.
   const x = point.x - m.m03;
   const y = point.y - m.m13;
   const z = point.z - m.m23;
   const depth = -(m.m02 * x + m.m12 * y + m.m22 * z);
-  if (!(depth >= projection.near && depth <= projection.far)) return { kind: "clipped" };
-  const scale = viewport.height / projectionSpan3D(projection, depth);
-  const sx = viewport.x + viewport.width / 2 + (m.m00 * x + m.m10 * y + m.m20 * z) * scale;
-  const sy = viewport.y + viewport.height / 2 - (m.m01 * x + m.m11 * y + m.m21 * z) * scale;
+  if (!Number.isFinite(depth)) return { kind: "invalid" };
+  if (depth <= 0) return { kind: "behind" };
+  if (depth < projection.near) return { kind: "near" };
+  if (depth > projection.far) return { kind: "far" };
+  const span = projectionSpan3D(projection, depth);
+  if (!(span > 0 && Number.isFinite(span))) return { kind: "invalid" };
+  const sx =
+    viewport.x +
+    viewport.width / 2 +
+    ((m.m00 * x + m.m10 * y + m.m20 * z) / span) * viewport.height;
+  const sy =
+    viewport.y +
+    viewport.height / 2 -
+    ((m.m01 * x + m.m11 * y + m.m21 * z) / span) * viewport.height;
+  if (!(Number.isFinite(sx) && Number.isFinite(sy))) return { kind: "invalid" };
   return rectContains(viewport, sx, sy)
-    ? { kind: "visible", x: sx, y: sy, depth }
+    ? { kind: "inside", x: sx, y: sy, depth }
+    : { kind: "outside", x: sx, y: sy, depth };
+}
+
+/** Logical canvas pixels and forward depth in world units. */
+export function project3D(view: View3D, point: Readonly<Vec3>): Projected3D {
+  const result = projectUnclipped3D(view, point);
+  return result.kind === "inside"
+    ? { kind: "visible", x: result.x, y: result.y, depth: result.depth }
     : { kind: "clipped" };
 }
 

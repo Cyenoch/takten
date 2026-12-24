@@ -474,7 +474,12 @@ class HostSession extends Session {
 
   private welcome(peer: Peer, hello: Hello): string | undefined {
     if (hello.fingerprint !== this.config.fingerprint) {
-      return "the client runs another version of the game, or with other options";
+      const received =
+        /^(?:raw|v[0-9]{1,3}):[0-9]{1,4}:[a-f0-9]{1,8}(?=\/)/.exec(hello.fingerprint)?.[0] ??
+        "unknown";
+      if (received === this.config.inputLayout)
+        return "another version of the game or different options";
+      return `expected ${this.config.inputLayout}, received ${received}; use a matching input layout`;
     }
     if (!this.app.options.rollback && this.timeline.step !== this.startStep) {
       return "the game has started; joining later needs createApp({ rollback: true })";

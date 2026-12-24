@@ -240,15 +240,18 @@ export {
   type View2D,
   type View2DInit,
   type View3D,
+  type ViewRef,
   type Projection3D,
 } from "./view";
 export {
   view3D,
   project3D,
+  projectUnclipped3D,
   projectionSpan3D,
   screenRay3D,
   intersectPlane3D,
   type Projected3D,
+  type UnclippedProjection3D,
   type ScreenRay3D,
   type View3DInit,
 } from "./view3D";

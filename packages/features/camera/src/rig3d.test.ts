@@ -13,6 +13,7 @@ import {
 } from "@takten/transform";
 import {
   Camera3D,
+  CameraShake,
   camera3D,
   CameraRig3D,
   cameraPlugin,
@@ -314,4 +315,104 @@ test("a spatial switch starts at the displayed lens, interrupts, and cuts across
   app.frame(0);
   expect(view(end).pose.m03).toBe(20);
   expect(view(end).projection.kind).toBe("orthographic");
+});
+
+test("impulses belong to the seat and camera and subject revisions that received them", () => {
+  const { app, world, local, subject, make, view } = setup();
+  const camera = make();
+  world.add(camera, CameraRig3D, { subject });
+  world.add(camera, CameraShake);
+  const kick = () =>
+    local.impulse3D({
+      target: { world: "game", entity: camera, seat: 1 },
+      trauma: 0,
+      kick: { x: 1, y: 0, z: 0 },
+      roll: 0,
+      clock: "scaled",
+    });
+  app.frame(0);
+  kick();
+  local.setSeat(camera, 1);
+  app.frame(0.025);
+  expect(view(camera).pose.m03).toBe(0);
+  kick();
+  app.frame(0.025);
+  expect(view(camera).pose.m03).toBeCloseTo(1);
+  kick();
+  addTransform3D(world, subject, { x: 25 });
+  app.frame(0.025);
+  expect(view(camera).pose.m03).toBe(25);
+  kick();
+  app.frame(0.025);
+  refreshTransform3D(world, camera);
+  app.frame(0.025);
+  expect(view(camera).pose.m03).toBe(25);
+});
+
+test("held textures retain addressed kicks until presentation and drop them on a destination change", () => {
+  const { app, world, local, make, view } = setup();
+  const camera = make();
+  world.add(camera, CameraShake);
+  world.add(camera, RenderTarget2D, { texture: 7, width: 128, height: 128, everyFrames: 0 });
+  app.frame(0);
+  local.kick(1, 0, camera);
+  app.frame(0.025);
+  world.set(camera, RenderTarget2D, { everyFrames: 1 });
+  app.frame(0.025);
+  expect(view(camera, 7).pose.m03).toBeCloseTo(1);
+  world.set(camera, RenderTarget2D, { everyFrames: 0 });
+  local.kick(2, 0, camera);
+  app.frame(0.025);
+  world.set(camera, RenderTarget2D, { texture: 9, everyFrames: 1 });
+  app.frame(0.025);
+  expect(view(camera, 9).pose.m03).toBe(0);
+});
+
+test("a scaled kick survives a pause and decays without CameraShake, including the final unprotected shot", () => {
+  const { app, world, local, make, view, subject } = setup();
+  const camera = make();
+  world.add(camera, CameraRig3D, { subject, protect: false });
+  app.frame(0);
+  const hold = app.time.hold(0);
+  local.impulse3D({
+    target: { world: "game", entity: camera, seat: 0 },
+    trauma: 0,
+    kick: { x: 1, y: 0, z: 0 },
+    roll: 0,
+    clock: "scaled",
+  });
+  app.frame(0.025);
+  expect(view(camera).pose.m03).toBe(0);
+  hold.release();
+  app.frame(0.025);
+  const peak = view(camera);
+  expect(peak.pose.m03).toBeCloseTo(1);
+  expect(cameraShot3D(peak)?.eye.x).toBe(peak.pose.m03);
+  app.frame(0.025);
+  expect(view(camera).pose.m03).toBeCloseTo(2 / Math.E);
+});
+
+test("both clocks share the trauma budget and respect zero dolly and roll", () => {
+  const { app, world, local, make, view } = setup();
+  const one = make(),
+    both = make();
+  for (const camera of [one, both]) {
+    world.add(camera, CameraShake, { maxOffset: 1, maxRotation: 0, maxDolly: 0 });
+    local.setMotion(camera, { maxTrauma: 0.2 });
+    for (const clock of ["scaled", "real"] as const) {
+      if (camera === one && clock === "real") continue;
+      local.impulse3D({
+        target: { world: "game", entity: camera, seat: 0 },
+        trauma: 1,
+        kick: { x: 0, y: 0, z: 1 },
+        roll: 0.2,
+        clock,
+      });
+    }
+  }
+  app.frame(0.025);
+  expect(view(both).pose.m23).toBe(12);
+  expect(view(both).pose.m10).toBe(0);
+  expect(Math.abs(view(one).pose.m03)).toBeGreaterThan(0);
+  expect(view(both).pose.m03).toBeCloseTo(view(one).pose.m03, 8);
 });

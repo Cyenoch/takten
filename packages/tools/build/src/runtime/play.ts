@@ -9,11 +9,11 @@ import {
   type View3D,
 } from "@takten/render";
 import { presentationRevision, currentScene, type SceneLaunch } from "@takten/scene/runtime";
-import { Context, Effect, FiberSet, Layer, type Scope } from "effect";
+import { Context, Effect, FiberSet, Layer, Schema, type Scope } from "effect";
 
 import { capturedCameras, displayedCameras, type DisplayedFrame } from "./capturedCameras";
 import type { GameModule, StartOptions } from "./createGameApp";
-import { openRun } from "./gameRun";
+import { openRun, type InjectedInputBlock } from "./gameRun";
 import { inspectPhysics3d } from "./inspectPhysics3d";
 import { motionLayers } from "./inspectModelLayers";
 import {
@@ -26,23 +26,33 @@ import { loadFiles } from "./loadFiles";
 import { seeEntities, spatialId, type EntityQuery, type SeenEntity } from "./seeEntities";
 import type { RunHashes } from "./runHashes";
 
-export interface PointerPlayEvent {
-  readonly type: "move" | "down" | "up" | "click";
-  /** CSS px from the top left corner. */
-  readonly x: number;
-  readonly y: number;
-  readonly pointerType?: "mouse" | "touch" | "pen" | undefined;
-  readonly buttons?: number | undefined;
-  readonly id?: number | undefined;
-}
+const point = { x: Schema.Finite, y: Schema.Finite };
+const pointerEvent = Schema.Struct({
+  type: Schema.Literals(["move", "down", "up", "click"]),
+  ...point,
+  pointerType: Schema.optional(Schema.Literals(["mouse", "touch", "pen"])),
+  buttons: Schema.optional(Schema.Int),
+  id: Schema.optional(Schema.Int),
+});
+export type PointerPlayEvent = typeof pointerEvent.Type;
 
-export interface KeyPlayEvent {
-  readonly type: "keydown" | "keyup";
-  /** `KeyboardEvent.code`, e.g. `"KeyD"`, `"Enter"`. */
-  readonly code: string;
-  /** Optional `KeyboardEvent.key`, e.g. `"Enter"`, `"d"`. */
-  readonly key?: string | undefined;
-}
+const keyEvent = Schema.Struct({
+  type: Schema.Literals(["keydown", "keyup"]),
+  code: Schema.String,
+  key: Schema.optional(Schema.String),
+});
+export type KeyPlayEvent = typeof keyEvent.Type;
+
+const controls = Schema.Record(Schema.String, Schema.Boolean);
+const validControls = Schema.is(
+  Schema.Struct({
+    actions: controls,
+    keys: controls,
+    keyEvents: Schema.Array(keyEvent),
+    pointer: Schema.Array(pointerEvent),
+    tap: Schema.optional(Schema.Struct(point)),
+  }),
+);
 
 export interface UiClickTarget {
   readonly focusId?: string | undefined;
@@ -61,6 +71,8 @@ export interface PlayInput {
   readonly pointer?: readonly PointerPlayEvent[] | undefined;
   /** Touches the screen there for one frame. CSS px from the top left corner. */
   readonly tap?: { readonly x: number; readonly y: number } | undefined;
+  /** Validated per-seat action blocks injected into the first frame's recorded capture boundary. */
+  readonly inputBlocks?: readonly InjectedInputBlock[] | undefined;
 }
 
 export interface LogLine {
@@ -312,87 +324,96 @@ export const play = Effect.fn("Dev.play")(function* (
     }
   };
   const calls: PlayCalls = {
-    async frames({ actions = {}, keys = {}, keyEvents = [], pointer = [], tap }, frames) {
-      for (const [action, down] of Object.entries(actions)) opened.hold(action, down);
-      for (const [code, down] of Object.entries(keys)) {
-        input.emit({ type: down ? "keydown" : "keyup", code });
-      }
-      for (const event of keyEvents) {
-        input.emit(
-          event.key !== undefined
-            ? { type: event.type, code: event.code, key: event.key }
-            : { type: event.type, code: event.code },
-        );
-      }
-      const releaseClicks: PointerPlayEvent[] = [];
-      if ((pointer.length > 0 || tap !== undefined) && app.tryGet(UiApiService)) {
-        settleUiLayout();
-      }
-      for (const event of pointer) {
-        const id = event.id ?? 1;
-        const pointerType = event.pointerType ?? "mouse";
-        if (event.type === "move") {
-          input.emit({
-            type: "pointermove",
-            id,
-            pointerType,
-            x: event.x,
-            y: event.y,
-            buttons: event.buttons ?? 0,
-          });
-        } else if (event.type === "down") {
-          input.emit({
-            type: "pointerdown",
-            id,
-            pointerType,
-            x: event.x,
-            y: event.y,
-            buttons: event.buttons ?? 1,
-          });
-        } else if (event.type === "up") {
-          input.emit({
-            type: "pointerup",
-            id,
-            pointerType,
-            x: event.x,
-            y: event.y,
-            buttons: event.buttons ?? 0,
-          });
-        } else {
-          if (pointerType === "mouse") {
+    async frames(
+      { actions = {}, keys = {}, keyEvents = [], pointer = [], tap, inputBlocks },
+      frames,
+    ) {
+      if (!Number.isInteger(frames) || frames < 0 || frames > 3600)
+        throw new RangeError("[run] frames must be an integer from 0 to 3600");
+      if (!validControls({ actions, keys, keyEvents, pointer, tap }))
+        throw new Error("[run] invalid keyboard or pointer input");
+      opened.withInputBlocks(inputBlocks ?? [], () => {
+        opened.holdActions(actions);
+        for (const [code, down] of Object.entries(keys)) {
+          input.emit({ type: down ? "keydown" : "keyup", code });
+        }
+        for (const event of keyEvents) {
+          input.emit(
+            event.key !== undefined
+              ? { type: event.type, code: event.code, key: event.key }
+              : { type: event.type, code: event.code },
+          );
+        }
+        const releaseClicks: PointerPlayEvent[] = [];
+        if ((pointer.length > 0 || tap !== undefined) && app.tryGet(UiApiService)) {
+          settleUiLayout();
+        }
+        for (const event of pointer) {
+          const id = event.id ?? 1;
+          const pointerType = event.pointerType ?? "mouse";
+          if (event.type === "move") {
             input.emit({
               type: "pointermove",
               id,
               pointerType,
               x: event.x,
               y: event.y,
+              buttons: event.buttons ?? 0,
+            });
+          } else if (event.type === "down") {
+            input.emit({
+              type: "pointerdown",
+              id,
+              pointerType,
+              x: event.x,
+              y: event.y,
+              buttons: event.buttons ?? 1,
+            });
+          } else if (event.type === "up") {
+            input.emit({
+              type: "pointerup",
+              id,
+              pointerType,
+              x: event.x,
+              y: event.y,
+              buttons: event.buttons ?? 0,
+            });
+          } else {
+            if (pointerType === "mouse") {
+              input.emit({
+                type: "pointermove",
+                id,
+                pointerType,
+                x: event.x,
+                y: event.y,
+                buttons: 0,
+              });
+            }
+            input.emit({
+              type: "pointerdown",
+              id,
+              pointerType,
+              x: event.x,
+              y: event.y,
+              buttons: event.buttons ?? 1,
+            });
+            releaseClicks.push(event);
+          }
+        }
+        if (tap) touch("pointerdown", tap);
+        stepFrames(frames, () => {
+          for (const event of releaseClicks) {
+            input.emit({
+              type: "pointerup",
+              id: event.id ?? 1,
+              pointerType: event.pointerType ?? "mouse",
+              x: event.x,
+              y: event.y,
               buttons: 0,
             });
           }
-          input.emit({
-            type: "pointerdown",
-            id,
-            pointerType,
-            x: event.x,
-            y: event.y,
-            buttons: event.buttons ?? 1,
-          });
-          releaseClicks.push(event);
-        }
-      }
-      if (tap) touch("pointerdown", tap);
-      stepFrames(frames, () => {
-        for (const event of releaseClicks) {
-          input.emit({
-            type: "pointerup",
-            id: event.id ?? 1,
-            pointerType: event.pointerType ?? "mouse",
-            x: event.x,
-            y: event.y,
-            buttons: 0,
-          });
-        }
-        if (tap) touch("pointerup", tap);
+          if (tap) touch("pointerup", tap);
+        });
       });
       // What fails is in the log, and the game goes on without it like for a player.
       await runEffect(loadFiles(app));

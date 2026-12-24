@@ -16,9 +16,10 @@ import { sampleTransform3D } from "@takten/transform";
 import { provideSpatialCameras } from "./layer";
 import { LocalCamera, type CameraLocalState, type LocalChoice, type OrbitInput } from "./local";
 import { SpatialCameras } from "./components";
-import { CameraRig3D, queueOrbit, resolveShot, type SpatialFrame } from "./rig3d";
+import { CameraRig3D, queueOrbit, queueShake, resolveShot, type SpatialFrame } from "./rig3d";
 import { viewportOf } from "./view";
 import { cameraTarget, inOrder, type Found } from "./views";
+import { VisibilityNotifier3D } from "./visibility";
 
 /** Looks down the local −Z axis of a rigid Transform3D, with +Y up. */
 export const Camera3D = defineComponent(
@@ -52,11 +53,16 @@ export const Camera3D = defineComponent(
 function spatialCameras(world: World, presentation: boolean) {
   const query = world.query(Read(Camera3D));
   const [cam] = query.cursors;
+  const destinationOf = (camera: EntityId) => cameraTarget(world, camera)?.texture ?? "canvas";
   return {
     component: Camera3D,
+    destination: destinationOf,
+    impulse(app: App, camera: EntityId, state: CameraLocalState) {
+      return queueShake(app, world, camera, state, destinationOf(camera));
+    },
     orbit(app: App, camera: EntityId, state: CameraLocalState, input: OrbitInput) {
       if (!world.isAlive(camera) || !world.has(camera, Camera3D)) return;
-      const destination = cameraTarget(world, camera)?.texture ?? "canvas";
+      const destination = destinationOf(camera);
       if ((input.destination ?? "canvas") !== destination) return;
       queueOrbit(app, world, camera, state, input, destination);
     },
@@ -128,8 +134,8 @@ export function camera3D({
     name: "camera3D",
     requires: ["camera", "transform3D"],
     build(b) {
-      if (storage === "simulation") b.component(Camera3D, CameraRig3D);
-      else b.presentationComponent(Camera3D, CameraRig3D);
+      if (storage === "simulation") b.component(Camera3D, CameraRig3D, VisibilityNotifier3D);
+      else b.presentationComponent(Camera3D, CameraRig3D, VisibilityNotifier3D);
       provideSpatialCameras(b, Camera3D.name, spatialCameras);
     },
   };

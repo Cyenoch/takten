@@ -1,12 +1,12 @@
 import type { App } from "@takten/core";
 import type { EntityId, World } from "@takten/ecs";
-import type { Vec2 } from "@takten/math";
+import type { Vec2, Vec3 } from "@takten/math";
 import type { DisplayClass, PlatformApi } from "@takten/platform";
-import type { View2D, View3D } from "@takten/render";
+import type { View2D, View3D, ViewRef } from "@takten/render";
 
 import { SpatialCameras } from "./components";
 import { LocalCamera } from "./layer";
-import type { PendingOrbit } from "./rig3d";
+import type { PendingOrbit, PendingShake3D } from "./rig3d";
 import { NO_INSETS, type Insets, type Pose } from "./view";
 
 export { LocalCamera };
@@ -34,6 +34,16 @@ export interface Subject3D {
   readonly entity: EntityId;
   /** Complete physics body or collider IDs in the simulation World. */
   readonly exclude?: readonly EntityId[];
+}
+
+/** Targeted local impulse for a published spatial camera view. */
+export interface CameraImpulse3D {
+  readonly target: ViewRef;
+  readonly trauma: number;
+  readonly kick: Readonly<Vec3>;
+  /** Local roll impulse in radians. */
+  readonly roll: number;
+  readonly clock: "real" | "scaled";
 }
 
 /** How hard something hits the view: trauma for `shake`, world units for `kick`. */
@@ -136,6 +146,8 @@ export interface LocalCameraApi {
   kickDegrees(dx: number, dy: number, camera?: EntityId): void;
   /** `shake` and `kick` of a preset, scaled by `scale`. The kick goes along `direction`, which need not be normalized. */
   impact(preset: ShakePreset, options?: ImpactOptions): void;
+  /** Applies a targeted local impulse to a specific spatial view (World, entity, seat, optional texture destination). */
+  impulse3D(input: CameraImpulse3D): void;
   /**
    * The same for cameras that are entities of `app.presentation`. An entity id says nothing outside of its World, so
    * what is chosen here is looked up among the cameras of the game, and what is chosen there among the visuals.
@@ -170,6 +182,9 @@ export interface CameraLocalState {
   seat?: number;
   subject?: Subject3D;
   orbit?: PendingOrbit;
+  shakeRevision: number;
+  queued?: PendingShake3D;
+  staged?: PendingShake3D;
   target: EntityId | null;
   motion: CameraMotionOptions | undefined;
   insets: Insets | undefined;
@@ -191,17 +206,25 @@ export class LocalChoice implements LocalCameraApi {
   private readonly perCamera = new Map<EntityId, CameraLocalState>();
   /** For every camera under null, for one under its entity. */
   readonly pending = new Map<EntityId | null, Pending>();
-
   private visuals: LocalChoice | undefined;
+  private readonly root: LocalChoice;
 
   constructor(
     private readonly app: App,
     readonly platform?: PlatformApi,
     private readonly world = app.world,
-  ) {}
+    root?: LocalChoice,
+  ) {
+    this.root = root ?? this;
+  }
 
   get presentation(): LocalChoice {
-    return (this.visuals ??= new LocalChoice(this.app, this.platform, this.app.presentation));
+    return (this.visuals ??= new LocalChoice(
+      this.app,
+      this.platform,
+      this.app.presentation,
+      this.root,
+    ));
   }
 
   get visualShake(): VisualShake | undefined {
@@ -241,6 +264,7 @@ export class LocalChoice implements LocalCameraApi {
     let state = this.perCamera.get(camera);
     if (!state) {
       state = {
+        shakeRevision: 0,
         target: null,
         motion: undefined,
         insets: undefined,
@@ -259,6 +283,11 @@ export class LocalChoice implements LocalCameraApi {
     this.pending.delete(camera);
   }
 
+  clearMotion(): void {
+    this.pending.clear();
+    for (const state of this.perCamera.values()) resetShake(state);
+  }
+
   clearShown(): void {
     for (const state of this.perCamera.values()) state.shown = undefined;
   }
@@ -271,13 +300,15 @@ export class LocalChoice implements LocalCameraApi {
       state.centre = undefined;
       state.last = undefined;
     }
-    this.pending.clear();
+    this.clearMotion();
   }
 
   bind3D(camera: EntityId, subject: Subject3D | null): void {
     const state = this.stateFor(camera);
-    if (state.subject?.world !== subject?.world || state.subject?.entity !== subject?.entity)
+    if (state.subject?.world !== subject?.world || state.subject?.entity !== subject?.entity) {
       state.orbit = undefined;
+      resetShake(state);
+    }
     state.subject = subject ?? undefined;
   }
 
@@ -293,7 +324,10 @@ export class LocalChoice implements LocalCameraApi {
       throw new Error(`[camera] entity ${camera}: seat must be a nonnegative integer or null`);
     }
     const state = this.stateFor(camera);
-    if (state.seat !== (seat ?? undefined)) state.orbit = undefined;
+    if (state.seat !== (seat ?? undefined)) {
+      state.orbit = undefined;
+      resetShake(state);
+    }
     state.seat = seat ?? undefined;
   }
 
@@ -381,6 +415,12 @@ export class LocalChoice implements LocalCameraApi {
   }
 
   private pendingFor(camera: EntityId | undefined): Pending {
+    if (camera !== undefined && this.world.hasResource(SpatialCameras)) {
+      const spatial = this.world.getResource(SpatialCameras);
+      if (this.world.isAlive(camera) && this.world.has(camera, spatial.component)) {
+        return spatial.impulse(this.app, camera, this.stateFor(camera)).legacy;
+      }
+    }
     const key = camera ?? null;
     let pending = this.pending.get(key);
     if (!pending)
@@ -425,6 +465,66 @@ export class LocalChoice implements LocalCameraApi {
       this.kick(direction.x * push, direction.y * push, camera);
     }
   }
+
+  impulse3D(input: CameraImpulse3D): void {
+    checkTrauma(input.trauma);
+    if (
+      !Number.isFinite(input.kick.x) ||
+      !Number.isFinite(input.kick.y) ||
+      !Number.isFinite(input.kick.z)
+    ) {
+      throw new RangeError("[camera] impulse3D kick must have finite x, y, z components");
+    }
+    if (!Number.isFinite(input.roll)) {
+      throw new RangeError(`[camera] impulse3D roll must be finite, got ${input.roll}`);
+    }
+    if (input.clock !== "real" && input.clock !== "scaled") {
+      throw new Error(`[camera] impulse3D clock must be "real" or "scaled"`);
+    }
+    const { target } = input;
+    if (target.world !== "game" && target.world !== "presentation") {
+      throw new Error(`[camera] impulse3D target.world must be "game" or "presentation"`);
+    }
+    if (!Number.isInteger(target.seat) || target.seat < 0) {
+      throw new RangeError(
+        `[camera] impulse3D target.seat must be a nonnegative integer, got ${target.seat}`,
+      );
+    }
+    if (
+      target.destination !== undefined &&
+      (!Number.isFinite(target.destination) || target.destination <= 0)
+    ) {
+      throw new RangeError(
+        `[camera] impulse3D target.destination must be a positive texture handle, got ${target.destination}`,
+      );
+    }
+    if (target.world === "presentation" && !this.app.hasPresentation) return;
+    const owner = target.world === "presentation" ? this.root.presentation : this.root;
+    const ownerWorld = target.world === "presentation" ? this.app.presentation : this.app.world;
+    if (!ownerWorld.isAlive(target.entity) || !ownerWorld.hasResource(SpatialCameras)) return;
+    const spatial = ownerWorld.getResource(SpatialCameras);
+    if (
+      !ownerWorld.has(target.entity, spatial.component) ||
+      (owner.stateOf(target.entity)?.seat ?? 0) !== target.seat ||
+      spatial.destination(target.entity) !== (target.destination ?? "canvas")
+    )
+      return;
+    const pending = spatial.impulse(this.app, target.entity, owner.stateFor(target.entity))[
+      input.clock
+    ];
+    const speed = KICK_STIFFNESS * Math.E;
+    pending.trauma += input.trauma;
+    pending.x += input.kick.x * speed;
+    pending.y += input.kick.y * speed;
+    pending.z += input.kick.z * speed;
+    pending.roll += input.roll * speed;
+  }
+}
+
+function resetShake(state: CameraLocalState) {
+  state.shakeRevision++;
+  state.queued = undefined;
+  state.staged = undefined;
 }
 
 function checkTrauma(trauma: number): void {

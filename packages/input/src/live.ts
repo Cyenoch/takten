@@ -121,6 +121,8 @@ export class Sampler implements LiveInput {
   private connectedPads: readonly GamepadSnapshot[] = [];
   /** Where the mouse is, and how far that is from where it last counted as used. */
   private readonly mouse = { x: NaN, y: NaN, fromX: 0, fromY: 0 };
+  /** Tracks the last pointer event delivered through routed `platformInput` to detect UI capture. */
+  private lastRoutedPointer: RawInputEvent | undefined;
 
   constructor(
     private readonly actions: Actions,
@@ -129,6 +131,7 @@ export class Sampler implements LiveInput {
     /** Shows which device is in use; may see more than `platform`. */
     private readonly devices: PlatformInput,
     toWorld: ToWorld,
+    readonly syncBoundary: () => void,
   ) {
     this.players = Array.from({ length: actions.players }, (_, i) => {
       const own = actions.players === 1 ? "all" : firstDevices(actions, i);
@@ -175,6 +178,10 @@ export class Sampler implements LiveInput {
 
   centerTilt(player = 0): void {
     this.player(player).tilt.center();
+  }
+
+  clearAim(): void {
+    for (const player of this.players) player.clearAim();
   }
 
   discardPending(): void {
@@ -274,6 +281,7 @@ export class Sampler implements LiveInput {
       case "pointermove":
       case "pointerup":
       case "pointercancel": {
+        this.lastRoutedPointer = e;
         const device = e.pointerType === "touch" ? "touch" : "mouse";
         for (const player of this.players) if (player.has(device)) player.handlePointer(e);
       }
@@ -302,9 +310,17 @@ export class Sampler implements LiveInput {
       case "pointerdown":
       case "pointermove":
       case "pointerup":
-      case "pointercancel":
+      case "pointercancel": {
         if (e.pointerType === "touch") this.use("touch", { kind: "touch" });
         else if (this.mouseUsed(e)) this.use("mouse", { kind: "keyboardMouse" });
+        // When a UI router sits in front of `platform`, a pointer event that did not reach `handle` was captured by UI.
+        if (this.devices !== this.platform && this.lastRoutedPointer !== e) {
+          const device = e.pointerType === "touch" ? "touch" : "mouse";
+          for (const player of this.players) {
+            if (player.has(device)) player.markPointerCaptured(e);
+          }
+        }
+      }
     }
   }
 

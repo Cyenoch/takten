@@ -5,10 +5,12 @@ import { readInput } from "@takten/input";
 import { detCos } from "@takten/math";
 import {
   defineShader,
+  intersectPlane3D,
   PostShader,
   RenderTarget2D,
   shaderHandle,
   targetTexture,
+  type ScreenRay3D,
 } from "@takten/render";
 import { Transform3D } from "@takten/transform";
 import { controls } from "./input";
@@ -62,6 +64,14 @@ export function cutaway(app: App, { world, assets, node }: Models, objects: read
   let amount = 0;
   let active = false;
   let shownOpacity = -1;
+  const aimRay: ScreenRay3D = {
+    origin: { x: 0, y: 0, z: 0 },
+    direction: { x: 0, y: 0, z: -1 },
+    near: 0,
+    far: 1,
+  };
+  const pivotPlaneOrigin = { x: 0, y: 1.06, z: 0 };
+  const upNormal = { x: 0, y: 1, z: 0 };
 
   function setVisible(on: boolean) {
     if (active === on) return;
@@ -92,16 +102,22 @@ export function cutaway(app: App, { world, assets, node }: Models, objects: read
       return;
     }
     const pointer = input.pointer;
-    const mouse = hero.pointerAim && pointer.seen && pointer.canvasWidth && pointer.canvasHeight;
-    const distance = Math.min(width, height) * 0.21;
-    const dx = mouse
-      ? (pointer.x / pointer.canvasWidth - 0.5) * width
-      : distance * (c * hero.aimX + s * hero.aimZ);
-    const dz = mouse
-      ? ((pointer.y / pointer.canvasHeight - 0.5) * height) / foreshortening
-      : distance * (c * hero.aimZ - s * hero.aimX);
-    const x = eyeX + c * dx - s * dz;
-    const z = eyeZ + s * dx + c * dz;
+    const hit =
+      hero.pointerAim && pointer.ray3D(aimRay)
+        ? intersectPlane3D(aimRay, pivotPlaneOrigin, upNormal)
+        : undefined;
+    let x: number;
+    let z: number;
+    if (hit) {
+      x = hit.x;
+      z = hit.z;
+    } else {
+      const distance = Math.min(width, height) * 0.21;
+      const dx = distance * (c * hero.aimX + s * hero.aimZ);
+      const dz = distance * (c * hero.aimZ - s * hero.aimX);
+      x = eyeX + c * dx - s * dz;
+      z = eyeZ + s * dx + c * dz;
+    }
     // Only activate the second camera when a tall roof actually occludes the aim target.
     const blocked = objects.some((part) => {
       if (part.height <= 1.55) return false;

@@ -75,9 +75,25 @@ export class TimeControl {
     return this.freezes.size > 0 && this.freezeBudget() > EPSILON ? 0 : this.slowest(0);
   }
 
+  private pauses = 0;
+  private pauseHolds = 0;
+
+  /** Changes on entering or leaving an explicit pause, including between frames. */
+  get pauseGeneration(): number {
+    return this.pauses;
+  }
+
   /** Until `release()`: 0 pauses the game. */
   hold(scale: number): TimeHold {
-    return request(this.holds, { scale: checked("hold: scale", scale, 1) });
+    if (scale !== 0) return request(this.holds, { scale: checked("hold: scale", scale, 1) });
+    const pause = { scale };
+    if (this.pauseHolds++ === 0 && !this.ignored) this.pauses++;
+    this.holds.add(pause);
+    return {
+      release: () => {
+        if (this.holds.delete(pause) && --this.pauseHolds === 0 && !this.ignored) this.pauses++;
+      },
+    };
   }
 
   /**

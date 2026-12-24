@@ -122,7 +122,7 @@ export function clampToBounds(
 }
 
 /** Repeatable noise in [-1, 1] that never repeats a pattern: smooth steps between random values at whole `t`. */
-function valueNoise(channel: number, t: number): number {
+export function valueNoise(channel: number, t: number): number {
   const i = Math.floor(t);
   const f = t - i;
   const s = f * f * (3 - 2 * f);

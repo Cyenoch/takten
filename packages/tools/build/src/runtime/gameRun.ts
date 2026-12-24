@@ -1,10 +1,17 @@
 import type { EntityId, QueryTerm } from "@takten/ecs";
 import { Assets } from "@takten/assets";
 import type { App, AppOptions, Plugin } from "@takten/core";
+import { actionsForResource, assertValidInputBlock, playerInput } from "@takten/input";
 import { logStepsFrom } from "@takten/log";
 import { Platform, type PlatformApi } from "@takten/platform";
 import type { HeadlessPlatform } from "@takten/platform/headless";
-import { createRecorder, recordingToBytes, suspendInputHooks, type Recorder } from "@takten/replay";
+import {
+  base64ToBytes,
+  createRecorder,
+  recordingToBytes,
+  suspendInputHooks,
+  type Recorder,
+} from "@takten/replay";
 import type { SceneLaunch } from "@takten/scene/runtime";
 import { Effect, type Scope } from "effect";
 
@@ -148,11 +155,39 @@ interface GameRunParts<P> {
   /** With plugins that are part of the app. Undefined if nothing is recorded. */
   readonly past: Past | undefined;
   readonly inputs: Inputs;
+  readonly injection: InputInjection;
   readonly onClose?: (() => Promise<void> | void) | undefined;
 }
 
 /** With a clock and input that only do what they are told. */
 type SteppedPlatform = PlatformApi & Pick<HeadlessPlatform, "clock" | "input">;
+
+/** Validated per-seat action bytes injected directly into the normal recorded step boundary. */
+export interface InjectedInputBlock {
+  readonly seat: number;
+  readonly layout: string;
+  /** Encoded seat block bytes (Uint8Array, base64, or even-length lowercase hex). */
+  readonly bytes: Uint8Array | string;
+}
+
+interface InputInjection {
+  apply?: () => void;
+}
+
+function decodeInjectedBytes(raw: Uint8Array | string, stride: number): Uint8Array {
+  if (raw instanceof Uint8Array) return raw;
+  if (typeof raw !== "string") throw new Error("[run] expected input bytes as hex or base64");
+  if (raw.length === stride * 2 && /^[0-9a-f]+$/i.test(raw)) {
+    const out = new Uint8Array(raw.length / 2);
+    for (let i = 0; i < out.length; i++) {
+      out[i] = Number.parseInt(raw.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+  if (raw.length !== Math.ceil(stride / 3) * 4)
+    throw new Error("[run] invalid encoded input length");
+  return base64ToBytes(raw);
+}
 
 /** A game that somebody steps: a test, without a screen, or an agent that tries its change, in a page. */
 export class GameRun<P extends SteppedPlatform = HeadlessPlatform> {
@@ -163,15 +198,17 @@ export class GameRun<P extends SteppedPlatform = HeadlessPlatform> {
   private readonly recorded: Past | undefined;
   private readonly inputs: Inputs;
   private readonly actions: HeldActions;
+  private readonly injection: InputInjection;
   private readonly onClose: (() => Promise<void> | void) | undefined;
 
   /** @internal */
-  constructor({ app, platform, past, inputs, onClose, launch }: GameRunParts<P>) {
+  constructor({ app, platform, past, inputs, injection, onClose, launch }: GameRunParts<P>) {
     this.app = app;
     this.launch = launch;
     this.platform = platform;
     this.recorded = past;
     this.inputs = inputs;
+    this.injection = injection;
     this.actions = new HeldActions(app, platform.input);
     this.onClose = onClose;
   }
@@ -213,6 +250,56 @@ export class GameRun<P extends SteppedPlatform = HeadlessPlatform> {
       platform.clock.advance(app.stepDt * 1000);
       app.frame(app.stepDt);
     }
+  }
+
+  /** Validate the entire request before emitting events. Override only the first step that runs. */
+  withInputBlocks(blocks: readonly InjectedInputBlock[], run: () => void): void {
+    if (!Array.isArray(blocks)) throw new Error("[run] expected an array of input blocks");
+    if (!blocks.length) return run();
+    const actions = this.inputs
+      .filter((def) => this.app.world.hasResource(def))
+      .map(actionsForResource)
+      .find((item) => item !== undefined);
+    if (!actions)
+      throw new Error(
+        "[run] cannot inject input blocks: the game registers no @takten/input actions",
+      );
+    if (blocks.length > actions.players) throw new Error("[run] too many input blocks");
+    const seats = new Set<number>();
+    for (const { seat, layout } of blocks) {
+      if (!Number.isInteger(seat) || seat < 0 || seat >= actions.players)
+        throw new RangeError(`[run] invalid seat ${seat}`);
+      if (seats.has(seat)) throw new Error(`[run] duplicate input seat ${seat}`);
+      seats.add(seat);
+      if (typeof layout !== "string" || layout.length > 65536)
+        throw new Error("[run] missing or oversized input layout");
+    }
+    const validated = blocks.map(({ seat, bytes, layout }) => {
+      const block = decodeInjectedBytes(bytes, actions.layout.stride);
+      assertValidInputBlock(actions, block, layout);
+      return { seat, block: bytes instanceof Uint8Array ? block.slice() : block };
+    });
+    this.injection.apply = () => {
+      delete this.injection.apply;
+      for (const { seat, block } of validated) playerInput(this.app, actions, seat).set(block);
+    };
+    try {
+      run();
+    } finally {
+      delete this.injection.apply;
+    }
+  }
+
+  injectInputBlocks(blocks: readonly InjectedInputBlock[], mode: "frame" | "step" = "frame"): void {
+    if (blocks.length === 0) return;
+    this.withInputBlocks(blocks, () => {
+      if (mode === "frame") this.frame();
+      else if (this.app.time.scale > 0) this.step();
+    });
+  }
+
+  holdActions(actions: Readonly<Record<string, boolean>>): void {
+    this.actions.setAll(actions);
   }
 
   /**
@@ -293,12 +380,21 @@ export const openRun = Effect.fn("Run.open")(function* <P extends SteppedPlatfor
         history: new StateHistory(inputs),
       }
     : undefined;
-  const plugins = past ? [past.recorder.plugin, past.history.plugin] : [];
+  const injection: InputInjection = {};
+  const plugins: Plugin[] = [
+    {
+      name: "run.inject",
+      build(b) {
+        b.beforeStep("run.inject", () => () => injection.apply?.());
+      },
+    },
+  ];
+  if (past) plugins.push(past.recorder.plugin, past.history.plugin);
   const { app } = yield* createGameApp(game, { ...start, app: options, plugins }, launch).pipe(
     Effect.provideService(Platform, platform),
   );
   // Players can do without an image that did not load; here it is a mistake in the project.
   const assets = app.tryGet(Assets);
   if (assets) yield* assets.whenLoaded();
-  return new GameRun({ app, platform, past, inputs, onClose, launch });
+  return new GameRun({ app, platform, past, inputs, injection, onClose, launch });
 });

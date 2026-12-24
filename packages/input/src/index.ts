@@ -22,6 +22,7 @@ export {
   type Direction,
   type TriggerDef,
   type VectorDef,
+  type WorldPointer3DOptions,
 } from "./actions";
 export {
   Bindings,
@@ -44,7 +45,14 @@ export { doubleTap, longPress, pinch, rotate, swipe, tap, type GestureDef } from
 export { holdInput } from "./hold";
 export { joinPlayers, type JoinOptions, type PlayerJoin, type Seat } from "./join";
 export type { JoystickState } from "./joystick";
-export { POINTER_BUTTONS } from "./layout";
+export {
+  POINTER3D_PLANE_BYTES,
+  POINTER3D_RAY_BYTES,
+  POINTER3D_TAG,
+  POINTER_BUTTONS,
+  type CanonicalPlane3D,
+  type InputLayout,
+} from "./layout";
 export {
   LiveInput,
   playerBindings,
@@ -55,12 +63,14 @@ export {
 export { monitorInput, type ActionReport, type InputMonitor } from "./monitor";
 export { bindingLabel, keyNames, padFamily, type LabelOptions, type PadFamily } from "./names";
 export { inputPlugin } from "./plugin";
+export { writePointer3DSample } from "./player";
 export {
   playerInput,
   readInput,
   readInputBlock,
   type GestureValue,
   type InputReader,
+  type Pointer3DSample,
   type PointerReader,
 } from "./reader";
 export {
@@ -80,4 +90,4 @@ export {
   type TouchLayout,
   type VirtualButtonDef,
 } from "./touch";
-export { isValidInput } from "./validate";
+export { assertValidInputBlock, isValidInput } from "./validate";

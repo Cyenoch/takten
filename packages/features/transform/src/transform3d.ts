@@ -29,6 +29,7 @@ interface SpatialWorld {
   readonly planar: boolean;
   readonly presentation: boolean;
   readonly samples: Map<EntityId, Affine3D>;
+  readonly scratch: ReturnType<typeof transformScratch>;
   readonly bases: Map<EntityId, Affine3D>;
   readonly discontinuities: Map<EntityId, number>;
   revision: number;
@@ -52,6 +53,7 @@ function register(app: App, world: World, presentation: boolean): SpatialWorld {
     invalidated: new Uint8Array(world.maxEntities + 1),
     planar: definitions.has(Transform2D.name),
     samples: new Map<EntityId, Affine3D>(),
+    scratch: transformScratch(world),
     bases: new Map(),
     discontinuities: new Map(),
     revision: 0,
@@ -133,14 +135,39 @@ function checkedPose(entity: EntityId, pose: Pose3D): Pose3D {
   return Math.abs(norm - 1) > 1e-14 ? affine3D.normalizeRotation(pose) : pose;
 }
 
+function transformScratch(world: World) {
+  return {
+    chain: [] as EntityId[],
+    pose: identityPose(),
+    previous: identityPose(),
+    local: affine3D.identity(),
+    matrices: [] as Affine3D[],
+    current: world.readColumns(Transform3D),
+    prior: world.readColumns(PrevTransform3D),
+    global: world.readColumns(GlobalTransform3D),
+  };
+}
+
+const poseFields = Object.keys(identityPose()) as (keyof Pose3D)[];
+const matrixFields = Object.keys(affine3D.identity()) as (keyof Affine3D)[];
+
 /** Walk through organizational parents and compose from the root down. */
 function compose(
   world: World,
   entity: EntityId,
   alpha = 1,
   samples?: Map<EntityId, Affine3D>,
+  out = affine3D.identity(),
 ): Affine3D {
-  const chain: EntityId[] = [];
+  const state = worlds.get(world);
+  const scratch = state?.scratch ?? transformScratch(world);
+  const cached = samples?.get(entity);
+  if (cached) {
+    for (const key of matrixFields) out[key] = cached[key];
+    return out;
+  }
+  const { chain, pose, previous, current, prior, local, matrices } = scratch;
+  chain.length = 0;
   let parent: Affine3D | undefined;
   for (let at = entity; !isNullEntity(at); at = world.getTarget(at, ChildOf)) {
     parent = samples?.get(at);
@@ -150,18 +177,23 @@ function compose(
   }
   for (let i = chain.length - 1; i >= 0; i--) {
     const at = chain[i]!;
-    const pose = checkedPose(at, world.get(at, Transform3D));
+    const slot = world.slotOf(at);
+    for (const key of poseFields) pose[key] = current[key][slot]!;
+    checkedPose(at, pose);
     if (alpha !== 1) {
-      const previous = world.get(at, PrevTransform3D);
+      for (const key of poseFields) previous[key] = prior[key][slot]!;
       affine3D.interpolate(pose, previous, pose, alpha);
     }
-    const basis = worlds.get(world)?.bases.get(at);
-    const matrix = basis ? { ...basis } : affine3D.fromTRS(affine3D.identity(), pose);
-    if (parent) affine3D.multiply(matrix, parent, matrix);
+    const basis = state?.bases.get(at);
+    const matrix = samples ? (matrices[samples.size] ??= affine3D.identity()) : out;
+    if (parent) affine3D.multiply(matrix, parent, basis ?? affine3D.fromTRS(local, pose));
+    else if (basis) Object.assign(matrix, basis);
+    else affine3D.fromTRS(matrix, pose);
     samples?.set(at, matrix);
     parent = matrix;
   }
-  return parent ?? affine3D.identity();
+  if (parent && parent !== out) for (const key of matrixFields) out[key] = parent[key];
+  return out;
 }
 
 /** Compose this step's local poses, including edits made before the last-phase propagation. */
@@ -181,29 +213,38 @@ export function transform3DRevision(world: World, entity: EntityId): number {
   return state.discontinuities.get(entity)!;
 }
 
-/** Sample local poses, then compose. A seek displays the restored step until the next fixed step. */
-export function sampleTransform3D(world: World, entity: EntityId, alpha: number): Affine3D {
+/** Sample local poses, then compose into optional reusable output. A seek displays the restored step until the next fixed step. */
+export function sampleTransform3D(
+  world: World,
+  entity: EntityId,
+  alpha: number,
+  out = affine3D.identity(),
+): Affine3D {
   if (!world.has(entity, Transform3D)) invalid(entity, "missing Transform3D");
   const state = worlds.get(world);
   // A branch can acquire its ChildOf edges after creation and before its first fixed step.
   if (!state?.presentation && world.getField(entity, PrevTransform3D, "snap")) {
-    return compose(world, entity);
+    return compose(world, entity, 1, undefined, out);
   }
   if (
-    state &&
-    (state.presentation ||
-      state.app.executionPhase !== "playing" ||
-      state.epoch !== state.app.timelineEpoch ||
-      state.restored !== world.restoreCount)
-  )
-    return world.get(entity, GlobalTransform3D);
-  if (alpha === 1 || (state && !state.moving[entitySlot(entity)]))
-    return world.get(entity, GlobalTransform3D);
+    alpha === 1 ||
+    (state &&
+      (state.presentation ||
+        state.app.executionPhase !== "playing" ||
+        state.epoch !== state.app.timelineEpoch ||
+        state.restored !== world.restoreCount ||
+        !state.moving[entitySlot(entity)]))
+  ) {
+    const global = state?.scratch.global ?? world.readColumns(GlobalTransform3D);
+    const slot = world.slotOf(entity);
+    for (const key of matrixFields) out[key] = global[key][slot]!;
+    return out;
+  }
   if (state && state.alpha !== alpha) {
     state.alpha = alpha;
     state.samples.clear();
   }
-  return { ...compose(world, entity, alpha, state?.samples) };
+  return compose(world, entity, alpha, state?.samples, out);
 }
 
 interface Update {
@@ -333,7 +374,6 @@ const spatialComponents = [
   PrevTransform3D,
   StaticTransform3D,
 ] as const;
-const matrixFields = Object.keys(GlobalTransform3D.schema) as (keyof Affine3D)[];
 const fields = Object.keys(Transform3D.schema) as (keyof Pose3D)[];
 type PoseColumns = { readonly [K in keyof Pose3D]: Readonly<Float64Array> };
 

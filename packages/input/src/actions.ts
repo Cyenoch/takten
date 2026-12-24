@@ -1,4 +1,5 @@
 import { defineRawResource, type RawResourceDef } from "@takten/ecs";
+import type { Vec3 } from "@takten/math";
 
 import type { SlotNames } from "./bindings";
 import type { PointerButton } from "./controls";
@@ -8,7 +9,17 @@ import { planLayout, type InputLayout } from "./layout";
 import type { Tuning } from "./stick";
 import type { JoystickDef, VirtualButtonDef } from "./touch";
 
+import { isValidInput } from "./validate";
+
 export type { PointerButton };
+
+/** Opts an action set into the v5 per-seat spatial pointer record. */
+export type WorldPointer3DOptions =
+  | { readonly mode: "ray" }
+  | {
+      readonly mode: "plane";
+      readonly plane: { readonly point: Readonly<Vec3>; readonly normal: Readonly<Vec3> };
+    };
 
 interface Rebindable {
   /** Players cannot change its bindings, nor take its controls for something else. E.g. the pause key. */
@@ -188,9 +199,15 @@ export function defineActions<const D extends ActionDefs, const C extends string
      * point also changes when only the camera moves, and network games send every change.
      */
     readonly worldPointer?: boolean;
+    /**
+     * Adds a versioned (v5) spatial pointer sample per seat (`pointer.worldPointer3D()`, `pointer.ray3D()`,
+     * `pointer.point3D()`), sampled from the seat's winning published 3D canvas view after UI routing.
+     * `true` selects `"ray"` mode; `{ mode: "plane", plane }` intersects that world plane.
+     */
+    readonly worldPointer3D?: true | WorldPointer3DOptions;
   } = {},
 ): Actions<D, C> {
-  const { players = 1, defaults = [], worldPointer = false } = options;
+  const { players = 1, defaults = [], worldPointer = false, worldPointer3D } = options;
   const combos = (options.combos ?? {}) as Readonly<Record<C, ComboDef>>;
   if (!Number.isInteger(players) || players < 1 || players > 16) {
     throw new Error(`[input] defineActions: players must be 1..16, got ${players}`);
@@ -202,7 +219,7 @@ export function defineActions<const D extends ActionDefs, const C extends string
   if (defaults.length > players) {
     throw new Error(`[input] defineActions: defaults for ${defaults.length} of ${players} players`);
   }
-  const layout = planLayout(defs, players, worldPointer);
+  const layout = planLayout(defs, players, worldPointer, worldPointer3D);
   const historyLayout = planHistory(defs, layout, combos);
   const actions: Actions<D, C> = {
     defs,
@@ -212,7 +229,17 @@ export function defineActions<const D extends ActionDefs, const C extends string
     layout,
     // The signature is part of the name, so the ECS rejects a snapshot taken with other actions
     // even when the byte length happens to match.
-    resource: defineRawResource(`Input:${layout.signature}`, layout.byteLength),
+    resource: defineRawResource(`Input:${layout.signature}`, layout.byteLength, {
+      isValid(bytes) {
+        for (let seat = 0; seat < players; seat++) {
+          if (
+            !isValidInput(actions, bytes.subarray(seat * layout.stride, (seat + 1) * layout.stride))
+          )
+            return false;
+        }
+        return true;
+      },
+    }),
     historyLayout,
     history: defineRawResource(`InputHistory:${historyLayout.signature}`, historyLayout.byteLength),
   };

@@ -1,4 +1,5 @@
-import type { ActionDefs } from "./actions";
+import type { Vec3 } from "@takten/math";
+import type { ActionDefs, WorldPointer3DOptions } from "./actions";
 
 /**
  * Bytes of one step of input: one block per local player, all of the same length (`stride`), player 0 first.
@@ -21,17 +22,92 @@ import type { ActionDefs } from "./actions";
  * | G      | i32[4][M] | gestures: x, y in 1/16 CSS px, then `a` and `b`, see below              |
  * | D      | i32[2][L] | deltas: x, y in 1/16 CSS px, each at most `max` of the action          |
  * | W      | f32[2]    | only with `worldPointer`: the point in the world under the pointer      |
+ * | W3     | u8+pad+f32| only with `worldPointer3D` (v5): 36 bytes (ray) or 16 bytes (plane)     |
  *
  * Bit `i` is bit `i & 7` of byte `i >> 3`. Bits 0 to 4 are the pointer's primary, secondary, middle, back and forward
  * button; button actions follow from bit 5, then gestures. Actions of each kind are ordered by name (UTF-16 code units), so
  * moving them around in the source does not change the layout. `B = ceil((5 + buttons + gestures) / 8)`; `P` is
  * `14 + 3B`, `S` is `P + K`, `V` is `S + T` rounded up to even, `G` is the end of the values rounded up to a multiple of
- * 4, `D` follows the gestures, and `W` the deltas.
+ * 4, `D` follows the gestures, `W` follows the deltas, and `W3` follows at the next 4-byte boundary.
+ *
+ * `W3` layout (relative to `layout.worldPointer3D`):
+ * - byte 0: tag (`0` absent, `1` noView, `2` outside, `3` miss, `4` ray [ray mode], `5` point [plane mode])
+ * - bytes 1–3: zero padding
+ * - ray mode (36 bytes): bytes 4–15 origin xyz (f32), 16–27 direction xyz (f32), 28–35 near, far (f32)
+ * - plane mode (16 bytes): bytes 4–15 position xyz (f32)
  *
  * `a` and `b` are 0 when nothing happens. Swipe: the way in 1/16 px. Pinch: `a` = (scale change - 1) * 65536.
  * Rotate: `a` = radians * 65536. Long press: `a` = steps held so far.
  */
 const LAYOUT_VERSION = 4;
+const LAYOUT_VERSION_SPATIAL = 5;
+
+export const POINTER3D_TAG = {
+  absent: 0,
+  noView: 1,
+  outside: 2,
+  miss: 3,
+  ray: 4,
+  point: 5,
+} as const;
+
+export const POINTER3D_RAY_BYTES = 36;
+export const POINTER3D_PLANE_BYTES = 16;
+
+export interface CanonicalPlane3D {
+  readonly point: Readonly<Vec3>;
+  readonly normal: Readonly<Vec3>;
+  readonly distance: number;
+}
+
+const normZero = (v: number): number => (v === 0 ? 0 : v);
+
+/** Validates and canonicalizes a 3D plane to a deterministic unit normal with canonical sign and signed distance. */
+export function canonicalizePlane3D(plane: {
+  readonly point: Readonly<Vec3>;
+  readonly normal: Readonly<Vec3>;
+}): CanonicalPlane3D {
+  const { point, normal } = plane;
+  if (
+    !Number.isFinite(point.x) ||
+    !Number.isFinite(point.y) ||
+    !Number.isFinite(point.z) ||
+    !Number.isFinite(normal.x) ||
+    !Number.isFinite(normal.y) ||
+    !Number.isFinite(normal.z)
+  ) {
+    throw new Error("[input] defineActions: worldPointer3D plane point and normal must be finite");
+  }
+  const scale = Math.max(Math.abs(normal.x), Math.abs(normal.y), Math.abs(normal.z));
+  if (scale === 0) {
+    throw new Error("[input] defineActions: worldPointer3D plane normal must be nonzero");
+  }
+  let nx = normal.x / scale;
+  let ny = normal.y / scale;
+  let nz = normal.z / scale;
+  const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+  nx /= len;
+  ny /= len;
+  nz /= len;
+  const firstNonZero = nx !== 0 ? nx : ny !== 0 ? ny : nz;
+  if (firstNonZero < 0) {
+    nx = -nx;
+    ny = -ny;
+    nz = -nz;
+  }
+  nx = normZero(nx);
+  ny = normZero(ny);
+  nz = normZero(nz);
+  const d = normZero(nx * point.x + ny * point.y + nz * point.z);
+  if (!Number.isFinite(d)) {
+    throw new Error("[input] defineActions: worldPointer3D plane distance must be finite");
+  }
+  return {
+    point: { x: normZero(nx * d), y: normZero(ny * d), z: normZero(nz * d) },
+    normal: { x: nx, y: ny, z: nz },
+    distance: d,
+  };
+}
 
 export const OFFSET = {
   pointerX: 0,
@@ -77,9 +153,20 @@ export interface InputLayout {
   readonly deltas: ReadonlyMap<string, number>;
   /** Offset of the pointer's point in the world, or -1. */
   readonly worldPointer: number;
+  /** Offset of the optional spatial pointer record (v5), or -1 when disabled (v4). */
+  readonly worldPointer3D: number;
+  /** Spatial pointer mode (`"none"` in v4, `"ray"` or `"plane"` in v5). */
+  readonly worldPointer3DMode: "none" | "ray" | "plane";
+  /** Canonical plane used in `"plane"` mode. */
+  readonly worldPointer3DPlane?: CanonicalPlane3D;
 }
 
-export function planLayout(defs: ActionDefs, players: number, worldPointer = false): InputLayout {
+export function planLayout(
+  defs: ActionDefs,
+  players: number,
+  worldPointer = false,
+  worldPointer3D?: true | WorldPointer3DOptions,
+): InputLayout {
   const entries = Object.entries(defs).sort(([a], [b]) => (a < b ? -1 : 1));
   const bits = new Map<string, number>();
   for (const kind of ["button", "gesture"]) {
@@ -121,6 +208,27 @@ export function planLayout(defs: ActionDefs, players: number, worldPointer = fal
   }
   const world = worldPointer ? offset : -1;
   if (worldPointer) offset += POINT_BYTES;
+  let world3DOffset = -1;
+  let world3DMode: "none" | "ray" | "plane" = "none";
+  let world3DPlane: CanonicalPlane3D | undefined;
+  let world3DSig = "";
+  if (worldPointer3D !== undefined) {
+    offset = Math.ceil(offset / 4) * 4;
+    world3DOffset = offset;
+    if (worldPointer3D === true || worldPointer3D.mode === "ray") {
+      world3DMode = "ray";
+      offset += POINTER3D_RAY_BYTES;
+      world3DSig = "+world3d:ray";
+    } else if (worldPointer3D.mode === "plane") {
+      world3DMode = "plane";
+      world3DPlane = canonicalizePlane3D(worldPointer3D.plane);
+      offset += POINTER3D_PLANE_BYTES;
+      const { normal, distance } = world3DPlane;
+      world3DSig = `+world3d:plane(${normal.x},${normal.y},${normal.z},${distance})`;
+    } else {
+      throw new Error("[input] defineActions: worldPointer3D mode must be 'ray' or 'plane'");
+    }
+  }
   const kinds = entries.map(([name, def]) => [
     name,
     def.kind === "gesture"
@@ -132,8 +240,9 @@ export function planLayout(defs: ActionDefs, players: number, worldPointer = fal
           ? `delta${def.max}`
           : def.kind,
   ]);
+  const version = world3DMode === "none" ? LAYOUT_VERSION : LAYOUT_VERSION_SPATIAL;
   return {
-    signature: `v${LAYOUT_VERSION}x${players}${JSON.stringify(kinds)}${worldPointer ? "+world" : ""}`,
+    signature: `v${version}x${players}${JSON.stringify(kinds)}${worldPointer ? "+world" : ""}${world3DSig}`,
     byteLength: offset * players,
     stride: offset,
     players,
@@ -146,6 +255,9 @@ export function planLayout(defs: ActionDefs, players: number, worldPointer = fal
     gestures,
     deltas,
     worldPointer: world,
+    worldPointer3D: world3DOffset,
+    worldPointer3DMode: world3DMode,
+    ...(world3DPlane !== undefined && { worldPointer3DPlane: world3DPlane }),
   };
 }
 

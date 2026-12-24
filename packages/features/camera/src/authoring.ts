@@ -10,6 +10,7 @@ import {
   CameraZone,
   FovMode,
   VisibilityNotifier,
+  VisibilityNotifier3D,
 } from "./index";
 
 const length = { min: 0, unit: "px" };
@@ -232,6 +233,30 @@ export const authoring = defineBuiltinAuthoring({
           maxRotation: { min: 0, angle: true, title: { "zh-CN": "最大旋转" } },
           frequency: { min: 0, unit: "Hz", title: { "zh-CN": "频率" } },
           insideBounds: { title: { "zh-CN": "不超出限制范围", en: "Stay inside the limits" } },
+          depthMetres: {
+            min: 0.001,
+            unit: "m",
+            advanced: true,
+            title: { en: "Reference depth", "zh-CN": "参考深度" },
+          },
+          maxDolly: {
+            min: 0,
+            unit: "m",
+            advanced: true,
+            title: { en: "Max dolly", "zh-CN": "最大纵深偏移" },
+          },
+          maxYaw: {
+            min: 0,
+            angle: true,
+            advanced: true,
+            title: { en: "Max yaw", "zh-CN": "最大偏航角" },
+          },
+          maxPitch: {
+            min: 0,
+            angle: true,
+            advanced: true,
+            title: { en: "Max pitch", "zh-CN": "最大俯仰角" },
+          },
         },
       },
     ],
@@ -265,6 +290,25 @@ export const authoring = defineBuiltinAuthoring({
           y: { unit: "px", title: { "zh-CN": "中心 Y", en: "Center Y" } },
           width: length,
           height: length,
+        },
+      },
+    ],
+    [
+      VisibilityNotifier3D,
+      {
+        title: { en: "3D visibility notifier", "zh-CN": "3D 可见性检测" },
+        fields: {
+          x: { unit: "m", title: { en: "Center X", "zh-CN": "中心 X" } },
+          y: { unit: "m", title: { en: "Center Y", "zh-CN": "中心 Y" } },
+          z: { unit: "m", title: { en: "Center Z", "zh-CN": "中心 Z" } },
+          hx: { min: 0, unit: "m", title: { en: "Half extent X", "zh-CN": "半尺寸 X" } },
+          hy: { min: 0, unit: "m", title: { en: "Half extent Y", "zh-CN": "半尺寸 Y" } },
+          hz: { min: 0, unit: "m", title: { en: "Half extent Z", "zh-CN": "半尺寸 Z" } },
+          mask: {
+            names: "layer",
+            bits: true,
+            title: { en: "Layer mask", "zh-CN": "图层掩码" },
+          },
         },
       },
     ],
@@ -304,6 +348,15 @@ export const authoring = defineBuiltinAuthoring({
       components: [
         [Transform2D, {}],
         [VisibilityNotifier, {}],
+      ],
+    }),
+    definePreset({
+      id: "camera/visibility-notifier-3d",
+      title: { en: "3D visibility notifier", "zh-CN": "3D 可见性检测" },
+      category: "cameras",
+      components: [
+        [Transform3D, {}],
+        [VisibilityNotifier3D, {}],
       ],
     }),
   ],

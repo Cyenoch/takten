@@ -1,4 +1,5 @@
 import { defineRawResource, type SnapshotRingOptions } from "@takten/ecs";
+import { hashString } from "@takten/math";
 import { CurrentApp, type App, type Plugin } from "@takten/core";
 import { layoutHash, replayPlugin } from "@takten/replay";
 import { Context, Effect, Layer } from "effect";
@@ -41,6 +42,8 @@ export interface NetConfig extends Required<Omit<NetOptions, "history">> {
   readonly history?: SnapshotRingOptions;
   /** Has to be equal on all machines. */
   readonly fingerprint: string;
+  /** Bounded input layout identifier sent in the handshake. */
+  readonly inputLayout: string;
   /** Who still plays once a session is closed and the App goes on by itself. */
   seatsAlone: number | undefined;
   /** Runs steps again with `run`. Presentation can look at the World before and after. */
@@ -125,6 +128,10 @@ export function netPlugin(options: NetOptions): Plugin {
           Net,
           Effect.gen(function* () {
             const app = yield* CurrentApp;
+            const signature = JSON.stringify(input.resources.map((r) => [r.name, r.byteLength]));
+            const format =
+              /^Input:(v[0-9]{1,3})x/.exec(input.resources[0]?.name ?? "")?.[1] ?? "raw";
+            const inputLayout = `${format}:${blockBytes}:${hashString(signature).toString(16)}`;
             const config: NetConfig = {
               mode,
               seats,
@@ -134,14 +141,16 @@ export function netPlugin(options: NetOptions): Plugin {
               history: options.history,
               checkpointEvery,
               maxCatchUp,
+              inputLayout,
               fingerprint: [
+                inputLayout,
                 mode,
                 seats,
                 blockBytes,
                 checkpointEvery,
                 maxCatchUp,
                 layoutHash(app),
-                version,
+                hashString(version).toString(16),
               ].join("/"),
               seatsAlone: undefined,
               correct: (run) => run(),

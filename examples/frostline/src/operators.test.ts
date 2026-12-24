@@ -3,10 +3,13 @@ import { createTestGame } from "@takten/build/testing";
 import { AnimationStateMachine, modelPoseOf, presentationAnimation } from "@takten/animation";
 import { Camera3D } from "@takten/camera";
 import { Billboard3D, Model3D, Surface3D } from "@takten/graphics3d";
-import { RenderTarget2D } from "@takten/render";
+import { Render, RenderTarget2D } from "@takten/render";
+import { recordingFromBytes, ReplayPlayer, replayPlugin } from "@takten/replay";
 import { Transform3D } from "@takten/transform";
 import { CharacterMotor3D } from "@takten/physics3d";
+import { Effect } from "effect";
 import { foregroundLayer, rangerLayer } from "./layers";
+import { configure, inputs } from "./main";
 import { Soldier, relayEntity } from "./state";
 
 test("legs follow diagonal travel independently of mouse aim and camera rotation", async () => {
@@ -143,6 +146,85 @@ test("menu splash disables main 3D camera until deploy, lamps use billboards, an
       if (model.layer !== foregroundLayer && surface.alphaMode === "blend") lowCoverFaded++;
     });
     expect(lowCoverFaded).toBe(0);
+  } finally {
+    await game.close();
+  }
+});
+
+test("recorded v5 spatial pointer rays drive Frostline gun and grenade aiming across camera rotation and replay identically without device input", async () => {
+  const game = await createTestGame(import.meta.dir, { seed: 42, record: true });
+  try {
+    const { app, platform } = game;
+    const player = relayEntity(app.world, "player");
+    const hero = () => app.world.get(player, Soldier);
+    const key = (code: string, down = true) =>
+      platform.input.emit({ type: down ? "keydown" : "keyup", code });
+    const move = (x: number, y: number) =>
+      platform.input.emit({ type: "pointermove", pointerType: "mouse", id: 1, x, y, buttons: 0 });
+
+    key("Enter");
+    game.frame(2);
+    key("Enter", false);
+    expect(app.get(Render).displayedViews.length).toBeGreaterThan(0);
+
+    // Gun pointer aim to the right of screen -> positive aimX
+    move(900, 360);
+    game.frame(4);
+    expect(hero().pointerAim).toBe(true);
+    expect(hero().aimX).toBeGreaterThan(0.95);
+
+    // Switch to grenade and aim far south-east -> updates aim and throwRange in metres
+    key("Digit4");
+    game.frame(2);
+    key("Digit4", false);
+    move(820, 520);
+    game.frame(4);
+    expect(hero().weapon).toBe("grenade");
+    expect(hero().throwRange).toBeGreaterThan(2.5);
+    expect(hero().throwRange).toBeLessThanOrEqual(12);
+    const rangeBeforeRotate = hero().throwRange;
+
+    // Rotate camera and aim to a new screen point
+    key("KeyE");
+    game.frame();
+    key("KeyE", false);
+    game.frame(20);
+    move(380, 220);
+    game.frame(6);
+    expect(hero().aimX).not.toBeCloseTo(1, 2);
+    expect(rangeBeforeRotate).toBeGreaterThan(2.5);
+
+    const bytes = game.recording();
+    const expectedHash = game.stateHash;
+    const expectedSoldier = hero();
+
+    // Replay the recorded v5 input stream headlessly without any live device events or frames!
+    const recording = recordingFromBytes(bytes);
+    const replayGame = await createTestGame(import.meta.dir, {
+      seed: recording.seed,
+      record: false,
+      configure: (options, start) =>
+        Effect.map(configure(options, start), (b) => b.use(replayPlugin)),
+    });
+    try {
+      const replayPlayer = new ReplayPlayer(replayGame.app, recording, {
+        inputs,
+        contentHash: recording.contentHash,
+        codeHash: recording.codeHash,
+      });
+      try {
+        expect(replayPlayer.run({ stopAtDivergence: true })).toBeNull();
+        expect(replayPlayer.position).toBe(game.stepIndex);
+        expect(replayGame.stateHash).toBe(expectedHash);
+        expect(
+          replayGame.app.world.get(relayEntity(replayGame.app.world, "player"), Soldier),
+        ).toEqual(expectedSoldier);
+      } finally {
+        replayPlayer.dispose();
+      }
+    } finally {
+      await replayGame.close();
+    }
   } finally {
     await game.close();
   }

@@ -17,12 +17,14 @@ import {
   GESTURE_SCALE,
   OFFSET,
   PIXEL_SCALE,
+  POINTER3D_TAG,
   POINTER_BUTTONS,
   setBit,
   STRENGTH_SCALE,
   VALUE_SCALE,
   viewOf,
 } from "./layout";
+import type { Pointer3DSample } from "./reader";
 import { applyTuning, clampLength, ZERO, type Vec } from "./stick";
 import {
   isInside,
@@ -128,8 +130,103 @@ const AXIS_CONTROLS: { readonly "-": Control; readonly "+": Control }[] = [];
 const padControl = (i: number): Control => (PAD_CONTROLS[i] ??= `pad:${i}`);
 const axisControls = (i: number) => (AXIS_CONTROLS[i] ??= { "-": `axis:${i}-`, "+": `axis:${i}+` });
 
-/** The point in the world that the player sees at a point of the canvas. */
-export type ToWorld = (x: number, y: number, player: number) => Vec | undefined;
+/** Resolves planar and/or spatial world pointer coordinates from the routed logical canvas position. */
+export type ToWorld = (
+  x: number,
+  y: number,
+  player: number,
+) => { readonly planar?: Vec; readonly spatial?: Pointer3DSample };
+
+const f32Canonical = (v: number): number => {
+  const rounded = Math.fround(v);
+  return rounded === 0 ? 0 : rounded;
+};
+
+/** Writes a `Pointer3DSample` into a seat block with `-0` canonicalization and post-f32 validation. */
+export function writePointer3DSample(
+  block: Uint8Array,
+  view: DataView,
+  offset: number,
+  mode: "ray" | "plane",
+  sample: Pointer3DSample,
+): void {
+  const size = mode === "ray" ? 36 : 16;
+  block.fill(0, offset, offset + size);
+  switch (sample.kind) {
+    case "absent":
+      block[offset] = POINTER3D_TAG.absent;
+      return;
+    case "noView":
+      block[offset] = POINTER3D_TAG.noView;
+      return;
+    case "outside":
+      block[offset] = POINTER3D_TAG.outside;
+      return;
+    case "miss":
+      block[offset] = POINTER3D_TAG.miss;
+      return;
+    case "ray": {
+      if (mode !== "ray") {
+        block[offset] = POINTER3D_TAG.miss;
+        return;
+      }
+      const { origin, direction, near, far } = sample.ray;
+      const ox = f32Canonical(origin.x);
+      const oy = f32Canonical(origin.y);
+      const oz = f32Canonical(origin.z);
+      const dx = f32Canonical(direction.x);
+      const dy = f32Canonical(direction.y);
+      const dz = f32Canonical(direction.z);
+      const n = f32Canonical(near);
+      const f = f32Canonical(far);
+      const lenSq = dx * dx + dy * dy + dz * dz;
+      if (!(
+        Number.isFinite(ox) &&
+        Number.isFinite(oy) &&
+        Number.isFinite(oz) &&
+        Number.isFinite(dx) &&
+        Number.isFinite(dy) &&
+        Number.isFinite(dz) &&
+        Number.isFinite(n) &&
+        Number.isFinite(f) &&
+        n >= 0 &&
+        f > n &&
+        Math.abs(lenSq - 1) <= 0.0001
+      )) {
+        block[offset] = POINTER3D_TAG.miss;
+        return;
+      }
+      block[offset] = POINTER3D_TAG.ray;
+      view.setFloat32(offset + 4, ox, true);
+      view.setFloat32(offset + 8, oy, true);
+      view.setFloat32(offset + 12, oz, true);
+      view.setFloat32(offset + 16, dx, true);
+      view.setFloat32(offset + 20, dy, true);
+      view.setFloat32(offset + 24, dz, true);
+      view.setFloat32(offset + 28, n, true);
+      view.setFloat32(offset + 32, f, true);
+      return;
+    }
+    case "point": {
+      if (mode !== "plane") {
+        block[offset] = POINTER3D_TAG.miss;
+        return;
+      }
+      const px = f32Canonical(sample.position.x);
+      const py = f32Canonical(sample.position.y);
+      const pz = f32Canonical(sample.position.z);
+      if (!(Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz))) {
+        block[offset] = POINTER3D_TAG.miss;
+        return;
+      }
+      block[offset] = POINTER3D_TAG.point;
+      view.setFloat32(offset + 4, px, true);
+      view.setFloat32(offset + 8, py, true);
+      view.setFloat32(offset + 12, pz, true);
+      return;
+    }
+  }
+}
 
 /** One player's devices, turned into the bytes of one step. Lives outside the Arena. */
 export class PlayerInput {
@@ -155,6 +252,8 @@ export class PlayerInput {
   private readonly padStates = new Map<DeviceId, { on: Set<Control>; spare: Set<Control> }>();
   private pointer: Vec = ZERO;
   private pointerSeen = false;
+  /** True only when the routed pointer is active (not absent, cancelled, blurred, or captured by UI/touch controls). */
+  private pointerSpatialActive = false;
   private pointerId: number | undefined;
   private pointerDevice: "mouse" | "touch" | undefined;
   private pointerButtons = 0;
@@ -261,14 +360,26 @@ export class PlayerInput {
     }
   }
 
+  clearAim(): void {
+    this.pointerSpatialActive = false;
+  }
+
   /** Forgets presses that no step has seen yet. */
   discardPending(): void {
     this.clearEdges();
+    this.pointerSpatialActive = false;
     for (const gesture of this.gestures.values()) gesture.discard();
     for (const { pending } of this.plan.deltas) {
       pending.x = 0;
       pending.y = 0;
     }
+  }
+
+  /** Marks the pointer as captured by UI so spatial sampling emits `absent` until a fresh routed pointer arrives. */
+  markPointerCaptured(event: PointerInputEvent): void {
+    const device = event.pointerType === "touch" ? "touch" : "mouse";
+    if (this.pointerDevice === device && this.pointerId === event.id)
+      this.pointerSpatialActive = false;
   }
 
   setControl(device: DeviceId, control: Control, down: boolean): void {
@@ -357,23 +468,34 @@ export class PlayerInput {
   handlePointer(e: PointerInputEvent): void {
     this.moveDeltas("look", e.dx ?? 0, e.dy ?? 0);
     const size = this.platform.getViewport();
-    if (this.handleButtons(e, size)) return;
+    if (this.handleButtons(e, size)) {
+      this.markPointerCaptured(e);
+      return;
+    }
     const on = [...this.sticks].find(([, stick]) => stick.handle(e, size))?.[0];
     for (const gesture of this.gestures.values()) {
       if (gesture.on === on) gesture.handle(e, this.lastStep + 1);
     }
-    if (on) return;
+    if (on) {
+      this.markPointerCaptured(e);
+      return;
+    }
 
     const device: "mouse" | "touch" = e.pointerType === "touch" ? "touch" : "mouse";
     // One pointer at a time: the first finger down, or the mouse. Others are ignored until it lets go.
-    if (e.id !== this.pointerId) {
+    if (e.id !== this.pointerId || device !== this.pointerDevice) {
       const starts = e.type === "pointerdown" || (e.type === "pointermove" && e.buttons === 0);
       if (this.pointerButtons !== 0 || !starts) return;
       this.pointerId = e.id;
       this.pointerDevice = device;
     }
     // A cancelled touch reports no meaningful position.
-    if (e.type !== "pointercancel") this.pointer = { x: e.x, y: e.y };
+    if (e.type === "pointercancel") {
+      this.pointerSpatialActive = false;
+    } else {
+      this.pointer = { x: e.x, y: e.y };
+      this.pointerSpatialActive = true;
+    }
     this.pointerSeen = true;
     this.setPointerButtons(e.buttons, device);
     if (e.type === "pointercancel" || (e.type === "pointerup" && e.buttons === 0)) {
@@ -384,8 +506,6 @@ export class PlayerInput {
 
   /** Writes the input of step `step` into the player's block, which still holds the previous step's input. */
   sample(block: Uint8Array, step: number): void {
-    // Replay or a restored snapshot ran in between: taps from back then do not belong to this step.
-    if (step !== this.lastStep + 1) this.discardPending();
     this.lastStep = step;
 
     const { bitBytes } = this.actions.layout;
@@ -398,20 +518,43 @@ export class PlayerInput {
     }
     const view = viewOf(block);
 
+    const { worldPointer, worldPointer3D, worldPointer3DMode } = this.actions.layout;
+    // Sample routed unquantized logical coordinates before packing the independent planar pixel fields.
+    if (worldPointer3D >= 0 && worldPointer3DMode !== "none") {
+      if (!this.pointerSpatialActive) {
+        block[worldPointer3D] = POINTER3D_TAG.absent;
+      } else {
+        const sampled = this.toWorld(this.pointer.x, this.pointer.y, this.player);
+        if (worldPointer >= 0 && sampled.planar) {
+          const px = f32Canonical(sampled.planar.x);
+          const py = f32Canonical(sampled.planar.y);
+          if (Number.isFinite(px) && Number.isFinite(py)) {
+            view.setFloat32(worldPointer, px, true);
+            view.setFloat32(worldPointer + 4, py, true);
+          }
+        }
+        writePointer3DSample(
+          block,
+          view,
+          worldPointer3D,
+          worldPointer3DMode,
+          sampled.spatial ?? { kind: "noView" },
+        );
+      }
+    } else if (worldPointer >= 0 && this.pointerSeen) {
+      const sampled = this.toWorld(this.pointer.x, this.pointer.y, this.player);
+      if (sampled.planar) {
+        view.setFloat32(worldPointer, f32Canonical(sampled.planar.x), true);
+        view.setFloat32(worldPointer + 4, f32Canonical(sampled.planar.y), true);
+      }
+    }
+
     const size = this.platform.getViewport();
     view.setInt32(OFFSET.pointerX, Math.round(this.pointer.x * PIXEL_SCALE), true);
     view.setInt32(OFFSET.pointerY, Math.round(this.pointer.y * PIXEL_SCALE), true);
     view.setUint16(OFFSET.width, Math.round(size.width), true);
     view.setUint16(OFFSET.height, Math.round(size.height), true);
     view.setUint8(OFFSET.pointerSeen, this.pointerSeen ? 1 : 0);
-    const { worldPointer } = this.actions.layout;
-    if (worldPointer >= 0 && this.pointerSeen) {
-      const at = this.toWorld(this.pointer.x, this.pointer.y, this.player);
-      if (at) {
-        view.setFloat32(worldPointer, at.x, true);
-        view.setFloat32(worldPointer + 4, at.y, true);
-      }
-    }
 
     for (const { s, bit, presses } of plan.switches) {
       this.writeBit(block, bit, s.held > 0, s.downs > 0, s.wentUp);
@@ -613,6 +756,7 @@ export class PlayerInput {
 
   private releasePointers(device?: "mouse" | "touch"): void {
     if (device === undefined) {
+      this.pointerSpatialActive = false;
       this.setPointerButtons(0, "mouse");
       this.setPointerButtons(0, "touch");
       this.pointerId = undefined;
@@ -626,6 +770,7 @@ export class PlayerInput {
       return;
     }
     if (this.pointerDevice === device) {
+      this.pointerSpatialActive = false;
       this.setPointerButtons(0, device);
       this.pointerId = undefined;
       this.pointerDevice = undefined;

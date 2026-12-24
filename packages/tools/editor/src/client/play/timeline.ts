@@ -19,6 +19,7 @@ import { reproExpectedHash, type TaktenRepro } from "@takten/report";
 import { ChildOf, Transform3D } from "@takten/transform";
 import { logger, logStepsFrom } from "@takten/log";
 import {
+  checkRecordingCompatible,
   createRecorder,
   packState,
   ReplayCheckpoints,
@@ -170,6 +171,7 @@ function inputLabels(app: App, options: TimelineOptions) {
     block: Uint8Array;
     input: BlockReader;
     defs: [string, ActionDef][];
+    spatial3D: boolean;
   }[] = [];
   let offset = 0;
   for (const resource of resolveInputs(app.world, options.inputs, options.strictInputs)) {
@@ -177,6 +179,7 @@ function inputLabels(app: App, options: TimelineOptions) {
     if (actions) {
       const { stride } = actions.layout;
       const defs = Object.entries(actions.defs);
+      const spatial3D = actions.layout.worldPointer3D >= 0;
       for (let i = 0; i < actions.players; i++) {
         const block = new Uint8Array(stride);
         players.push({
@@ -184,6 +187,7 @@ function inputLabels(app: App, options: TimelineOptions) {
           block,
           input: readInputBlock(actions, block),
           defs,
+          spatial3D,
         });
       }
     }
@@ -197,7 +201,7 @@ function inputLabels(app: App, options: TimelineOptions) {
     if (bytes === previous) return label;
     previous = bytes;
     const labels: string[] = [];
-    for (const [index, { offset, block, input, defs }] of players.entries()) {
+    for (const [index, { offset, block, input, defs, spatial3D }] of players.entries()) {
       block.set(bytes.subarray(offset, offset + block.length));
       const active: string[] = [];
       for (const [name, def] of defs) {
@@ -208,6 +212,20 @@ function inputLabels(app: App, options: TimelineOptions) {
       for (const button of POINTER_BUTTONS) {
         if (pointer.pressed(button) || pointer.justPressed(button))
           active.push(`pointer.${button} (${pointer.x}, ${pointer.y})`);
+      }
+      if (spatial3D) {
+        const sample = pointer.worldPointer3D();
+        if (sample.kind === "point") {
+          const { x, y, z } = sample.position;
+          active.push(`pointer3d.point (${inputValue(x)}, ${inputValue(y)}, ${inputValue(z)})`);
+        } else if (sample.kind === "ray") {
+          const { origin, direction } = sample.ray;
+          active.push(
+            `pointer3d.ray (${inputValue(origin.x)}, ${inputValue(origin.y)}, ${inputValue(origin.z)} -> ${inputValue(direction.x)}, ${inputValue(direction.y)}, ${inputValue(direction.z)})`,
+          );
+        } else if (sample.kind !== "absent") {
+          active.push(`pointer3d.${sample.kind}`);
+        }
       }
       if (active.length)
         labels.push((players.length > 1 ? `P${index + 1} · ` : "") + active.join(" + "));
@@ -720,6 +738,13 @@ export class Timeline {
   /** Replaces the timeline's master recording with an imported recording and prepares deterministic playback. */
   loadReplayRecording(master: Recording, imported?: ImportedHistory): void {
     if (!this.running) throw new Error("[editor] the timeline has not begun");
+    // Validate layout and input compatibility before mutating any timeline or World state.
+    checkRecordingCompatible(
+      this.running.app,
+      master,
+      this.options.inputs,
+      this.options.strictInputs,
+    );
     const cloned = cloneRecordingForReplay(master);
     this.imported = imported;
     this.incident = null;

@@ -15,6 +15,12 @@ export class HeldActions {
     private readonly input: HeadlessPlatform["input"],
   ) {}
 
+  setAll(actions: Readonly<Record<string, boolean>>): void {
+    const entries = Object.entries(actions);
+    for (const [action] of entries) if (!this.held.has(`0:${action}`)) this.keysOf(action, 0);
+    for (const [action, down] of entries) this.set(action, down, 0);
+  }
+
   set(action: string, down: boolean, player: number): void {
     const id = `${player}:${action}`;
     const codes = this.held.get(id);

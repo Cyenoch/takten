@@ -30,6 +30,8 @@ export {
   type SystemFactory,
   type SystemInfo,
   type TimelineSeekHandler,
+  type WorldRef,
+  type WorldTag,
 } from "./app";
 export type {
   HotSwapFailureReason,

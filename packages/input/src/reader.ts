@@ -1,4 +1,6 @@
 import type { App } from "@takten/core";
+import type { Vec3 } from "@takten/math";
+import type { ScreenRay3D } from "@takten/render";
 
 import type { ActionDefs, ActionNames, Actions, PointerButton, TriggerNames } from "./actions";
 import {
@@ -6,11 +8,17 @@ import {
   GESTURE_SCALE,
   OFFSET,
   PIXEL_SCALE,
+  POINTER3D_TAG,
   POINTER_BUTTONS,
   STRENGTH_SCALE,
   VALUE_SCALE,
   viewOf,
 } from "./layout";
+
+export type Pointer3DSample =
+  | { readonly kind: "absent" | "noView" | "outside" | "miss" }
+  | { readonly kind: "ray"; readonly ray: ScreenRay3D }
+  | { readonly kind: "point"; readonly position: Readonly<Vec3> };
 
 /** The main pointer: the mouse, or the first finger that no virtual stick took. */
 export interface PointerReader {
@@ -27,6 +35,15 @@ export interface PointerReader {
    * seen. Needs `worldPointer` of `defineActions`. Writes into `out` when given.
    */
   world(out?: { x: number; y: number }): { x: number; y: number };
+  /**
+   * The recorded spatial pointer sample for this seat, distinguishing absent, noView, outside, miss, ray, and point.
+   * Needs `worldPointer3D` of `defineActions`.
+   */
+  worldPointer3D(): Pointer3DSample;
+  /** Fills `out` and returns true only when the recorded spatial sample is a `"ray"`. */
+  ray3D(out: { origin: Vec3; direction: Vec3; near: number; far: number }): boolean;
+  /** Fills `out` and returns true only when the recorded spatial sample is a `"point"`. */
+  point3D(out: Vec3): boolean;
   pressed(button?: PointerButton): boolean;
   justPressed(button?: PointerButton): boolean;
   justReleased(button?: PointerButton): boolean;
@@ -215,6 +232,85 @@ export function readInputBlock(actions: Actions, bytes: Uint8Array) {
         out.x = view.getFloat32(worldPointer, true);
         out.y = view.getFloat32(worldPointer + 4, true);
         return out;
+      },
+      worldPointer3D(): Pointer3DSample {
+        const offset = actions.layout.worldPointer3D;
+        if (offset < 0) {
+          throw new Error(
+            "[input] pointer.worldPointer3D() needs defineActions(defs, { worldPointer3D: true | ... })",
+          );
+        }
+        const tag = bytes[offset]!;
+        switch (tag) {
+          case POINTER3D_TAG.absent:
+            return { kind: "absent" };
+          case POINTER3D_TAG.noView:
+            return { kind: "noView" };
+          case POINTER3D_TAG.outside:
+            return { kind: "outside" };
+          case POINTER3D_TAG.miss:
+            return { kind: "miss" };
+          case POINTER3D_TAG.ray:
+            return {
+              kind: "ray",
+              ray: {
+                origin: {
+                  x: view.getFloat32(offset + 4, true),
+                  y: view.getFloat32(offset + 8, true),
+                  z: view.getFloat32(offset + 12, true),
+                },
+                direction: {
+                  x: view.getFloat32(offset + 16, true),
+                  y: view.getFloat32(offset + 20, true),
+                  z: view.getFloat32(offset + 24, true),
+                },
+                near: view.getFloat32(offset + 28, true),
+                far: view.getFloat32(offset + 32, true),
+              },
+            };
+          case POINTER3D_TAG.point:
+            return {
+              kind: "point",
+              position: {
+                x: view.getFloat32(offset + 4, true),
+                y: view.getFloat32(offset + 8, true),
+                z: view.getFloat32(offset + 12, true),
+              },
+            };
+          default:
+            return { kind: "absent" };
+        }
+      },
+      ray3D(out: { origin: Vec3; direction: Vec3; near: number; far: number }): boolean {
+        const offset = actions.layout.worldPointer3D;
+        if (offset < 0) {
+          throw new Error(
+            "[input] pointer.ray3D() needs defineActions(defs, { worldPointer3D: true | ... })",
+          );
+        }
+        if (bytes[offset] !== POINTER3D_TAG.ray) return false;
+        out.origin.x = view.getFloat32(offset + 4, true);
+        out.origin.y = view.getFloat32(offset + 8, true);
+        out.origin.z = view.getFloat32(offset + 12, true);
+        out.direction.x = view.getFloat32(offset + 16, true);
+        out.direction.y = view.getFloat32(offset + 20, true);
+        out.direction.z = view.getFloat32(offset + 24, true);
+        out.near = view.getFloat32(offset + 28, true);
+        out.far = view.getFloat32(offset + 32, true);
+        return true;
+      },
+      point3D(out: Vec3): boolean {
+        const offset = actions.layout.worldPointer3D;
+        if (offset < 0) {
+          throw new Error(
+            "[input] pointer.point3D() needs defineActions(defs, { worldPointer3D: true | ... })",
+          );
+        }
+        if (bytes[offset] !== POINTER3D_TAG.point) return false;
+        out.x = view.getFloat32(offset + 4, true);
+        out.y = view.getFloat32(offset + 8, true);
+        out.z = view.getFloat32(offset + 12, true);
+        return true;
       },
       pressed: pointerButton(HELD),
       justPressed: pointerButton(DOWN),

@@ -723,6 +723,8 @@ export interface RawResourceDef<TName extends string = string> {
   readonly byteLength: number;
   readonly align: 4 | 8;
   readonly init?: (view: Uint8Array) => void;
+  /** Checks external bytes before importing this resource. */
+  readonly isValid?: (bytes: Uint8Array) => boolean;
 }
 
 /** A raw resource of which the first bytes are in use, as many as `world.resizeRawResource` last said. */
@@ -771,6 +773,8 @@ export function defineRawResource<const TName extends string>(
   options?: {
     readonly align?: 4 | 8;
     readonly init?: (view: Uint8Array) => void;
+    /** Checks external bytes before importing this resource. */
+    readonly isValid?: (bytes: Uint8Array) => boolean;
     readonly resizable?: false;
   },
 ): RawResourceDef<TName>;
@@ -789,6 +793,8 @@ export function defineRawResource<const TName extends string>(
   options?: {
     readonly align?: 4 | 8;
     readonly init?: (view: Uint8Array) => void;
+    /** Checks external bytes before importing this resource. */
+    readonly isValid?: (bytes: Uint8Array) => boolean;
     readonly resizable?: boolean;
   },
 ): RawResourceDef<TName> | ResizableRawResourceDef<TName> {
@@ -816,6 +822,7 @@ export function defineRawResource<const TName extends string>(
     byteLength,
     align: options?.align ?? 8,
     init: options?.init,
+    isValid: options?.isValid,
   } as RawResourceDef<TName>;
 }
 

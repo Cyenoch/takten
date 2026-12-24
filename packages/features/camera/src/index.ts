@@ -44,6 +44,7 @@ export {
   LocalCamera,
   SHAKES,
   type Blend,
+  type CameraImpulse3D,
   type OrbitInput,
   type Subject3D,
   type CameraMotionOptions,
@@ -77,8 +78,10 @@ export {
 export {
   Visibility,
   VisibilityNotifier,
+  VisibilityNotifier3D,
   type VisibilityApi,
   type VisibilityChange,
+  type VisibilityChange3D,
 } from "./visibility";
 
 /** What `limitToLayer` reads of a layer of `@takten/tilemap`. */

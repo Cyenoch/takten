@@ -22,6 +22,7 @@ import {
   driveMotor3D,
   Physics3D,
 } from "@takten/physics3d";
+import { intersectPlane3D, type ScreenRay3D } from "@takten/render";
 import { markSceneOwned, requestScene } from "@takten/scene/runtime";
 import { addTransform3D, Transform3D } from "@takten/transform";
 import { mix } from "./mix";
@@ -38,13 +39,11 @@ import {
   Soldier,
   Supply,
   entrants,
-  pitch,
   Frag,
   Detonated,
   isGun,
   packs,
   supplies,
-  viewHeight,
   type Gun,
   Shot,
   Tactics,
@@ -80,6 +79,15 @@ function matchStep(app: App, start: "menu" | "match") {
   const move = { x: 0, y: 0 },
     aim = { x: 0, y: 0 },
     mouse = { x: 0, y: 0 };
+  const aimRay: ScreenRay3D = {
+    origin: { x: 0, y: 0, z: 0 },
+    direction: { x: 0, y: 0, z: -1 },
+    near: 0,
+    far: 1,
+  };
+  const upNormal = { x: 0, y: 1, z: 0 };
+  const groundPlaneOrigin = { x: 0, y: 0, z: 0 };
+  const muzzlePlaneOrigin = { x: 0, y: muzzleHeight, z: 0 };
   const shotOrigin = { x: 0, y: muzzleHeight, z: 0 };
   const shotDir = { x: 0, y: 0, z: 0 };
   const shotLayers = { ...coverLayer, exclude: NULL_ENTITY as EntityId };
@@ -383,24 +391,37 @@ function matchStep(app: App, start: "menu" | "match") {
     if (stick) player.pointerAim = false;
     else if (mouse.x || mouse.y || pointer.justPressed()) player.pointerAim = true;
     const locked = grenade && player.busy > packs.grenade.duration - releaseTick;
-    if (
-      !choosing &&
-      !locked &&
-      (stick || (player.pointerAim && pointer.seen && pointer.canvasHeight))
-    ) {
-      const x = stick ? aim.x : pointer.x - pointer.canvasWidth / 2;
-      const ground =
-        grenade && !stick ? (muzzleHeight * detCos(pitch) * pointer.canvasHeight) / viewHeight : 0;
-      const z = (stick ? aim.y : pointer.y - pointer.canvasHeight / 2 - ground) / foreshortening;
-      const length = detHypot(x, z);
-      if (length > (stick ? 0.06 : 3)) {
-        player.aimX = (x * c - z * s) / length;
-        player.aimZ = (x * s + z * c) / length;
-        if (stick && gun) assist(at, player);
-      }
-      if (grenade) {
-        const range = stick ? pull * 12 : (length * viewHeight) / pointer.canvasHeight;
-        player.throwRange = Math.min(12, Math.max(2.5, range));
+    if (!choosing && !locked) {
+      if (stick) {
+        const x = aim.x;
+        const z = aim.y / foreshortening;
+        const length = detHypot(x, z);
+        if (length > 0.06) {
+          player.aimX = (x * c - z * s) / length;
+          player.aimZ = (x * s + z * c) / length;
+          if (gun) assist(at, player);
+        }
+        if (grenade) {
+          player.throwRange = Math.min(12, Math.max(2.5, pull * 12));
+        }
+      } else if (player.pointerAim && pointer.ray3D(aimRay)) {
+        const hit = intersectPlane3D(
+          aimRay,
+          grenade ? groundPlaneOrigin : muzzlePlaneOrigin,
+          upNormal,
+        );
+        if (hit) {
+          const dx = hit.x - at.x;
+          const dz = hit.z - at.z;
+          const length = detHypot(dx, dz);
+          if (length > 0.08) {
+            player.aimX = dx / length;
+            player.aimZ = dz / length;
+          }
+          if (grenade) {
+            player.throwRange = Math.min(12, Math.max(2.5, length));
+          }
+        }
       }
     }
     if (player.dashWait) player.dashWait--;

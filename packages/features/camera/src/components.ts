@@ -1,4 +1,14 @@
-import { bool, defineComponent, defineRuntimeResource, eid, f64, i32, u32, u8 } from "@takten/ecs";
+import {
+  bool,
+  defineComponent,
+  defineRuntimeResource,
+  eid,
+  f32,
+  f64,
+  i32,
+  u32,
+  u8,
+} from "@takten/ecs";
 import type { SpatialCameraSource } from "./camera3d";
 
 /** Installed only in Worlds where the spatial camera plugin registers its component. */
@@ -121,6 +131,14 @@ export const CameraShake = defineComponent(
      * `maxOffset` beyond them.
      */
     insideBounds: bool(false),
+    /** Reference depth in metres for perspective visual-angle shake when no rig target is active. */
+    depthMetres: f32(10),
+    /** Maximum local Z dolly displacement in metres at trauma 1 on spatial cameras. */
+    maxDolly: f32(0),
+    /** Maximum local yaw angle in radians at trauma 1 on spatial cameras. */
+    maxYaw: f32(0),
+    /** Maximum local pitch angle in radians at trauma 1 on spatial cameras. */
+    maxPitch: f32(0),
   },
   FEW,
 );

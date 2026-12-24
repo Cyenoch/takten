@@ -122,6 +122,15 @@ export interface PinSceneAssetsOptions {
 
 export type TimelineSeekHandler = (deltaSteps: number) => void;
 
+/** Identifies which World owns an entity ID across simulation (`"game"`) and presentation (`"presentation"`). */
+export type WorldTag = "game" | "presentation";
+
+/** Full cross-World entity identity pairing a World tag with a complete generational `EntityId`. */
+export interface WorldRef {
+  readonly world: WorldTag;
+  readonly entity: EntityId;
+}
+
 interface TimeView {
   step: number;
   dt: number;
@@ -1365,6 +1374,7 @@ export class App implements CapacityInspection {
   private readonly stepHooks: {
     readonly name: string;
     readonly hook: StepHook;
+    generation: number;
     enabled: boolean;
     suspension?: { owners: number; enabled: boolean };
   }[] = [];
@@ -1671,7 +1681,7 @@ export class App implements CapacityInspection {
   }
   /** @internal */
   registerStepHook(name: string, hook: StepHook): void {
-    this.stepHooks.push({ name, hook, enabled: true });
+    this.stepHooks.push({ name, hook, enabled: true, generation: 0 });
   }
   /** @internal */
   registerFrame(
@@ -1907,10 +1917,18 @@ export class App implements CapacityInspection {
     return hook;
   }
 
+  /** Changes on each effective suspension or resumption, even between consecutive events. */
+  stepHookGeneration(name: string): number {
+    return this.stepHook(name).generation;
+  }
+
   setStepHookEnabled(name: string, enabled: boolean): void {
     const hook = this.stepHook(name);
     if (hook.suspension) hook.suspension.enabled = enabled;
-    else hook.enabled = enabled;
+    else if (hook.enabled !== enabled) {
+      hook.enabled = enabled;
+      hook.generation++;
+    }
   }
 
   /** Keep a hook inactive until its last owner releases it, in any order. */
@@ -1918,12 +1936,14 @@ export class App implements CapacityInspection {
     const hook = this.stepHook(name);
     const suspension = (hook.suspension ??= { owners: 0, enabled: hook.enabled });
     suspension.owners++;
+    if (hook.enabled) hook.generation++;
     hook.enabled = false;
     let released = false;
     return () => {
       if (released) return;
       released = true;
       if (--suspension.owners === 0) {
+        if (suspension.enabled) hook.generation++;
         hook.enabled = suspension.enabled;
         delete hook.suspension;
       }

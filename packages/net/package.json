@@ -47,8 +47,10 @@
     "@takten/assets": "workspace:*",
     "@takten/audio": "workspace:*",
     "@takten/audio-silent": "workspace:*",
+    "@takten/camera": "workspace:*",
     "@takten/physics2d": "workspace:*",
     "@takten/physics2d-box2d": "workspace:*",
+    "@takten/render": "workspace:*",
     "@takten/tilemap": "workspace:*"
   }
 }

@@ -523,8 +523,38 @@ export function suspendInputHooks(
   };
 }
 
-/** Checks that `app` can replay `recording`, and puts it where that starts. */
-function prepare(
+/** Check resource boundaries and owner-defined formats before restoring an imported recording. */
+export function validateRecordingInputs(
+  recording: Recording,
+  inputs: readonly RawResourceDef[],
+): void {
+  const expected = inputs.reduce((sum, def) => sum + def.byteLength, 0);
+  let previous: Uint8Array | undefined;
+  for (let i = 0; i < recording.steps.length; i++) {
+    const bytes = recording.steps[i]?.input;
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength !== expected) {
+      throw new ReplayError(
+        "BAD_FORMAT",
+        `invalid masterInputs at step ${recording.firstStep + i}: expected ${expected} input bytes, got ${bytes?.byteLength ?? typeof bytes}`,
+      );
+    }
+    if (bytes === previous) continue;
+    previous = bytes;
+    let offset = 0;
+    for (const def of inputs) {
+      if (def.isValid && !def.isValid(bytes.subarray(offset, offset + def.byteLength))) {
+        throw new ReplayError(
+          "BAD_FORMAT",
+          `invalid input at step ${recording.firstStep + i} for ${def.name}`,
+        );
+      }
+      offset += def.byteLength;
+    }
+  }
+}
+
+/** Validates recording metadata and input layout compatibility before modifying any World or history state. */
+export function checkRecordingCompatible(
   app: App,
   recording: Recording,
   inputs: readonly RawResourceDef[],
@@ -536,27 +566,48 @@ function prepare(
       `recording format ${String(recording.formatVersion)} is not supported (expected ${FORMAT_VERSION})`,
     );
   }
-  const mismatch = (what: string, recorded: unknown, actual: unknown) => {
+  const mismatch = (what: string, recorded: unknown, actual: unknown, hint = "") => {
     if (recorded === actual) return;
-    const message = `${what} is ${String(actual)}, the recording has ${String(recorded)}`;
+    const message = `${what} is ${String(actual)}, the recording has ${String(recorded)}${hint}`;
     throw new ReplayError("SETUP_MISMATCH", message);
   };
   // The layout hash also depends on these two, so they get their own message.
   mismatch("seed", recording.seed, app.options.seed ?? 1);
   mismatch("step rate", recording.stepRate, app.options.stepRate ?? 60);
-  const layout = layoutHash(app);
-  if (layout !== recording.layoutHash) {
-    throw new ReplayError(
-      "LAYOUT_MISMATCH",
-      `the recording was made with component layout ${recording.layoutHash}, this build has ${layout}: components, relations, resources or maxEntities changed, so its state hashes cannot be compared. Regenerate the recording with this build.`,
-    );
-  }
   const activeInputs = resolveInputs(app.world, inputs, strictInputs);
   const describe = (list: readonly { name: string; byteLength: number }[]) =>
     list.map((r) => `${r.name}:${r.byteLength}`).join(", ");
-  mismatch("input", describe(recording.inputs), describe(activeInputs));
+  const recordedInputs = describe(recording.inputs);
+  const expectedInputs = describe(activeInputs);
+  const layout = layoutHash(app);
+  if (layout !== recording.layoutHash) {
+    const inputDetail =
+      recordedInputs !== expectedInputs
+        ? ` (expected input layout ${expectedInputs}, received ${recordedInputs}; record a matching recording)`
+        : "";
+    throw new ReplayError(
+      "LAYOUT_MISMATCH",
+      `the recording was made with component layout ${recording.layoutHash}, this build has ${layout}${inputDetail}: components, relations, resources or maxEntities changed, so its state hashes cannot be compared. Regenerate the recording with this build.`,
+    );
+  }
+  mismatch(
+    "input",
+    recordedInputs,
+    expectedInputs,
+    "; record a matching recording before replaying",
+  );
+  validateRecordingInputs(recording, activeInputs);
+  if (recording.state) checkCanRestore(app);
+  return activeInputs;
+}
+
+function prepare(app: App, recording: Recording): void {
+  const mismatch = (what: string, recorded: unknown, actual: unknown) => {
+    if (recorded === actual) return;
+    const message = `${what} is ${String(actual)}, the recording has ${String(recorded)}`;
+    throw new ReplayError("SETUP_MISMATCH", message);
+  };
   if (recording.state) {
-    checkCanRestore(app);
     const { world } = app;
     const bytes = checkedState(world, recording, recording.state);
     const before = world.restoreCount;
@@ -572,7 +623,6 @@ function prepare(
   }
   mismatch("the App's step", recording.firstStep, app.stepIndex);
   mismatch("the World's tick", recording.firstStep, app.world.tick);
-  return activeInputs;
 }
 
 function checkCanRestore(app: App): void {
@@ -608,15 +658,14 @@ export class ReplayPlayer {
     this.recording = recording;
     this.contentChanged = options.contentHash !== recording.contentHash;
     this.codeChanged = options.codeHash !== recording.codeHash;
+    this.activeInputs = checkRecordingCompatible(app, recording, inputs, strictInputs);
+    if (reference) checkRecordingCompatible(reference, recording, inputs, strictInputs);
     this.releaseInput = suspendInputHooks(app, options.inputHooks, reference);
     try {
       // The reference only runs along; its log would repeat every line.
       if (reference) logStepsFrom(reference, Infinity);
-      const activeInputs = prepare(app, recording, inputs, strictInputs);
-      if (reference) {
-        prepare(reference, recording, inputs, strictInputs);
-      }
-      this.activeInputs = activeInputs;
+      prepare(app, recording);
+      if (reference) prepare(reference, recording);
       this.checkpointKey = JSON.stringify([
         options.contentHash,
         options.codeHash,

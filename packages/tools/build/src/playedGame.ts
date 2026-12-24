@@ -1,3 +1,4 @@
+import { bytesToBase64 } from "@takten/replay";
 import type { SceneSelection } from "@takten/scene/runtime";
 import { mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
@@ -7,13 +8,24 @@ import sharp from "sharp";
 
 import { buildDevPage } from "./devPage";
 import type { DisplayedFrame } from "./runtime/capturedCameras";
-import type { PlayAnswer, PlayCalls, PlayState, UiClickTarget } from "./runtime/play";
+import type { PlayAnswer, PlayCalls, PlayInput, PlayState, UiClickTarget } from "./runtime/play";
 import type { EntityQuery } from "./runtime/seeEntities";
 import { resolveScreenshotOutPath } from "./screenshotScript";
 import { resolveDevServerServices, type DevServerServices } from "./services";
 import { sourcePositions } from "./sourcePositions";
 
 export type { UiClickTarget };
+
+/** Preserve typed action bytes across the JSON bridge to enginePlay. */
+export function encodePlayInput(input: PlayInput): PlayInput {
+  if (!input.inputBlocks) return input;
+  const inputBlocks = input.inputBlocks.map(({ seat, layout, bytes }) => ({
+    seat,
+    layout,
+    bytes: bytes instanceof Uint8Array ? bytesToBase64(bytes) : bytes,
+  }));
+  return { ...input, inputBlocks };
+}
 
 export interface PlayOptions {
   readonly seed?: number | undefined;
@@ -243,8 +255,8 @@ export class PlayedGame {
     return this.capturedShots;
   }
 
-  async frames(...args: Parameters<PlayCalls["frames"]>): Promise<PlayState> {
-    return this.withLog(await this.call<PlayState>("frames", args));
+  async frames(input: PlayInput, frames: number): Promise<PlayState> {
+    return this.withLog(await this.call<PlayState>("frames", [encodePlayInput(input), frames]));
   }
 
   /** Back to an earlier step, with what the simulation was then. Menus and effects stay as they are. */

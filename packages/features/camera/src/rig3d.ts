@@ -11,6 +11,7 @@ import {
   type World,
 } from "@takten/ecs";
 import { affine3D, v2, type Affine3D, type Vec3 } from "@takten/math";
+import type { DisplayMetrics } from "@takten/platform";
 import {
   createHitBuffer3D,
   createOverlapBuffer3D,
@@ -25,13 +26,17 @@ import {
   type View3D,
   type Projection3D,
 } from "@takten/render";
-import { renderedView } from "./view";
+import { CameraShake } from "./components";
+import { renderedView, valueNoise } from "./view";
+import { MAX_VIEW_SHIFT, RADIANS_PER_DEGREE, viewingDistancePx } from "./views";
 import { sampleTransform3D, transform3DRevision, Transform3D } from "@takten/transform";
 import {
+  KICK_STIFFNESS,
   smoothstep,
   type CameraLocalState,
   type LocalChoice,
   type OrbitInput,
+  type Pending,
   type Subject3D,
 } from "./local";
 
@@ -73,10 +78,13 @@ export const CameraRig3D = defineComponent(
 );
 
 type Rig = ComponentSnapshot<typeof CameraRig3D.schema>;
+type ShakeConfig = ComponentSnapshot<typeof CameraShake.schema>;
 export interface SpatialFrame {
   readonly app: App;
   readonly render: RenderApi;
   readonly frame: FrameInfo;
+  readonly display?: DisplayMetrics;
+  readonly devicePixelRatio: number;
 }
 
 export interface CameraShot3D {
@@ -107,6 +115,28 @@ interface Motion extends Binding {
 }
 interface Tracking extends Motion {
   readonly shot: CameraShot3D;
+  readonly baseShot: CameraShot3D;
+}
+interface ShakeChannel3D {
+  trauma: number;
+  seconds: number;
+  kickX: number;
+  vx: number;
+  kickY: number;
+  vy: number;
+  kickZ: number;
+  vz: number;
+  roll: number;
+  vRoll: number;
+  angX: number;
+  vAngX: number;
+  angY: number;
+  vAngY: number;
+}
+interface ShakeState3D {
+  readonly revision: number;
+  readonly scaled: ShakeChannel3D;
+  readonly real: ShakeChannel3D;
 }
 interface Timeline {
   readonly epoch: number;
@@ -116,8 +146,10 @@ interface Timeline {
 }
 interface History extends Timeline {
   readonly tracking?: Tracking;
+  readonly shake?: ShakeState3D;
 }
-interface OrbitOwner extends Timeline, Binding {
+interface OrbitOwner extends Timeline {
+  readonly target: Binding | undefined;
   readonly destination: number | "canvas";
 }
 export interface PendingOrbit {
@@ -176,14 +208,14 @@ function sameBinding(a: Binding, b: Binding) {
 function matches(
   owner: OrbitOwner,
   time: Timeline,
-  target: Binding,
+  target: Binding | undefined,
   destination: OrbitOwner["destination"],
 ) {
   return (
     owner.destination === destination &&
     sameTimeline(owner, time) &&
     owner.cameraRevision === time.cameraRevision &&
-    sameBinding(owner, target)
+    (owner.target && target ? sameBinding(owner.target, target) : owner.target === target)
   );
 }
 
@@ -208,7 +240,7 @@ export function queueOrbit(
   const distance = (prior?.distance ?? 0) + (input.distance ?? 0);
   if (![yaw, pitch, distance].every(Number.isFinite))
     throw new Error(`[camera] entity ${camera}: orbit needs finite deltas`);
-  const owner = prior?.owner ?? { ...time, ...target, destination };
+  const owner = prior?.owner ?? { ...time, target, destination };
   state.orbit = { owner, yaw, pitch, distance };
 }
 
@@ -339,15 +371,176 @@ function interpolate(source: View3D, target: View3D, t: number): View3D {
   });
 }
 
+const DEFAULT_SHAKE_3D: ShakeConfig = {
+  decay: 1.5,
+  maxOffset: 16,
+  maxRotation: 0.04,
+  frequency: 8,
+  insideBounds: false,
+  depthMetres: 10,
+  maxDolly: 0,
+  maxYaw: 0,
+  maxPitch: 0,
+};
+
+function emptyChannel3D(): ShakeChannel3D {
+  return {
+    trauma: 0,
+    seconds: 0,
+    kickX: 0,
+    vx: 0,
+    kickY: 0,
+    vy: 0,
+    kickZ: 0,
+    vz: 0,
+    roll: 0,
+    vRoll: 0,
+    angX: 0,
+    vAngX: 0,
+    angY: 0,
+    vAngY: 0,
+  };
+}
+
+function cloneChannel3D(ch?: ShakeChannel3D): ShakeChannel3D {
+  return ch ? { ...ch } : emptyChannel3D();
+}
+
+function spring1D(p: number, v: number, dt: number): [number, number] {
+  if (dt === 0) return [p, v];
+  const w = KICK_STIFFNESS;
+  const decay = Math.exp(-w * dt);
+  const c = v + w * p;
+  const nextP = (p + c * dt) * decay;
+  const nextV = (v - w * c * dt) * decay;
+  return Math.abs(nextP) < 1e-12 && Math.abs(nextV) < 1e-12 ? [0, 0] : [nextP, nextV];
+}
+
+function applyLocalShakePose(
+  m: Readonly<Affine3D>,
+  lx: number,
+  ly: number,
+  lz: number,
+  yaw: number,
+  pitch: number,
+  roll: number,
+): Affine3D {
+  const cy = Math.cos(yaw),
+    sy = Math.sin(yaw);
+  const cp = Math.cos(pitch),
+    sp = Math.sin(pitch);
+  const cr = Math.cos(roll),
+    sr = Math.sin(roll);
+  const l00 = cy * cr + sy * sp * sr;
+  const l01 = -cy * sr + sy * sp * cr;
+  const l02 = sy * cp;
+  const l10 = cp * sr;
+  const l11 = cp * cr;
+  const l12 = -sp;
+  const l20 = -sy * cr + cy * sp * sr;
+  const l21 = sy * sr + cy * sp * cr;
+  const l22 = cy * cp;
+  return {
+    m00: m.m00 * l00 + m.m01 * l10 + m.m02 * l20,
+    m10: m.m10 * l00 + m.m11 * l10 + m.m12 * l20,
+    m20: m.m20 * l00 + m.m21 * l10 + m.m22 * l20,
+    m01: m.m00 * l01 + m.m01 * l11 + m.m02 * l21,
+    m11: m.m10 * l01 + m.m11 * l11 + m.m12 * l21,
+    m21: m.m20 * l01 + m.m21 * l11 + m.m22 * l21,
+    m02: m.m00 * l02 + m.m01 * l12 + m.m02 * l22,
+    m12: m.m10 * l02 + m.m11 * l12 + m.m12 * l22,
+    m22: m.m20 * l02 + m.m21 * l12 + m.m22 * l22,
+    m03: m.m03 + lx * m.m00 + ly * m.m01 + lz * m.m02,
+    m13: m.m13 + lx * m.m10 + ly * m.m11 + lz * m.m12,
+    m23: m.m23 + lx * m.m20 + ly * m.m21 + lz * m.m22,
+  };
+}
+
+function channelIsActive(ch: ShakeChannel3D): boolean {
+  return (
+    ch.trauma > 0 ||
+    ch.kickX !== 0 ||
+    ch.vx !== 0 ||
+    ch.kickY !== 0 ||
+    ch.vy !== 0 ||
+    ch.kickZ !== 0 ||
+    ch.vz !== 0 ||
+    ch.roll !== 0 ||
+    ch.vRoll !== 0 ||
+    ch.angX !== 0 ||
+    ch.vAngX !== 0 ||
+    ch.angY !== 0 ||
+    ch.vAngY !== 0
+  );
+}
+
+interface Kick3D extends Pending {
+  z: number;
+  roll: number;
+}
+
+export interface PendingShake3D {
+  readonly owner: OrbitOwner;
+  readonly scaled: Kick3D;
+  readonly real: Kick3D;
+  readonly legacy: Kick3D;
+}
+
+function emptyKick(): Kick3D {
+  return { trauma: 0, floor: 0, x: 0, y: 0, z: 0, roll: 0, angleX: 0, angleY: 0 };
+}
+
+function newShake(owner: OrbitOwner): PendingShake3D {
+  return { owner, scaled: emptyKick(), real: emptyKick(), legacy: emptyKick() };
+}
+
+export function queueShake(
+  app: App,
+  world: World,
+  camera: EntityId,
+  state: CameraLocalState,
+  destination: OrbitOwner["destination"],
+): PendingShake3D {
+  const time = timeline(app, world, camera);
+  const target = world.has(camera, CameraRig3D)
+    ? binding(app, world, camera, world.get(camera, CameraRig3D), state.subject)
+    : undefined;
+  if (!state.queued || !matches(state.queued.owner, time, target, destination)) {
+    state.queued = newShake({ ...time, target, destination });
+  }
+  return state.queued;
+}
+
+function mergeKick(into: Kick3D, from: Pending, z = 0, roll = 0) {
+  into.trauma += from.trauma;
+  into.floor = Math.max(into.floor, from.floor);
+  into.x += from.x;
+  into.y += from.y;
+  into.z += z;
+  into.roll += roll;
+  into.angleX += from.angleX;
+  into.angleY += from.angleY;
+}
+
+function applyKick(channel: ShakeChannel3D, kick: Kick3D) {
+  channel.trauma = Math.max(channel.trauma + kick.trauma, kick.floor);
+  channel.vx += kick.x;
+  channel.vy += kick.y;
+  channel.vz += kick.z;
+  channel.vRoll += kick.roll;
+  channel.vAngX += kick.angleX;
+  channel.vAngY += kick.angleY;
+}
+
 export function resolveShot(
   world: World,
   authored: View3D,
   local: LocalChoice,
   destination: number | "canvas",
-  { app, frame, render }: SpatialFrame,
+  { app, frame, render, display, devicePixelRatio }: SpatialFrame,
 ): View3D {
   const { camera, seat } = authored;
-  const state = local.stateOf(camera);
+  const state = local.stateFor(camera);
   const canvas = destination === "canvas";
   const displayed = renderedView(app, { world, camera, destination });
   const prior =
@@ -423,19 +616,209 @@ export function resolveShot(
     if (source) view = interpolate(source, view, (blend.ease ?? smoothstep)(t));
   }
   let tracking: Tracking | undefined;
+  let exclude: EntityId[] = [];
   if (rig && motion) {
-    const exclude = [...(state?.subject?.exclude ?? [])];
+    exclude = [...(state?.subject?.exclude ?? [])];
     if (motion.world === app.world) exclude.push(motion.subject);
     if (rig.exclude) exclude.push(rig.exclude);
-    const shot = protectShot(app, view, motion.pivot, rig, dt, exclude, previous?.shot);
-    tracking = { ...motion, shot };
+    const shot = protectShot(app, view, motion.pivot, rig, dt, exclude, previous?.baseShot);
+    tracking = { ...motion, shot, baseShot: shot };
     if (shot.eye !== shot.desired)
       view = { ...view, pose: { ...view.pose, m03: shot.eye.x, m13: shot.eye.y, m23: shot.eye.z } };
   }
-  histories.set(view, { ...time, tracking });
-  if (state && ((consume && pending) || blend))
+
+  // Keep submissions made after preparation separate from the batch awaiting publication.
+  // A held target merges at most two batches, regardless of how long the hold lasts.
+  const hasShakeComp = world.has(camera, CameraShake);
+  let batch = state.staged;
+  if (batch && !matches(batch.owner, time, motion, destination)) batch = undefined;
+  const queued = state.queued;
+  state.queued = undefined;
+  if (queued && matches(queued.owner, time, motion, destination)) {
+    if (!batch) batch = queued;
+    else
+      for (const key of ["real", "scaled", "legacy"] as const) {
+        const kick = queued[key];
+        mergeKick(batch[key], kick, kick.z, kick.roll);
+      }
+  }
+  const broadcast = canvas && hasShakeComp ? local.pending.get(null) : undefined;
+  if (broadcast) {
+    batch ??= newShake({ ...time, target: motion, destination });
+    mergeKick(batch.legacy, broadcast);
+  }
+  state.staged = batch;
+  const priorShake = history?.shake;
+  const prevShake =
+    priorShake?.revision === state.shakeRevision &&
+    (!rig ? !history?.tracking : previous !== undefined)
+      ? priorShake
+      : undefined;
+  const strength = v2.clamp(local.strength, 0, 1);
+  const maxTrauma = state.motion?.maxTrauma ?? 1;
+  let nextShake: ShakeState3D | undefined;
+  const hasAnyImpulse =
+    batch || (prevShake && (channelIsActive(prevShake.scaled) || channelIsActive(prevShake.real)));
+
+  if (hasAnyImpulse && !display?.reducedMotion && strength > 0) {
+    const s = hasShakeComp ? world.get(camera, CameraShake) : DEFAULT_SHAKE_3D;
+    const scaled = cloneChannel3D(prevShake?.scaled);
+    const real = cloneChannel3D(prevShake?.real);
+    scaled.trauma = Math.max(0, scaled.trauma - s.decay * frame.dt);
+    real.trauma = Math.max(0, real.trauma - s.decay * frame.realDt);
+    if (batch) {
+      if (hasShakeComp) applyKick(clock === "real" ? real : scaled, batch.legacy);
+      applyKick(scaled, batch.scaled);
+      applyKick(real, batch.real);
+    }
+    const total = scaled.trauma + real.trauma;
+    if (total > maxTrauma) {
+      scaled.trauma *= maxTrauma / total;
+      real.trauma *= maxTrauma / total;
+    }
+
+    // Advance springs & noise clocks by their respective dt (0 during hold for scaled!).
+    if (frame.dt > 0) {
+      [scaled.kickX, scaled.vx] = spring1D(scaled.kickX, scaled.vx, frame.dt);
+      [scaled.kickY, scaled.vy] = spring1D(scaled.kickY, scaled.vy, frame.dt);
+      [scaled.kickZ, scaled.vz] = spring1D(scaled.kickZ, scaled.vz, frame.dt);
+      [scaled.roll, scaled.vRoll] = spring1D(scaled.roll, scaled.vRoll, frame.dt);
+      [scaled.angX, scaled.vAngX] = spring1D(scaled.angX, scaled.vAngX, frame.dt);
+      [scaled.angY, scaled.vAngY] = spring1D(scaled.angY, scaled.vAngY, frame.dt);
+      scaled.seconds += frame.dt;
+    }
+    if (frame.realDt > 0) {
+      [real.kickX, real.vx] = spring1D(real.kickX, real.vx, frame.realDt);
+      [real.kickY, real.vy] = spring1D(real.kickY, real.vy, frame.realDt);
+      [real.kickZ, real.vz] = spring1D(real.kickZ, real.vz, frame.realDt);
+      [real.roll, real.vRoll] = spring1D(real.roll, real.vRoll, frame.realDt);
+      [real.angX, real.vAngX] = spring1D(real.angX, real.vAngX, frame.realDt);
+      [real.angY, real.vAngY] = spring1D(real.angY, real.vAngY, frame.realDt);
+      real.seconds += frame.realDt;
+    }
+    nextShake = { scaled, real, revision: state.shakeRevision };
+
+    // Calibrated limits: convert perspective at target depth or depthMetres, orthographic via world span.
+    const refDepth =
+      tracking && tracking.shot.distance > 0
+        ? tracking.shot.distance
+        : s.depthMetres > 0 && Number.isFinite(s.depthMetres)
+          ? s.depthMetres
+          : 10;
+    const worldSpanY = projectionSpan3D(view.projection, refDepth);
+    const pxPerMetre = view.viewport.height / worldSpanY;
+    const visual = canvas ? local.visualShake : undefined;
+
+    let maxLateral = s.maxOffset;
+    let maxRoll = s.maxRotation;
+    let maxDolly = s.maxDolly;
+    let maxYaw = s.maxYaw;
+    let maxPitch = s.maxPitch;
+    let worldPerRadian = 0;
+
+    if (visual) {
+      const viewDistPx = viewingDistancePx(visual, display, devicePixelRatio, render.size);
+      const maxOffsetPx = Math.min(
+        viewDistPx * Math.tan(visual.offsetDegrees * RADIANS_PER_DEGREE),
+        MAX_VIEW_SHIFT * Math.min(view.viewport.width, view.viewport.height),
+      );
+      maxLateral = Math.min(maxLateral, maxOffsetPx / pxPerMetre);
+      worldPerRadian = viewDistPx / pxPerMetre;
+      const rollFraction = Math.min(
+        1,
+        (viewDistPx * Math.tan(visual.rollDegrees * RADIANS_PER_DEGREE)) /
+          Math.hypot(view.viewport.width, view.viewport.height),
+      );
+      maxRoll = Math.min(maxRoll, 2 * Math.asin(rollFraction));
+      const maxAngularRad = Math.atan2(maxLateral, refDepth);
+      if (maxYaw > 0) maxYaw = Math.min(maxYaw, maxAngularRad);
+      if (maxPitch > 0) maxPitch = Math.min(maxPitch, maxAngularRad);
+      const halfDiag = 0.5 * Math.hypot(view.viewport.width, view.viewport.height);
+      const maxVisualDolly =
+        view.projection.kind === "perspective" && halfDiag > 0
+          ? refDepth * (maxOffsetPx / halfDiag)
+          : maxLateral;
+      if (maxDolly > 0) maxDolly = Math.min(maxDolly, maxVisualDolly);
+    }
+
+    const evalNoise = (ch: ShakeChannel3D) => {
+      const amp = ch.trauma * (scaled.trauma + real.trauma);
+      if (amp <= 0) return { x: 0, y: 0, z: 0, roll: 0, yaw: 0, pitch: 0 };
+      const nt = ch.seconds * s.frequency;
+      return {
+        x: amp * maxLateral * valueNoise(0, nt),
+        y: amp * maxLateral * valueNoise(1, nt),
+        z: amp * maxDolly * valueNoise(3, nt),
+        roll: amp * maxRoll * valueNoise(2, nt),
+        yaw: amp * maxYaw * valueNoise(4, nt),
+        pitch: amp * maxPitch * valueNoise(5, nt),
+      };
+    };
+    const ns = evalNoise(scaled);
+    const nr = evalNoise(real);
+
+    let angWorldX = 0;
+    let angWorldY = 0;
+    if (visual) {
+      const ax = scaled.angX + real.angX;
+      const ay = scaled.angY + real.angY;
+      const degrees = Math.hypot(ax, ay);
+      if (degrees > 0) {
+        const radians = Math.min(degrees * RADIANS_PER_DEGREE, Math.PI / 2 - 1e-6);
+        const worldPerDegree = (Math.tan(radians) * worldPerRadian) / degrees;
+        angWorldX = ax * worldPerDegree;
+        angWorldY = ay * worldPerDegree;
+      }
+    }
+
+    let lx = ns.x + nr.x + scaled.kickX + real.kickX + angWorldX;
+    let ly = ns.y + nr.y + scaled.kickY + real.kickY + angWorldY;
+    const latLen = Math.hypot(lx, ly);
+    if (latLen > maxLateral && maxLateral >= 0) {
+      const scale = maxLateral === 0 ? 0 : maxLateral / latLen;
+      lx *= scale;
+      ly *= scale;
+    }
+
+    let lz = ns.z + nr.z + scaled.kickZ + real.kickZ;
+    if (Math.abs(lz) > maxDolly) lz = Math.sign(lz) * maxDolly;
+
+    let rollOut = ns.roll + nr.roll + scaled.roll + real.roll;
+    if (Math.abs(rollOut) > maxRoll) rollOut = Math.sign(rollOut) * maxRoll;
+
+    let yawOut = ns.yaw + nr.yaw;
+    if (Math.abs(yawOut) > maxYaw) yawOut = Math.sign(yawOut) * maxYaw;
+
+    let pitchOut = ns.pitch + nr.pitch;
+    if (Math.abs(pitchOut) > maxPitch) pitchOut = Math.sign(pitchOut) * maxPitch;
+
+    lx *= strength;
+    ly *= strength;
+    lz *= strength;
+    rollOut *= strength;
+    yawOut *= strength;
+    pitchOut *= strength;
+
+    if (lx !== 0 || ly !== 0 || lz !== 0 || rollOut !== 0 || yawOut !== 0 || pitchOut !== 0) {
+      const shakenPose = applyLocalShakePose(view.pose, lx, ly, lz, yawOut, pitchOut, rollOut);
+      view = view3D({ ...view, pose: shakenPose });
+      if (rig && motion && tracking) {
+        const postShot = protectShot(app, view, motion.pivot, rig, 0, exclude, tracking.baseShot);
+        tracking = { ...tracking, shot: postShot };
+        if (postShot.eye !== postShot.desired) {
+          view = {
+            ...view,
+            pose: { ...view.pose, m03: postShot.eye.x, m13: postShot.eye.y, m23: postShot.eye.z },
+          };
+        }
+      }
+    }
+  }
+
+  histories.set(view, { ...time, tracking, ...(nextShake && { shake: nextShake }) });
+  if ((consume && pending) || blend || batch) {
     render.onPresented(view, () => {
-      if (consume && pending) {
+      if (state && consume && pending) {
         const current = state.orbit;
         // A later frame callback may already have queued more input for the next draw.
         if (current === pending) state.orbit = undefined;
@@ -445,13 +828,15 @@ export function resolveShot(
           current.distance -= pending.distance;
         }
       }
-      if (blend && state.blend === blend) {
+      if (state && blend && state.blend === blend) {
         if (source && t < 1) {
           blend.from3D = source;
           blend.t = t;
         } else state.blend = undefined;
       }
+      if (state.staged === batch) state.staged = undefined;
     });
+  }
   return view;
 }
 
