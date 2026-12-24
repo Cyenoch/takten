@@ -1,13 +1,8 @@
 import { logLayer } from "@takten/log/effect";
-import { Platform, type PlatformApi, type StartScreen } from "@takten/platform";
+import { Platform, type PlatformApi } from "@takten/platform";
 import { Context, Effect, Exit, Layer, Scope } from "effect";
 
-import { openScreen, problemOf, type Start, type StartConfig } from "./start";
-
-interface HostErrors {
-  onError(listener: (error: { readonly message?: string } | string) => void): void;
-  offError(listener: (error: { readonly message?: string } | string) => void): void;
-}
+import type { Start } from "./start";
 
 export interface MiniGameBoot<R> {
   readonly scope: Scope.Closeable;
@@ -16,30 +11,16 @@ export interface MiniGameBoot<R> {
   readonly start: Start;
 }
 
-/** Runs before the code of the game, whose errors nobody else could show. */
 export function open<R extends Platform>(
-  hostErrors: HostErrors,
   platformLayer: Layer.Layer<R>,
-  screen: StartScreen,
-  config: StartConfig,
+  start: Start,
 ): MiniGameBoot<R> {
   const scope = Scope.makeUnsafe();
   const context = Effect.runSync(
     Layer.buildWithScope(platformLayer.pipe(Layer.provideMerge(logLayer)), scope),
   );
   const host = Context.get(context as Context.Context<Platform>, Platform);
-  const opened = openScreen(screen, config, host.languages);
-  const fail = (error: { readonly message?: string } | string) => {
-    const message = typeof error === "string" ? error : (error.message ?? "");
-    opened.show({ status: "failed", problem: problemOf(new Error(message), opened.texts) });
-  };
-  hostErrors.onError(fail);
-  return {
-    scope,
-    context,
-    host,
-    start: { ...opened, takeOver: () => hostErrors.offError(fail) },
-  };
+  return { scope, context, host, start };
 }
 
 export function runMiniGame<R extends Platform, E>(

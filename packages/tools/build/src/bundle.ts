@@ -36,7 +36,6 @@ import { withFiles } from "./generatedFiles";
 import type { PublishedAssets } from "./runtime/assetPaths";
 import type { RunHashes } from "./runtime/runHashes";
 import type { CompiledDocuments } from "./sceneCompiler";
-import { MINI_GAME_START, miniGameStart } from "./startScreen";
 import { resolveBuildSibling } from "./sibling";
 import { resolveCodeSubpackages } from "./subpackages";
 import { tsxAutoReactivePlugin } from "./tsxAutoReactiveTransform";
@@ -247,8 +246,9 @@ await runWeb(
     case "douyin":
       return `
 ${MINI_GAME_GLOBALS}
-import { boot } from "@project/${MINI_GAME_START}";
-import { runMiniGame } from ${JSON.stringify(MINI_GAME_RUN)};${imports}
+import { ${target}Platform } from "@takten/platform/${target}";
+import { open, runMiniGame } from ${JSON.stringify(MINI_GAME_RUN)};${imports}
+const boot = open(${target}Platform(), globalThis.__taktenStart);
 const platform = withAssetPaths(boot.host, published${assetPaths.remote ? ", boot.scope" : ""});
 runMiniGame(boot, platform, startGame(game, start, boot.start));
 `;
@@ -715,10 +715,6 @@ export async function bundleCodeEntries(
   const { buildId = "dev", sourceMaps = false, splitting = true } = options;
   const generated = new Map(options.modules);
   const toolModules = new Set(options.toolModules);
-  if (target === "wechat" || target === "douyin") {
-    generated.set(MINI_GAME_START, miniGameStart(project, target));
-    toolModules.add(MINI_GAME_START);
-  }
   const toolEntries = new Set(entrySpecs.map((spec) => resolve(spec.path)));
   const externalEngine = options.externalEngine === true;
   const resolvedEngine = new Set<string>();

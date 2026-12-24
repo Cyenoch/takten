@@ -194,6 +194,20 @@ export function resolveCodeSubpackages(project: Project): ResolvedCodeSubpackage
   return { entries, relativeEntries, wasm, budgets, limits };
 }
 
+export function runtimeSubpackage(project: Project, config: ResolvedCodeSubpackages): string {
+  const reserved = new Set(
+    [
+      ...Object.keys(project.config.subpackages),
+      ...Object.keys(config.entries),
+      ...config.wasm.wechat.values(),
+      ...config.wasm.douyin.values(),
+    ].map((name) => name.toLowerCase()),
+  );
+  let name = "runtime";
+  for (let suffix = 2; reserved.has(name); suffix++) name = "runtime-" + suffix;
+  return name;
+}
+
 /** Local roots shared by the host manifest and size accounting. */
 export function localSubpackages(
   project: Project,
@@ -201,6 +215,7 @@ export function localSubpackages(
   config: ResolvedCodeSubpackages,
 ): string[] {
   return [
+    runtimeSubpackage(project, config),
     ...new Set([
       ...Object.entries(project.config.subpackages)
         .filter(([, cfg]) => !cfg.remote)

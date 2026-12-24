@@ -90,9 +90,9 @@ const path = require("path");
 module.exports = {
   Project: class { constructor(options) { this.options = options; } },
   async upload({ project, version }) {
-    const game = fs.readFileSync(path.join(project.options.projectPath, "game.js"));
-    const gameSha256 = crypto.createHash("sha256").update(game).digest("hex");
-    fs.writeFileSync("uploaded.json", JSON.stringify({ ...project.options, version, gameSha256 }));
+    const game = fs.readFileSync(path.join(project.options.projectPath, "subpackages/runtime/game.js"));
+    const runtimeSha256 = crypto.createHash("sha256").update(game).digest("hex");
+    fs.writeFileSync("uploaded.json", JSON.stringify({ ...project.options, version, runtimeSha256 }));
     return { subPackageInfo: [{ name: "__APP__", size: 1234 }] };
   },
 };`;
@@ -289,12 +289,13 @@ test("upload sends exactly the archived build, and keeps the receipt", async () 
       appid: string;
       projectPath: string;
       version: string;
-      gameSha256: string;
+      runtimeSha256: string;
     };
     expect(uploaded).toMatchObject({
       appid: "wx-test",
       version: "1.2.3",
-      gameSha256: manifest.files.find(({ path }) => path === "game.js")?.sha256 ?? "",
+      runtimeSha256:
+        manifest.files.find(({ path }) => path === "subpackages/runtime/game.js")?.sha256 ?? "",
     });
     expect(uploaded.projectPath).not.toBe(join(root, "dist/wechat"));
     expect(existsSync(uploaded.projectPath)).toBe(false);
@@ -669,7 +670,7 @@ test("archiving build A's report after build B replaced the output keeps A's sta
       const { dir: archiveA, manifest: manifestA } = await runRelease(archiveBuild(reportA));
       expect(manifestA.buildId).toBe(reportA.buildId);
       expect(await runRelease(changedFiles(manifestA, reportB.outDir))).toContain(
-        "game.js has changed",
+        "subpackages/runtime/game.js has changed",
       );
 
       const archivedNotice = await Bun.file(join(archiveA, "licenses.txt")).bytes();
@@ -735,26 +736,27 @@ test("upload sends the validated archive's bytes even when a newer build replace
       for (const { name } of manifestA.remote?.files ?? []) {
         serverFiles.set(name, await Bun.file(join(root, "dist/wechat-remote", name)).bytes());
       }
-      const expectedGameSha256 =
-        manifestA.files.find(({ path }) => path === "game.js")?.sha256 ?? "";
-      expect(expectedGameSha256).toHaveLength(64);
+      const expectedRuntimeSha256 =
+        manifestA.files.find(({ path }) => path === "subpackages/runtime/game.js")?.sha256 ?? "";
+      expect(expectedRuntimeSha256).toHaveLength(64);
 
-      let buildBGameSha256 = "";
+      let buildBRuntimeSha256 = "";
       onRemoteCheck = async () => {
         await Bun.write(join(root, "assets/cave/map.txt"), "cave-build-b");
         const reportB = await Effect.runPromise(build.run("wechat", undefined, { release: true }));
-        buildBGameSha256 = reportB.files.find(({ path }) => path === "game.js")?.sha256 ?? "";
+        buildBRuntimeSha256 =
+          reportB.files.find(({ path }) => path === "subpackages/runtime/game.js")?.sha256 ?? "";
       };
 
       expect(await engine("upload", root, "--target", "wechat", "--version", "1.2.3")).toBe(0);
-      expect(buildBGameSha256).toHaveLength(64);
-      expect(buildBGameSha256).not.toBe(expectedGameSha256);
+      expect(buildBRuntimeSha256).toHaveLength(64);
+      expect(buildBRuntimeSha256).not.toBe(expectedRuntimeSha256);
 
       const uploaded = (await Bun.file(join(root, "uploaded.json")).json()) as {
         projectPath: string;
-        gameSha256: string;
+        runtimeSha256: string;
       };
-      expect(uploaded.gameSha256).toBe(expectedGameSha256);
+      expect(uploaded.runtimeSha256).toBe(expectedRuntimeSha256);
       expect(uploaded.projectPath).not.toBe(join(root, "dist/wechat"));
       expect(existsSync(uploaded.projectPath)).toBe(false);
 

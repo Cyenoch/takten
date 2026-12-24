@@ -660,7 +660,7 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
       const wechatDir = join(temp, "stage-wechat-shader");
       const wechatStaged = await Effect.runPromise(build.stage("wechat", wechatDir));
       expect(wechatStaged.problems).toEqual([]);
-      const gameJs = await Bun.file(join(wechatDir, "game.js")).text();
+      const gameJs = await Bun.file(join(wechatDir, "subpackages/runtime/game.js")).text();
       expect(gameJs).toContain("float wgslOnlyMarker");
       expect(gameJs).not.toContain("let wgslOnlyMarker: f32");
       expect(gameJs).not.toContain("textureSampleLevel");

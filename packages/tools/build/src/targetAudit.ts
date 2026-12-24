@@ -15,7 +15,7 @@ import sharp from "sharp";
 import { authoringFile } from "./authoring";
 import { evaluateBudgetSizes, subpackageNameOf, type OutputFile } from "./budget";
 import type { BuildOutput } from "./build";
-import { localSubpackages, resolveCodeSubpackages } from "./subpackages";
+import { localSubpackages, resolveCodeSubpackages, runtimeSubpackage } from "./subpackages";
 
 export type AuditTarget = "web" | "wechat" | "douyin" | "headless";
 
@@ -943,6 +943,7 @@ export function buildFeatureChecks(output: BuildOutput): FeatureCheck[] {
   if (target === "wechat") {
     const subCfg = resolveCodeSubpackages(output.project);
     const declaredLocal = new Set(localSubpackages(output.project, "wechat", subCfg));
+    declaredLocal.delete(runtimeSubpackage(output.project, subCfg));
     for (const preloadName of Object.keys(output.project.config.targets.wechat?.preload ?? {})) {
       if (!declaredLocal.has(preloadName)) {
         const isRemote = output.project.config.subpackages[preloadName]?.remote === true;

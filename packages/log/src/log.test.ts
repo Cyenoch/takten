@@ -361,12 +361,22 @@ test("a WeChat build that never configures logging starts on a bare host and pri
     if (build.exitCode !== 0) throw new Error(build.stderr.toString());
     const code = await Bun.file(join(dir, "dist/wechat/game.js")).text();
 
+    const runtime = await Bun.file(join(dir, "dist/wechat/subpackages/runtime/game.js")).text();
     const printed: unknown[][] = [];
     const print = (...args: unknown[]) => void printed.push(args);
+    const wx = {
+      loadSubpackage({ name, success }: { name: string; success(): void }) {
+        expect(name).toBe("runtime");
+        runInContext(runtime, host);
+        success();
+      },
+    };
     const host = createContext(
       {
         console: { debug: print, info: print, warn: print, error: print },
-        wx: new Proxy({}, { get: () => () => ({ now: () => 0 }) }),
+        wx: new Proxy(wx, {
+          get: (api, key) => Reflect.get(api, key) ?? (() => ({ now: () => 0 })),
+        }),
       },
       { codeGeneration: { strings: false, wasm: false } },
     );

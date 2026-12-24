@@ -88,12 +88,10 @@ const LIMITS: Readonly<Record<MiniGameTarget, Sizes & { readonly source: string 
   },
 };
 
-function limitsOf(project: Project, target: MiniGameTarget, hasLocalPackages: boolean): Sizes {
+function limitsOf(project: Project, target: MiniGameTarget): Sizes {
   const { limits } = miniGameConfig(project, target);
   const total = limits.total ?? LIMITS[target].total;
-  // Douyin limits the main package only for games that have others.
-  const alone = target === "douyin" && !hasLocalPackages;
-  return { main: limits.main ?? (alone ? total : LIMITS[target].main), total };
+  return { main: limits.main ?? LIMITS[target].main, total };
 }
 
 export interface PackageSize {
@@ -115,7 +113,7 @@ export function packageSizes(
   const { budgets } = miniGameConfig(project, target);
   const subCfg = resolveCodeSubpackages(project);
   const localNames = localSubpackages(project, target, subCfg).sort();
-  const limits = limitsOf(project, target, localNames.length > 0);
+  const limits = limitsOf(project, target);
   const mainFiles = mainPackage(files);
   const subSizes: PackageSize[] = localNames.map((name) => {
     const ownFiles = files.filter((file) => subpackageNameOf(file) === name);

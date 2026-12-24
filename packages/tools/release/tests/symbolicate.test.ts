@@ -30,6 +30,43 @@ test("positions are found in the forms that browsers and phones write them", asy
   );
 });
 
+test("mixed mini-game frames use the longest archive path and only unambiguous filename fallbacks", async () => {
+  await using dir = await temporaryFolder("engine-symbolicate-packages-");
+  const maps = {
+    "game.js": "root.map",
+    "subpackages/runtime/game.js": "runtime.map",
+    "subpackages/play/game.js": "play.map",
+    "code/a/vendor.js": "a.map",
+    "code/b/vendor.js": "b.map",
+    "code/helper.js": "helper.map",
+  };
+  for (const file of Object.values(maps)) {
+    await Bun.write(join(dir.path, file), MAP.replace("a.ts", file.replace(".map", ".ts")));
+  }
+  const stack = [
+    "game.js:1:1",
+    "at boot (https://host/dist/subpackages/runtime/game.js?v=1:1:1)",
+    "C:\\game\\subpackages\\play\\game.js:1:1",
+    "subpackages/runtime/game.js:1:1",
+    "vendor.js:1:1",
+    "helper.js:1:1",
+  ].join("\n");
+  const result = await Effect.runPromise(
+    symbolicate(dir.path, { ...manifest, maps }, stack).pipe(Effect.provide(BunServices.layer)),
+  );
+  expect(result).toEqual({
+    resolved: 5,
+    text: [
+      "src/root.ts:3:5",
+      "at boot (src/runtime.ts:3:5)",
+      "src/play.ts:3:5",
+      "src/runtime.ts:3:5",
+      "vendor.js:1:1",
+      "src/helper.ts:3:5",
+    ].join("\n"),
+  });
+});
+
 test("only the folder or address in front of a script is replaced", async () => {
   const at = "src/a.ts:3:5";
   expect(await resolve("a=game.js:1:1,b=game.js:1:1")).toBe(`a=${at},b=${at}`);

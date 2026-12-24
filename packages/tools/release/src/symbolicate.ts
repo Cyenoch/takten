@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { originalPositionFor, TraceMap } from "@jridgewell/trace-mapping";
 import { Effect, FileSystem } from "effect";
 
@@ -51,7 +51,7 @@ const withLineEnds = (text: string): string =>
  * Finds `game.js:1:2345`, with any folder or URL in front and a query after the name. What is in front is read backwards
  * from there: one expression for all of it takes minutes for a long text without spaces.
  */
-function positionsIn(text: string): Position[] {
+function positionsIn(text: string, scripts: readonly string[]): Position[] {
   const found: Position[] = [];
   let last = 0;
   for (const match of text.matchAll(/\.js(?:\?[^\s():?]*)?:(\d+):(\d+)/g)) {
@@ -60,7 +60,14 @@ function positionsIn(text: string): Position[] {
     if (name === match.index) continue;
     const start = folderStart(text, last, name);
     last = match.index + match[0].length;
-    const script = text.slice(name, match.index + ".js".length);
+    const fullPath = text.slice(start, match.index + ".js".length).replace(/\\+/g, "/");
+    let script = scripts.find((key) => fullPath === key || fullPath.endsWith(`/${key}`));
+    if (script === undefined) {
+      const basename = posix.basename(fullPath);
+      const candidates = scripts.filter((key) => posix.basename(key) === basename);
+      if (candidates.length !== 1) continue;
+      script = candidates[0]!;
+    }
     found.push({ start, end: last, script, line: Number(match[1]), column: Number(match[2]) });
   }
   return found;
@@ -85,12 +92,12 @@ export const symbolicate: (
 )(function* (archive: string, manifest: Manifest, text: string) {
   const fs = yield* FileSystem.FileSystem;
   const maps = new Map<string, TraceMap>();
-  const positions = positionsIn(withLineEnds(text));
+  // Match the most specific path before considering a bare filename shared by several packages.
+  const scripts = Object.keys(manifest.maps).sort((a, b) => b.length - a.length);
+  const positions = positionsIn(withLineEnds(text), scripts);
   for (const { script } of positions) {
-    const file = Object.entries(manifest.maps).find(
-      ([path]) => path === script || path.endsWith(`/${script}`),
-    )?.[1];
-    if (file === undefined || maps.has(script)) continue;
+    if (maps.has(script)) continue;
+    const file = manifest.maps[script]!;
     const mapPath = join(archive, file);
     const raw = yield* fs
       .readFileString(mapPath)

@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
-import { realpathSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -134,6 +134,10 @@ async function boot(target: "wechat" | "douyin", dir: string) {
       success(): void;
       fail(error: { errMsg: string }): void;
     }) {
+      if (name === "runtime") {
+        runInContext(readFileSync(join(dir, "subpackages/runtime/game.js"), "utf8"), globals);
+        return success();
+      }
       calls.push(name);
       if (calls.length === 1) fail({ errMsg: "timeout" });
       else success();
@@ -187,7 +191,10 @@ test("only the selected host publishes the imported module in its dedicated pack
     const report = await Effect.runPromise(build.run(target));
     const root = "subpackages/" + name + "/";
     const { outDir, files } = report;
-    expect((await Bun.file(join(outDir, "game.json")).json())[field]).toEqual([{ name, root }]);
+    expect((await Bun.file(join(outDir, "game.json")).json())[field]).toEqual([
+      { name: "runtime", root: "subpackages/runtime/" },
+      { name, root },
+    ]);
     expect(files.filter((f) => f.path.includes(".wasm"))).toEqual([
       expect.objectContaining({ path: root + key + suffix, asset: key }),
     ]);
@@ -198,12 +205,16 @@ test("only the selected host publishes the imported module in its dedicated pack
     const bytes = await Bun.file(join(outDir, root + key + suffix)).bytes();
     expect(suffix ? new Uint8Array(brotliDecompressSync(bytes)) : bytes).toEqual(WASM);
     expect(await Bun.file(join(outDir, root, "game.js")).text()).toContain("use strict");
-    expect(report.packageSizes.map((size) => size.package)).toEqual(["main", name, "total"]);
+    expect(report.packageSizes.map((size) => size.package)).toEqual([
+      "main",
+      ...[name, "runtime"].sort(),
+      "total",
+    ]);
     expect(report.packageSizes[0]?.limit).toBe(4 * 1024 * 1024);
-    expect(report.packageSizes[1]?.used).toBe(
+    expect(report.packageSizes.find((size) => size.package === name)?.used).toBe(
       bytes.length + Bun.file(join(outDir, root, "game.js")).size,
     );
-    expect(report.packageSizes[2]?.used).toBe(files.reduce((sum, file) => sum + file.bytes, 0));
+    expect(report.packageSizes.at(-1)?.used).toBe(files.reduce((sum, file) => sum + file.bytes, 0));
   }
   const web = await Effect.runPromise(build.run("web"));
   await Effect.runPromise(build.generate());
@@ -227,8 +238,8 @@ test("absent and tree-shaken keys fail on the selected target even when the scri
     /wechat.*physics.*wasm\/physics.wasm.*does not use/,
   );
   const report = await Effect.runPromise(build.run("douyin"));
-  expect(report.packageSizes.map((item) => item.package)).toEqual(["main", "total"]);
-  expect(report.packageSizes[0]?.limit).toBe(20 * 1024 * 1024);
+  expect(report.packageSizes.map((item) => item.package)).toEqual(["main", "runtime", "total"]);
+  expect(report.packageSizes[0]?.limit).toBe(4 * 1024 * 1024);
   expect(report.files.some((file) => file.path.includes(".wasm"))).toBe(false);
 });
 

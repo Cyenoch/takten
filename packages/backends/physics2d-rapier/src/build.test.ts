@@ -94,7 +94,13 @@ async function runMiniGame(
       return WebAssembly.instantiate(code, imports);
     },
   };
+  const runtime = await Bun.file(join(dir, "subpackages/runtime/game.js")).text();
   const known = {
+    loadSubpackage({ name, success }: { name: string; success(): void }) {
+      expect(name).toBe("runtime");
+      execute(runtime);
+      success();
+    },
     getPerformance: () => performance,
     getWindowInfo: () => ({ windowWidth: 800, windowHeight: 400, pixelRatio: 2 }),
     getSystemInfoSync: () => ({ windowWidth: 800, windowHeight: 400, pixelRatio: 2 }),
@@ -104,14 +110,17 @@ async function runMiniGame(
   const names = target === "wechat" ? ["wx", "WXWebAssembly"] : ["tt", "TTWebAssembly"];
   const Native = globalThis.TextDecoder;
   Reflect.deleteProperty(globalThis, "TextDecoder");
-  try {
+  function execute(code: string) {
     // oxlint-disable-next-line no-new-func, typescript/no-implied-eval
-    new Function(...names, "WebAssembly", "requestAnimationFrame", script)(
+    new Function(...names, "WebAssembly", "requestAnimationFrame", code)(
       host,
       wasm,
       undefined,
       () => 0,
     );
+  }
+  try {
+    execute(script);
     // oxlint-disable-next-line no-eval
     return { outcome: await (0, eval)(READ_OUTCOME), loaded };
   } finally {

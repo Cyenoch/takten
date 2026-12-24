@@ -1,7 +1,8 @@
 import { downloadError, statusError, type DownloadError, type StartScreen } from "@takten/platform";
 import { Effect, PubSub, SubscriptionRef } from "effect";
 
-import { openScreen, problemOf, showFiles, type Start, type StartConfig } from "./start";
+import { openScreen } from "./openScreen";
+import { problemOf, showFiles, type Start, type StartConfig } from "./start";
 import { StartFiles, type StartSignals } from "./startFiles";
 
 /** Id of the script with the game in the page. */

@@ -208,7 +208,7 @@ describe("package limits and single-charge accounting", () => {
     expect(sumPackages).toBe(totalEntry.used);
   });
 
-  test("single-package Douyin uses effective total limit unless limits.main is overridden", () => {
+  test("Douyin applies the split limit even without authored packages", () => {
     const singlePkg = makeProject(temp, {
       targets: {
         douyin: {
@@ -220,24 +220,24 @@ describe("package limits and single-charge accounting", () => {
     });
     const overFourMiB = [makeFile("game.js", 5 * MIB)];
     expect(sizeProblems(singlePkg, "douyin", overFourMiB).some((p) => p.severity === "error")).toBe(
-      false,
+      true,
     );
     expect(
       packageSizes(singlePkg, "douyin", overFourMiB).find((s) => s.package === "main")?.limit,
-    ).toBe(20 * MIB);
+    ).toBe(4 * MIB);
 
     const overridden = makeProject(temp, {
       targets: {
         douyin: {
           highPerformancePlus: false,
           budgets: { main: 20 * MIB, total: 20 * MIB },
-          limits: { main: 4 * MIB },
+          limits: { main: 6 * MIB },
         },
       },
     });
     expect(
       sizeProblems(overridden, "douyin", overFourMiB).some((p) => p.severity === "error"),
-    ).toBe(true);
+    ).toBe(false);
   });
 
   test("web target reports project budget warnings without a hard host limit", () => {
@@ -752,6 +752,7 @@ describe("mobile fragment precision, duplicate WASM, reproducibility, and multi-
           budgets: { main: 4_000_000, total: 20_000_000 },
           limits: {},
           preload: {
+            runtime: { platforms: ["iOS"], query: {} },
             missing: { platforms: ["iOS"], query: {} },
             cdn: { platforms: ["iOS"], query: {} },
           },
@@ -797,6 +798,7 @@ describe("mobile fragment precision, duplicate WASM, reproducibility, and multi-
       result: "incompatible",
       location: "takten.json",
     });
+    expect(req.find((c) => c.feature === "preload:runtime")?.result).toBe("incompatible");
     expect(req.find((c) => c.feature === "preload:cdn")?.reason).toContain("remote subpackage");
 
     const dup = makeChecks(`[app] two different plugins are named "render"`);

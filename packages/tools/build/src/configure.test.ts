@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runInNewContext } from "node:vm";
+import { createContext, runInContext } from "node:vm";
 import { createHostEffect, formatProblem, type Target } from "@takten/tools-host";
 import { Effect, Exit, Scope } from "effect";
 
@@ -687,8 +687,18 @@ test("the code of a mini game loads on a host without the globals of a browser",
   const quiet = { log() {}, info() {}, debug() {}, warn() {}, error() {} };
   // Those that the hosts document.
   const timers = { setTimeout() {}, clearTimeout() {}, requestAnimationFrame() {} };
-  const context = { wx: anything, console: quiet, ...timers };
-  expect(() => runInNewContext(code, context)).not.toThrow();
+  const runtime = await Bun.file(join(dir, "subpackages/runtime/game.js")).text();
+  const wx = new Proxy(
+    {
+      loadSubpackage({ success }: { success(): void }) {
+        runInContext(runtime, context);
+        success();
+      },
+    },
+    { get: (host, key) => Reflect.get(host, key) ?? anything },
+  );
+  const context = createContext({ wx, console: quiet, ...timers });
+  expect(() => runInContext(code, context)).not.toThrow();
 });
 
 test("waits for async scope finalizers registered in configure() before reporting success", async () => {

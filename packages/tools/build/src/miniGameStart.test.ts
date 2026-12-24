@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,7 +23,9 @@ const main = (
   mode: string,
   solver: boolean,
   effects: boolean,
-) => `import { Assets, assetsPlugin } from "@takten/assets";
+  split: boolean,
+) => `${split ? 'import { requireSubpackage } from "@project/subpackages"; import { shared } from "./shared";' : ""}
+import { Assets, assetsPlugin } from "@takten/assets";
 import { Camera2D, cameraPlugin } from "@takten/camera";
 import { createApp } from "@takten/core";
 import { Platform } from "@takten/platform";
@@ -105,6 +108,14 @@ export const inputs = [];
 export const configure = (options) =>
   Effect.gen(function* () {
     const platform = yield* Platform;
+    ${
+      split
+        ? `globalThis.loadExtra = () => Effect.runPromise(Effect.gen(function* () {
+      yield* platform.loadSubpackage("extra");
+      return requireSubpackage("extra").token === shared;
+    }));`
+        : ""
+    }
     return createApp(${effects ? "{ ...options, presentationEntities: 16 }" : "options"})
       .use(transformPlugin)
       .use(assetsPlugin)
@@ -288,6 +299,7 @@ async function play(code: string, name: "wx" | "tt", dir: string) {
     }),
     loadSubpackage({ name, success }: { name: string; success(): void }) {
       loaded.push(name);
+      runInContext(readFileSync(join(dir, "subpackages", name, "game.js"), "utf8"), globals);
       success();
     },
     showModal: ({ content }: { content: string }) => {
@@ -363,7 +375,7 @@ test.each([
             : [],
         ...(transformOnly && { startScene: { id: "main" } }),
       }),
-      "src/main.ts": main(mode, solver, effects),
+      "src/main.ts": main(mode, solver, effects, split),
       ...(effects && {
         "assets/impact.vfx.json": JSON.stringify({
           formatVersion: 2,
@@ -407,7 +419,10 @@ test.each([
           flash: {max:1,loop:false,lifetime:1,bursts:[{at:0,count:1}],textures:["egg.png"]}
         };`,
       }),
-      ...(split && { "src/extra.ts": "export const score = 5;" }),
+      ...(split && {
+        "src/shared.ts": "export const shared = {};",
+        "src/extra.ts": 'export { shared as token } from "./shared";',
+      }),
       "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
 import { authoring } from "@takten/transform/authoring";
 ${solver ? 'import { authoring as physics } from "@takten/physics3d/authoring";' : ""}
@@ -456,11 +471,20 @@ ${effects && !spatial ? 'export { particleEffects } from "./recipes";' : ""}
                     ).toThrow(`${target} graphics3D requires ${missing}`);
                   }
                 }
-                const { gpu, advance, draws, loaded, hide, show } = await play(script, name, dir);
-                const file = "subpackages/physics/" + solverKey + (name === "tt" ? ".br" : "");
-                expect(loaded).toEqual(
-                  solver ? ["physics", file] : effects ? ["assets/impact.vfx.json"] : [],
+                const { globals, gpu, advance, draws, loaded, hide, show } = await play(
+                  script,
+                  name,
+                  dir,
                 );
+                const file = "subpackages/physics/" + solverKey + (name === "tt" ? ".br" : "");
+                expect(loaded).toEqual([
+                  "runtime",
+                  ...(solver ? ["physics", file] : effects ? ["assets/impact.vfx.json"] : []),
+                ]);
+                if (split) {
+                  expect(await globals.loadExtra()).toBe(true);
+                  expect(loaded.at(-1)).toBe("extra");
+                }
                 if (effects) {
                   const visible = draws();
                   hide();

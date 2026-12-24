@@ -32,9 +32,6 @@ const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".ico": "image/x-icon",
 };
 
-/** What a mini game gets its platform and its start screen from, as `@project/<name>`. */
-export const MINI_GAME_START = "start-screen";
-
 export type StartScreenImageField = "logo" | "favicon" | "backgroundImage";
 
 export interface ResolvedStartScreenFile {
@@ -309,14 +306,20 @@ function startConfig(project: Project, target: PlatformTarget): StartConfig {
 }
 
 /** Imports `startScreen`, and calls `open` with it and what it needs. */
-function opening(project: Project, target: PlatformTarget, screen: string, module: string): string {
+function opening(
+  project: Project,
+  target: PlatformTarget,
+  screen: string,
+  module: string,
+  entry = "open",
+): string {
   const { use } = project.config.startScreen;
   const path =
     use === undefined
       ? resolveBuildSibling(RUNTIME, screen)
       : resolveStartScreenModule(project, use);
   return `import { startScreen } from ${JSON.stringify(path)};
-import { open } from ${JSON.stringify(resolveBuildSibling(RUNTIME, module))};
+import { ${entry} } from ${JSON.stringify(resolveBuildSibling(RUNTIME, module))};
 const config = ${JSON.stringify(startConfig(project, target))};`;
 }
 
@@ -329,9 +332,16 @@ ${opening(project, "web", "webScreen.ts", "web.ts")}
 ${dev ? `if (!new URLSearchParams(location.search).has("play")) ` : ""}open(startScreen, config);
 `;
 
-/** Imported before the game, so that errors of its code are shown as well. */
+/** Keep the platform layer and game imports out of the startup screen. */
 export const miniGameStart = (project: Project, target: MiniGameTarget): string => `
-import { ${target}Platform } from "@takten/platform/${target}";
-${opening(project, target, "miniGameScreen.ts", "miniGame.ts")}
-export const boot = open(${target === "wechat" ? "wx" : "tt"}, ${target}Platform(), startScreen, config);
+${opening(project, target, "miniGameScreen.ts", "openScreen.ts", "openScreen")}
+const host = ${target === "wechat" ? "wx" : "tt"};
+const language = ${target === "wechat" ? "host.getAppBaseInfo?.().language" : "host.getSystemInfoSync().language"};
+const opened = openScreen(startScreen, config, language ? [language.replace(/_/g, "-")] : []);
+function fail(error) {
+  const detail = typeof error === "string" ? error : error?.message;
+  opened.show({ status: "failed", problem: { reason: "error", text: opened.texts.failed, detail } });
+}
+host.onError(fail);
+globalThis.__taktenStart = { ...opened, takeOver: () => host.offError(fail) };
 `;

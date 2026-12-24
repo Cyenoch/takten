@@ -2,11 +2,9 @@ import {
   downloadErrorIn,
   type DownloadError,
   type StartProblem,
-  type StartScreen,
   type StartScreenOptions,
   type StartState,
 } from "@takten/platform";
-import { matchLocale } from "@takten/i18n/locales";
 
 import type { StartFiles } from "./startFiles";
 
@@ -23,20 +21,6 @@ export interface Start {
   readonly restart?: () => void;
   /** Until this is called, every error that reaches nobody ends the start. */
   takeOver(): void;
-}
-
-/** Opens the screen in the best language for the player. */
-export function openScreen(
-  screen: StartScreen,
-  { languages, ...colors }: StartConfig,
-  preferred: readonly string[],
-): Pick<Start, "texts" | "show"> {
-  const known = Object.keys(languages);
-  const language = matchLocale(preferred, known) ?? (known[0] as string);
-  const texts = languages[language] as StartScreenOptions["texts"];
-  const show = screen({ ...colors, language, texts });
-  show({ status: "loading", progress: 0 });
-  return { texts, show };
 }
 
 const messageOf = (error: unknown): string =>

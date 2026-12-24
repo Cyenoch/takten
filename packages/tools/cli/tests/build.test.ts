@@ -235,16 +235,18 @@ describe("takten build", () => {
     );
   });
 
-  test("wechat: one ES2018 script without dynamic code", async () => {
+  test("wechat: bootstrap and runtime use ES2018 without dynamic code", async () => {
     const project = await newProject("wechat");
     await succeed("build", project, "--target", "wechat");
     const out = join(project, "dist/wechat");
-    const code = await Bun.file(join(out, "game.js")).text();
-    // Lowering to ES2018 has nothing left to do exactly when there is no newer syntax.
-    const print = async (target: string) =>
-      (await transform(code, { target, charset: "utf8" })).code;
-    expect((await print("es2018")) === (await print("esnext"))).toBe(true);
-    expect(code).not.toMatch(/\beval\s*\(|\bFunction\s*\(/);
+    for (const script of ["game.js", "subpackages/runtime/game.js"]) {
+      const code = await Bun.file(join(out, script)).text();
+      // Lowering to ES2018 has nothing left to do exactly when there is no newer syntax.
+      const print = async (target: string) =>
+        (await transform(code, { target, charset: "utf8" })).code;
+      expect((await print("es2018")) === (await print("esnext"))).toBe(true);
+      expect(code).not.toMatch(/\beval\s*\(|\bFunction\s*\(/);
+    }
     expect(await Bun.file(join(out, "game.json")).json()).toMatchObject({
       deviceOrientation: "landscape",
     });
@@ -263,13 +265,15 @@ describe("takten build", () => {
   test("a package the host does not accept names its largest file and leaves the last build alone", async () => {
     const project = await newProject("limit");
     await succeed("build", project, "--target", "wechat");
-    const before = await readdir(join(project, "dist/wechat"), { recursive: true });
+    const files = async () =>
+      (await readdir(join(project, "dist/wechat"), { recursive: true })).sort();
+    const before = await files();
     await Bun.write(join(project, "assets/huge.bin"), new Uint8Array(4_200_000));
     const { code, stderr } = await engine("build", project, "--target", "wechat");
     expect(code).toBe(1);
     expect(stderr).toMatch(/wechat limit 4,194,304 B, [\d,]+ B over/);
     expect(stderr).toMatch(/\n\s+4,200,000 B {2}assets\/huge\.bin/);
-    expect(await readdir(join(project, "dist/wechat"), { recursive: true })).toEqual(before);
+    expect(await files()).toEqual(before);
   });
 
   test("assets the host would not upload, or would run unchecked, fail the build", async () => {
@@ -306,7 +310,9 @@ ${await Bun.file(main).text()}`,
     );
     const markers = async (target: string) => {
       await succeed("build", project, "--target", target);
-      const code = await Bun.file(join(project, "dist", target, "game.js")).text();
+      const code = await Bun.file(
+        join(project, "dist", target, "subpackages/runtime/game.js"),
+      ).text();
       return code.match(/(?:share|branch)-(?:common|wechat|douyin|other)/g)?.sort();
     };
     expect(await markers("wechat")).toEqual(["branch-other", "share-wechat"]);
@@ -748,7 +754,7 @@ test("takten build and check respect CLI > env > takten.json overrides for --app
   expect(built.code).toBe(0);
   const projectCfg = await Bun.file(join(project, "dist/wechat/project.config.json")).json();
   expect(projectCfg.appid).toBe("wx-cli-override");
-  const gameJs = await Bun.file(join(project, "dist/wechat/game.js")).text();
+  const gameJs = await Bun.file(join(project, "dist/wechat/subpackages/runtime/game.js")).text();
   expect(gameJs).toContain("https://cdn.cli.invalid/v2/");
 
   // Env vars alone override takten.json when CLI flags are omitted.
@@ -759,6 +765,6 @@ test("takten build and check respect CLI > env > takten.json overrides for --app
   expect(builtFromEnv.code).toBe(0);
   const envCfg = await Bun.file(join(project, "dist/wechat/project.config.json")).json();
   expect(envCfg.appid).toBe("wx-env-override");
-  const envGameJs = await Bun.file(join(project, "dist/wechat/game.js")).text();
+  const envGameJs = await Bun.file(join(project, "dist/wechat/subpackages/runtime/game.js")).text();
   expect(envGameJs).toContain("https://cdn.env.invalid/v1/");
 }, 90_000);

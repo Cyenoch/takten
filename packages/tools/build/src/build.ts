@@ -60,7 +60,7 @@ import { GeneratedFiles, type GeneratedFile } from "./generatedFiles";
 import { looseFiles } from "./headless";
 import { compileProjectI18n, managedLocaleFiles, type CompiledProjectI18n } from "./i18n";
 import { compileProjectMigrations, type MigrationManifestEntry } from "./migrations";
-import { packageMiniGame, parseMiniGameAppid } from "./miniGame";
+import { miniGameBootstrap, packageMiniGame, parseMiniGameAppid } from "./miniGame";
 import {
   checkCloudflareLimits,
   packageCloudflare,
@@ -106,7 +106,7 @@ import {
 import { sceneDataPath } from "./runtime/sceneData";
 import { compileScenes, compileServerDocuments } from "./scenes";
 import { compileProjectShaders, isManagedShaderFile, type CompiledProjectShaders } from "./shaders";
-import { resolveCodeSubpackages } from "./subpackages";
+import { resolveCodeSubpackages, runtimeSubpackage } from "./subpackages";
 import { compileProjectTables, finalizeProjectTablesAssets } from "./tables";
 import {
   freshnessGroupsForTargets,
@@ -1454,7 +1454,8 @@ const createBuildService = (
                   imports: mergeBundleImports(entryImports, cfCode.imports),
                 };
               }
-              const codeEntries = resolveCodeSubpackages(project).entries;
+              const subConfig = resolveCodeSubpackages(project);
+              const codeEntries = subConfig.entries;
               const noAssets = { files: {}, regions: {} };
               const prePassSpecs: EntryModuleSpec[] = [
                 {
@@ -1470,6 +1471,13 @@ const createBuildService = (
                       source: miniGameSubpackageEntry(subName, absPath),
                     }))),
               ];
+              if (isMiniGameTarget(target)) {
+                prePassSpecs.push({
+                  key: "bootstrap",
+                  path: join(project.root, ".takten", "__bootstrap.ts"),
+                  source: miniGameBootstrap(project, target, runtimeSubpackage(project, subConfig)),
+                });
+              }
               const configuredResult = await configureGame(
                 project,
                 target,

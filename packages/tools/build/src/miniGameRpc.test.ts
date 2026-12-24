@@ -244,6 +244,7 @@ export const configure = (options) =>
 function createSandboxRunnerSource(effectDir: string): string {
   return `
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 const DOM_GLOBALS = [
   "fetch",
@@ -307,6 +308,10 @@ const hostApi = new Proxy(
     getMenuButtonLayout: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
     getAppBaseInfo: () => ({ language: "zh_CN" }),
     createCanvas: () => canvas,
+    loadSubpackage({ name, success }) {
+      (0, eval)(readFileSync(join(dirname(gameJsPath), "subpackages", name, "game.js"), "utf8"));
+      success();
+    },
     showLoading: noop,
     hideLoading: noop,
     showModal: noop,
@@ -908,9 +913,13 @@ export const configure = (options) => Effect.succeed(createApp(options));
       "v3-sourcemap-align",
       {
         "src/main.ts": markerLineCode,
+        "src/screen.ts": `export function startScreen() {
+  return () => globalThis.screenMarker = "ROOT_ALIGNED_MARKER";
+}`,
         "src/play.ts": `export const subMarker = () => "SUBPKG_MARKER";\n`,
       },
       {
+        startScreen: { use: "./src/screen.ts" },
         plugins: [
           {
             use: "@takten/build/subpackages",
@@ -926,17 +935,23 @@ export const configure = (options) => Effect.succeed(createApp(options));
       const gameJs = await Bun.file(join(staged.dir, "game.js")).text();
       expect(gameJs.startsWith(`${UTF8_PRELUDE_START}\n`)).toBe(true);
 
-      const offset = gameJs.indexOf('"V3_ALIGNED_MARKER"');
-      expect(offset).toBeGreaterThan(0);
-      const before = gameJs.slice(0, offset).split("\n");
-      const entry = new SourceMap(JSON.parse(staged.sourceMaps["game.js"]!)).findEntry(
-        before.length - 1,
-        before.at(-1)!.length,
-      );
-      expect("originalSource" in entry && realpathSync(resolve(entry.originalSource))).toBe(
-        realpathSync(join(ctx.root, "src/main.ts")),
-      );
-      expect("originalLine" in entry && entry.originalLine + 1).toBe(5);
+      for (const [file, marker, source, line] of [
+        ["game.js", "ROOT_ALIGNED_MARKER", "src/screen.ts", 2],
+        ["subpackages/runtime/game.js", "V3_ALIGNED_MARKER", "src/main.ts", 5],
+      ] as const) {
+        const code = await Bun.file(join(staged.dir, file)).text();
+        const offset = code.indexOf(marker);
+        expect(offset).toBeGreaterThan(0);
+        const before = code.slice(0, offset).split("\n");
+        const entry = new SourceMap(JSON.parse(staged.sourceMaps[file]!)).findEntry(
+          before.length - 1,
+          before.at(-1)!.length,
+        );
+        expect("originalSource" in entry && realpathSync(resolve(entry.originalSource))).toBe(
+          realpathSync(join(ctx.root, source)),
+        );
+        expect("originalLine" in entry && entry.originalLine + 1).toBe(line);
+      }
     }
 
     // Native TextEncoder/TextDecoder are preserved when already provided by the host.

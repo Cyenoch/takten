@@ -787,10 +787,10 @@ try {
 Exceeding the host's limit fails the build. Both messages show the two numbers, what is left or over, and the largest files;
 `takten audit` shows them for every build.
 
-| Host                                                                                                                  | `main`                     | `total` |
-| --------------------------------------------------------------------------------------------------------------------- | -------------------------- | ------- |
-| [WeChat](https://developers.weixin.qq.com/minigame/dev/guide/base-ability/subPackage/useSubPackage.html)              | 4M                         | 30M     |
-| [Douyin](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/guide/dev-guide/bytedance-mini-game) | 4MB, only with subpackages | 20MB    |
+| Host                                                                                                                  | `main` | `total` |
+| --------------------------------------------------------------------------------------------------------------------- | ------ | ------- |
+| [WeChat](https://developers.weixin.qq.com/minigame/dev/guide/base-ability/subPackage/useSubPackage.html)              | 4 MiB  | 30 MiB  |
+| [Douyin](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/guide/dev-guide/bytedance-mini-game) | 4 MiB  | 20 MiB  |
 
 Read in December 2026. The documents do not define M, and the check uses 1024 × 1024. If a host accepts more from your account, set
 `"limits": { "main": ..., "total": ... }` next to `budgets`. The upload tool has the last word.
@@ -1033,7 +1033,9 @@ The plugins for fonts and sounds, `@takten/media/fonts` and `@takten/media/audio
 
 ## Mini games
 
-`game.js` is a single script in ES2018 without `eval` or `new Function`. Pixi's generated functions are replaced by
+On WeChat and Douyin, `game.js` opens the start screen and loads the engine and game entry from
+`subpackages/runtime/game.js`. If the project already uses that package name, the build selects a free name such as
+`runtime-2`. Both scripts use ES2018 without `eval` or `new Function`. Pixi's generated functions are replaced by
 `pixi.js/unsafe-eval`. File types the host does not accept on upload (`.webp`, for one) fail the build.
 On Douyin `x.wasm` ships as `x.wasm.br`, the only form it loads; the game still asks for `x.wasm`.
 

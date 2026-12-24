@@ -403,6 +403,7 @@ describe("subpackages", () => {
       expect(problems).toEqual([]);
       const { [field]: declared } = await Bun.file(join(dir, "game.json")).json();
       expect(declared).toEqual([
+        { name: "runtime", root: "subpackages/runtime/" },
         { name: "levels", root: "subpackages/levels/" },
         { name: "boss", root: "subpackages/boss/" },
       ]);
@@ -459,7 +460,7 @@ export const registry = new ComponentRegistry({ names: { layer: ["main"] } }).us
         return { buildId, hero: await mentions('"hero"'), bat: await mentions('"bat"') };
       };
       const first = await stage("sub-scene-out");
-      expect(first.hero).toEqual(["game.js"]);
+      expect(first.hero).toEqual(["subpackages/runtime/game.js"]);
       expect(first.bat).toEqual([
         expect.stringMatching(/^subpackages\/boss\/scene-data\/rooms\/cave\.[0-9a-f]+\.scene$/),
       ]);
@@ -2331,7 +2332,9 @@ export default definePlugin({
   );
   const { root } = ctx.project.current;
   const { dir } = await ctx.build.stage("wechat", join(temp, "module-out"));
-  expect(await Bun.file(join(dir, "game.js")).text()).toContain("from the plugin");
+  expect(await Bun.file(join(dir, "subpackages/runtime/game.js")).text()).toContain(
+    "from the plugin",
+  );
   await Bun.write(join(root, "takten.json"), `{"name":"module"}`);
   await ctx.project.refresh(new Set(["takten.json"]));
   await expect(ctx.build.stage("wechat", join(temp, "module-gone"))).rejects.toThrow(
@@ -4235,7 +4238,7 @@ import { spatialEffects } from "@takten/animation/vfx/spatial";`;
     expect(JSON.parse(candidate.documents.compiled!.get(curve)!)).toEqual([{ t: 0, v: 1 }]);
     const out = join(temp, "vfx-release");
     const built = await ctx.build.run("wechat", out);
-    const script = await Bun.file(join(out, "game.js")).text();
+    const script = await Bun.file(join(out, "subpackages/runtime/game.js")).text();
     expect(
       script.match(
         /expanded graph exceeds|recursive or excessive stack reference|expected an emitter stack|expanded shader exceeds|recursive or excessive shader reference|read before initialization of|expression limit exceeded/g,

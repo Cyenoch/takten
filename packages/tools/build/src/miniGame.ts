@@ -15,6 +15,7 @@ import {
   bundleCode,
   bundleCodeEntries,
   gameEntry,
+  MINI_GAME_GLOBALS,
   miniGameSubpackageEntry,
   type Bundle,
   type EntryModuleSpec,
@@ -24,7 +25,8 @@ import { generatedEntry } from "./engineResolver";
 import { buildMark } from "./output";
 import type { PublishedAssets } from "./runtime/assetPaths";
 import { resolveBuildSibling } from "./sibling";
-import { localSubpackages, resolveCodeSubpackages } from "./subpackages";
+import { miniGameStart } from "./startScreen";
+import { localSubpackages, resolveCodeSubpackages, runtimeSubpackage } from "./subpackages";
 import { mergeBundleImports, type PackagedCode } from "./web";
 import { preloadFields } from "./wechatPreload";
 import {
@@ -139,10 +141,48 @@ async function miniGameScript(
   };
 }
 
-/** Bundles `main` (`game.js`) together with code subpackage entries so shared chunks stay in `game.js` and subpackage-only code moves into `subpackages/<name>/game.js`. */
+export function miniGameBootstrap(
+  project: Project,
+  target: MiniGameTarget,
+  runtime: string,
+): string {
+  return `${MINI_GAME_GLOBALS}
+${miniGameStart(project, target)}
+const __g = globalThis;
+const __m = (__g.__taktenMods = Object.create(null));
+const __c = (__g.__taktenChunks = Object.create(null));
+const __n = (id) => (id.startsWith("./") ? id.slice(2) : id);
+const __r = (raw) => {
+  const id = __n(raw);
+  const hit = __c[id];
+  if (hit) return hit.exports;
+  const fn = __m[id];
+  if (!fn) throw new Error(\`[subpackages] missing chunk "\${id}"\`);
+  const mod = (__c[id] = { exports: {} });
+  fn(mod.exports, mod, __r);
+  return mod.exports;
+};
+__g.__taktenRequire = __r;
+__g.__taktenBoot = undefined;
+const name = ${JSON.stringify(runtime)};
+const report = (reason) => fail("${target} loadSubpackage " + name + ": " + reason);
+if (typeof host.loadSubpackage !== "function") report("API unavailable");
+else host.loadSubpackage({
+  name,
+  success() {
+    if (!__g.__taktenBoot) return report("missing runtime entry");
+    __g.__taktenBoot();
+  },
+  fail(error) { report(error?.errMsg || error?.message || String(error)); },
+});
+`;
+}
+
+/** Link the startup closure once. Lazy packages register only their additional chunks. */
 async function miniGameSplitScripts(
   project: Project,
   target: MiniGameTarget,
+  runtimeFile: string,
   mainSource: string,
   codeEntries: Readonly<Record<string, string>>,
   buildId: string,
@@ -255,22 +295,9 @@ async function miniGameSplitScripts(
       registerLines.push(`__m[${JSON.stringify(key)}] = __m[${JSON.stringify(key)}] || __f${idx};`);
     });
     const bootstrap = `${importLines.join("\n")}
-const __g = globalThis;
-const __m = (__g.__taktenMods = __g.__taktenMods || Object.create(null));
-const __c = (__g.__taktenChunks = __g.__taktenChunks || Object.create(null));
-const __n = (id) => (id.startsWith("./") ? id.slice(2) : id);
-const __r = (raw) => {
-  const id = __n(raw);
-  const hit = __c[id];
-  if (hit) return hit.exports;
-  const fn = __m[id];
-  if (!fn) throw new Error(\`[subpackages] missing chunk "\${id}"\`);
-  const mod = (__c[id] = { exports: {} });
-  fn(mod.exports, mod, __r);
-  return mod.exports;
-};
+const __m = globalThis.__taktenMods;
 ${registerLines.join("\n")}
-__r(${JSON.stringify(entryKey)});
+${outFile === runtimeFile ? "globalThis.__taktenBoot = () => " : ""}globalThis.__taktenRequire(${JSON.stringify(entryKey)});
 `;
     const outBase = `__takten_out_${outFile.replaceAll("/", "_")}`;
     const linked = await esbuildBuild({
@@ -329,9 +356,9 @@ __r(${JSON.stringify(entryKey)});
   const mainEntryKey = norm(multi.entries.get("main")!.path);
   const mainChunks = reachableChunks(mainEntryKey);
   const mainSet = new Set(mainChunks);
-  const mainLinked = await linkChunkGroup("game.js", mainChunks, mainEntryKey);
-  scripts.set("game.js", mainLinked.code);
-  sourceMaps["game.js"] = mainLinked.map;
+  const mainLinked = await linkChunkGroup(runtimeFile, mainChunks, mainEntryKey);
+  scripts.set(runtimeFile, mainLinked.code);
+  sourceMaps[runtimeFile] = mainLinked.map;
 
   for (const subName of subNames) {
     const subEntryKey = norm(multi.entries.get(`subpkg:${subName}`)!.path);
@@ -361,19 +388,6 @@ const HIGH_PERFORMANCE_PLUS: Readonly<Record<MiniGameTarget, object>> = {
 
 const OPEN_DATA = "openDataContext";
 
-/** Output path to entry module. The hosts run the second one in a context of its own. */
-function scripts(
-  project: Project,
-  target: MiniGameTarget,
-  assets: PublishedAssets,
-): Record<string, string> {
-  const { openDataContext: own } = project.config;
-  const game = { "game.js": gameEntry(project, target, assets) };
-  if (own === undefined) return game;
-  const path = own.startsWith("./") ? resolve(project.root, own) : own;
-  return { ...game, [`${OPEN_DATA}/index.js`]: `import ${JSON.stringify(path)};` };
-}
-
 function writeJson(dir: string, name: string, value: unknown): Promise<number> {
   return Bun.write(join(dir, name), `${JSON.stringify(value, null, 2)}\n`);
 }
@@ -397,20 +411,29 @@ export async function packageMiniGame(
   const subConfig = resolveCodeSubpackages(project);
   const codeEntries = subConfig.entries;
   const subpkgNames = Object.keys(codeEntries);
-  const sources = scripts(project, target, assets);
+  const runtime = runtimeSubpackage(project, subConfig);
+  const runtimeFile = `subpackages/${runtime}/game.js`;
+  const main = gameEntry(project, target, assets);
+  const sources: Record<string, string> = {
+    "game.js": miniGameBootstrap(project, target, runtime),
+  };
+  const own = config.openDataContext;
+  if (own !== undefined) {
+    const path = own.startsWith("./") ? resolve(project.root, own) : own;
+    sources[`${OPEN_DATA}/index.js`] = `import ${JSON.stringify(path)};`;
+  }
   const subpkgSources = subpkgNames.map((subName) =>
     miniGameSubpackageEntry(subName, codeEntries[subName]!),
   );
   const buildId = await buildIdOf(
     project,
     target,
-    [...Object.values(sources), ...subpkgSources],
+    [main, ...Object.values(sources), ...subpkgSources],
     renderer,
     batchModules,
   );
   const modules = new Set<string>();
   const inputs = new Set<string>();
-  let imports: Bundle["imports"] = new Map();
   const warnings: Problem[] = [];
   const sourceMaps: Record<string, string> = {};
 
@@ -421,80 +444,53 @@ export async function packageMiniGame(
       utf8Prelude += `\nif (typeof ${feature} !== "function") throw new Error("[render-pixi] ${target} graphics3D requires ${feature}");`;
     }
   }
-  if (subpkgNames.length > 0) {
-    const split = await miniGameSplitScripts(
+  const split = await miniGameSplitScripts(
+    project,
+    target,
+    runtimeFile,
+    main,
+    codeEntries,
+    buildId,
+    renderer,
+    batchModules,
+  );
+  for (const [file, code] of split.scripts) {
+    await Bun.write(join(dir, file), code);
+    sourceMaps[file] = split.sourceMaps[file]!;
+  }
+  for (const module of split.modules) modules.add(module);
+  for (const input of split.inputs) inputs.add(input);
+  let imports = split.imports;
+  warnings.push(...split.warnings);
+
+  for (const [file, source] of Object.entries(sources)) {
+    const script = await miniGameScript(
       project,
       target,
-      sources["game.js"]!,
-      codeEntries,
+      file,
+      source,
       buildId,
-      renderer,
+      file === "game.js" ? renderer : {},
       batchModules,
     );
-    for (const [file, code] of split.scripts) {
-      if (file === "game.js") {
-        const injected = prependUtf8Prelude(code, split.sourceMaps["game.js"]!, utf8Prelude);
-        await Bun.write(join(dir, file), injected.code);
-        sourceMaps[file] = injected.map;
-      } else {
-        await Bun.write(join(dir, file), code);
-        sourceMaps[file] = split.sourceMaps[file]!;
-      }
+    if (file === "game.js") {
+      const injected = prependUtf8Prelude(script.code, script.map, utf8Prelude);
+      await Bun.write(join(dir, file), injected.code);
+      sourceMaps[file] = injected.map;
+    } else {
+      await Bun.write(join(dir, file), script.code);
+      sourceMaps[file] = script.map;
     }
-    for (const module of split.modules) modules.add(module);
-    for (const input of split.inputs) inputs.add(input);
-    imports = mergeBundleImports(imports, split.imports);
-    warnings.push(...split.warnings);
-
-    const openDataFile = `${OPEN_DATA}/index.js`;
-    if (sources[openDataFile] !== undefined) {
-      const script = await miniGameScript(
-        project,
-        target,
-        openDataFile,
-        sources[openDataFile]!,
-        buildId,
-        {},
-        batchModules,
-      );
-      await Bun.write(join(dir, openDataFile), script.code);
-      sourceMaps[openDataFile] = script.map;
-      for (const module of script.modules) modules.add(module);
-      for (const input of script.inputs) inputs.add(input);
-      imports = mergeBundleImports(imports, script.imports);
-      warnings.push(...script.warnings);
-    }
-  } else {
-    for (const [file, source] of Object.entries(sources)) {
-      const script = await miniGameScript(
-        project,
-        target,
-        file,
-        source,
-        buildId,
-        file === "game.js" ? renderer : {},
-        batchModules,
-      );
-      if (file === "game.js") {
-        const injected = prependUtf8Prelude(script.code, script.map, utf8Prelude);
-        await Bun.write(join(dir, file), injected.code);
-        sourceMaps[file] = injected.map;
-      } else {
-        await Bun.write(join(dir, file), script.code);
-        sourceMaps[file] = script.map;
-      }
-      for (const module of script.modules) modules.add(module);
-      for (const input of script.inputs) inputs.add(input);
-      imports = mergeBundleImports(imports, script.imports);
-      warnings.push(...script.warnings);
-    }
+    for (const module of script.modules) modules.add(module);
+    for (const input of script.inputs) inputs.add(input);
+    imports = mergeBundleImports(imports, script.imports);
+    warnings.push(...script.warnings);
   }
-
   const localSubpkgNames = localSubpackages(project, target, subConfig);
   const subpackages = localSubpkgNames.map((name) => ({ name, root: `subpackages/${name}/` }));
   // Every local package needs an entry, including packages with only assets or WASM.
   for (const { name, root } of subpackages) {
-    if (Object.hasOwn(codeEntries, name)) continue;
+    if (name === runtime || Object.hasOwn(codeEntries, name)) continue;
     await Bun.write(join(dir, root, "game.js"), '"use strict";\n');
   }
   await writeJson(dir, "game.json", {
@@ -503,9 +499,7 @@ export async function packageMiniGame(
     // Without it iOS runs the game without a JIT.
     [target === "wechat" ? "iOSHighPerformance" : "enableIOSHighPerformanceMode"]: true,
     ...(miniGameConfig(project, target).highPerformancePlus ? HIGH_PERFORMANCE_PLUS[target] : {}),
-    ...(subpackages.length > 0
-      ? { [target === "wechat" ? "subpackages" : "subPackages"]: subpackages }
-      : {}),
+    [target === "wechat" ? "subpackages" : "subPackages"]: subpackages,
     ...(target === "wechat" ? preloadFields(config.targets.wechat?.preload ?? {}) : {}),
     ...(config.openDataContext === undefined ? {} : { [OPEN_DATA]: OPEN_DATA }),
   });

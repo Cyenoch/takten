@@ -224,7 +224,8 @@ function newPhone(root: string, scheme: "wxfile" | "http" = "wxfile") {
         runPromise: <A, E>(eff: import("effect").Effect.Effect<A, E>) => Promise<A>,
       ) => unknown) & { crash?: string },
     ): Promise<void> {
-      const code = await Bun.file(join(root, "dist/wechat/game.js")).text();
+      const script = (file: string) => Bun.file(join(root, "dist/wechat", file)).text();
+      const runtime = await script("subpackages/runtime/game.js");
       // The delays between attempts are not what is tested.
       const soon = (run: () => void) => setTimeout(run, 1);
       let first = true;
@@ -237,7 +238,7 @@ function newPhone(root: string, scheme: "wxfile" | "http" = "wxfile") {
         started();
         return 0;
       };
-      try {
+      const execute = (code: string) => {
         // eslint-disable-next-line no-new-func, typescript/no-implied-eval
         new Function(
           "wx",
@@ -247,6 +248,16 @@ function newPhone(root: string, scheme: "wxfile" | "http" = "wxfile") {
           "cancelAnimationFrame",
           code,
         )(wx, play, soon, draw, clearTimeout);
+      };
+      Object.assign(wx, {
+        loadSubpackage({ name, success }: { name: string; success(): void }) {
+          expect(name).toBe("runtime");
+          execute(runtime);
+          success();
+        },
+      });
+      try {
+        execute(await script("game.js"));
       } catch (error) {
         for (const listener of errors) listener(error as Error);
       }
@@ -344,8 +355,9 @@ describe("a remote subpackage", () => {
       await using game = await newGame(`twice-${scheme}`);
       const { files, remote } = await game.build();
       expect(files.filter(({ path }) => path.includes("cave"))).toEqual([]);
-      expect(await Bun.file(join(game.root, "dist/wechat/game.json")).json()).not.toHaveProperty(
+      expect(await Bun.file(join(game.root, "dist/wechat/game.json")).json()).toHaveProperty(
         "subpackages",
+        [{ name: "runtime", root: "subpackages/runtime/" }],
       );
       expect((await readdir(join(game.root, "dist/wechat-remote"))).sort()).toEqual(
         remote.map(({ name }) => name).sort(),

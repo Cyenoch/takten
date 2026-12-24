@@ -12,6 +12,7 @@ import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { SourceMap } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { runInNewContext } from "node:vm";
 import type { PlatformApi } from "@takten/platform";
 import { createHostEffect, type Project, type Target, type ToolHost } from "@takten/tools-host";
 import { Effect, Exit, Scope } from "effect";
@@ -142,6 +143,55 @@ async function createProject(
 }
 
 describe("code subpackages", () => {
+  test("the shell opens before requesting a distinct runtime and reports download failures", async () => {
+    const ctx = await createProject(
+      "runtime-collision",
+      {
+        plugins: [
+          { use: "@takten/build/subpackages", config: { entries: { runtime: "src/lazy.ts" } } },
+        ],
+      },
+      { "src/lazy.ts": 'export const marker = "AUTHORED_LAZY_CODE";' },
+    );
+    for (const target of ["wechat", "douyin"] as const) {
+      const dir = join(temp, "runtime-collision-" + target);
+      const staged = await ctx.build.stage(target, dir);
+      expect(staged.problems).toEqual([]);
+      const manifest = await Bun.file(join(dir, "game.json")).json();
+      expect(manifest[target === "wechat" ? "subpackages" : "subPackages"]).toEqual([
+        { name: "runtime-2", root: "subpackages/runtime-2/" },
+        { name: "runtime", root: "subpackages/runtime/" },
+      ]);
+      expect(await Bun.file(join(dir, "subpackages/runtime/game.js")).text()).toContain(
+        "AUTHORED_LAZY_CODE",
+      );
+      const events: string[] = [];
+      const host = {
+        onError() {},
+        getSystemInfoSync: () => ({}),
+        showLoading() {
+          events.push("loading");
+        },
+        hideLoading() {},
+        showModal({ content }: { content: string }) {
+          events.push(content);
+        },
+        loadSubpackage({ name, fail }: { name: string; fail(error: { errMsg: string }): void }) {
+          events.push(name);
+          fail({ errMsg: "offline" });
+        },
+      };
+      runInNewContext(await Bun.file(join(dir, "game.js")).text(), {
+        [target === "wechat" ? "wx" : "tt"]: host,
+      });
+      expect(events).toEqual([
+        "loading",
+        "runtime-2",
+        expect.stringContaining(target + " loadSubpackage runtime-2: offline"),
+      ]);
+    }
+  });
+
   test("splits subpackage-only code out of mini-game main game.js into subpackages/<name>/game.js and preserves source maps", async () => {
     const ctx = await createProject(
       "code-split-mini",
@@ -196,18 +246,22 @@ export const configure = (options) =>
       const mainCode = await Bun.file(join(outDir, "game.js")).text();
       const playCode = await Bun.file(join(outDir, "subpackages/play/game.js")).text();
 
-      // Shared code is in main `game.js` once; play-only code is strictly excluded from main `game.js`
-      // and emitted into `subpackages/play/game.js` (never the empty `"use strict";` placeholder).
-      expect(mainCode).toContain("SHARED_BOOT_AND_PLAY_MARKER");
-      expect(mainCode).not.toContain("ARENA_ONLY_SUBPKG_SECRET_");
+      const runtime = await Bun.file(join(outDir, "subpackages/runtime/game.js")).text();
+      expect(Buffer.byteLength(mainCode)).toBeLessThan(64 * 1024);
+      expect(mainCode).not.toContain("SHARED_BOOT_AND_PLAY_MARKER");
+      expect(runtime).toContain("SHARED_BOOT_AND_PLAY_MARKER");
+      expect(runtime).not.toContain("ARENA_ONLY_SUBPKG_SECRET_");
       expect(playCode).toContain("ARENA_ONLY_SUBPKG_SECRET_");
       expect(playCode).not.toContain("SHARED_BOOT_AND_PLAY_MARKER");
       expect(playCode).not.toContain("sourceMappingURL");
 
       const gameJson = await Bun.file(join(outDir, "game.json")).json();
-      expect(gameJson[subpkgField]).toEqual([{ name: "play", root: "subpackages/play/" }]);
+      expect(gameJson[subpkgField]).toEqual([
+        { name: "runtime", root: "subpackages/runtime/" },
+        { name: "play", root: "subpackages/play/" },
+      ]);
 
-      // Both `game.js` and `subpackages/play/game.js` have flat V3 source maps resolving to exact source lines.
+      // Resolve the lazy entry through its own private map.
       expect(staged.sourceMaps["game.js"]).toBeDefined();
       expect(staged.sourceMaps["subpackages/play/game.js"]).toBeDefined();
       const marker = "ARENA_ONLY_SUBPKG_SECRET_";
@@ -404,7 +458,13 @@ export const configure = (options) =>
     );
 
     const report = await budgetCtx.build.run("wechat");
-    expect(report.packageSizes.map((s) => s.package)).toEqual(["main", "art", "play", "total"]);
+    expect(report.packageSizes.map((s) => s.package)).toEqual([
+      "main",
+      "art",
+      "play",
+      "runtime",
+      "total",
+    ]);
     const playSize = report.packageSizes.find((s) => s.package === "play")!;
     expect(playSize.used).toBeGreaterThan(100);
     expect(playSize.budget).toBe(100);
@@ -762,7 +822,7 @@ export const configure = (options) => Effect.succeed(createApp(options));
     });
 
     const wechatReport = await ctx.build.run("wechat");
-    const mainJs = await Bun.file(join(wechatReport.outDir, "game.js")).text();
+    const mainJs = await Bun.file(join(wechatReport.outDir, "subpackages/runtime/game.js")).text();
     expect(mainJs).toContain("淘汰");
     expect(mainJs).not.toContain("爆头击杀");
 
@@ -772,7 +832,7 @@ export const configure = (options) => Effect.succeed(createApp(options));
   });
 
   test("fails build and pinpoints exact output path when overridden sensitive copy leaks into main JS, subpackage JS, openDataContext, or target assets", async () => {
-    // 1. Leak in main `game.js` (including on a minified single line right after a quote-bearing regex literal)
+    // 1. Leak in the runtime entry (including on a minified single line right after a quote-bearing regex literal)
     const mainLeakCtx = await createProject("overlay-leak-main", BASE_I18N_CONFIG, {
       ...BASE_LOCALE_FILES,
       "src/main.ts": `${BASE_GAME}\nglobalThis.__re = /"unclosed_quote_in_regex/g; globalThis.__leaked = "前方触发爆头击杀特效";\n`,
@@ -780,7 +840,7 @@ export const configure = (options) => Effect.succeed(createApp(options));
     const mainStaged = await mainLeakCtx.build.stage("wechat", join(temp, "overlay-leak-main-out"));
     const mainLeak = mainStaged.problems.find((p) => p.code === "target-overlays");
     expect(mainLeak).toBeDefined();
-    expect(mainLeak!.file).toBe("game.js");
+    expect(mainLeak!.file).toBe("subpackages/runtime/game.js");
     expect(mainLeak!.message).toContain("game.js");
     await expect(mainLeakCtx.build.run("wechat")).rejects.toThrow(/game\.js/);
 
@@ -1240,7 +1300,9 @@ globalThis.__keep = runCheck("safe");
     );
     const multiStaged = await multilineTplCtx.build.stage("wechat", join(temp, "r1-6-multi-out"));
     expect(
-      multiStaged.problems.some((p) => p.code === "target-overlays" && p.file === "game.js"),
+      multiStaged.problems.some(
+        (p) => p.code === "target-overlays" && p.file === "subpackages/runtime/game.js",
+      ),
     ).toBe(true);
 
     // 3. `index.html` markup outside `<script>` (e.g. `<title>Headshot</title>` from project name) MUST be caught with `file: "index.html"`!
