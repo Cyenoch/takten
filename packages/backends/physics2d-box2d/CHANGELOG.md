@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/physics2d-box2d@0.1.0-alpha.4...@takten/physics2d-box2d@0.1.0-alpha.5) (2026-12-24)
+
+
+### Features
+
+* integrate spatial gameplay, collision baking and 2D platform motion ([9d2a4aa](https://github.com/Cyenoch/takten/commit/9d2a4aa3c38ac3931d8c330427c13cbf5307918b))
+
 ## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/physics2d-box2d@0.1.0-alpha.3...@takten/physics2d-box2d@0.1.0-alpha.4) (2026-12-23)
 
 
