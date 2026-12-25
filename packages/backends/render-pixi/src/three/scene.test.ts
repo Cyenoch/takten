@@ -1446,3 +1446,249 @@ test("transparent modes preserve coverage and isolate every destination reader",
   expect(() => setBlend(material, 6)).toThrow("unsupported blend");
   spatial.dispose();
 });
+
+test("directional shadows use soft PCF radius and snap light position to texel grid to prevent shimmer", () => {
+  const { visuals, app, spatial } = setup("presentation", 16);
+  const sun = visuals.spawn();
+  // Diagonal sun direction with 45m shadow frustum.
+  addTransform3D(visuals, sun, {
+    x: 14.5,
+    y: 40.6,
+    z: 25.3,
+    qx: -0.3826834,
+    qy: 0.258819,
+    qz: 0.1,
+    qw: 0.881921,
+  });
+  visuals.add(sun, Light3D, {
+    kind: "directional",
+    castShadow: true,
+    lowShadow: true,
+    shadowSize: 45,
+    shadowNear: 0.1,
+    shadowFar: 110,
+  });
+  const camera = visuals.spawn();
+  const v = { ...view, camera, cameraWorld: visuals };
+
+  app.get(Render).setQuality("high");
+  spatial.beginFrame(1);
+  const { scene } = spatial.prepareView(v);
+  const light = scene.children.find((node) => node instanceof DirectionalLight)!;
+  expect(light.shadow.mapSize.x).toBe(2048);
+  expect(light.shadow.radius).toBe(2);
+
+  // Compute light-space right/up axes and texel size = 45 / 2048.
+  const texelSize = 45 / 2048;
+  light.shadow.camera.position.copy(light.position);
+  light.shadow.camera.lookAt(light.target.position);
+  light.shadow.camera.updateMatrixWorld();
+  const m = light.shadow.camera.matrixWorld.elements;
+  const right = new Vector3(m[0], m[1], m[2]);
+  const up = new Vector3(m[4], m[5], m[6]);
+
+  // Sub-texel movement (0.1 texels from snapped position) keeps light-space (u, v) texel grid identical.
+  const firstPos = light.position.clone();
+  visuals.set(sun, Transform3D, {
+    x: firstPos.x + right.x * texelSize * 0.1 + up.x * texelSize * 0.1,
+    y: firstPos.y + right.y * texelSize * 0.1 + up.y * texelSize * 0.1,
+    z: firstPos.z + right.z * texelSize * 0.1 + up.z * texelSize * 0.1,
+  });
+  app.frame(0);
+  spatial.beginFrame(1);
+  spatial.prepareView(v);
+  const subDelta = light.position.clone().sub(firstPos);
+  expect(Math.abs(subDelta.dot(right))).toBeLessThan(1e-5);
+  expect(Math.abs(subDelta.dot(up))).toBeLessThan(1e-5);
+
+  // Moving multiple texels shifts along light-space axes by exact integer texel multiples (no sub-texel drift).
+  visuals.set(sun, Transform3D, {
+    x: firstPos.x + right.x * texelSize * 5.2 + up.x * texelSize * 3.3,
+    y: firstPos.y + right.y * texelSize * 5.2 + up.y * texelSize * 3.3,
+    z: firstPos.z + right.z * texelSize * 5.2 + up.z * texelSize * 3.3,
+  });
+  app.frame(0);
+  spatial.beginFrame(1);
+  spatial.prepareView(v);
+  const delta = light.position.clone().sub(firstPos);
+  const shiftU = delta.dot(right) / texelSize;
+  const shiftV = delta.dot(up) / texelSize;
+  expect(shiftU).toBeCloseTo(5, 4);
+  expect(shiftV).toBeCloseTo(3, 4);
+
+  app.get(Render).setQuality("medium");
+  spatial.prepareView(v);
+  expect(light.shadow.mapSize.x).toBe(1024);
+  expect(light.shadow.radius).toBe(1.5);
+
+  app.get(Render).setQuality("low");
+  spatial.prepareView(v);
+  expect(light.shadow.mapSize.x).toBe(1024);
+  expect(light.shadow.radius).toBe(1);
+
+  spatial.dispose();
+});
+
+test("Terrain3D with @spatial pbr receives spatial inputs, tangentNormal, Fog3D combined, shadows, IBL, and decals across GL/GPU", () => {
+  const field = {
+    width: 64,
+    depth: 64,
+    columns: 4,
+    rows: 4,
+    heights: Array.from({ length: 25 }, (_, i) => ((i % 5) - 2) * 0.5),
+  };
+  const terrainProgram = {
+    name: "terrainPbr",
+    sourceFile: "terrain.shader.wgsl",
+    sourceHash: "terrain-pbr-v1",
+    lighting: "pbr" as const,
+    reads: ["map"] as const,
+    channels: ["materialFactors", "emission", "tangentNormal"] as const,
+    uniforms: { snowTint: "vec3" as const },
+    spatial: {
+      stage: "opaque" as const,
+      map: true,
+      normal: true,
+      color: false,
+      depth: false,
+      uv: true,
+    },
+    fragment: `precision highp float;
+precision highp sampler2D;
+varying vec2 tkUv;
+varying vec4 tkTint;
+varying vec3 localPosition, tkNormal, tkView;
+uniform vec2 uSize;
+uniform mat3 normalMatrix;
+uniform float uTime;
+vec2 screenUv;
+vec3 viewNormal, viewDirection;
+uniform sampler2D tkMap;
+vec4 map(vec2 p) { return texture2D(tkMap, p); }
+uniform vec3 snowTint;
+vec4 effect(vec2 uv) {
+  return vec4(snowTint * (0.5 + 0.5 * clamp(localPosition.y, 0.0, 1.0)), 1.0) * map(uv);
+}
+vec2 materialFactors(vec2 uv) {
+  return vec2(0.55, 0.05);
+}
+vec3 emission(vec2 uv) {
+  return vec3(0.0, 0.1 * max(viewDirection.y, 0.0), 0.2 * abs(viewNormal.y));
+}
+vec3 tangentNormal(vec2 uv) {
+  return normalize(vec3(0.1 * sin(uTime), 0.0, 1.0));
+}
+vec4 tkSurface() {
+  vec2 coord = gl_FragCoord.xy / uSize;
+  screenUv = vec2(coord.x, 1.0 - coord.y);
+  viewNormal = normalize(tkNormal);
+  viewDirection = isOrthographic ? vec3(0.0, 0.0, 1.0) : normalize(-tkView);
+  return effect(tkUv);
+}`,
+    wgsl: `fn taktenSurface(tkChannel: f32, tkUv: vec2f, localPosition: vec3f, normalMatrix: mat3x3f, viewNormal: vec3f, viewDirection: vec3f, screenUv: vec2f, uSize: vec2f, uTime: f32, tkMap: texture_2d<f32>, tkMapSampler: sampler, snowTint: vec3f) -> vec4f {
+  if (tkChannel == 1.0) { return vec4f(0.55, 0.05, 0.0, 0.0); }
+  if (tkChannel == 2.0) { return vec4f(0.0, 0.1 * max(viewDirection.y, 0.0), 0.2 * abs(viewNormal.y), 0.0); }
+  if (tkChannel == 3.0) { return vec4f(normalize(vec3f(0.1 * sin(uTime), 0.0, 1.0)), 0.0); }
+  return vec4f(snowTint * (0.5 + 0.5 * clamp(localPosition.y, 0.0, 1.0)), 1.0) * textureSample(tkMap, tkMapSampler, tkUv);
+}`,
+  };
+
+  const { visuals, assets, spatial, device, materials, map } = setup("presentation", 16, {
+    valley: field,
+  });
+  const envTex = targetTexture(assets, "sky");
+  const splatTex = targetTexture(assets, "splat");
+  const craterTex = targetTexture(assets, "crater");
+
+  const terrain = visuals.spawn();
+  addTransform3D(visuals, terrain);
+  visuals.add(terrain, Terrain3D, { source: "valley", receiveShadow: true, castShadow: true });
+  visuals.add(terrain, Surface3D, {
+    shader: surfaceHandle(terrainProgram),
+    texture: splatTex,
+    uvScaleX: 1 / 64,
+    uvScaleY: 1 / 64,
+    uvOffsetX: 0.5,
+    uvOffsetY: 0.5,
+  });
+  const writer = materials.bind({ world: "presentation", entity: terrain }, terrainProgram);
+  writer.commit({ time: 1.25, uniforms: { snowTint: [0.9, 0.95, 1.0] } });
+
+  const crater = visuals.spawn();
+  addTransform3D(visuals, crater, { y: 0.5, qx: -Math.SQRT1_2, qw: Math.SQRT1_2 });
+  visuals.add(crater, Decal3D, { texture: craterTex, width: 4, height: 4, depth: 2 });
+
+  const cam = visuals.spawn();
+  visuals.add(cam, Environment3D, { image: envTex, intensity: 0.85, toneMapping: "neutral" });
+  visuals.add(cam, Fog3D, {
+    mode: "combined",
+    color: 0xbfd5e8,
+    density: 0.0042,
+    start: 28,
+    baseY: -4,
+    falloff: 0.05,
+  });
+  const v = {
+    ...view,
+    camera: cam,
+    cameraWorld: visuals,
+    range: {
+      horizonStart: 150,
+      horizonEnd: 300,
+      shadowFadeStart: 35,
+      shadowDistance: 45,
+      shadowStrength: 1,
+    },
+  };
+
+  spatial.beginFrame(1);
+  const prepared = spatial.prepareView(v);
+  expect(prepared.programs).toHaveLength(1);
+  expect(prepared.scene.environment).toBe(map);
+
+  const mesh = prepared.scene.children.find(
+    (o): o is Mesh => o instanceof Mesh && o.userData.entity === terrain,
+  )!;
+  expect(mesh.receiveShadow).toBe(true);
+  expect(mesh.castShadow).toBe(true);
+  const mat = mesh.material as MeshStandardMaterial;
+  // Base shader cache key includes sourceHash + atmosphere + decals without clobbering.
+  expect(mat.customProgramCacheKey()).toContain("terrain-pbr-v1");
+  expect(mat.customProgramCacheKey()).toContain("tk-atmosphere");
+  expect(mat.customProgramCacheKey()).toContain("/decals/");
+
+  const glslShader = { ...ShaderLib.standard, uniforms: { ...ShaderLib.standard.uniforms } };
+  type Compile = Parameters<typeof mat.onBeforeCompile>;
+  mat.onBeforeCompile(glslShader as Compile[0], device.renderer as Compile[1]);
+  expect(glslShader.vertexShader).toContain("localPosition=transformed");
+  expect(glslShader.vertexShader).toContain("tkNormal=transformedNormal");
+  expect(glslShader.vertexShader).toContain("tkView=mvPosition.xyz");
+  expect(glslShader.fragmentShader).toContain("tkTransmission");
+  expect(glslShader.fragmentShader).toContain("inversesqrt(tkLen)");
+  expect(glslShader.uniforms.tkFog?.value).toMatchObject({
+    x: expect.closeTo(0.0042),
+    y: 28,
+    z: -4,
+    w: expect.closeTo(0.05),
+  });
+  expect(glslShader.uniforms.tkDecal0?.value).toBe(map);
+
+  // WebGPU path parity for @spatial pbr + Terrain3D + Fog3D
+  const gpuProg = createSurfaceGPU(terrainProgram);
+  const gpuMat = gpuProg.material as import("three/webgpu").MeshStandardNodeMaterial;
+  expect(gpuMat.colorNode).toBeDefined();
+  expect(gpuMat.roughnessNode).toBeDefined();
+  expect(gpuMat.metalnessNode).toBeDefined();
+  expect(gpuMat.emissiveNode).toBeDefined();
+  expect(gpuMat.normalNode).toBeDefined();
+  gpuMat.dispose();
+
+  Object.assign(device.renderer, { isWebGPURenderer: true });
+  const gpuPrepared = spatial.prepareView(v);
+  expect(gpuPrepared.scene.fog?.color).toEqual(new Color(0xbfd5e8));
+  expect(gpuPrepared.scene.fog).toMatchObject({ density: expect.closeTo(0.0042) });
+
+  materials.dispose();
+  spatial.dispose();
+  map.dispose();
+});
