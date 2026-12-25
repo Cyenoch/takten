@@ -13,6 +13,7 @@ import {
   Vector4,
   type IUniform,
   NoBlending,
+  PCFShadowMap,
   PMREMGenerator,
   ShaderMaterial,
   MeshStandardMaterial,
@@ -132,6 +133,8 @@ export function openSpatialGL(
   function open() {
     resetUnpack(context);
     const renderer = new WebGLRenderer({ canvas, context, antialias, premultipliedAlpha: true });
+    // Three r188 removed PCFSoftShadowMap; PCFShadowMap uses 5-tap Vogel-disk + IGN filtering scaled by shadow.radius.
+    renderer.shadowMap.type = PCFShadowMap;
     renderer.debug.onShaderError = (gl, program, vertex, fragment) => {
       if (gl.isContextLost()) throw new WebGLContextLost("WebGL2 context lost during shader link");
       const messages = [
@@ -162,6 +165,7 @@ export function openSpatialGL(
     dataMap: { value: false },
     associate: { value: false },
     filmic: { value: false },
+    linearOut: { value: false },
     toneMappingExposure: { value: 1 },
   };
   const material = new ShaderMaterial({
@@ -184,6 +188,7 @@ uniform bool decode;
 uniform bool dataMap;
 uniform bool associate;
 uniform bool filmic;
+uniform bool linearOut;
 void main() {
   vec4 c = texture2D(source, vUV);
   if (c.a <= 0.0) {
@@ -191,12 +196,16 @@ void main() {
     return;
   }
   c.rgb /= c.a;
+  float a = clamp(c.a, 0.0, 1.0);
   if (decode) {
     gl_FragColor = dataMap ? c : sRGBTransferEOTF(c);
     if (associate) gl_FragColor.rgb *= c.a;
+  } else if (linearOut) {
+    c.rgb = filmic ? ACESFilmicToneMapping(c.rgb) : max(c.rgb, 0.0) * toneMappingExposure;
+    gl_FragColor = vec4(c.rgb * a, a);
   } else {
     c.rgb = filmic ? ACESFilmicToneMapping(c.rgb) : LinearToneMapping(c.rgb);
-    gl_FragColor = vec4(sRGBTransferOETF(c).rgb * c.a, c.a);
+    gl_FragColor = vec4(sRGBTransferOETF(c).rgb * a, a);
   }
 }`,
   });
@@ -315,6 +324,7 @@ void main() {
       uniforms.source.value = source;
       uniforms.decode.value = false;
       uniforms.filmic.value = options.filmic;
+      uniforms.linearOut.value = Boolean(options.linearOutput);
       uniforms.toneMappingExposure.value = options.exposure;
       quad.render(renderer());
     },
@@ -440,7 +450,11 @@ void main() {
         vec2 tkDu=dFdx(tkUv),tkDv=dFdy(tkUv);
         vec3 tkT=cross(tkViewDy,normal)*tkDu.x+cross(normal,tkViewDx)*tkDv.x;
         vec3 tkB=cross(tkViewDy,normal)*tkDu.y+cross(normal,tkViewDx)*tkDv.y;
-        normal=normalize(mat3(normalize(tkT),normalize(tkB),normal)*tkN);`
+        float tkLen=max(dot(tkT,tkT),dot(tkB,tkB));
+        if(tkLen>1e-12){
+          float tkInv=inversesqrt(tkLen);
+          normal=normalize(mat3(tkT*tkInv,tkB*tkInv,normal)*tkN);
+        }`
         : "";
       stage.fragmentShader =
         shader.fragment +

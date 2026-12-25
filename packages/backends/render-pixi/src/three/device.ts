@@ -47,6 +47,7 @@ export interface ViewColor {
   readonly clearAlpha: number;
   readonly exposure: number;
   readonly filmic: boolean;
+  readonly linearOutput?: boolean;
 }
 
 type TextureRole = "color" | "premultiplied" | "data" | "environment";
@@ -283,9 +284,10 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
 
   function trackPicture(picture: Picture<T>): void {
     if (!ledger?.tracking) return;
-    const { linear, opaque } = picture;
+    const { linear, display, opaque } = picture;
     const pixels = linear.width * linear.height;
     const colorBytes = linear.texture.type === HalfFloatType ? 8 : 4;
+    const displayBytes = display.texture.type === HalfFloatType ? 8 : 4;
     if (!ledger.isLive(picture.linearId)) {
       picture.linearId = ledger.create({
         resourceClass: "target",
@@ -296,7 +298,7 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       picture.displayId = ledger.create({
         resourceClass: "target",
         owner: "spatial.view.display",
-        bytes: pixels * 4,
+        bytes: pixels * displayBytes,
         pass: "world3D.encode",
       });
     }
@@ -304,7 +306,7 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       picture.publishedId = ledger.create({
         resourceClass: "texture",
         owner: "spatial.view.published",
-        bytes: pixels * 4,
+        bytes: pixels * displayBytes,
       });
     if (picture.destination && !ledger.isLive(picture.destinationId))
       picture.destinationId = ledger.create({
@@ -358,11 +360,12 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     const { linear, display, published, opaque } = picture;
     const pixels = linear.width * linear.height;
     const color = linear.texture.type === HalfFloatType ? 8 : 4;
+    const displayBytes = display.texture.type === HalfFloatType ? 8 : 4;
     let bytes = pixels * (color * (1 + linear.samples) + 4 * Math.max(1, linear.samples));
     if (opaque) bytes += pixels * (color + 4);
     if (picture.destination) bytes += pixels * color;
-    bytes += display.width * display.height * 4;
-    if (published && pixi.name === "webgpu") bytes += pixels * 4;
+    bytes += display.width * display.height * displayBytes;
+    if (published && pixi.name === "webgpu") bytes += pixels * displayBytes;
     return bytes;
   }
 
@@ -742,6 +745,8 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
       const tier = options.quality ?? quality ?? pickQuality(caps());
       const profile = qualityRenderProfile(tier, caps().halfFloatTargets);
       const type = profile.linearHdr ? HalfFloatType : UnsignedByteType;
+      const displayType =
+        options.linearOutput && profile.linearHdr ? HalfFloatType : UnsignedByteType;
       const readers = destinationReaders(scene);
       const multisampling = readers.length ? 0 : samples;
       let picture = pictures.get(key);
@@ -749,6 +754,7 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
         !picture ||
         !!picture.destination !== !!readers.length ||
         picture.linear.texture.type !== type ||
+        picture.display.texture.type !== displayType ||
         picture.display.width !== width ||
         picture.display.height !== height ||
         picture.published?.texture.destroyed
@@ -756,7 +762,7 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
         release(key);
         picture = {
           linear: new Target(width, height, { type, samples: multisampling }),
-          display: new Target(width, height, { depthBuffer: false }),
+          display: new Target(width, height, { type: displayType, depthBuffer: false }),
         };
         if (readers.length) {
           picture.destination = new FramebufferTexture(width, height);

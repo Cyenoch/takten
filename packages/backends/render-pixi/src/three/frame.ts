@@ -4,7 +4,7 @@ import type { App } from "@takten/core";
 import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
 import { defaultResidency, type ResidencyPolicy } from "@takten/graphics3d";
 import { logger } from "@takten/log";
-import { trackRenderTimeline } from "@takten/render";
+import { postChain, trackRenderTimeline, worldOfCamera } from "@takten/render";
 import type {
   RenderVariant,
   ModelSurfaceOptions,
@@ -596,11 +596,14 @@ export class SpatialFrame {
           pass = "world3D resolve";
           await validatePass(gpu, () => {
             const draw = scene.prepareView(view, destination);
+            const hasPost =
+              postChain(worldOfCamera(view, this.app.world), view.camera, quality).length > 0;
             device.draw(draw.scene, draw.camera, key, 4, 4, {
               clearColor: view.clearColor,
               clearAlpha: 0,
               exposure: draw.exposure,
               filmic: draw.filmic,
+              linearOutput: quality === "high" && hasPost,
               programs: draw.programs,
             });
           });
@@ -631,7 +634,7 @@ export class SpatialFrame {
     }
   }
 
-  readonly draw = (view: View3D, out: ViewOutput, target: Texture) => {
+  readonly draw = (view: View3D, out: ViewOutput, target: Texture, linearHdr = false) => {
     if (!this.generation)
       throw new Error(`[render-pixi] camera ${view.camera}: spatial device unavailable`);
     const { renderer, scene, device, picker, layer, picture } = this.generation;
@@ -662,6 +665,7 @@ export class SpatialFrame {
         clearAlpha: out.clear?.[3] ?? 1,
         exposure: prepared.exposure,
         filmic: prepared.filmic,
+        linearOutput: linearHdr,
         programs: prepared.programs,
       });
     } finally {

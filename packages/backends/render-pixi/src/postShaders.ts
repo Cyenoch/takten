@@ -42,8 +42,8 @@ vec4 read(vec2 uv) {
   vec3 glow = texture(uBloom, uv).rgb * uBloomTint * uBloomIntensity;
   ${
     linear
-      ? "return vec4(c.rgb + glow, max(c.a, max(glow.r, max(glow.g, glow.b))));"
-      : "// Screen below white, additive above it.\n  return vec4(c.rgb + glow * (1.0 - clamp(c.rgb, 0.0, 1.0) * 0.5), max(c.a, max(glow.r, max(glow.g, glow.b))));"
+      ? "return vec4(c.rgb + glow, min(max(c.a, max(glow.r, max(glow.g, glow.b))), 1.0));"
+      : "// Screen below white, additive above it.\n  return vec4(c.rgb + glow * (1.0 - clamp(c.rgb, 0.0, 1.0) * 0.5), min(max(c.a, max(glow.r, max(glow.g, glow.b))), 1.0));"
   }
 }`;
 

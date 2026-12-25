@@ -88,7 +88,12 @@ export interface ViewOutput {
 
 export interface CompositorOptions {
   readonly postInputs?: (world: World, entity: EntityId) => Float32Array | undefined;
-  readonly drawSpatial?: (view: View3D, out: ViewOutput, target: Texture) => void;
+  readonly drawSpatial?: (
+    view: View3D,
+    out: ViewOutput,
+    target: Texture,
+    linearHdr?: boolean,
+  ) => void;
   readonly app: App;
   readonly layers: Layers;
   /** Holds the world layers; `containers` has one per layer, in the order of `layers`. */
@@ -338,6 +343,9 @@ export class Compositor {
         .filter((d) => !inPost.includes(d))
         .map((d) => (isBatchedSpriteShader(d) ? new RunQuads(d) : createMeshShaderWarmup(d)));
       const groupPipe = canvasGroupPipe(this.renderer);
+      const spatialLinearWarmup =
+        this.options.drawSpatial !== undefined &&
+        qualityRenderProfile(tier, this.options.halfFloat).linearHdr;
       const drawables = [
         ...targets.flatMap((target) => [
           ...batchDrawables(this.renderer, target),
@@ -345,7 +353,14 @@ export class Compositor {
           ...(groupPipe ? [groupPipe.into(target)] : []),
           ...(this.lights?.drawables(tier, target) ?? []),
         ]),
-        ...chains.flatMap((chain) => this.post.drawables(planPost(chain), canvas, tier)),
+        ...chains.flatMap((chain) => {
+          const planned = planPost(chain);
+          const list = this.post.drawables(planned, canvas, tier);
+          if (spatialLinearWarmup && planned.length > 0) {
+            list.push(...this.post.drawables(planned, canvas, tier, true).slice(0, 1));
+          }
+          return list;
+        }),
       ];
       // One after the other: where compiling holds up the page, a loading screen can move in between.
       const yieldTask = Effect.promise(yieldWarmupTask);
@@ -501,11 +516,12 @@ export class Compositor {
       }
     }
     const readyCount = state.readyStages.length;
+    const linearInput = view.kind === "3d" && profile.linearHdr && readyCount > 0;
     const picPxW = Math.max(1, Math.round(state.width * state.pixelRatio));
     const picPxH = Math.max(1, Math.round(state.height * state.pixelRatio));
     for (let k = 0; k < readyCount; k++) {
       const stage = state.readyStages[k]!;
-      const cs = stageColorSpace(profile.linearHdr, k, readyCount);
+      const cs = stageColorSpace(profile.linearHdr, k, readyCount, linearInput);
       tokens.push(
         stage.reader?.kind === "shader"
           ? `shader${stage.reader.shader}`
@@ -1158,6 +1174,9 @@ export class Compositor {
         }
       };
 
+      const linearHdr3d =
+        state.view.kind === "3d" && profile.linearHdr && state.readyStages.length > 0;
+
       if (state.view.kind === "3d") {
         const { drawSpatial } = this.options;
         if (!drawSpatial)
@@ -1169,7 +1188,7 @@ export class Compositor {
           execute: (ctx) => {
             const { view, out } = plan.frameState;
             if (view.kind !== "3d") throw new Error("[render-pixi] mismatched spatial view plan");
-            drawSpatial(view, out, ctx.texture<Texture>(colorTarget));
+            drawSpatial(view, out, ctx.texture<Texture>(colorTarget), linearHdr3d);
           },
         });
         emitFeatures("afterOpaque");
@@ -1245,7 +1264,7 @@ export class Compositor {
                   format: profile.hdrFormat,
                   scaleMode: "linear",
                 });
-            const cs = stageColorSpace(profile.linearHdr, k, readyCount);
+            const cs = stageColorSpace(profile.linearHdr, k, readyCount, linearHdr3d);
             const stageFrom = fromHandle;
             const stageIndex = k;
             const stageDither = isFinal && profile.dither;

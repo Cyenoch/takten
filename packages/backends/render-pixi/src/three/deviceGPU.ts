@@ -6,6 +6,8 @@ import {
   Vector3,
   Vector4,
   ExternalTexture,
+  HalfFloatType,
+  LinearSRGBColorSpace,
   LinearToneMapping,
   Mesh,
   MeshBasicMaterial,
@@ -129,6 +131,15 @@ function createDevice(
   // r188 renderOutput unassociates before tone mapping and reassociates in the output space.
   const neutral = pass(renderOutput(linear, LinearToneMapping, SRGBColorSpace, false));
   const filmic = pass(renderOutput(linear, ACESFilmicToneMapping, SRGBColorSpace, false));
+  const linearExposure = uniform(1);
+  const linearNeutral = pass(
+    linear.a
+      .lessThanEqual(0)
+      .select(vec4(0), vec4(linear.rgb.max(0).mul(linearExposure), linear.a.clamp(0, 1))),
+  );
+  const linearFilmic = pass(
+    renderOutput(linear, ACESFilmicToneMapping, LinearSRGBColorSpace, false),
+  );
   const quad = new QuadMesh(neutral);
   return spatialDevice<RenderTarget, CubeRenderTarget>({
     particleCompute,
@@ -206,10 +217,11 @@ function createDevice(
     bind: (target) => renderer.setRenderTarget(target),
     publish(target) {
       const { width, height } = target;
+      const format = target.texture.type === HalfFloatType ? "rgba16float" : "rgba8unorm";
       const resource = device.createTexture({
         label: "Takten spatial color",
         size: { width, height },
-        format: "rgba8unorm",
+        format,
         usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
       });
       const destination = new ExternalTexture(resource);
@@ -244,11 +256,27 @@ function createDevice(
     encode(source, options) {
       linear.value = source;
       renderer.toneMappingExposure = options.exposure;
-      quad.material = options.filmic ? filmic : neutral;
+      linearExposure.value = options.exposure;
+      quad.material = options.linearOutput
+        ? options.filmic
+          ? linearFilmic
+          : linearNeutral
+        : options.filmic
+          ? filmic
+          : neutral;
       quad.render(renderer);
     },
     async dispose() {
-      for (const material of [color, associated, data, neutral, filmic]) material.dispose();
+      for (const material of [
+        color,
+        associated,
+        data,
+        neutral,
+        filmic,
+        linearNeutral,
+        linearFilmic,
+      ])
+        material.dispose();
       await renderer.dispose();
     },
   });

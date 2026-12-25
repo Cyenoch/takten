@@ -112,7 +112,7 @@ fn read(uv: vec2<f32>) -> vec4<f32> {
       ? "let rgb = c.rgb + glow;"
       : "let rgb = c.rgb + glow * (1.0 - clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 0.5);"
   }
-  return vec4<f32>(rgb, max(c.a, max(glow.r, max(glow.g, glow.b))));
+  return vec4<f32>(rgb, min(max(c.a, max(glow.r, max(glow.g, glow.b))), 1.0));
 }`;
 
 const READERS: Record<Exclude<Reader, "shader" | "bloom">, string> = {

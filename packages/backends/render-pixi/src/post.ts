@@ -78,10 +78,11 @@ export function stageColorSpace(
   linearHdr: boolean,
   stageIndex: number,
   stageCount: number,
+  linearInput = false,
 ): StageColorSpace {
   if (!linearHdr) return "ldr";
-  if (stageCount <= 1) return "hdr-io";
-  if (stageIndex === 0) return "hdr-in";
+  if (stageCount <= 1) return linearInput ? "hdr-out" : "hdr-io";
+  if (stageIndex === 0) return linearInput ? "hdr-mid" : "hdr-in";
   if (stageIndex === stageCount - 1) return "hdr-out";
   return "hdr-mid";
 }
@@ -131,6 +132,7 @@ export class PostRenderer {
     picture: Texture,
     target: Texture,
     view: PostView,
+    linearInput = false,
   ): void {
     const profile = qualityRenderProfile(view.tier, this.halfFloat);
     let readyCount = 0;
@@ -146,7 +148,7 @@ export class PostRenderer {
     for (let i = 0; i < stages.length; i++) {
       const stage = stages[i] as PostStage;
       if (!this.isReady(stage)) continue;
-      const cs = stageColorSpace(profile.linearHdr, drawn, readyCount);
+      const cs = stageColorSpace(profile.linearHdr, drawn, readyCount, linearInput);
       drawn++;
       const isFinal = drawn === readyCount;
       const to = isFinal ? target : this.between(drawn - 1, view);
@@ -180,12 +182,17 @@ export class PostRenderer {
   }
 
   /** What these stages draw with. Custom shaders that are not loaded are left out, as in `run`. */
-  drawables(stages: readonly PostStage[], target: Texture, tier: QualityTier): Drawable[] {
+  drawables(
+    stages: readonly PostStage[],
+    target: Texture,
+    tier: QualityTier,
+    linearInput = false,
+  ): Drawable[] {
     const profile = qualityRenderProfile(tier, this.halfFloat);
     const between = this.between(0, { width: 1, height: 1, pixelRatio: 1, time: 0, tier });
     const ready = stages.filter((stage) => this.isReady(stage));
     return ready.flatMap((stage, i) => [
-      this.program(stage, stageColorSpace(profile.linearHdr, i, ready.length)).into(
+      this.program(stage, stageColorSpace(profile.linearHdr, i, ready.length, linearInput)).into(
         i === ready.length - 1 ? target : between,
       ),
       ...(stage.reader?.kind === "bloom" ? this.bloom.drawables(tier) : []),

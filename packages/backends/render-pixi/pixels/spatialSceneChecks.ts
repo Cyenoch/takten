@@ -12,7 +12,7 @@ import {
   Surface3D,
 } from "@takten/graphics3d";
 import { authoring as graphics } from "@takten/graphics3d/authoring";
-import { RenderTarget2D, targetTexture } from "@takten/render";
+import { Bloom, ColorAdjust, RenderTarget2D, targetTexture, Tonemap } from "@takten/render";
 import { ComponentRegistry, compileScene, parseDocument, spawnScene } from "@takten/scene";
 import { authoring as sprite } from "@takten/sprite/authoring";
 import { addTransform, addTransform3D, Transform3D } from "@takten/transform";
@@ -1115,6 +1115,80 @@ async function spatialEffectsScene() {
   }
 }
 
+async function hdrPost() {
+  const s = await makeApp(192, 64, { graphics3D: true });
+  const { world } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    s.render.setQuality("high");
+    const camera = world.spawn();
+    addTransform3D(world, camera, { z: 5 });
+    world.add(camera, Camera3D, { projection: "orthographic", height: 2, clearColor: 0 });
+    world.add(camera, Environment3D, { toneMapping: "neutral", exposure: 1 });
+    world.add(camera, Bloom, { threshold: 0.92, knee: 0.05, intensity: 0.5, spread: 0.6 });
+    world.add(camera, ColorAdjust, {
+      tonemap: Tonemap.AgX,
+      exposure: 0,
+      contrast: 1,
+      saturation: 1,
+    });
+
+    const quad = (
+      x: number,
+      surface: {
+        kind: "standard" | "basic";
+        color: number;
+        emissive?: number;
+        emissiveIntensity?: number;
+      },
+    ) => {
+      const entity = world.spawn();
+      addTransform3D(world, entity, { x, scaleX: 0.8, scaleY: 0.8 });
+      world.add(entity, Primitive3D, { kind: "plane" });
+      world.add(entity, Surface3D, surface);
+      return entity;
+    };
+
+    // Left: HDR emissive (6.0 > 1.0), Center: SDR white (1.0), Right: mid-gray (0x808080).
+    quad(-2, { kind: "standard", color: 0x000000, emissive: 0xffffff, emissiveIntensity: 6.0 });
+    quad(0, { kind: "standard", color: 0x000000, emissive: 0xffffff, emissiveIntensity: 1.0 });
+    quad(2, { kind: "basic", color: 0x808080 });
+
+    s.frame();
+    const p = await s.pixels();
+    shots["spatial-scene-hdr"] = p.png;
+    const hdrCenter = p.at(32, 32);
+    const hdrHalo = p.at(50, 32);
+    const sdrCenter = p.at(96, 32);
+    const sdrHalo = p.at(114, 32);
+    const midGray = p.at(160, 32);
+
+    check(
+      "HDR emissive > 1.0 survives world3D -> Bloom -> ColorAdjust(AgX) brighter than SDR 1.0 and blooms without clamping or double-gamma",
+      hdrCenter[0]! > sdrCenter[0]! &&
+        hdrHalo[0]! > sdrHalo[0]! &&
+        hdrHalo[0]! > 20 &&
+        midGray[0]! >= 100 &&
+        midGray[0]! <= 155,
+      { hdrCenter, hdrHalo, sdrCenter, sdrHalo, midGray },
+    );
+
+    // Low-tier fallback renders cleanly with RGBA8 LDR path.
+    s.render.setQuality("low");
+    s.frame();
+    const low = await s.pixels();
+    const lowHdr = low.at(32, 32);
+    const lowMid = low.at(160, 32);
+    check(
+      "low-tier RGBA8 fallback preserves bright emissive and mid-gray without errors",
+      lowHdr[0]! >= 180 && lowMid[0]! >= 90 && lowMid[0]! <= 165,
+      { lowHdr, lowMid },
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
 export const SPATIAL_SCENE_SUITES = {
   "spatial-vfx": spatialEffectsScene,
   "spatial-scene-roundtrip": roundTrip,
@@ -1124,4 +1198,5 @@ export const SPATIAL_SCENE_SUITES = {
   "spatial-scene-environment": reflections,
   "spatial-scene-instances": repeatedProps,
   "spatial-scene-model": modelSlots,
+  "spatial-scene-hdr": hdrPost,
 };

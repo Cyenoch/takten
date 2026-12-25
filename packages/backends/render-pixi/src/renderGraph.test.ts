@@ -1,8 +1,11 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { assetsPlugin } from "@takten/assets";
 import { buildApp, createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { AmbientLight2D, light2dPlugin, PointLight2D, SpriteNormal } from "@takten/light2d";
+import { affine3D } from "@takten/math";
 import {
   Bloom,
   buildRenderGraph,
@@ -14,6 +17,7 @@ import {
   Render,
   Tonemap,
   view2D,
+  view3D,
   Vignette,
   type RenderFeature,
   type TransientTextureDesc,
@@ -32,14 +36,25 @@ import {
   type UniformGroup,
 } from "pixi.js";
 
+import {
+  HalfFloatType,
+  OrthographicCamera,
+  Scene,
+  UnsignedByteType,
+  WebGLRenderTarget,
+  type WebGLCubeRenderTarget,
+  type WebGLRenderer,
+} from "three";
+
 import { PixiRender } from "./backend";
 import { Compositor } from "./compositor";
 import { DrawList } from "./drawList";
 import { NormalPass } from "./normals";
 import { TargetPool } from "./pool";
-import { PostRenderer } from "./post";
+import { PostRenderer, stageColorSpace } from "./post";
 import { BLOOM_PREFILTER, stageFragment } from "./postShaders";
 import { BLOOM_PREFILTER_WGSL, stageWgsl } from "./postShaders.wgsl";
+import { spatialDevice } from "./three/device";
 import {
   createMockOpenWebGPU,
   createMockWebGPUPlatform,
@@ -1004,4 +1019,218 @@ test("attachment interpretation, samples, levels and layers partition pooled sto
   expect(different[6]!.source.viewDimension).toBe("cube");
   pool.dispose();
   expect(different.every((texture) => texture.destroyed)).toBe(true);
+});
+
+describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> ColorAdjust)", () => {
+  test("preserves HalfFloatType linear HDR > 1.0 radiance into Bloom/ColorAdjust on Tier 2 and falls back to RGBA8 LDR on low tier or no-post", () => {
+    withHeadlessDomAdapter(() => {
+      // 1. spatialDevice allocates HalfFloatType display when linearOutput && profile.linearHdr, and UnsignedByteType otherwise.
+      const encodeCalls: Array<{ linearOutput?: boolean; filmic: boolean; exposure: number }> = [];
+      const publishedDisplayTypes: number[] = [];
+      const fakeRenderer = {
+        name: "webgl",
+        view: { texture: Texture.WHITE },
+        render() {},
+      } as unknown as Renderer;
+      const fakeThree = {
+        setClearColor() {},
+        render() {},
+      } as unknown as WebGLRenderer;
+
+      const dev = spatialDevice<WebGLRenderTarget, WebGLCubeRenderTarget>({
+        available: true,
+        renderer: fakeThree,
+        pixi: fakeRenderer,
+        Target: WebGLRenderTarget,
+        createProgram: (() => ({})) as never,
+        createFilter: (() => ({ fromEquirectangular: () => ({}), dispose() {} })) as never,
+        caps: () => ({ mobile: false, halfFloatTargets: true }),
+        samples: 0,
+        beginFrame() {},
+        enter() {},
+        leave() {},
+        bind() {},
+        publish(target) {
+          publishedDisplayTypes.push(target.texture.type);
+          return { texture: Texture.WHITE, update() {}, dispose() {} };
+        },
+        borrow: () => ({}) as WebGLTexture,
+        bindSampler: () => () => {},
+        decode() {},
+        encode(_source, opts) {
+          encodeCalls.push({
+            linearOutput: opts.linearOutput,
+            filmic: opts.filmic,
+            exposure: opts.exposure,
+          });
+        },
+        dispose() {},
+      });
+
+      const scene = new Scene();
+      const cam3d = new OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      const keyHdr = {};
+      const keyLdr = {};
+
+      dev.beginFrame(0, "high");
+      dev.draw(scene, cam3d, keyHdr, 64, 64, {
+        quality: "high",
+        clearColor: 0,
+        clearAlpha: 1,
+        exposure: 1,
+        filmic: false,
+        linearOutput: true,
+      });
+      expect(publishedDisplayTypes.at(-1)).toBe(HalfFloatType);
+      expect(encodeCalls.at(-1)).toEqual({ linearOutput: true, filmic: false, exposure: 1 });
+      // HalfFloat display doubles display byte cost relative to RGBA8.
+      const infoHdr = dev.viewTargetInfo!(keyHdr)!;
+      expect(infoHdr.hdr).toBe(true);
+
+      // No-post camera (linearOutput: false) falls back to UnsignedByteType display even on Tier 2.
+      dev.draw(scene, cam3d, keyLdr, 64, 64, {
+        quality: "high",
+        clearColor: 0,
+        clearAlpha: 1,
+        exposure: 1,
+        filmic: false,
+        linearOutput: false,
+      });
+      expect(publishedDisplayTypes.at(-1)).toBe(UnsignedByteType);
+      expect(encodeCalls.at(-1)).toEqual({ linearOutput: false, filmic: false, exposure: 1 });
+      const infoLdr = dev.viewTargetInfo!(keyLdr)!;
+      expect(infoHdr.bytes - infoLdr.bytes).toBe(64 * 64 * 4);
+
+      // Low-tier camera ignores linearOutput and allocates UnsignedByteType display.
+      const keyLow = {};
+      dev.beginFrame(0, "low");
+      dev.draw(scene, cam3d, keyLow, 64, 64, {
+        quality: "low",
+        clearColor: 0,
+        clearAlpha: 1,
+        exposure: 1,
+        filmic: false,
+        linearOutput: true,
+      });
+      expect(publishedDisplayTypes.at(-1)).toBe(UnsignedByteType);
+      dev.dispose();
+
+      // 2. Compositor View3D -> Bloom -> ColorAdjust uses linearHdr=true, uInputMode=2 (no pow(2.2)), and single output encode.
+      const app = buildTestApp(
+        createApp({ maxEntities: 16 })
+          .use(transformPlugin)
+          .use(assetsPlugin)
+          .use(spritePlugin)
+          .use(headlessRender()),
+      );
+      const { world } = app;
+      const containers = DEFAULT_LAYERS.defs.map(() => new Container());
+      const worldRoot = new Container();
+      const drawList = new DrawList(app, containers, DEFAULT_LAYERS.defs);
+      const spatialCalls: Array<{ linearHdr?: boolean; format: string }> = [];
+      const postPasses: Array<{ uInputMode?: number }> = [];
+
+      const compositorRenderer = {
+        name: "webgl",
+        view: { texture: Texture.WHITE },
+        render(opts: { container?: { children: Mesh[] }; target?: Texture }) {
+          const mesh = opts.container?.children?.[0];
+          const pv = mesh?.shader?.resources?.passValues as UniformGroup | undefined;
+          if (pv?.uniforms?.uInputMode !== undefined) {
+            postPasses.push({ uInputMode: pv.uniforms.uInputMode as number });
+          }
+        },
+      } as unknown as Renderer;
+
+      const compositor = new Compositor(compositorRenderer, {
+        app,
+        layers: DEFAULT_LAYERS,
+        world: worldRoot,
+        containers,
+        drawList,
+        textureOf: () => Texture.WHITE,
+        shaderOf: () => undefined,
+        halfFloat: true,
+        antialias: false,
+        drawSpatial: (_v, _out, target, linearHdr) => {
+          spatialCalls.push({ linearHdr, format: target.source.format });
+        },
+      });
+
+      const camEntity = world.spawn();
+      world.add(camEntity, Bloom, { threshold: 0.92, knee: 0.45, intensity: 0.42, spread: 0.65 });
+      world.add(camEntity, ColorAdjust, { tonemap: Tonemap.AgX, exposure: 0.05 });
+      const v3d = view3D({
+        camera: camEntity,
+        viewport: { x: 0, y: 0, width: 320, height: 180 },
+        clearColor: 0x0b1520,
+        pose: affine3D.identity(),
+        projection: { kind: "perspective", fovY: Math.PI / 3, near: 0.1, far: 100 },
+      });
+
+      app.step();
+      compositor.update(1, "high");
+      compositor.draw(v3d, { target: Texture.WHITE, clear: [0, 0, 0, 1], pixelRatio: 1 });
+
+      expect(spatialCalls.at(-1)).toEqual({ linearHdr: true, format: "rgba16float" });
+      // Bloom prefilter MUST run with uInputMode = 2 (already linear HDR, no pow(2.2) decode!).
+      expect(postPasses.some((p) => p.uInputMode === 2)).toBe(true);
+      expect(postPasses.some((p) => p.uInputMode === 1)).toBe(false);
+
+      // Single merged stage (Bloom + ColorAdjust) on 3D linear HDR runs "hdr-out": NO input pow(2.2), single output pow(1/2.2), and bloom alpha clamped to <= 1.0.
+      expect(stageColorSpace(true, 0, 1, true)).toBe("hdr-out");
+      const mergedGl = stageFragment("bloom", ["color"], undefined, "hdr-out");
+      const mergedWgsl = stageWgsl("bloom", ["color"], undefined, "hdr-out");
+      expect(mergedGl).not.toContain("pow(max(s.rgb / a, 0.0), vec3(2.2))");
+      expect(mergedGl).toContain("pow(max(rgb, 0.0), vec3(1.0 / 2.2))");
+      expect(mergedGl).toContain("min(max(c.a, max(glow.r, max(glow.g, glow.b))), 1.0)");
+      expect(mergedWgsl).not.toContain("pow(max(s.rgb / a, vec3<f32>(0.0)), vec3<f32>(2.2))");
+      expect(mergedWgsl).toContain("pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2))");
+      expect(mergedWgsl).toContain("min(max(c.a, max(glow.r, max(glow.g, glow.b))), 1.0)");
+      expect(stageFragment("bloom", ["color"], undefined, "ldr")).toContain(
+        "min(max(c.a, max(glow.r, max(glow.g, glow.b))), 1.0)",
+      );
+      expect(stageWgsl("bloom", ["color"], undefined, "ldr")).toContain(
+        "min(max(c.a, max(glow.r, max(glow.g, glow.b))), 1.0)",
+      );
+
+      // Multi-stage (Bloom+ColorAdjust + Crt) runs stage 0 as "hdr-mid" and stage 1 as "hdr-out".
+      expect(stageColorSpace(true, 0, 2, true)).toBe("hdr-mid");
+      expect(stageColorSpace(true, 1, 2, true)).toBe("hdr-out");
+
+      // Low tier falls back to linearHdr = false and uInputMode = 0.
+      postPasses.length = 0;
+      compositor.update(1, "low");
+      compositor.draw(v3d, { target: Texture.WHITE, clear: [0, 0, 0, 1], pixelRatio: 1 });
+      expect(spatialCalls.at(-1)?.linearHdr).toBe(false);
+      expect(postPasses.some((p) => p.uInputMode === 0)).toBe(true);
+
+      // Camera without post passes receives linearHdr = false even on high tier.
+      const plainCam = world.spawn();
+      const plainView = view3D({
+        camera: plainCam,
+        viewport: { x: 0, y: 0, width: 320, height: 180 },
+        clearColor: 0,
+        pose: affine3D.identity(),
+        projection: { kind: "perspective", fovY: Math.PI / 3, near: 0.1, far: 100 },
+      });
+      compositor.update(1, "high");
+      compositor.draw(plainView, { target: Texture.WHITE, clear: [0, 0, 0, 1], pixelRatio: 1 });
+      expect(spatialCalls.at(-1)).toEqual({
+        linearHdr: false,
+        format: Texture.WHITE.source.format,
+      });
+
+      // Verify deviceGL encode shader and deviceGPU linearNeutral both guard a <= 0 and clamp output alpha to [0, 1] without sRGB OETF in linearOut mode.
+      const deviceGlSource = readFileSync(join(import.meta.dir, "three/deviceGL.ts"), "utf8");
+      const deviceGpuSource = readFileSync(join(import.meta.dir, "three/deviceGPU.ts"), "utf8");
+      expect(deviceGlSource).toContain("float a = clamp(c.a, 0.0, 1.0);");
+      expect(deviceGlSource).toContain("gl_FragColor = vec4(c.rgb * a, a);");
+      expect(deviceGpuSource).toContain("linear.a");
+      expect(deviceGpuSource).toContain(".lessThanEqual(0)");
+      expect(deviceGpuSource).toContain("linear.a.clamp(0, 1)");
+
+      compositor.dispose();
+    });
+  });
 });
