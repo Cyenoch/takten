@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.0-alpha.10](https://github.com/Cyenoch/takten/compare/@takten/build@0.1.0-alpha.9...@takten/build@0.1.0-alpha.10) (2026-12-25)
+
+
+### Features
+
+* **animation,graphics3d,render-pixi,editor:** implement layer-spatial-animation-machines ([997b9c6](https://github.com/Cyenoch/takten/commit/997b9c66cb95b97f58eb0c8eaedcfda208b7210f))
+* **build,cli,server:** implement launch-local-room-peers ([cc72e59](https://github.com/Cyenoch/takten/commit/cc72e5971ec988cdcdbd9352647bb7cd3658b553))
+* **build,cli,server:** implement package-bundled-room-containers ([87d7804](https://github.com/Cyenoch/takten/commit/87d7804b9da78e5db16d0cd0fed21744b5e54cbd))
+* **build,cli:** implement audit-target-specific-game-budgets ([4bb1e25](https://github.com/Cyenoch/takten/commit/4bb1e25738f6f7fa8aa10f184a051e8c8cbc4b3d))
+* **build,release:** split mini-game runtime into default startup subpackage ([62cd7d8](https://github.com/Cyenoch/takten/commit/62cd7d8e3572057c784e61c10ed27ede891b7488))
+* **debug,render:** implement measure-spatial-frame-costs ([0b856ad](https://github.com/Cyenoch/takten/commit/0b856ad4602769b7151843104be48447a7852156))
+* **graphics3d,render,render-pixi,build,frostline:** implement add-lit-surfaces-and-cutaways ([#06](https://github.com/Cyenoch/takten/issues/06)) ([9d8fc0f](https://github.com/Cyenoch/takten/commit/9d8fc0f6e5d323e8f2dfe57a7e1ec80ec7523782))
+* **input,camera,render,replay,net:** implement record-spatial-pointer-and-camera-samples ([d93578b](https://github.com/Cyenoch/takten/commit/d93578b235503e42455bfd4744b4f9cb52b11125))
+* **net,server,build,cli:** implement declare-predicted-worlds and replicate-authoritative-player-inputs ([ecc94ad](https://github.com/Cyenoch/takten/commit/ecc94ad8381a60edb1990ee04fc32902ba4b1e0e))
+* **render,graphics3d,assets,scene,audio:** implement core stream-spatial-environments-and-lods ([#16](https://github.com/Cyenoch/takten/issues/16)) ([82740f1](https://github.com/Cyenoch/takten/commit/82740f125ae47dbb14fd5881c5ec59058b54d058))
+* **scene,build,editor:** implement compile-scene-presentation-bindings ([a48e8fe](https://github.com/Cyenoch/takten/commit/a48e8fe747734768e5e1f89e839406d6b9a1c21b))
+* **server,api-client,build,cli,frostline:** implement configure-room-regions-and-tickets and serve-bundled-room-games ([5d4c4e5](https://github.com/Cyenoch/takten/commit/5d4c4e5f2d67c29bfe112d09330ac4a4b6725b1b))
+* **server,build:** implement prepare-scoped-game-rooms ([594ef82](https://github.com/Cyenoch/takten/commit/594ef8227998835df3486d111cf71849b182c6a5))
+* **ui,render,build,frostline:** implement support-spatial-hud-and-retained-vector-primitives ([#11](https://github.com/Cyenoch/takten/issues/11)) ([6ddebd4](https://github.com/Cyenoch/takten/commit/6ddebd4dc55904de1683edc407c5d7901b8dd53a))
+
 ## [0.1.0-alpha.9](https://github.com/Cyenoch/takten/compare/@takten/build@0.1.0-alpha.8...@takten/build@0.1.0-alpha.9) (2026-12-24)
 
 

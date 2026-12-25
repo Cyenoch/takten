@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/audio-silent@0.1.0-alpha.2...@takten/audio-silent@0.1.0-alpha.3) (2026-12-25)
+
+
+### Features
+
+* **audio,physics3d:** implement add-spatial-audio-acoustics-and-layers ([af54be3](https://github.com/Cyenoch/takten/commit/af54be3c38f1ae4e2677b79ce978699a677f1744))
+
 ## [0.1.0-alpha.2](https://github.com/Cyenoch/takten/compare/@takten/audio-silent@0.1.0-alpha.1...@takten/audio-silent@0.1.0-alpha.2) (2026-12-24)
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/audio-native@0.1.0-alpha.4...@takten/audio-native@0.1.0-alpha.5) (2026-12-25)
+
+
+### Features
+
+* **audio,physics3d:** implement add-spatial-audio-acoustics-and-layers ([af54be3](https://github.com/Cyenoch/takten/commit/af54be3c38f1ae4e2677b79ce978699a677f1744))
+
 ## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/audio-native@0.1.0-alpha.3...@takten/audio-native@0.1.0-alpha.4) (2026-12-24)
 
 

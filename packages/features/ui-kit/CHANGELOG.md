@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/ui-kit@0.1.0-alpha.2...@takten/ui-kit@0.1.0-alpha.3) (2026-12-25)
+
+
+### Features
+
+* **ui,render,build,frostline:** implement support-spatial-hud-and-retained-vector-primitives ([#11](https://github.com/Cyenoch/takten/issues/11)) ([6ddebd4](https://github.com/Cyenoch/takten/commit/6ddebd4dc55904de1683edc407c5d7901b8dd53a))
+
 ## [0.1.0-alpha.2](https://github.com/Cyenoch/takten/compare/@takten/ui-kit@0.1.0-alpha.1...@takten/ui-kit@0.1.0-alpha.2) (2026-12-21)
 
 

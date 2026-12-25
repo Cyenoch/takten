@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/audio@0.1.0-alpha.3...@takten/audio@0.1.0-alpha.4) (2026-12-25)
+
+
+### Features
+
+* **audio,physics3d:** implement add-spatial-audio-acoustics-and-layers ([af54be3](https://github.com/Cyenoch/takten/commit/af54be3c38f1ae4e2677b79ce978699a677f1744))
+* **physics3d:** implement add-nonallocating-spatial-queries ([967e7d6](https://github.com/Cyenoch/takten/commit/967e7d66f45bfa4092c60250b7a2e8d9bb479b31))
+* **render,graphics3d,assets,scene,audio:** implement core stream-spatial-environments-and-lods ([#16](https://github.com/Cyenoch/takten/issues/16)) ([82740f1](https://github.com/Cyenoch/takten/commit/82740f125ae47dbb14fd5881c5ec59058b54d058))
+
 ## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/audio@0.1.0-alpha.2...@takten/audio@0.1.0-alpha.3) (2026-12-24)
 
 

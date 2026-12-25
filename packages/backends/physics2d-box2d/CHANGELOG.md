@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/physics2d-box2d@0.1.0-alpha.5...@takten/physics2d-box2d@0.1.0-alpha.6) (2026-12-25)
+
+
+### Features
+
+* **debug,render:** implement measure-spatial-frame-costs ([0b856ad](https://github.com/Cyenoch/takten/commit/0b856ad4602769b7151843104be48447a7852156))
+* **ecs,transform,physics3d,net:** implement reduce-spatial-rollback-working-set ([f7b4963](https://github.com/Cyenoch/takten/commit/f7b4963a4959412da25e06da6555576f40c28f2b))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/physics2d-box2d@0.1.0-alpha.4...@takten/physics2d-box2d@0.1.0-alpha.5) (2026-12-24)
 
 

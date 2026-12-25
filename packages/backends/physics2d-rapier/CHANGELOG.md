@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/physics2d-rapier@0.1.0-alpha.4...@takten/physics2d-rapier@0.1.0-alpha.5) (2026-12-25)
+
+
+### Features
+
+* **build,release:** split mini-game runtime into default startup subpackage ([62cd7d8](https://github.com/Cyenoch/takten/commit/62cd7d8e3572057c784e61c10ed27ede891b7488))
+* **debug,render:** implement measure-spatial-frame-costs ([0b856ad](https://github.com/Cyenoch/takten/commit/0b856ad4602769b7151843104be48447a7852156))
+
 ## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/physics2d-rapier@0.1.0-alpha.3...@takten/physics2d-rapier@0.1.0-alpha.4) (2026-12-24)
 
 

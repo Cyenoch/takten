@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/particles@0.1.0-alpha.2...@takten/particles@0.1.0-alpha.3) (2026-12-25)
+
+
+### Features
+
+* **debug,render:** implement measure-spatial-frame-costs ([0b856ad](https://github.com/Cyenoch/takten/commit/0b856ad4602769b7151843104be48447a7852156))
+* **graphics3d,render,render-pixi,build,frostline:** implement add-lit-surfaces-and-cutaways ([#06](https://github.com/Cyenoch/takten/issues/06)) ([9d8fc0f](https://github.com/Cyenoch/takten/commit/9d8fc0f6e5d323e8f2dfe57a7e1ec80ec7523782))
+
 ## [0.1.0-alpha.2](https://github.com/Cyenoch/takten/compare/@takten/particles@0.1.0-alpha.1...@takten/particles@0.1.0-alpha.2) (2026-12-24)
 
 
