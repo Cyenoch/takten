@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.0-alpha.10](https://github.com/Cyenoch/takten/compare/@takten/tools-host@0.1.0-alpha.9...@takten/tools-host@0.1.0-alpha.10) (2026-12-25)
+
+
+### Features
+
+* **build,cli,server:** implement launch-local-room-peers ([cc72e59](https://github.com/Cyenoch/takten/commit/cc72e5971ec988cdcdbd9352647bb7cd3658b553))
+* **build,cli:** implement audit-target-specific-game-budgets ([4bb1e25](https://github.com/Cyenoch/takten/commit/4bb1e25738f6f7fa8aa10f184a051e8c8cbc4b3d))
+* **net,server,build,cli:** implement declare-predicted-worlds and replicate-authoritative-player-inputs ([ecc94ad](https://github.com/Cyenoch/takten/commit/ecc94ad8381a60edb1990ee04fc32902ba4b1e0e))
+* **scene,build,editor:** implement compile-scene-presentation-bindings ([a48e8fe](https://github.com/Cyenoch/takten/commit/a48e8fe747734768e5e1f89e839406d6b9a1c21b))
+* **server,api-client,build,cli,frostline:** implement configure-room-regions-and-tickets and serve-bundled-room-games ([5d4c4e5](https://github.com/Cyenoch/takten/commit/5d4c4e5f2d67c29bfe112d09330ac4a4b6725b1b))
+
 ## [0.1.0-alpha.9](https://github.com/Cyenoch/takten/compare/@takten/tools-host@0.1.0-alpha.8...@takten/tools-host@0.1.0-alpha.9) (2026-12-24)
 
 

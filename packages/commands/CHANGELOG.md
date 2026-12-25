@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/commands@0.1.0-alpha.7...@takten/commands@0.1.0-alpha.8) (2026-12-25)
+
+
+### Features
+
+* **scene,build,editor:** implement compile-scene-presentation-bindings ([a48e8fe](https://github.com/Cyenoch/takten/commit/a48e8fe747734768e5e1f89e839406d6b9a1c21b))
+
 ## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/commands@0.1.0-alpha.6...@takten/commands@0.1.0-alpha.7) (2026-12-24)
 
 

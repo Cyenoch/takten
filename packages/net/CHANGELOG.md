@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/net@0.1.0-alpha.3...@takten/net@0.1.0-alpha.4) (2026-12-25)
+
+
+### Features
+
+* **build,cli,server:** implement launch-local-room-peers ([cc72e59](https://github.com/Cyenoch/takten/commit/cc72e5971ec988cdcdbd9352647bb7cd3658b553))
+* **debug,render:** implement measure-spatial-frame-costs ([0b856ad](https://github.com/Cyenoch/takten/commit/0b856ad4602769b7151843104be48447a7852156))
+* **ecs,transform,physics3d,net:** implement reduce-spatial-rollback-working-set ([f7b4963](https://github.com/Cyenoch/takten/commit/f7b4963a4959412da25e06da6555576f40c28f2b))
+* **input,camera,render,replay,net:** implement record-spatial-pointer-and-camera-samples ([d93578b](https://github.com/Cyenoch/takten/commit/d93578b235503e42455bfd4744b4f9cb52b11125))
+* **net,input,transform,frostline:** implement reconcile-local-input-and-presentation ([fcfc280](https://github.com/Cyenoch/takten/commit/fcfc280ec21a40727a1f388f7e33fa8cce02b2b8))
+* **net,math:** implement sample-authoritative-hit-history ([6da7c3b](https://github.com/Cyenoch/takten/commit/6da7c3b5bed3f6ca0ffbb649d58dc42a56bc6c1c))
+* **net,server,api-client,platform,frostline:** implement bound-room-transport-and-recovery ([5935dbe](https://github.com/Cyenoch/takten/commit/5935dbe7add8451d235bd29f384ba893c0ad4a65))
+* **net,server,build,cli:** implement declare-predicted-worlds and replicate-authoritative-player-inputs ([ecc94ad](https://github.com/Cyenoch/takten/commit/ecc94ad8381a60edb1990ee04fc32902ba4b1e0e))
+* **net:** extend committed hit history with bounded subshape keys (2.3) ([a5694ec](https://github.com/Cyenoch/takten/commit/a5694ec47bf0cf7127a30180909084f985cdafde))
+* **server,api-client,build,cli,frostline:** implement configure-room-regions-and-tickets and serve-bundled-room-games ([5d4c4e5](https://github.com/Cyenoch/takten/commit/5d4c4e5f2d67c29bfe112d09330ac4a4b6725b1b))
+* **server,build:** implement prepare-scoped-game-rooms ([594ef82](https://github.com/Cyenoch/takten/commit/594ef8227998835df3486d111cf71849b182c6a5))
+* **server,net,core:** implement discipline-authoritative-room-ticks ([2200935](https://github.com/Cyenoch/takten/commit/22009350ca6578d002fb8f51dca715e346065b2d))
+* **server,net,physics3d:** implement commit-authenticated-room-seats and seat-scoped motor claims (2.1, 2.2) ([302c8a4](https://github.com/Cyenoch/takten/commit/302c8a4d46268827f7817a1734d07c3b170fbb6e))
+
 ## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/net@0.1.0-alpha.2...@takten/net@0.1.0-alpha.3) (2026-12-23)
 
 

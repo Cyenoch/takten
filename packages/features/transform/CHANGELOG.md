@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/transform@0.1.0-alpha.5...@takten/transform@0.1.0-alpha.6) (2026-12-25)
+
+
+### Features
+
+* **debug,render:** implement measure-spatial-frame-costs ([0b856ad](https://github.com/Cyenoch/takten/commit/0b856ad4602769b7151843104be48447a7852156))
+* **ecs,transform,physics3d,net:** implement reduce-spatial-rollback-working-set ([f7b4963](https://github.com/Cyenoch/takten/commit/f7b4963a4959412da25e06da6555576f40c28f2b))
+* **input,camera,render,replay,net:** implement record-spatial-pointer-and-camera-samples ([d93578b](https://github.com/Cyenoch/takten/commit/d93578b235503e42455bfd4744b4f9cb52b11125))
+* **net,input,transform,frostline:** implement reconcile-local-input-and-presentation ([fcfc280](https://github.com/Cyenoch/takten/commit/fcfc280ec21a40727a1f388f7e33fa8cce02b2b8))
+* **scene,build,editor:** implement compile-scene-presentation-bindings ([a48e8fe](https://github.com/Cyenoch/takten/commit/a48e8fe747734768e5e1f89e839406d6b9a1c21b))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/transform@0.1.0-alpha.4...@takten/transform@0.1.0-alpha.5) (2026-12-24)
 
 

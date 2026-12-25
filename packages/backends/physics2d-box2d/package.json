@@ -1,6 +1,6 @@
 {
   "name": "@takten/physics2d-box2d",
-  "version": "0.1.0-alpha.5",
+  "version": "0.1.0-alpha.6",
   "private": true,
   "description": "Default 2D physics backend: Box2D 3.2 as WebAssembly, with its state in the Arena so it rolls back exactly.",
   "license": "Apache-2.0",

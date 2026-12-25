@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.0-alpha.10](https://github.com/Cyenoch/takten/compare/@takten/editor@0.1.0-alpha.9...@takten/editor@0.1.0-alpha.10) (2026-12-25)
+
+
+### Features
+
+* **animation,graphics3d,render-pixi,editor:** implement layer-spatial-animation-machines ([997b9c6](https://github.com/Cyenoch/takten/commit/997b9c66cb95b97f58eb0c8eaedcfda208b7210f))
+* **debug,render:** implement measure-spatial-frame-costs ([0b856ad](https://github.com/Cyenoch/takten/commit/0b856ad4602769b7151843104be48447a7852156))
+* **frostline:** wire multi-layer spatial acoustics and 12-view camera blends, purge legacy 320m Relay ([c233d60](https://github.com/Cyenoch/takten/commit/c233d603b39a452e374e5a632c9074fd9b4a0c5a))
+* **graphics3d,render,render-pixi,build,frostline:** implement add-lit-surfaces-and-cutaways ([#06](https://github.com/Cyenoch/takten/issues/06)) ([9d8fc0f](https://github.com/Cyenoch/takten/commit/9d8fc0f6e5d323e8f2dfe57a7e1ec80ec7523782))
+* **input,camera,render,replay,net:** implement record-spatial-pointer-and-camera-samples ([d93578b](https://github.com/Cyenoch/takten/commit/d93578b235503e42455bfd4744b4f9cb52b11125))
+* **net,server,api-client,platform,frostline:** implement bound-room-transport-and-recovery ([5935dbe](https://github.com/Cyenoch/takten/commit/5935dbe7add8451d235bd29f384ba893c0ad4a65))
+* **render,graphics3d,assets,scene,audio:** implement core stream-spatial-environments-and-lods ([#16](https://github.com/Cyenoch/takten/issues/16)) ([82740f1](https://github.com/Cyenoch/takten/commit/82740f125ae47dbb14fd5881c5ec59058b54d058))
+* **scene,build,editor:** implement compile-scene-presentation-bindings ([a48e8fe](https://github.com/Cyenoch/takten/commit/a48e8fe747734768e5e1f89e839406d6b9a1c21b))
+* **ui,render,build,frostline:** implement support-spatial-hud-and-retained-vector-primitives ([#11](https://github.com/Cyenoch/takten/issues/11)) ([6ddebd4](https://github.com/Cyenoch/takten/commit/6ddebd4dc55904de1683edc407c5d7901b8dd53a))
+
+
+### Bug Fixes
+
+* **graphics3d,release,cli,editor:** localize new 3D authoring labels and align release/room-container/editor tests ([9df604b](https://github.com/Cyenoch/takten/commit/9df604bcfab8b5d9e069bb78561d1e7d96c6ead6))
+
 ## [0.1.0-alpha.9](https://github.com/Cyenoch/takten/compare/@takten/editor@0.1.0-alpha.8...@takten/editor@0.1.0-alpha.9) (2026-12-24)
 
 

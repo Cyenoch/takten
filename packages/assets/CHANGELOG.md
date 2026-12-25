@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/assets@0.1.0-alpha.5...@takten/assets@0.1.0-alpha.6) (2026-12-25)
+
+
+### Features
+
+* **render,graphics3d,assets,scene,audio:** implement core stream-spatial-environments-and-lods ([#16](https://github.com/Cyenoch/takten/issues/16)) ([82740f1](https://github.com/Cyenoch/takten/commit/82740f125ae47dbb14fd5881c5ec59058b54d058))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/assets@0.1.0-alpha.4...@takten/assets@0.1.0-alpha.5) (2026-12-24)
 
 

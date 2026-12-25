@@ -1,6 +1,6 @@
 {
   "name": "@takten/ui-kit",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "private": true,
   "description": "Built-in UI components on @takten/ui: buttons, toggles, sliders, selects, tabs, lists, dialogs, tooltips, toasts, key hints, touch controls and inventory grids.",
   "license": "Apache-2.0",

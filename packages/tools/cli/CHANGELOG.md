@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.1.0-alpha.12](https://github.com/Cyenoch/takten/compare/@takten/cli@0.1.0-alpha.11...@takten/cli@0.1.0-alpha.12) (2026-12-25)
+
+
+### Features
+
+* **build,cli,server:** implement launch-local-room-peers ([cc72e59](https://github.com/Cyenoch/takten/commit/cc72e5971ec988cdcdbd9352647bb7cd3658b553))
+* **build,cli,server:** implement package-bundled-room-containers ([87d7804](https://github.com/Cyenoch/takten/commit/87d7804b9da78e5db16d0cd0fed21744b5e54cbd))
+* **build,cli:** implement audit-target-specific-game-budgets ([4bb1e25](https://github.com/Cyenoch/takten/commit/4bb1e25738f6f7fa8aa10f184a051e8c8cbc4b3d))
+* **build,release:** split mini-game runtime into default startup subpackage ([62cd7d8](https://github.com/Cyenoch/takten/commit/62cd7d8e3572057c784e61c10ed27ede891b7488))
+* **frostline:** wire multi-layer spatial acoustics and 12-view camera blends, purge legacy 320m Relay ([c233d60](https://github.com/Cyenoch/takten/commit/c233d603b39a452e374e5a632c9074fd9b4a0c5a))
+* **input,camera,render,replay,net:** implement record-spatial-pointer-and-camera-samples ([d93578b](https://github.com/Cyenoch/takten/commit/d93578b235503e42455bfd4744b4f9cb52b11125))
+* **net,server,build,cli:** implement declare-predicted-worlds and replicate-authoritative-player-inputs ([ecc94ad](https://github.com/Cyenoch/takten/commit/ecc94ad8381a60edb1990ee04fc32902ba4b1e0e))
+* **scene,build,editor:** implement compile-scene-presentation-bindings ([a48e8fe](https://github.com/Cyenoch/takten/commit/a48e8fe747734768e5e1f89e839406d6b9a1c21b))
+* **server,api-client,build,cli,frostline:** implement configure-room-regions-and-tickets and serve-bundled-room-games ([5d4c4e5](https://github.com/Cyenoch/takten/commit/5d4c4e5f2d67c29bfe112d09330ac4a4b6725b1b))
+* **server,net,physics3d:** implement commit-authenticated-room-seats and seat-scoped motor claims (2.1, 2.2) ([302c8a4](https://github.com/Cyenoch/takten/commit/302c8a4d46268827f7817a1734d07c3b170fbb6e))
+
+
+### Bug Fixes
+
+* **graphics3d,release,cli,editor:** localize new 3D authoring labels and align release/room-container/editor tests ([9df604b](https://github.com/Cyenoch/takten/commit/9df604bcfab8b5d9e069bb78561d1e7d96c6ead6))
+
 ## [0.1.0-alpha.11](https://github.com/Cyenoch/takten/compare/@takten/cli@0.1.0-alpha.10...@takten/cli@0.1.0-alpha.11) (2026-12-24)
 
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.0-alpha.9](https://github.com/Cyenoch/takten/compare/@takten/platform@0.1.0-alpha.8...@takten/platform@0.1.0-alpha.9) (2026-12-25)
+
+
+### Features
+
+* **build,cli,server:** implement launch-local-room-peers ([cc72e59](https://github.com/Cyenoch/takten/commit/cc72e5971ec988cdcdbd9352647bb7cd3658b553))
+* **debug,render:** implement measure-spatial-frame-costs ([0b856ad](https://github.com/Cyenoch/takten/commit/0b856ad4602769b7151843104be48447a7852156))
+* **net,server,api-client,platform,frostline:** implement bound-room-transport-and-recovery ([5935dbe](https://github.com/Cyenoch/takten/commit/5935dbe7add8451d235bd29f384ba893c0ad4a65))
+* **platform,render,render-pixi:** guard web Ctrl game shortcuts, fullscreen keyboard lock, preventUnload, and optional SurfaceProgram wgsl ([3083de0](https://github.com/Cyenoch/takten/commit/3083de07f9765619dfae10943a4cd3039827195f))
+* **render,graphics3d,assets,scene,audio:** implement core stream-spatial-environments-and-lods ([#16](https://github.com/Cyenoch/takten/issues/16)) ([82740f1](https://github.com/Cyenoch/takten/commit/82740f125ae47dbb14fd5881c5ec59058b54d058))
+* **server,api-client,build,cli,frostline:** implement configure-room-regions-and-tickets and serve-bundled-room-games ([5d4c4e5](https://github.com/Cyenoch/takten/commit/5d4c4e5f2d67c29bfe112d09330ac4a4b6725b1b))
+* **server,net,core:** implement discipline-authoritative-room-ticks ([2200935](https://github.com/Cyenoch/takten/commit/22009350ca6578d002fb8f51dca715e346065b2d))
+
 ## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/platform@0.1.0-alpha.7...@takten/platform@0.1.0-alpha.8) (2026-12-24)
 
 

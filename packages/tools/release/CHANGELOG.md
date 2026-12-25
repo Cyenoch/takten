@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/release@0.1.0-alpha.4...@takten/release@0.1.0-alpha.5) (2026-12-25)
+
+
+### Features
+
+* **build,release:** split mini-game runtime into default startup subpackage ([62cd7d8](https://github.com/Cyenoch/takten/commit/62cd7d8e3572057c784e61c10ed27ede891b7488))
+
+
+### Bug Fixes
+
+* **graphics3d,release,cli,editor:** localize new 3D authoring labels and align release/room-container/editor tests ([9df604b](https://github.com/Cyenoch/takten/commit/9df604bcfab8b5d9e069bb78561d1e7d96c6ead6))
+
 ## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/release@0.1.0-alpha.3...@takten/release@0.1.0-alpha.4) (2026-12-22)
 
 

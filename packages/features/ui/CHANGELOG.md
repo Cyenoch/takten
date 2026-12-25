@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/ui@0.1.0-alpha.4...@takten/ui@0.1.0-alpha.5) (2026-12-25)
+
+
+### Features
+
+* **net,input,transform,frostline:** implement reconcile-local-input-and-presentation ([fcfc280](https://github.com/Cyenoch/takten/commit/fcfc280ec21a40727a1f388f7e33fa8cce02b2b8))
+* **ui,render,build,frostline:** implement support-spatial-hud-and-retained-vector-primitives ([#11](https://github.com/Cyenoch/takten/issues/11)) ([6ddebd4](https://github.com/Cyenoch/takten/commit/6ddebd4dc55904de1683edc407c5d7901b8dd53a))
+
 ## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/ui@0.1.0-alpha.3...@takten/ui@0.1.0-alpha.4) (2026-12-24)
 
 
