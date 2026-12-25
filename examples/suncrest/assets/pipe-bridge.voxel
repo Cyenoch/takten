@@ -1,0 +1,142 @@
+{
+  "version": 1,
+  "size": [
+    80,
+    32,
+    16
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    40,
+    0,
+    8
+  ],
+  "palette": {
+    "iron": "#2C4055",
+    "steel": "#657E99",
+    "copper": "#C77A46",
+    "teal": "#008993",
+    "orange": "#ED521F"
+  },
+  "order": [
+    "bridge"
+  ],
+  "parts": {
+    "bridge": {
+      "ops": [
+        {
+          "id": "pier-l",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              0,
+              2
+            ],
+            "max": [
+              8,
+              24,
+              14
+            ]
+          }
+        },
+        {
+          "id": "pier-r",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              72,
+              0,
+              2
+            ],
+            "max": [
+              78,
+              24,
+              14
+            ]
+          }
+        },
+        {
+          "id": "deck",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              24,
+              1
+            ],
+            "max": [
+              80,
+              27,
+              15
+            ]
+          }
+        },
+        {
+          "id": "pipe-a",
+          "action": "add",
+          "color": "copper",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              27,
+              3
+            ],
+            "max": [
+              80,
+              31,
+              7
+            ]
+          }
+        },
+        {
+          "id": "pipe-b",
+          "action": "add",
+          "color": "teal",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              27,
+              9
+            ],
+            "max": [
+              80,
+              31,
+              13
+            ]
+          }
+        },
+        {
+          "id": "valve",
+          "action": "add",
+          "color": "orange",
+          "shape": {
+            "kind": "box",
+            "min": [
+              38,
+              30,
+              4
+            ],
+            "max": [
+              42,
+              32,
+              12
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 1500
+  }
+}

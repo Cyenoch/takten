@@ -1,0 +1,244 @@
+{
+  "version": 1,
+  "palette": {
+    "amber": "#E09624",
+    "edge": "#8A95A1",
+    "frost": "#788492",
+    "ink": "#18202B",
+    "steel": "#343E4A"
+  },
+  "size": [
+    60,
+    2,
+    60
+  ],
+  "pivot": [
+    30,
+    2,
+    30
+  ],
+  "order": [
+    "deck"
+  ],
+  "cellSize": 0.08,
+  "parts": {
+    "deck": {
+      "ops": [
+        {
+          "id": "lip",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              12,
+              1,
+              40
+            ],
+            "max": [
+              48,
+              2,
+              42
+            ]
+          },
+          "color": "amber"
+        },
+        {
+          "id": "chevronsL",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              12,
+              1,
+              0
+            ],
+            "max": [
+              14,
+              2,
+              2
+            ]
+          },
+          "color": "ink",
+          "repeat": {
+            "count": [
+              1,
+              1,
+              8
+            ],
+            "stride": [
+              0,
+              0,
+              5
+            ]
+          }
+        },
+        {
+          "id": "chevronsR",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              46,
+              1,
+              0
+            ],
+            "max": [
+              48,
+              2,
+              2
+            ]
+          },
+          "color": "ink",
+          "repeat": {
+            "count": [
+              1,
+              1,
+              8
+            ],
+            "stride": [
+              0,
+              0,
+              5
+            ]
+          }
+        },
+        {
+          "id": "edgeL",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              12,
+              1,
+              0
+            ],
+            "max": [
+              14,
+              2,
+              40
+            ]
+          },
+          "color": "amber"
+        },
+        {
+          "id": "edgeR",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              46,
+              1,
+              0
+            ],
+            "max": [
+              48,
+              2,
+              40
+            ]
+          },
+          "color": "amber"
+        },
+        {
+          "id": "grooves",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              1,
+              1,
+              9
+            ],
+            "max": [
+              59,
+              2,
+              10
+            ]
+          },
+          "color": "edge",
+          "repeat": {
+            "count": [
+              1,
+              1,
+              5
+            ],
+            "stride": [
+              0,
+              0,
+              10
+            ]
+          }
+        },
+        {
+          "id": "decking",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              1,
+              1,
+              1
+            ],
+            "max": [
+              59,
+              2,
+              59
+            ]
+          },
+          "color": "frost"
+        },
+        {
+          "id": "slab",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              60,
+              2,
+              60
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "void",
+          "action": "cut",
+          "shape": {
+            "kind": "box",
+            "min": [
+              14,
+              0,
+              0
+            ],
+            "max": [
+              46,
+              2,
+              40
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "clearances": [
+      {
+        "min": [
+          14,
+          0,
+          0
+        ],
+        "max": [
+          46,
+          2,
+          40
+        ]
+      }
+    ]
+  }
+}

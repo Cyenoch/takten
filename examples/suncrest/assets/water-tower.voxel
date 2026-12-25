@@ -1,0 +1,194 @@
+{
+  "version": 1,
+  "size": [
+    40,
+    76,
+    40
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    20,
+    0,
+    20
+  ],
+  "palette": {
+    "iron": "#2B3D4F",
+    "steel": "#5E7182",
+    "rust": "#9A5B3E",
+    "tan": "#C4B49A",
+    "teal": "#008993",
+    "amber": "#FFAD20"
+  },
+  "order": [
+    "tower"
+  ],
+  "parts": {
+    "tower": {
+      "ops": [
+        {
+          "id": "legs",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              5,
+              0,
+              5
+            ],
+            "max": [
+              9,
+              44,
+              9
+            ]
+          },
+          "repeat": {
+            "count": [
+              2,
+              1,
+              2
+            ],
+            "stride": [
+              26,
+              0,
+              26
+            ]
+          }
+        },
+        {
+          "id": "ring-a",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              18,
+              6
+            ],
+            "max": [
+              34,
+              20,
+              34
+            ]
+          }
+        },
+        {
+          "id": "ring-b",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              36,
+              6
+            ],
+            "max": [
+              34,
+              38,
+              34
+            ]
+          }
+        },
+        {
+          "id": "platform",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              44,
+              2
+            ],
+            "max": [
+              38,
+              46,
+              38
+            ]
+          }
+        },
+        {
+          "id": "tank",
+          "action": "add",
+          "color": "tan",
+          "shape": {
+            "kind": "cylinder",
+            "min": [
+              5,
+              46,
+              5
+            ],
+            "max": [
+              35,
+              68,
+              35
+            ],
+            "axis": "y"
+          }
+        },
+        {
+          "id": "band",
+          "action": "add",
+          "color": "teal",
+          "shape": {
+            "kind": "cylinder",
+            "min": [
+              4,
+              54,
+              4
+            ],
+            "max": [
+              36,
+              59,
+              36
+            ],
+            "axis": "y"
+          }
+        },
+        {
+          "id": "cap",
+          "action": "add",
+          "color": "rust",
+          "shape": {
+            "kind": "cylinder",
+            "min": [
+              4,
+              68,
+              4
+            ],
+            "max": [
+              36,
+              72,
+              36
+            ],
+            "axis": "y"
+          }
+        },
+        {
+          "id": "spire",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              18,
+              72,
+              18
+            ],
+            "max": [
+              22,
+              76,
+              22
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 1500
+  }
+}

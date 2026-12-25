@@ -1,0 +1,319 @@
+{
+  "version": 1,
+  "palette": {
+    "amber": "#FFAD20",
+    "frost": "#C8C2B6",
+    "ice": "#38D6E8",
+    "orange": "#ED521F",
+    "rubber": "#182740",
+    "slate": "#607B98",
+    "steel": "#364E68",
+    "teal": "#008993"
+  },
+  "size": [
+    56,
+    38,
+    4
+  ],
+  "pivot": [
+    28,
+    0,
+    2
+  ],
+  "order": [
+    "frame"
+  ],
+  "cellSize": 0.08,
+  "parts": {
+    "frame": {
+      "ops": [
+        {
+          "id": "bumperL",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              16,
+              4,
+              3
+            ],
+            "max": [
+              18,
+              9,
+              4
+            ]
+          },
+          "color": "amber"
+        },
+        {
+          "id": "bumperR",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              38,
+              4,
+              3
+            ],
+            "max": [
+              40,
+              9,
+              4
+            ]
+          },
+          "color": "amber"
+        },
+        {
+          "id": "lamp",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              23,
+              31,
+              3
+            ],
+            "max": [
+              33,
+              33,
+              4
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "jambL",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              17,
+              0,
+              3
+            ],
+            "max": [
+              18,
+              30,
+              4
+            ]
+          },
+          "color": "orange"
+        },
+        {
+          "id": "jambR",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              38,
+              0,
+              3
+            ],
+            "max": [
+              39,
+              30,
+              4
+            ]
+          },
+          "color": "orange"
+        },
+        {
+          "id": "reveal",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              16,
+              0,
+              0
+            ],
+            "max": [
+              40,
+              32,
+              4
+            ]
+          },
+          "color": "rubber"
+        },
+        {
+          "id": "studsL",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              22,
+              3
+            ],
+            "max": [
+              2,
+              24,
+              4
+            ]
+          },
+          "color": "frost"
+        },
+        {
+          "id": "studsR",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              54,
+              22,
+              3
+            ],
+            "max": [
+              56,
+              24,
+              4
+            ]
+          },
+          "color": "frost"
+        },
+        {
+          "id": "stripe",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              27,
+              0
+            ],
+            "max": [
+              56,
+              32,
+              4
+            ]
+          },
+          "color": "teal"
+        },
+        {
+          "id": "seamL",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              6,
+              0
+            ],
+            "max": [
+              2,
+              33,
+              4
+            ]
+          },
+          "color": "slate"
+        },
+        {
+          "id": "seamR",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              54,
+              6,
+              0
+            ],
+            "max": [
+              56,
+              33,
+              4
+            ]
+          },
+          "color": "slate"
+        },
+        {
+          "id": "lintel",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              33,
+              0
+            ],
+            "max": [
+              56,
+              38,
+              4
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "base",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              56,
+              6,
+              4
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "panel",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              56,
+              38,
+              4
+            ]
+          },
+          "color": "slate"
+        },
+        {
+          "id": "cutout",
+          "action": "cut",
+          "shape": {
+            "kind": "box",
+            "min": [
+              18,
+              0,
+              0
+            ],
+            "max": [
+              38,
+              30,
+              4
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "clearances": [
+      {
+        "min": [
+          18,
+          0,
+          0
+        ],
+        "max": [
+          38,
+          30,
+          4
+        ]
+      }
+    ]
+  }
+}

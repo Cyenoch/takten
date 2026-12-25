@@ -1,0 +1,5 @@
+id,sites
+west,airfield|basin|sawmill|relay
+north,north-array|depot|relay
+east,tank-farm|rail-yard|relay
+south,solar-field|sawmill|clinic|rail-yard

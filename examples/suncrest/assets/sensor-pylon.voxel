@@ -1,0 +1,123 @@
+{
+  "version": 1,
+  "size": [
+    16,
+    48,
+    16
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    8,
+    0,
+    8
+  ],
+  "palette": {
+    "iron": "#2C4055",
+    "steel": "#657E99",
+    "edge": "#98B1C3",
+    "ice": "#38D6E8"
+  },
+  "order": [
+    "pylon"
+  ],
+  "parts": {
+    "pylon": {
+      "ops": [
+        {
+          "id": "base",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              16,
+              8,
+              16
+            ]
+          }
+        },
+        {
+          "id": "mast",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              5,
+              10,
+              5
+            ],
+            "max": [
+              11,
+              36,
+              11
+            ]
+          }
+        },
+        {
+          "id": "head",
+          "action": "add",
+          "color": "edge",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              36,
+              3
+            ],
+            "max": [
+              14,
+              43,
+              13
+            ]
+          }
+        },
+        {
+          "id": "visor",
+          "action": "add",
+          "color": "ice",
+          "shape": {
+            "kind": "box",
+            "min": [
+              3,
+              38,
+              12
+            ],
+            "max": [
+              13,
+              41,
+              14
+            ]
+          }
+        },
+        {
+          "id": "antenna",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              7,
+              43,
+              7
+            ],
+            "max": [
+              9,
+              48,
+              9
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 1500
+  }
+}

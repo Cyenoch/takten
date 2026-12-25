@@ -1,6 +1,6 @@
 # @takten/physics3d-rapier
 
-Select `physics3dPlugin({ backend: rapierPhysics3d() })` after the transform plugin. See the [runnable headless entry and gameplay API](../../features/physics3d/README.md) and [Frostline](../../../examples/frostline). The backend instantiates its WASM through the current platform during App construction. Each App owns a separate Rapier world and releases it with the App scope.
+Select `physics3dPlugin({ backend: rapierPhysics3d() })` after the transform plugin. See the [runnable headless entry and gameplay API](../../features/physics3d/README.md) and [Suncrest](../../../examples/suncrest). The backend instantiates its WASM through the current platform during App construction. Each App owns a separate Rapier world and releases it with the App scope.
 
 ## Version and compatibility
 
@@ -16,7 +16,7 @@ An early comparison at a ramp edge found that a moving leaf in Rapier's spatial 
 
 The v3 image preserves committed controller settings, jump levels, selected capsule height, support normal and first contact across restores, including snapshots taken with pending edits. Each motor profile adds 108 bytes plus a four-byte presence flag per controller. Derived indexes and predictor handles live only in the device scope.
 
-Run `bun examples/frostline/scripts/staticMotor.ts` to capture a real twelve-input dash into cover at 60 Hz. The fixture checks 300 warm-up corrections, times 2,000 corrections against the authoritative endpoint, and restores and rebinds 120 times. It reports process peak memory, JavaScript heap after full collections, shared WASM bytes and persistent native allocations. Time only on an idle qualification host.
+Run `bun examples/suncrest/scripts/staticMotor.ts` to capture a real twelve-input dash into cover at 60 Hz. The fixture checks 300 warm-up corrections, times 2,000 corrections against the authoritative endpoint, and restores and rebinds 120 times. It reports process peak memory, JavaScript heap after full collections, shared WASM bytes and persistent native allocations. Time only on an idle qualification host.
 
 ## Deployment
 

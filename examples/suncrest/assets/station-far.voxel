@@ -1,0 +1,167 @@
+{
+  "version": 1,
+  "palette": {
+    "edge": "#98B1C3",
+    "frost": "#C8C2B6",
+    "glass": "#15516E",
+    "ink": "#0B1425",
+    "slate": "#607B98",
+    "teal": "#008993"
+  },
+  "size": [
+    90,
+    44,
+    60
+  ],
+  "pivot": [
+    45,
+    0,
+    30
+  ],
+  "order": [
+    "mass"
+  ],
+  "cellSize": 0.16,
+  "parts": {
+    "mass": {
+      "ops": [
+        {
+          "id": "stairwell",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              70,
+              43,
+              10
+            ],
+            "max": [
+              80,
+              44,
+              50
+            ]
+          },
+          "color": "slate"
+        },
+        {
+          "id": "entrance",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              40,
+              0,
+              59
+            ],
+            "max": [
+              50,
+              15,
+              60
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "belt",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              14,
+              0
+            ],
+            "max": [
+              90,
+              17,
+              60
+            ]
+          },
+          "color": "teal",
+          "repeat": {
+            "count": [
+              1,
+              2,
+              1
+            ],
+            "stride": [
+              0,
+              20,
+              0
+            ]
+          }
+        },
+        {
+          "id": "windows",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              6,
+              0
+            ],
+            "max": [
+              90,
+              14,
+              60
+            ]
+          },
+          "color": "glass",
+          "repeat": {
+            "count": [
+              1,
+              2,
+              1
+            ],
+            "stride": [
+              0,
+              20,
+              0
+            ]
+          }
+        },
+        {
+          "id": "roof",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              40,
+              0
+            ],
+            "max": [
+              90,
+              44,
+              60
+            ]
+          },
+          "color": "frost"
+        },
+        {
+          "id": "walls",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              90,
+              40,
+              60
+            ]
+          },
+          "color": "edge"
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 24
+  }
+}

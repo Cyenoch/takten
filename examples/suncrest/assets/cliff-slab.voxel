@@ -1,0 +1,142 @@
+{
+  "version": 1,
+  "size": [
+    48,
+    26,
+    36
+  ],
+  "cellSize": 0.12,
+  "pivot": [
+    24,
+    0,
+    18
+  ],
+  "palette": {
+    "slate": "#4C4E52",
+    "sand": "#8D684C",
+    "ochre": "#A67E58",
+    "moss": "#496C3E",
+    "grass": "#5B8746"
+  },
+  "order": [
+    "cliff"
+  ],
+  "parts": {
+    "cliff": {
+      "ops": [
+        {
+          "id": "base",
+          "action": "add",
+          "color": "slate",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              0,
+              2
+            ],
+            "max": [
+              46,
+              12,
+              34
+            ]
+          }
+        },
+        {
+          "id": "step1",
+          "action": "add",
+          "color": "sand",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              10,
+              4
+            ],
+            "max": [
+              38,
+              18,
+              30
+            ]
+          }
+        },
+        {
+          "id": "step2",
+          "action": "add",
+          "color": "ochre",
+          "shape": {
+            "kind": "box",
+            "min": [
+              8,
+              16,
+              6
+            ],
+            "max": [
+              30,
+              23,
+              24
+            ]
+          }
+        },
+        {
+          "id": "ledge",
+          "action": "add",
+          "color": "slate",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              8,
+              10
+            ],
+            "max": [
+              44,
+              16,
+              32
+            ]
+          }
+        },
+        {
+          "id": "moss1",
+          "action": "add",
+          "color": "moss",
+          "shape": {
+            "kind": "box",
+            "min": [
+              8,
+              23,
+              6
+            ],
+            "max": [
+              30,
+              25,
+              24
+            ]
+          }
+        },
+        {
+          "id": "moss2",
+          "action": "add",
+          "color": "grass",
+          "shape": {
+            "kind": "box",
+            "min": [
+              12,
+              24,
+              9
+            ],
+            "max": [
+              24,
+              26,
+              20
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 800
+  }
+}

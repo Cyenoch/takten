@@ -1,0 +1,83 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "layers": [
+    {
+      "id": "muzzle-core",
+      "source": {
+        "billboard": "spark.png",
+        "blend": "add"
+      },
+      "start": 0,
+      "duration": 0.08,
+      "keys": {
+        "tint": {
+          "0": "#fff0b8",
+          "0.08": "#ff9e36"
+        },
+        "scale": {
+          "0": 0.86,
+          "0.024": 1.32,
+          "0.08": 0.2
+        },
+        "opacity": {
+          "0": 1,
+          "0.03": 0.96,
+          "0.08": 0
+        }
+      }
+    },
+    {
+      "id": "muzzle-bloom",
+      "source": {
+        "billboard": "glow.png",
+        "blend": "add"
+      },
+      "start": 0,
+      "duration": 0.11,
+      "keys": {
+        "tint": {
+          "0": "#ffb84d",
+          "0.11": "#ff6e1a"
+        },
+        "scale": {
+          "0": 0.68,
+          "0.04": 1.15,
+          "0.11": 0.34
+        },
+        "opacity": {
+          "0": 0.88,
+          "0.11": 0
+        }
+      }
+    },
+    {
+      "id": "muzzle-smoke",
+      "source": {
+        "billboard": "smoke.png"
+      },
+      "start": 0.015,
+      "duration": 0.26,
+      "keys": {
+        "y": {
+          "0": 0.02,
+          "0.26": 0.24
+        },
+        "tint": {
+          "0": "#e6d8c5",
+          "0.26": "#a89c8e"
+        },
+        "scale": {
+          "0": 0.3,
+          "0.11": 0.64,
+          "0.26": 0.9
+        },
+        "opacity": {
+          "0": 0.42,
+          "0.11": 0.28,
+          "0.26": 0
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,147 @@
+{
+  "version": 1,
+  "size": [
+    40,
+    14,
+    18
+  ],
+  "cellSize": 0.08,
+  "pivot": [
+    20,
+    0,
+    9
+  ],
+  "palette": {
+    "iron": "#2C4055",
+    "cedar": "#AE7650",
+    "firwood": "#8D6348",
+    "timber": "#674639"
+  },
+  "order": [
+    "stack"
+  ],
+  "parts": {
+    "stack": {
+      "ops": [
+        {
+          "id": "skids",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              0,
+              1
+            ],
+            "max": [
+              7,
+              2,
+              17
+            ]
+          },
+          "repeat": {
+            "count": [
+              3,
+              1,
+              1
+            ],
+            "stride": [
+              14,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "tier1",
+          "action": "add",
+          "color": "timber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              2,
+              0
+            ],
+            "max": [
+              40,
+              6,
+              18
+            ]
+          }
+        },
+        {
+          "id": "tier2",
+          "action": "add",
+          "color": "firwood",
+          "shape": {
+            "kind": "box",
+            "min": [
+              1,
+              6,
+              1
+            ],
+            "max": [
+              39,
+              10,
+              17
+            ]
+          }
+        },
+        {
+          "id": "tier3",
+          "action": "add",
+          "color": "cedar",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              10,
+              2
+            ],
+            "max": [
+              36,
+              13,
+              16
+            ]
+          }
+        },
+        {
+          "id": "straps",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              9,
+              2,
+              0
+            ],
+            "max": [
+              10,
+              13,
+              18
+            ]
+          },
+          "repeat": {
+            "count": [
+              2,
+              1,
+              1
+            ],
+            "stride": [
+              21,
+              0,
+              0
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 1500
+  }
+}

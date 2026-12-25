@@ -1,0 +1,36 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "layers": [
+    {
+      "id": "knock",
+      "source": {
+        "billboard": "spark.png",
+        "blend": "add"
+      },
+      "start": 0,
+      "duration": 0.36,
+      "keys": {
+        "y": {
+          "0": 0.6,
+          "0.36": -0.54
+        },
+        "tint": {
+          "0": "#ff4937",
+          "0.08": "#ff4937",
+          "0.36": "#ff9e5c"
+        },
+        "scale": {
+          "0": 1.45,
+          "0.115": 2.35,
+          "0.36": 0.7
+        },
+        "opacity": {
+          "0": 1,
+          "0.115": 1,
+          "0.36": 0
+        }
+      }
+    }
+  ]
+}

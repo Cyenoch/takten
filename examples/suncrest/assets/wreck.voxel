@@ -1,0 +1,5735 @@
+{
+  "version": 1,
+  "size": [
+    96,
+    25,
+    36
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    48,
+    0,
+    18
+  ],
+  "palette": {
+    "aluminum": "#8199AE",
+    "apricot": "#E3A269",
+    "ash": "#434849",
+    "black": "#101929",
+    "chrome": "#9DAEC6",
+    "copper": "#C77A46",
+    "cream": "#F4D8B0",
+    "drift": "#9BA3AA",
+    "glass": "#274960",
+    "glint": "#6391AD",
+    "gunmetal": "#354B62",
+    "haze": "#96A0A8",
+    "ice": "#8A939B",
+    "ink": "#152638",
+    "iron": "#2C4055",
+    "lichen": "#909576",
+    "moss": "#545F4F",
+    "olive": "#70785B",
+    "oxide": "#92583D",
+    "snow": "#C6C0B4",
+    "soot": "#242D36",
+    "spruce": "#36473F",
+    "steel": "#657E99"
+  },
+  "order": [
+    "rotor",
+    "turbines",
+    "tail",
+    "sponsons",
+    "fuselage"
+  ],
+  "parts": {
+    "rotor": {
+      "ops": [
+        {
+          "id": "apricot.185",
+          "action": "add",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              30,
+              24,
+              17
+            ],
+            "max": [
+              33,
+              25,
+              20
+            ]
+          },
+          "color": "apricot"
+        },
+        {
+          "id": "oxide.184",
+          "action": "add",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              29,
+              23,
+              16
+            ],
+            "max": [
+              34,
+              25,
+              21
+            ]
+          },
+          "color": "oxide"
+        },
+        {
+          "id": "aluminum.183",
+          "action": "add",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              28,
+              22,
+              15
+            ],
+            "max": [
+              35,
+              24,
+              22
+            ]
+          },
+          "color": "aluminum"
+        },
+        {
+          "id": "iron.182",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              22,
+              32
+            ],
+            "max": [
+              29,
+              23,
+              34
+            ]
+          },
+          "color": "iron"
+        },
+        {
+          "id": "ash.181",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              24,
+              22,
+              31
+            ],
+            "max": [
+              28,
+              23,
+              33
+            ]
+          },
+          "color": "ash"
+        },
+        {
+          "id": "ink.179",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              25,
+              22,
+              31
+            ],
+            "max": [
+              29,
+              23,
+              32
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.178",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              25,
+              22,
+              30
+            ],
+            "max": [
+              26,
+              23,
+              31
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.177",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              25,
+              22,
+              30
+            ],
+            "max": [
+              29,
+              23,
+              31
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.176",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              25,
+              22,
+              29
+            ],
+            "max": [
+              26,
+              23,
+              30
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.175",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              25,
+              22,
+              29
+            ],
+            "max": [
+              29,
+              23,
+              30
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.174",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              22,
+              28
+            ],
+            "max": [
+              27,
+              23,
+              29
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.173",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              22,
+              28
+            ],
+            "max": [
+              30,
+              23,
+              29
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.172",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              22,
+              27
+            ],
+            "max": [
+              27,
+              23,
+              28
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.171",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              22,
+              27
+            ],
+            "max": [
+              30,
+              23,
+              28
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.170",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              22,
+              26
+            ],
+            "max": [
+              27,
+              23,
+              27
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.169",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              22,
+              26
+            ],
+            "max": [
+              30,
+              23,
+              27
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.168",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              22,
+              25
+            ],
+            "max": [
+              28,
+              23,
+              26
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.167",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              22,
+              25
+            ],
+            "max": [
+              31,
+              23,
+              26
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.166",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              22,
+              24
+            ],
+            "max": [
+              28,
+              23,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.165",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              22,
+              24
+            ],
+            "max": [
+              31,
+              23,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.164",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              22,
+              23
+            ],
+            "max": [
+              28,
+              23,
+              24
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.163",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              22,
+              23
+            ],
+            "max": [
+              31,
+              23,
+              24
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.162",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              22,
+              22
+            ],
+            "max": [
+              29,
+              23,
+              23
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.161",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              22,
+              22
+            ],
+            "max": [
+              32,
+              23,
+              23
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.160",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              22,
+              21
+            ],
+            "max": [
+              29,
+              23,
+              22
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.159",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              22,
+              21
+            ],
+            "max": [
+              32,
+              23,
+              22
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.158",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              22,
+              20
+            ],
+            "max": [
+              29,
+              23,
+              21
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "steel.150",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              63,
+              18,
+              26
+            ],
+            "max": [
+              64,
+              19,
+              27
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.149",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              63,
+              18,
+              26
+            ],
+            "max": [
+              64,
+              20,
+              30
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.148",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              62,
+              19,
+              26
+            ],
+            "max": [
+              63,
+              20,
+              27
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.147",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              62,
+              19,
+              26
+            ],
+            "max": [
+              63,
+              20,
+              30
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "apricot.146",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              61,
+              19,
+              26
+            ],
+            "max": [
+              62,
+              20,
+              30
+            ]
+          },
+          "color": "apricot"
+        },
+        {
+          "id": "apricot.143",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              60,
+              19,
+              25
+            ],
+            "max": [
+              61,
+              20,
+              29
+            ]
+          },
+          "color": "apricot"
+        },
+        {
+          "id": "steel.140",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              59,
+              19,
+              25
+            ],
+            "max": [
+              60,
+              20,
+              26
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.139",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              59,
+              19,
+              25
+            ],
+            "max": [
+              60,
+              21,
+              29
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.138",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              58,
+              20,
+              25
+            ],
+            "max": [
+              59,
+              21,
+              26
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.137",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              58,
+              20,
+              25
+            ],
+            "max": [
+              59,
+              21,
+              29
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.136",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              57,
+              20,
+              24
+            ],
+            "max": [
+              58,
+              21,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.135",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              57,
+              20,
+              24
+            ],
+            "max": [
+              58,
+              21,
+              28
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.134",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              56,
+              20,
+              24
+            ],
+            "max": [
+              57,
+              21,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.133",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              56,
+              20,
+              24
+            ],
+            "max": [
+              57,
+              21,
+              28
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.132",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              55,
+              20,
+              24
+            ],
+            "max": [
+              56,
+              21,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.131",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              55,
+              20,
+              24
+            ],
+            "max": [
+              56,
+              22,
+              28
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.130",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              54,
+              21,
+              23
+            ],
+            "max": [
+              55,
+              22,
+              24
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.129",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              54,
+              21,
+              23
+            ],
+            "max": [
+              55,
+              22,
+              27
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.128",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              53,
+              21,
+              23
+            ],
+            "max": [
+              54,
+              22,
+              24
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.127",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              53,
+              21,
+              23
+            ],
+            "max": [
+              54,
+              22,
+              27
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.126",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              52,
+              21,
+              23
+            ],
+            "max": [
+              53,
+              22,
+              24
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.125",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              52,
+              21,
+              23
+            ],
+            "max": [
+              53,
+              22,
+              27
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.124",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              51,
+              21,
+              22
+            ],
+            "max": [
+              52,
+              22,
+              23
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.123",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              51,
+              21,
+              22
+            ],
+            "max": [
+              52,
+              23,
+              26
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.122",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              50,
+              22,
+              22
+            ],
+            "max": [
+              51,
+              23,
+              23
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.121",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              50,
+              22,
+              22
+            ],
+            "max": [
+              51,
+              23,
+              26
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.120",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              49,
+              22,
+              22
+            ],
+            "max": [
+              50,
+              23,
+              23
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.119",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              49,
+              22,
+              22
+            ],
+            "max": [
+              50,
+              23,
+              26
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.118",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              48,
+              22,
+              21
+            ],
+            "max": [
+              49,
+              23,
+              22
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.117",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              48,
+              22,
+              21
+            ],
+            "max": [
+              49,
+              23,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.116",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              47,
+              22,
+              21
+            ],
+            "max": [
+              48,
+              23,
+              22
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.115",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              47,
+              22,
+              21
+            ],
+            "max": [
+              48,
+              23,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.114",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              46,
+              22,
+              21
+            ],
+            "max": [
+              47,
+              23,
+              22
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.113",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              46,
+              22,
+              21
+            ],
+            "max": [
+              47,
+              23,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.112",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              45,
+              22,
+              20
+            ],
+            "max": [
+              46,
+              23,
+              21
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.111",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              45,
+              22,
+              20
+            ],
+            "max": [
+              46,
+              23,
+              24
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.110",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              44,
+              22,
+              20
+            ],
+            "max": [
+              45,
+              23,
+              21
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.109",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              44,
+              22,
+              20
+            ],
+            "max": [
+              45,
+              23,
+              24
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.108",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              43,
+              22,
+              20
+            ],
+            "max": [
+              44,
+              23,
+              21
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.107",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              43,
+              22,
+              20
+            ],
+            "max": [
+              44,
+              23,
+              24
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.106",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              42,
+              22,
+              19
+            ],
+            "max": [
+              43,
+              23,
+              20
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.105",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              42,
+              22,
+              19
+            ],
+            "max": [
+              43,
+              23,
+              23
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.104",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              41,
+              22,
+              19
+            ],
+            "max": [
+              42,
+              23,
+              20
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.103",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              41,
+              22,
+              19
+            ],
+            "max": [
+              42,
+              23,
+              23
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.102",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              40,
+              22,
+              19
+            ],
+            "max": [
+              41,
+              23,
+              20
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.101",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              40,
+              22,
+              19
+            ],
+            "max": [
+              41,
+              23,
+              23
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.100",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              39,
+              22,
+              18
+            ],
+            "max": [
+              40,
+              23,
+              19
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.99",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              39,
+              22,
+              18
+            ],
+            "max": [
+              40,
+              23,
+              22
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.98",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              38,
+              22,
+              18
+            ],
+            "max": [
+              39,
+              23,
+              19
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.97",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              38,
+              22,
+              18
+            ],
+            "max": [
+              39,
+              23,
+              22
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.96",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              37,
+              22,
+              18
+            ],
+            "max": [
+              38,
+              23,
+              19
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.95",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              37,
+              22,
+              18
+            ],
+            "max": [
+              38,
+              23,
+              22
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.94",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              36,
+              22,
+              17
+            ],
+            "max": [
+              37,
+              23,
+              18
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.93",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              36,
+              22,
+              17
+            ],
+            "max": [
+              37,
+              23,
+              21
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.92",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              35,
+              22,
+              17
+            ],
+            "max": [
+              36,
+              23,
+              18
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.91",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              35,
+              22,
+              17
+            ],
+            "max": [
+              36,
+              23,
+              21
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "ink.89",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              34,
+              22,
+              17
+            ],
+            "max": [
+              35,
+              23,
+              21
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.82",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              32,
+              22,
+              7
+            ],
+            "max": [
+              33,
+              23,
+              8
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.81",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              32,
+              22,
+              7
+            ],
+            "max": [
+              36,
+              23,
+              8
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.80",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              32,
+              22,
+              8
+            ],
+            "max": [
+              33,
+              23,
+              9
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.79",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              32,
+              22,
+              8
+            ],
+            "max": [
+              36,
+              23,
+              9
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.78",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              31,
+              22,
+              9
+            ],
+            "max": [
+              32,
+              23,
+              10
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.77",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              31,
+              22,
+              9
+            ],
+            "max": [
+              35,
+              23,
+              10
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.76",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              31,
+              22,
+              10
+            ],
+            "max": [
+              32,
+              23,
+              11
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.75",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              31,
+              22,
+              10
+            ],
+            "max": [
+              35,
+              23,
+              11
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.74",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              31,
+              22,
+              11
+            ],
+            "max": [
+              32,
+              23,
+              12
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.73",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              31,
+              22,
+              11
+            ],
+            "max": [
+              35,
+              23,
+              12
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.72",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              30,
+              22,
+              12
+            ],
+            "max": [
+              31,
+              23,
+              13
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.71",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              30,
+              22,
+              12
+            ],
+            "max": [
+              34,
+              23,
+              13
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.70",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              30,
+              22,
+              13
+            ],
+            "max": [
+              31,
+              23,
+              14
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.69",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              30,
+              22,
+              13
+            ],
+            "max": [
+              34,
+              23,
+              14
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.68",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              30,
+              22,
+              14
+            ],
+            "max": [
+              31,
+              23,
+              15
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.67",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              30,
+              22,
+              14
+            ],
+            "max": [
+              34,
+              23,
+              15
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.66",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              29,
+              22,
+              15
+            ],
+            "max": [
+              30,
+              23,
+              16
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "steel.60",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              20,
+              7
+            ],
+            "max": [
+              5,
+              21,
+              8
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.59",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              20,
+              7
+            ],
+            "max": [
+              5,
+              21,
+              11
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.58",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              5,
+              20,
+              8
+            ],
+            "max": [
+              6,
+              21,
+              9
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.57",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              5,
+              20,
+              8
+            ],
+            "max": [
+              6,
+              21,
+              12
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "apricot.56",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              20,
+              8
+            ],
+            "max": [
+              7,
+              21,
+              12
+            ]
+          },
+          "color": "apricot"
+        },
+        {
+          "id": "apricot.53",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              7,
+              20,
+              8
+            ],
+            "max": [
+              8,
+              21,
+              12
+            ]
+          },
+          "color": "apricot"
+        },
+        {
+          "id": "ink.51",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              7,
+              20,
+              8
+            ],
+            "max": [
+              8,
+              22,
+              12
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.50",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              8,
+              21,
+              9
+            ],
+            "max": [
+              9,
+              22,
+              10
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.49",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              8,
+              21,
+              9
+            ],
+            "max": [
+              9,
+              22,
+              13
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.48",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              9,
+              21,
+              9
+            ],
+            "max": [
+              10,
+              22,
+              10
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.47",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              9,
+              21,
+              9
+            ],
+            "max": [
+              10,
+              22,
+              13
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.46",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              10,
+              21,
+              9
+            ],
+            "max": [
+              11,
+              22,
+              10
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.45",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              10,
+              21,
+              9
+            ],
+            "max": [
+              11,
+              22,
+              13
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.44",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              11,
+              21,
+              10
+            ],
+            "max": [
+              12,
+              22,
+              11
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.43",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              11,
+              21,
+              10
+            ],
+            "max": [
+              12,
+              23,
+              14
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.42",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              12,
+              22,
+              10
+            ],
+            "max": [
+              13,
+              23,
+              11
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.41",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              12,
+              22,
+              10
+            ],
+            "max": [
+              13,
+              23,
+              14
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.40",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              13,
+              22,
+              10
+            ],
+            "max": [
+              14,
+              23,
+              11
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.39",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              13,
+              22,
+              10
+            ],
+            "max": [
+              14,
+              23,
+              14
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.38",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              14,
+              22,
+              11
+            ],
+            "max": [
+              15,
+              23,
+              12
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.37",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              14,
+              22,
+              11
+            ],
+            "max": [
+              15,
+              23,
+              15
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.36",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              15,
+              22,
+              11
+            ],
+            "max": [
+              16,
+              23,
+              12
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.35",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              15,
+              22,
+              11
+            ],
+            "max": [
+              16,
+              23,
+              15
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.34",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              16,
+              22,
+              11
+            ],
+            "max": [
+              17,
+              23,
+              12
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.33",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              16,
+              22,
+              11
+            ],
+            "max": [
+              17,
+              23,
+              15
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.32",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              17,
+              22,
+              12
+            ],
+            "max": [
+              18,
+              23,
+              13
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.31",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              17,
+              22,
+              12
+            ],
+            "max": [
+              18,
+              23,
+              16
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.30",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              18,
+              22,
+              12
+            ],
+            "max": [
+              19,
+              23,
+              13
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.29",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              18,
+              22,
+              12
+            ],
+            "max": [
+              19,
+              23,
+              16
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.28",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              19,
+              22,
+              12
+            ],
+            "max": [
+              20,
+              23,
+              13
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.27",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              19,
+              22,
+              12
+            ],
+            "max": [
+              20,
+              23,
+              16
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.26",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              20,
+              22,
+              13
+            ],
+            "max": [
+              21,
+              23,
+              14
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.25",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              20,
+              22,
+              13
+            ],
+            "max": [
+              21,
+              23,
+              17
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.24",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              21,
+              22,
+              13
+            ],
+            "max": [
+              22,
+              23,
+              14
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.23",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              21,
+              22,
+              13
+            ],
+            "max": [
+              22,
+              23,
+              17
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.22",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              22,
+              22,
+              13
+            ],
+            "max": [
+              23,
+              23,
+              14
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.21",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              22,
+              22,
+              13
+            ],
+            "max": [
+              23,
+              23,
+              17
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.20",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              23,
+              22,
+              14
+            ],
+            "max": [
+              24,
+              23,
+              15
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.19",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              23,
+              22,
+              14
+            ],
+            "max": [
+              24,
+              23,
+              18
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.18",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              24,
+              22,
+              14
+            ],
+            "max": [
+              25,
+              23,
+              15
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.17",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              24,
+              22,
+              14
+            ],
+            "max": [
+              25,
+              23,
+              18
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.16",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              25,
+              22,
+              14
+            ],
+            "max": [
+              26,
+              23,
+              15
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.15",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              25,
+              22,
+              14
+            ],
+            "max": [
+              26,
+              23,
+              18
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.14",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              22,
+              15
+            ],
+            "max": [
+              27,
+              23,
+              16
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.13",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              22,
+              15
+            ],
+            "max": [
+              27,
+              23,
+              19
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.12",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              22,
+              15
+            ],
+            "max": [
+              28,
+              23,
+              16
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.11",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              22,
+              15
+            ],
+            "max": [
+              28,
+              23,
+              19
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.10",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              22,
+              15
+            ],
+            "max": [
+              29,
+              23,
+              16
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.9",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              22,
+              15
+            ],
+            "max": [
+              29,
+              23,
+              19
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "chrome.2",
+          "action": "add",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              28,
+              21,
+              15
+            ],
+            "max": [
+              35,
+              23,
+              22
+            ]
+          },
+          "color": "chrome"
+        },
+        {
+          "id": "gunmetal.1",
+          "action": "add",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              27,
+              18,
+              14
+            ],
+            "max": [
+              36,
+              22,
+              23
+            ]
+          },
+          "color": "gunmetal"
+        }
+      ]
+    },
+    "turbines": {
+      "ops": [
+        {
+          "id": "oxide.28",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              49,
+              15,
+              22
+            ],
+            "max": [
+              51,
+              16,
+              24
+            ]
+          },
+          "color": "oxide"
+        },
+        {
+          "id": "ash.27",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              48,
+              15,
+              22
+            ],
+            "max": [
+              55,
+              16,
+              25
+            ]
+          },
+          "color": "ash"
+        },
+        {
+          "id": "soot.26",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              47,
+              15,
+              19
+            ],
+            "max": [
+              53,
+              16,
+              26
+            ]
+          },
+          "color": "soot"
+        },
+        {
+          "id": "drift.25",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              40,
+              20,
+              21
+            ],
+            "max": [
+              45,
+              21,
+              25
+            ]
+          },
+          "color": "drift"
+        },
+        {
+          "id": "snow.24",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              36,
+              20,
+              22
+            ],
+            "max": [
+              43,
+              21,
+              26
+            ]
+          },
+          "color": "snow"
+        },
+        {
+          "id": "drift.23",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              34,
+              20,
+              10
+            ],
+            "max": [
+              38,
+              21,
+              12
+            ]
+          },
+          "color": "drift"
+        },
+        {
+          "id": "snow.22",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              31,
+              20,
+              8
+            ],
+            "max": [
+              38,
+              21,
+              11
+            ]
+          },
+          "color": "snow"
+        },
+        {
+          "id": "ice.21",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              30,
+              20,
+              8
+            ],
+            "max": [
+              39,
+              21,
+              12
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "ice.20",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              19,
+              18,
+              17
+            ],
+            "max": [
+              23,
+              19,
+              22
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "drift.19",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              21,
+              18,
+              16
+            ],
+            "max": [
+              24,
+              19,
+              18
+            ]
+          },
+          "color": "drift"
+        },
+        {
+          "id": "snow.18",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              19,
+              18,
+              9
+            ],
+            "max": [
+              23,
+              19,
+              17
+            ]
+          },
+          "color": "snow"
+        },
+        {
+          "id": "ice.17",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              18,
+              18,
+              9
+            ],
+            "max": [
+              24,
+              19,
+              18
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "ink.16",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              24,
+              18,
+              21
+            ],
+            "max": [
+              27,
+              20,
+              27
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "gunmetal.15",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              36,
+              19,
+              21
+            ],
+            "max": [
+              37,
+              20,
+              27
+            ]
+          },
+          "color": "gunmetal",
+          "repeat": {
+            "count": [
+              3,
+              1,
+              1
+            ],
+            "stride": [
+              2,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "black.14",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              49,
+              19,
+              22
+            ],
+            "max": [
+              52,
+              20,
+              26
+            ]
+          },
+          "color": "black"
+        },
+        {
+          "id": "soot.13",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              45,
+              18,
+              21
+            ],
+            "max": [
+              52,
+              20,
+              27
+            ]
+          },
+          "color": "soot"
+        },
+        {
+          "id": "iron.12",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              42,
+              17,
+              20
+            ],
+            "max": [
+              49,
+              20,
+              28
+            ]
+          },
+          "color": "iron"
+        },
+        {
+          "id": "lichen.11",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              19,
+              22
+            ],
+            "max": [
+              42,
+              20,
+              26
+            ]
+          },
+          "color": "lichen"
+        },
+        {
+          "id": "moss.10",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              18,
+              21
+            ],
+            "max": [
+              47,
+              20,
+              27
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "spruce.9",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              24,
+              17,
+              20
+            ],
+            "max": [
+              49,
+              19,
+              28
+            ]
+          },
+          "color": "spruce"
+        },
+        {
+          "id": "ink.8",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              24,
+              18,
+              9
+            ],
+            "max": [
+              27,
+              20,
+              15
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "gunmetal.7",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              36,
+              19,
+              9
+            ],
+            "max": [
+              37,
+              20,
+              15
+            ]
+          },
+          "color": "gunmetal",
+          "repeat": {
+            "count": [
+              3,
+              1,
+              1
+            ],
+            "stride": [
+              2,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "black.6",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              49,
+              19,
+              10
+            ],
+            "max": [
+              52,
+              20,
+              14
+            ]
+          },
+          "color": "black"
+        },
+        {
+          "id": "soot.5",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              45,
+              18,
+              9
+            ],
+            "max": [
+              52,
+              20,
+              15
+            ]
+          },
+          "color": "soot"
+        },
+        {
+          "id": "iron.4",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              42,
+              17,
+              8
+            ],
+            "max": [
+              49,
+              20,
+              16
+            ]
+          },
+          "color": "iron"
+        },
+        {
+          "id": "lichen.3",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              19,
+              10
+            ],
+            "max": [
+              42,
+              20,
+              14
+            ]
+          },
+          "color": "lichen"
+        },
+        {
+          "id": "moss.2",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              18,
+              9
+            ],
+            "max": [
+              47,
+              20,
+              15
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "spruce.1",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              24,
+              17,
+              8
+            ],
+            "max": [
+              49,
+              19,
+              16
+            ]
+          },
+          "color": "spruce"
+        }
+      ]
+    },
+    "tail": {
+      "ops": [
+        {
+          "id": "drift.64",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              79,
+              8,
+              20
+            ],
+            "max": [
+              81,
+              9,
+              22
+            ]
+          },
+          "color": "drift"
+        },
+        {
+          "id": "snow.63",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              78,
+              8,
+              17
+            ],
+            "max": [
+              81,
+              9,
+              21
+            ]
+          },
+          "color": "snow"
+        },
+        {
+          "id": "ice.62",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              77,
+              8,
+              17
+            ],
+            "max": [
+              82,
+              9,
+              22
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "drift.61",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              57,
+              14,
+              15
+            ],
+            "max": [
+              59,
+              15,
+              17
+            ]
+          },
+          "color": "drift"
+        },
+        {
+          "id": "snow.60",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              56,
+              14,
+              12
+            ],
+            "max": [
+              59,
+              15,
+              16
+            ]
+          },
+          "color": "snow"
+        },
+        {
+          "id": "ice.59",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              55,
+              14,
+              12
+            ],
+            "max": [
+              60,
+              15,
+              17
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "drift.58",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              53,
+              15,
+              17
+            ],
+            "max": [
+              56,
+              16,
+              19
+            ]
+          },
+          "color": "drift"
+        },
+        {
+          "id": "snow.57",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              51,
+              15,
+              10
+            ],
+            "max": [
+              55,
+              16,
+              18
+            ]
+          },
+          "color": "snow"
+        },
+        {
+          "id": "ice.56",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              50,
+              15,
+              10
+            ],
+            "max": [
+              56,
+              16,
+              19
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "copper.55",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              89,
+              8,
+              23
+            ],
+            "max": [
+              92,
+              11,
+              26
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "steel.54",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              90,
+              3,
+              24
+            ],
+            "max": [
+              92,
+              4,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.53",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              91,
+              16,
+              24
+            ],
+            "max": [
+              93,
+              17,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.52",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              90,
+              4,
+              24
+            ],
+            "max": [
+              92,
+              5,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.51",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              91,
+              15,
+              24
+            ],
+            "max": [
+              93,
+              16,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.50",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              89,
+              5,
+              24
+            ],
+            "max": [
+              91,
+              6,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.49",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              90,
+              14,
+              24
+            ],
+            "max": [
+              92,
+              15,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.48",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              89,
+              6,
+              24
+            ],
+            "max": [
+              91,
+              7,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.47",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              90,
+              13,
+              24
+            ],
+            "max": [
+              92,
+              14,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.46",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              88,
+              7,
+              24
+            ],
+            "max": [
+              90,
+              8,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.45",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              89,
+              12,
+              24
+            ],
+            "max": [
+              91,
+              13,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.44",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              88,
+              8,
+              24
+            ],
+            "max": [
+              90,
+              9,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.43",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              89,
+              11,
+              24
+            ],
+            "max": [
+              91,
+              12,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.42",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              87,
+              9,
+              24
+            ],
+            "max": [
+              89,
+              10,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.41",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              88,
+              10,
+              24
+            ],
+            "max": [
+              90,
+              11,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.40",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              87,
+              10,
+              24
+            ],
+            "max": [
+              89,
+              11,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "steel.38",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              86,
+              11,
+              24
+            ],
+            "max": [
+              88,
+              12,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.37",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              87,
+              8,
+              24
+            ],
+            "max": [
+              89,
+              9,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.36",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              86,
+              12,
+              24
+            ],
+            "max": [
+              88,
+              13,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.35",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              87,
+              7,
+              24
+            ],
+            "max": [
+              89,
+              8,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.34",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              85,
+              13,
+              24
+            ],
+            "max": [
+              87,
+              14,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.33",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              86,
+              6,
+              24
+            ],
+            "max": [
+              88,
+              7,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.32",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              85,
+              14,
+              24
+            ],
+            "max": [
+              87,
+              15,
+              25
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.31",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              86,
+              5,
+              24
+            ],
+            "max": [
+              88,
+              6,
+              25
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "moss.30",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              87,
+              6,
+              22
+            ],
+            "max": [
+              91,
+              8,
+              24
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "ash.29",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              89,
+              9,
+              23
+            ],
+            "max": [
+              93,
+              11,
+              24
+            ]
+          },
+          "color": "ash"
+        },
+        {
+          "id": "ash.28",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              89,
+              8,
+              16
+            ],
+            "max": [
+              94,
+              13,
+              23
+            ]
+          },
+          "color": "ash"
+        },
+        {
+          "id": "copper.27",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              91,
+              13,
+              18
+            ],
+            "max": [
+              96,
+              15,
+              22
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "olive.26",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              91,
+              11,
+              18
+            ],
+            "max": [
+              96,
+              15,
+              22
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "olive.24",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              87,
+              7,
+              18
+            ],
+            "max": [
+              92,
+              11,
+              22
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "olive.23",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              85,
+              5,
+              18
+            ],
+            "max": [
+              90,
+              9,
+              22
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "apricot.22",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              82,
+              5,
+              28
+            ],
+            "max": [
+              87,
+              7,
+              31
+            ]
+          },
+          "color": "apricot"
+        },
+        {
+          "id": "apricot.21",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              82,
+              5,
+              5
+            ],
+            "max": [
+              87,
+              7,
+              8
+            ]
+          },
+          "color": "apricot"
+        },
+        {
+          "id": "olive.20",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              83,
+              6,
+              5
+            ],
+            "max": [
+              87,
+              7,
+              32
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "moss.19",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              82,
+              4,
+              5
+            ],
+            "max": [
+              87,
+              6,
+              32
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "oxide.18",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              70,
+              6,
+              21
+            ],
+            "max": [
+              77,
+              8,
+              23
+            ]
+          },
+          "color": "oxide"
+        },
+        {
+          "id": "iron.17",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              69,
+              7,
+              13
+            ],
+            "max": [
+              75,
+              9,
+              15
+            ]
+          },
+          "color": "iron"
+        },
+        {
+          "id": "cream.16",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              63,
+              7,
+              13
+            ],
+            "max": [
+              65,
+              13,
+              23
+            ]
+          },
+          "color": "cream"
+        },
+        {
+          "id": "copper.15",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              60,
+              5,
+              11
+            ],
+            "max": [
+              62,
+              14,
+              25
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "olive.14",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              82,
+              5,
+              18
+            ],
+            "max": [
+              93,
+              7,
+              23
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "moss.13",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              82,
+              0,
+              17
+            ],
+            "max": [
+              93,
+              7,
+              24
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "olive.12",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              76,
+              6,
+              17
+            ],
+            "max": [
+              82,
+              8,
+              22
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "moss.11",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              76,
+              1,
+              16
+            ],
+            "max": [
+              82,
+              8,
+              23
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "ash.10",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              72,
+              7,
+              16
+            ],
+            "max": [
+              76,
+              9,
+              21
+            ]
+          },
+          "color": "ash"
+        },
+        {
+          "id": "soot.9",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              72,
+              3,
+              15
+            ],
+            "max": [
+              76,
+              9,
+              22
+            ]
+          },
+          "color": "soot"
+        },
+        {
+          "id": "ash.8",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              68,
+              10,
+              15
+            ],
+            "max": [
+              72,
+              12,
+              21
+            ]
+          },
+          "color": "ash"
+        },
+        {
+          "id": "soot.7",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              68,
+              5,
+              14
+            ],
+            "max": [
+              72,
+              12,
+              22
+            ]
+          },
+          "color": "soot"
+        },
+        {
+          "id": "olive.6",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              62,
+              11,
+              14
+            ],
+            "max": [
+              68,
+              13,
+              22
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "moss.5",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              62,
+              6,
+              13
+            ],
+            "max": [
+              68,
+              13,
+              23
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "olive.4",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              55,
+              12,
+              12
+            ],
+            "max": [
+              62,
+              14,
+              24
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "moss.3",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              55,
+              5,
+              11
+            ],
+            "max": [
+              62,
+              14,
+              25
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "olive.2",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              47,
+              13,
+              9
+            ],
+            "max": [
+              56,
+              15,
+              27
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "moss.1",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              47,
+              3,
+              8
+            ],
+            "max": [
+              56,
+              15,
+              28
+            ]
+          },
+          "color": "moss"
+        }
+      ]
+    },
+    "sponsons": {
+      "ops": [
+        {
+          "id": "ice.26",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              32,
+              10,
+              29
+            ],
+            "max": [
+              42,
+              12,
+              32
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "drift.25",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              33,
+              10,
+              33
+            ],
+            "max": [
+              38,
+              11,
+              35
+            ]
+          },
+          "color": "drift"
+        },
+        {
+          "id": "snow.24",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              29,
+              10,
+              30
+            ],
+            "max": [
+              38,
+              11,
+              34
+            ]
+          },
+          "color": "snow"
+        },
+        {
+          "id": "ice.23",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              10,
+              30
+            ],
+            "max": [
+              39,
+              11,
+              35
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "ash.22",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              40,
+              6,
+              28
+            ],
+            "max": [
+              43,
+              10,
+              36
+            ]
+          },
+          "color": "ash"
+        },
+        {
+          "id": "spruce.21",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              6,
+              28
+            ],
+            "max": [
+              28,
+              10,
+              36
+            ]
+          },
+          "color": "spruce"
+        },
+        {
+          "id": "cream.20",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              22,
+              8,
+              29
+            ],
+            "max": [
+              23,
+              10,
+              35
+            ]
+          },
+          "color": "cream"
+        },
+        {
+          "id": "copper.19",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              18,
+              4,
+              28
+            ],
+            "max": [
+              21,
+              10,
+              36
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "lichen.18",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              16,
+              9,
+              29
+            ],
+            "max": [
+              42,
+              10,
+              30
+            ]
+          },
+          "color": "lichen"
+        },
+        {
+          "id": "ice.17",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              16,
+              10,
+              29
+            ],
+            "max": [
+              23,
+              11,
+              32
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "olive.16",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              15,
+              8,
+              29
+            ],
+            "max": [
+              45,
+              10,
+              35
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "moss.15",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              14,
+              4,
+              28
+            ],
+            "max": [
+              47,
+              8,
+              36
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "spruce.14",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              12,
+              1,
+              29
+            ],
+            "max": [
+              49,
+              7,
+              35
+            ]
+          },
+          "color": "spruce"
+        },
+        {
+          "id": "ice.13",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              32,
+              10,
+              1
+            ],
+            "max": [
+              42,
+              12,
+              4
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "drift.12",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              33,
+              10,
+              5
+            ],
+            "max": [
+              38,
+              11,
+              7
+            ]
+          },
+          "color": "drift"
+        },
+        {
+          "id": "snow.11",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              29,
+              10,
+              2
+            ],
+            "max": [
+              38,
+              11,
+              6
+            ]
+          },
+          "color": "snow"
+        },
+        {
+          "id": "ice.10",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              10,
+              2
+            ],
+            "max": [
+              39,
+              11,
+              7
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "ash.9",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              40,
+              6,
+              0
+            ],
+            "max": [
+              43,
+              10,
+              8
+            ]
+          },
+          "color": "ash"
+        },
+        {
+          "id": "spruce.8",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              6,
+              0
+            ],
+            "max": [
+              28,
+              10,
+              8
+            ]
+          },
+          "color": "spruce"
+        },
+        {
+          "id": "cream.7",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              22,
+              8,
+              1
+            ],
+            "max": [
+              23,
+              10,
+              7
+            ]
+          },
+          "color": "cream"
+        },
+        {
+          "id": "copper.6",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              18,
+              4,
+              0
+            ],
+            "max": [
+              21,
+              10,
+              8
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "lichen.5",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              16,
+              9,
+              1
+            ],
+            "max": [
+              42,
+              10,
+              2
+            ]
+          },
+          "color": "lichen"
+        },
+        {
+          "id": "ice.4",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              16,
+              10,
+              1
+            ],
+            "max": [
+              23,
+              11,
+              4
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "olive.3",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              15,
+              8,
+              1
+            ],
+            "max": [
+              45,
+              10,
+              7
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "moss.2",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              14,
+              4,
+              0
+            ],
+            "max": [
+              47,
+              8,
+              8
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "spruce.1",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              12,
+              1,
+              1
+            ],
+            "max": [
+              49,
+              7,
+              7
+            ]
+          },
+          "color": "spruce"
+        }
+      ]
+    },
+    "fuselage": {
+      "ops": [
+        {
+          "id": "ink.48",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              6,
+              16
+            ],
+            "max": [
+              1,
+              9,
+              20
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "ice.47",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              11,
+              16,
+              10
+            ],
+            "max": [
+              13,
+              17,
+              12
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "glint.46",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              10,
+              16,
+              19
+            ],
+            "max": [
+              11,
+              17,
+              25
+            ]
+          },
+          "color": "glint"
+        },
+        {
+          "id": "haze.45",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              10,
+              16,
+              10
+            ],
+            "max": [
+              11,
+              17,
+              15
+            ]
+          },
+          "color": "haze"
+        },
+        {
+          "id": "glint.44",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              12,
+              16,
+              20
+            ],
+            "max": [
+              15,
+              17,
+              25
+            ]
+          },
+          "color": "glint"
+        },
+        {
+          "id": "haze.43",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              7,
+              14,
+              11
+            ],
+            "max": [
+              9,
+              15,
+              15
+            ]
+          },
+          "color": "haze"
+        },
+        {
+          "id": "gunmetal.42",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              14,
+              9,
+              8
+            ],
+            "max": [
+              15,
+              17,
+              28
+            ]
+          },
+          "color": "gunmetal"
+        },
+        {
+          "id": "moss.41",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              14,
+              17,
+              17
+            ],
+            "max": [
+              18,
+              18,
+              19
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "glint.40",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              14,
+              17,
+              10
+            ],
+            "max": [
+              15,
+              18,
+              26
+            ]
+          },
+          "color": "glint"
+        },
+        {
+          "id": "glass.39",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              14,
+              17,
+              9
+            ],
+            "max": [
+              18,
+              18,
+              27
+            ]
+          },
+          "color": "glass"
+        },
+        {
+          "id": "ink.38",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              14,
+              8,
+              8
+            ],
+            "max": [
+              18,
+              18,
+              28
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "gunmetal.37",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              10,
+              9,
+              7
+            ],
+            "max": [
+              11,
+              16,
+              29
+            ]
+          },
+          "color": "gunmetal"
+        },
+        {
+          "id": "moss.36",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              10,
+              16,
+              17
+            ],
+            "max": [
+              16,
+              17,
+              19
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "glint.35",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              10,
+              16,
+              9
+            ],
+            "max": [
+              11,
+              17,
+              27
+            ]
+          },
+          "color": "glint"
+        },
+        {
+          "id": "glass.34",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              10,
+              16,
+              8
+            ],
+            "max": [
+              16,
+              17,
+              28
+            ]
+          },
+          "color": "glass"
+        },
+        {
+          "id": "ink.33",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              10,
+              8,
+              7
+            ],
+            "max": [
+              16,
+              17,
+              29
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "gunmetal.32",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              9,
+              8
+            ],
+            "max": [
+              7,
+              14,
+              28
+            ]
+          },
+          "color": "gunmetal"
+        },
+        {
+          "id": "moss.31",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              14,
+              17
+            ],
+            "max": [
+              11,
+              15,
+              19
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "glint.30",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              14,
+              10
+            ],
+            "max": [
+              7,
+              15,
+              26
+            ]
+          },
+          "color": "glint"
+        },
+        {
+          "id": "glass.29",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              14,
+              9
+            ],
+            "max": [
+              11,
+              15,
+              27
+            ]
+          },
+          "color": "glass"
+        },
+        {
+          "id": "ink.28",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              8,
+              8
+            ],
+            "max": [
+              11,
+              15,
+              28
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "gunmetal.27",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              3,
+              9,
+              10
+            ],
+            "max": [
+              4,
+              12,
+              26
+            ]
+          },
+          "color": "gunmetal"
+        },
+        {
+          "id": "moss.26",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              3,
+              12,
+              17
+            ],
+            "max": [
+              7,
+              13,
+              19
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "glint.25",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              3,
+              12,
+              12
+            ],
+            "max": [
+              4,
+              13,
+              24
+            ]
+          },
+          "color": "glint"
+        },
+        {
+          "id": "glass.24",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              3,
+              12,
+              11
+            ],
+            "max": [
+              7,
+              13,
+              25
+            ]
+          },
+          "color": "glass"
+        },
+        {
+          "id": "ink.23",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              3,
+              8,
+              10
+            ],
+            "max": [
+              7,
+              13,
+              26
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "copper.22",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              44,
+              8,
+              29
+            ],
+            "max": [
+              50,
+              10,
+              30
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "ink.20",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              33,
+              4,
+              29
+            ],
+            "max": [
+              43,
+              15,
+              30
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "glint.19",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              19,
+              13,
+              29
+            ],
+            "max": [
+              27,
+              14,
+              30
+            ]
+          },
+          "color": "glint"
+        },
+        {
+          "id": "glass.18",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              19,
+              9,
+              29
+            ],
+            "max": [
+              30,
+              14,
+              30
+            ]
+          },
+          "color": "glass"
+        },
+        {
+          "id": "moss.17",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              19,
+              5,
+              29
+            ],
+            "max": [
+              31,
+              14,
+              30
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "spruce.16",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              18,
+              4,
+              29
+            ],
+            "max": [
+              32,
+              15,
+              30
+            ]
+          },
+          "color": "spruce"
+        },
+        {
+          "id": "copper.15",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              44,
+              8,
+              6
+            ],
+            "max": [
+              50,
+              10,
+              7
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "ink.13",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              33,
+              4,
+              6
+            ],
+            "max": [
+              43,
+              15,
+              7
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "glint.12",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              19,
+              13,
+              6
+            ],
+            "max": [
+              27,
+              14,
+              7
+            ]
+          },
+          "color": "glint"
+        },
+        {
+          "id": "glass.11",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              19,
+              9,
+              6
+            ],
+            "max": [
+              30,
+              14,
+              7
+            ]
+          },
+          "color": "glass"
+        },
+        {
+          "id": "moss.10",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              19,
+              5,
+              6
+            ],
+            "max": [
+              31,
+              14,
+              7
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "spruce.9",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              18,
+              4,
+              6
+            ],
+            "max": [
+              32,
+              15,
+              7
+            ]
+          },
+          "color": "spruce"
+        },
+        {
+          "id": "moss.7",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              5,
+              13
+            ],
+            "max": [
+              4,
+              10,
+              23
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "olive.6",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              4,
+              10
+            ],
+            "max": [
+              15,
+              12,
+              26
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "olive.5",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              15,
+              15,
+              8
+            ],
+            "max": [
+              47,
+              18,
+              28
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "moss.4",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              11,
+              13,
+              7
+            ],
+            "max": [
+              50,
+              17,
+              29
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "olive.3",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              8,
+              6,
+              6
+            ],
+            "max": [
+              53,
+              15,
+              30
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "moss.2",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              3,
+              7
+            ],
+            "max": [
+              55,
+              14,
+              29
+            ]
+          },
+          "color": "moss"
+        },
+        {
+          "id": "spruce.1",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              9,
+              0,
+              9
+            ],
+            "max": [
+              53,
+              7,
+              27
+            ]
+          },
+          "color": "spruce"
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 8200
+  }
+}

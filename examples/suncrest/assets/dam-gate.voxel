@@ -1,0 +1,178 @@
+{
+  "version": 1,
+  "size": [
+    36,
+    20,
+    16
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    18,
+    0,
+    8
+  ],
+  "palette": {
+    "concrete": "#6D6A64",
+    "slate": "#4B5259",
+    "iron": "#2C4055",
+    "teal": "#008993",
+    "amber": "#FFAD20"
+  },
+  "order": [
+    "gate"
+  ],
+  "parts": {
+    "gate": {
+      "ops": [
+        {
+          "id": "plinth",
+          "action": "add",
+          "color": "slate",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              36,
+              5,
+              16
+            ]
+          }
+        },
+        {
+          "id": "buttress-l",
+          "action": "add",
+          "color": "concrete",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              5,
+              2
+            ],
+            "max": [
+              7,
+              18,
+              14
+            ]
+          }
+        },
+        {
+          "id": "buttress-r",
+          "action": "add",
+          "color": "concrete",
+          "shape": {
+            "kind": "box",
+            "min": [
+              29,
+              5,
+              2
+            ],
+            "max": [
+              36,
+              18,
+              14
+            ]
+          }
+        },
+        {
+          "id": "leaf",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              7,
+              4,
+              5
+            ],
+            "max": [
+              29,
+              15,
+              11
+            ]
+          }
+        },
+        {
+          "id": "seal",
+          "action": "add",
+          "color": "teal",
+          "shape": {
+            "kind": "box",
+            "min": [
+              9,
+              6,
+              4
+            ],
+            "max": [
+              27,
+              12,
+              12
+            ]
+          }
+        },
+        {
+          "id": "beam",
+          "action": "add",
+          "color": "slate",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              16,
+              4
+            ],
+            "max": [
+              32,
+              20,
+              12
+            ]
+          }
+        },
+        {
+          "id": "beacon-l",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              18,
+              6
+            ],
+            "max": [
+              5,
+              20,
+              10
+            ]
+          }
+        },
+        {
+          "id": "beacon-r",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              31,
+              18,
+              6
+            ],
+            "max": [
+              34,
+              20,
+              10
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 1400
+  }
+}

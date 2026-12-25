@@ -1,0 +1,1666 @@
+{
+  "version": 1,
+  "size": [
+    46,
+    21,
+    26
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    23,
+    0,
+    13
+  ],
+  "palette": {
+    "aluminum": "#8199AE",
+    "apricot": "#E3A269",
+    "copper": "#C77A46",
+    "cream": "#F4D8B0",
+    "drift": "#9BA3AA",
+    "enamel": "#557B93",
+    "gunmetal": "#354B62",
+    "haze": "#96A0A8",
+    "ice": "#8A939B",
+    "ink": "#152638",
+    "iron": "#2C4055",
+    "ironblue": "#436582",
+    "oxide": "#92583D",
+    "snow": "#C6C0B4",
+    "steel": "#657E99"
+  },
+  "order": [
+    "cooling",
+    "cage",
+    "skid"
+  ],
+  "parts": {
+    "cooling": {
+      "ops": [
+        {
+          "id": "ice.33",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              38,
+              18,
+              15
+            ],
+            "max": [
+              42,
+              19,
+              19
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "drift.32",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              40,
+              19,
+              21
+            ],
+            "max": [
+              44,
+              20,
+              23
+            ]
+          },
+          "color": "drift"
+        },
+        {
+          "id": "snow.31",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              37,
+              19,
+              18
+            ],
+            "max": [
+              43,
+              20,
+              22
+            ]
+          },
+          "color": "snow"
+        },
+        {
+          "id": "ice.30",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              36,
+              19,
+              18
+            ],
+            "max": [
+              44,
+              20,
+              23
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "drift.29",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              1,
+              19,
+              5
+            ],
+            "max": [
+              4,
+              20,
+              9
+            ]
+          },
+          "color": "drift"
+        },
+        {
+          "id": "drift.28",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              19,
+              4
+            ],
+            "max": [
+              10,
+              20,
+              6
+            ]
+          },
+          "color": "drift"
+        },
+        {
+          "id": "snow.27",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              3,
+              19,
+              1
+            ],
+            "max": [
+              9,
+              20,
+              5
+            ]
+          },
+          "color": "snow"
+        },
+        {
+          "id": "ice.26",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              19,
+              1
+            ],
+            "max": [
+              10,
+              20,
+              6
+            ]
+          },
+          "color": "ice"
+        },
+        {
+          "id": "ink.25",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              35,
+              20,
+              8
+            ],
+            "max": [
+              38,
+              21,
+              11
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "steel.24",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              34,
+              20,
+              7
+            ],
+            "max": [
+              39,
+              21,
+              12
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.21",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              36,
+              19,
+              17
+            ],
+            "max": [
+              38,
+              20,
+              18
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "ink.20",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              36,
+              19,
+              16
+            ],
+            "max": [
+              38,
+              20,
+              17
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "ink.19",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              33,
+              19,
+              19
+            ],
+            "max": [
+              35,
+              20,
+              20
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "ink.18",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              33,
+              19,
+              18
+            ],
+            "max": [
+              35,
+              20,
+              19
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "ink.17",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              32,
+              19,
+              17
+            ],
+            "max": [
+              34,
+              20,
+              18
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "ink.16",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              32,
+              19,
+              16
+            ],
+            "max": [
+              34,
+              20,
+              17
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "ink.15",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              29,
+              19,
+              19
+            ],
+            "max": [
+              31,
+              20,
+              20
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "ink.14",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              29,
+              19,
+              18
+            ],
+            "max": [
+              31,
+              20,
+              19
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "ink.13",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              19,
+              17
+            ],
+            "max": [
+              30,
+              20,
+              18
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "ink.12",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              19,
+              16
+            ],
+            "max": [
+              30,
+              20,
+              17
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "copper.11",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              19,
+              16
+            ],
+            "max": [
+              39,
+              20,
+              21
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "steel.10",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              19,
+              6
+            ],
+            "max": [
+              38,
+              20,
+              7
+            ]
+          },
+          "color": "steel",
+          "repeat": {
+            "count": [
+              1,
+              1,
+              4
+            ],
+            "stride": [
+              0,
+              0,
+              2
+            ]
+          }
+        },
+        {
+          "id": "iron.9",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              19,
+              5
+            ],
+            "max": [
+              39,
+              20,
+              15
+            ]
+          },
+          "color": "iron"
+        },
+        {
+          "id": "gunmetal.8",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              18,
+              4
+            ],
+            "max": [
+              40,
+              19,
+              22
+            ]
+          },
+          "color": "gunmetal"
+        },
+        {
+          "id": "copper.7",
+          "action": "add",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              13,
+              20,
+              11
+            ],
+            "max": [
+              17,
+              21,
+              15
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "haze.6",
+          "action": "add",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              14,
+              19,
+              12
+            ],
+            "max": [
+              16,
+              20,
+              14
+            ]
+          },
+          "color": "haze"
+        },
+        {
+          "id": "gunmetal.5",
+          "action": "add",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              13,
+              19,
+              11
+            ],
+            "max": [
+              17,
+              20,
+              15
+            ]
+          },
+          "color": "gunmetal"
+        },
+        {
+          "id": "steel.4",
+          "action": "add",
+          "shape": {
+            "kind": "runs",
+            "runs": [
+              [
+                5,
+                19,
+                10,
+                13
+              ],
+              [
+                5,
+                19,
+                17,
+                20
+              ],
+              [
+                6,
+                19,
+                10,
+                13
+              ],
+              [
+                6,
+                19,
+                16,
+                21
+              ],
+              [
+                7,
+                19,
+                10,
+                12
+              ],
+              [
+                7,
+                19,
+                15,
+                20
+              ],
+              [
+                8,
+                19,
+                10,
+                12
+              ],
+              [
+                8,
+                19,
+                15,
+                18
+              ],
+              [
+                9,
+                19,
+                10,
+                13
+              ],
+              [
+                9,
+                19,
+                15,
+                16
+              ],
+              [
+                10,
+                19,
+                11,
+                13
+              ],
+              [
+                10,
+                19,
+                14,
+                16
+              ],
+              [
+                11,
+                19,
+                6,
+                8
+              ],
+              [
+                11,
+                19,
+                12,
+                13
+              ],
+              [
+                11,
+                19,
+                17,
+                23
+              ],
+              [
+                12,
+                19,
+                6,
+                9
+              ],
+              [
+                12,
+                19,
+                13,
+                14
+              ],
+              [
+                12,
+                19,
+                15,
+                16
+              ],
+              [
+                12,
+                19,
+                19,
+                24
+              ],
+              [
+                13,
+                19,
+                6,
+                11
+              ],
+              [
+                13,
+                19,
+                14,
+                15
+              ],
+              [
+                13,
+                19,
+                16,
+                17
+              ],
+              [
+                13,
+                19,
+                21,
+                24
+              ],
+              [
+                14,
+                19,
+                7,
+                13
+              ],
+              [
+                14,
+                19,
+                17,
+                18
+              ],
+              [
+                14,
+                19,
+                22,
+                24
+              ],
+              [
+                15,
+                19,
+                14,
+                16
+              ],
+              [
+                15,
+                19,
+                17,
+                19
+              ],
+              [
+                16,
+                19,
+                14,
+                15
+              ],
+              [
+                16,
+                19,
+                17,
+                20
+              ],
+              [
+                17,
+                19,
+                12,
+                15
+              ],
+              [
+                17,
+                19,
+                18,
+                20
+              ],
+              [
+                18,
+                19,
+                10,
+                15
+              ],
+              [
+                18,
+                19,
+                18,
+                20
+              ],
+              [
+                19,
+                19,
+                9,
+                14
+              ],
+              [
+                19,
+                19,
+                17,
+                20
+              ],
+              [
+                20,
+                19,
+                10,
+                13
+              ],
+              [
+                20,
+                19,
+                17,
+                20
+              ]
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ink.3",
+          "action": "add",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              6,
+              19,
+              4
+            ],
+            "max": [
+              24,
+              20,
+              22
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "aluminum.2",
+          "action": "add",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              5,
+              19,
+              3
+            ],
+            "max": [
+              25,
+              20,
+              23
+            ]
+          },
+          "color": "aluminum"
+        },
+        {
+          "id": "iron.1",
+          "action": "add",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              5,
+              17,
+              3
+            ],
+            "max": [
+              25,
+              19,
+              23
+            ]
+          },
+          "color": "iron"
+        }
+      ]
+    },
+    "cage": {
+      "ops": [
+        {
+          "id": "apricot.26",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              8,
+              18,
+              24
+            ],
+            "max": [
+              12,
+              19,
+              26
+            ]
+          },
+          "color": "apricot",
+          "repeat": {
+            "count": [
+              2,
+              1,
+              1
+            ],
+            "stride": [
+              26,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "oxide.25",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              7,
+              17,
+              24
+            ],
+            "max": [
+              13,
+              19,
+              26
+            ]
+          },
+          "color": "oxide",
+          "repeat": {
+            "count": [
+              2,
+              1,
+              1
+            ],
+            "stride": [
+              26,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "aluminum.24",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              18,
+              24
+            ],
+            "max": [
+              42,
+              19,
+              25
+            ]
+          },
+          "color": "aluminum"
+        },
+        {
+          "id": "iron.23",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              17,
+              24
+            ],
+            "max": [
+              44,
+              19,
+              26
+            ]
+          },
+          "color": "iron"
+        },
+        {
+          "id": "apricot.22",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              8,
+              18,
+              0
+            ],
+            "max": [
+              12,
+              19,
+              2
+            ]
+          },
+          "color": "apricot",
+          "repeat": {
+            "count": [
+              2,
+              1,
+              1
+            ],
+            "stride": [
+              26,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "oxide.21",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              7,
+              17,
+              0
+            ],
+            "max": [
+              13,
+              19,
+              2
+            ]
+          },
+          "color": "oxide",
+          "repeat": {
+            "count": [
+              2,
+              1,
+              1
+            ],
+            "stride": [
+              26,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "aluminum.20",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              18,
+              0
+            ],
+            "max": [
+              42,
+              19,
+              1
+            ]
+          },
+          "color": "aluminum"
+        },
+        {
+          "id": "iron.19",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              17,
+              0
+            ],
+            "max": [
+              44,
+              19,
+              2
+            ]
+          },
+          "color": "iron"
+        },
+        {
+          "id": "iron.18",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              43,
+              6,
+              3
+            ],
+            "max": [
+              45,
+              8,
+              23
+            ]
+          },
+          "color": "iron"
+        },
+        {
+          "id": "aluminum.17",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              43,
+              18,
+              5
+            ],
+            "max": [
+              44,
+              19,
+              21
+            ]
+          },
+          "color": "aluminum"
+        },
+        {
+          "id": "gunmetal.16",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              42,
+              17,
+              1
+            ],
+            "max": [
+              46,
+              19,
+              25
+            ]
+          },
+          "color": "gunmetal"
+        },
+        {
+          "id": "copper.14",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              42,
+              12,
+              22
+            ],
+            "max": [
+              46,
+              18,
+              26
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "iron.13",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              42,
+              2,
+              22
+            ],
+            "max": [
+              46,
+              19,
+              26
+            ]
+          },
+          "color": "iron"
+        },
+        {
+          "id": "copper.11",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              42,
+              12,
+              0
+            ],
+            "max": [
+              46,
+              18,
+              4
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "iron.10",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              42,
+              2,
+              0
+            ],
+            "max": [
+              46,
+              19,
+              4
+            ]
+          },
+          "color": "iron"
+        },
+        {
+          "id": "iron.9",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              1,
+              6,
+              3
+            ],
+            "max": [
+              3,
+              8,
+              23
+            ]
+          },
+          "color": "iron"
+        },
+        {
+          "id": "aluminum.8",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              1,
+              18,
+              5
+            ],
+            "max": [
+              2,
+              19,
+              21
+            ]
+          },
+          "color": "aluminum"
+        },
+        {
+          "id": "gunmetal.7",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              17,
+              1
+            ],
+            "max": [
+              4,
+              19,
+              25
+            ]
+          },
+          "color": "gunmetal"
+        },
+        {
+          "id": "copper.5",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              12,
+              22
+            ],
+            "max": [
+              4,
+              18,
+              26
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "iron.4",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              2,
+              22
+            ],
+            "max": [
+              4,
+              19,
+              26
+            ]
+          },
+          "color": "iron"
+        },
+        {
+          "id": "copper.2",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              12,
+              0
+            ],
+            "max": [
+              4,
+              18,
+              4
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "iron.1",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              2,
+              0
+            ],
+            "max": [
+              4,
+              19,
+              4
+            ]
+          },
+          "color": "iron"
+        }
+      ]
+    },
+    "skid": {
+      "ops": [
+        {
+          "id": "copper.18",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              36,
+              8,
+              23
+            ],
+            "max": [
+              38,
+              13,
+              24
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "cream.17",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              10,
+              23
+            ],
+            "max": [
+              31,
+              13,
+              24
+            ]
+          },
+          "color": "cream",
+          "repeat": {
+            "count": [
+              2,
+              1,
+              1
+            ],
+            "stride": [
+              4,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "gunmetal.16",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              7,
+              23
+            ],
+            "max": [
+              39,
+              14,
+              24
+            ]
+          },
+          "color": "gunmetal"
+        },
+        {
+          "id": "copper.15",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              6,
+              23
+            ],
+            "max": [
+              40,
+              15,
+              24
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "aluminum.14",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              7,
+              7,
+              23
+            ],
+            "max": [
+              22,
+              8,
+              24
+            ]
+          },
+          "color": "aluminum",
+          "repeat": {
+            "count": [
+              1,
+              4,
+              1
+            ],
+            "stride": [
+              0,
+              2,
+              0
+            ]
+          }
+        },
+        {
+          "id": "ink.13",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              6,
+              23
+            ],
+            "max": [
+              23,
+              15,
+              24
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "enamel.12",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              3,
+              4,
+              23
+            ],
+            "max": [
+              43,
+              16,
+              24
+            ]
+          },
+          "color": "enamel"
+        },
+        {
+          "id": "copper.11",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              36,
+              8,
+              2
+            ],
+            "max": [
+              38,
+              13,
+              3
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "cream.10",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              28,
+              10,
+              2
+            ],
+            "max": [
+              31,
+              13,
+              3
+            ]
+          },
+          "color": "cream",
+          "repeat": {
+            "count": [
+              2,
+              1,
+              1
+            ],
+            "stride": [
+              4,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "gunmetal.9",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              7,
+              2
+            ],
+            "max": [
+              39,
+              14,
+              3
+            ]
+          },
+          "color": "gunmetal"
+        },
+        {
+          "id": "copper.8",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              26,
+              6,
+              2
+            ],
+            "max": [
+              40,
+              15,
+              3
+            ]
+          },
+          "color": "copper"
+        },
+        {
+          "id": "aluminum.7",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              7,
+              7,
+              2
+            ],
+            "max": [
+              22,
+              8,
+              3
+            ]
+          },
+          "color": "aluminum",
+          "repeat": {
+            "count": [
+              1,
+              4,
+              1
+            ],
+            "stride": [
+              0,
+              2,
+              0
+            ]
+          }
+        },
+        {
+          "id": "ink.6",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              6,
+              2
+            ],
+            "max": [
+              23,
+              15,
+              3
+            ]
+          },
+          "color": "ink"
+        },
+        {
+          "id": "enamel.5",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              3,
+              4,
+              2
+            ],
+            "max": [
+              43,
+              16,
+              3
+            ]
+          },
+          "color": "enamel"
+        },
+        {
+          "id": "steel.4",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              16,
+              3
+            ],
+            "max": [
+              42,
+              18,
+              23
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "ironblue.3",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              3,
+              4,
+              3
+            ],
+            "max": [
+              43,
+              16,
+              23
+            ]
+          },
+          "color": "ironblue"
+        },
+        {
+          "id": "gunmetal.2",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              2,
+              0
+            ],
+            "max": [
+              46,
+              4,
+              26
+            ]
+          },
+          "color": "gunmetal"
+        },
+        {
+          "id": "ink.1",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              1,
+              0,
+              2
+            ],
+            "max": [
+              45,
+              3,
+              24
+            ]
+          },
+          "color": "ink"
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 8200
+  }
+}

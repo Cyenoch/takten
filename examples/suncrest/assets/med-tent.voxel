@@ -1,0 +1,214 @@
+{
+  "version": 1,
+  "size": [
+    48,
+    28,
+    36
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    24,
+    0,
+    18
+  ],
+  "palette": {
+    "frost": "#DBD3C4",
+    "snow": "#EFECE4",
+    "crimson": "#D9383A",
+    "steel": "#364E68",
+    "ice": "#38D6E8"
+  },
+  "order": [
+    "tent"
+  ],
+  "parts": {
+    "tent": {
+      "ops": [
+        {
+          "id": "skirt-l",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              3,
+              4,
+              36
+            ]
+          }
+        },
+        {
+          "id": "skirt-r",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              45,
+              0,
+              0
+            ],
+            "max": [
+              48,
+              4,
+              36
+            ]
+          }
+        },
+        {
+          "id": "wall-l",
+          "action": "add",
+          "color": "frost",
+          "shape": {
+            "kind": "box",
+            "min": [
+              1,
+              4,
+              0
+            ],
+            "max": [
+              3,
+              19,
+              36
+            ]
+          }
+        },
+        {
+          "id": "wall-r",
+          "action": "add",
+          "color": "frost",
+          "shape": {
+            "kind": "box",
+            "min": [
+              45,
+              4,
+              0
+            ],
+            "max": [
+              47,
+              19,
+              36
+            ]
+          }
+        },
+        {
+          "id": "eave-l",
+          "action": "add",
+          "color": "snow",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              19,
+              0
+            ],
+            "max": [
+              14,
+              23,
+              36
+            ]
+          }
+        },
+        {
+          "id": "eave-r",
+          "action": "add",
+          "color": "snow",
+          "shape": {
+            "kind": "box",
+            "min": [
+              34,
+              19,
+              0
+            ],
+            "max": [
+              46,
+              23,
+              36
+            ]
+          }
+        },
+        {
+          "id": "roof",
+          "action": "add",
+          "color": "snow",
+          "shape": {
+            "kind": "box",
+            "min": [
+              12,
+              23,
+              0
+            ],
+            "max": [
+              36,
+              27,
+              36
+            ]
+          }
+        },
+        {
+          "id": "cross-h",
+          "action": "add",
+          "color": "crimson",
+          "shape": {
+            "kind": "box",
+            "min": [
+              18,
+              27,
+              16
+            ],
+            "max": [
+              30,
+              28,
+              20
+            ]
+          }
+        },
+        {
+          "id": "cross-v",
+          "action": "add",
+          "color": "crimson",
+          "shape": {
+            "kind": "box",
+            "min": [
+              22,
+              27,
+              12
+            ],
+            "max": [
+              26,
+              28,
+              24
+            ]
+          }
+        },
+        {
+          "id": "door-lamp",
+          "action": "add",
+          "color": "ice",
+          "shape": {
+            "kind": "box",
+            "min": [
+              19,
+              21,
+              35
+            ],
+            "max": [
+              29,
+              23,
+              36
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 1500
+  }
+}

@@ -1,0 +1,208 @@
+{
+  "version": 1,
+  "size": [
+    72,
+    16,
+    48
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    36,
+    6,
+    24
+  ],
+  "palette": {
+    "asphalt": "#363D44",
+    "concrete": "#747068",
+    "iron": "#2B3D4F",
+    "amber": "#FFAD20",
+    "timber": "#6E503B"
+  },
+  "order": [
+    "bridge"
+  ],
+  "parts": {
+    "bridge": {
+      "ops": [
+        {
+          "id": "abut-w",
+          "action": "add",
+          "color": "concrete",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              2
+            ],
+            "max": [
+              8,
+              6,
+              46
+            ]
+          }
+        },
+        {
+          "id": "abut-e",
+          "action": "add",
+          "color": "concrete",
+          "shape": {
+            "kind": "box",
+            "min": [
+              64,
+              0,
+              2
+            ],
+            "max": [
+              72,
+              6,
+              46
+            ]
+          }
+        },
+        {
+          "id": "girders",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              3,
+              4
+            ],
+            "max": [
+              72,
+              6,
+              8
+            ]
+          },
+          "repeat": {
+            "count": [
+              1,
+              1,
+              2
+            ],
+            "stride": [
+              0,
+              0,
+              36
+            ]
+          }
+        },
+        {
+          "id": "deck",
+          "action": "add",
+          "color": "asphalt",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              6,
+              2
+            ],
+            "max": [
+              72,
+              8,
+              46
+            ]
+          }
+        },
+        {
+          "id": "curbs",
+          "action": "add",
+          "color": "concrete",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              8,
+              0
+            ],
+            "max": [
+              72,
+              11,
+              3
+            ]
+          },
+          "repeat": {
+            "count": [
+              1,
+              1,
+              2
+            ],
+            "stride": [
+              0,
+              0,
+              45
+            ]
+          }
+        },
+        {
+          "id": "rails",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              11,
+              1
+            ],
+            "max": [
+              70,
+              14,
+              2
+            ]
+          },
+          "repeat": {
+            "count": [
+              1,
+              1,
+              2
+            ],
+            "stride": [
+              0,
+              0,
+              45
+            ]
+          }
+        },
+        {
+          "id": "dashes",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              8,
+              23
+            ],
+            "max": [
+              14,
+              9,
+              25
+            ]
+          },
+          "repeat": {
+            "count": [
+              4,
+              1,
+              1
+            ],
+            "stride": [
+              16,
+              0,
+              0
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 1200
+  }
+}

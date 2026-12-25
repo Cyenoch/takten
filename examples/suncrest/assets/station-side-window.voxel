@@ -1,0 +1,281 @@
+{
+  "version": 1,
+  "palette": {
+    "edge": "#98B1C3",
+    "frost": "#C8C2B6",
+    "rubber": "#182740",
+    "slate": "#607B98",
+    "steel": "#364E68",
+    "teal": "#008993"
+  },
+  "size": [
+    56,
+    38,
+    4
+  ],
+  "pivot": [
+    28,
+    0,
+    2
+  ],
+  "order": [
+    "frame"
+  ],
+  "cellSize": 0.08,
+  "parts": {
+    "frame": {
+      "ops": [
+        {
+          "id": "sill",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              11,
+              11,
+              0
+            ],
+            "max": [
+              45,
+              12,
+              4
+            ]
+          },
+          "color": "frost"
+        },
+        {
+          "id": "jambL",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              11,
+              12,
+              3
+            ],
+            "max": [
+              12,
+              29,
+              4
+            ]
+          },
+          "color": "frost"
+        },
+        {
+          "id": "jambR",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              44,
+              12,
+              3
+            ],
+            "max": [
+              45,
+              29,
+              4
+            ]
+          },
+          "color": "frost"
+        },
+        {
+          "id": "reveal",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              10,
+              10,
+              0
+            ],
+            "max": [
+              46,
+              31,
+              4
+            ]
+          },
+          "color": "rubber"
+        },
+        {
+          "id": "studsL",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              22,
+              3
+            ],
+            "max": [
+              2,
+              24,
+              4
+            ]
+          },
+          "color": "frost"
+        },
+        {
+          "id": "studsR",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              54,
+              22,
+              3
+            ],
+            "max": [
+              56,
+              24,
+              4
+            ]
+          },
+          "color": "frost"
+        },
+        {
+          "id": "stripe",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              27,
+              0
+            ],
+            "max": [
+              56,
+              32,
+              4
+            ]
+          },
+          "color": "teal"
+        },
+        {
+          "id": "seamL",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              6,
+              0
+            ],
+            "max": [
+              2,
+              33,
+              4
+            ]
+          },
+          "color": "slate"
+        },
+        {
+          "id": "seamR",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              54,
+              6,
+              0
+            ],
+            "max": [
+              56,
+              33,
+              4
+            ]
+          },
+          "color": "slate"
+        },
+        {
+          "id": "lintel",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              33,
+              0
+            ],
+            "max": [
+              56,
+              38,
+              4
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "base",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              56,
+              6,
+              4
+            ]
+          },
+          "color": "steel"
+        },
+        {
+          "id": "panel",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              56,
+              38,
+              4
+            ]
+          },
+          "color": "edge"
+        },
+        {
+          "id": "cutout",
+          "action": "cut",
+          "shape": {
+            "kind": "box",
+            "min": [
+              12,
+              12,
+              0
+            ],
+            "max": [
+              44,
+              29,
+              4
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "clearances": [
+      {
+        "min": [
+          12,
+          12,
+          0
+        ],
+        "max": [
+          44,
+          29,
+          4
+        ]
+      }
+    ]
+  }
+}

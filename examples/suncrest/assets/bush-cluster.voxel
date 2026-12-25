@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "size": [
+    22,
+    14,
+    22
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    11,
+    0,
+    11
+  ],
+  "palette": {
+    "bark": "#593E2D",
+    "deep": "#27532B",
+    "mid": "#397238",
+    "bright": "#528E45",
+    "gorse": "#A69B42"
+  },
+  "order": [
+    "bush"
+  ],
+  "parts": {
+    "bush": {
+      "ops": [
+        {
+          "id": "stems",
+          "action": "add",
+          "color": "bark",
+          "shape": {
+            "kind": "box",
+            "min": [
+              8,
+              0,
+              8
+            ],
+            "max": [
+              14,
+              4,
+              14
+            ]
+          }
+        },
+        {
+          "id": "base",
+          "action": "add",
+          "color": "deep",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              2,
+              3
+            ],
+            "max": [
+              20,
+              8,
+              19
+            ]
+          }
+        },
+        {
+          "id": "crown-a",
+          "action": "add",
+          "color": "mid",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              7,
+              4
+            ],
+            "max": [
+              15,
+              12,
+              15
+            ]
+          }
+        },
+        {
+          "id": "crown-b",
+          "action": "add",
+          "color": "bright",
+          "shape": {
+            "kind": "box",
+            "min": [
+              9,
+              6,
+              8
+            ],
+            "max": [
+              20,
+              11,
+              18
+            ]
+          }
+        },
+        {
+          "id": "tuft",
+          "action": "add",
+          "color": "gorse",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              11,
+              7
+            ],
+            "max": [
+              12,
+              14,
+              13
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 400
+  }
+}

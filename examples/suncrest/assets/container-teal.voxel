@@ -1,0 +1,147 @@
+{
+  "version": 1,
+  "size": [
+    60,
+    26,
+    24
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    30,
+    0,
+    12
+  ],
+  "palette": {
+    "frame": "#1B3B4B",
+    "body": "#008993",
+    "rib": "#006972",
+    "amber": "#FFAD20"
+  },
+  "order": [
+    "box"
+  ],
+  "parts": {
+    "box": {
+      "ops": [
+        {
+          "id": "shell",
+          "action": "add",
+          "color": "body",
+          "shape": {
+            "kind": "box",
+            "min": [
+              1,
+              1,
+              1
+            ],
+            "max": [
+              59,
+              24,
+              23
+            ]
+          }
+        },
+        {
+          "id": "ribs",
+          "action": "add",
+          "color": "rib",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              2,
+              0
+            ],
+            "max": [
+              6,
+              23,
+              24
+            ]
+          },
+          "repeat": {
+            "count": [
+              10,
+              1,
+              1
+            ],
+            "stride": [
+              5,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "posts",
+          "action": "add",
+          "color": "frame",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              3,
+              25,
+              24
+            ]
+          },
+          "repeat": {
+            "count": [
+              2,
+              1,
+              1
+            ],
+            "stride": [
+              57,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "rail-top",
+          "action": "add",
+          "color": "frame",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              24,
+              0
+            ],
+            "max": [
+              60,
+              25,
+              24
+            ]
+          }
+        },
+        {
+          "id": "mark",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              46,
+              18,
+              0
+            ],
+            "max": [
+              54,
+              21,
+              24
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 1500
+  }
+}

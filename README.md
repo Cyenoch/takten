@@ -47,16 +47,16 @@ You can also use [the ECS on its own](packages/ecs/README.md#quick-start) with `
 
 ## 3D in Takten
 
-[Frostline](examples/frostline/README.md) is the flagship 3D showcase: a deterministic 32-combatant snow-valley battle royale combining voxel models, skeletal animation blending, 3D physics (Rapier), 3D navigation, spatial audio, dynamic weather and mini-game subpackage splitting.
+[Suncrest](examples/suncrest/README.md) is the flagship 3D showcase: a deterministic 32-combatant sunlit-highland battle royale across the Hydro Basin combining voxel models, skeletal animation blending, 3D physics (Rapier), 3D navigation, spatial audio, dynamic weather and mini-game subpackage splitting.
 
 Run the game from the repository root.
 
 ```sh
 bun install
-bun run takten dev examples/frostline
+bun run takten dev examples/suncrest
 ```
 
-To edit the valley, run `bun run takten editor examples/frostline`, open `scenes/valley.scene` and select **3D** in the viewport.
+To edit the basin, run `bun run takten editor examples/suncrest`, open `scenes/valley.scene` and select **3D** in the viewport.
 
 To add 3D to a game, register [`graphics3D()`](packages/features/graphics3d/README.md#registration) after `cameraPlugin` and before the renderer. Three.js draws the 3D views and PixiJS composites them with sprites and UI on one GPU device. A 2D build omits the 3D renderer and models registered through `@takten/media/models`. For rigid bodies, characters and collisions, see the [3D physics plugin](packages/features/physics3d/README.md) and the [Rapier backend](packages/backends/physics3d-rapier/README.md).
 
@@ -113,23 +113,23 @@ Try this prompt on a new `my-game` project:
 
 - **Live editor cooperation.** If the project is open in the editor, edits appear there as one unsaved agent undo step; otherwise they are written to disk. Run `save` before `run_start`, `run`, `screenshot`, `check`, or `audit_render` when edits are still unsaved.
 - **Project docs for agents.** Run `bunx takten@alpha docs` inside your project to generate `.takten/docs/llms.txt` with your game's own components and commands. Built-in entries live in [docs/llms.txt](docs/llms.txt).
-- **Inside this repo.** Use `bun run takten mcp examples/frostline` instead of `bunx takten@alpha mcp`. See the [CLI and MCP guide](packages/tools/cli/README.md#editing-from-outside-the-editor) for full details and editing rules.
+- **Inside this repo.** Use `bun run takten mcp examples/suncrest` instead of `bunx takten@alpha mcp`. See the [CLI and MCP guide](packages/tools/cli/README.md#editing-from-outside-the-editor) for full details and editing rules.
 
 ## Examples
 
-To try Frostline, run these commands from the repository root with Bun 1.5.0.
+To try Suncrest, run these commands from the repository root with Bun 1.5.0.
 
 ```sh
 bun install
-bun run takten editor examples/frostline
+bun run takten editor examples/suncrest
 ```
 
 In the editor window, press **Play**. Pause the game and scrub the timeline to inspect an earlier step.
 
-| Project                                         | What to try                                                                                                          |
-| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| [Frostline](examples/frostline/README.md)       | 3D snow-valley battle royale with 31 rivals, skeletal animation blending, 3D navigation, Rapier physics and weather. |
-| [Device Check](examples/device-check/README.md) | Test input, audio, and rendering on phones and mini-game hosts.                                                      |
+| Project                                         | What to try                                                                                                           |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| [Suncrest](examples/suncrest/README.md)         | 3D sunlit-highland battle royale across the Hydro Basin with 31 rivals, skeletal animation, 3D navigation and Rapier. |
+| [Device Check](examples/device-check/README.md) | Test input, audio, and rendering on phones and mini-game hosts.                                                       |
 
 ## Source ownership
 
@@ -257,7 +257,7 @@ packages/
   features/    one package per feature contract (transform, sprite, camera, graphics3d, physics2d, tilemap, ...)
   backends/    implementations of feature contracts (render-pixi, physics2d-box2d, physics2d-rapier, audio-*, ...)
   tools/       host, build, session, cli, editor, desktop, media, voxel, release, relay, save-server
-examples/      frostline, device-check
+examples/      suncrest, device-check
 docs/          generated component/command docs (llms.txt, commands/, components/) and the specification catalog (specs/)
 openspec/      canonical specifications (specs/) and change proposals (changes/)
 ```
@@ -371,9 +371,9 @@ The pages in [docs](docs/llms.txt) come from these entries and the doc comments 
 bun run check                                            # typecheck + bun lint + format:check + docs:check
 bun run test                                             # all package and example tests
 bun run bench:engine                                     # engine workloads, including WebGL2 and WebGPU on macOS
-bun packages/tools/cli/src/main.ts dev examples/frostline
-bun packages/tools/cli/src/main.ts editor examples/frostline
-bun packages/tools/cli/src/main.ts check examples/frostline
+bun packages/tools/cli/src/main.ts dev examples/suncrest
+bun packages/tools/cli/src/main.ts editor examples/suncrest
+bun packages/tools/cli/src/main.ts check examples/suncrest
 ```
 
 [Apache 2.0 license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Security](SECURITY.md)

@@ -1,0 +1,66 @@
+{
+  "name": "suncrest",
+  "server": {
+    "entry": "src/server/main.ts",
+    "prediction": "src/royale/network.ts",
+    "regions": [
+      {
+        "region": "cn",
+        "apiOrigin": "https://suncrest-cn.xiaoshuiguai.cn",
+        "allowedRoomOrigins": ["wss://suncrest-cn.xiaoshuiguai.cn"]
+      }
+    ]
+  },
+  "orientation": "landscape",
+  "targets": {
+    "wechat": {},
+    "douyin": {},
+    "web": {
+      "fit": "contain"
+    }
+  },
+  "startScene": "scenes/valley.scene",
+  "tables": "src/tables.ts",
+  "subpackages": {
+    "valley": ["*.png"],
+    "models": ["*.voxel", "*.clip.json", "*.machine.json", "*.vfx.json", "fx/**"],
+    "audio": ["*.wav"]
+  },
+  "plugins": [
+    {
+      "use": "@takten/media/audio",
+      "config": {
+        "keep": [
+          "carrier-engine.wav",
+          "wind-rush.wav",
+          "jets.wav",
+          "slide-*.wav",
+          "thermite-burn.wav",
+          "revive.wav",
+          "recovery-charge.wav",
+          "package-descent.wav",
+          "ring-hum.wav"
+        ]
+      }
+    },
+    {
+      "use": "@takten/media/models"
+    },
+    {
+      "use": "@takten/build/subpackages",
+      "config": {
+        "entries": {
+          "multiplayer": "src/multiplayer.ts"
+        },
+        "wasm": {
+          "wechat": {
+            "physics": ["wasm/rapier_wasm3d_bg.wasm"]
+          },
+          "douyin": {
+            "physics": ["wasm/rapier_wasm3d_bg.wasm"]
+          }
+        }
+      }
+    }
+  ]
+}

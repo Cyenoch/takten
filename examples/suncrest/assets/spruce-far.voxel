@@ -1,0 +1,105 @@
+{
+  "version": 1,
+  "palette": {
+    "olive": "#335E38",
+    "frost": "#487B42",
+    "snow": "#5D964C",
+    "wood": "#7A5036"
+  },
+  "size": [
+    26,
+    45,
+    26
+  ],
+  "pivot": [
+    13,
+    0,
+    13
+  ],
+  "order": [
+    "canopy"
+  ],
+  "cellSize": 0.16,
+  "parts": {
+    "canopy": {
+      "ops": [
+        {
+          "id": "tip",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              9,
+              35,
+              9
+            ],
+            "max": [
+              17,
+              45,
+              17
+            ]
+          },
+          "color": "snow"
+        },
+        {
+          "id": "frost",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              5,
+              24,
+              5
+            ],
+            "max": [
+              21,
+              35,
+              21
+            ]
+          },
+          "color": "frost"
+        },
+        {
+          "id": "base",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              8,
+              0
+            ],
+            "max": [
+              26,
+              24,
+              26
+            ]
+          },
+          "color": "olive"
+        },
+        {
+          "id": "trunk",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              11,
+              0,
+              11
+            ],
+            "max": [
+              15,
+              8,
+              15
+            ]
+          },
+          "color": "wood"
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 96
+  }
+}

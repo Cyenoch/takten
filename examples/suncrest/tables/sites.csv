@@ -1,0 +1,11 @@
+id,en,cn,tier,valleyX,valleyZ
+airfield,Airfield,旧机场,high,-184,-96
+depot,Depot,输油站,mid,24,-96
+rail-yard,Rail yard,货运站,high,128,-20
+relay,Relay,中继站,high,0,-32
+sawmill,Sawmill,锯木厂,mid,-80,118
+clinic,Clinic,野战医院,mid,176,184
+north-array,North array,北坡电站,standard,-64,-176
+tank-farm,Tank farm,东部油库,mid,176,-160
+solar-field,Solar field,山麓电站,standard,-175.76,199.4
+basin,Hydro basin,蓄水盆地,standard,-104,32

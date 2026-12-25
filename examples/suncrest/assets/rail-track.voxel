@@ -1,0 +1,153 @@
+{
+  "version": 1,
+  "size": [
+    120,
+    4,
+    24
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    60,
+    0,
+    12
+  ],
+  "palette": {
+    "gravel": "#566370",
+    "timber": "#5C4033",
+    "steel": "#8A9BAE",
+    "frost": "#B8C2CB"
+  },
+  "order": [
+    "track"
+  ],
+  "parts": {
+    "track": {
+      "ops": [
+        {
+          "id": "ballast",
+          "action": "add",
+          "color": "gravel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              1
+            ],
+            "max": [
+              120,
+              2,
+              23
+            ]
+          }
+        },
+        {
+          "id": "ties",
+          "action": "add",
+          "color": "timber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              1,
+              2,
+              3
+            ],
+            "max": [
+              4,
+              3,
+              21
+            ]
+          },
+          "repeat": {
+            "count": [
+              20,
+              1,
+              1
+            ],
+            "stride": [
+              6,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "rail-n",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              3,
+              5
+            ],
+            "max": [
+              120,
+              4,
+              7
+            ]
+          }
+        },
+        {
+          "id": "rail-s",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              3,
+              17
+            ],
+            "max": [
+              120,
+              4,
+              19
+            ]
+          }
+        },
+        {
+          "id": "frost-n",
+          "action": "add",
+          "color": "frost",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              1,
+              0
+            ],
+            "max": [
+              120,
+              2,
+              2
+            ]
+          }
+        },
+        {
+          "id": "frost-s",
+          "action": "add",
+          "color": "frost",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              1,
+              22
+            ],
+            "max": [
+              120,
+              2,
+              24
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 1500
+  }
+}

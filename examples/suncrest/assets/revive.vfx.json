@@ -1,0 +1,36 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "layers": [
+    {
+      "id": "revive",
+      "source": {
+        "billboard": "spark.png",
+        "blend": "add"
+      },
+      "start": 0,
+      "duration": 0.45,
+      "keys": {
+        "y": {
+          "0": -0.4,
+          "0.45": 0.82
+        },
+        "tint": {
+          "0": "#7affb2",
+          "0.08": "#7affb2",
+          "0.45": "#d4ffe8"
+        },
+        "scale": {
+          "0": 1.55,
+          "0.144": 2.5,
+          "0.45": 0.75
+        },
+        "opacity": {
+          "0": 1,
+          "0.144": 1,
+          "0.45": 0
+        }
+      }
+    }
+  ]
+}

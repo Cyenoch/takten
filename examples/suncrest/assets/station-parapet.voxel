@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "palette": {
+    "orange": "#D95D24",
+    "snow": "#7E8995",
+    "steel": "#343E4A"
+  },
+  "size": [
+    60,
+    8,
+    4
+  ],
+  "pivot": [
+    30,
+    0,
+    2
+  ],
+  "order": [
+    "coping"
+  ],
+  "cellSize": 0.08,
+  "parts": {
+    "coping": {
+      "ops": [
+        {
+          "id": "cautionL",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              0,
+              0
+            ],
+            "max": [
+              7,
+              8,
+              4
+            ]
+          },
+          "color": "orange"
+        },
+        {
+          "id": "cautionR",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              53,
+              0,
+              0
+            ],
+            "max": [
+              56,
+              8,
+              4
+            ]
+          },
+          "color": "orange"
+        },
+        {
+          "id": "cap",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              6,
+              0
+            ],
+            "max": [
+              60,
+              8,
+              4
+            ]
+          },
+          "color": "snow"
+        },
+        {
+          "id": "bed",
+          "action": "add",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              60,
+              6,
+              4
+            ]
+          },
+          "color": "steel"
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact"
+  }
+}

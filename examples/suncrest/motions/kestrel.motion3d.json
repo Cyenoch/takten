@@ -1,0 +1,146 @@
+{
+  "version": 1,
+  "model": "kestrel.voxel",
+  "rig": {
+    "kind": "skeleton",
+    "joints": {
+      "chest": { "pivot": [96, 89, 27], "parent": "waist" },
+      "elbow.left": { "parent": "shoulder.left", "pivot": [45, 134, 27] },
+      "elbow.right": { "parent": "shoulder.right", "pivot": [147, 134, 27] },
+      "head": { "parent": "chest", "pivot": [96, 145, 27] },
+      "leftHand": { "parent": "elbow.left", "pivot": [19, 134, 27] },
+      "leftHand.index.distal": {
+        "parent": "leftHand.index.intermediate",
+        "pivot": [3, 133.5, 23.5]
+      },
+      "leftHand.index.intermediate": {
+        "parent": "leftHand.index.proximal",
+        "pivot": [5, 134, 23.5]
+      },
+      "leftHand.index.proximal": { "parent": "leftHand", "pivot": [9, 134, 23.5] },
+      "leftHand.little.distal": {
+        "parent": "leftHand.little.intermediate",
+        "pivot": [6, 133.5, 31]
+      },
+      "leftHand.little.intermediate": {
+        "parent": "leftHand.little.proximal",
+        "pivot": [8, 134, 31]
+      },
+      "leftHand.little.proximal": { "parent": "leftHand", "pivot": [11, 134, 31] },
+      "leftHand.middle.distal": {
+        "parent": "leftHand.middle.intermediate",
+        "pivot": [2, 133.5, 26.5]
+      },
+      "leftHand.middle.intermediate": {
+        "parent": "leftHand.middle.proximal",
+        "pivot": [5, 134, 26.5]
+      },
+      "leftHand.middle.proximal": { "parent": "leftHand", "pivot": [9, 134, 26.5] },
+      "leftHand.ring.distal": { "parent": "leftHand.ring.intermediate", "pivot": [3, 133.5, 29] },
+      "leftHand.ring.intermediate": { "parent": "leftHand.ring.proximal", "pivot": [6, 134, 29] },
+      "leftHand.ring.proximal": { "parent": "leftHand", "pivot": [10, 134, 29] },
+      "leftHand.thumb.distal": { "parent": "leftHand.thumb.proximal", "pivot": [12, 132.5, 20] },
+      "leftHand.thumb.proximal": { "parent": "leftHand", "pivot": [16, 133, 23] },
+      "magwell": { "parent": "rightHand", "pivot": [173, 134, 27] },
+      "rightHand": { "parent": "elbow.right", "pivot": [173, 134, 27] },
+      "rightHand.index.distal": {
+        "parent": "rightHand.index.intermediate",
+        "pivot": [189, 133.5, 23.5]
+      },
+      "rightHand.index.intermediate": {
+        "parent": "rightHand.index.proximal",
+        "pivot": [187, 134, 23.5]
+      },
+      "rightHand.index.proximal": { "parent": "rightHand", "pivot": [183, 134, 23.5] },
+      "rightHand.little.distal": {
+        "parent": "rightHand.little.intermediate",
+        "pivot": [186, 133.5, 31]
+      },
+      "rightHand.little.intermediate": {
+        "parent": "rightHand.little.proximal",
+        "pivot": [184, 134, 31]
+      },
+      "rightHand.little.proximal": { "parent": "rightHand", "pivot": [181, 134, 31] },
+      "rightHand.middle.distal": {
+        "parent": "rightHand.middle.intermediate",
+        "pivot": [190, 133.5, 26.5]
+      },
+      "rightHand.middle.intermediate": {
+        "parent": "rightHand.middle.proximal",
+        "pivot": [187, 134, 26.5]
+      },
+      "rightHand.middle.proximal": { "parent": "rightHand", "pivot": [183, 134, 26.5] },
+      "rightHand.ring.distal": {
+        "parent": "rightHand.ring.intermediate",
+        "pivot": [189, 133.5, 29]
+      },
+      "rightHand.ring.intermediate": {
+        "parent": "rightHand.ring.proximal",
+        "pivot": [186, 134, 29]
+      },
+      "rightHand.ring.proximal": { "parent": "rightHand", "pivot": [182, 134, 29] },
+      "rightHand.thumb.distal": { "parent": "rightHand.thumb.proximal", "pivot": [180, 132.5, 20] },
+      "rightHand.thumb.proximal": { "parent": "rightHand", "pivot": [176, 133, 23] },
+      "shoulder.left": { "parent": "chest", "pivot": [75, 134, 27] },
+      "shoulder.right": { "parent": "chest", "pivot": [117, 134, 27] },
+      "tail": { "parent": "chest", "pivot": [108, 143, 44] },
+      "boot.L": { "parent": "calf.L", "pivot": [84, 10.5, 27] },
+      "boot.R": { "parent": "calf.R", "pivot": [108, 10.5, 27] },
+      "calf.L": { "parent": "thigh.L", "pivot": [84, 46.5, 27] },
+      "calf.R": { "parent": "thigh.R", "pivot": [108, 46.5, 27] },
+      "hips": { "pivot": [96, 84, 27], "parent": "root" },
+      "thigh.L": { "parent": "hips", "pivot": [84, 82.5, 27] },
+      "thigh.R": { "parent": "hips", "pivot": [108, 82.5, 27] },
+      "root": { "pivot": [96, 0, 27] },
+      "waist": { "pivot": [96, 89, 27], "parent": "root" }
+    },
+    "bindings": {
+      "chest": "chest",
+      "elbow.left": "elbow.left",
+      "elbow.right": "elbow.right",
+      "head": "head",
+      "leftHand": "leftHand",
+      "leftHand.index.distal": "leftHand.index.distal",
+      "leftHand.index.intermediate": "leftHand.index.intermediate",
+      "leftHand.index.proximal": "leftHand.index.proximal",
+      "leftHand.little.distal": "leftHand.little.distal",
+      "leftHand.little.intermediate": "leftHand.little.intermediate",
+      "leftHand.little.proximal": "leftHand.little.proximal",
+      "leftHand.middle.distal": "leftHand.middle.distal",
+      "leftHand.middle.intermediate": "leftHand.middle.intermediate",
+      "leftHand.middle.proximal": "leftHand.middle.proximal",
+      "leftHand.ring.distal": "leftHand.ring.distal",
+      "leftHand.ring.intermediate": "leftHand.ring.intermediate",
+      "leftHand.ring.proximal": "leftHand.ring.proximal",
+      "leftHand.thumb.distal": "leftHand.thumb.distal",
+      "leftHand.thumb.proximal": "leftHand.thumb.proximal",
+      "rightHand": "rightHand",
+      "rightHand.index.distal": "rightHand.index.distal",
+      "rightHand.index.intermediate": "rightHand.index.intermediate",
+      "rightHand.index.proximal": "rightHand.index.proximal",
+      "rightHand.little.distal": "rightHand.little.distal",
+      "rightHand.little.intermediate": "rightHand.little.intermediate",
+      "rightHand.little.proximal": "rightHand.little.proximal",
+      "rightHand.middle.distal": "rightHand.middle.distal",
+      "rightHand.middle.intermediate": "rightHand.middle.intermediate",
+      "rightHand.middle.proximal": "rightHand.middle.proximal",
+      "rightHand.ring.distal": "rightHand.ring.distal",
+      "rightHand.ring.intermediate": "rightHand.ring.intermediate",
+      "rightHand.ring.proximal": "rightHand.ring.proximal",
+      "rightHand.thumb.distal": "rightHand.thumb.distal",
+      "rightHand.thumb.proximal": "rightHand.thumb.proximal",
+      "shoulder.left": "shoulder.left",
+      "shoulder.right": "shoulder.right",
+      "tail": "tail",
+      "boot.L": "boot.L",
+      "boot.R": "boot.R",
+      "calf.L": "calf.L",
+      "calf.R": "calf.R",
+      "hips": "hips",
+      "thigh.L": "thigh.L",
+      "thigh.R": "thigh.R"
+    }
+  },
+  "clips": {},
+  "sockets": {}
+}

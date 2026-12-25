@@ -1,0 +1,36 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "layers": [
+    {
+      "id": "headshot",
+      "source": {
+        "billboard": "spark.png",
+        "blend": "add"
+      },
+      "start": 0,
+      "duration": 0.24,
+      "keys": {
+        "y": {
+          "0": 0.06,
+          "0.24": 0.48
+        },
+        "tint": {
+          "0": "#ffcf30",
+          "0.08": "#ffcf30",
+          "0.24": "#ff7e1f"
+        },
+        "scale": {
+          "0": 1.12,
+          "0.077": 1.85,
+          "0.24": 0.52
+        },
+        "opacity": {
+          "0": 1,
+          "0.077": 1,
+          "0.24": 0
+        }
+      }
+    }
+  ]
+}

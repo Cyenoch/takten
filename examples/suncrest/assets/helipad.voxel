@@ -1,0 +1,236 @@
+{
+  "version": 1,
+  "size": [
+    72,
+    2,
+    72
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    36,
+    0,
+    36
+  ],
+  "palette": {
+    "slate": "#425569",
+    "steel": "#2B3B4D",
+    "snow": "#E5DDD0",
+    "crimson": "#D9383A",
+    "amber": "#FFAD20"
+  },
+  "order": [
+    "pad"
+  ],
+  "parts": {
+    "pad": {
+      "ops": [
+        {
+          "id": "base",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              72,
+              1,
+              72
+            ]
+          }
+        },
+        {
+          "id": "deck",
+          "action": "add",
+          "color": "slate",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              2,
+              1,
+              2
+            ],
+            "max": [
+              70,
+              2,
+              70
+            ]
+          }
+        },
+        {
+          "id": "ring-o",
+          "action": "add",
+          "color": "crimson",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              10,
+              1,
+              10
+            ],
+            "max": [
+              62,
+              2,
+              62
+            ]
+          }
+        },
+        {
+          "id": "ring-i",
+          "action": "add",
+          "color": "slate",
+          "shape": {
+            "kind": "cylinder",
+            "axis": "y",
+            "min": [
+              14,
+              1,
+              14
+            ],
+            "max": [
+              58,
+              2,
+              58
+            ]
+          }
+        },
+        {
+          "id": "h-l",
+          "action": "add",
+          "color": "snow",
+          "shape": {
+            "kind": "box",
+            "min": [
+              22,
+              1,
+              20
+            ],
+            "max": [
+              27,
+              2,
+              52
+            ]
+          }
+        },
+        {
+          "id": "h-r",
+          "action": "add",
+          "color": "snow",
+          "shape": {
+            "kind": "box",
+            "min": [
+              45,
+              1,
+              20
+            ],
+            "max": [
+              50,
+              2,
+              52
+            ]
+          }
+        },
+        {
+          "id": "h-m",
+          "action": "add",
+          "color": "snow",
+          "shape": {
+            "kind": "box",
+            "min": [
+              27,
+              1,
+              33
+            ],
+            "max": [
+              45,
+              2,
+              39
+            ]
+          }
+        },
+        {
+          "id": "beacon-nw",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              1,
+              6
+            ],
+            "max": [
+              10,
+              2,
+              10
+            ]
+          }
+        },
+        {
+          "id": "beacon-ne",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              62,
+              1,
+              6
+            ],
+            "max": [
+              66,
+              2,
+              10
+            ]
+          }
+        },
+        {
+          "id": "beacon-sw",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              1,
+              62
+            ],
+            "max": [
+              10,
+              2,
+              66
+            ]
+          }
+        },
+        {
+          "id": "beacon-se",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              62,
+              1,
+              62
+            ],
+            "max": [
+              66,
+              2,
+              66
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 2500
+  }
+}

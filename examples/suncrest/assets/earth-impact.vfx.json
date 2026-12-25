@@ -1,0 +1,69 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "layers": [
+    {
+      "id": "earth-puff",
+      "source": {
+        "billboard": "smoke.png"
+      },
+      "start": 0,
+      "duration": 0.42,
+      "placement": {
+        "kind": "ring",
+        "count": 2,
+        "radii": [0.04, 0.18],
+        "jitter": 0.45,
+        "stagger": 0.02
+      },
+      "keys": {
+        "y": {
+          "0": 0.04,
+          "0.42": 0.68
+        },
+        "tint": {
+          "0": "#cbb084",
+          "0.42": "#8f7554"
+        },
+        "scale": {
+          "0": 0.4,
+          "0.14": 0.92,
+          "0.42": 1.28
+        },
+        "opacity": {
+          "0": 0.88,
+          "0.2": 0.64,
+          "0.42": 0
+        }
+      }
+    },
+    {
+      "id": "earth-clod",
+      "source": {
+        "billboard": "spark.png",
+        "blend": "add"
+      },
+      "start": 0,
+      "duration": 0.2,
+      "keys": {
+        "y": {
+          "0": 0.03,
+          "0.09": 0.36,
+          "0.2": 0.12
+        },
+        "tint": {
+          "0": "#f2d6a7",
+          "0.2": "#b58d5a"
+        },
+        "scale": {
+          "0": 0.48,
+          "0.2": 0.14
+        },
+        "opacity": {
+          "0": 0.92,
+          "0.2": 0
+        }
+      }
+    }
+  ]
+}

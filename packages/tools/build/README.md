@@ -78,7 +78,7 @@ To ship an imported WASM in a dedicated local package, add this plugin to `takte
 
 Each key is `wasm/` followed by the exact imported filename. Use a separate package name from code, assets and remote packages. Each target must use every module assigned to it. Unassigned imports ship in the main package. The first `platform.loadWasm` waits for its package, and concurrent calls share the download. Douyin adds the Brotli suffix during publication. Set `config.budgets.physics` for a warning or `config.limits.physics` for a hard limit in bytes.
 
-WeChat and Douyin builds compress large, repetitive main-package scene, prefab and navigation data when the savings cover the decoder. The generated module restores the snapshot before `configure`. Scenes assigned to subpackages load through their own packages. [Frostline](../../../examples/frostline/takten.json) also splits its terrain, models, sound and physics into local packages.
+WeChat and Douyin builds compress large, repetitive main-package scene, prefab and navigation data when the savings cover the decoder. The generated module restores the snapshot before `configure`. Scenes assigned to subpackages load through their own packages. [Suncrest](../../../examples/suncrest/takten.json) also splits its terrain, models, sound and physics into local packages.
 
 The WeChat package reader treats a directory containing a dot as a file. For local WeChat assets with such a directory, the published file table maps the logical key to `packed/<directory hash>/<file>` inside the original package. The descriptor and subpackage lookup use the logical keys on every target.
 

@@ -1,0 +1,208 @@
+{
+  "version": 1,
+  "size": [
+    64,
+    12,
+    32
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    32,
+    0,
+    16
+  ],
+  "palette": {
+    "iron": "#2C4055",
+    "timber": "#674639",
+    "cedar": "#AE7650",
+    "amber": "#FFAD20",
+    "teal": "#008993"
+  },
+  "order": [
+    "pier"
+  ],
+  "parts": {
+    "pier": {
+      "ops": [
+        {
+          "id": "pontoons",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              0,
+              4
+            ],
+            "max": [
+              12,
+              4,
+              28
+            ]
+          },
+          "repeat": {
+            "count": [
+              3,
+              1,
+              1
+            ],
+            "stride": [
+              24,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "deck",
+          "action": "add",
+          "color": "timber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              4,
+              2
+            ],
+            "max": [
+              64,
+              6,
+              30
+            ]
+          }
+        },
+        {
+          "id": "planks",
+          "action": "add",
+          "color": "cedar",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              6,
+              3
+            ],
+            "max": [
+              5,
+              7,
+              29
+            ]
+          },
+          "repeat": {
+            "count": [
+              12,
+              1,
+              1
+            ],
+            "stride": [
+              5,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "rail-n",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              6,
+              0
+            ],
+            "max": [
+              64,
+              9,
+              2
+            ]
+          }
+        },
+        {
+          "id": "rail-s",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              6,
+              30
+            ],
+            "max": [
+              64,
+              9,
+              32
+            ]
+          }
+        },
+        {
+          "id": "bollards",
+          "action": "add",
+          "color": "teal",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              7,
+              2
+            ],
+            "max": [
+              5,
+              11,
+              5
+            ]
+          },
+          "repeat": {
+            "count": [
+              2,
+              1,
+              2
+            ],
+            "stride": [
+              57,
+              0,
+              25
+            ]
+          }
+        },
+        {
+          "id": "lanterns",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              3,
+              11,
+              3
+            ],
+            "max": [
+              4,
+              12,
+              4
+            ]
+          },
+          "repeat": {
+            "count": [
+              2,
+              1,
+              2
+            ],
+            "stride": [
+              57,
+              0,
+              25
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 1400
+  }
+}

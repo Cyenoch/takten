@@ -1,0 +1,47 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "layers": [
+    {
+      "id": "wind-motes",
+      "source": {
+        "billboard": "glow.png",
+        "blend": "add"
+      },
+      "start": 0,
+      "duration": 2.2,
+      "placement": {
+        "kind": "ring",
+        "count": 4,
+        "radii": [1.8, 5.5],
+        "jitter": 0.4,
+        "stagger": 0.15
+      },
+      "keys": {
+        "x": {
+          "0": -0.4,
+          "2.2": 0.85
+        },
+        "y": {
+          "0": 0.2,
+          "1.1": 0.48,
+          "2.2": 0.65
+        },
+        "tint": {
+          "0": "#fff0c4"
+        },
+        "scale": {
+          "0": 0.14,
+          "1.1": 0.22,
+          "2.2": 0.12
+        },
+        "opacity": {
+          "0": 0,
+          "0.45": 0.42,
+          "1.75": 0.36,
+          "2.2": 0
+        }
+      }
+    }
+  ]
+}

@@ -157,7 +157,7 @@ For an empty or over-budget model, request `voxel.preview` with `stage: "source"
 
 Motion preview and export check linked game clips and both playback selectors against the final delivered model. If a repair fixes a broken binding, `previousStripUnavailable` explains why the strip only includes the repaired model. Compare `overlap` (source) with `deliveredOverlap` at the requested frame times. Review the coverage and `deliveryTolerance` before accepting a result. Set `allowedOverlaps: []` to reject penetration or incomplete coverage, or specify allowed part pairs and their `maxDepth` in meters. Intervals between samples remain unchecked.
 
-Use `motion.inspect` with `{"topic":"layers","model":"owl.voxel"}` to inspect authored playback, including resolved prefab overrides (`stage: "authored"`). Select a playback boundary for the actual contributions (`stage: "active"`). Note that recorded inspection (`recording`) reads the deterministic game World only; presentation-world animations (such as Frostline's `stride.voxel` presentation rigs) appear in a live MCP `run` or an isolated simulation using the JSON request `step` field once the animated actor is active in the scene (rather than idle on the title menu).
+Use `motion.inspect` with `{"topic":"layers","model":"owl.voxel"}` to inspect authored playback, including resolved prefab overrides (`stage: "authored"`). Select a playback boundary for the actual contributions (`stage: "active"`). Note that recorded inspection (`recording`) reads the deterministic game World only; presentation-world animations (such as Suncrest's `stride.voxel` presentation rigs) appear in a live MCP `run` or an isolated simulation using the JSON request `step` field once the animated actor is active in the scene (rather than idle on the title menu).
 
 ```sh
 echo '{"topic":"layers","model":"owl.voxel","step":3}' | takten motion inspect - ./my-game --json
@@ -192,10 +192,10 @@ To measure a surface in a displayed 3D view, pass `--step 30 --pick-x 110 --pick
 Use `takten query physics3d.inspect [dir]` or MCP `physics3d.inspect`. The default `shapes` query reads the selected document. Each collider includes its resolved prefab ID, nearest body, world pose, shape, geometry name and layer bits. A joint includes both resolved body IDs, local settings and world anchors. Check `diagnostics` for invalid overrides. Use `--scene` to select a file and `--expected-revision` to pin the project. Planar overlaps use `physics.overlaps`.
 
 ```sh
-bun packages/tools/cli/src/main.ts query physics3d.inspect examples/frostline --limit 5 --json
-bun packages/tools/cli/src/main.ts query physics3d.inspect examples/frostline --step 30 --query '{"kind":"ray","origin":{"x":0,"y":5,"z":0},"direction":{"x":0,"y":-1,"z":0},"distance":10,"filter":{"layers":1,"sensors":false}}' --json
-bun packages/tools/cli/src/main.ts run examples/frostline --steps 60 --record frostline.replay
-bun packages/tools/cli/src/main.ts query physics3d.inspect examples/frostline --recording frostline.replay --step 60 --query '{"kind":"stats"}' --json
+bun packages/tools/cli/src/main.ts query physics3d.inspect examples/suncrest --limit 5 --json
+bun packages/tools/cli/src/main.ts query physics3d.inspect examples/suncrest --step 30 --query '{"kind":"ray","origin":{"x":0,"y":5,"z":0},"direction":{"x":0,"y":-1,"z":0},"distance":10,"filter":{"layers":1,"sensors":false}}' --json
+bun packages/tools/cli/src/main.ts run examples/suncrest --steps 60 --record suncrest.replay
+bun packages/tools/cli/src/main.ts query physics3d.inspect examples/suncrest --recording suncrest.replay --step 60 --query '{"kind":"stats"}' --json
 ```
 
 Pass the same JSON object as MCP `query`. For example, call `physics3d.inspect` with `{"step":30,"query":{"kind":"pairs"}}` to start an isolated simulation. Supply `{"run":"run-1","query":{"kind":"pairs"}}` with the handle from `run_start` to read the current commit. An optional `step` on that handle must match its current boundary. For a recording, pass `recording` and `step`. MCP paths are project-relative. For an existing `replay_open` handle, send `{"op":"physics3d.inspect","step":30,"query":{"kind":"stats"}}` as the `replay_query` operation.
@@ -218,10 +218,10 @@ Read `source`, `snapshot` and `revision` with each page. Runtime results include
 Use `takten query navigation3d.inspect [dir]` or pass the same `query` object to MCP `navigation3d.inspect`. The default `map` query reads the baked surface of the selected project snapshot. Select a scene with `--scene` or name a map with `query.map` when several match. Read `profile` for the agent's clearance, `digest` for the baked map and `revision` for the project.
 
 ```sh
-bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/frostline --limit 5 --json
-bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/frostline --query '{"kind":"locate","endpoint":{"point":[0,0,0],"horizontal":0.5,"vertical":0.5}}' --json
-bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/frostline --query '{"kind":"route","from":{"point":[0,0,0],"horizontal":0.5,"vertical":0.5},"to":{"point":[2,0,0],"horizontal":0.5,"vertical":0.5},"partial":true}' --json
-bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/frostline --step 3 --query '{"kind":"map"}' --json
+bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/suncrest --limit 5 --json
+bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/suncrest --query '{"kind":"locate","endpoint":{"point":[0,0,0],"horizontal":0.5,"vertical":0.5}}' --json
+bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/suncrest --query '{"kind":"route","from":{"point":[0,0,0],"horizontal":0.5,"vertical":0.5},"to":{"point":[2,0,0],"horizontal":0.5,"vertical":0.5},"partial":true}' --json
+bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/suncrest --step 3 --query '{"kind":"map"}' --json
 ```
 
 | Query kind | Result                                                                                                                                                                                                                                                                                                                     |
@@ -312,14 +312,14 @@ Each MCP server allows four inspections with a five-minute idle timeout. Inputs 
 
 For a second replay, supply `compare.reference` with up to 100 ordered samples. Each sample includes `step` and `hash`. Add the matching `lifetime` and `values` from a seek to attribute a difference to a field. A matching sample at 10 followed by a mismatch at 20 gives `firstDifference.from = 11` and `through = 20`. Consecutive observations can identify an exact boundary even if the final states agree.
 
-#### Replay regression in Frostline
+#### Replay regression in Suncrest
 
 Run these commands from the repository root. The last command can run again after editing the game. It tests a specific entity field against the captured input, allowing earlier intentional changes.
 
 ```sh
-bun packages/tools/cli/src/main.ts run examples/frostline --steps 40 --record valley.replay
-bun packages/tools/cli/src/main.ts replay-inspect valley.replay examples/frostline --query '{"op":"verify","mode":"exact"}' --json
-bun packages/tools/cli/src/main.ts replay-inspect valley.replay examples/frostline --query '{"op":"verify","mode":"candidate","assertion":{"step":40,"entity":"match","field":"Transform3D.x","equals":0}}' --json
+bun packages/tools/cli/src/main.ts run examples/suncrest --steps 40 --record valley.replay
+bun packages/tools/cli/src/main.ts replay-inspect valley.replay examples/suncrest --query '{"op":"verify","mode":"exact"}' --json
+bun packages/tools/cli/src/main.ts replay-inspect valley.replay examples/suncrest --query '{"op":"verify","mode":"candidate","assertion":{"step":40,"entity":"match","field":"Transform3D.x","equals":0}}' --json
 ```
 
 Exact verification requires a matching build and stops at the original fault. Candidate verification uses a fresh launch with compatible input and layout, requires an assertion at or beyond the recorded fault, and reports the original outcome separately from the candidate. A false or unevaluated assertion, missing baseline evidence, incompatible setup or insufficient input returns `passed: false` and a nonzero CLI exit. A fault report ending at 37 needs additional captured inputs for an assertion at 40.
@@ -620,11 +620,11 @@ takten dev ./my-room-game --room-peers 2
 The same command verifies exported Editor attempts and binary problem reports. The default project input includes accepted Editor changes when a session is attached. Use `--source disk` to verify saved inputs, or `--source session --expected-revision <revision>` to require a particular live snapshot.
 
 ```sh
-takten run examples/frostline --steps 71 --record run.replay
-takten replay run.replay examples/frostline --json
-takten run examples/frostline --scene scenes/valley.scene --steps 71 --record direct.replay
-takten replay direct.replay examples/frostline --source disk
-takten replay edited.takten-repro examples/frostline --json
+takten run examples/suncrest --steps 71 --record run.replay
+takten replay run.replay examples/suncrest --json
+takten run examples/suncrest --scene scenes/valley.scene --steps 71 --record direct.replay
+takten replay direct.replay examples/suncrest --source disk
+takten replay edited.takten-repro examples/suncrest --json
 ```
 
 `result.checked` gives inclusive boundaries `from` and `through`, or `null` if verification could not start. A cursor of 66 with an available end of 71 leaves five steps after the Editor's paused frame. The CLI checks the available end and reports a missing suffix. Raw step numbers identify the input consumed. Edited boundary numbers identify the state after applying edits on arrival.
@@ -837,10 +837,10 @@ Projects inside this repository's workspace (`samples/`) also need a `package.js
 
 ## Field sources and edit impact
 
-From a project directory (or replacing `examples/frostline` with your project path), inspect a field's override chain and preview a shared prefab edit:
+From a project directory (or replacing `examples/suncrest` with your project path), inspect a field's override chain and preview a shared prefab edit:
 
 ```fish
-echo '{"file":"scenes/valley.scene","entity":"match","component":"Transform3D","field":"x"}' | bun run takten explain - examples/frostline --json
+echo '{"file":"scenes/valley.scene","entity":"match","component":"Transform3D","field":"x"}' | bun run takten explain - examples/suncrest --json
 echo '{"commands":[{"name":"component.set","input":{"file":"prefabs/lamp.prefab","entity":"lamp","component":"PointLight2D","fields":{"range":560}}}],"limit":2}' | takten impact - ./my-game --json
 ```
 

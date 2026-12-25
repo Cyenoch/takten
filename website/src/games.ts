@@ -1,11 +1,11 @@
 export const games = [
   {
-    id: "frostline",
-    title: "Frostline",
+    id: "suncrest",
+    title: "Suncrest",
     genre: ["3D battle royale", "3D 体素大逃杀"],
     description: [
-      "Track 31 rivals across the snow. Follow fresh footprints, listen for gunfire and move before the storm cuts off your escape.",
-      "雪原上还有 31 名对手。循着脚印追踪，听枪声判断方位，在风暴封路前抢占掩体。",
+      "Drop into the sunlit Hydro Basin against 31 rivals. Track gunfire, take high ground across terraced waterworks and outlast the closing ring.",
+      "空降阳光明媚的水利盆地，迎战 31 名对手。循枪声辨位，抢占梯田与水利高地，在缩圈前突围。",
     ],
     features: [
       "Skeletal blending, 3D navigation and spatial audio",

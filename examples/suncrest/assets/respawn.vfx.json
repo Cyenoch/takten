@@ -1,0 +1,36 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "layers": [
+    {
+      "id": "respawn",
+      "source": {
+        "billboard": "spark.png",
+        "blend": "add"
+      },
+      "start": 0,
+      "duration": 0.65,
+      "keys": {
+        "y": {
+          "0": -0.7,
+          "0.65": 1.65
+        },
+        "tint": {
+          "0": "#55ffda",
+          "0.08": "#55ffda",
+          "0.65": "#c4fff2"
+        },
+        "scale": {
+          "0": 1.984,
+          "0.208": 3.2,
+          "0.65": 0.96
+        },
+        "opacity": {
+          "0": 1,
+          "0.208": 1,
+          "0.65": 0
+        }
+      }
+    }
+  ]
+}

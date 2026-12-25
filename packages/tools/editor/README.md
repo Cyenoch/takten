@@ -293,7 +293,7 @@ editor.viewportHandles(
 
 ### Spatial editing
 
-Register `graphics3D()` before the renderer and include the authoring definitions from `@takten/transform/authoring`, `@takten/camera/authoring` and `@takten/graphics3d/authoring`. For GLB and voxel models, add `@takten/media/models` to the project plugins. See `examples/frostline`.
+Register `graphics3D()` before the renderer and include the authoring definitions from `@takten/transform/authoring`, `@takten/camera/authoring` and `@takten/graphics3d/authoring`. For GLB and voxel models, add `@takten/media/models` to the project plugins. See `examples/suncrest`.
 
 - Choose **3D** or **2D** in the viewport. Drag to orbit, right-drag to pan and scroll to dolly. Press **F** to frame the selection or **Shift+F** to frame everything. Switch between perspective and orthographic projection. Select an active game camera and toggle the camera button to preview its view and return to the inspection pose.
 - Click a surface or a marker for an empty transform, camera or light. Use **Q** to select, **W** to move, **E** to rotate and **R** to scale. Choose **Local** or **World**. Snap compares the handle with the nearest candidate within five logical pixels. Hold Command or Control to bypass it. A drag commits one undo step. Escape, lost capture, a competing revision or a transform that requires shear discards the preview.
@@ -338,7 +338,7 @@ In a scene with a `navigation3D` recipe, open **Navigation** in the 3D toolbar. 
 - During Play, enable **Display → 3D Navigation** and choose an agent from the panel or hierarchy. Green arrows indicate open links and red arrows indicate closed links. The lower blue arrow shows requested horizontal velocity and the upper green arrow shows the current motor’s solved velocity when the agent controls it. Each arrow represents one second of motion.
 - Pause and scrub the timeline to inspect the committed route, traversal action, pending searches and node budget at a step. For an agent with `Senses3D`, check the last sight sample, pending reason, blocking body and the position and step of the latest sight or noise. The perception row counts sight rays and queued hearing checks.
 
-In [Frostline](../../../examples/frostline/README.md), open **Navigation** in the 3D toolbar to inspect walkable floors and test routes across the outpost, or start Play and enable **Display → 3D Navigation** to inspect agents, velocity vectors and perception while scrubbing the timeline.
+In [Suncrest](../../../examples/suncrest/README.md), open **Navigation** in the 3D toolbar to inspect walkable floors and test routes across the outpost, or start Play and enable **Display → 3D Navigation** to inspect agents, velocity vectors and perception while scrubbing the timeline.
 
 ## Poses
 

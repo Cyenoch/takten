@@ -1,0 +1,99 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "layers": [
+    {
+      "id": "water-plume",
+      "source": {
+        "billboard": "smoke.png"
+      },
+      "start": 0,
+      "duration": 0.4,
+      "placement": {
+        "kind": "ring",
+        "count": 2,
+        "radii": [0.04, 0.16],
+        "jitter": 0.45,
+        "stagger": 0.02
+      },
+      "keys": {
+        "y": {
+          "0": 0.05,
+          "0.18": 0.68,
+          "0.4": 0.4
+        },
+        "tint": {
+          "0": "#9af6ff",
+          "0.4": "#32bfd4"
+        },
+        "scale": {
+          "0": 0.36,
+          "0.16": 0.84,
+          "0.4": 0.62
+        },
+        "opacity": {
+          "0": 0.88,
+          "0.22": 0.62,
+          "0.4": 0
+        }
+      }
+    },
+    {
+      "id": "water-spray",
+      "source": {
+        "billboard": "spark.png",
+        "blend": "add"
+      },
+      "start": 0,
+      "duration": 0.24,
+      "keys": {
+        "y": {
+          "0": 0.04,
+          "0.1": 0.46,
+          "0.24": 0.16
+        },
+        "tint": {
+          "0": "#d4fcff",
+          "0.24": "#4cd8f0"
+        },
+        "scale": {
+          "0": 0.44,
+          "0.24": 0.16
+        },
+        "opacity": {
+          "0": 0.95,
+          "0.24": 0
+        }
+      }
+    },
+    {
+      "id": "water-ripple",
+      "source": {
+        "plane": "pulse.png",
+        "alphaMode": "blend",
+        "blend": "add"
+      },
+      "start": 0,
+      "duration": 0.38,
+      "keys": {
+        "pitch": {
+          "0": -1.5707963
+        },
+        "y": {
+          "0": 0.03
+        },
+        "tint": {
+          "0": "#9ef8ff"
+        },
+        "scale": {
+          "0": 0.24,
+          "0.38": 1.45
+        },
+        "opacity": {
+          "0": 0.88,
+          "0.38": 0
+        }
+      }
+    }
+  ]
+}

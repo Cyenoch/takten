@@ -1,0 +1,67 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "layers": [
+    {
+      "id": "spark-streak",
+      "source": {
+        "billboard": "spark.png",
+        "blend": "add"
+      },
+      "start": 0,
+      "duration": 0.19,
+      "placement": {
+        "kind": "ring",
+        "count": 2,
+        "radii": [0.02, 0.18],
+        "jitter": 0.5,
+        "stagger": 0.01
+      },
+      "keys": {
+        "y": {
+          "0": 0.02,
+          "0.19": 0.28
+        },
+        "tint": {
+          "0": "#ffe694",
+          "0.19": "#ff7a1f"
+        },
+        "scale": {
+          "0": 0.62,
+          "0.055": 0.82,
+          "0.19": 0.14
+        },
+        "opacity": {
+          "0": 1,
+          "0.19": 0
+        }
+      }
+    },
+    {
+      "id": "spark-wisp",
+      "source": {
+        "billboard": "smoke.png"
+      },
+      "start": 0.01,
+      "duration": 0.28,
+      "keys": {
+        "y": {
+          "0": 0.04,
+          "0.28": 0.34
+        },
+        "tint": {
+          "0": "#e8d6be",
+          "0.28": "#8a7f74"
+        },
+        "scale": {
+          "0": 0.26,
+          "0.28": 0.66
+        },
+        "opacity": {
+          "0": 0.5,
+          "0.28": 0
+        }
+      }
+    }
+  ]
+}

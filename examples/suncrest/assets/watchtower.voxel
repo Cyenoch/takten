@@ -1,0 +1,312 @@
+{
+  "version": 1,
+  "size": [
+    32,
+    68,
+    32
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    16,
+    0,
+    16
+  ],
+  "palette": {
+    "iron": "#2B3D4F",
+    "steel": "#56697A",
+    "timber": "#75523D",
+    "sand": "#A59985",
+    "teal": "#008993",
+    "orange": "#ED521F",
+    "amber": "#FFAD20"
+  },
+  "order": [
+    "tower"
+  ],
+  "parts": {
+    "tower": {
+      "ops": [
+        {
+          "id": "pads",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              0,
+              2
+            ],
+            "max": [
+              8,
+              4,
+              8
+            ]
+          },
+          "repeat": {
+            "count": [
+              2,
+              1,
+              2
+            ],
+            "stride": [
+              22,
+              0,
+              22
+            ]
+          }
+        },
+        {
+          "id": "legs",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              3,
+              4,
+              3
+            ],
+            "max": [
+              7,
+              42,
+              7
+            ]
+          },
+          "repeat": {
+            "count": [
+              2,
+              1,
+              2
+            ],
+            "stride": [
+              22,
+              0,
+              22
+            ]
+          }
+        },
+        {
+          "id": "braces",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              14,
+              4
+            ],
+            "max": [
+              28,
+              16,
+              28
+            ]
+          },
+          "repeat": {
+            "count": [
+              1,
+              2,
+              1
+            ],
+            "stride": [
+              0,
+              16,
+              0
+            ]
+          }
+        },
+        {
+          "id": "deck",
+          "action": "add",
+          "color": "timber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              42,
+              0
+            ],
+            "max": [
+              32,
+              45,
+              32
+            ]
+          }
+        },
+        {
+          "id": "rail-n",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              45,
+              0
+            ],
+            "max": [
+              32,
+              51,
+              2
+            ]
+          }
+        },
+        {
+          "id": "rail-s",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              45,
+              30
+            ],
+            "max": [
+              32,
+              51,
+              32
+            ]
+          }
+        },
+        {
+          "id": "rail-w",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              45,
+              2
+            ],
+            "max": [
+              2,
+              51,
+              30
+            ]
+          }
+        },
+        {
+          "id": "rail-e",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              30,
+              45,
+              2
+            ],
+            "max": [
+              32,
+              51,
+              30
+            ]
+          }
+        },
+        {
+          "id": "posts",
+          "action": "add",
+          "color": "teal",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              51,
+              2
+            ],
+            "max": [
+              5,
+              62,
+              5
+            ]
+          },
+          "repeat": {
+            "count": [
+              2,
+              1,
+              2
+            ],
+            "stride": [
+              25,
+              0,
+              25
+            ]
+          }
+        },
+        {
+          "id": "roof",
+          "action": "add",
+          "color": "sand",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              62,
+              0
+            ],
+            "max": [
+              32,
+              65,
+              32
+            ]
+          }
+        },
+        {
+          "id": "beacon",
+          "action": "add",
+          "color": "orange",
+          "shape": {
+            "kind": "box",
+            "min": [
+              14,
+              65,
+              14
+            ],
+            "max": [
+              18,
+              68,
+              18
+            ]
+          }
+        },
+        {
+          "id": "lamp",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              1,
+              41,
+              1
+            ],
+            "max": [
+              4,
+              43,
+              4
+            ]
+          },
+          "repeat": {
+            "count": [
+              2,
+              1,
+              2
+            ],
+            "stride": [
+              27,
+              0,
+              27
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 1400
+  }
+}

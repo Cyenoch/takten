@@ -1,0 +1,216 @@
+{
+  "version": 1,
+  "size": [
+    48,
+    28,
+    36
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    24,
+    0,
+    18
+  ],
+  "palette": {
+    "concrete": "#6F6C65",
+    "slate": "#454D56",
+    "steel": "#2E3F52",
+    "teal": "#008993",
+    "amber": "#FFAD20",
+    "trim": "#C6BFB2",
+    "dark": "#1A2430"
+  },
+  "order": [
+    "shed"
+  ],
+  "parts": {
+    "shed": {
+      "ops": [
+        {
+          "id": "plinth",
+          "action": "add",
+          "color": "concrete",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              48,
+              4,
+              36
+            ]
+          }
+        },
+        {
+          "id": "body",
+          "action": "add",
+          "color": "slate",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              4,
+              2
+            ],
+            "max": [
+              46,
+              22,
+              34
+            ]
+          }
+        },
+        {
+          "id": "stripe",
+          "action": "add",
+          "color": "teal",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              16,
+              2
+            ],
+            "max": [
+              46,
+              18,
+              34
+            ]
+          }
+        },
+        {
+          "id": "doorframe",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              18,
+              4,
+              33
+            ],
+            "max": [
+              30,
+              19,
+              36
+            ]
+          }
+        },
+        {
+          "id": "door",
+          "action": "add",
+          "color": "dark",
+          "shape": {
+            "kind": "box",
+            "min": [
+              20,
+              4,
+              33
+            ],
+            "max": [
+              28,
+              17,
+              36
+            ]
+          }
+        },
+        {
+          "id": "slit-l",
+          "action": "add",
+          "color": "dark",
+          "shape": {
+            "kind": "box",
+            "min": [
+              6,
+              12,
+              33
+            ],
+            "max": [
+              14,
+              15,
+              35
+            ]
+          }
+        },
+        {
+          "id": "slit-r",
+          "action": "add",
+          "color": "dark",
+          "shape": {
+            "kind": "box",
+            "min": [
+              34,
+              12,
+              33
+            ],
+            "max": [
+              42,
+              15,
+              35
+            ]
+          }
+        },
+        {
+          "id": "roof",
+          "action": "add",
+          "color": "trim",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              22,
+              0
+            ],
+            "max": [
+              48,
+              25,
+              36
+            ]
+          }
+        },
+        {
+          "id": "hvac",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              8,
+              25,
+              8
+            ],
+            "max": [
+              20,
+              28,
+              20
+            ]
+          }
+        },
+        {
+          "id": "beacon",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              40,
+              25,
+              30
+            ],
+            "max": [
+              44,
+              27,
+              34
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 1400
+  }
+}

@@ -1,0 +1,177 @@
+{
+  "version": 1,
+  "size": [
+    60,
+    46,
+    20
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    30,
+    0,
+    10
+  ],
+  "palette": {
+    "iron": "#2C4055",
+    "steel": "#4B647D",
+    "amber": "#FFAD20",
+    "orange": "#ED521F"
+  },
+  "order": [
+    "crane"
+  ],
+  "parts": {
+    "crane": {
+      "ops": [
+        {
+          "id": "foot-l",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              2
+            ],
+            "max": [
+              8,
+              4,
+              18
+            ]
+          }
+        },
+        {
+          "id": "foot-r",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              52,
+              0,
+              2
+            ],
+            "max": [
+              60,
+              4,
+              18
+            ]
+          }
+        },
+        {
+          "id": "leg-l",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              4,
+              4
+            ],
+            "max": [
+              6,
+              38,
+              16
+            ]
+          }
+        },
+        {
+          "id": "leg-r",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              54,
+              4,
+              4
+            ],
+            "max": [
+              58,
+              38,
+              16
+            ]
+          }
+        },
+        {
+          "id": "girder",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              38,
+              4
+            ],
+            "max": [
+              60,
+              44,
+              16
+            ]
+          }
+        },
+        {
+          "id": "stripe",
+          "action": "add",
+          "color": "orange",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              40,
+              3
+            ],
+            "max": [
+              56,
+              42,
+              17
+            ]
+          }
+        },
+        {
+          "id": "trolley",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              24,
+              34,
+              6
+            ],
+            "max": [
+              36,
+              45,
+              14
+            ]
+          }
+        },
+        {
+          "id": "hook",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              29,
+              26,
+              9
+            ],
+            "max": [
+              31,
+              34,
+              11
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 1500
+  }
+}

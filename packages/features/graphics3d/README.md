@@ -11,7 +11,7 @@ bun add --exact @takten/graphics3d@alpha
 bun add --dev --exact @takten/media@alpha
 ```
 
-The [Frostline example](https://github.com/Cyenoch/takten/tree/main/examples/frostline) shows how to combine a 3D scene, voxel models, skeletal animation and a 2D HUD.
+The [Suncrest example](https://github.com/Cyenoch/takten/tree/main/examples/suncrest) shows how to combine a 3D scene, voxel models, skeletal animation and a 2D HUD.
 
 Install the feature once, after the transform, asset, sprite and camera plugins and before an explicit renderer. A host-provided default renderer also discovers the feature.
 

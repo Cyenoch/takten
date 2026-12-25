@@ -1,0 +1,110 @@
+{
+  "version": 1,
+  "size": [
+    48,
+    10,
+    6
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    24,
+    0,
+    3
+  ],
+  "palette": {
+    "iron": "#3B434B",
+    "steel": "#8C949B",
+    "amber": "#FFAD20"
+  },
+  "order": [
+    "rail"
+  ],
+  "parts": {
+    "rail": {
+      "ops": [
+        {
+          "id": "posts",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              0,
+              1
+            ],
+            "max": [
+              5,
+              9,
+              5
+            ]
+          },
+          "repeat": {
+            "count": [
+              4,
+              1,
+              1
+            ],
+            "stride": [
+              13,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "beam",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              5,
+              2
+            ],
+            "max": [
+              48,
+              8,
+              4
+            ]
+          }
+        },
+        {
+          "id": "reflectors",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              3,
+              8,
+              2
+            ],
+            "max": [
+              4,
+              10,
+              4
+            ]
+          },
+          "repeat": {
+            "count": [
+              4,
+              1,
+              1
+            ],
+            "stride": [
+              13,
+              0,
+              0
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 400
+  }
+}

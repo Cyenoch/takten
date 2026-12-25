@@ -1,0 +1,135 @@
+{
+  "version": 1,
+  "size": [
+    18,
+    64,
+    12
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    9,
+    0,
+    6
+  ],
+  "palette": {
+    "timber": "#634634",
+    "iron": "#2E3F50",
+    "steel": "#7B8690",
+    "amber": "#FFAD20"
+  },
+  "order": [
+    "pole"
+  ],
+  "parts": {
+    "pole": {
+      "ops": [
+        {
+          "id": "mast",
+          "action": "add",
+          "color": "timber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              7,
+              0,
+              4
+            ],
+            "max": [
+              11,
+              62,
+              8
+            ]
+          }
+        },
+        {
+          "id": "cross",
+          "action": "add",
+          "color": "iron",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              54,
+              4
+            ],
+            "max": [
+              18,
+              57,
+              8
+            ]
+          }
+        },
+        {
+          "id": "insulators",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              1,
+              57,
+              5
+            ],
+            "max": [
+              3,
+              60,
+              7
+            ]
+          },
+          "repeat": {
+            "count": [
+              3,
+              1,
+              1
+            ],
+            "stride": [
+              7,
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "id": "box",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              5,
+              38,
+              2
+            ],
+            "max": [
+              12,
+              46,
+              5
+            ]
+          }
+        },
+        {
+          "id": "lamp",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              12,
+              52,
+              5
+            ],
+            "max": [
+              16,
+              54,
+              7
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 500
+  }
+}

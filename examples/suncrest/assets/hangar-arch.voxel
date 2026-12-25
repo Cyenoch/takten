@@ -1,0 +1,293 @@
+{
+  "version": 1,
+  "size": [
+    84,
+    38,
+    60
+  ],
+  "cellSize": 0.1,
+  "pivot": [
+    42,
+    0,
+    30
+  ],
+  "palette": {
+    "steel": "#364E68",
+    "slate": "#607B98",
+    "edge": "#98B1C3",
+    "frost": "#A7B4BE",
+    "teal": "#008993",
+    "amber": "#FFAD20"
+  },
+  "order": [
+    "arch"
+  ],
+  "parts": {
+    "arch": {
+      "ops": [
+        {
+          "id": "wall-l",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "max": [
+              4,
+              24,
+              60
+            ]
+          }
+        },
+        {
+          "id": "wall-r",
+          "action": "add",
+          "color": "steel",
+          "shape": {
+            "kind": "box",
+            "min": [
+              80,
+              0,
+              0
+            ],
+            "max": [
+              84,
+              24,
+              60
+            ]
+          }
+        },
+        {
+          "id": "stripe-l",
+          "action": "add",
+          "color": "teal",
+          "shape": {
+            "kind": "box",
+            "min": [
+              0,
+              18,
+              0
+            ],
+            "max": [
+              4,
+              21,
+              60
+            ]
+          }
+        },
+        {
+          "id": "stripe-r",
+          "action": "add",
+          "color": "teal",
+          "shape": {
+            "kind": "box",
+            "min": [
+              80,
+              18,
+              0
+            ],
+            "max": [
+              84,
+              21,
+              60
+            ]
+          }
+        },
+        {
+          "id": "rib-l",
+          "action": "add",
+          "color": "edge",
+          "shape": {
+            "kind": "box",
+            "min": [
+              4,
+              0,
+              1
+            ],
+            "max": [
+              7,
+              25,
+              5
+            ]
+          },
+          "repeat": {
+            "count": [
+              1,
+              1,
+              4
+            ],
+            "stride": [
+              0,
+              0,
+              18
+            ]
+          }
+        },
+        {
+          "id": "rib-r",
+          "action": "add",
+          "color": "edge",
+          "shape": {
+            "kind": "box",
+            "min": [
+              77,
+              0,
+              1
+            ],
+            "max": [
+              80,
+              25,
+              5
+            ]
+          },
+          "repeat": {
+            "count": [
+              1,
+              1,
+              4
+            ],
+            "stride": [
+              0,
+              0,
+              18
+            ]
+          }
+        },
+        {
+          "id": "eave-l",
+          "action": "add",
+          "color": "slate",
+          "shape": {
+            "kind": "box",
+            "min": [
+              2,
+              24,
+              0
+            ],
+            "max": [
+              14,
+              29,
+              60
+            ]
+          }
+        },
+        {
+          "id": "eave-r",
+          "action": "add",
+          "color": "slate",
+          "shape": {
+            "kind": "box",
+            "min": [
+              70,
+              24,
+              0
+            ],
+            "max": [
+              82,
+              29,
+              60
+            ]
+          }
+        },
+        {
+          "id": "mid-l",
+          "action": "add",
+          "color": "edge",
+          "shape": {
+            "kind": "box",
+            "min": [
+              12,
+              29,
+              0
+            ],
+            "max": [
+              26,
+              33,
+              60
+            ]
+          }
+        },
+        {
+          "id": "mid-r",
+          "action": "add",
+          "color": "edge",
+          "shape": {
+            "kind": "box",
+            "min": [
+              58,
+              29,
+              0
+            ],
+            "max": [
+              72,
+              33,
+              60
+            ]
+          }
+        },
+        {
+          "id": "crown",
+          "action": "add",
+          "color": "frost",
+          "shape": {
+            "kind": "box",
+            "min": [
+              24,
+              33,
+              0
+            ],
+            "max": [
+              60,
+              36,
+              60
+            ]
+          }
+        },
+        {
+          "id": "hazard-f",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              24,
+              32,
+              0
+            ],
+            "max": [
+              60,
+              34,
+              2
+            ]
+          }
+        },
+        {
+          "id": "hazard-b",
+          "action": "add",
+          "color": "amber",
+          "shape": {
+            "kind": "box",
+            "min": [
+              24,
+              32,
+              58
+            ],
+            "max": [
+              60,
+              34,
+              60
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 2000
+  }
+}

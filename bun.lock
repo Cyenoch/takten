@@ -51,8 +51,8 @@
         "@takten/build": "workspace:*",
       },
     },
-    "examples/frostline": {
-      "name": "@takten/example-frostline",
+    "examples/suncrest": {
+      "name": "@takten/example-suncrest",
       "version": "0.1.0",
       "dependencies": {
         "@takten/ai": "workspace:*",
@@ -73,6 +73,7 @@
         "@takten/math": "workspace:*",
         "@takten/navigation": "workspace:*",
         "@takten/net": "workspace:*",
+        "@takten/particles": "workspace:*",
         "@takten/physics3d": "workspace:*",
         "@takten/physics3d-rapier": "workspace:*",
         "@takten/platform": "workspace:*",
@@ -1607,7 +1608,7 @@
 
     "@takten/example-device-check": ["@takten/example-device-check@workspace:examples/device-check"],
 
-    "@takten/example-frostline": ["@takten/example-frostline@workspace:examples/frostline"],
+    "@takten/example-suncrest": ["@takten/example-suncrest@workspace:examples/suncrest"],
 
     "@takten/graphics3d": ["@takten/graphics3d@workspace:packages/features/graphics3d"],
 
