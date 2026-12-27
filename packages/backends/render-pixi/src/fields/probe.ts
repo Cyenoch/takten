@@ -1,7 +1,8 @@
 import { planFluidField, type FluidVolumeBinding } from "@takten/particles";
 import type { Texture } from "pixi.js";
-import { AmbientLight, OrthographicCamera, Scene, WebGPUCoordinateSystem } from "three";
+import { AmbientLight, OrthographicCamera, Scene } from "three";
 import type { SpatialDevice } from "../three/device";
+import { prepareSpatialCamera } from "../three/depth";
 
 /** Exercise dispatch, 3D filtering, depth reconstruction and the mixed compositor. */
 export function probeVolume(spatial: SpatialDevice, check: (texture: Texture) => void) {
@@ -29,8 +30,7 @@ export function probeVolume(spatial: SpatialDevice, check: (texture: Texture) =>
   const scene = new Scene();
   scene.add(new AmbientLight(0xffffff, 1));
   const camera = new OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
-  camera.coordinateSystem = WebGPUCoordinateSystem;
-  camera.updateProjectionMatrix();
+  prepareSpatialCamera(camera, spatial.renderer);
   camera.position.z = 2;
   camera.updateMatrixWorld();
   volumes.bindings.add(binding);

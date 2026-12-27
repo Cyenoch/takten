@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
-import { defineComponent, u32 } from "@takten/ecs";
+import { defineComponent, u32, type EntityId } from "@takten/ecs";
 import { Assets, assetsPlugin } from "@takten/assets";
-import { createApp, type AppOptions } from "@takten/core";
+import { createApp, type App, type AppOptions } from "@takten/core";
 import {
   downloadError,
   Platform,
@@ -14,14 +14,30 @@ import {
   type StartText,
 } from "@takten/platform";
 import { Headless, headlessPlatform } from "@takten/platform/headless";
+import { headlessForTests } from "@takten/platform/testing";
 import { NATIVE_EVENT, nativePlatform, type NativeHostBindings } from "@takten/platform/native";
 import { DEFAULT_LAYERS, Render, RenderBase, WebGPUError } from "@takten/render";
-import { buildScene, ComponentRegistry, parseDocument } from "@takten/scene";
-import { Transform2D, transformPlugin } from "@takten/transform";
+import {
+  buildScene,
+  ComponentRegistry,
+  onInitialPresentation,
+  onSceneEnter,
+  parseDocument,
+  prepareScenePresentation,
+  presentationOf,
+} from "@takten/scene";
+import {
+  GlobalTransform3D,
+  Transform2D,
+  Transform3D,
+  transform3D,
+  transformPlugin,
+} from "@takten/transform";
 import { Context, Duration, Effect, Exit, Fiber, Layer, Scope } from "effect";
 import { TestClock } from "effect/testing";
 
 import { withAssetPaths } from "./runtime/assetPaths";
+import { createGameApp } from "./runtime/createGameApp";
 import { runDev } from "./runtime/dev";
 import { RESUME, type HotPage } from "./runtime/hotReload";
 import { runNative } from "./runtime/start/native";
@@ -267,6 +283,146 @@ test("completed warmup work advances startup before the first frame", async () =
   expect(await start.result).toBe("plays");
   expect(start.last()).toEqual({ status: "started" });
 });
+
+test.each(["play", "cancel", "installation error", "setup error", "headless"])(
+  "spatial startup owns displays and assets through %s",
+  async (action) => {
+    const registry = new ComponentRegistry()
+      .register(Transform3D)
+      .register(Look, { fields: { picture: { asset: "texture", inSteps: false } } });
+    const entities = {
+      base: { Transform3D: { x: 4, scaleX: 2 }, presentation: { components: {} } },
+      sign: {
+        domain: "presentation",
+        parent: "base",
+        Transform3D: { x: 3 },
+        StartLook: { picture: "sign.png" },
+      },
+    };
+    const documents = new Map([
+      [FILE, parseDocument(JSON.stringify({ entities }), FILE, registry)],
+    ]);
+    const room = buildScene(FILE, { documents, registry });
+    const scope = Scope.makeUnsafe();
+    openScopes.push(scope);
+    const host = headlessForTests({}, scope);
+    const platform = action === "headless" ? host : { ...host, name: "web" };
+    const log: string[] = [];
+    let app!: App;
+    let source!: EntityId;
+    let initialHash = 0;
+    const setups: string[] = [];
+    const warmup = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const unexpected = (): never => {
+      throw new Error("renderer used before the first frame");
+    };
+    const render = new (class extends StartupRender {
+      override readonly spatial = {
+        kind: "rendered" as const,
+        model: unexpected,
+        modelSurface: unexpected,
+        bindUniforms: unexpected,
+        pick: unexpected,
+        setCutaway: unexpected,
+      };
+    })(() => {
+      warmup.resolve();
+      return finish.promise;
+    });
+    const game = {
+      inputs: [],
+      configure: (options: AppOptions) =>
+        Effect.succeed(
+          createApp(options)
+            .use(assetsPlugin)
+            .use(transform3D())
+            .presentationComponent(Look)
+            .provide(Render, {
+              backend: "startup-probe",
+              capabilities: { deterministic: true, rollback: true, presentationOnly: true },
+              layer: Layer.succeed(Render, render),
+            })
+            .startup((active) => {
+              app = active;
+              app.get(Assets).setLoader("texture", {
+                load: (path) =>
+                  Effect.sync(() => {
+                    log.push("load " + path);
+                  }),
+                unload: () => {
+                  log.push("release");
+                },
+              });
+              onSceneEnter(app, ({ context, instance }) => {
+                source = instance!.entities.get("base")!;
+                initialHash = app.world.stateHash();
+                onInitialPresentation(context, () => {
+                  const sign = presentationOf(app, source, "sign")!.displayed;
+                  app.presentation.setField(sign, Transform3D, "y", 5);
+                  setups.push("setup");
+                  context.onCleanup(() => setups.push("cleanup"));
+                  onInitialPresentation(context, () => setups.push("late"));
+                  if (action === "setup error") throw new Error("broken setup");
+                });
+              });
+              app.onFrameStart(() => log.push("input"));
+              app.presentation.onAdd(Look, () => {
+                log.push("bind");
+                if (action === "installation error") throw new Error("broken sign");
+              });
+            })
+            .presentationFrame("present", () => () => {
+              log.push("frame");
+            }),
+        ),
+    };
+    const fiber = Effect.runFork(
+      createGameApp(game, {
+        ...options,
+        app: { maxEntities: 12, presentationEntities: 12 },
+        documents: { [FILE]: room },
+      }).pipe(Effect.provideService(Platform, platform), Scope.provide(scope)),
+    );
+    const result = Effect.runPromise(Fiber.join(fiber));
+    if (action === "headless") {
+      finish.resolve();
+      await result;
+      expect(presentationOf(app, source, "sign")).toBeUndefined();
+      expect(app.stepIndex).toBe(0);
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    } else if (action === "installation error") {
+      await expect(result).rejects.toThrow("broken sign");
+    } else if (action === "setup error") {
+      await expect(result).rejects.toThrow("broken setup");
+    } else {
+      await Promise.race([warmup.promise, result]);
+      const sign = presentationOf(app, source, "sign")!.displayed;
+      expect(app.presentation.getField(sign, GlobalTransform3D, "m03")).toBe(10);
+      expect(app.presentation.getField(sign, GlobalTransform3D, "m13")).toBe(5);
+      expect(app.world.stateHash()).toBe(initialHash);
+      expect(app.stepIndex).toBe(0);
+      expect(log).toEqual(["load sign.png", "bind"]);
+      if (action === "cancel") {
+        await Effect.runPromise(Fiber.interrupt(fiber));
+      } else {
+        finish.resolve();
+        await result;
+        app.frame(0);
+        expect(presentationOf(app, source, "sign")?.displayed).toBe(sign);
+        prepareScenePresentation(app);
+        expect(log.splice(2)).toEqual(["input", "frame"]);
+        await Effect.runPromise(render.prepare());
+        await Effect.runPromise(Scope.close(scope, Exit.void));
+      }
+    }
+    expect(app.presentation.disposed).toBe(true);
+    expect(log).toEqual(action === "headless" ? [] : ["load sign.png", "bind", "release"]);
+    expect(setups).toEqual(
+      action === "headless" || action === "installation error" ? [] : ["setup", "cleanup"],
+    );
+  },
+);
 
 // The registry would try its files again by itself, and nobody else does it for the other one.
 test.each(["engine.wasm", "a.png"])(

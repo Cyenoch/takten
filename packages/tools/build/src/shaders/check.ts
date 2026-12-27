@@ -1,6 +1,7 @@
 import {
   isFloatLikeScalar,
   isHalfType,
+  materializeType,
   ShaderCompileError,
   toHighpType,
   TYPE_ABS_FLOAT,
@@ -39,10 +40,22 @@ export const SURFACE_INPUTS: Readonly<Record<string, ShaderType>> = {
   normalMatrix: TYPE_MAT3,
   viewNormal: TYPE_VEC3_F32,
   viewDirection: TYPE_VEC3_F32,
+  horizonVisibility: TYPE_F32,
   depthGap: TYPE_F32,
 };
 
 const BUILTIN_TEXTURE_SAMPLERS = new Set(["uTexture", "uTextureSampler", "uMap", "uMapSampler"]);
+
+export const SPATIAL_BUILTINS = new Set([
+  "mapGrad",
+  "detailGrad",
+  "layerGrad",
+  "mapSize",
+  "uvFootprint",
+  "textureSample",
+  "textureSampleLevel",
+  "textureSampleGrad",
+]);
 
 const DERIVATIVE_BUILTINS = new Set(["dpdx", "dpdy", "dFdx", "dFdy", "fwidth"]);
 
@@ -93,8 +106,7 @@ export class ShaderChecker {
   readonly fns = new Map<string, FnDecl>();
   private readonly reachableFns = new Set<string>();
   private readonly checkingFns = new Set<string>();
-  private readonly checkedFns = new Set<string>();
-  private readonly fnUsesDerivative = new Map<string, boolean>();
+  private readonly checkedFns = new Map<string, { usesDerivative: boolean; discards: boolean }>();
   private readonly builtins: Record<keyof ShaderBuiltinUsage, boolean> = {
     uTime: false,
     uSize: false,
@@ -104,12 +116,15 @@ export class ShaderChecker {
     custom: false,
   };
   private usesDepth = false;
+  private usesHorizon = false;
+  private usesDetail = false;
+  private usesLayers = false;
   private usesUv = false;
   private usesNormal = false;
   private currentReturnType: ShaderType = TYPE_VOID;
   private loopDepth = 0;
   private nonUniformDepth = 0;
-  private sawDiscard = false;
+  private partialExit: "return" | "discard" | undefined;
   private currentFnUsesDerivative = false;
 
   constructor(
@@ -132,11 +147,7 @@ export class ShaderChecker {
         );
       }
       const initType = this.checkExpr(c.init);
-      const finalType =
-        c.declaredType ??
-        (initType.kind === "scalar" && initType.scalar === "abstract-int"
-          ? TYPE_I32
-          : toHighpType(initType));
+      const finalType = c.declaredType ?? materializeType(initType);
       this.assertAssignable(finalType, initType, c.line, c.column, c.name);
       this.consts.set(c.name, finalType);
       this.scopes[0]!.set(c.name, { type: finalType, mutable: false, kind: "const" });
@@ -144,7 +155,12 @@ export class ShaderChecker {
 
     for (const fn of functions) {
       this.checkSpatialName(fn.name, fn.line, fn.column);
-      if (fn.name === "main" || fn.name === "source" || fn.name === "map") {
+      if (
+        fn.name === "main" ||
+        fn.name === "source" ||
+        fn.name === "map" ||
+        (this.spatial && fn.name === "detail")
+      ) {
         throw new ShaderCompileError(
           this.file,
           fn.line,
@@ -236,7 +252,10 @@ export class ShaderChecker {
       stage: "opaque" as const,
       color: this.builtins.source,
       depth: this.usesDepth,
+      ...(this.usesHorizon && { horizon: true }),
       map: this.builtins.map,
+      ...(this.usesDetail && { detail: true }),
+      ...(this.usesLayers && { layers: true }),
       uv: this.usesUv,
       normal: this.usesNormal,
     };
@@ -255,6 +274,7 @@ export class ShaderChecker {
       this.spatial &&
       (name.startsWith("tk") ||
         name === "taktenSurface" ||
+        SPATIAL_BUILTINS.has(name) ||
         Object.hasOwn(SURFACE_INPUTS, name) ||
         Object.hasOwn(BUILTIN_VAR_TYPES, name) ||
         Object.hasOwn(this.uniforms, name))
@@ -346,13 +366,13 @@ export class ShaderChecker {
     const prevReturn = this.currentReturnType;
     const prevLoopDepth = this.loopDepth;
     const prevNonUniformDepth = this.nonUniformDepth;
-    const prevSawDiscard = this.sawDiscard;
+    const prevExit = this.partialExit;
     const prevFnDerivative = this.currentFnUsesDerivative;
 
     this.currentReturnType = fn.returnType;
     this.loopDepth = 0;
     this.nonUniformDepth = 0;
-    this.sawDiscard = false;
+    this.partialExit = undefined;
     this.currentFnUsesDerivative = false;
 
     for (const p of fn.params) {
@@ -366,13 +386,15 @@ export class ShaderChecker {
     }
     this.checkStmts(fn.body, trackBuiltins);
 
-    this.fnUsesDerivative.set(fn.name, this.currentFnUsesDerivative);
-    this.checkedFns.add(fn.name);
+    this.checkedFns.set(fn.name, {
+      usesDerivative: this.currentFnUsesDerivative,
+      discards: this.partialExit === "discard",
+    });
 
     this.currentReturnType = prevReturn;
     this.loopDepth = prevLoopDepth;
     this.nonUniformDepth = prevNonUniformDepth;
-    this.sawDiscard = prevSawDiscard;
+    this.partialExit = prevExit;
     this.currentFnUsesDerivative = prevFnDerivative;
     this.popScope();
     this.checkingFns.delete(fn.name);
@@ -410,12 +432,7 @@ export class ShaderChecker {
             this.assertAssignable(finalType, initType, stmt.line, stmt.column, stmt.name);
           }
         } else {
-          finalType =
-            initType!.kind === "scalar" && initType!.scalar === "abstract-int"
-              ? TYPE_I32
-              : initType!.kind === "scalar" && initType!.scalar === "abstract-float"
-                ? TYPE_F32
-                : initType!;
+          finalType = materializeType(initType!);
         }
         scope.set(stmt.name, {
           type: finalType,
@@ -460,15 +477,11 @@ export class ShaderChecker {
             stmt.cond.column,
           );
         }
-        const beforeDiscard = this.sawDiscard;
         this.nonUniformDepth += 1;
         this.pushScope();
         this.checkStmts(stmt.thenBlock, trackBuiltins);
         this.popScope();
-        const thenDiscard = this.sawDiscard;
-        let elseDiscard = beforeDiscard;
         if (stmt.elseBranch !== undefined) {
-          this.sawDiscard = beforeDiscard;
           if (Array.isArray(stmt.elseBranch)) {
             this.pushScope();
             this.checkStmts(stmt.elseBranch, trackBuiltins);
@@ -476,10 +489,8 @@ export class ShaderChecker {
           } else {
             this.checkStmt(stmt.elseBranch as StmtNode, trackBuiltins);
           }
-          elseDiscard = this.sawDiscard;
         }
         this.nonUniformDepth -= 1;
-        this.sawDiscard = thenDiscard || elseDiscard;
         break;
       }
       case "for": {
@@ -535,7 +546,7 @@ export class ShaderChecker {
         }
         break;
       case "discard":
-        this.sawDiscard = true;
+        this.partialExit = "discard";
         break;
       case "return":
         if (this.currentReturnType.kind === "void") {
@@ -557,6 +568,8 @@ export class ShaderChecker {
           const valType = this.checkExpr(stmt.value, trackBuiltins);
           this.assertAssignable(this.currentReturnType, valType, stmt.line, 1, "return");
         }
+        // An early return leaves the rest of this function running on a subset of fragments.
+        if (this.spatial && this.nonUniformDepth) this.partialExit ??= "return";
         break;
       case "expr":
         this.checkExpr(stmt.expr, trackBuiltins);
@@ -645,6 +658,7 @@ export class ShaderChecker {
 
         if (this.spatial && Object.hasOwn(SURFACE_INPUTS, expr.name)) {
           if (trackBuiltins && expr.name === "depthGap") this.usesDepth = true;
+          if (trackBuiltins && expr.name === "horizonVisibility") this.usesHorizon = true;
           if (trackBuiltins && expr.name === "viewNormal") this.usesNormal = true;
           return SURFACE_INPUTS[expr.name]!;
         }
@@ -693,10 +707,11 @@ export class ShaderChecker {
       }
       case "binary": {
         const lt = this.checkExpr(expr.left, trackBuiltins);
+        const logical = expr.op === "&&" || expr.op === "||";
+        if (logical && this.spatial) this.nonUniformDepth++;
         const rt = this.checkExpr(expr.right, trackBuiltins);
-        if (expr.op === "&&" || expr.op === "||") {
-          return TYPE_BOOL;
-        }
+        if (logical && this.spatial) this.nonUniformDepth--;
+        if (logical) return TYPE_BOOL;
         if (
           expr.op === "==" ||
           expr.op === "!=" ||
@@ -925,7 +940,7 @@ export class ShaderChecker {
     );
   }
 
-  private checkTextureBindingArg(arg: ExprNode, role: "texture" | "sampler"): void {
+  private checkTextureBindingArg(arg: ExprNode, role: "texture" | "sampler"): string {
     if (arg.kind !== "ident") {
       throw new ShaderCompileError(
         this.file,
@@ -947,14 +962,33 @@ export class ShaderChecker {
       );
     }
     arg.inferredType = TYPE_VEC4_F32;
+    return arg.name;
+  }
+
+  private requireUniform(expr: Extract<ExprNode, { kind: "call" }>) {
+    this.currentFnUsesDerivative = true;
+    if (this.nonUniformDepth || this.partialExit) {
+      throw new ShaderCompileError(
+        this.file,
+        expr.line,
+        `derivative builtin "${expr.callee}()" cannot be called in non-uniform control flow (inside branch/loop or after discard or early return)`,
+        expr.column,
+      );
+    }
   }
 
   private inferCall(
     expr: Extract<ExprNode, { readonly kind: "call" }>,
     trackBuiltins: boolean,
   ): ShaderType {
-    if (expr.callee === "textureSample" || expr.callee === "textureSampleLevel") {
-      const expectedArgs = expr.callee === "textureSample" ? 3 : 4;
+    if (
+      expr.callee === "textureSample" ||
+      expr.callee === "textureSampleLevel" ||
+      (this.spatial && expr.callee === "textureSampleGrad")
+    ) {
+      const level = expr.callee === "textureSampleLevel";
+      const gradient = expr.callee === "textureSampleGrad";
+      const expectedArgs = gradient ? 5 : level ? 4 : 3;
       if (expr.args.length !== expectedArgs) {
         throw new ShaderCompileError(
           this.file,
@@ -963,26 +997,76 @@ export class ShaderChecker {
           expr.column,
         );
       }
-      const texArg = expr.args[0]!;
-      const sampArg = expr.args[1]!;
-      this.checkTextureBindingArg(texArg, "texture");
-      this.checkTextureBindingArg(sampArg, "sampler");
-      this.assertAssignable(
-        TYPE_VEC2_F32,
-        this.checkExpr(expr.args[2]!, trackBuiltins),
-        expr.line,
-        expr.column,
-        expr.callee,
-      );
-      if (expr.args[3] !== undefined) this.checkExpr(expr.args[3], trackBuiltins);
-      if (trackBuiltins && texArg.kind === "ident") {
-        if (texArg.name === "uMap") this.builtins.map = true;
-        else if (texArg.name === "uTexture") this.builtins.source = true;
+      const texture = this.checkTextureBindingArg(expr.args[0]!, "texture");
+      const sampler = this.checkTextureBindingArg(expr.args[1]!, "sampler");
+      if (
+        this.spatial &&
+        ((texture !== "uMap" && texture !== "uTexture") || sampler !== texture + "Sampler")
+      ) {
+        throw new ShaderCompileError(
+          this.file,
+          expr.line,
+          `${expr.callee} requires uMap/uMapSampler or uTexture/uTextureSampler`,
+          expr.column,
+        );
+      }
+      for (let i = 2; i < expectedArgs; i++) {
+        const arg = expr.args[i]!;
+        const type = this.checkExpr(arg, trackBuiltins);
+        if (i === 2 || this.spatial)
+          this.assertAssignable(
+            level && i === 3 ? TYPE_F32 : TYPE_VEC2_F32,
+            type,
+            arg.line,
+            arg.column,
+            expr.callee,
+          );
+      }
+      if (this.spatial && texture === "uMap" && expr.callee === "textureSample")
+        this.requireUniform(expr);
+      if (trackBuiltins) {
+        if (texture === "uMap") this.builtins.map = true;
+        else if (texture === "uTexture") this.builtins.source = true;
       }
       return TYPE_VEC4_F32;
     }
 
     const argTypes = expr.args.map((a) => this.checkExpr(a, trackBuiltins));
+
+    if (this.spatial && SPATIAL_BUILTINS.has(expr.callee)) {
+      const size = expr.callee === "mapSize";
+      const footprint = expr.callee === "uvFootprint";
+      const layer = expr.callee === "layerGrad";
+      const expected = size ? 1 : footprint || layer ? 4 : 3;
+      if (argTypes.length !== expected)
+        throw new ShaderCompileError(
+          this.file,
+          expr.line,
+          `${expr.callee} requires ${expected} arguments`,
+          expr.column,
+        );
+      for (const [index, type] of argTypes.entries()) {
+        const arg = expr.args[index]!;
+        this.assertAssignable(
+          size || (layer && index === 0)
+            ? TYPE_I32
+            : footprint && index === 3
+              ? TYPE_F32
+              : TYPE_VEC2_F32,
+          type,
+          arg.line,
+          arg.column,
+          expr.callee,
+        );
+      }
+      if (trackBuiltins) {
+        if (footprint) this.reachableFns.add(expr.callee);
+        else if (layer) this.usesLayers = true;
+        else if (expr.callee === "detailGrad") this.usesDetail = true;
+        else this.builtins.map = true;
+      }
+      return size ? TYPE_VEC2_F32 : footprint ? TYPE_VEC3_F32 : TYPE_VEC4_F32;
+    }
 
     if (expr.typeArg !== undefined) {
       if (expr.args.length === 0) {
@@ -996,24 +1080,29 @@ export class ShaderChecker {
       return expr.typeArg;
     }
 
-    switch (expr.callee) {
-      case "source":
-      case "map": {
-        if (argTypes.length !== 1) {
-          throw new ShaderCompileError(
-            this.file,
-            expr.line,
-            `${expr.callee}(uv) requires exactly 1 vec2<f32> argument`,
-            expr.column,
-          );
-        }
-        this.assertAssignable(TYPE_VEC2_F32, argTypes[0]!, expr.line, expr.column, expr.callee);
-        if (trackBuiltins) {
-          if (expr.callee === "source") this.builtins.source = true;
-          else this.builtins.map = true;
-        }
-        return TYPE_VEC4_F32;
+    if (
+      expr.callee === "source" ||
+      expr.callee === "map" ||
+      (this.spatial && expr.callee === "detail")
+    ) {
+      if (argTypes.length !== 1) {
+        throw new ShaderCompileError(
+          this.file,
+          expr.line,
+          `${expr.callee}(uv) requires exactly 1 vec2<f32> argument`,
+          expr.column,
+        );
       }
+      this.assertAssignable(TYPE_VEC2_F32, argTypes[0]!, expr.line, expr.column, expr.callee);
+      if (this.spatial && expr.callee !== "source") this.requireUniform(expr);
+      if (trackBuiltins) {
+        if (expr.callee === "detail") this.usesDetail = true;
+        else this.builtins[expr.callee] = true;
+      }
+      return TYPE_VEC4_F32;
+    }
+
+    switch (expr.callee) {
       case "f32":
       case "float":
         return TYPE_F32;
@@ -1106,17 +1195,7 @@ export class ShaderChecker {
           expr.column,
         );
       }
-      if (DERIVATIVE_BUILTINS.has(expr.callee)) {
-        this.currentFnUsesDerivative = true;
-        if (this.nonUniformDepth > 0 || this.sawDiscard) {
-          throw new ShaderCompileError(
-            this.file,
-            expr.line,
-            `derivative builtin "${expr.callee}()" cannot be called in non-uniform control flow (inside branch/loop or after discard)`,
-            expr.column,
-          );
-        }
-      }
+      if (DERIVATIVE_BUILTINS.has(expr.callee)) this.requireUniform(expr);
       const arg = argTypes[0]!;
       if (arg.kind === "scalar" && arg.scalar === "abstract-int") {
         return expr.callee === "abs" || expr.callee === "sign" ? arg : TYPE_F32;
@@ -1214,20 +1293,41 @@ export class ShaderChecker {
           expr.column,
         );
       }
-      if (
-        (argTypes[0]!.kind === "scalar" &&
-          argTypes[1]!.kind === "scalar" &&
-          argTypes[0]!.scalar === "bool" &&
-          argTypes[1]!.scalar === "bool") ||
-        (argTypes[0]!.kind === "vec" &&
-          argTypes[1]!.kind === "vec" &&
-          argTypes[0]!.size === argTypes[1]!.size &&
-          argTypes[0]!.scalar === "bool" &&
-          argTypes[1]!.scalar === "bool")
-      ) {
-        return argTypes[0]!;
+      const left = argTypes[0]!;
+      const right = argTypes[1]!;
+      const mask = argTypes[2]!;
+      const scalarMask = mask.kind === "scalar" && mask.scalar === "bool";
+      const vectorMask =
+        mask.kind === "vec" &&
+        mask.scalar === "bool" &&
+        left.kind === "vec" &&
+        mask.size === left.size;
+      if (!scalarMask && !vectorMask) {
+        const arg = expr.args[2]!;
+        throw new ShaderCompileError(
+          this.file,
+          arg.line,
+          "select condition must be bool or a matching boolean vector",
+          arg.column,
+        );
       }
-      return this.combineArithmeticTypes(argTypes[0]!, argTypes[1]!, expr.line, expr.column);
+      if ((left.kind === "scalar" || left.kind === "vec") && left.kind === right.kind) {
+        if (this.typesCompatible(left, right)) return left;
+        if (this.typesCompatible(right, left)) return right;
+        if (
+          left.kind === "scalar" &&
+          right.kind === "scalar" &&
+          ((left.scalar === "abstract-int" && right.scalar === "abstract-float") ||
+            (left.scalar === "abstract-float" && right.scalar === "abstract-int"))
+        )
+          return TYPE_ABS_FLOAT;
+      }
+      throw new ShaderCompileError(
+        this.file,
+        expr.line,
+        `select requires matching scalar or vector values, got ${typeLabel(left)} and ${typeLabel(right)}`,
+        expr.column,
+      );
     }
 
     if (expr.callee === "cross") {
@@ -1305,9 +1405,10 @@ export class ShaderChecker {
       ) {
         this.checkFunction(userFn, trackBuiltins);
       }
-      if (this.fnUsesDerivative.get(userFn.name)) {
+      const checked = this.checkedFns.get(userFn.name)!;
+      if (checked.usesDerivative) {
         this.currentFnUsesDerivative = true;
-        if (this.nonUniformDepth > 0 || this.sawDiscard) {
+        if (this.nonUniformDepth > 0 || this.partialExit) {
           throw new ShaderCompileError(
             this.file,
             expr.line,
@@ -1316,6 +1417,8 @@ export class ShaderChecker {
           );
         }
       }
+      // GLSL ES 3.00 §6.4: discard exits the fragment, return only exits the callee.
+      if (this.spatial && checked.discards) this.partialExit = "discard";
       return userFn.returnType;
     }
 

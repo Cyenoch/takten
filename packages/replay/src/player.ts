@@ -2,11 +2,11 @@ import { EcsError, xxHash32Words, type RawResourceDef } from "@takten/ecs";
 import type { App, SandboxSnapshot } from "@takten/core";
 import { logStepsFrom } from "@takten/log";
 
+import { ReplayError } from "./encoding";
 import { diffWorlds, type EntityDifference } from "./diff";
 import { layoutHash } from "./layout";
 import {
   FORMAT_VERSION,
-  ReplayError,
   hex,
   resolveInputs,
   writeInputs,
@@ -67,13 +67,10 @@ export interface ReplayOptions {
  */
 const LOCAL_COPY = { canonicalNaN: false } as const;
 
-/** Hard default memory ceiling (`128 MiB`) across L0 hot ring, L1 recent ring, and L2 compressed archive. */
-export const DEFAULT_CHECKPOINT_MAX_BYTES = 128 * 1024 * 1024;
 /** Default L0 cursor micro-ring capacity (`16` consecutive steps for `0`-recompute backward stepping). */
 export const DEFAULT_HOT_CAPACITY = 16;
 const DEFAULT_RECENT_WINDOW_STEPS = 1_800; // 30s at 60Hz
 const DEFAULT_ARCHIVE_INTERVAL_STEPS = 300; // 5s at 60Hz
-const COARSE_ANCHOR_STEPS = 1_800; // 30s coarse anchors kept longest under pressure
 
 export interface ReplayCheckpointsOptions {
   /** L0 cursor micro-ring capacity (step spacing = 1). Defaults to `16`. */
@@ -82,8 +79,6 @@ export interface ReplayCheckpointsOptions {
   readonly recentWindowSteps?: number;
   /** L2 `packState` sparse archive spacing in steps (default `300` = 5s at 60Hz). */
   readonly archiveIntervalSteps?: number;
-  /** Hard total memory ceiling in bytes across L0 + L1 + L2 (default `128 MiB`). */
-  readonly maxBytes?: number;
   /** Monotonic millisecond clock used to measure step cost EMA. */
   readonly now?: () => number;
   /**
@@ -121,13 +116,9 @@ function captureSandbox(app: App): SandboxSnapshot | undefined {
   return app.sandbox.participants().length > 0 ? app.sandbox.captureAll() : undefined;
 }
 
-/**
- * Three-tier adaptive Checkpoint pyramid (`L0` 16-step cursor hot ring + `L1` recent EMA dense ring +
- * `L2` `packState` compressed sparse archive) bounded by `maxBytes` (`128 MiB` default).
- */
+/** Cursor snapshots, recent checkpoints spaced by step cost and a sparse compressed archive. */
 export class ReplayCheckpoints {
   readonly hotCapacity: number;
-  readonly maxBytes: number;
   readonly recentWindowSteps: number;
   readonly archiveIntervalSteps: number;
   private readonly sameBeginning: boolean;
@@ -138,14 +129,11 @@ export class ReplayCheckpoints {
   private key = "";
 
   private readonly hot = new Map<number, DenseEntry>();
-  private hotBytes = 0;
 
   private readonly dense = new Map<number, DenseEntry>();
-  private denseBytes = 0;
   private lastDenseStep = -Infinity;
 
   private readonly archive = new Map<number, ArchiveEntry>();
-  private archiveBytes = 0;
   private lastArchivedStep = -Infinity;
   private anchorFirstStep: number | undefined;
 
@@ -153,7 +141,6 @@ export class ReplayCheckpoints {
     this.hotCapacity = options.hotCapacity ?? DEFAULT_HOT_CAPACITY;
     this.recentWindowSteps = options.recentWindowSteps ?? DEFAULT_RECENT_WINDOW_STEPS;
     this.archiveIntervalSteps = options.archiveIntervalSteps ?? DEFAULT_ARCHIVE_INTERVAL_STEPS;
-    this.maxBytes = options.maxBytes ?? DEFAULT_CHECKPOINT_MAX_BYTES;
     this.clockNow = options.now ?? defaultClockNow;
     this.sameBeginning = options.sameBeginning ?? false;
   }
@@ -165,53 +152,59 @@ export class ReplayCheckpoints {
   /**
    * Keeps the state of a game that is being recorded, before the step that it runs next. `lastStepMs` is what its
    * last step took: slow steps are kept more often, so that a seek replays as little time as with fast ones.
-   * Only with `sameBeginning`.
+   * Pass the recorder's `firstStep` when it discards inputs. Only with `sameBeginning`.
    */
-  record(app: App, lastStepMs?: number): void {
+  record(app: App, lastStepMs?: number, firstStep = 0): void {
     if (!this.sameBeginning) {
       throw new Error(
         "[replay] only checkpoints with `sameBeginning` keep states of a running game",
       );
     }
+    this.dropBefore(firstStep);
     if (lastStepMs !== undefined) this.observeStepMs(lastStepMs);
     this.capture(this.key, app, null, { captureHot: false });
   }
 
   /** Drops every checkpoint after `step`: the steps from there on are recorded anew. */
   dropAfter(step: number): void {
-    for (const [at, entry] of this.hot) {
-      if (at <= step) continue;
-      this.hot.delete(at);
-      this.hotBytes -= entry.bytes.byteLength;
+    this.retain(0, step);
+  }
+
+  private dropBefore(firstStep: number): void {
+    if (this.anchorFirstStep === undefined || firstStep <= this.anchorFirstStep) return;
+    this.retain(firstStep, Infinity);
+    this.anchorFirstStep = firstStep;
+  }
+
+  private retain(first: number, last: number): void {
+    for (const at of this.hot.keys()) {
+      if (at < first || at > last) this.hot.delete(at);
     }
-    for (const [at, entry] of this.dense) {
-      if (at <= step) continue;
-      this.dense.delete(at);
-      this.denseBytes -= entry.bytes.byteLength;
+    this.lastDenseStep = -Infinity;
+    for (const at of this.dense.keys()) {
+      if (at < first || at > last) this.dense.delete(at);
+      else this.lastDenseStep = Math.max(this.lastDenseStep, at);
     }
-    for (const [at, entry] of this.archive) {
-      if (at <= step) continue;
-      this.archive.delete(at);
-      this.archiveBytes -= entry.state.packed.byteLength;
+    this.lastArchivedStep = -Infinity;
+    for (const at of this.archive.keys()) {
+      if (at < first || at > last) this.archive.delete(at);
+      else this.lastArchivedStep = Math.max(this.lastArchivedStep, at);
     }
-    this.lastDenseStep = Math.max(-Infinity, ...this.dense.keys());
-    this.lastArchivedStep = Math.max(-Infinity, ...this.archive.keys());
   }
 
   get interval(): number {
     return this._interval;
   }
 
-  /** Total resident bytes across L0, L1, and L2 compressed archive. */
+  /** Snapshot bytes referenced by this replay. Count images shared by the cursor and recent window once. */
   get byteLength(): number {
-    return this.hotBytes + this.denseBytes + this.archiveBytes;
-  }
-
-  /** @internal Number of pre-target steps to warm into L0 during `seek`, bounded by `maxBytes`. */
-  effectiveHotWindow(arenaByteLength: number): number {
-    if (this.hotCapacity <= 0) return 0;
-    const maxSlotsByBudget = Math.floor(this.maxBytes / Math.max(1, arenaByteLength));
-    return Math.max(0, Math.min(this.hotCapacity, maxSlotsByBudget) - 1);
+    let total = 0;
+    for (const [step, entry] of this.hot) {
+      if (this.dense.get(step) !== entry) total += entry.bytes.byteLength;
+    }
+    for (const entry of this.dense.values()) total += entry.bytes.byteLength;
+    for (const entry of this.archive.values()) total += entry.state.packed.byteLength;
+    return total;
   }
 
   /** Number of sparse compressed checkpoints currently held in L2. */
@@ -234,46 +227,42 @@ export class ReplayCheckpoints {
   }
 
   /** @internal Drops everything that belongs to another replay. */
-  claim(key: string): void {
-    if (this.owns(key)) return;
+  claim(key: string, firstStep: number): void {
+    if (this.owns(key)) {
+      this.dropBefore(firstStep);
+      return;
+    }
+    this.clear();
     this.key = key;
+  }
+
+  /** Release this replay's snapshots, including any shared with a fork. */
+  clear(): void {
+    this.key = "";
     this.hot.clear();
-    this.hotBytes = 0;
     this.dense.clear();
-    this.denseBytes = 0;
     this.lastDenseStep = -Infinity;
     this.archive.clear();
-    this.archiveBytes = 0;
     this.lastArchivedStep = -Infinity;
     this.anchorFirstStep = undefined;
   }
 
-  /** @internal Records a hot L0 snapshot at `app.stepIndex` when L0 is enabled and within `maxBytes`. */
+  /** @internal Records a cursor snapshot at `app.stepIndex`. */
   captureHot(key: string, app: App, divergence: Divergence | null): void {
     if (!this.owns(key) || this.hotCapacity <= 0) return;
     const { world, stepIndex } = app;
     if (this.hot.has(stepIndex)) return;
-    const snap = world.snapshot(undefined, LOCAL_COPY);
-    if (snap.byteLength > this.maxBytes) return;
-    this.insertHot(stepIndex, snap, divergence, captureSandbox(app));
-  }
-
-  private insertHot(
-    stepIndex: number,
-    bytes: Uint8Array,
-    divergence: Divergence | null,
-    sandbox: SandboxSnapshot | undefined,
-  ): void {
+    const entry = this.dense.get(stepIndex) ?? {
+      bytes: world.snapshot(undefined, LOCAL_COPY),
+      divergence,
+      sandbox: captureSandbox(app),
+    };
     while (this.hot.size >= this.hotCapacity) {
       const oldest = this.hot.keys().next();
       if (oldest.done) break;
-      const entry = this.hot.get(oldest.value)!;
       this.hot.delete(oldest.value);
-      this.hotBytes -= entry.bytes.byteLength;
     }
-    this.hot.set(stepIndex, { bytes, divergence, sandbox });
-    this.hotBytes += bytes.byteLength;
-    this.enforceBudget();
+    this.hot.set(stepIndex, entry);
   }
 
   /** @internal Exact L0 lookup (`0` `app.step()` fast path). */
@@ -314,44 +303,36 @@ export class ReplayCheckpoints {
         stepIndex - this.lastDenseStep >= this._interval ||
         stepIndex % this._interval === 0);
     if (!due) return;
+    // An older seek can cross dense boundaries that would be evicted immediately.
+    if (stepIndex < this.lastDenseStep - this.recentWindowSteps && !this.archiveDue(stepIndex))
+      return;
 
-    const snap = world.snapshot(undefined, LOCAL_COPY);
-    const entry: DenseEntry = {
-      bytes: snap,
+    const entry = this.hot.get(stepIndex) ?? {
+      bytes: world.snapshot(undefined, LOCAL_COPY),
       divergence,
       sandbox: captureSandbox(app),
     };
-    if (snap.byteLength > this.maxBytes) {
-      this.lastDenseStep = Math.max(this.lastDenseStep, stepIndex);
-      this.promoteToArchive(stepIndex, entry);
-      this.enforceBudget();
-      return;
-    }
     this.dense.set(stepIndex, entry);
-    this.denseBytes += snap.byteLength;
     this.lastDenseStep = Math.max(this.lastDenseStep, stepIndex);
+    this.evictAgedDense(this.lastDenseStep);
+  }
 
-    this.evictAgedDense(stepIndex);
-    this.enforceBudget();
+  private archiveDue(step: number): boolean {
+    return (
+      step === this.anchorFirstStep ||
+      this.lastArchivedStep === -Infinity ||
+      step - this.lastArchivedStep >= this.archiveIntervalSteps
+    );
   }
 
   private promoteToArchive(step: number, entry: DenseEntry): void {
-    if (this.archive.has(step)) return;
-    const isAnchor = step === this.anchorFirstStep;
-    const due =
-      isAnchor ||
-      this.lastArchivedStep === -Infinity ||
-      step - this.lastArchivedStep >= this.archiveIntervalSteps;
-    if (!due) return;
+    if (this.archive.has(step) || !this.archiveDue(step)) return;
     const packed = packState(entry.bytes);
-    if (packed.packed.byteLength > this.maxBytes) return;
-    if (this.byteLength + packed.packed.byteLength > this.maxBytes && !isAnchor) return;
     this.archive.set(step, {
       state: packed,
       divergence: entry.divergence,
       sandbox: entry.sandbox,
     });
-    this.archiveBytes += packed.packed.byteLength;
     if (step > this.lastArchivedStep) this.lastArchivedStep = step;
   }
 
@@ -360,20 +341,16 @@ export class ReplayCheckpoints {
     for (const [step, entry] of this.dense) {
       if (step >= cutoff) continue;
       this.dense.delete(step);
-      this.denseBytes -= entry.bytes.byteLength;
       this.promoteToArchive(step, entry);
     }
   }
 
   /** Retain the dormant source and share immutable snapshots with its independently evictable attempt. */
-  fork(reservedBytes: number): ReplayCheckpoints {
-    if (!this.sameBeginning || reservedBytes < 0 || reservedBytes > this.maxBytes)
-      throw new RangeError("[replay] insufficient checkpoint budget for an attempt");
-    const available = this.maxBytes - reservedBytes;
-    this.enforceBudget(Math.floor(available / 2));
+  fork(): ReplayCheckpoints {
+    if (!this.sameBeginning)
+      throw new Error("[replay] only checkpoints with `sameBeginning` can fork");
     const attempt = new ReplayCheckpoints({
       sameBeginning: true,
-      maxBytes: available - this.byteLength,
       hotCapacity: this.hotCapacity,
       recentWindowSteps: this.recentWindowSteps,
       archiveIntervalSteps: this.archiveIntervalSteps,
@@ -382,52 +359,12 @@ export class ReplayCheckpoints {
     for (const [step, entry] of this.hot) attempt.hot.set(step, entry);
     for (const [step, entry] of this.dense) attempt.dense.set(step, entry);
     for (const [step, entry] of this.archive) attempt.archive.set(step, entry);
-    attempt.hotBytes = this.hotBytes;
-    attempt.denseBytes = this.denseBytes;
-    attempt.archiveBytes = this.archiveBytes;
     attempt.anchorFirstStep = this.anchorFirstStep;
     attempt.lastDenseStep = this.lastDenseStep;
     attempt.lastArchivedStep = this.lastArchivedStep;
+    attempt.emaStepMs = this.emaStepMs;
+    attempt._interval = this._interval;
     return attempt;
-  }
-
-  private enforceBudget(limit = this.maxBytes): void {
-    if (this.byteLength <= limit) return;
-
-    // Evict non-coarse L2 entries first, preserving the earliest anchor step.
-    for (const [step, entry] of this.archive) {
-      if (this.byteLength <= limit) return;
-      if (step === this.anchorFirstStep) continue;
-      if (step % COARSE_ANCHOR_STEPS === 0) continue;
-      this.archive.delete(step);
-      this.archiveBytes -= entry.state.packed.byteLength;
-    }
-    // Evict remaining L2 entries except anchorFirstStep if still over budget.
-    for (const [step, entry] of this.archive) {
-      if (this.byteLength <= limit) return;
-      if (step === this.anchorFirstStep) continue;
-      this.archive.delete(step);
-      this.archiveBytes -= entry.state.packed.byteLength;
-    }
-    // Evict oldest L1 entries if still over budget.
-    for (const [step, entry] of this.dense) {
-      if (this.byteLength <= limit) return;
-      this.dense.delete(step);
-      this.denseBytes -= entry.bytes.byteLength;
-      this.promoteToArchive(step, entry);
-    }
-    // Evict oldest L0 hot entries so L0 + L1 + L2 strictly respects maxBytes even on large Arenas.
-    for (const [step, entry] of this.hot) {
-      if (this.byteLength <= limit) return;
-      this.hot.delete(step);
-      this.hotBytes -= entry.bytes.byteLength;
-    }
-    // Finally, if even anchorFirstStep in L2 exceeds maxBytes, evict it (ReplayPlayer retains `this.start`).
-    for (const [step, entry] of this.archive) {
-      if (this.byteLength <= limit) return;
-      this.archive.delete(step);
-      this.archiveBytes -= entry.state.packed.byteLength;
-    }
   }
 
   /** @internal The latest checkpoint across L0, L1, and L2 at or before `step`. */
@@ -676,7 +613,7 @@ export class ReplayPlayer {
         recording.steps.length,
         hashSteps(recording),
       ]);
-      checkpoints?.claim(this.checkpointKey);
+      checkpoints?.claim(this.checkpointKey, recording.firstStep);
       options.onBoundary?.(recording.firstStep);
       this.start = app.world.snapshot();
       this.startSandbox = captureSandbox(app);
@@ -753,9 +690,7 @@ export class ReplayPlayer {
     if (step === prevPosition || this.restoreHot(step, prevPosition)) return;
 
     const checkpoints = this.options.checkpoints;
-    const warmWindow = checkpoints
-      ? checkpoints.effectiveHotWindow(this.app.world.arenaByteLength)
-      : 0;
+    const warmWindow = Math.max(0, (checkpoints?.hotCapacity ?? 0) - 1);
     const hotFrom = Math.max(this.recording.firstStep, step - warmWindow);
     // The steps before `step` are replayed too, so that going back through them one by one costs nothing.
     this.restoreBefore(

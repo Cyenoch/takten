@@ -30,6 +30,12 @@ Prediction SHALL use only eligible solid fixed geometry from an identified commi
 - **WHEN** a profile requires a moving deck or pushable body, a query is requested before its first commit, or a retained predictor is used after teleport rebinding, scene replacement or restore
 - **THEN** the caller receives a located eligibility, readiness or lifetime failure before publishing a predicted step and can reacquire against a compatible committed boundary
 
+#### Scenario: Isolate capsules sharing a fixed scene
+
+- **WHEN** two characters with different capsule dimensions use the same interaction groups and one teleports or leaves
+- **THEN** the other retains its fixed collision revision and agrees with independent authoritative motion, including when the predicted and applied inputs differ
+- **AND** restoring the world invalidates both the predictors and any unpublished sweep
+
 #### Scenario: Keep remote actors outside the solve
 
 - **WHEN** a visual actor, sensor and unrelated dynamic body cross the path while two Apps sharing one backend selection predict independently

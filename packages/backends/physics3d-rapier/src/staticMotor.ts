@@ -1,5 +1,5 @@
 import type { EntityId } from "@takten/ecs";
-import { hashString, xxHash32Words, type Vec3 } from "@takten/math";
+import { hashString, xxHash32Words, type Vec3, type Pose3D } from "@takten/math";
 import {
   createMotorScratch3D,
   finishMotor3D,
@@ -15,7 +15,8 @@ import {
   type MotorState3D,
 } from "@takten/physics3d";
 import type { Assembly } from "./assembly";
-import { CharacterPlan, checkHeight, finishCharacter } from "./character";
+import { groups } from "./create";
+import { CharacterPlan, checkHeight, finishCharacter, type CharacterInput } from "./character";
 import { StaticIndex, interacts, movingDependency, upright } from "./staticIndex";
 import type { Collider, Definition, Tables } from "./definitions";
 import { rapier3dIdentity } from "./identity";
@@ -41,8 +42,6 @@ export function capsuleFor(tables: Tables, entity: EntityId) {
 }
 
 function sameProfile(a: MotorProfile3D, b: MotorProfile3D) {
-  const x = a.settings,
-    y = b.settings;
   return (
     a.generation === b.generation &&
     a.dt === b.dt &&
@@ -54,6 +53,12 @@ function sameProfile(a: MotorProfile3D, b: MotorProfile3D) {
     a.graceSteps === b.graceSteps &&
     a.bufferSteps === b.bufferSteps &&
     a.verticalLaunch === b.verticalLaunch &&
+    sameSettings(a.settings, b.settings)
+  );
+}
+
+function sameSettings(x: MotorProfile3D["settings"], y: MotorProfile3D["settings"]) {
+  return (
     x.skin === y.skin &&
     x.mass === y.mass &&
     x.maxSlope === y.maxSlope &&
@@ -75,6 +80,10 @@ const noNormals: readonly Vec3[] = Object.freeze([]);
 
 function rounded(v: Vec3) {
   return Object.freeze({ x: Math.fround(v.x), y: Math.fround(v.y), z: Math.fround(v.z) });
+}
+
+function sameVector(a: Vec3, b: Vec3) {
+  return Object.is(a.x, b.x) && Object.is(a.y, b.y) && Object.is(a.z, b.z);
 }
 
 function matchesVector(a: Vec3, b: Vec3) {
@@ -155,9 +164,11 @@ export function checkpoint(
 
 export class StaticScene {
   readonly geometryRevision: number;
-  private readonly index: StaticIndex;
+  private readonly pool: { index: StaticIndex; users: number; revision?: number };
   private readonly scratch = createMotorScratch3D();
-  private readonly plan = new CharacterPlan();
+  private plan = new CharacterPlan();
+  private readonly origin: Pose3D;
+  private planned = false;
   private readonly input;
   private readonly motor;
   private readonly samples: MotorState3D[] = [];
@@ -173,6 +184,7 @@ export class StaticScene {
     readonly capsule: Definition<Collider>,
     readonly profile: MotorProfile3D,
     scratchCapacity: number,
+    peers: Iterable<{ scene: StaticScene }>,
   ) {
     this.bodies = tables.bodies.rows;
     this.colliders = tables.colliders.rows;
@@ -203,6 +215,7 @@ export class StaticScene {
       previous: { grounded: false, halfHeight: capsule.data.halfHeight },
     };
     const pose = source.pose(source.bodyHandles.get(entity)!, new Float32Array(4));
+    this.origin = pose;
     if (!upright(capsule, pose))
       throw new Physics3DValidationError(
         "Collider3D",
@@ -221,7 +234,21 @@ export class StaticScene {
         moving.a,
       );
     }
-    const index = (this.index = new StaticIndex(source, tables, catalog, capsule, scratchCapacity));
+    // Peers on the same layers query exactly the same fixed solids. Each owns
+    // an unindexed capsule, a plan and a committed binding of its own.
+    let pool: StaticScene["pool"] | undefined;
+    for (const { scene } of peers) {
+      if (groups(scene.capsule.data) === groups(capsule.data)) {
+        pool = scene.pool;
+        break;
+      }
+    }
+    this.pool = pool ?? {
+      index: new StaticIndex(source, tables, catalog, capsule, scratchCapacity),
+      users: 0,
+    };
+    this.pool.users++;
+    const { index } = this.pool;
     try {
       index.attach(tables, capsule, pose);
       const { settings: c, dt, gravity, acceleration, braking } = profile;
@@ -246,13 +273,22 @@ export class StaticScene {
           pose.qy,
           pose.qw,
         ]),
-        index.fingerprint(),
+        (this.pool.revision ??= index.fingerprint()),
       );
       this.geometryRevision = xxHash32Words(new Uint32Array(capsule.values.buffer), revision);
     } catch (error) {
-      index.native.free();
+      this.dispose();
       throw error;
     }
+  }
+
+  private get index() {
+    return this.pool.index;
+  }
+
+  dispose() {
+    if (--this.pool.users === 0) this.native.free();
+    else this.index.detach(this.capsule);
   }
 
   get native() {
@@ -264,6 +300,7 @@ export class StaticScene {
   }
 
   matches(source: Native, assembly: Assembly, profile: MotorProfile3D | undefined) {
+    this.planned = false;
     const { tables, placements } = assembly;
     if (!profile || !sameProfile(this.profile, profile) || placements.has(this.entity))
       return false;
@@ -277,7 +314,11 @@ export class StaticScene {
       from.qw !== rotation[3]
     )
       return false;
-    for (const id of placements.keys()) if (this.native.bodyHandles.has(id)) return false;
+    // Shared handles include peers. Classify the previous index using the body
+    // definitions it was built with, before checking the newly committed solids.
+    for (const id of placements.keys())
+      if (this.native.bodyHandles.has(id) && this.bodies.get(id)?.data.type === "fixed")
+        return false;
     if (this.bodies === tables.bodies.rows && this.colliders === tables.colliders.rows) return true;
     if (
       tables.colliders.rows.get(this.capsule.id) !== this.capsule ||
@@ -300,6 +341,35 @@ export class StaticScene {
     return true;
   }
 
+  // Reuse only the fixed-world sweep. The live solver still resolves support,
+  // contacts and the authoritative image after moving all bodies.
+  takePlan(input: CharacterInput, from: Pose3D, solid: Definition<Collider>) {
+    const predicted = this.input;
+    const origin = this.origin;
+    if (
+      !this.planned ||
+      this.capsule !== solid ||
+      input.dt !== predicted.dt ||
+      input.jump !== predicted.jump ||
+      input.halfHeight !== predicted.halfHeight ||
+      input.previous?.grounded !== predicted.previous.grounded ||
+      input.previous.halfHeight !== predicted.previous.halfHeight ||
+      !sameSettings(input.settings, predicted.settings) ||
+      !sameVector(from, origin) ||
+      !Object.is(from.qx, origin.qx) ||
+      !Object.is(from.qy, origin.qy) ||
+      !Object.is(from.qz, origin.qz) ||
+      !Object.is(from.qw, origin.qw) ||
+      !sameVector(input.velocity, predicted.velocity) ||
+      !sameVector(input.displacement, predicted.displacement)
+    )
+      return;
+    this.planned = false;
+    const plan = this.plan;
+    this.plan = new CharacterPlan();
+    return plan;
+  }
+
   advance(
     state: MotorState3D,
     command: number | MotorIntent3D,
@@ -307,6 +377,7 @@ export class StaticScene {
     acceleration?: number,
     stepDt?: number,
   ) {
+    this.planned = false;
     const { entity, profile, geometryRevision, native, index, input, scratch, motor } = this;
     const dt = typeof command === "number" ? stepDt : zOrDt;
     if (dt !== profile.dt)
@@ -355,7 +426,10 @@ export class StaticScene {
     );
     input.jump = movement.jump;
     input.previous.grounded = state.grounded;
-    const plan = index.plan(input, state.center, this.plan);
+    this.origin.x = state.center.x;
+    this.origin.y = state.center.y;
+    this.origin.z = state.center.z;
+    const plan = index.plan(input, this.origin, this.plan);
     index.position(entity, plan.target!);
     const motion = finishCharacter(native, index.queries, input, plan);
     finishMotor3D(motor, motion);
@@ -366,6 +440,7 @@ export class StaticScene {
       this.samples[this.sampleIndex] = result;
       this.sampleIndex = (this.sampleIndex + 1) % 16;
     }
+    this.planned = true;
     return result;
   }
 }

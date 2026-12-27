@@ -1,5 +1,20 @@
 ## ADDED Requirements
 
+### Requirement: Thin exterior shadow for visible characters
+
+An opted-in model or primitive SHALL darken only the immediate exterior of its visible silhouette, within two physical pixels. The effect SHALL respect alpha cutouts, camera clipping and opaque foreground depth. Adjacent marked parts SHALL form a single mask. A view without participants SHALL avoid the extra mask storage and filter work.
+
+#### Scenario: A character aims from cover
+
+- **WHEN** a marked character and weapon overlap in front of the sky and partly behind a solid wall
+- **THEN** the visible exterior has a soft dark edge and the interior of the weapon and character stays unchanged
+- **AND** the wall and HUD retain their colors and a wholly hidden character contributes no outline
+
+#### Scenario: Marked and unmarked instances
+
+- **WHEN** two instances share an opaque mesh and material but only one requests the shadow
+- **THEN** only the marked instance darkens its surroundings and the effect follows its displayed pose
+
 ### Requirement: True Depth-Stencil Attachment for Stencil Cutaway and X-Ray Silhouettes
 
 When a view contains any active `Cutaway3D` with `mode: "stencil"` or any occluded `Silhouette3D` entity, `SpatialDevice` MUST allocate a depth-stencil attachment (`DEPTH24_STENCIL8` / `depth24plus-stencil8`) and execute true hardware stencil masking without throwing or falling back to dither.

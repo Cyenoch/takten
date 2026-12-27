@@ -539,11 +539,13 @@ export interface UpgradeUpstreamWsOptions {
   readonly upstreamPath?: string;
   readonly isStale: () => boolean;
   readonly signal: AbortSignal;
+  /** A 101 with an invalid accept key or protocol, distinct from a refused or interrupted upgrade. */
+  readonly onInvalidUpgrade?: () => void;
   readonly registerBridge: (
     bridge: WsUpstreamBridge,
     protocol: string | undefined,
     headers: IncomingMessage["headers"],
-  ) => void;
+  ) => boolean | Promise<boolean>;
   readonly unregisterBridge: (bridge: WsUpstreamBridge) => void;
   readonly timeoutMs?: number;
 }
@@ -561,6 +563,7 @@ export function upgradeUpstreamWebSocket({
   upstreamPath,
   isStale,
   signal,
+  onInvalidUpgrade,
   registerBridge,
   unregisterBridge,
   timeoutMs = WS_UPGRADE_TIMEOUT_MS,
@@ -610,6 +613,7 @@ export function upgradeUpstreamWebSocket({
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let req: ClientRequest | undefined;
+    let opening: WsUpstreamBridge | undefined;
 
     const cleanup = () => {
       if (timer !== undefined) {
@@ -623,6 +627,7 @@ export function upgradeUpstreamWebSocket({
       if (settled) return;
       settled = true;
       cleanup();
+      if (result instanceof Response) opening?.destroy();
       resolvePromise(result);
     };
 
@@ -724,42 +729,45 @@ export function upgradeUpstreamWebSocket({
         return;
       }
 
-      const accept = res.headers["sec-websocket-accept"];
-      if (accept !== expectedAccept) {
+      const invalidUpgrade = (reason: string) => {
         rawSocket.destroy();
-        finish(invalidHandshakeResponse("upstream_ws_invalid_handshake"));
-        return;
-      }
+        finish(invalidHandshakeResponse(reason));
+        onInvalidUpgrade?.();
+      };
+      if (res.headers["sec-websocket-accept"] !== expectedAccept)
+        return invalidUpgrade("upstream_ws_invalid_handshake");
 
       const rawProto = res.headers["sec-websocket-protocol"];
       let negotiatedProtocol: string | undefined;
       if (rawProto !== undefined) {
-        if (typeof rawProto !== "string") {
-          rawSocket.destroy();
-          finish(invalidHandshakeResponse("upstream_ws_invalid_protocol"));
-          return;
-        }
+        if (typeof rawProto !== "string") return invalidUpgrade("upstream_ws_invalid_protocol");
         const trimmed = rawProto.trim();
         if (
           trimmed.length === 0 ||
           !isValidWsSubprotocolToken(trimmed) ||
           !proposedProtocols.has(trimmed)
         ) {
-          rawSocket.destroy();
-          finish(invalidHandshakeResponse("upstream_ws_invalid_protocol"));
-          return;
+          return invalidUpgrade("upstream_ws_invalid_protocol");
         }
         negotiatedProtocol = trimmed;
       }
 
       const bridge = new WsUpstreamBridge(rawSocket, head, () => unregisterBridge(bridge));
-      registerBridge(bridge, negotiatedProtocol, res.headers);
-      if (signal.aborted || isStale()) {
-        bridge.destroy();
-        finish(unavailableWsResponse(503));
-        return;
-      }
-      finish(acceptSocketUpgrade(bridge, { protocol: negotiatedProtocol }));
+      opening = bridge;
+      const complete = (accepted: boolean) => {
+        if (settled) return;
+        if (!accepted || signal.aborted || isStale()) return finish(unavailableWsResponse(503));
+        finish(acceptSocketUpgrade(bridge, { protocol: negotiatedProtocol }));
+      };
+      const accepted = registerBridge(bridge, negotiatedProtocol, res.headers);
+      if (typeof accepted === "boolean") return complete(accepted);
+      // Keep the original upgrade deadline and abort handler until registration succeeds.
+      const dropped = () => finish(unavailableWsResponse(502));
+      rawSocket.once("close", dropped);
+      accepted.then((ok) => {
+        rawSocket.off("close", dropped);
+        complete(ok && !rawSocket.destroyed);
+      }, dropped);
     });
 
     req.on("error", () => {

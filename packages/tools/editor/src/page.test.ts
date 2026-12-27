@@ -4,6 +4,7 @@ import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
+import { readMaterialTexture } from "@takten/assets";
 import { hashCode } from "@takten/build";
 import { createVoxel } from "@takten/voxel";
 import { findSession } from "@takten/session";
@@ -2121,6 +2122,65 @@ test("editor startup isolates runtime throws during plugins/editor module evalua
     expect(diagnostic).toContain("plugins/editor.tsx");
   } finally {
     await opened.stop?.();
+    await env.dispose();
+  }
+});
+
+test("Assets previews material PNGs while Play reads their imported texels", async () => {
+  const dir = join(root, "material-previews");
+  for (const [path, text] of Object.entries({ ...FILES, "takten.json": '{"name":"materials"}' }))
+    await Bun.write(join(dir, path), text);
+  const textures = [
+    ["stone path.layers.png", "layers", "workbench/assets/puff.png", 48, 48],
+    ["weights.srgba.png", "srgba", "lamp-lit.png", 96, 160],
+  ] as const;
+  for (const [name, , file] of textures)
+    await Bun.write(join(dir, "assets", name), Bun.file(join(EDITOR_FIXTURES, file)));
+  const env = await createEditorTestHost(dir);
+  const { url, token, stop } = await openEditor(env.host, 0);
+  const { origin } = new URL(url);
+  try {
+    await using view = await openWebView({ width: 1280, height: 800 });
+    await view.navigate(`${url}#${token}`);
+    await view.evaluate(CLICK_HELPER);
+    await waitInView(view, 'window.__clickByLabel("Assets")');
+    const result = await fetch(origin + "/api/content/play", {
+      method: "POST",
+      headers: {
+        Origin: origin,
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ source: "disk" }),
+    });
+    if (!result.ok) throw new Error(await result.text());
+    const play = (await result.json()) as { assets: { path: string; version: string }[] };
+    for (const [name, kind, , width, height] of textures) {
+      await waitInView(view, `window.__clickByLabel("${name}")`);
+      for (const parent of [
+        `[role=treeitem][title="assets/${name}"]`,
+        `section[aria-label="${name}"]`,
+      ]) {
+        const selector = JSON.stringify(parent + " img");
+        await waitInView(view, `Boolean(document.querySelector(${selector}))`);
+        expect(
+          await view.evaluate(`(async () => {
+          const image = document.querySelector(${selector});
+          await image.decode();
+          return [image.naturalWidth, image.naturalHeight];
+        })()`),
+        ).toEqual([width, height]);
+      }
+      const version = play.assets.find((asset) => asset.path === name)!.version;
+      const imported = await fetch(
+        `${origin}/assets/${encodeURIComponent(name)}?snapshot=${version}`,
+      );
+      expect(imported.status).toBe(200);
+      const texture = readMaterialTexture(await imported.bytes(), kind);
+      expect([texture.width, texture.height, texture.layers]).toEqual([width, height, 1]);
+    }
+  } finally {
+    await stop?.();
     await env.dispose();
   }
 });

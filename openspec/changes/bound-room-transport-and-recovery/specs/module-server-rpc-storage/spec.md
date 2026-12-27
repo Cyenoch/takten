@@ -31,6 +31,13 @@ Room sends SHALL distinguish acceptance, queued backpressure and failure. Delive
 - **WHEN** one host reports zero buffered bytes, another exposes no byte counter and a Worker exhausts its per-step outbound allowance
 - **THEN** the first reports zero, the second reports unknown and uses acknowledgement and state age, and the rejected Worker send counts as failed
 
+#### Scenario: Maintain a predicted view without movement commands
+
+- **WHEN** an authenticated player or observer receives an eight-part baseline over more than 150 ms on a host without a byte counter
+- **THEN** the host can finish sending the frozen view within one second without waiting for intermediate receipts
+- **AND** after installation, ordinary ping and pong headers can advance delivery while the client has no input to submit, including for distant changes
+- **AND** a transport receipt cannot replace `baselineApplied`. If installation remains unacknowledged for one second after the tail, the host closes only that connection.
+
 ### Requirement: Bounded room traffic under pressure
 
 Each room peer SHALL bound bytes, entries and queue age. Under pressure the sender SHALL prioritize control and reliable results and coalesce only replaceable state before submission. Exceeding inbound limits SHALL force resynchronization without partial publication. Exceeding reliable limits or remaining blocked for one second SHALL close the slow connection.
@@ -40,6 +47,12 @@ Each room peer SHALL bound bytes, entries and queue age. Under pressure the send
 - **WHEN** one connection accumulates 4 KiB, exceeds 16 KiB and later falls to 2 KiB while its neighbour keeps up
 - **THEN** distant updates yield first, ordinary deltas then pause, control and results keep priority and a fresh baseline precedes resumed deltas
 - **AND** the healthy peer continues at its configured rate and an undrained peer closes within the stall limit
+
+#### Scenario: Drain a transient queued write
+
+- **WHEN** a predicted socket queues a baseline tail or delta and drains before reaching a pause threshold
+- **THEN** control waits for drain, start uses the actual send tick, and the latest deferred change resumes without repeating accepted bytes or advancing the control generation
+- **AND** a reset requested during the wait precedes its replacement baseline, and a permanently blocked write or missing receipt cannot leave an unbounded queue
 
 #### Scenario: Hit queue limits independently
 

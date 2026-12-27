@@ -566,6 +566,148 @@ describe("Spatial Follow, Offscreen indicators, and FloatingNumbers (Change #11)
     expect(after!.x).toBeLessThan(beforeX - 10);
   });
 
+  test("successive hits keep separate moving totals beside the projected point", () => {
+    const viewport = { x: 0, y: 0, width: 800, height: 400 };
+    const platform = headlessForTests({ viewport });
+    const app = buildTestApp(
+      createApp()
+        .use(assetsPlugin)
+        .use(headlessRender())
+        .use(textPlugin())
+        .use(uiPlugin({ platform, scale: 1 })),
+    );
+    const render = app.get(Render);
+    render.resize(800, 400, 1);
+    const camera = app.world.spawn();
+    const view = makeView3D(viewport, { x: 0, y: 0, z: 0 }, { camera });
+    render.setViews([view]);
+    const pool = new FloatingNumbers({ merge: 0.14 });
+    const ui = app.get(UiApi);
+    ui.mount(() => FloatingNumberLayer(pool), { safeArea: false });
+    app.frame(STEP);
+    const target = { world: "game", entity: app.world.spawn() } as const;
+    const hit = {
+      space: "3d",
+      at: { x: 0, y: 0, z: -10 },
+      view: viewRefOf(view, { game: app.world }),
+      offset: { x: 51, y: -31 },
+      target,
+    } as const;
+    pool.push3D({ ...hit, value: 65, occurrence: 1 });
+    app.frame(STEP);
+    const first = pool.inspect().items[0]!;
+    for (let i = 0; i < 8; i++) app.frame(STEP);
+    for (let frame = 0; frame < 22; frame++) {
+      if (frame === 0 || frame === 6) {
+        pool.push3D({ ...hit, look: "strong", value: 67, occurrence: 2 + frame });
+      }
+      app.frame(STEP);
+      const [a, b] = pool.inspect().items;
+      expect(a!.visible && b!.visible).toBeTrue();
+      expect(b!.value).toBe(frame < 6 ? 67 : 134);
+      expect(Math.abs(a!.x - b!.x) >= 32 || Math.abs(a!.y - b!.y) >= 25).toBeTrue();
+    }
+    expect(first).toMatchObject({ x: 451, y: 169, worldX: 0, worldY: 0, worldZ: -10 });
+    render.setViews([makeView3D(viewport, { x: 0, y: 0, z: 5 }, { camera, fovY: 0.4 })]);
+    app.frame(STEP);
+    expect(pool.inspect().items[0]!.x).toBeCloseTo(451);
+
+    // A nearby total gaining digits should leave an unrelated hit in place.
+    pool.clearTimeline();
+    render.setViews([view]);
+    pool.push3D({ ...hit, value: 7, occurrence: 5 });
+    const second = {
+      ...hit,
+      offset: { x: 77, y: -31 },
+      target: { ...target, entity: app.world.spawn() },
+    };
+    pool.push3D({ ...second, value: 4, occurrence: 6 });
+    app.frame(STEP);
+    const original = pool.inspect().items;
+    expect(original.map((item) => item.x)).toEqual([451, 477]);
+    pool.push3D({ ...second, value: 118, occurrence: 7 });
+    app.frame(STEP);
+    const [steady, expanded] = pool.inspect().items;
+    expect(steady!.x).toBe(451);
+    expect(steady!.y).toBeLessThan(original[0]!.y);
+    expect(steady!.y).toBeGreaterThan(original[0]!.y - 5);
+    expect(expanded!.value).toBe(122);
+    expect(
+      Math.abs(steady!.x - expanded!.x) >= 32 || Math.abs(steady!.y - expanded!.y) >= 25,
+    ).toBeTrue();
+
+    // A smaller incoming number has to clear the larger one, even if the
+    // preferred side is outside the camera's split-screen viewport.
+    pool.clearTimeline();
+    const split = { x: 400, y: 0, width: 400, height: 400 };
+    render.setViews([makeView3D(split, { x: 0, y: 0, z: 0 }, { camera })]);
+    const edge = { ...hit, at: { x: -5.6, y: 5.6, z: -10 }, offset: { x: -35, y: -31 } };
+    pool.push3D({ ...edge, look: "strong", value: 100, occurrence: 10 });
+    pool.push3D({ ...edge, value: 9, occurrence: 11 });
+    for (let frame = 0; frame < 25; frame++) {
+      if (frame === 4) pool.push3D({ ...edge, value: 115, occurrence: 12 });
+      app.frame(STEP);
+      const [large, small] = pool.inspect().items;
+      expect(large!.visible && small!.visible).toBeTrue();
+      expect(large!.x).toBeGreaterThanOrEqual(430);
+      expect(large!.y).toBeGreaterThanOrEqual(14);
+      expect(small!.x).toBeGreaterThanOrEqual(frame < 4 ? 406 : 418);
+      expect(small!.y).toBeGreaterThanOrEqual(9);
+      expect(Math.abs(large!.x - small!.x) >= 48 || Math.abs(large!.y - small!.y) >= 25).toBeTrue();
+    }
+    render.setViews([makeView3D(split, { x: 3, y: 0, z: 0 }, { camera })]);
+    app.frame(STEP);
+    expect(pool.inspect().visible).toBe(0);
+  });
+
+  test("a projected total clears the sight on a camera turn and returns after occlusion", () => {
+    const viewport = { x: 400, y: 0, width: 400, height: 400 };
+    const platform = headlessForTests({ viewport: { width: 800, height: 400 } });
+    const app = buildTestApp(
+      createApp()
+        .use(assetsPlugin)
+        .use(headlessRender())
+        .use(textPlugin())
+        .use(uiPlugin({ platform, scale: 2 })),
+    );
+    const render = app.get(Render);
+    render.resize(800, 400, 1);
+    const camera = app.world.spawn();
+    const view = makeView3D(viewport, { x: 0, y: 0, z: 0 }, { camera });
+    render.setViews([view]);
+    let blocked = { x: 280, y: 80, width: 40, height: 40 };
+    const pool = new FloatingNumbers({ avoid: () => [blocked] });
+    app.get(UiApi).mount(() => FloatingNumberLayer(pool), { safeArea: false });
+    app.frame(STEP);
+    const hit = {
+      space: "3d",
+      at: { x: 0, y: 0, z: -10 },
+      view: viewRefOf(view, { game: app.world }),
+      offset: { x: 60, y: 0 },
+      target: { world: "game", entity: app.world.spawn() },
+    } as const;
+    pool.push3D({ ...hit, value: 17, occurrence: 1 });
+    app.frame(STEP);
+    expect(pool.inspect().items[0]!.x).toBeCloseTo(360);
+    render.setViews([makeView3D(viewport, { x: 3.46, y: 0, z: 0 }, { camera })]);
+    for (let frame = 0; frame < 12; frame++) {
+      if (frame === 3) pool.push3D({ ...hit, value: 85, occurrence: 2 });
+      app.frame(STEP);
+      const item = pool.inspect().items[0]!;
+      expect(item.visible).toBeTrue();
+      expect(item.value).toBe(frame < 3 ? 17 : 102);
+      expect(item.x).toBeGreaterThanOrEqual(215);
+      expect(item.x).toBeLessThanOrEqual(385);
+      expect(Math.abs(item.x - 300) >= 35 || Math.abs(item.y - 100) >= 30).toBeTrue();
+    }
+    blocked = { x: 200, y: 0, width: 200, height: 200 };
+    app.frame(STEP);
+    expect(pool.inspect()).toMatchObject({ active: 1, visible: 0 });
+    blocked = { x: 0, y: 0, width: 100, height: 200 };
+    app.frame(STEP);
+    expect(pool.inspect().items[0]).toMatchObject({ worldX: 0, visible: true, value: 102 });
+  });
+
   test("Rewind across slot reuse (two seats, priority retirement, slot recycling, timeline restore)", () => {
     const platform = headlessForTests({
       viewport: {
@@ -830,6 +972,8 @@ function movingHitScene(
   events: (step: number) => { damage?: number; heal?: number; occurrence?: number } = () => ({
     damage: 1,
   }),
+  merge = false,
+  pool = new FloatingNumbers<"strong">(),
 ) {
   const hit = defineEvent("DisplayHit", () => ({ id: NULL_ENTITY, value: 0, occurrence: 0 }));
   const heal = defineEvent("DisplayHeal", () => ({ id: NULL_ENTITY, value: 0 }));
@@ -872,15 +1016,15 @@ function movingHitScene(
   const view = makeView3D({ x: 0, y: 0, width: 800, height: 400 }, { x: 0, y: 0, z: 0 });
   app.get(Render).setViews([view]);
   const ref = viewRefOf(view, { game: app.world });
-  const pool = new FloatingNumbers();
   app.get(UiApi).mount(() => FloatingNumberLayer(pool));
   app.onceEvent(
     hit,
-    (e) => e.id,
+    (e) => (merge ? e.occurrence : e.id),
     (e) =>
       pool.push3D({
         space: "3d",
         at: { world: "game", entity: e.id },
+        target: merge ? { world: "game", entity: e.id } : undefined,
         view: ref,
         value: e.value,
         look: "strong",
@@ -894,6 +1038,7 @@ function movingHitScene(
       pool.push3D({
         space: "3d",
         at: { world: "game", entity: e.id },
+        target: merge ? { world: "game", entity: e.id } : undefined,
         view: ref,
         value: e.value,
         look: "heal",
@@ -902,6 +1047,223 @@ function movingHitScene(
   );
   return { app, actor, pool };
 }
+
+test.each(["discard", "replace", "replay", "discard-first"])(
+  "a merged number reflects the surviving deliveries after correction: %s",
+  (correction) => {
+    let corrected = false;
+    const { app, pool } = movingHitScene((step) => {
+      if (step === 0) return corrected && correction === "discard-first" ? {} : { damage: 17 };
+      if (corrected && correction === "discard") return {};
+      if (corrected && correction === "replace") return { damage: 34, occurrence: 3 };
+      return { damage: 17 };
+    }, true);
+    const start = app.world.snapshot();
+    app.step();
+    app.frame(0);
+    const first = app.world.snapshot();
+    const original = pool.inspect().items[0]!;
+    app.step();
+    app.frame(0);
+    expect(pool.inspect().items.map((item) => item.value)).toEqual([34]);
+    corrected = true;
+    const droppedFirst = correction === "discard-first";
+    app.world.restore(droppedFirst ? start : first);
+    app.stepN(droppedFirst ? 2 : 1);
+    app.frame(0);
+    const items = pool.inspect().items;
+    const expected = { discard: 17, replace: 51, replay: 34, "discard-first": 17 };
+    expect(items.map((item) => item.value)).toEqual([expected[correction]]);
+    expect(items[0]!.occurrence).toBe(droppedFirst ? 1 : 0);
+    expect(items[0]!.worldX).toBeCloseTo(original.worldX + Number(droppedFirst));
+  },
+);
+
+test("a merged hit returns once when the correction spans several displayed frames", () => {
+  const { app, pool } = movingHitScene((step) => ({ damage: step ? 34 : 17 }), true);
+  const start = app.world.snapshot();
+  const values = () => pool.inspect().items.map((item) => item.value);
+  app.stepN(2);
+  app.frame(0);
+  expect(values()).toEqual([51]);
+  const first = pool.inspect().items[0]!;
+  app.world.restore(start);
+  app.frame(0);
+  expect(values()).toEqual([]);
+  app.step();
+  app.frame(0);
+  expect(values()).toEqual([17]);
+  app.step();
+  app.frame(0);
+  app.frame(0);
+  expect(values()).toEqual([51]);
+  expect(pool.inspect().items[0]!.worldX).toBe(first.worldX);
+});
+
+test("a later hit can reclaim a merged total after the earlier hits have faded during replay", () => {
+  const { app, pool } = movingHitScene(
+    (step) => {
+      if (step === 0 || step === 12) return { damage: 17 };
+      return step === 6 ? { damage: 34 } : {};
+    },
+    true,
+    new FloatingNumbers({
+      merge: 0.14,
+      looks: { strong: { color: "#ffffff", fontSize: 17, duration: 0.53, pop: 1.18, rise: 27 } },
+    }),
+  );
+  app.frame(STEP);
+  const afterFirst = app.world.snapshot();
+  const original = pool.inspect().items[0]!;
+  for (let i = 0; i < 32; i++) app.frame(STEP);
+  expect(pool.inspect().items.map((item) => item.value)).toEqual([68]);
+
+  app.world.restore(afterFirst);
+  // At 0.55s and 0.633s the confirmed subtotal has expired. The third hit lasts until 0.73s.
+  for (let i = 0; i < 2; i++) {
+    app.frame(5 * STEP);
+    expect(pool.size).toBe(0);
+  }
+  app.frame(5 * STEP);
+  expect(pool.inspect().items).toMatchObject([
+    { value: 68, visible: true, occurrence: original.occurrence, worldX: original.worldX },
+  ]);
+  app.frame(0);
+  expect(pool.activeSize).toBe(0);
+});
+
+test.each([1, 2])(
+  "a new heal takes an expired slot before a pending total (capacity %i)",
+  (max) => {
+    let replay = false;
+    const look = { color: "#ffffff", fontSize: 17, duration: 0.53, pop: 1.18, rise: 27 } as const;
+    const { app, pool } = movingHitScene(
+      (step) => {
+        if (step === 0) return !replay && max === 2 ? { damage: 17, heal: 9 } : { damage: 17 };
+        if (step === 4 && replay) return { heal: 50 };
+        if (step === 6 || step === 12) return { damage: 17 };
+        return {};
+      },
+      true,
+      new FloatingNumbers({
+        max,
+        merge: 0.14,
+        looks: { strong: look, heal: { ...look, priority: 2 } },
+      }),
+    );
+    const start = app.world.snapshot();
+    const amounts = () =>
+      pool
+        .inspect()
+        .items.map((item) => item.value)
+        .sort((a, b) => a - b);
+    for (let i = 0; i < 32; i++) app.frame(STEP);
+    expect(amounts()).toEqual(max === 1 ? [51] : [9, 51]);
+
+    replay = true;
+    app.world.restore(start);
+    app.stepN(5);
+    app.frame(0);
+    expect(amounts()).toEqual([50]);
+    app.stepN(8);
+    app.frame(0);
+    expect(amounts()).toEqual(max === 1 ? [50] : [50, 51]);
+  },
+);
+
+test.each([0, 2])(
+  "reclaim pending totals by priority, then by age (damage priority %i)",
+  (priority) => {
+    let corrected = false;
+    const look = { color: "#ffffff", fontSize: 17, duration: 0.53, pop: 1, rise: 8 } as const;
+    const { app, pool } = movingHitScene(
+      (step) => {
+        if (step === 0 || step === 6 || step === 12) return { damage: 17, heal: 10 };
+        return corrected && step === 4 ? { damage: 50 } : {};
+      },
+      true,
+      new FloatingNumbers({
+        max: 2,
+        merge: 0.14,
+        looks: { strong: { ...look, priority }, heal: look },
+      }),
+    );
+    app.frame(STEP);
+    const first = app.world.snapshot();
+    for (let i = 0; i < 32; i++) app.frame(STEP);
+    const amounts = () =>
+      pool
+        .inspect()
+        .items.map((item) => item.value)
+        .sort((a, b) => a - b);
+    expect(amounts()).toEqual([30, 51]);
+    corrected = true;
+    app.world.restore(first);
+    app.stepN(4);
+    app.frame(STEP);
+    expect(amounts()).toEqual([50]);
+    expect(pool.inspect().retirements).toMatchObject([
+      {
+        action: "evicted",
+        reason: "pending-replay",
+        victimLook: priority ? "heal" : "strong",
+        victimBorn: 0,
+      },
+    ]);
+    app.stepN(8);
+    app.frame(STEP);
+    expect(amounts()).toEqual(priority ? [50, 51] : [30, 50]);
+  },
+);
+
+test("a new heal can use a high priority slot that expired before the placement pass", () => {
+  const { app, pool } = movingHitScene(
+    (step) => (step === 0 ? { damage: 17 } : step === 18 ? { heal: 22 } : {}),
+    false,
+    new FloatingNumbers({
+      max: 1,
+      looks: {
+        strong: { color: "#ffffff", fontSize: 17, duration: 0.29, pop: 1, rise: 8, priority: 2 },
+      },
+    }),
+  );
+  for (let i = 0; i <= 18; i++) app.frame(STEP);
+  expect(pool.inspect()).toMatchObject({ items: [{ value: 22, look: "heal" }], retirements: [] });
+});
+
+test("a long merge window never revives expired damage", () => {
+  const { app, pool } = movingHitScene(
+    (step) => (step === 0 || step === 18 ? { damage: 17 } : {}),
+    true,
+    new FloatingNumbers({
+      merge: 0.4,
+      looks: { strong: { color: "#ffffff", fontSize: 17, duration: 0.29, pop: 1, rise: 8 } },
+    }),
+  );
+  for (let i = 0; i <= 18; i++) app.frame(STEP);
+  expect(pool.inspect().items).toMatchObject([{ value: 17, occurrence: 18 }]);
+});
+
+test("a new heal during correction leaves room for the original hit to return", () => {
+  let correcting = false;
+  const { app, pool } = movingHitScene((step) =>
+    step === 1 ? { damage: 34 } : correcting ? { heal: 12 } : {},
+  );
+  const start = app.world.snapshot();
+  app.stepN(2);
+  app.frame(0);
+  const original = pool.inspect().items[0]!;
+  correcting = true;
+  app.world.restore(start);
+  app.step();
+  app.frame(0);
+  expect(pool.inspect().items.map((item) => item.value)).toEqual([12]);
+  app.step();
+  app.frame(0);
+  const items = pool.inspect().items;
+  expect(items.map((item) => item.value).sort((a, b) => a - b)).toEqual([12, 34]);
+  expect(items.find((item) => item.value === 34)?.worldX).toBe(original.worldX);
+});
 
 test("partial rollback keeps earlier and replayed hits and drops the discarded prediction", () => {
   const { app, pool } = movingHitScene();

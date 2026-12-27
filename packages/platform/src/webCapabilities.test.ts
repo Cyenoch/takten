@@ -136,8 +136,8 @@ function withMockBrowserDom<T>(
   }
 }
 
-function openWebPlatform(scope: Scope.Scope) {
-  const layer = webPlatform({ container: document.createElement("div") });
+function openWebPlatform(scope: Scope.Scope, inputEnabled?: () => boolean) {
+  const layer = webPlatform({ container: document.createElement("div"), inputEnabled });
   return Context.get(Effect.runSync(Layer.buildWithScope(layer, scope)), Platform);
 }
 
@@ -182,6 +182,101 @@ describe("web platform input capabilities", () => {
         Effect.runSync(Scope.close(scope, Exit.void));
       }
     });
+  });
+
+  test("inactive views leave browser keys alone and still release keys they accepted", () => {
+    withMockBrowserDom({}, ({ windowTarget }) => {
+      const scope = Scope.makeUnsafe();
+      let enabled = false;
+      try {
+        const { input } = openWebPlatform(scope, () => enabled);
+        const seen: string[][] = [];
+        input.onEvent((event) => {
+          if (event.type === "keydown" || event.type === "keyup")
+            seen.push([event.type, event.code]);
+        });
+        const key = (type: string, code: string, modifiers: Partial<KeyboardEvent> = {}) => {
+          const event = Object.assign(new Event(type, { cancelable: true }), {
+            code,
+            ...modifiers,
+          });
+          windowTarget.dispatchEvent(event);
+          return event.defaultPrevented;
+        };
+        expect(key("keydown", "KeyC", { ctrlKey: true })).toBe(false);
+        expect(key("keydown", "Space")).toBe(false);
+        enabled = true;
+        key("keyup", "KeyC");
+        expect(key("keydown", "Space", { repeat: true })).toBe(true);
+        expect(seen).toEqual([]);
+        expect(key("keydown", "Space")).toBe(true);
+        expect(key("keydown", "Space", { repeat: true })).toBe(true);
+        enabled = false;
+        expect(key("keydown", "Space", { repeat: true })).toBe(false);
+        key("keyup", "Space");
+        key("keyup", "Space");
+        enabled = true;
+        key("keydown", "Space");
+        expect(seen).toEqual([
+          ["keydown", "Space"],
+          ["keyup", "Space"],
+          ["keydown", "Space"],
+        ]);
+      } finally {
+        Effect.runSync(Scope.close(scope, Exit.void));
+      }
+    });
+  });
+
+  test("an inactive view neither locks the keyboard nor reads the gamepads", () => {
+    let reads = 0;
+    withMockBrowserDom(
+      {
+        getGamepads: () => {
+          reads++;
+          return [];
+        },
+      },
+      ({ windowTarget }) => {
+        const scope = Scope.makeUnsafe();
+        let locked = false;
+        let enabled = false;
+        Object.assign(navigator, {
+          keyboard: {
+            lock: async () => {
+              locked = true;
+            },
+            unlock: () => {
+              locked = false;
+            },
+          },
+        });
+        try {
+          const { input } = openWebPlatform(scope, () => enabled);
+          Object.assign(document, { fullscreenElement: document.body });
+          document.dispatchEvent(new Event("fullscreenchange"));
+          windowTarget.dispatchEvent(new Event("gamepadconnected"));
+          expect(input.getGamepads()).toEqual([]);
+          expect(locked).toBe(false);
+          expect(reads).toBe(0);
+          enabled = true;
+          document.dispatchEvent(new Event("fullscreenchange"));
+          input.getGamepads();
+          expect(locked).toBe(true);
+          expect(reads).toBe(1);
+          enabled = false;
+          windowTarget.dispatchEvent(new Event("blur"));
+          expect(locked).toBe(false);
+          expect(input.getGamepads()).toEqual([]);
+          expect(reads).toBe(1);
+          enabled = true;
+          windowTarget.dispatchEvent(new Event("focus"));
+          expect(locked).toBe(true);
+        } finally {
+          Effect.runSync(Scope.close(scope, Exit.void));
+        }
+      },
+    );
   });
 
   test("fullscreen keyboard lock releases on exit and platform disposal", () => {

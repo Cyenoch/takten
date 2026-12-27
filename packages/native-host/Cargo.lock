@@ -305,6 +305,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsp-core"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4132db3acddeabbedabfc40c0079472b73289a248e345b49e2c56b493a63a7a2"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1585,6 +1594,7 @@ dependencies = [
  "bytemuck",
  "cosmic-text",
  "cpal",
+ "dsp-core",
  "image",
  "pollster",
  "sdl3",

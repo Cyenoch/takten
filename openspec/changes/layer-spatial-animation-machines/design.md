@@ -103,6 +103,17 @@ Use one internal same-World layer entity per binding with the existing machine s
 3. Apply existing one-shots. Extract only base root translation and yaw and pass them once through `characterMotion`. Apply reach and aim, existing secondary motion, socket evaluation and palette generation. All live cameras, shadows and picks reuse the same actor sample. Retain the held picture's previous pose for picks.
 4. Filter direction and interruption with the existing active-layer rules. Muted layers emit nothing. Sort eligible crossings by traversal time, layer order, track and event index, preserving each loop crossing. Markers include binding generation and crossing ordinal. Default seeks are silent. A synchronous forward presentation seek with markers delivers them after posing and consumes them before the next frame.
 
+### Consume the displayed pose in the same frame
+
+Use the existing stable numeric ordering of `App.frame` callbacks. Equal orders follow registration order, so they cannot express a dependency between plugins. After step events are delivered, run the following `FRAME_ORDER` positions in sequence.
+
+1. `input` polls live controls on playing frames. `bindings` reconciles the scene's presentation entities.
+2. `poseInput` writes the current actor basis, animation controls and one-shots. `animation` flushes pending presentation entities, solves the pose and dresses it. `modelPlayback` then updates direct clip clocks, including changes made by animation tracks.
+3. `sockets` reads the solved pose and starts effects. `effects` samples new plays at age zero and advances existing ones once. Before transform propagation, a presentation socket or attached item must compose current local transforms along its hierarchy. Simulation anchors still interpolate at the displayed alpha.
+4. `transforms` propagates 2D and 3D presentation changes before `views`. Ordinary callbacks at order zero, including particles, still see the current views. Effect admission finishes after particles, and a second propagation picks up later writes before `draw`.
+
+Pause and single-step use the existing presentation callbacks and clock rules. A paused display holds the sampled play. A single step delivers its events once. Resume advances from the held play without replaying the shot. No extra simulation step or frame pass is needed.
+
 ### Runtime and restore
 
 Preserve integer animation ticks and the existing rounding points. Simulation uses `@takten/math` and fixed-step Arena state, including layer generations, phases, pending transitions and parameters. Rebuild derived bindings on restore in stable order. Keep irreversible presentation delivery out of resimulation and clear obsolete interpolation on seek, model swap and timeline change. A late mesh samples the current phase. Headless simulation resolves roots, sockets and events without a GPU.

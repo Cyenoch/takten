@@ -7,6 +7,7 @@ import {
   definePlugin,
   ENGINE_ROOT,
   enginePackageDir,
+  enginePackages,
   isMiniGameTarget,
   miniGameConfig,
   platformOf,
@@ -175,7 +176,7 @@ function mobileFragmentPrecisionCheck({ project, target }: BuildOutput): CheckRe
  * Authoring files, table schemas, i18n compilers, raw CSV/ICU parsers, and direct business imports
  * of host-only `.takten/tables.data.ts` must never enter a device bundle.
  */
-function toolsCode({ project, modules, inputs, imports }: BuildOutput): string[] {
+function toolsCode({ project, modules, inputs, imports, target }: BuildOutput): string[] {
   const authPath = authoringFile(project);
   const own = existsSync(authPath) ? realpathSync(authPath) : undefined;
   const folder = join(realpathSync(project.root), "plugins/");
@@ -242,7 +243,7 @@ function toolsCode({ project, modules, inputs, imports }: BuildOutput): string[]
   }
 
   // Only the generated host entrypoint (`.takten/main.ts`) may import `.takten/tables.data.ts`.
-  const hostEntry = generatedEntry(project);
+  const hostEntry = generatedEntry(project, target);
   const tablesDataFile = generatedModule(project, "tables.data");
   const realTablesData = existsSync(tablesDataFile) ? realpathSync(tablesDataFile) : tablesDataFile;
   const badImporters: string[] = [];
@@ -665,7 +666,7 @@ function classifyServerLeakTarget(
 }
 
 /**
- * Audits all client builds (`web`, `wechat`, `douyin`) for zero server-only or Bun/Node leaks,
+ * Audits all client builds for server-only or Bun/Node leaks,
  * including `external` import edges preserved by `bundle.ts`.
  */
 export function serverLeakCheck({
@@ -704,7 +705,8 @@ export function serverLeakCheck({
     });
   };
 
-  const nativePlatformFile = realOf(join(ENGINE_ROOT, "platform", "src", "native.ts"));
+  const nativeEntry = target === "native" && enginePackages("game").get("@takten/platform/native");
+  const nativePlatformFile = nativeEntry && realOf(nativeEntry);
   const allowedNativeBuiltins = new Set([
     "bun:ffi",
     "bun:wrap",

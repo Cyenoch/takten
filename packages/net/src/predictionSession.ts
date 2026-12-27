@@ -49,10 +49,11 @@ export interface PredictionSession {
 export class PredictionLink {
   private received: number;
   private sent: number;
-  private probe: number | undefined;
+  private probe: { gen: number; nonce: number } | undefined;
+  private pending?: { tick: number; gen: number; control: RoomControl; since: number }[];
   private headerTime = 0;
   unansweredSince: number | undefined;
-  lastProgress: number | undefined;
+  acknowledgedPacket = 0;
   jitter = 0;
   private windowStart: number | undefined;
   private arrivals = 0;
@@ -95,11 +96,15 @@ export class PredictionLink {
       ...this.peer.delivery.outgoing(),
     };
   }
-  write(bytes: Uint8Array, reliable = true): boolean {
+  write(bytes: Uint8Array, required = true): boolean {
     if (this.peer.isGone) return false;
-    const result = this.context.transport().send(this.peer.id, bytes, reliable);
+    if (bytes[0] !== WorldMessage.control && this.pending?.length) return false;
+    // A delta can be declined before acceptance. Once sent, its removals
+    // must arrive before any later frame on the same prediction link.
+    const transport = this.context.transport();
+    const result = transport.send(this.peer.id, bytes, required || transport.lossy);
     if (this.peer.isGone) return false;
-    if (result === "closed" || (result === "dropped" && reliable))
+    if (result === "closed" || (result === "dropped" && required))
       this.context.drop(this.peer, "prediction connection closed");
     if (result === "dropped" || result === "closed") return false;
     if (bytes[0] !== WorldMessage.messages) {
@@ -114,8 +119,21 @@ export class PredictionLink {
     this.peer.delivery.accepted([], this.sent);
     return true;
   }
-  control(tick: number, gen: number, c: RoomControl) {
-    if (!this.send(controlBytes(this.header(tick), gen, c)) && !this.peer.isGone)
+  get waitingForDrain() {
+    return !!this.pending?.length || !!this.context.transport().isBackpressured?.(this.peer.id);
+  }
+  control(tick: number, gen: number, control: RoomControl) {
+    if (this.waitingForDrain) {
+      // Queue only unsent controls. Their packet numbers and ACKs belong to the eventual write.
+      const pending = (this.pending ??= []);
+      if (pending.length >= 64) return this.context.drop(this.peer, "control queue overflow");
+      pending.push({ tick, gen, control, since: this.context.now() });
+      return;
+    }
+    this.sendControl(tick, gen, control);
+  }
+  private sendControl(tick: number, gen: number, control: RoomControl) {
+    if (!this.send(controlBytes(this.header(tick), gen, control)) && !this.peer.isGone)
       this.context.drop(this.peer, "control send declined");
   }
   valid(h: PacketHeader) {
@@ -127,7 +145,7 @@ export class PredictionLink {
     this.received = this.peer.receivedAt;
     const { delivery, link } = this.peer;
     if (delivery.receive(h).hasAnswer) {
-      this.lastProgress = this.received;
+      this.acknowledgedPacket = h.newest;
       this.unansweredSince = delivery.isUnanswered ? this.received : undefined;
     }
     const old = link.rtt;
@@ -144,17 +162,28 @@ export class PredictionLink {
       this.context.drop(this.peer, "prediction timed out");
       return;
     }
-    if (
-      !this.context.transport().isBackpressured?.(this.peer.id) &&
-      this.probe === undefined &&
-      now - Math.max(this.sent, this.received) >= 1000
-    ) {
-      this.probe = now >>> 0;
-      this.control(tick, gen, { op: "ping", nonce: this.probe });
+    while (this.pending?.length) {
+      const next = this.pending[0]!;
+      if (now - next.since >= 1000) return this.context.drop(this.peer, "control write stalled");
+      if (this.context.transport().isBackpressured?.(this.peer.id)) return;
+      this.pending.shift();
+      this.sendControl(next.tick, next.gen, next.control);
+      if (this.peer.isGone) return;
     }
+    if (now - this.sent >= 1000) this.ping(tick, gen);
+  }
+  ping(tick: number, gen: number) {
+    // The peer drops pings from a prior control generation on a baseline change.
+    if (this.probe?.gen === gen || this.waitingForDrain) return;
+    const nonce = this.context.now() >>> 0;
+    this.probe = { gen, nonce };
+    this.control(tick, gen, { op: "ping", nonce });
   }
   respond(h: PacketHeader, op: "ping" | "pong", nonce: number, tick: number, gen: number) {
-    requireWire(op === "ping" || nonce === this.probe, "unexpected pong");
+    requireWire(
+      op === "ping" || (this.probe?.gen === gen && this.probe.nonce === nonce),
+      "unexpected pong",
+    );
     this.accept(h);
     if (op === "ping") this.control(tick, gen, { op: "pong", nonce });
     else this.probe = undefined;

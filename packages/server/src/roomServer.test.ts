@@ -214,6 +214,14 @@ test("the HTTP directory, CORS, bound WebSockets, ready roster and drain share o
             },
           },
           result: () => Effect.fail(new Closed({ roomId: "" })),
+          resultPage: ({ playerId }, matchId, page) => {
+            const room = rooms
+              .listRooms()
+              .find((candidate) => candidate.roomInstanceId === matchId);
+            const owner = room?.seats.roster()?.players.find((p) => p.playerId === playerId);
+            if (!owner || page !== "record/1") return Effect.fail(new Closed({ roomId: "" }));
+            return Effect.succeed({ state: "complete" as const, result: { seat: owner.seat } });
+          },
         }),
       });
       const baseUrl = server.url + manifest.apiPrefix;
@@ -377,6 +385,18 @@ test("the HTTP directory, CORS, bound WebSockets, ready roster and drain share o
       });
       expect((yield* Effect.flip(api.result({ headers: otherHeaders, params })))._tag).toBe(
         "Closed",
+      );
+      const page = { params, query: { page: "record/1" } };
+      if (a.ticket.seat === undefined) throw new Error("missing assigned seat");
+      expect(yield* api.resultPage({ ...page, headers: a.headers })).toEqual({
+        state: "complete",
+        result: { seat: a.ticket.seat },
+      });
+      expect((yield* Effect.flip(api.resultPage({ ...page, headers: otherHeaders })))._tag).toBe(
+        "Closed",
+      );
+      expect((yield* Effect.flip(api.resultPage({ ...page, headers: {} })))._tag).toBe(
+        "Unauthorized",
       );
       yield* Deferred.succeed(persisted, undefined);
       yield* Fiber.join(closing);

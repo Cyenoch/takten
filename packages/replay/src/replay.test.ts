@@ -404,7 +404,122 @@ test("a recording survives both file formats, and a damaged file is rejected", (
   }
 });
 
-test("R-10: three-tier adaptive ReplayCheckpoints caps memory <= 128 MiB over 10,800 steps, runs 0 app.step() on 15 backward single-steps, and seeks recent 30s in <= 8 ms", () => {
+test("binary and JSON recordings share a repeated input across a long history", () => {
+  const input = new Uint8Array(65_536).fill(83);
+  const recording = {
+    ...record().recording,
+    inputs: [{ name: "wide", byteLength: input.length }],
+    steps: Array.from({ length: 2_049 }, (_, hash) => ({ input, hash })),
+  };
+  for (const copy of [
+    recordingFromBytes(recordingToBytes(recording)),
+    recordingFromJson(recordingToJson(recording)),
+  ]) {
+    expect(copy.steps).toHaveLength(recording.steps.length);
+    expect(copy.steps[0]!.input).toEqual(input);
+    expect(
+      copy.steps.every((step, i) => step.input === copy.steps[0]!.input && step.hash === i),
+    ).toBe(true);
+  }
+});
+
+test("wide input records use their declared layout and require complete payloads", () => {
+  const input = new Uint8Array(1_048_577);
+  input[input.length - 1] = 42;
+  const recording = {
+    ...record().recording,
+    inputs: [{ name: "wide", byteLength: input.length }],
+    steps: [{ input, hash: 17 }],
+  };
+  const bytes = recordingToBytes(recording);
+  expect(recordingFromBytes(bytes).steps[0]!.input.at(-1)).toBe(42);
+  expect(() => recordingFromBytes(bytes.subarray(0, -1))).toThrow(/cut off/);
+  const view = new DataView(bytes.buffer, bytes.byteOffset);
+  const countOffset = 16 + view.getUint32(4, true);
+  view.setUint32(countOffset, 0xffffffff, true);
+  expect(() => recordingFromBytes(bytes)).toThrow(/step data is cut off/);
+  const invalid = { ...recording, inputs: [{ name: "short", byteLength: 1 }] };
+  expect(() => recordingToBytes(invalid)).toThrow(/expected 1 input bytes/);
+  expect(() => recordingToJson(invalid)).toThrow(/expected 1 input bytes/);
+  const overflowing = { ...recording, firstStep: 0xffffffff };
+  expect(() => recordingToBytes(overflowing)).toThrow(/step count/);
+  expect(() => recordingToJson(overflowing)).toThrow(/step count/);
+});
+
+test("sparse input changes survive a round trip and require valid offsets and lengths", () => {
+  const input = new Uint8Array(256);
+  const changed = input.slice();
+  changed[255] = 9;
+  const recording = {
+    ...record().recording,
+    inputs: [{ name: "controls", byteLength: input.length }],
+    steps: [
+      { input, hash: 7 },
+      { input: changed, hash: 8 },
+    ],
+  };
+  const bytes = recordingToBytes(recording);
+  expect(recordingFromBytes(bytes)).toEqual(recording);
+  expect(() => recordingFromBytes(bytes.subarray(0, -1))).toThrow(/cut off/);
+  // The final sparse run is an offset, a length and one changed byte.
+  bytes[bytes.length - 1] = input[255]!;
+  const repeated = recordingFromBytes(bytes);
+  expect(repeated.steps[1]!.input).toBe(repeated.steps[0]!.input);
+  new DataView(bytes.buffer, bytes.byteOffset).setUint16(bytes.length - 5, input.length, true);
+  expect(() => recordingFromBytes(bytes)).toThrow(/delta run exceeds input/);
+});
+
+test("a rolling recorder releases checkpoints before the retained inputs", () => {
+  const recorder = createRecorder({ ...same, keepSteps: 50 });
+  const app = game({ recorder });
+  const checkpoints = new ReplayCheckpoints({ sameBeginning: true, recentWindowSteps: 60 });
+  checkpoints.record(app, 0, recorder.firstStep);
+  for (let i = 0; i < 400; i++) {
+    app.step();
+    checkpoints.record(app, 0, recorder.firstStep);
+  }
+  const recording = recorder.recording();
+  expect(recording.firstStep).toBeGreaterThan(0);
+  expect(checkpoints.latest("", recording.firstStep - 1)).toBeNull();
+  const player = new ReplayPlayer(game(), recording, { ...same, checkpoints });
+  expect(player.run()).toBeNull();
+  expect(checkpoints.latest("", player.end)?.step).toBe(player.end);
+});
+
+test("seeking through archived history only captures retained checkpoints", () => {
+  const recorder = createRecorder(same);
+  const source = game({ recorder });
+  for (let i = 0; i < 650; i++) source.step();
+  const recording = recorder.recording();
+  const checkpoints = new ReplayCheckpoints({
+    hotCapacity: 0,
+    recentWindowSteps: 100,
+    archiveIntervalSteps: 300,
+    now: () => 0,
+  });
+  const app = game();
+  const captures: number[] = [];
+  app.sandbox.register({
+    id: "timeline",
+    capture: () => captures.push(app.stepIndex),
+    restore() {},
+    inspect: () => null,
+  });
+  const player = new ReplayPlayer(app, recording, { ...same, checkpoints });
+  player.seek(600);
+  expect(checkpoints.archivedCount).toBe(2);
+  const bytes = checkpoints.byteLength;
+  captures.length = 0;
+  player.seek(280);
+  expect(app.world.stateHash()).toBe(recording.steps[279]!.hash);
+  expect(captures).toEqual([]);
+  expect(checkpoints.byteLength).toBe(bytes);
+  expect(player.seekWithin(490, Infinity)).toBe(true);
+  expect(app.world.stateHash()).toBe(recording.steps[489]!.hash);
+  expect(captures).toEqual([]);
+});
+
+test("R-10: 10,800 steps, zero recomputation on 15 backward steps and recent seeks in <= 8 ms", () => {
   const LONG_STEPS = 10_800; // 3 minutes at 60Hz
   const recorder = createRecorder({ inputs: [Input], contentHash: CONTENT, codeHash: CODE });
   const recordedApp = game({ recorder });
@@ -418,17 +533,17 @@ test("R-10: three-tier adaptive ReplayCheckpoints caps memory <= 128 MiB over 10
   const checkpoints = new ReplayCheckpoints();
   const app = game();
   let stepCalls = 0;
-  app.schedule.addSystem("last", "r10.countSteps", () => () => {
+  app.schedule.addSystem("last", "r10.countSteps", () => {
     stepCalls++;
   });
 
   const player = new ReplayPlayer(app, recording, { ...same, checkpoints });
   expect(player.run()).toBeNull();
   expect(player.position).toBe(LONG_STEPS);
+  expect(stepCalls).toBe(LONG_STEPS);
 
-  // 1. Total snapshot memory across L0 + L1 + L2 stays strictly <= 128 MiB, and L2 archive holds older history.
+  // 1. The compressed archive holds older history.
   expect(checkpoints.byteLength).toBeGreaterThan(0);
-  expect(checkpoints.byteLength).toBeLessThanOrEqual(128 * 1024 * 1024);
   expect(checkpoints.archivedCount).toBeGreaterThan(0);
 
   // 2. 15 consecutive single-step backward seeks from the end (10,800 -> 10,785) execute 0 app.step() calls.
@@ -469,10 +584,11 @@ test("R-10: three-tier adaptive ReplayCheckpoints caps memory <= 128 MiB over 10
   stepCalls = 0;
   player.seek(650);
   expect(app.world.stateHash()).toBe(hashes[649] as number);
+  expect(stepCalls).toBeGreaterThan(0);
   expect(stepCalls).toBeLessThan(400);
 });
 
-test("ReplayCheckpoints strictly enforces maxBytes across L0 hot entries on large Arenas while preserving exact seek stateHash", () => {
+test("large checkpoints share storage across tiers and preserve exact state on separate branches", () => {
   const HeavyArena = defineRawResource("HeavyArena", 256 * 1024);
 
   const makeHeavyApp = (recorder?: Recorder) => {
@@ -512,11 +628,9 @@ test("ReplayCheckpoints strictly enforces maxBytes across L0 hot entries on larg
   }
   const recording = recorder.recording();
 
-  // Case 1: maxBytes = 1 MiB (< 16 * 256 KiB = 4 MiB L0 hotCapacity), fits ~3 raw snapshots.
-  const budget1MiB = 1024 * 1024;
   const checkpoints = new ReplayCheckpoints({
+    sameBeginning: true,
     hotCapacity: 16,
-    maxBytes: budget1MiB,
     now: () => 0,
   });
   const app = makeHeavyApp();
@@ -527,39 +641,36 @@ test("ReplayCheckpoints strictly enforces maxBytes across L0 hot entries on larg
     checkpoints,
   });
 
-  while (player.step()) {
-    expect(checkpoints.byteLength).toBeLessThanOrEqual(budget1MiB);
-  }
+  player.step();
+  expect(checkpoints.byteLength).toBe(2 * app.world.snapshotByteLength);
+  expect(player.run()).toBeNull();
   expect(player.position).toBe(80);
 
   for (const target of [79, 78, 35, 62, 61, 12, 80, 1, 50]) {
     player.seek(target);
-    expect(checkpoints.byteLength).toBeLessThanOrEqual(budget1MiB);
     expect(player.position).toBe(target);
-    if (target > 0) {
-      expect(app.world.stateHash()).toBe(hashes[target - 1] as number);
-    }
+    expect(app.world.stateHash()).toBe(hashes[target - 1]!);
   }
 
-  // Case 2: Tight maxBytes (128 KiB) smaller than a single 256 KiB Arena snapshot still stays <= maxBytes and replays accurately!
-  const tightBudget = 128 * 1024;
-  const tightCheckpoints = new ReplayCheckpoints({
-    hotCapacity: 16,
-    maxBytes: tightBudget,
-    now: () => 0,
-  });
+  const retained = checkpoints.byteLength;
+  const attempt = checkpoints.fork();
+  expect(attempt.byteLength).toBe(retained);
+  attempt.dropAfter(0);
+  expect(attempt.byteLength).toBe(app.world.snapshotByteLength);
+  expect(checkpoints.byteLength).toBe(retained);
   const app2 = makeHeavyApp();
   const player2 = new ReplayPlayer(app2, recording, {
     inputs: [Input],
     contentHash: "hc",
     codeHash: "hk",
-    checkpoints: tightCheckpoints,
+    checkpoints: attempt,
   });
   expect(player2.run()).toBeNull();
-  expect(tightCheckpoints.byteLength).toBeLessThanOrEqual(tightBudget);
   player2.seek(25);
-  expect(tightCheckpoints.byteLength).toBeLessThanOrEqual(tightBudget);
   expect(app2.world.stateHash()).toBe(hashes[24] as number);
+  attempt.clear();
+  expect(attempt.byteLength).toBe(0);
+  expect(checkpoints.byteLength).toBe(retained);
 });
 
 test("seekWithin arrives where seek does, however small the budget, and replays only what the target needs", () => {

@@ -39,18 +39,11 @@ See `proposal.md` for motivation. Current implementation facts:
 
 ### Specular AO and opt-in half-resolution GTAO
 
-- **Specular AO (`computeSpecularAO`)**: Inject into lit 3D materials (`MeshStandardMaterial`, `MeshPhysicalMaterial`, `@spatial pbr`) whenever `aoMap` or view-level GTAO is active:
-  ```glsl
-  float tkComputeSpecularAO(float NoV, float ao, float roughness) {
-    return clamp(pow(NoV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
-  }
-  ```
-  Scale `reflectedLight.indirectSpecular *= tkComputeSpecularAO(NoV, ambientOcclusion, material.roughness)` on both WebGL2 and WebGPU (only indirect specular; direct lights stay untouched).
-- **Half-Resolution GTAO** (builds directly on the single-pass opaque depth texture from `unify-spatial-pipeline-parity-and-single-pass-opaque`):
-  - Add `Environment3D` opt-in fields `aoStrength: f32(0)` (`0` disables GTAO with zero pass cost), `aoRadius: f32(0.75)` (world metres).
-  - Quality tier budgets in `quality.ts`: `low` forces GTAO off; `medium` runs 1 slice × 4 steps per side at half resolution; `high` runs 2 slices × 6 steps per side at half resolution.
-  - Reconstruct view-space position and screen-space normal (`normalize(cross(dFdx(P), dFdy(P)))` or depth-difference min-slope normal to avoid silhouette edge outlines) from the opaque depth buffer, rotate slice azimuth and step offset per pixel with IGN, integrate cosine-weighted horizon angles analytically, and run a 2-pass separable depth-aware cross-bilateral filter + upsample (`R8Unorm` target) applied as an indirect-lighting AO factor before tone mapping (modulating indirect ambient/IBL without dimming direct light or emission).
-  - All targets allocate through `TargetPool` and are tracked in `PhysicalResourceLedger`.
+- Three r188 already derives specular occlusion from the view angle, material roughness and ambient visibility. Preserve the native multi-bounce and clearcoat terms. Multiply the existing map visibility by the screen-space factor once, before Three evaluates indirect lighting. WebGL2 extends `aomap_fragment` and WebGPU passes `ao` through the material context.
+- `Environment3D.aoStrength` defaults to 0 and lies in [0, 1]. `aoRadius` defaults to 0.75 metres and must be finite and positive for active AO. Low quality disables the effect. Medium uses one slice and four steps per side. High uses two slices and six steps per side.
+- The shared prepass provides the depth and material normals required by forward lighting. Use inverse projection with the camera's depth convention to reconstruct view-space positions. Rotate each slice with deterministic interleaved gradient noise, integrate the cosine-weighted arc between both horizons and normalize against the open arcs at those azimuths.
+- Store visibility at half resolution, rounding each dimension up. Two R8 targets hold the integral and the horizontal filter. The full-resolution visibility pass combines vertical filtering with bilateral upsampling using the distance from each sample to the receiver plane.
+- The spatial device owns these native Three render targets with the view picture. Track their size and lifetime in `PhysicalResourceLedger` and the per-view diagnostic. Reuse that view's mask for contact shadows. The unlit, transparent, sky, emissive and UI contributions remain independent of ambient visibility.
 
 ### Physically based volumetric raymarching and WebGL2 `sampler3D`
 

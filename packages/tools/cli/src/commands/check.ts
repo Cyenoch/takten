@@ -1,6 +1,7 @@
 import {
   AssetsServiceKey,
   AuditServiceKey,
+  auditTargets,
   BuildServiceKey,
   verifyPageCursor,
 } from "@takten/build";
@@ -11,6 +12,7 @@ import {
   definePlugin,
   jsonFlag,
   optionalDirArg,
+  PLATFORM_TARGETS,
   remoteUrlFlag,
   reserveStdout,
   resolveCliProjectOverrides,
@@ -28,6 +30,7 @@ import {
 } from "../snapshot";
 import { answer, nextActionsForProblems, splitGlobPatterns, summarizeProblems } from "../answer";
 import {
+  auditTargetHelp,
   checkProjectReport,
   formatTargetSummaryLines,
   parseAuditTargets,
@@ -61,11 +64,9 @@ export const checkCommand = definePlugin({
               ),
             ),
             target: Flag.atLeast(Flag.String("target"), 0).pipe(
-              Flag.withDescription(
-                "Target(s) to audit: web, wechat, douyin (repeatable or comma-separated)",
-              ),
+              Flag.withDescription(auditTargetHelp),
             ),
-            filesTarget: Flag.Literals("files-target", ["web", "wechat", "douyin"]).pipe(
+            filesTarget: Flag.Literals("files-target", PLATFORM_TARGETS).pipe(
               Flag.withDescription("Target whose staged file evidence should be paged"),
               Flag.optional,
             ),
@@ -109,32 +110,6 @@ export const checkCommand = definePlugin({
               );
               const wantsPaging =
                 Option.isSome(cursor) || Option.isSome(limit) || Option.isSome(filesTarget);
-              const effectiveTargets =
-                targets.length > 0
-                  ? targets
-                  : (["web", "wechat", "douyin"] as const).filter(
-                      (t) => t === "web" || Boolean(project.config.targets[t]),
-                    );
-              const resolvedFilesTarget = wantsPaging
-                ? Option.isSome(filesTarget)
-                  ? filesTarget.value
-                  : targets.length === 1
-                    ? targets[0]
-                    : undefined
-                : undefined;
-              if (wantsPaging) {
-                if (resolvedFilesTarget === undefined) {
-                  return yield* new CliUsageError({
-                    message:
-                      "--cursor/--limit requires --files-target <web|wechat|douyin> or a single --target",
-                  });
-                }
-                if (!effectiveTargets.includes(resolvedFilesTarget)) {
-                  return yield* new CliUsageError({
-                    message: `--files-target "${resolvedFilesTarget}" is not included in the audited targets (${effectiveTargets.join(", ")})`,
-                  });
-                }
-              }
               const selection = selectedInput(source, expectedRevision);
               const selected = frozen
                 ? selection
@@ -148,6 +123,23 @@ export const checkCommand = definePlugin({
               const view = localTypes
                 ? { host, ...(yield* savedInputs(host, selected)) }
                 : yield* openSnapshot(host, selected, { frozen, overrides });
+              const effectiveTargets = auditTargets(yield* view.host.project.current, targets);
+              const resolvedFilesTarget =
+                Option.getOrUndefined(filesTarget) ??
+                (wantsPaging && effectiveTargets.length === 1 ? effectiveTargets[0] : undefined);
+              if (wantsPaging && resolvedFilesTarget === undefined) {
+                return yield* new CliUsageError({
+                  message: `--cursor/--limit requires --files-target <${PLATFORM_TARGETS.join("|")}> or a single --target`,
+                });
+              }
+              if (
+                resolvedFilesTarget !== undefined &&
+                !effectiveTargets.includes(resolvedFilesTarget)
+              ) {
+                return yield* new CliUsageError({
+                  message: `--files-target "${resolvedFilesTarget}" is not included in the audited targets (${effectiveTargets.join(", ")})`,
+                });
+              }
               if (Option.isSome(cursor) && resolvedFilesTarget !== undefined) {
                 const verified = verifyPageCursor(
                   cursor.value,
@@ -175,6 +167,9 @@ export const checkCommand = definePlugin({
                             result: {
                               ...view.receipt,
                               frozen,
+                              targets: effectiveTargets,
+                              reports: [],
+                              incomplete: [],
                               summary: summarizeProblems(staleProblems),
                               filesPage: verified,
                             },
@@ -191,7 +186,7 @@ export const checkCommand = definePlugin({
                 frozenTypes: frozen,
                 ignoreUnusedAssets: splitGlobPatterns(ignoreUnusedAssets),
                 revision: view.receipt.revision,
-                ...(targets.length > 0 ? { targets } : {}),
+                targets: effectiveTargets,
               });
               const { problems } = report;
               if ("verify" in view)
@@ -207,8 +202,8 @@ export const checkCommand = definePlugin({
                         description: "Run headless simulation steps and verify deterministic hash",
                       },
                       {
-                        command: `takten build${suffix} --target web --json`,
-                        description: "Produce a web release build",
+                        command: `takten build${suffix} --target ${report.targets[0]} --json`,
+                        description: `Produce a ${report.targets[0]} release build`,
                       },
                     ]
                 : undefined;

@@ -6,14 +6,14 @@ Takten's 3D lighting, post-processing and volumetric presentation currently rely
 
 1. `Environment3D.toneMapping: "neutral"` routes to `LinearToneMapping` (hard-clipping channels above `1.0`) rather than Khronos PBR Neutral tone mapping, and omits `AgX` tone mapping even though Three.js `0.188.0` ships both natively on WebGL2 and WebGPU.
 2. Bloom prefiltering lacks Karis luminance weighting against sub-pixel HDR fireflies, `BLOOM_DOWN` uses a 5-tap box downsample instead of a 13-tap overlapping filter that prevents moving highlight pulsing, and post-processing color conversion uses `pow(x, 2.2)` instead of exact IEC 61966-2-1 sRGB transfer.
-3. Lit 3D surfaces lack Specular Ambient Occlusion on `aoMap` crevices (leaving dark cavities falsely reflective under IBL) and lack screen-space Ground-Truth Ambient Occlusion (GTAO) to ground props and voxel structures in indirect light.
+3. Three r188 already applies material AO to indirect diffuse and specular lighting. Screen-space Ground-Truth Ambient Occlusion (GTAO) can add local occlusion from nearby props and walls that a material map cannot capture.
 4. Volumetric raymarching in `fields/volume.ts` uses an unjittered `step * 0.5` ray start (producing slice banding at low sample counts), naive Riemann accumulation instead of energy-conserving analytical step integration, purely isotropic scattering without Henyey-Greenstein phase control, and has no WebGL2 3D-texture raymarch path.
 
 ## What Changes
 
 - Expand `Environment3D.toneMapping` to `["linear", "neutral", "agx", "aces"]`, mapping `"neutral"` to Khronos PBR Neutral (`NeutralToneMapping`), `"agx"` to `AgXToneMapping`, `"aces"` to `ACESFilmicToneMapping` and `"linear"` to `LinearToneMapping` across WebGL2 and WebGPU, and align post-processing sRGB conversion to exact IEC 61966-2-1 transfer.
 - Upgrade `BloomPass` prefiltering with 4-group partial Karis average firefly suppression on mip 0 and upgrade `BLOOM_DOWN` to a 13-tap overlapping downsample filter across WebGL2 and WebGPU.
-- Add Specular AO (`computeSpecularAO`) to lit 3D materials with `aoMap` or screen-space AO, and add opt-in half-resolution Ground-Truth Ambient Occlusion (GTAO) with depth-aware cross-bilateral upsampling controlled by `Environment3D` and `QualityTier` budgets.
+- Use the existing specular AO path for both material and view occlusion. Add opt-in half-resolution Ground-Truth Ambient Occlusion (GTAO) with depth-aware cross-bilateral upsampling controlled by `Environment3D` and `QualityTier` budgets.
 - Upgrade volumetric raymarching with deterministic IGN ray-start jittering, energy-conserving analytical step integration (`(S - S * T) / sigma_t`), Henyey-Greenstein directional phase scattering, and a WebGL2 `sampler3D` raymarch presentation path for 3D volume textures.
 
 ## Capabilities

@@ -18,6 +18,7 @@ import { Context, Effect, FileSystem, Path, Scope } from "effect";
 import { buildTools } from "./index";
 import { isAdminDependency, isAdminOnlyPath, listProjectFiles } from "./projectFiles";
 import { TYPE_GENERATORS } from "./projectTypes";
+import { snapshotBakes } from "./snapshotBakes";
 import { compilerInputs, dependencyScanner, SOURCE_FILE } from "./snapshotDependencies";
 
 export interface BuildInputSelection {
@@ -54,6 +55,7 @@ interface CaptureOptions {
   readonly frozen?: boolean;
   readonly expectedRevision?: string;
   readonly inputDirectories?: readonly string[];
+  readonly bakeRoot?: string;
 }
 
 function scanProject(root: string, options: CaptureOptions, destination?: string) {
@@ -269,11 +271,17 @@ const captureProjectFiles = Effect.fn("Build.captureProjectFiles")(function* (
     files,
     settings: diskSettings,
     destination,
+    bakeRoot,
   } = yield* Effect.try({
     try: () => {
       const real = realpathSync(root);
+      let bakeRoot = snapshotBakes.get(real)?.root ?? real;
+      if (options.bakeRoot !== undefined) {
+        bakeRoot = realpathSync(options.bakeRoot);
+        resolveContainedFile(bakeRoot, "takten.json");
+      }
       const destination = join(realpathSync(workspace.path), relative(parse(real).root, real));
-      return { ...scanProject(real, options, destination), destination };
+      return { ...scanProject(real, options, destination), destination, bakeRoot };
     },
     catch: (cause) => cause,
   });
@@ -348,7 +356,7 @@ const captureProjectFiles = Effect.fn("Build.captureProjectFiles")(function* (
     },
     catch: (cause) => cause,
   });
-  return { destination, modified, selected, hashes, settings };
+  return { destination, modified, selected, hashes, settings, bakeRoot };
 });
 
 /** Keep the session's registered importers and ownership rules, but redirect their output to the copy. */
@@ -379,13 +387,14 @@ export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
     readonly frozen?: boolean;
     readonly expectedRevision?: string;
     readonly plugins?: readonly AnyToolPlugin[];
+    /** Explicit owner of reusable bakes for a staged copy of a project. */
+    readonly bakeRoot?: string;
   } = {},
 ): Effect.fn.Return<ProjectSnapshot, unknown, Scope.Scope> {
-  const { destination, modified, selected, hashes, settings } = yield* captureProjectFiles(
-    root,
-    select,
-    options,
-  );
+  const { destination, modified, selected, hashes, settings, bakeRoot } =
+    yield* captureProjectFiles(root, select, options);
+  // Only build snapshots share intermediates. Isolated authoring imports keep their own caches.
+  yield* snapshotBakes.add(destination, { root: bakeRoot, scope: yield* Effect.scope }, "build");
   // The Editor's ambient plugin services belong to its live project.
   const host = yield* createHostEffect().pipe(
     Effect.updateContext((context: Context.Context<Scope.Scope>) =>

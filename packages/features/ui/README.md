@@ -44,7 +44,7 @@ view.mount(() =>
 );
 ```
 
-For development hot-reloading without page reload, use `mountHot(ui, id, View, props)` (and `hotSignal` from `@takten/ui/hmr`): in dev builds `@takten/build` derives the module path and export name from `View` automatically, and in release builds it strips `mountHot` directly to `ui.mount`.
+Use `mountHot(ui, id, View, props?, options?)` and `hotSignal` from `@takten/ui/hmr` for development hot reload. The fourth argument always supplies view props, even if they include `exit` or `safeArea`. To pass only mount options, call `mountHot(ui, id, View, undefined, { safeArea: false, exit: false })`. In development, `@takten/build` derives the module path and export name from `View`. Release builds lower the call directly to `ui.mount`.
 
 ## How it works
 
@@ -83,6 +83,8 @@ Every style key is a prop, and `style`, `hoverStyle`, `pressStyle`, `focusStyle`
 ## Motion
 
 `transition: "fast"` animates every drawn property of a box when its style changes, with `layout: true` also its place. Whatever is added later fades in and whatever is removed fades out, unless `enter` / `exit` say how, or `false`. A removed box stays until its exit is over.
+
+For a scene that must disappear before the next one starts, use `const unmount = ui.mount(Hud, { exit: false })`. Calling `unmount()` immediately removes the whole view, including overlays and children already fading out. Local transitions still run while the view is mounted.
 
 **Signals say where to go, motion gets there.** A running animation writes what is drawn on every frame without touching a signal, the style or the layout; a signal only starts, retargets or stops it. Something that moves every frame belongs in `animate`, a `transition` or `Follow`, not in a binding that changes every frame.
 
@@ -166,9 +168,10 @@ app.onceEvent(
 );
 ```
 
+- **`setConcealed(node, hidden)`** hides or reveals a retained subtree during placement. Its layout space stays reserved and hidden descendants leave hit testing.
 - **`Follow`** stays on a 2D or 3D (`space: "3d"`) entity, socket+offset, or world point between steps and costs no layout.
 - **`Offscreen`** stands at the inset safe edge of the screen while its 2D or 3D (`space: "3d"`) target is out of view, clears mini-game host capsules, and reports clockwise radians from `+X` and distance in metres via `onDirection`.
-- **`FloatingNumbers`** is a pool: no boxes and no layout per hit. Use `add` in 2D or `push3D` with `VisualPoint`, complete `ViewRef`, and `occurrence` in 3D. Deduplicates by timeline/view/occurrence, merges per `(view, target, look)` within `merge`, retires lowest-priority oldest entries when full, and clears cleanly on timeline rewind/restore. `app.onceEvent` keeps rollbacks from duplicating feedback.
+- **`FloatingNumbers`** pools labels without per-hit layout. Use `add` in 2D or `push3D` with a `VisualPoint`, complete `ViewRef`, and `occurrence` in 3D. The optional 3D `offset` displaces the projected label in layer units. Supply `avoid(view)` to reserve screen rectangles in UI units on every projection. Placement accounts for the pop, outline and rise. The pool deduplicates by timeline/view/occurrence, merges per `(view, target, look)` within `merge` and retires the oldest low-priority entries when full. A rollback keeps the surviving `app.onceEvent` contributions to each total. Replacing the timeline clears the pool.
 
 ## Building blocks
 

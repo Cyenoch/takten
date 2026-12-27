@@ -1,11 +1,12 @@
 import { animateNode } from "./motion/animate";
-import { isInside, makeNode, markPaint, markStyle, type UiNode } from "./node";
+import { isInside, makeNode, markPaint, markStyle, type UiNode, type ViewLifetime } from "./node";
 import {
   createContext,
   createStore,
   getOwner,
   onCleanup,
   signal,
+  tryUseContext,
   untrack,
   reconcile,
   useContext,
@@ -17,6 +18,7 @@ import { ThemeContext } from "./themeScope";
 import type { Ui } from "./ui";
 
 export const UiContext = createContext<Ui>("ui");
+export const ViewContext = createContext<ViewLifetime>("ui.view");
 
 /** The interface this component belongs to: viewport, focus, timers, overlays. */
 export function useUi(): Ui {
@@ -63,6 +65,7 @@ export function createNode(name: string): UiNode {
   const theme = useContext(ThemeContext);
   const node = makeNode(ui, theme, name, animateNode);
   node.owner = getOwner() ?? undefined;
+  node.lifetime = tryUseContext(ViewContext);
   theme.nodes.add(node);
   markStyle(node);
   onCleanup(() => {
@@ -75,8 +78,9 @@ export function createNode(name: string): UiNode {
     // They will never start; whoever waits for them hears about it.
     for (const start of node.queued.splice(0)) start();
     theme.nodes.delete(node);
-    ui.dirtyStyles.delete(node);
     ui.releaseNode(node);
+    ui.dirtyStyles.delete(node);
+    ui.dirtyPaints.delete(node);
     markPaint(node);
   });
   return node;

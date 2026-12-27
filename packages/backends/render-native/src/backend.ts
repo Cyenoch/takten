@@ -1,8 +1,12 @@
 import {
+  materialTextureKind,
   parseTexturePath,
+  readMaterialTexture,
   type AssetsApi,
   type AssetStatus,
   type LoaderBinding,
+  type MaterialTextureKind,
+  type Preparation,
 } from "@takten/assets";
 import type { App } from "@takten/core";
 import { Time } from "@takten/core";
@@ -14,6 +18,7 @@ import type { NativeHostBindings, NativeHostHandle, NativeHostPtr } from "@takte
 import {
   BlendMode,
   DEFAULT_LAYERS,
+  isTargetPath,
   loadShader,
   Material,
   PostShader,
@@ -24,6 +29,7 @@ import {
   showsLayer,
   SortOrigin,
   TextureWrap,
+  trackRenderTimeline,
   worldOfCamera,
   type CanvasHandle,
   type CanvasTexture,
@@ -31,8 +37,11 @@ import {
   type DrawnPart,
   type GpuBackend,
   type Layers,
+  type RenderProof,
   type ShaderDef,
+  type SpatialRender,
   type TextureSize,
+  type VariantRequest,
   type View2D,
   type View,
   type TargetView,
@@ -76,6 +85,8 @@ import {
   type NativePrefabPortraitHandle,
   type PrefabPortraitOptions,
 } from "./prefabPortrait";
+import type { NativeSurfaceProgram } from "./spatialGpu";
+import type { NativeSpatialScene } from "./spatialScene";
 import { UI_SDF_WGSL } from "./uiSdf.wgsl";
 
 const log = logger("render-native");
@@ -83,6 +94,8 @@ const utf8 = new TextEncoder();
 
 export interface NativeRenderOptions {
   readonly layers?: Layers;
+  /** Compiled spatial shaders to prepare when opening the device. */
+  readonly surfacePrograms?: readonly NativeSurfaceProgram[];
   /** Maximum logical pixel ratio cap. Default: 2. */
   readonly maxPixelRatio?: number;
   /** Called when the native host signals window close / quit on `submitFrame`. */
@@ -92,6 +105,9 @@ export interface NativeRenderOptions {
 /** Resolved GPU texture + normalized UV sub-rectangle (atlas-friendly, single GPU texture per page). */
 export interface NativeTextureEntry {
   readonly texId: number;
+  readonly renderTarget?: true;
+  /** Ordinary image uploads can share the premultiplied sprite page with spatial draws. */
+  readonly premultiplied?: boolean;
   /** Logical (untrimmed) sprite width in pixels. */
   readonly width: number;
   /** Logical (untrimmed) sprite height in pixels. */
@@ -139,13 +155,6 @@ export interface NativeOffscreenPass {
   emit(batch: NativeBatchBuffer, render: NativeRender): number;
 }
 
-interface PostTargetSlot {
-  readonly texId: number;
-  width: number;
-  height: number;
-  entry: NativeTextureEntry;
-}
-
 interface ActiveViewPost {
   readonly camWorld: World;
   readonly camera: EntityId;
@@ -153,6 +162,13 @@ interface ActiveViewPost {
   readonly shaderId: number;
   readonly mapHandle: number;
   readonly target: NativeTextureEntry;
+}
+
+export interface CameraOutput {
+  readonly target: TargetView;
+  readonly entry: NativeTextureEntry;
+  /** Hide direct feedback. A shader input or a later writer is an authoring error. */
+  readonly canSample: (texId: number, input?: string) => boolean;
 }
 
 interface SpriteRecord {
@@ -208,6 +224,7 @@ interface SpriteRecord {
  */
 export class NativeRender extends RenderBase {
   override readonly backend: GpuBackend | "none" = "webgpu";
+  override readonly spatial: SpatialRender;
   override get pending(): boolean {
     return false;
   }
@@ -226,7 +243,8 @@ export class NativeRender extends RenderBase {
   private readonly drawnPartsCache: DrawnPart[] = [];
   private readonly contributors: NativeContributor[] = [];
   private readonly pendingOffscreenPasses: NativeOffscreenPass[] = [];
-  private readonly postTargets: (PostTargetSlot | undefined)[] = [];
+  // Canvas indices and negative output handles are stable when texture cameras skip refreshes.
+  private readonly postTargets = new Map<number, NativeTextureEntry>();
   private readonly frameWorldItems: NativeDrawItem[] = [];
   private readonly frameScreenItems: NativeDrawItem[] = [];
   private readonly viewUboOffsets: number[] = [];
@@ -246,6 +264,8 @@ export class NativeRender extends RenderBase {
   private pngReadbackBuf = new Uint8Array(256 * 1024);
 
   private assetsApi: Pick<AssetsApi, "status"> | undefined;
+  private targetTimeline?: () => boolean;
+  private writing?: CameraOutput;
   private textureAssets: LoaderBinding<NativeTextureEntry> | undefined;
   private shaderAssets: LoaderBinding<ShaderDef> | undefined;
   private _prefabPortraits: NativePrefabPortraitCache | undefined;
@@ -266,8 +286,11 @@ export class NativeRender extends RenderBase {
     hostPtr: NativeHostPtr,
     private readonly options: NativeRenderOptions = {},
     host?: NativeHostHandle,
+    private readonly scene?: NativeSpatialScene,
   ) {
     super(options.layers ?? DEFAULT_LAYERS, { width: 1280, height: 720, pixelRatio: 1 });
+    this.spatial = scene ?? { kind: "disabled" };
+    if (scene) this.deviceQuality = "medium";
     if (options.maxPixelRatio !== undefined) this.setMaxPixelRatio(options.maxPixelRatio);
     this.app = app;
     this.world = app.world;
@@ -346,6 +369,8 @@ export class NativeRender extends RenderBase {
     }
     const entry: NativeTextureEntry = {
       texId,
+      renderTarget: true,
+      premultiplied: true,
       width: logicalWidth,
       height: logicalHeight,
       frameWidth: logicalWidth,
@@ -586,18 +611,27 @@ export class NativeRender extends RenderBase {
     batch.setCustom(uboOffset, m.texId);
   }
 
-  /** Uploads a raw premultiplied RGBA8 texture under `handle` (id >= 2). */
+  /** Regular RGBA8 pages are premultiplied. Material textures retain the authored channels. */
   uploadTexture(
     handle: number,
     rgba: Uint8Array,
     width: number,
     height: number,
     linear = true,
+    material?: { readonly kind: MaterialTextureKind; readonly layers: number },
   ): void {
-    if (this.disposed) {
+    if (this.disposing || this.disposed) {
       throw new Error("[render-native] uploadTexture: renderer is disposed");
     }
-    const rc = this.bindings.uploadTexture(this.hostPtr, handle, rgba, width, height, linear);
+    const rc = this.bindings.uploadTexture(
+      this.hostPtr,
+      handle,
+      rgba,
+      width,
+      height,
+      linear,
+      material,
+    );
     if (rc < 0) {
       throw new Error(
         `[render-native] uploadTexture(${handle}, ${width}x${height}) failed (code ${rc})`,
@@ -605,6 +639,7 @@ export class NativeRender extends RenderBase {
     }
     this.textures.set(handle, {
       texId: handle,
+      premultiplied: !material,
       width,
       height,
       frameWidth: width,
@@ -650,12 +685,26 @@ export class NativeRender extends RenderBase {
   }
 
   /** Resolves an asset handle, negative portrait handle, or direct texture ID to its GPU texture. */
-  resolveTexture(handle: number): NativeTextureEntry | undefined {
+  resolveTexture(
+    handle: number,
+    input?: "Material.map" | "PostShader.map",
+  ): NativeTextureEntry | undefined {
     if (handle === 0) return undefined;
     if (handle < 0) return this.portraitTextures.get(handle);
-    const fromAssets = this.textureAssets?.get(handle);
-    if (fromAssets !== undefined) return fromAssets;
-    return this.textures.get(handle);
+    const entry = this.spatialImage(handle) ?? this.textures.get(handle);
+    if (entry?.renderTarget && this.writing && !this.writing.canSample(entry.texId, input)) return;
+    return entry;
+  }
+
+  /** Asset handles and transient device IDs occupy overlapping number ranges. */
+  spatialImage(handle: number): NativeTextureEntry | undefined {
+    const entry = handle ? this.textureAssets?.get(handle) : undefined;
+    // The loader owns the ID. A resize replaces its GPU allocation and dimensions.
+    return entry?.renderTarget ? this.textures.get(entry.texId) : entry;
+  }
+
+  spatialTexture(handle: number): number {
+    return this.spatialImage(handle)?.texId ?? 0;
   }
 
   /**
@@ -665,7 +714,7 @@ export class NativeRender extends RenderBase {
    */
   bindAssets(
     assets: AssetsApi,
-    platform: Pick<PlatformApi, "loadImage" | "texturePath" | "fetchText">,
+    platform: Pick<PlatformApi, "loadImage" | "texturePath" | "fetchText" | "fetchBytes">,
     runPageFiber?: <A, E>(
       key: string,
       effect: Effect.Effect<A, E>,
@@ -838,18 +887,49 @@ export class NativeRender extends RenderBase {
 
     this.textureAssets = assets.setLoader<NativeTextureEntry, unknown>("texture", {
       load: (path) =>
-        Effect.gen(function* () {
-          const parsed = parseTexturePath(path);
-          const resolved = platform.texturePath ? platform.texturePath(path) : path;
-          const fromResolved = parseTexturePath(resolved);
-          const { fetchUrl, premultiply } = splitTextureAlphaQuery(fromResolved.url);
-          const rect = fromResolved.region ?? parsed.region;
+        Effect.gen({ self: this }, function* () {
+          const resolved = isTargetPath(path) ? path : (platform.texturePath?.(path) ?? path);
+          const parsed = parseTexturePath(resolved);
+          const rect =
+            parsed.region ?? (resolved !== path ? parseTexturePath(path).region : undefined);
+          if (isTargetPath(parsed.url)) {
+            return yield* Effect.try({
+              try: () => {
+                if (rect) throw new Error("a camera target cannot be an atlas region");
+                return this.ensureRenderTarget(allocTexId(), 1, 1);
+              },
+              catch: (cause) =>
+                new PlatformError({
+                  detail: `[render-native] camera target "${path}": ${String(cause)}`,
+                  cause,
+                }),
+            });
+          }
+          const kind = materialTextureKind(parsed.url);
+          if (kind) {
+            const bytes = yield* platform.fetchBytes(parsed.url);
+            return yield* Effect.try({
+              try: () => {
+                const { data, width, height, layers } = readMaterialTexture(bytes, kind);
+                const texId = allocTexId();
+                this.uploadTexture(texId, data, width, height, true, { kind, layers });
+                return textures.get(texId)!;
+              },
+              catch: (cause) =>
+                new PlatformError({
+                  detail: `[render-native] material texture "${path}": ${String(cause)}`,
+                  cause,
+                }),
+            });
+          }
+          const { fetchUrl, premultiply } = splitTextureAlphaQuery(parsed.url);
           const linear = true;
           const pageKey = `${linear ? "L" : "N"}:${premultiply ? "P" : "S"}:${fetchUrl}`;
           const page = yield* acquirePage(pageKey, fetchUrl, linear, premultiply);
           if (!rect) {
             return {
               texId: page.texId,
+              premultiplied: premultiply,
               width: page.width,
               height: page.height,
               frameWidth: page.width,
@@ -873,6 +953,7 @@ export class NativeRender extends RenderBase {
           const trimY = rect.trimY ?? 0;
           return {
             texId: page.texId,
+            premultiplied: premultiply,
             width: origW,
             height: origH,
             frameWidth: fw,
@@ -888,6 +969,9 @@ export class NativeRender extends RenderBase {
             pageKey,
           };
         }),
+      // Images can be held by retained 2D items. Camera views resolve their
+      // texture on every frame, including those that reuse a previous picture.
+      inUse: (entry) => !entry.renderTarget,
       unload: (entry) => {
         if (entry.pageKey) {
           releasePage(entry.pageKey);
@@ -912,10 +996,27 @@ export class NativeRender extends RenderBase {
     );
   }
 
-  protected override prepareCurrent(onProgress?: (fraction: number) => void): Effect.Effect<void> {
-    return Effect.sync(() => {
-      this.registerBuiltinShaders();
-      onProgress?.(1);
+  protected override prepareVariants(
+    request: VariantRequest,
+    onProgress?: (fraction: number) => void,
+  ): Preparation<readonly RenderProof[]> {
+    return this.scene
+      ? this.scene.prepareVariants(this, request, onProgress)
+      : super.prepareVariants(request, onProgress);
+  }
+
+  protected override prepareCurrent(onProgress?: (fraction: number) => void) {
+    return Effect.try({
+      try: () => {
+        this.registerBuiltinShaders();
+        this.scene?.prepare(this);
+        onProgress?.(1);
+      },
+      catch: (cause) =>
+        new PlatformError({
+          detail: `[render-native] preparation failed: ${String(cause)}`,
+          cause,
+        }),
     });
   }
 
@@ -941,7 +1042,7 @@ export class NativeRender extends RenderBase {
             throw new Error(`tn_readback_png failed: ${this.host?.lastError() || `code ${rc}`}`);
           }
           const pngBytes = this.pngReadbackBuf.subarray(0, rc);
-          return `data:image/png;base64,${encodeBase64(pngBytes)}`;
+          return `data:image/png;base64,${pngBytes.toBase64()}`;
         }
         const w = Math.max(1, Math.round(this.size.width * this.size.pixelRatio));
         const h = Math.max(1, Math.round(this.size.height * this.size.pixelRatio));
@@ -956,7 +1057,7 @@ export class NativeRender extends RenderBase {
         const outW = this.readbackWH[0] ?? w;
         const outH = this.readbackWH[1] ?? h;
         const bytes = this.readbackBuf.subarray(0, outW * outH * 4);
-        return `data:application/octet-stream;base64,${encodeBase64(bytes)}`;
+        return `data:application/octet-stream;base64,${bytes.toBase64()}`;
       },
       catch: (cause) =>
         new PlatformError({
@@ -973,6 +1074,7 @@ export class NativeRender extends RenderBase {
     pool: SpriteRecord[],
     isPresentation: boolean,
     alpha: number,
+    views: readonly View[],
     emit: (item: NativeDrawItem) => void,
   ): number {
     const q = world.query(Read(Sprite), Read(GlobalTransform2D), Read(PrevGlobalTransform2D));
@@ -986,6 +1088,15 @@ export class NativeRender extends RenderBase {
     const hasNineSlice = nineSliceQ.count() > 0;
     const tilingQ = world.query(Read(TilingSprite));
     const hasTiling = tilingQ.count() > 0;
+    const tileViews = hasTiling ? views.filter((view) => view.kind === "2d") : [];
+    const screenView = hasTiling
+      ? [
+          {
+            matrix: mat2d.identity(),
+            viewport: { x: 0, y: 0, width: this.size.width, height: this.size.height },
+          },
+        ]
+      : [];
     const flashQ = world.query(Read(Flash2D));
     const flashOf = flashQ.count() > 0 ? createFlashOf(world) : undefined;
     const sortOriginQ = world.query(Read(SortOrigin));
@@ -1024,9 +1135,11 @@ export class NativeRender extends RenderBase {
       if (hasTiling && world.has(entity, TilingSprite)) {
         const ts = world.get(entity, TilingSprite);
         if (ts.scaleX > 0 && ts.scaleY > 0 && ts.width >= 0 && ts.height >= 0) {
+          const views = layerDef?.space === "screen" ? screenView : tileViews;
+          if (!views.length) continue;
           const shown =
             ts.width === 0 || ts.height === 0
-              ? shownRect(this.views, m)
+              ? shownRect(views, m)
               : {
                   x: -s.anchorX * ts.width,
                   y: -s.anchorY * ts.height,
@@ -1058,6 +1171,7 @@ export class NativeRender extends RenderBase {
             ySort,
             tie,
             emit: (batch) => {
+              if (this.writing && !this.writing.canSample(capturedTex.texId)) return;
               this.bindCustomMaterial(
                 batch,
                 capturedTex,
@@ -1114,7 +1228,6 @@ export class NativeRender extends RenderBase {
             );
             const paramsCopy = paramCount > 0 ? this.paramScratch.slice(0, paramCount) : undefined;
             const mapHandle = mapField?.has(entity) === true ? mapField.get(entity) : 0;
-            const mapTex = mapHandle !== 0 ? this.resolveTexture(mapHandle) : undefined;
             const mA = m.a;
             const mB = m.b;
             const mC = m.c;
@@ -1134,10 +1247,11 @@ export class NativeRender extends RenderBase {
               ySort,
               tie,
               emit: (batch) => {
+                if (this.writing && !this.writing.canSample(capturedTex.texId)) return;
                 this.bindCustomMaterial(
                   batch,
                   capturedTex,
-                  mapTex,
+                  this.resolveTexture(mapHandle, "Material.map"),
                   TextureWrap.Clamp,
                   TextureWrap.Clamp,
                   flashRgba,
@@ -1296,6 +1410,7 @@ export class NativeRender extends RenderBase {
         ySort: rec.ySort,
         tie: rec.slot,
         emit: (batch) => {
+          if (this.writing && !this.writing.canSample(capturedTex.texId)) return;
           emitSpriteRecord(batch, this, itemRec, capturedTex, elapsedTime);
           if (trackPart) {
             const w = itemRec.hasNineSlice ? itemRec.nineSliceW : itemRec.width;
@@ -1321,49 +1436,101 @@ export class NativeRender extends RenderBase {
     return count;
   }
 
-  private ensurePostTarget(
-    viewIndex: number,
-    pixelW: number,
-    pixelH: number,
-    logicalW: number,
-    logicalH: number,
-  ): NativeTextureEntry {
-    const pw = Math.max(1, Math.round(pixelW));
-    const ph = Math.max(1, Math.round(pixelH));
-    let slot = this.postTargets[viewIndex];
-    if (!slot) {
-      const texId = this.nextTexId++;
-      const entry = this.ensureRenderTarget(texId, pw, ph, logicalW, logicalH);
-      slot = { texId, width: pw, height: ph, entry };
-      this.postTargets[viewIndex] = slot;
-      return entry;
-    }
+  private ensurePostTarget(key: number, view: View, ratio: number): NativeTextureEntry {
+    const { width, height } = view.viewport;
+    const pw = Math.max(1, Math.round(width * ratio));
+    const ph = Math.max(1, Math.round(height * ratio));
+    const cached = this.postTargets.get(key);
     if (
-      slot.width !== pw ||
-      slot.height !== ph ||
-      slot.entry.width !== logicalW ||
-      slot.entry.height !== logicalH
-    ) {
-      slot.entry = this.ensureRenderTarget(slot.texId, pw, ph, logicalW, logicalH);
-      slot.width = pw;
-      slot.height = ph;
-    }
-    return slot.entry;
+      cached &&
+      cached.pageWidth === pw &&
+      cached.pageHeight === ph &&
+      cached.width === width &&
+      cached.height === height
+    )
+      return cached;
+    const entry = this.ensureRenderTarget(cached?.texId ?? this.nextTexId++, pw, ph, width, height);
+    this.postTargets.set(key, entry);
+    return entry;
   }
 
   override setViews(views: readonly View[], targets: readonly TargetView[] = []): void {
     const spatial =
       views.find((v) => v.kind === "3d") ?? targets.find((t) => t.view.kind === "3d")?.view;
-    if (spatial)
+    if (spatial && !this.scene)
       throw new Error(
         `[render-native] camera ${spatial.camera}: 3D views require a spatial renderer`,
       );
+    if (targets.length > 1) {
+      const outputs = new Set<number>();
+      for (const { texture } of targets) {
+        if (outputs.has(texture))
+          throw new Error("[render-native] duplicate camera writers for target " + texture);
+        outputs.add(texture);
+      }
+    }
     super.setViews(views, targets);
   }
 
-  override get views(): readonly View2D[] {
-    // setViews rejects spatial views, and the default view is always planar.
-    return super.views as readonly View2D[];
+  protected override selectTargetView(target: TargetView): View | undefined {
+    const entry = this.spatialImage(target.texture);
+    if (!entry?.renderTarget) return;
+    if (!this.targetTimeline?.()) return target.view;
+    return this.holdTarget(target, entry)?.view ?? target.view;
+  }
+
+  override displayedTarget(texture: number) {
+    const last = this.targetSamples.get(texture);
+    if (last && this.targetTimeline?.() && last.resource === this.spatialImage(texture))
+      return last.view;
+    return undefined;
+  }
+
+  /** Resolve sizes before collecting sprites. Only a successful submit commits these candidates. */
+  private planTargets() {
+    if (!this.targetTimeline?.()) {
+      this.targetSamples.clear();
+      this.targetTimeline = trackRenderTimeline(this.app);
+    }
+    const held = new Map<number, { age: number }>();
+    const writes: CameraOutput[] = [];
+    const order = new Map<number, number>();
+    const targets = this.targetViews;
+    for (const [index, target] of targets.entries()) {
+      const { texture, view } = target;
+      let entry = this.spatialImage(texture);
+      if (!entry) continue;
+      if (!entry.renderTarget)
+        throw new Error(
+          `[render-native] RenderTarget2D.texture ${texture} is an image file. Use targetTexture()`,
+        );
+      // Sampling order follows the declared cameras even on a held frame.
+      order.set(entry.texId, index);
+      const sample = this.holdTarget(target, entry);
+      if (sample) {
+        held.set(texture, sample);
+        continue;
+      }
+      const { width, height } = view.viewport;
+      if (entry.width !== width || entry.height !== height)
+        entry = this.ensureRenderTarget(entry.texId, width, height);
+      writes.push({
+        target,
+        entry,
+        canSample(texId, input) {
+          const writer = order.get(texId);
+          if (writer === undefined || writer < index) return true;
+          if (writer > index)
+            throw new Error(
+              `[render-native] target ${texture} reads later target ${targets[writer]!.texture}`,
+            );
+          if (input)
+            throw new Error(`[render-native] ${input} cannot read writing attachment ${texture}`);
+          return false;
+        },
+      });
+    }
+    return { held, writes };
   }
 
   frame(alpha: number, realDt: number): void {
@@ -1371,8 +1538,13 @@ export class NativeRender extends RenderBase {
     if (this.disposed) return;
     if (!this.shadersRegistered) this.registerBuiltinShaders();
 
-    const views = this.views;
-    if (views.length === 0) return;
+    const canvas = this.views;
+    const targets = this.targetViews.length ? this.planTargets() : undefined;
+    const views = targets?.writes.length
+      ? [...targets.writes.map((write) => write.target.view), ...canvas]
+      : canvas;
+    const scene = this.scene;
+    scene?.beginFrame(this, alpha, realDt);
 
     const { width, height, pixelRatio } = this.size;
     const batch = this.batch;
@@ -1400,6 +1572,7 @@ export class NativeRender extends RenderBase {
       this.worldSpritePool,
       false,
       alpha,
+      views,
       routeItem,
     );
     if (this.app.hasPresentation && this.presDrawn) {
@@ -1409,6 +1582,7 @@ export class NativeRender extends RenderBase {
         this.presSpritePool,
         true,
         alpha,
+        views,
         routeItem,
       );
     }
@@ -1450,9 +1624,9 @@ export class NativeRender extends RenderBase {
         if (!def) continue;
         const shaderId = this.compileCustomShader(def, BlendMode.Normal);
         if (shaderId === 0) continue;
-        const vw = Math.max(1, Math.round(view.viewport.width * pixelRatio));
-        const vh = Math.max(1, Math.round(view.viewport.height * pixelRatio));
-        const target = this.ensurePostTarget(vi, vw, vh, view.viewport.width, view.viewport.height);
+        const output = targets?.writes[vi];
+        const key = output ? -output.target.texture : vi - (targets?.writes.length ?? 0);
+        const target = this.ensurePostTarget(key, view, output ? 1 : pixelRatio);
         viewPosts[vi] = {
           camWorld,
           camera: cam,
@@ -1465,11 +1639,19 @@ export class NativeRender extends RenderBase {
       }
     }
 
-    const mainClearRgba = packRgbaU32(views[0]!.clearColor, 1);
+    for (const [key, entry] of this.postTargets) {
+      if (key < 0 && targets?.held.has(-key)) continue;
+      if (viewPosts.some((post) => post?.target === entry)) continue;
+      this.destroyTexture(entry.texId);
+      this.postTargets.delete(key);
+    }
+
+    const mainClearRgba = packRgbaU32(canvas[0]!.clearColor, 1);
 
     const emitPass = (): number => {
       let passCount = 0;
       batch.reset();
+      scene?.beginBatch(targets?.held);
       this.drawnPartsCache.length = 0;
 
       const hasOffscreenBakes = this.pendingOffscreenPasses.length > 0;
@@ -1480,6 +1662,14 @@ export class NativeRender extends RenderBase {
       this.postQuadUboOffsets.length = 0;
       for (let i = 0; i < views.length; i++) {
         const v = views[i]!;
+        if (v.kind === "3d") {
+          this.viewUboOffsets.push(0);
+          this.postRtUboOffsets.push(0);
+          this.postQuadUboOffsets.push(
+            viewPosts[i] ? batch.pushGlobals(v.viewport.width, v.viewport.height) : 0,
+          );
+          continue;
+        }
         const localMatrix =
           v.viewport.x !== 0 || v.viewport.y !== 0
             ? {
@@ -1512,7 +1702,7 @@ export class NativeRender extends RenderBase {
         passCount += this.pendingOffscreenPasses[i]!.emit(batch, this);
       }
 
-      let onSurface = !hasOffscreenBakes && !anyPost;
+      let onSurface = !hasOffscreenBakes && !anyPost && !targets?.writes.length;
       let surfaceCleared = onSurface;
       let viewportRestricted = false;
       if (onSurface) {
@@ -1532,26 +1722,41 @@ export class NativeRender extends RenderBase {
       for (let vi = 0; vi < views.length; vi++) {
         const view = views[vi]!;
         const post = viewPosts[vi];
-        const vx = Math.round(view.viewport.x * pixelRatio);
-        const vy = Math.round(view.viewport.y * pixelRatio);
-        const vw = Math.max(1, Math.round(view.viewport.width * pixelRatio));
-        const vh = Math.max(1, Math.round(view.viewport.height * pixelRatio));
-        const isSubViewport = vx !== 0 || vy !== 0 || vw !== fullPxW || vh !== fullPxH;
+        const output = targets?.writes[vi];
+        this.writing = output;
+        const vx = output ? 0 : Math.round(view.viewport.x * pixelRatio);
+        const vy = output ? 0 : Math.round(view.viewport.y * pixelRatio);
+        const vw =
+          output?.entry.pageWidth ?? Math.max(1, Math.round(view.viewport.width * pixelRatio));
+        const vh =
+          output?.entry.pageHeight ?? Math.max(1, Math.round(view.viewport.height * pixelRatio));
+        const isSubViewport = !output && (vx !== 0 || vy !== 0 || vw !== fullPxW || vh !== fullPxH);
+        // Spatial sky and the post quad already supply premultiplied coverage.
+        const background =
+          view.kind === "3d" ? 0 : packRgbaU32(view.clearColor, output?.target.clearAlpha ?? 1);
 
         if (post) {
           // 1a. Render world items into offscreen scene RenderTarget.
-          batch.setRenderTarget(post.target.texId, packRgbaU32(view.clearColor, 1), true);
+          batch.setRenderTarget(post.target.texId, background, true);
           onSurface = false;
           passCount += 1;
-          batch.setGlobals(this.postRtUboOffsets[vi]!);
-          for (let i = 0; i < worldItems.length; i++) {
-            const item = worldItems[i]!;
-            if (!showsLayer(view, item.layer)) continue;
-            item.emit(batch, this, view);
+          if (view.kind === "3d") {
+            scene!.drawView(batch, view, 0, 0, vw, vh, output);
+          } else {
+            batch.setGlobals(this.postRtUboOffsets[vi]!);
+            for (let i = 0; i < worldItems.length; i++) {
+              const item = worldItems[i]!;
+              if (!showsLayer(view, item.layer)) continue;
+              item.emit(batch, this, view);
+            }
           }
 
-          // 1b. Composite scene RenderTarget onto main swapchain surface through PostShader.
-          switchToSurface();
+          // 1b. Composite the post result onto its final destination.
+          if (output) {
+            batch.setRenderTarget(output.entry.texId, 0, true);
+            viewportRestricted = false;
+            passCount++;
+          } else switchToSurface();
           if (isSubViewport) {
             batch.setViewport(vx, vy, vw, vh);
             batch.pushScissor(vx, vy, vw, vh);
@@ -1566,25 +1771,27 @@ export class NativeRender extends RenderBase {
           if (needed > this.paramScratch.length) {
             this.paramScratch = new Float32Array(Math.max(needed, this.paramScratch.length * 2));
           }
-          const paramCount = readShaderParamsInto(
-            post.camWorld,
-            post.camera,
-            PostShader,
-            post.shaderDef,
-            this.paramScratch,
-          );
-          const mapTex = post.mapHandle !== 0 ? this.resolveTexture(post.mapHandle) : undefined;
+          const inputs = scene?.materials.postInputs(post.camWorld, post.camera);
+          const paramCount =
+            inputs?.length ??
+            readShaderParamsInto(
+              post.camWorld,
+              post.camera,
+              PostShader,
+              post.shaderDef,
+              this.paramScratch,
+            );
           this.bindCustomMaterial(
             batch,
             post.target,
-            mapTex,
+            this.resolveTexture(post.mapHandle, "PostShader.map"),
             TextureWrap.Clamp,
             TextureWrap.Clamp,
             0,
             view.viewport.width,
             view.viewport.height,
             elapsedTime,
-            this.paramScratch,
+            inputs ?? this.paramScratch,
             paramCount,
             true,
           );
@@ -1620,7 +1827,17 @@ export class NativeRender extends RenderBase {
             batch.clearScissor();
           }
         } else {
-          switchToSurface();
+          if (output) {
+            batch.setRenderTarget(output.entry.texId, background, true);
+            onSurface = false;
+            viewportRestricted = false;
+            passCount++;
+          } else switchToSurface();
+          if (view.kind === "3d") {
+            // The host restores the preceding 2D viewport on this destination.
+            scene!.drawView(batch, view, vx, vy, vw, vh, output);
+            continue;
+          }
           batch.setGlobals(this.viewUboOffsets[vi]!);
           if (isSubViewport) {
             batch.setViewport(vx, vy, vw, vh);
@@ -1657,20 +1874,30 @@ export class NativeRender extends RenderBase {
     };
 
     const genBefore = this.host?.atlasGeneration();
-    let passCount = emitPass();
-    // If the glyph atlas wrapped mid-frame, reset and re-emit once so every text quad uses post-wrap UVs.
-    if (genBefore !== undefined && this.host && this.host.atlasGeneration() !== genBefore) {
+    let passCount: number;
+    try {
       passCount = emitPass();
+      // Only publish the batch that survived a glyph atlas wrap.
+      if (genBefore !== undefined && this.host && this.host.atlasGeneration() !== genBefore)
+        passCount = emitPass();
+    } finally {
+      this.writing = undefined;
+      scene?.endBatch();
     }
 
-    const clear = views[0]!.clearColor;
+    const clear = canvas[0]!.clearColor;
     const clearR = ((clear >>> 16) & 0xff) / 255;
     const clearG = ((clear >>> 8) & 0xff) / 255;
     const clearB = (clear & 0xff) / 255;
 
     const rc = batch.submitTo(this.bindings, this.hostPtr, clearR, clearG, clearB, 1);
     if (rc === 0) {
+      if (targets) {
+        for (const sample of targets.held.values()) sample.age++;
+        for (const { target, entry } of targets.writes) this.publishTarget(target, entry);
+      }
       this.publishCanvas();
+      scene?.presented();
       this.pendingOffscreenPasses.length = 0;
     } else if (rc === 1) {
       this.options.onQuit?.();
@@ -1680,10 +1907,10 @@ export class NativeRender extends RenderBase {
 
     if (this.collecting) {
       this.stats.draws = batch.drawCalls;
-      this.stats.vertices = batch.indexCount;
+      this.stats.vertices = batch.indexCount + batch.spatialIndices;
       this.stats.passes = passCount;
       this.stats.uploadBytes = batch.activeUboBytes + batch.vertexBytes + batch.indexBytes;
-      this.stats.drawn = drawnCount + screenItems.length;
+      this.stats.drawn = drawnCount + screenItems.length + (scene?.drawn ?? 0);
     }
   }
 
@@ -1694,14 +1921,17 @@ export class NativeRender extends RenderBase {
   dispose(): void {
     if (this.disposed || this.disposing) return;
     this.disposing = true;
+    this.scene?.dispose();
     this._prefabPortraits?.dispose();
     this._prefabPortraits = undefined;
     for (const c of this.contributors) c.dispose?.();
     this.contributors.length = 0;
     this.pendingOffscreenPasses.length = 0;
-    this.postTargets.length = 0;
+    this.postTargets.clear();
     this.viewPosts.length = 0;
     this.portraitTextures.clear();
+    this.textureAssets?.release();
+    this.shaderAssets?.release();
     for (const texId of this.textures.keys()) {
       if (texId >= 2) this.bindings.destroyTexture(this.hostPtr, texId);
     }
@@ -1895,39 +2125,4 @@ function compareItems(a: NativeDrawItem, b: NativeDrawItem): number {
 
 export function sortDrawItems(arr: NativeDrawItem[]): void {
   arr.sort(compareItems);
-}
-
-const BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-export function encodeBase64(bytes: Uint8Array): string {
-  const len = bytes.byteLength;
-  if (len === 0) return "";
-  const chunks: string[] = [];
-  let out = "";
-  let i = 0;
-  for (; i + 2 < len; i += 3) {
-    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
-    out +=
-      BASE64_CHARS[(n >>> 18) & 63]! +
-      BASE64_CHARS[(n >>> 12) & 63]! +
-      BASE64_CHARS[(n >>> 6) & 63]! +
-      BASE64_CHARS[n & 63]!;
-    if (out.length >= 16384) {
-      chunks.push(out);
-      out = "";
-    }
-  }
-  if (i < len) {
-    const b0 = bytes[i]!;
-    const b1 = i + 1 < len ? bytes[i + 1]! : 0;
-    const n = (b0 << 16) | (b1 << 8);
-    out +=
-      BASE64_CHARS[(n >>> 18) & 63]! +
-      BASE64_CHARS[(n >>> 12) & 63]! +
-      (i + 1 < len ? BASE64_CHARS[(n >>> 6) & 63]! : "=") +
-      "=";
-  }
-  if (chunks.length === 0) return out;
-  if (out.length > 0) chunks.push(out);
-  return chunks.join("");
 }

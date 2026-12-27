@@ -11,6 +11,7 @@ import {
   NetSessionError,
   netPlugin,
   Networked,
+  type PeerAuth,
   replicationPlugin,
 } from "@takten/net";
 import { Platform } from "@takten/platform";
@@ -36,6 +37,7 @@ import {
   RoomCapacityError,
   RoomPolicyError,
   ServerDrainError,
+  ServerWsTransport,
   TicketError,
   UnauthorizedError,
   WS_CLOSE_POLICY_VIOLATION,
@@ -404,6 +406,74 @@ describe("@takten/server in-memory deterministic lifecycle (InMemoryTransport + 
     );
   });
 });
+
+for (const [gracePeriodMs, phase] of [
+  [0, "running"],
+  [30_000, "draining"],
+] as const)
+  test("rollback WebSocket replaces the last online player atomically while " + phase, () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const manager = yield* createRoomManager({
+          buildApp: makeTestRoomApp,
+          maxPlayers: 1,
+          gracePeriodMs,
+        });
+        const room = yield* manager.createRoom({ ownerId: "owner" });
+        const { roomId, transport } = room;
+        if (!(transport instanceof ServerWsTransport)) throw Error("expected a WebSocket room");
+        const claim = Effect.fnUntraced(function* () {
+          const ticket = yield* manager.issueJoinTicket({ roomId, playerId: "a" });
+          const result = manager.acceptWsUpgrade(roomId, ticket.token);
+          if (!result.ok) throw result.error;
+          return result.auth;
+        });
+        const closed: number[] = [];
+        const open = (auth: PeerAuth) => {
+          const socket = {
+            getBufferedAmount: () => 0,
+            sendBinary: (data: Uint8Array | ArrayBuffer) => data.byteLength,
+            close: () => closed.push(auth.connectionGen),
+          };
+          const peer = transport.attachSocket(socket, auth);
+          return { peer, socket };
+        };
+        const first = open(yield* claim());
+        yield* manager.startRoom(roomId, "owner");
+        if (phase === "draining") {
+          yield* Effect.forkChild(manager.drain());
+          yield* TestClock.adjust("1 millis");
+        }
+        try {
+          const delayed = yield* claim();
+          const fresh = yield* claim();
+          open(delayed);
+          expect(closed).toEqual([2]);
+          const next = open(fresh);
+          expect(closed).toEqual([2, 1]);
+          expect(room.host.releaseSeat(0)).toBe(false);
+          transport.handleClose(first.socket, 1000, "late");
+          const last = open(yield* claim());
+          transport.handleClose(next.socket, 1000, "late");
+          yield* TestClock.adjust("1 millis");
+          expect(closed).toEqual([2, 1, 3]);
+          expect(room.state.phase).toBe(phase);
+          expect(room.state.phase === phase && room.state.seats.get(0)).toMatchObject({
+            status: "connected",
+            playerId: "a",
+            peer: last.peer,
+            connectionGen: 4,
+          });
+          transport.handleClose(last.socket, 1000, "left");
+          yield* TestClock.adjust("1 millis");
+          if (phase === "draining") expect(room.state.phase).toBe("closed");
+          else expect(room.state.phase === phase && room.state.seats.size).toBe(0);
+        } finally {
+          if (manager.getRoom(roomId)) yield* manager.closeRoom(roomId);
+        }
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+    ),
+  );
 
 describe("@takten/server real Bun.serve integration (HTTP + chunked 413 + native WS + drain)", () => {
   test("serves Effect HttpApi with Cache-Control: no-store, 401 auth, and chunked (no Content-Length) streaming 413", async () => {

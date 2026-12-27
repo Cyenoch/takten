@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { dirname, join, resolve } from "node:path";
 import { enginePackages, resolveThree, toolPackageFolders, type Project } from "@takten/tools-host";
 
+import type { BundleTarget } from "./bundle";
 import { resolveBuildSibling } from "./sibling";
 
 /** What games import the compiled scenes and prefabs from. */
@@ -21,9 +22,9 @@ export const DOC_STUBS: {
 export const generatedModule = (project: Project, name: string): string =>
   join(project.root, ".takten", `${name}.ts`);
 
-/** Never written to disk. Its text comes from the tools. */
-export const generatedEntry = (project: Project): string =>
-  join(project.root, ".takten", "main.ts");
+/** Bun AOT resolves virtual entrypoints relative to the physical package. */
+export const generatedEntry = (project: Project, target?: BundleTarget): string =>
+  join(target === "native" ? realpathSync(project.root) : project.root, ".takten", "main.ts");
 
 export interface EngineResolverOptions {
   /** Keep `@takten/*` external so the imported bundle shares this process's module instances. */

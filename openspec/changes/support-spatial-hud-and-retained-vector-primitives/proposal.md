@@ -7,6 +7,8 @@ A spatial HUD needs to place several hits in the same frame and distinguish an o
 ## What Changes
 
 - Project world points, displayed entities and sockets into the correct seat's HUD. Clamp indicators to usable space and pool occurrence-aware floating numbers.
+- Let games position a hit value beside its projected point. Reserve space for its motion and keep each view's critical controls clear as the camera moves. Correct individual contributions to a total after rollback.
+- Provide a paint-only visibility setter for retained HUD elements under otherwise static parents.
 - Add retained arcs, sectors, dashed strokes, compiled paths, polylines and stroke icons. Update paint without rebuilding stable geometry.
 - Preserve group opacity for shadowed text, avoid unrelated layout and expose the costs of real offscreen groups.
 

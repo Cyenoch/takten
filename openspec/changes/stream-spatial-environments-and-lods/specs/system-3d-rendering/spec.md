@@ -17,6 +17,24 @@ Each view SHALL choose the coarsest eligible authored mesh by physical screen er
 - **THEN** each view matches individual draws at its selected level, a pick through a silhouette difference follows the displayed mesh and both hits resolve the correct source occurrence
 - **AND** exact inspection recovers the original surface, eligible copies take fewer submissions and a recycled entity cannot inherit a pending hit
 
+#### Scenario: Maintain a placement across display passes
+
+- **WHEN** a model survives startup, changes its range, layer, transform, attachment, surface or resource generation, and the World is restored or its slot reused
+- **THEN** every camera sees the current occurrence with the same level, draw order, target dependencies and displayed picks as a fresh selection at the same sample
+- **AND** an unchanged group retains its bounds while changed and removed members affect the next selection
+
+#### Scenario: Edit placements sharing a model generation
+
+- **WHEN** a pass fails while other members have pending column edits, then the selector is corrected and the shared model is replaced
+- **THEN** the next successful pass uses every edited placement and the published generation, including occurrences that entered the view after the edit
+- **AND** a layer with an offscreen edge shadow caster keeps its attachment layout as the camera moves
+
+#### Scenario: Select different parts of a retained model
+
+- **WHEN** cameras see different parts of repeated rigid models and a cutaway, projector, shadow pass or transform changes which parts can batch
+- **THEN** each view sees the same ordered occurrences, instance transforms, fallback reasons and displayed picks as fresh selection, including offscreen parts needed by shadows
+- **AND** a change to a cutaway field between views takes effect in the next selection, and an unchanged instance at the same batch offset requires no new upload
+
 ### Requirement: Continuous terrain across streamed levels
 
 Terrain SHALL share the source height samples, axes, origin and triangle splits of the exact surface. Adjacent levels SHALL preserve continuous positions and normals at shared boundaries, including corners and delayed transitions. Authors SHALL be able to blend repeatable surface layers by normalized weights with a defined zero-weight choice.
@@ -59,6 +77,11 @@ Each view SHALL select shadow casters and shadow detail independently of color v
 - **WHEN** an offscreen caster reaches a visible surface through an opening, a second caster exceeds its color cutoff and the view crosses the shadow fade interval
 - **THEN** eligible shadows agree with an uncapped caster reference under the chosen shadow levels and cutaway policy, fade monotonically to zero and incur no caster submission beyond their last contribution
 - **AND** a second camera with shadows disabled incurs zero shadow work and keeps its independent color selection
+
+#### Scenario: Reject a group beyond both reaches
+
+- **WHEN** shadows are enabled and a bounded group lies outside the color frustum or beyond all its color cutoffs
+- **THEN** the view skips the group once every caster has reached its cutoff, preserves eligible offscreen casters including those with unlimited reach and keeps color at the exact color cutoff
 
 #### Scenario: Stabilize directional coverage
 

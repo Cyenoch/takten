@@ -14,6 +14,17 @@ The 3D instancing pipeline MUST decompose rigid (unposed or rest-posed) multipar
 - **WHEN** one instance of a multipart model has active node animation or shear transform
 - **THEN** only incompatible parts fall back to individual submission while unaffected rigid instances remain batched
 
+#### Scenario: A cutaway group applies only to its own view
+
+- **WHEN** otherwise compatible non-casting ranged placements in different cutaway groups appear in a clear view and a focused view on a layer outside all visible decal receiver masks
+- **THEN** the clear view shall batch those placements together and the focused view shall preserve the marked opening, independent of view order
+- **AND** held picks shall retain the displayed opening and owner, while shadow coverage and interior visibility continue to respect their authored groups
+
+#### Scenario: Decal receivers retain independent projection bounds
+
+- **WHEN** a visible projector targets a layer containing ranged placements in different inactive cutaway groups
+- **THEN** each group shall retain its own receiver bounds, normal-map requirements and sampler budget even when the placements otherwise qualify for the same batch
+
 ### Requirement: Heterogeneous Multi-Geometry Batching via BatchedMesh
 
 The 3D renderer MUST support grouping static opaque drawables that share a compatible material and vertex attribute layout across distinct geometries into Three.js `BatchedMesh` containers with per-object frustum culling, physical ledger accounting, and `BatchStats` diagnostics.

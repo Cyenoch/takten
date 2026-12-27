@@ -2,8 +2,8 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bytesToBase64, recordingFromBytes } from "@takten/replay";
-import { buildReproduction } from "@takten/report";
+import { bytesToBase64, recordingFromBytes, recordingToJson } from "@takten/replay";
+import { buildReproduction, MAX_REPRO_BYTES } from "@takten/report";
 import { loadAuthoring } from "@takten/build";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -513,6 +513,41 @@ test("a later simulation error cannot pass a query after an earlier difference o
     });
   } finally {
     await client.close();
+  }
+}, 60000);
+
+test("large raw recordings play locally while MCP enforces its project read limit", async () => {
+  const project = await newProject("local-recording");
+  const main = join(project, "src/main.ts");
+  const template = await Bun.file(main).text();
+  await Bun.write(
+    main,
+    'import { defineRawResource } from "@takten/ecs";\n' +
+      'const packet = defineRawResource("Packet", 16384);\n' +
+      template
+        .replace("b.component(Player)", "b.component(Player).resource(packet)")
+        .replace("[actions.resource]", "[actions.resource, packet]")
+        .replace("const move =", "app.world.rawResource(packet)[0] = app.stepIndex; const move ="),
+  );
+  const binary = join(temp, "local-recording.replay");
+  await succeed("run", project, "--steps", "512", "--record", binary);
+  const recording = recordingFromBytes(await Bun.file(binary).bytes());
+  const relative = "recordings/large.json";
+  const path = join(project, relative);
+  expect(await Bun.write(path, recordingToJson(recording))).toBeGreaterThan(MAX_REPRO_BYTES);
+  const options = [project, "--source", "disk", "--json"];
+  const opened = JSON.parse(await succeed("replay-inspect", path, ...options));
+  expect(opened.result.retained).toEqual({ from: 0, through: 512 });
+  const replay = JSON.parse(await succeed("replay", path, ...options));
+  expect(replay.result.checked).toEqual({ from: 0, through: 512 });
+  await succeed("check", ...options, "--frozen", "--target", "web");
+  const agent = await connectAgent(project);
+  try {
+    const response = await agent.call("replay_open", { file: relative });
+    expect(response.failed).toBe(true);
+    expect(response.text).toContain(String(MAX_REPRO_BYTES));
+  } finally {
+    await agent.client.close();
   }
 }, 60000);
 

@@ -22,16 +22,20 @@ type Maps = Readonly<Record<string, NavigationAsset3D>>;
 type Navigation = Navigation3D["Service"];
 
 function selectMap(maps: Maps, name?: string, scene?: string) {
-  const matches = Object.entries(maps).filter(
-    ([key, asset]) => (!name || key === name) && (!scene || openSurface(asset).scene === scene),
-  );
-  if (!matches.length)
+  let selected: { map: string; digest: string; surface: Surface3D } | undefined;
+  for (const [map, asset] of Object.entries(maps)) {
+    if (name && map !== name) continue;
+    const surface = openSurface(asset);
+    if (scene && surface.scene !== scene) continue;
+    if (selected)
+      throw new Error("[navigation3d.inspect] Multiple maps match. Select a map by query.map");
+    selected = { map, digest: asset.digest, surface };
+  }
+  if (!selected)
     throw new Error(
       "[navigation3d.inspect] No matching map for " + (name ?? scene ?? "this project"),
     );
-  if (matches.length > 1)
-    throw new Error("[navigation3d.inspect] Multiple maps match. Select a map by query.map");
-  return matches[0]!;
+  return selected;
 }
 
 /** Count matches for continuation, but expand geometry or component arrays only for this page. */
@@ -53,7 +57,7 @@ function inspectSurface(
   if (query.kind === "map") {
     const { rows, total } =
       "asset" in source
-        ? mapPage(openSurface(source.asset), query.floor, offset, limit, source)
+        ? source.mapPage(query.floor, offset, limit)
         : mapPage(source, query.floor, offset, limit);
     return { navigation: { scene, profile, total }, ...selectedPage(rows, total, offset, limit) };
   }
@@ -106,9 +110,9 @@ export function inspectNavigationMap(
   offset: number,
   limit: number,
 ) {
-  const [map, asset] = selectMap(maps, query.map, scene);
-  const { navigation, ...page } = inspectSurface(openSurface(asset), query, offset, limit);
-  return { navigation: { map, digest: asset.digest, ...navigation }, ...page };
+  const { map, digest, surface } = selectMap(maps, query.map, scene);
+  const { navigation, ...page } = inspectSurface(surface, query, offset, limit);
+  return { navigation: { map, digest, ...navigation }, ...page };
 }
 
 function agents(

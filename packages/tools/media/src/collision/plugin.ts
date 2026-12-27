@@ -36,7 +36,8 @@ export async function collisionModule(project: Project, context?: ModuleContext)
     if (context?.authoringOnly && recipe.kind === "mask") continue;
     const { placement, ...input } = recipe;
     const source = read(recipe.source, recipe.limits?.sourceBytes ?? collisionLimits.sourceBytes);
-    const payload = await cached(project, name, source, input, async () =>
+    // Budget diagnostics in the cached result identify the source recipe by file.
+    const payload = await cached(project, name, source, { file, input }, async () =>
       serialize(await bake(file, recipe, source)),
     );
     const result: Bake = deserialize(payload);

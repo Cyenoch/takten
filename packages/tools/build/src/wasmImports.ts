@@ -18,7 +18,7 @@ const wasmPath = (file: string): string => `wasm/${basename(file)}`;
  * Lets packages ship WASM: `import physics from "./physics.wasm"` is the path for `platform.loadWasm`. The hosts of
  * mini games load it from a file in the package only, never from bytes in the code.
  */
-export function wasmImports(): Bun.BunPlugin {
+export function wasmImports(embedded?: ReadonlyMap<string, Uint8Array>): Bun.BunPlugin {
   return {
     name: "wasm-imports",
     setup(build) {
@@ -26,6 +26,18 @@ export function wasmImports(): Bun.BunPlugin {
         contents: `export default ${JSON.stringify(wasmPath(path))};`,
         loader: "js",
       }));
+      if (!embedded?.size) return;
+      // Only the generated native entry imports the binary. The normal game import still
+      // names the logical path, including when an engine package re-exports that path.
+      build.onResolve({ filter: /^native-wasm:/ }, ({ path }) => ({
+        path: path.slice("native-wasm:".length),
+        namespace: "native-wasm",
+      }));
+      build.onLoad({ namespace: "native-wasm", filter: /.*/ }, ({ path }) => {
+        const contents = embedded.get(path);
+        if (!contents) throw new Error(`[build] missing frozen WASM module: ${path}`);
+        return { contents, loader: "wasm" };
+      });
     },
   };
 }

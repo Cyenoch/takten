@@ -55,7 +55,7 @@ export const valleyField: Plugin = {
               }
             });
         },
-        FRAME_ORDER.views - 3,
+        FRAME_ORDER.poseInput,
       );
     b.startup((app) => {
       const map = valleyMap(app.get(Tables));

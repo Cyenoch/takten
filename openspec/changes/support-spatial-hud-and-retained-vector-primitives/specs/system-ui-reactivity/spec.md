@@ -2,6 +2,15 @@
 
 ## ADDED Requirements
 
+### Requirement: Paint-only visibility of retained elements
+
+The UI runtime SHALL expose `setConcealed(node, concealed)` to hide and reveal a retained element and its descendants without changing their layout. Visibility changes SHALL be reflected in rendered output and hit testing even when every ancestor is stationary.
+
+#### Scenario: Hide and restore an isolated indicator
+
+- **WHEN** a caller conceals and then reveals a visible indicator under two static clipped ancestors
+- **THEN** the next frame after each change shows the background and then the original indicator at the same coordinates
+
 ### Requirement: Retained vector invalidation
 
 A retained vector SHALL update dynamic sweep, paint, stroke and dash phase without rebuilding stable topology or laying out unrelated nodes. Changes to geometry or tessellation error bounds SHALL invalidate the affected representation. Ancestor transforms and rounded clipping SHALL apply equally to displayed and inspected geometry. Restore SHALL resample derived placement and disposal SHALL detach bindings.

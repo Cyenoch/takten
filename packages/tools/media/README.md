@@ -101,6 +101,8 @@ The plugin registers `.voxel`, `.motion3d.json` and the corresponding edit comma
 ### GLB profile
 
 - Export triangles with positions, optional normals, tangents, vertex colors, UV sets 0 and 1, skins and morph targets. Include the skeleton and all joints in every scene using that skin. Use Takten cameras.
+- The importer stores vertex attributes separately when a primitive mixes component types, such as float positions and normalized integer colors. This avoids uploading the full vertex record once per type.
+- For offline quantization, export `KHR_mesh_quantization` with the GLB. The importer preserves the encoded vertex attributes in separate buffer views. Quantizing positions can change node transforms and inverse bind matrices. Recheck existing motion bindings after re-export.
 - Embed PNG or JPEG images. Use core metallic-roughness, `KHR_materials_unlit`, `KHR_materials_clearcoat`, `KHR_materials_emissive_strength` and `KHR_texture_transform`. Each textured primitive must supply the UV set each map uses. Color and data maps can share an image with independent sampling and UV transforms.
 - For `EXT_mesh_gpu_instancing`, supply at least one of translation, rotation and scale with equal counts. Use finite float vectors and unit quaternions (float or normalized signed byte or short). Every instance must have positive determinant. Use rigid meshes and opaque or masked slots. A blended `Surface3D` override on a batch fails the build.
 - Animate node transforms and morph weights with step, linear or cubic spline interpolation. Each clip must target nodes in the selected scene. Joint display names may repeat.
@@ -118,6 +120,21 @@ Each logical model path serves a version 1 JSON descriptor in development and re
 - `inverseBindBytes` and `animationBytes` measure separate accessor payloads. `keyTimeBytes` is part of `animationBytes`. `bufferBytes` includes the image and binary padding. Adding `containerBytes` gives `glbBytes` for the standalone file.
 
 The GLB export carries visual takes. Keep the motion document for sockets and the [game clips](../../features/animation/README.md#game-clips-for-3d-models) for gameplay cues, masks and state transitions. Release builds package compiled model data and private resources for the selected renderer.
+
+### Bake directional shadows
+
+Pass the opaque static meshes in their world transforms to the offline baker. Each caster supplies an `Affine3D` matrix named `world`, XYZ `positions` and triangle `indices`. The direction points toward the sun and must have positive Y.
+
+```ts
+import { bakeDirectionalShadow } from "@takten/media/model-bake";
+
+const sun = { x: 0.3, y: 0.7, z: 0.4 };
+const options = { bakedTexelSize: 0.16, bakedHeightUnit: 0.01, side: 512 };
+const png = await bakeDirectionalShadow(casters, sun, options);
+await Bun.write("assets/roofs.layers.png", png);
+```
+
+Assign the texture to `Light3D.bakedShadow` with the same direction, texel size and height unit. The field spans `side × 30` samples per axis centered at the world origin after projection along the sun direction. Each height must fit within ±32,767 height units. Choose a layer side from 32 to 2048 in multiples of 32. One directory layer addresses up to 255 sparse depth layers. Rebuild after changing the sun direction or static geometry.
 
 ### Bake a sprite strip
 

@@ -28,7 +28,9 @@ import { graphics3DPointSampler } from "./pose";
 export * from "./components";
 export * from "./pose";
 export * from "./surface";
+export { SpatialMaterials } from "./spatialMaterials";
 export * from "./particles";
+export { CutawayFoci } from "./cutaway";
 export { sampleModelAnimation3D, type ModelSample3D } from "./playback";
 
 const fields = new WeakMap<App, Readonly<Record<string, Heightfield3D>>>();
@@ -87,7 +89,7 @@ export function graphics3D({
       b.presentationFrame(
         "graphics3D.playback",
         presentationClocks(storage),
-        FRAME_ORDER.views - 1,
+        FRAME_ORDER.modelPlayback,
       );
     },
   };
@@ -103,7 +105,6 @@ export interface ResidencyPolicy {
   readonly maxSourceBytes: number;
   readonly maxDeviceBytes: number;
   readonly maxStagingBytes: number;
-  readonly maxQueuedGroups: number;
 }
 
 export const defaultResidency: ResidencyPolicy = {
@@ -115,5 +116,4 @@ export const defaultResidency: ResidencyPolicy = {
   maxSourceBytes: 256 * 1024 * 1024,
   maxDeviceBytes: 384 * 1024 * 1024,
   maxStagingBytes: 128 * 1024 * 1024,
-  maxQueuedGroups: 128,
 };

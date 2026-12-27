@@ -12,6 +12,8 @@
 - [x] 2.2 Share the controller and final ground probe with the host, release native temporaries on every exit and disable impulses. Compare live queries, contacts, preview, Arena bytes and hashes before and after prediction.
 - [x] 2.3 Invalidate stale bindings on replacement, restore, teleport and scene change. Test same-tick restores, recycled entity slots, failed preparation, two concurrent Apps and independent disposal. Confirm the survivor retains its own revision and native live counts return to baseline.
 
+- [ ] 2.4 Share fixed geometry per device and matching interaction groups, verify individual detach and last-user release, and compare reuse and fallback with authoritative replay.
+
 ## 3. Measure prediction through real game input
 
 - [x] 3.1 Run a seeded 10,000-step trace with sampled 1–16 step replays, wall slides, direction reversal, stair and slope edges, dashes and landings. Verify repeatable outputs, equal ground and phase decisions, p99 position error ≤1 cm and no persistent drift.

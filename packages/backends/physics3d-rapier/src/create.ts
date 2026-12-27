@@ -1,4 +1,8 @@
-import type { RawGenericJoint, RawVector } from "@dimforge/rapier3d-deterministic/rapier_wasm3d";
+import type {
+  RawGenericJoint,
+  RawShape,
+  RawVector,
+} from "@dimforge/rapier3d-deterministic/rapier_wasm3d";
 import type { EntityId, World } from "@takten/ecs";
 import type { Pose3D, Quaternion } from "@takten/math";
 import { Velocity3D, validateVelocity3D, type GeometryCatalog3D } from "@takten/physics3d";
@@ -105,6 +109,19 @@ export function shapeOf(
       if (!shape) throw new Error(`[physics3d] ${id} Collider3D invalid ${c.shape}`);
       return shape;
     }
+    case "compound": {
+      const positions = new Float32Array(entry.parts.length * 3);
+      const rotations = new Float32Array(entry.parts.length * 4);
+      const shapes = entry.parts.map((part, i) => {
+        positions.set([part.x, part.y, part.z], 3 * i);
+        rotations.set([part.qx, part.qy, part.qz, part.qw], 4 * i);
+        return part.shape === "box"
+          ? Shape.cuboid(part.hx, part.hy, part.hz)
+          : Shape.cylinder(part.halfHeight, part.radius);
+      });
+      // Rapier takes ownership of the child shapes when building the compound.
+      return Shape.compound(shapes, positions, rotations, 0);
+    }
     case "heightfield": {
       const scale = new n.raw.RawVector(entry.width, 1, entry.depth);
       try {
@@ -129,8 +146,17 @@ export function createCollider(
   catalog: GeometryCatalog3D,
   space: "body" | "world" = "body",
 ) {
+  return attachCollider(n, def, shapeOf(n, def, catalog), space);
+}
+
+/** Takes ownership of the shape wrapper. Rapier retains the geometry on the collider. */
+export function attachCollider(
+  n: Native,
+  def: Definition<Collider>,
+  shape: RawShape,
+  space: "body" | "world" = "body",
+) {
   const { id, a: body, data: c } = def;
-  const shape = shapeOf(n, def, catalog);
   const frame = def.local ?? c;
   const offset = n.vector(frame),
     orientation = rotation(n, frame),

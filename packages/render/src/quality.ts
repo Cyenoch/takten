@@ -1,6 +1,20 @@
 /** Decides light buffer size, shadow filtering, bloom size and which post effects run. */
 export type QualityTier = "low" | "medium" | "high";
 
+/** Per spatial view. Each point light uses six faces and one local shadow slot. */
+export const spatialLightLimits = {
+  low: { lights: 4, localShadows: 0, spotSize: 0, pointSize: 0, cascades: 1 },
+  medium: { lights: 8, localShadows: 2, spotSize: 512, pointSize: 0, cascades: 2 },
+  high: { lights: 16, localShadows: 4, spotSize: 1024, pointSize: 512, cascades: 4 },
+} as const;
+
+/** Contact taps per ray and GTAO steps per side of each half-resolution slice. */
+export const spatialOcclusionLimits = {
+  low: { taps: 0, slices: 0, steps: 0 },
+  medium: { taps: 6, slices: 1, steps: 4 },
+  high: { taps: 8, slices: 2, steps: 6 },
+} as const;
+
 /** Per renderer, except for rolling history which is allocated once per controlled play. */
 export const effectLimits = {
   low: {
@@ -42,10 +56,22 @@ export const qualityLevel = (tier: QualityTier): number =>
   tier === "low" ? Quality.Low : tier === "medium" ? Quality.Medium : Quality.High;
 
 export interface GpuCaps {
+  /** The active spatial device stores the near plane at one in floating-point depth. */
+  readonly reversedDepth: boolean;
   /** A phone or tablet: many pixels, little memory bandwidth. */
   readonly mobile: boolean;
   /** Can draw into and blend 16-bit float textures. */
   readonly halfFloatTargets: boolean;
+  /** Maximum sampler request. WebGPU can clamp this further in the driver. */
+  readonly maxAnisotropy: number;
+}
+
+const anisotropyLimits = { low: 1, medium: 4, high: 8 } as const;
+
+/** Zero uses the tier default. A surface may lower the limit, including disabling it at one. */
+export function spatialAnisotropy(tier: QualityTier, caps: GpuCaps, requested = 0): number {
+  const limit = anisotropyLimits[tier];
+  return Math.min(limit, caps.maxAnisotropy, requested || limit);
 }
 
 /** Phones start low whatever they claim to support; a game that measured its frame time can raise it. */

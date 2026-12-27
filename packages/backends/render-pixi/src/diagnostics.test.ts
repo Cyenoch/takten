@@ -22,6 +22,7 @@ import { Sprite as SpriteComp, spritePlugin } from "@takten/sprite";
 import { addTransform, transformPlugin } from "@takten/transform";
 import { Effect } from "effect";
 import {
+  BufferImageSource,
   Container,
   Graphics,
   MeshGeometry,
@@ -47,8 +48,13 @@ import {
 import { GlFrameCounter, type TimestampReadResult } from "./stats";
 import { spatialDevice } from "./three/device";
 import { WebGLContextLost } from "./device";
-import { createModelSampler } from "./three/deviceGL";
-import { WebGLRenderTarget } from "three";
+import { createSpatialSampler } from "./three/deviceGL";
+import {
+  LinearMipmapLinearFilter,
+  LinearMipmapNearestFilter,
+  NearestFilter,
+  WebGLRenderTarget,
+} from "three";
 
 function makePixiTestPlugin(
   mock: ReturnType<typeof createMockDiagnosticWebGPU>,
@@ -724,10 +730,25 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
     }
   });
 
-  test("GpuFrameCounter readTimestamps reads unsigned u64 counters accurately across bit-63 boundary", async () => {
-    const raw = new BigUint64Array(4);
-    raw[0] = 0x7fff_ffff_fff8_5ee0n; // 2^63 - 500_000
-    raw[1] = 0x8000_0000_0007_a120n; // 2^63 + 500_000 -> delta = 1_000_000 ns = 1.0 ms
+  test("GPU time counts overlapping timestamp intervals once per pass and once per frame", async () => {
+    // Native render passes can start out of encoding order. Keep nanoseconds exact across bit 63.
+    const origin = (1n << 63n) - 500_000n;
+    const raw = new BigUint64Array(
+      [
+        [6, 8],
+        [0, 4],
+        [1, 2],
+        [2, 5], // world covers [0, 5] and [6, 8]
+        [3, 5],
+        [7, 10],
+        [9, 9],
+        [13, 12], // fx covers [3, 5] and [7, 10]
+        [10, 20], // unassigned work
+        [0, 0], // empty query
+      ]
+        .flat()
+        .map((ms) => origin + BigInt(ms) * 1_000_000n),
+    );
     const readBuf = {
       mapState: "unmapped" as GPUBufferMapState,
       destroy() {},
@@ -746,26 +767,41 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
     });
     counter.beginTimestamps();
     const enc = device.createCommandEncoder();
-    enc.beginRenderPass({ colorAttachments: [] });
+    for (let i = 0; i < raw.length / 2; i++) enc.beginRenderPass({ colorAttachments: [] }).end();
     counter.finishTimestamps();
-    const passes = [
-      {
-        id: "world",
-        targetName: "canvas",
-        targetFormat: "rgba8unorm",
-        width: 100,
-        height: 100,
-        draws: 1,
-        vertices: 6,
-        cpuMs: 0.1,
-        gpuMs: undefined,
-      },
-    ];
+    const passes = ["world", "fx", "empty"].map((id) => ({
+      id,
+      targetName: "canvas",
+      targetFormat: "rgba8unorm",
+      width: 100,
+      height: 100,
+      draws: 1,
+      vertices: 6,
+      cpuMs: 0.1,
+      gpuMs: undefined,
+    }));
     const result = await new Promise<TimestampReadResult>((resolve) =>
-      counter.readTimestamps(passes, [{ passIndex: 0, startSlot: 0, endSlot: 1 }], resolve),
+      counter.readTimestamps(
+        passes,
+        [
+          { passIndex: 0, startSlot: 0, endSlot: 4 },
+          { passIndex: 1, startSlot: 4, endSlot: 5 },
+          { passIndex: 1, startSlot: 5, endSlot: 8 },
+          { passIndex: 2, startSlot: 9, endSlot: 10 },
+        ],
+        resolve,
+      ),
     );
-    expect(result.passGpuMs?.get(0)).toBeCloseTo(1.0, 6);
     counter.stop();
+    expect(result.passGpuMs).toEqual(
+      new Map([
+        [0, 7],
+        [1, 5],
+        [2, 0],
+      ]),
+    );
+    // The gap from 5 to 6 ms and the unassigned slot are outside the measured passes.
+    expect(result.gpuMs).toBe(9);
   });
 
   test("throwing drawFrame during diagnostic capture with collectStats active disarms timestamps for subsequent steady-state frames", async () => {
@@ -1268,19 +1304,19 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
     expect(ledger.snapshot().targets.live).toBe(0);
   });
 
-  test("model sampler allocation distinguishes lost contexts from allocation failures", () => {
+  test("spatial sampler allocation distinguishes lost contexts from allocation failures", () => {
     const gl = { isContextLost: () => true, createSampler: () => null };
     for (const storage of [undefined, {} as WebGLTexture]) {
-      expect(() => createModelSampler(gl, storage)).toThrow(WebGLContextLost);
+      expect(() => createSpatialSampler(gl, storage)).toThrow(WebGLContextLost);
     }
     gl.isContextLost = () => false;
-    expect(() => createModelSampler(gl, undefined)).toThrow("missing WebGL2 model texture");
-    expect(() => createModelSampler(gl, {} as WebGLTexture)).toThrow(
-      "cannot create WebGL2 model sampler",
+    expect(() => createSpatialSampler(gl, undefined)).toThrow("missing WebGL2 spatial texture");
+    expect(() => createSpatialSampler(gl, {} as WebGLTexture)).toThrow(
+      "cannot create WebGL2 spatial sampler",
     );
   });
 
-  test("spatialDevice retainCoverage only marks retired on producer exit with surviving readers, not normal reader release", () => {
+  function coverageDevice(maxAnisotropy: number, bindSampler = () => ({ dispose() {} })) {
     const ledger = new PhysicalResourceLedger(1);
     const pixiStub = {
       name: "webgl",
@@ -1290,9 +1326,21 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
     } as unknown as import("pixi.js").Renderer;
     const device = spatialDevice({
       pixi: pixiStub,
-      caps: () => ({ halfFloatTargets: false, mobile: false }) as never,
+      caps: () => ({
+        halfFloatTargets: false,
+        reversedDepth: false,
+        mobile: false,
+        maxAnisotropy,
+        limits: { maxTextureDimension2D: 8192, maxTextureArrayLayers: 256 },
+      }),
       samples: 1,
       Target: WebGLRenderTarget,
+      createSurface() {
+        throw new Error("unexpected spatial prepass");
+      },
+      createSnapshot() {
+        throw new Error("unexpected spatial snapshot");
+      },
       available: true,
       renderer: {} as never,
       createProgram: () => {
@@ -1302,9 +1350,7 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
       bind: () => {},
       publish: () => ({ texture: Texture.EMPTY, update: () => {}, dispose: () => {} }),
       borrow: () => ({}) as never,
-      bindSampler: () => {
-        throw new Error("unexpected model texture");
-      },
+      bindSampler,
       decode: () => {},
       encode: () => {},
       beginFrame: () => {},
@@ -1313,9 +1359,135 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
       dispose: () => {},
     });
     device.attachLedger?.(ledger);
+    return { device, ledger };
+  }
+
+  function staticImage(width: number, height: number) {
+    return new Texture({
+      source: new BufferImageSource({
+        width,
+        height,
+        format: "rgba8unorm",
+        resource: new Uint8Array(width * height * 4),
+      }),
+    });
+  }
+
+  const tiling = {
+    wrapU: "repeat",
+    wrapV: "mirror",
+    uvScaleX: 2,
+    uvScaleY: 2,
+    uvOffsetX: 0,
+    uvOffsetY: 0,
+    anisotropy: 2,
+  } as const;
+
+  test("a failed sampler rolls back a new conversion and leaves other bindings usable until idle", () => {
+    let available = false;
+    const { device, ledger } = coverageDevice(8, () => {
+      if (!available) throw new Error("sampler unavailable");
+      return { dispose() {} };
+    });
+    const image = staticImage(16, 16);
+    const tiled = () => device.sample(image, "color", tiling);
+    device.beginFrame(0, "high");
+    expect(() => device.sample(image)).toThrow("sampler unavailable");
+    expect(device.textureCosts!().conversionBytes).toBe(0);
+    available = true;
+    const view = tiled();
+    available = false;
+    expect(() => device.sample(image)).toThrow("sampler unavailable");
+    expect(tiled()).toBe(view);
+    available = true;
+    const release = device.retainCoverage(view)!;
+    image.source.update();
+    expect(tiled()).not.toBe(view);
+    expect(device.textureCosts!().retiredBytes).toBe(1364);
+    release();
+    device.beginFrame(0, "high");
+    device.beginFrame(0, "high");
+    expect(device.textureCosts!().conversionBytes).toBe(0);
+    expect(ledger.snapshot().textures.live).toBe(0);
+    image.destroy(true);
+    device.dispose();
+  });
+
+  test("frozen transformed coverage pins one old NPOT chain across filter changes and idle frames", () => {
+    const { device, ledger } = coverageDevice(4);
+    const image = staticImage(5, 3);
+    device.beginFrame(0, "high");
+    const active = device.sample(image);
+    const tiled = device.sample(image, "color", tiling);
+    expect(active.anisotropy).toBe(4);
+    expect(tiled.anisotropy).toBe(2);
+    expect(device.textureCosts!().conversionBytes).toBe(72);
+    expect(ledger.snapshot().textures.live).toBe(1);
+    const release = device.retainCoverage(tiled)!;
+    let disposed = 0;
+    tiled.addEventListener("dispose", () => disposed++);
+    image.source.scaleMode = "nearest";
+    image.source.style.update();
+    const nearest = device.sample(image);
+    expect(nearest.minFilter).toBe(NearestFilter);
+    expect(nearest.magFilter).toBe(NearestFilter);
+    expect(nearest.anisotropy).toBe(1);
+    expect(nearest.generateMipmaps).toBe(false);
+    device.beginFrame(0, "low");
+    device.beginFrame(0, "low");
+    expect(disposed).toBe(0);
+    expect(device.textureCosts!()).toMatchObject({ retiredBytes: 72, conversionBytes: 132 });
+    release();
+    release();
+    expect(disposed).toBe(1);
+    expect(device.textureCosts!()).toMatchObject({ retiredBytes: 0, conversionBytes: 60 });
+    image.destroy(true);
+    expect(ledger.snapshot().textures.live).toBe(0);
+    device.dispose();
+  });
+
+  test("linear static images still mip without anisotropy and nearest mip selection stays explicit", () => {
+    const image = staticImage(4, 4);
+    const { device } = coverageDevice(1);
+    device.beginFrame(0, "high");
+    const linear = device.sample(image);
+    expect(linear.anisotropy).toBe(1);
+    expect(linear.minFilter).toBe(LinearMipmapLinearFilter);
+    expect(linear.generateMipmaps).toBe(true);
+    expect(device.textureCosts!().conversionBytes).toBe(84);
+    image.source.mipmapFilter = "nearest";
+    image.source.style.update();
+    const discrete = device.sample(image);
+    expect(discrete.minFilter).toBe(LinearMipmapNearestFilter);
+    expect(discrete.anisotropy).toBe(1);
+    expect(device.textureCosts!().conversionBytes).toBe(84);
+    image.destroy(true);
+    device.dispose();
+  });
+
+  test("a live target drops its optional mip chain when only ordinary reads remain", () => {
+    const { device } = coverageDevice(8);
+    const source = RenderTexture.create({ width: 16, height: 16 });
+    device.beginFrame(0, "high");
+    const ordinary = device.sample(source);
+    const tiled = device.sample(source, "color", { ...tiling, anisotropy: 0 });
+    expect(tiled.anisotropy).toBe(8);
+    expect(ordinary.generateMipmaps).toBe(false);
+    expect(device.textureCosts!().conversionBytes).toBe(2388);
+    device.beginFrame(0, "high");
+    expect(device.sample(source)).toBe(ordinary);
+    device.beginFrame(0, "high");
+    expect(device.textureCosts!().conversionBytes).toBe(1024);
+    source.destroy(true);
+    device.dispose();
+  });
+
+  test("spatialDevice retainCoverage only marks retired on producer exit with surviving readers, not normal reader release", () => {
+    const { device, ledger } = coverageDevice(1);
 
     const srcTex = RenderTexture.create({ width: 16, height: 16 });
     const sampled = device.sample(srcTex);
+    expect(sampled.generateMipmaps).toBe(false);
     expect(ledger.snapshot().textures.live).toBe(1);
     expect(ledger.snapshot().textures.retired).toBe(0);
 

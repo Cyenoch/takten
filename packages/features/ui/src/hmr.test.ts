@@ -12,7 +12,9 @@ import {
   Column,
   inspect,
   mountHot as mountHotFromMain,
+  Overlay,
   Scroll,
+  signal,
   Text,
   UiApi,
   uiPlugin,
@@ -46,6 +48,61 @@ function setupUi() {
 }
 
 describe("mountHot metadata registry and truthful swapModule reporting", () => {
+  test("hot replacement drops pending overlay exits and unmount honors each view's options", () => {
+    const { ui, frames } = setupUi();
+    const registry = createHotUiRegistry();
+    const open = signal(true);
+    const content = ui.root.children[0]!;
+    const dispose = registry.mountHot(ui, "panel", () => Overlay(open, () => Box()));
+    frames(30);
+    open.set(false);
+    expect(ui.overlays.parent.painted).toHaveLength(1);
+    registry.hotSwap("panel", () => Text("Changed"));
+    expect(ui.overlays.parent.painted).toHaveLength(0);
+    expect(content.painted).toHaveLength(1);
+    frames();
+    dispose();
+    expect(content.painted).toHaveLength(1);
+    frames(30);
+    expect(content.painted).toHaveLength(0);
+
+    const close = registry.mountHot(ui, "hud", () => Text("HUD"), undefined, { exit: false });
+    frames();
+    close();
+    expect(content.painted).toHaveLength(0);
+    const remove = registry.mountHot(
+      ui,
+      "props",
+      (props: { exit: false }) => Text(String(props.exit)),
+      { exit: false },
+    );
+    frames();
+    expect(content.children[0]?.children[0]?.text?.value).toBe("false");
+    remove();
+    expect(content.painted).toHaveLength(1);
+  });
+
+  test("defaulted view props stay separate from optional mount options", () => {
+    const { ui, frames } = setupUi();
+    const panel = ({ exit = true, safeArea = true }: { exit?: boolean; safeArea?: boolean } = {}) =>
+      Text(`exit=${exit} safeArea=${safeArea}`);
+    const content = ui.root.children[0]!;
+    const props = { exit: false };
+    const first = mountHotFromMain(ui, "defaulted", panel, { exit: false });
+    const second = mountHotFromMain(ui, "explicit-undefined", panel, props, undefined);
+    const third = mountHotFromMain(ui, "inset", panel, { safeArea: false }, { exit: false });
+    frames();
+    expect(content.children.map((view) => view.children[0]?.text?.value)).toEqual([
+      "exit=false safeArea=true",
+      "exit=false safeArea=true",
+      "exit=true safeArea=false",
+    ]);
+    first();
+    second();
+    third();
+    expect(content.painted).toHaveLength(2);
+  });
+
   test("re-exports mountHot from @takten/ui and preserves props, hotSignal, and scroll offsets across swapModule", () => {
     expect(mountHotFromMain).toBe(mountHotFromHmr);
 

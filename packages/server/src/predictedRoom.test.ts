@@ -326,6 +326,30 @@ test("frozen seats retire private views, observe only permitted actors and activ
       pump();
       pump();
       expect(b.view.checkpoint()?.correction).toBe("observation");
+      // A respawn can send a new baseline while the observer's ping is still in flight.
+      yield* TestClock.adjust("1 second");
+      transport.network.advance(0);
+      b.local.frame(0);
+      expect(seats.activate(2)).toBe(true);
+      host.pumpPrediction();
+      yield* TestClock.adjust("50 millis");
+      pump();
+      pump();
+      expect(b.view.state()?.value).toBe(90);
+      expect(seats.observe(2)).toBe(true);
+      pump();
+      pump();
+      expect(b.view.checkpoint()?.correction).toBe("observation");
+      // Observers keep receiving snapshots without sending movement commands.
+      const firstTick = b.view.checkpoint()!.tick;
+      transport.waitingBytes = (peer) => (peer === b.peer ? undefined : 0);
+      for (let tick = 0; tick < 120; tick++) {
+        yield* TestClock.adjust("50 millis");
+        pump();
+        expect(b.view.checkpoint()!.tick).toBe(firstTick + tick + 1);
+      }
+      expect(b.session.reason).toBeUndefined();
+      expect(b.view.checkpoint()?.correction).toBe("observation");
       yield* manager.kickPlayer(roomId, "one", "two");
       pump();
       expect(b.session.status).toBe("lost");

@@ -69,7 +69,6 @@ export class SnapshotBuffer {
 
 export interface SnapshotRingOptions {
   readonly storage: "full" | "pages";
-  readonly maxBytes: number;
 }
 
 export interface SnapshotRingStats {
@@ -140,7 +139,6 @@ export class SnapshotRing {
   private sharedPages = 0;
   private peak = 0;
   private readonly storage: "full" | "pages";
-  private readonly maxBytes: number;
 
   constructor(
     world: World,
@@ -154,20 +152,11 @@ export class SnapshotRing {
       );
     }
     this.storage = options?.storage ?? "full";
-    this.maxBytes = options?.maxBytes ?? Number.MAX_SAFE_INTEGER;
-    if (
-      !Number.isSafeInteger(this.maxBytes) ||
-      this.maxBytes < 0 ||
-      (this.storage !== "full" && this.storage !== "pages")
-    ) {
-      throw new EcsError(
-        "INVALID_CONFIG",
-        "SnapshotRing requires full or pages storage and a nonnegative integer maxBytes",
-      );
+    if (this.storage !== "full" && this.storage !== "pages") {
+      throw new EcsError("INVALID_CONFIG", "SnapshotRing requires full or pages storage");
     }
     this.arenaByteLength = world.arenaByteLength;
     this.layoutHash = world.layoutHash;
-    this.assertBudget(this.indexBytes);
     this.peak = this.indexBytes;
     this.slots = Array.from({ length: capacity });
     this.ticks = new Uint32Array(capacity);
@@ -176,25 +165,6 @@ export class SnapshotRing {
   private get indexBytes(): number {
     // Per slot: tick, length and reference to the backing image.
     return this.capacity * (2 * COUNT_BYTES + REFERENCE_BYTES);
-  }
-
-  private assertBudget(required: number): void {
-    if (required > this.maxBytes) {
-      throw new EcsError(
-        "CAPACITY_EXCEEDED",
-        `SnapshotRing requires ${required} bytes, available ${this.maxBytes}`,
-        {
-          capacity: {
-            name: "SnapshotRing",
-            kind: "resource",
-            unit: "bytes",
-            required,
-            capacity: this.maxBytes,
-            available: this.maxBytes,
-          },
-        },
-      );
-    }
   }
 
   get count(): number {
@@ -235,7 +205,6 @@ export class SnapshotRing {
     const resident = this.indexBytes + this.pageBytes + this.scratch.byteLength;
     const grow = length > this.scratch.byteLength;
     const staged = resident + tableBytes + (grow ? length : 0);
-    this.assertBudget(staged);
     const scratch = grow ? new Uint8Array(length) : this.scratch;
     arena.copyPrepared(scratch, length);
     const source = new Uint32Array(scratch.buffer, 0, length / 4);
@@ -246,20 +215,17 @@ export class SnapshotRing {
       const at = i * PAGE_BYTES;
       const size = Math.min(PAGE_BYTES, length - at);
       const page = previous?.[i];
-      if (page && samePage(page, source, at / 4, size)) pages[i] = page;
-      else added += size + COUNT_BYTES;
-    }
-    this.assertBudget(staged + added);
-    // No live reference changes until all allocations have succeeded.
-    for (let i = 0; i < count; i++) {
-      if (pages[i]) continue;
-      const at = i * PAGE_BYTES;
-      const size = Math.min(PAGE_BYTES, length - at);
+      if (page && samePage(page, source, at / 4, size)) {
+        pages[i] = page;
+        continue;
+      }
       const words = new Uint32Array(1 + size / 4);
       const data = new Uint8Array(words.buffer, COUNT_BYTES);
       data.set(scratch.subarray(at, at + size));
       pages[i] = { words, bytes: data };
+      added += words.byteLength;
     }
+    // No live reference changes until all allocations have succeeded.
     for (const page of pages) {
       if (++page.words[0]! === 2) this.sharedPages++;
     }
@@ -271,6 +237,7 @@ export class SnapshotRing {
 
   private release(index: number): void {
     const image = this.slots[index];
+    this.slots[index] = undefined;
     if (!image || !("pages" in image)) return;
     this.pageBytes -= image.pages.length * REFERENCE_BYTES;
     for (const page of image.pages) {
@@ -278,7 +245,6 @@ export class SnapshotRing {
       if (refs === 1) this.sharedPages--;
       if (refs === 0) this.pageBytes -= page.words.byteLength;
     }
-    this.slots[index] = undefined;
   }
 
   capture(world: World): SnapshotEntry {
@@ -307,7 +273,6 @@ export class SnapshotRing {
       let peak = this.peak;
       if (room.byteLength < byteLength) {
         const required = this.indexBytes + this.byteLength + byteLength;
-        this.assertBudget(required);
         peak = Math.max(peak, required);
         room = new Uint8Array(byteLength);
       }
@@ -376,7 +341,7 @@ export class SnapshotRing {
       if (world.restoreCount === before) {
         this.head = head;
         this.storedCount = storedCount;
-      } else if (this.storage === "pages") {
+      } else if (age > 1) {
         // Observers may already have cleared or recaptured the new branch.
         for (let i = this.count; i < this.capacity; i++) this.release(this.indexAtAge(i + 1));
       }

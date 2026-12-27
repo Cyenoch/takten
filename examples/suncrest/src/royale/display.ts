@@ -607,7 +607,7 @@ export function display(
       !aboard && actorWithinHorizon(at.x, at.y, at.z, x, height, z);
     scene(visible, clearance >= 180);
     team.draw(clock(), actorVisible, frame);
-    combat(visible);
+    combat.poseInput(visible);
     wall(clock());
     sound.setListener(actor, liveHeading, livePitch);
     sound.update(frame, {
@@ -636,6 +636,7 @@ export function display(
     input,
     draw,
     attachments(frame: FrameInfo) {
+      combat.sockets(visible);
       team.trail(frame.dt);
       trails.draw(frame, actorVisible);
     },
@@ -670,12 +671,12 @@ export function valleyPresentation(platform: PlatformApi): Plugin {
       b.presentationFrame(
         "royale.draw",
         () => (frame) => scene?.draw(frame),
-        FRAME_ORDER.views - 3,
+        FRAME_ORDER.poseInput,
       );
       b.presentationFrame(
         "royale.attachments",
         () => (frame) => scene?.attachments(frame),
-        FRAME_ORDER.views - 1,
+        FRAME_ORDER.sockets,
       );
     },
   };

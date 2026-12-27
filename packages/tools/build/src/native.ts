@@ -34,9 +34,12 @@ export interface NativeBuildManifest {
   readonly libraries: readonly NativeLibraryManifestEntry[];
 }
 
-export interface NativePackageOptions extends Pick<BundleOptions, "files" | "imports"> {
-  readonly transform3D?: boolean;
+export interface NativePackageOptions extends Pick<
+  BundleOptions,
+  "files" | "imports" | "transform3D" | "graphics3D"
+> {
   readonly batchModules?: ReadonlyMap<string, string>;
+  readonly wasm?: ReadonlyMap<string, Uint8Array>;
   readonly buildId?: string;
   /** Override path to `libtakten_native.{dylib,so,dll}` (defaults to `TAKTEN_NATIVE_HOST_LIB` or `packages/native-host/target/release`). */
   readonly hostLibPath?: string;
@@ -421,17 +424,21 @@ export async function stageNativePackage(
   await mkdir(resourcesDir, { recursive: true });
 
   const executableOut = join(binDir, execName);
-  const entryPath = options.entryPath ?? generatedEntry(project);
+  const entryPath = options.entryPath ?? generatedEntry(project, "native");
   const entrySource =
     options.entrySource ??
-    (options.entryPath === undefined ? gameEntry(project, "native", assets) : undefined);
+    (options.entryPath === undefined
+      ? gameEntry(project, "native", assets, { nativeWasm: [...(options.wasm?.keys() ?? [])] })
+      : undefined);
 
   const compiled = await compileNativeAot(project, entryPath, {
     outfile: executableOut,
     buildId,
     ...(options.files && { files: options.files }),
+    ...(options.wasm && { wasm: options.wasm }),
     ...(options.imports && { imports: options.imports }),
     ...(options.transform3D !== undefined && { transform3D: options.transform3D }),
+    ...(options.graphics3D !== undefined && { graphics3D: options.graphics3D }),
     ...(options.batchModules !== undefined && { modules: options.batchModules }),
     ...(entrySource !== undefined && { entrySource }),
   });

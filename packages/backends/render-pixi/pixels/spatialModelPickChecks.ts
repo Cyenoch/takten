@@ -1,4 +1,4 @@
-import { surfaceHandle } from "@takten/render";
+import { project3D, surfaceHandle } from "@takten/render";
 import {
   Animations,
   animationPlugin,
@@ -13,11 +13,16 @@ import { Camera2D, Camera3D, LocalCamera } from "@takten/camera";
 import { MAX_CAPACITY, entitySlot, type World } from "@takten/ecs";
 import {
   Cutaway3D,
+  Decal3D,
   Light3D,
   Model3D,
   ModelAnimation3D,
   Primitive3D,
   Surface3D,
+  Terrain3D,
+  SurfaceField,
+  SurfaceOverride3D,
+  VisibilityRange3D,
 } from "@takten/graphics3d";
 import { RenderTarget2D, targetTexture, type SurfaceProgram } from "@takten/render";
 import { Sprite } from "@takten/sprite";
@@ -25,9 +30,12 @@ import { addTransform, addTransform3D } from "@takten/transform";
 import { Deferred, Effect } from "effect";
 
 import { check, close, shots } from "./report";
+import { GpuWorkCounter } from "./gpuWork";
 import { makeApp, type Scene } from "./scene";
+import { decalReceivers, decalTerrain, decalViews } from "./spatialDecalChecks";
 
 declare const TEST_PATTERN: SurfaceProgram;
+declare const TEST_DECAL_TERRAIN: SurfaceProgram;
 
 function pick(s: Scene, x: number, y: number) {
   const { spatial, views } = s.render;
@@ -327,14 +335,75 @@ async function fox() {
       cost.paletteUploads !== undefined && cost.paletteUploads > 0 && cost.paletteUploadBytes! > 0,
       cost,
     );
+    // Move the pivot past the right edge along the camera's local X axis.
+    const edge = { x: 22.4094, y: 0, z: -128.054 };
+    addTransform3D(world, actor, edge);
+    s.frame();
+    const view = render.views[0];
+    if (view?.kind !== "3d") throw new Error("missing Fox view");
+    const clipped = await s.pixels();
+    shots["spatial-pick-fox-edge"] = clipped.png;
+    const nose = clipped.at(104, 56);
+    const limb = await pick(s, 104, 56);
+    check(
+      "a posed Fox reaching into the view remains visible and pickable past its pivot",
+      project3D(view, edge).kind === "clipped" &&
+        nose.some((v) => v > 0) &&
+        limb.kind === "hit" &&
+        limb.entity === actor,
+      { nose, limb: limb.kind },
+    );
+    addTransform3D(world, actor, { z: -1000 });
+    render.requestFrameDiagnostic();
+    s.frame();
+    const outside = render.consumeFrameDiagnostic()!.spatial!;
+    const culled = outside.views.filter((item) => item.refreshed);
+    check(
+      "both live cameras cull the offscreen Fox without uploading its palette",
+      outside.skeletons === 1 &&
+        outside.paletteUploads === 0 &&
+        culled.length === 2 &&
+        culled.every((item) =>
+          item.batches?.some((b) => b.fallback === "skinning" && b.draws === 0),
+        ),
+      outside,
+    );
     world.setField(actor, Model3D, "visible", false);
     render.requestFrameDiagnostic();
     s.frame();
     const hidden = render.consumeFrameDiagnostic()!.spatial!;
     check(
-      "A hidden actor costs no display pose, clone or upload",
-      hidden.posedModels === 0 && hidden.skeletons === 0 && hidden.paletteUploads === 0,
+      "A dormant Fox retains its private pose without skinning or uploading it",
+      hidden.dormantActors === 1 &&
+        hidden.dormantBytes! > 0 &&
+        hidden.posedModels === 0 &&
+        hidden.sampledChannels === 0 &&
+        hidden.skeletons === 0 &&
+        hidden.skinnedVertices === 0 &&
+        hidden.paletteUploads === 0 &&
+        hidden.paletteUploadBytes === 0,
       hidden,
+    );
+    addTransform3D(world, actor, { x: 0, z: 0 });
+    world.setField(actor, Model3D, "visible", true);
+    render.requestFrameDiagnostic();
+    s.frame();
+    const awake = render.consumeFrameDiagnostic()!.spatial!;
+    const bytes = ["geometryBytes", "textureBytes", "mipBytes"] as const;
+    check(
+      "Fox geometry, textures and mip levels stay resident across a visibility round trip",
+      bytes.every((key) => cost[key]! > 0 && hidden[key] === cost[key] && awake[key] === cost[key]),
+      bytes.map((key) => ({ key, active: cost[key], dormant: hidden[key], awake: awake[key] })),
+    );
+    check(
+      "The reactivated Fox resumes posing and palette uploads",
+      awake.dormantActors === 0 &&
+        awake.dormantBytes === 0 &&
+        awake.skeletons === 1 &&
+        awake.skinnedVertices === cost.skinnedVertices &&
+        awake.posedModels === 1 &&
+        awake.paletteUploads! > 0,
+      awake,
     );
   } finally {
     s.dispose();
@@ -461,8 +530,20 @@ async function modelParts() {
     await Effect.runPromise(assets.whenLoaded());
     render.requestFrameDiagnostic();
     s.frame();
-    const instances = render.consumeFrameDiagnostic()?.spatial?.instances;
-    check("both cameras submit two imported instances", instances === 4, instances);
+    const cost = render.consumeFrameDiagnostic()!.spatial!;
+    check("both cameras submit two imported instances", cost.instances === 4, cost.instances);
+    check(
+      "each camera counts the morph and imported batch once for the same actor",
+      cost.views.length === 2 &&
+        cost.views.every(
+          ({ batches }) =>
+            batches?.length === 2 &&
+            batches.every((item) => item.draws === 1 && item.key === String(actor)) &&
+            batches.some((item) => item.fallback === "morph targets") &&
+            batches.some((item) => item.fallback === "imported instances"),
+        ),
+      cost.views.map((view) => view.batches),
+    );
     const { spatial } = render;
     if (spatial.kind !== "rendered") throw new Error("Missing spatial renderer");
     async function verify(label: string, morphed: number, empty: number) {
@@ -569,6 +650,11 @@ async function modelParts() {
     reload(1);
     await Effect.runPromise(Deferred.await(requested));
     const [interrupted] = await Promise.all([pick(s, 32, 16), s.loseGpu()]);
+    check(
+      "the replacement device has no published camera or portrait before its first draw",
+      render.displayedViews.length === 0 && !render.displayedTarget(texture),
+      { canvas: render.displayedViews.length, portrait: !!render.displayedTarget(texture) },
+    );
     s.frame();
     const [before, available, after] = await Promise.all([
       displayed(s),
@@ -593,6 +679,248 @@ async function modelParts() {
     Deferred.doneUnsafe(resume, Effect.void);
     await swap(32);
     await verify("the pending reload publishes to the recovered device", 64, 32);
+  } finally {
+    s.dispose();
+  }
+}
+
+async function multipart() {
+  const path = "tricolor.glb";
+  const data = new Float32Array([-0.4, -0.4, 0, 0.4, -0.4, 0, 0, 0.4, 0, 0, 0, 1, 0, 0.5, 1]);
+  const slots = ["Left", "Middle", "Right"];
+  const colors = [
+    [1, 0, 0, 1],
+    [1, 1, 1, 1],
+    [0, 0, 1, 1],
+  ];
+  const descriptor: ModelDescriptor3D = {
+    version: 1,
+    scenes: ["Main"],
+    defaultScene: "Main",
+    materials: slots,
+    clips: [],
+    nodeNames: slots,
+    bounds: null,
+    resources: [{ uri: "0.bin", path: path + ".parts/abcdef/0.bin" }],
+    gltf: {
+      asset: { version: "2.0" },
+      extensionsUsed: ["KHR_materials_unlit"],
+      scenes: [{ name: "Main", nodes: [0] }],
+      // A mesh can parent other meshes. Batching one must never hide a descendant.
+      nodes: [
+        { name: "Left", mesh: 0, translation: [-1, 0, 0], children: [1] },
+        { name: "Middle", mesh: 1, translation: [1, 0, 0], children: [2] },
+        { name: "Right", mesh: 2, translation: [1, 0, 0] },
+      ],
+      meshes: slots.map((_, material) => ({
+        primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, material }],
+      })),
+      materials: slots.map((name, i) => ({
+        name,
+        doubleSided: true,
+        extensions: { KHR_materials_unlit: {} },
+        pbrMetallicRoughness: { baseColorFactor: colors[i] },
+      })),
+      accessors: [
+        {
+          componentType: 5126,
+          type: "VEC3",
+          count: 3,
+          bufferView: 0,
+          min: [-0.4, -0.4, 0],
+          max: [0.4, 0.4, 0],
+        },
+        { componentType: 5126, type: "VEC2", count: 3, bufferView: 0, byteOffset: 36 },
+      ],
+      bufferViews: [{ buffer: 0, byteLength: data.byteLength }],
+      buffers: [{ uri: "0.bin", byteLength: data.byteLength }],
+    },
+  };
+  const s = await makeApp(480, 160, {
+    graphics3D: true,
+    presentationEntities: 16,
+    platform: {
+      fetchText: () => Effect.succeed(JSON.stringify(descriptor)),
+      fetchBytes: () => Effect.succeed(new Uint8Array(data.buffer)),
+    },
+  });
+  const { world, assets, render } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    const camera = () => {
+      const id = world.spawn();
+      addTransform3D(world, id, { z: 3 });
+      world.add(id, Camera3D, { projection: "orthographic", height: 10, layerMask: 1 });
+      return id;
+    };
+    camera();
+    world.add(camera(), RenderTarget2D, {
+      texture: targetTexture(assets, "tricolor"),
+      width: 480,
+      height: 160,
+      everyFrames: 0,
+    });
+    const source = assets.asset("model3d", path);
+    const map = assets.texture("white");
+    const actors = Array.from({ length: 100 }, (_, i) => {
+      const id = world.spawn();
+      addTransform3D(world, id, { x: (i % 10) * 3 - 13.5, y: 4.5 - Math.floor(i / 10) });
+      world.add(id, Model3D, { source });
+      return id;
+    });
+    await Effect.runPromise(assets.whenLoaded());
+    render.requestFrameDiagnostic();
+    s.frame();
+    const cost = render.consumeFrameDiagnostic()!.spatial!;
+    const image = await s.pixels();
+    shots["spatial-multipart"] = image.png;
+    const rgb = [
+      [255, 0, 0],
+      [255, 255, 255],
+      [0, 0, 255],
+    ];
+    const centers = [8, 24, 40];
+    const complete = actors.every((_, i) =>
+      close(
+        centers.map((x) => image.at(x + (i % 10) * 48, 8 + Math.floor(i / 10) * 16)),
+        rgb,
+      ),
+    );
+    check(
+      "each camera draws 100 nested three-part models in three submissions",
+      complete &&
+        cost.views.length === 2 &&
+        cost.views.every(
+          (v) =>
+            v.instances === 300 &&
+            v.triangles === 303 &&
+            v.batches?.length === 3 &&
+            v.batches.every((b) => !b.fallback && b.instances === 100 && b.draws === 1),
+        ),
+      { complete, views: cost.views.map((v) => [v.instances, v.batches?.length, v.draws]) },
+    );
+    const first = actors[0]!;
+    world.add(first, SurfaceOverride3D, {
+      slot: "Middle",
+      fields: SurfaceField.Tint,
+      tint: 0x00ff00,
+    });
+    render.requestFrameDiagnostic();
+    s.frame();
+    const split = render.consumeFrameDiagnostic()!.spatial!.views.find((v) => v.refreshed)!;
+    const changed = await s.pixels();
+    const samples = [8, 24, 40, 72].map((x) => changed.at(x, 8));
+    const owners = [];
+    for (const x of [8, 24, 40, 72]) {
+      const hit = await pick(s, x, 8);
+      owners.push(hit.kind === "hit" && hit.world === world ? hit.entity : hit.kind);
+    }
+    check(
+      "a unique middle slot keeps its own pixels and the batched parent and child keep their owners",
+      split.instances === 299 &&
+        split.triangles === 303 &&
+        close(samples, [rgb[0]!, [0, 255, 0], rgb[2]!, rgb[1]!]) &&
+        owners.join() === [first, first, first, actors[1]].join(),
+      { samples, owners, instances: split.instances },
+    );
+    world.setField(first, Model3D, "layer", 1);
+    s.frame();
+    const held = render.targetViews[0]?.view;
+    if (held?.kind !== "3d" || render.spatial.kind !== "rendered")
+      throw new Error("missing held model");
+    const old = await render.spatial.pick(held, 40, 8);
+    const live = await pick(s, 40, 8);
+    check(
+      "a frozen part retains its owner after the live batch loses one layer",
+      old.kind === "hit" && old.entity === first && live.kind === "miss",
+      { old: old.kind, live: live.kind },
+    );
+    world.destroyImmediate(first);
+    const replacement = world.spawn();
+    const stale = await render.spatial.pick(held, 40, 8);
+    check(
+      "a frozen batch never selects a reused slot",
+      entitySlot(replacement) === entitySlot(first) && stale.kind === "stale",
+      { first, replacement, result: stale.kind },
+    );
+    for (const id of actors.slice(1)) world.destroyImmediate(id);
+    render.setQuality("medium");
+    const light = world.spawn();
+    addTransform3D(world, light, {
+      x: -12,
+      z: 12,
+      qy: -Math.sin(Math.PI / 8),
+      qw: Math.cos(Math.PI / 8),
+    });
+    world.add(light, Light3D, {
+      kind: "directional",
+      intensity: 3,
+      castShadow: true,
+      // The draw counts below measure one shadow pass per batch.
+      shadowCascades: 1,
+      shadowSize: 40,
+    });
+    const wall = world.spawn();
+    addTransform3D(world, wall, { scaleX: 30, scaleY: 10 });
+    world.add(wall, Primitive3D, { kind: "plane", receiveShadow: true });
+    const visuals = s.app.presentation;
+    const casters = [-1.5, 1.5].map((y) => {
+      const id = visuals.spawn();
+      addTransform3D(visuals, id, { x: -17, y, z: 3 });
+      visuals.add(id, Model3D, { source, castShadow: true });
+      visuals.add(id, VisibilityRange3D, { shadowFar: 28 });
+      return id;
+    });
+    const shadows = async () => {
+      render.requestFrameDiagnostic();
+      s.frame();
+      const view = render.consumeFrameDiagnostic()!.spatial!.views.find((v) => v.refreshed)!;
+      const pixels = await s.pixels();
+      return {
+        samples: [56, 104].flatMap((y) => [16, 32].map((x) => pixels.at(x, y)[0]!)),
+        instances: view.instances,
+        draws: view.draws,
+        triangles: view.triangles,
+        batches: view.batches,
+      };
+    };
+    const shaded = await shadows();
+    visuals.add(casters[0]!, Surface3D, {
+      slot: "Middle",
+      side: "double",
+      shader: surfaceHandle(TEST_PATTERN),
+    });
+    visuals.flush();
+    render.spatial
+      .bindUniforms({ world: "presentation", entity: casters[0]! }, TEST_PATTERN)
+      .commit({ time: 0, map, uniforms: {} });
+    // The first bind also draws the texture conversion. Compare steady shadow work.
+    s.frame();
+    const custom = await shadows();
+    check(
+      "a programmed slot casts separately while its rigid siblings stay batched",
+      custom.samples.every((v) => v < 30) &&
+        custom.draws === shaded.draws + 1 &&
+        custom.triangles === shaded.triangles &&
+        custom.instances === 0 &&
+        custom.batches?.filter((b) => !b.fallback && b.instances === 2).length === 2 &&
+        custom.batches.some((b) => b.fallback === "custom program" && b.draws === 1),
+      custom,
+    );
+    for (const id of casters) visuals.setField(id, VisibilityRange3D, "shadowFar", 8);
+    const lit = await shadows();
+    check(
+      "offscreen multipart batches cast onto a visible receiver only within shadow reach",
+      shaded.instances === 0 &&
+        shaded.batches?.length === 3 &&
+        shaded.batches.every(
+          (b) => b.instances === 2 && b.draws === 1 && b.uploadedBytes === 2 * 64,
+        ) &&
+        shaded.samples.every((v) => v < 30) &&
+        lit.samples.every((v) => v > 150) &&
+        shaded.draws === lit.draws + 3,
+      { shaded, lit },
+    );
   } finally {
     s.dispose();
   }
@@ -649,7 +977,7 @@ async function highestSlots() {
 }
 
 async function cutawayPicks() {
-  const s = await makeApp(256, 128, { graphics3D: true });
+  const s = await makeApp(256, 128, { graphics3D: true, presentationEntities: 16 });
   const { world, render, assets } = s;
   try {
     world.remove(s.camera, Camera2D);
@@ -684,18 +1012,29 @@ async function cutawayPicks() {
       return id;
     };
     const ground = plane(0, 0x00ff00),
-      roof = plane(1, 0xff0000),
       wall = plane(2, 0x0000ff, 0.1);
-    world.add(roof, Cutaway3D, { mode: "clip", feather: 0 });
-    const focus = (x: number) => ({
+    const visuals = s.app.presentation;
+    const roof = (x: number, group: number) => {
+      const id = visuals.spawn();
+      addTransform3D(visuals, id, { x, z: 1, scaleY: 2 });
+      visuals.add(id, Primitive3D, { kind: "plane" });
+      visuals.add(id, Surface3D, { kind: "basic", color: 0xff0000 });
+      visuals.add(id, Cutaway3D, { group, mode: "clip", feather: 0 });
+      visuals.add(id, VisibilityRange3D);
+      return id;
+    };
+    const west = roof(-0.5, 1),
+      east = roof(0.5, 2);
+    const focus = (x: number, groups: number) => ({
       at: { x, y: 0, z: 0 },
-      groups: 1,
+      groups,
       radiusPixels: 38,
       fadeSeconds: 0,
     });
-    spatial.setCutaway(left, focus(-0.5));
-    spatial.setCutaway(right, focus(0.5));
-    spatial.setCutaway(held, focus(-0.5));
+    spatial.setCutaway(left, focus(-0.5, 1));
+    spatial.setCutaway(right, focus(0.5, 2));
+    spatial.setCutaway(held, focus(-0.5, 1));
+    await Effect.runPromise(assets.whenLoaded([held.destination]));
     render.requestFrameDiagnostic();
     s.frame();
     const diagnostic = render.consumeFrameDiagnostic()?.spatial?.views;
@@ -719,32 +1058,428 @@ async function cutawayPicks() {
     }
     check(
       "displayed picks agree at every opening, wall and intact roof",
-      picks.join() === [ground, wall, roof, roof, wall, ground].join(),
+      picks.join() === [ground, wall, east, west, wall, ground].join(),
       picks,
     );
     spatial.setCutaway(held, undefined);
     spatial.setCutaway(left, undefined);
+    render.requestFrameDiagnostic();
     s.frame();
+    const updated = render.consumeFrameDiagnostic()?.spatial?.views;
     const portrait = render.targetViews[0]?.view;
     if (portrait?.kind !== "3d") throw new Error("missing target");
     const frozen = await spatial.pick(portrait, 32, 64),
       live = await pick(s, 32, 64);
     check(
       "the portrait keeps its opening after the canvas clears",
-      frozen.kind === "hit" &&
+      diagnostic?.some((view) => view.target === held.destination && view.refreshed) === true &&
+        updated?.some((view) => view.target === held.destination && !view.refreshed) === true &&
+        frozen.kind === "hit" &&
         frozen.entity === ground &&
         live.kind === "hit" &&
-        live.entity === roof,
-      { frozen: frozen.kind, live: live.kind },
+        live.world === visuals &&
+        live.entity === west,
+      {
+        frozen: frozen.kind === "hit" ? frozen.entity : frozen.kind,
+        live: live.kind === "hit" ? live.entity : live.kind,
+        ground,
+        west,
+        updated,
+      },
+    );
+    // The rotated boxes touch the viewport, while both spheres lie wholly outside it.
+    for (const x of [-1.6, 1.6]) {
+      const id = visuals.spawn();
+      addTransform3D(visuals, id, {
+        x,
+        z: 1,
+        qz: Math.sin(Math.PI / 8),
+        qw: Math.cos(Math.PI / 8),
+      });
+      visuals.add(id, Primitive3D, { kind: "sphere" });
+      visuals.add(id, Cutaway3D, { group: x < 0 ? 4 : 8 });
+      visuals.add(id, VisibilityRange3D);
+    }
+    spatial.setCutaway(left, focus(0.5, 2));
+    spatial.setCutaway(right, undefined);
+    render.requestFrameDiagnostic();
+    s.frame();
+    const swapped = render.consumeFrameDiagnostic()!.spatial!.views;
+    const active = await pick(s, 96, 64);
+    const other = render.views.find((v) => v.seat === 1);
+    if (other?.kind !== "3d") throw new Error("missing second seat");
+    const closed = await spatial.pick(other, 224, 64);
+    const solid = await spatial.pick(portrait, 96, 64);
+    const clearLeft = updated!.find((v) => v.camera === left.entity)!;
+    const openRight = updated!.find((v) => v.camera === right.entity)!;
+    const openLeft = swapped.find((v) => v.camera === left.entity)!;
+    const clearRight = swapped.find((v) => v.camera === right.entity)!;
+    check(
+      "only the clear seat batches both roof groups when the opening changes seats",
+      clearLeft.instances === openLeft.instances + 2 &&
+        clearRight.instances === openRight.instances + 2 &&
+        clearLeft.draws + 1 === openLeft.draws &&
+        clearRight.draws + 1 === openRight.draws &&
+        clearLeft.triangles === openLeft.triangles &&
+        clearRight.triangles === openRight.triangles &&
+        active.kind === "hit" &&
+        active.world === world &&
+        active.entity === ground &&
+        closed.kind === "hit" &&
+        closed.world === visuals &&
+        closed.entity === east &&
+        solid.kind === "hit" &&
+        solid.world === visuals &&
+        solid.entity === east,
+      { updated, swapped, active: active.kind, closed: closed.kind, solid: solid.kind },
+    );
+    // A third, closer layer has its own aperture. The unmarked wall behind it still wins.
+    const foreground = plane(3, 0xff00ff, 0.36);
+    world.add(foreground, Cutaway3D, { group: 0x80000000, mode: "clip", feather: 0 });
+    const westPoint = world.spawn();
+    addTransform3D(world, westPoint, { x: -0.5 });
+    const westFocus = {
+      ...focus(-0.5, 1),
+      at: { world: "game" as const, entity: westPoint },
+      radiusPixels: 12,
+    };
+    const eastFocus = focus(0.5, 2);
+    const frontFocus = { ...focus(0, 0x80000000), radiusPixels: 6 };
+    spatial.setCutaway(left, westFocus, eastFocus, frontFocus);
+    s.frame();
+    const openings = await s.pixels();
+    const samples = [32, 48, 64, 72, 96, 112].map((x) => openings.at(x, 64));
+    const through = await pick(s, 64, 64);
+    const edge = await pick(s, 72, 64);
+    check(
+      "three disjoint openings respect their own radii and the first surviving layer",
+      close(samples, [green, red, blue, [255, 0, 255], green, green]) &&
+        through.kind === "hit" &&
+        through.entity === wall &&
+        edge.kind === "hit" &&
+        edge.entity === foreground,
+      { samples, through: through.kind, edge: edge.kind },
+    );
+    const allOpen = openings.all();
+    shots["cutaway-all"] = openings.png;
+    spatial.setCutaway(left, frontFocus, westFocus, eastFocus);
+    s.frame();
+    await sameColor(s, "focus order preserves every pixel", allOpen);
+    addTransform3D(world, westPoint, { x: -0.5, z: 2 });
+    s.frame();
+    const ahead = await s.pixels();
+    const intact = await pick(s, 32, 64);
+    check(
+      "a roof behind its own focus stays solid while nearer groups open",
+      close([ahead.at(32, 64), ahead.at(64, 64), ahead.at(96, 64)], [red, blue, green]) &&
+        intact.kind === "hit" &&
+        intact.world === visuals &&
+        intact.entity === west,
+      { west: ahead.at(32, 64), east: ahead.at(96, 64), pick: intact.kind },
+    );
+    addTransform3D(world, westPoint, { z: 6 });
+    s.frame();
+    const lost = await s.pixels();
+    const closedWest = lost.all();
+    shots["cutaway-lost"] = lost.png;
+    check(
+      "losing one focus closes only its opening",
+      close([lost.at(32, 64), lost.at(64, 64), lost.at(96, 64)], [red, blue, green]),
+      lost.at(32, 64),
+    );
+    addTransform3D(world, westPoint, { x: -3, z: 0 });
+    s.frame();
+    await sameColor(s, "a focus outside the viewport leaves the other openings intact", closedWest);
+    world.destroyImmediate(westPoint);
+    const replacement = world.spawn();
+    addTransform3D(world, replacement, { x: -0.5 });
+    s.frame();
+    check("a fresh target reuses the old slot", entitySlot(replacement) === entitySlot(westPoint), {
+      replacement,
+      westPoint,
+    });
+    await sameColor(s, "recycling the target cannot reopen a stale focus", closedWest);
+    spatial.setCutaway(
+      left,
+      { ...westFocus, at: { ...westFocus.at, entity: replacement } },
+      eastFocus,
+      frontFocus,
+    );
+    s.frame();
+    await sameColor(s, "rebinding the new target restores its opening", allOpen);
+    await s.loseGpu();
+    s.frame();
+    await sameColor(s, "all three openings survive device recovery", allOpen);
+  } finally {
+    s.dispose();
+  }
+}
+
+async function cutawayDecalReceivers() {
+  const s = await makeApp(256, 128, {
+    graphics3D: true,
+    presentationEntities: 16,
+    textureFilter: "nearest",
+  });
+  const { world, assets } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    const camera = world.spawn();
+    addTransform3D(world, camera, { z: 4 });
+    world.add(camera, Camera3D, { projection: "orthographic", height: 2 });
+    const visuals = s.app.presentation;
+    for (const x of [-1, 1]) {
+      const id = visuals.spawn();
+      addTransform3D(visuals, id, { x, z: 1 });
+      visuals.add(id, Primitive3D, { kind: "plane" });
+      visuals.add(id, Surface3D, { kind: "basic", color: 0xff0000 });
+      visuals.add(id, Cutaway3D, { group: x < 0 ? 1 : 2 });
+      visuals.add(id, VisibilityRange3D);
+    }
+    // Six runs on one wall and seven on the other fit independently.
+    for (let i = 0; i < 13; ++i) {
+      const id = world.spawn();
+      addTransform3D(world, id, { x: i < 6 ? -1 : 1, y: ((i % 7) - 3) * 0.13, z: 1.1 });
+      world.add(id, Decal3D, {
+        texture: assets.texture(i % 2 ? "yellow" : "white"),
+        width: 0.3,
+        height: 0.1,
+        depth: 0.2,
+        order: i,
+      });
+    }
+    // Only the lit panel in the gap can receive this normal map.
+    const panel = world.spawn();
+    addTransform3D(world, panel, { z: 1, scaleX: 0.75 });
+    world.add(panel, Primitive3D, { kind: "plane" });
+    world.add(panel, Surface3D, { kind: "standard" });
+    const sun = world.spawn();
+    addTransform3D(world, sun, { qy: Math.sin(Math.PI / 8), qw: Math.cos(Math.PI / 8) });
+    world.add(sun, Light3D, { kind: "directional", intensity: Math.PI });
+    const id = world.spawn();
+    addTransform3D(world, id, { z: 1.1 });
+    const level = assets.texture("level");
+    world.add(id, Decal3D, {
+      texture: assets.texture("white"),
+      normalMap: assets.texture("slopes"),
+      width: 0.5,
+    });
+    await Effect.runPromise(assets.whenLoaded());
+    s.frame();
+    const image = await s.pixels();
+    const colors = [64, 192].map((x) => image.at(x, 64));
+    const slopes = [image.at(120, 64), image.at(136, 64)];
+    check(
+      "the projected normal lights opposite slopes between the cutaway groups",
+      slopes[0]![0]! > 220 && slopes[1]![0]! > 100 && slopes[1]![0]! < 175,
+      slopes,
+    );
+    shots["decal-neighbors"] = image.png;
+    check(
+      "each cutaway wall receives only its own decals",
+      close(colors, [
+        [255, 255, 0],
+        [255, 255, 255],
+      ]),
+      colors,
+    );
+    world.setField(panel, Surface3D, "normalMap", assets.texture("slopes"));
+    world.set(id, Decal3D, { normalMap: level, opacity: 0.5 });
+    const litPanel = async () => {
+      s.frame();
+      const image = await s.pixels();
+      return [image.at(120, 64), image.at(136, 64)];
+    };
+    const mixed = await litPanel();
+    world.setField(id, Decal3D, "opacity", 1);
+    const flat = await litPanel();
+    world.setField(id, Decal3D, "opacity", 0);
+    const transparent = await litPanel();
+    world.destroyImmediate(id);
+    const bare = await litPanel();
+    check(
+      "a projected normal combines with the standard receiver's own normal map",
+      close(bare, transparent) &&
+        close([flat[0]!], [flat[1]!]) &&
+        flat[0]![0]! < mixed[0]![0]! &&
+        mixed[0]![0]! < bare[0]![0]! &&
+        flat[1]![0]! > mixed[1]![0]! &&
+        mixed[1]![0]! > bare[1]![0]!,
+      { mixed, flat, transparent, bare },
     );
   } finally {
     s.dispose();
   }
 }
 
+// A blue plane cuts through a one-metre red peak. A half-morphed peak
+// clears it only at the centre. The same two rays must pick the visible color.
+async function terrainMorph() {
+  const heights = new Float32Array(17 * 17);
+  heights[8 * 17 + 8] = 1;
+  const s = await makeApp(256, 128, {
+    graphics3D: "presentation",
+    presentationEntities: 16,
+    terrain: {
+      ridge: { width: 16, depth: 16, columns: 16, rows: 16, heights },
+      slope: {
+        width: 32,
+        depth: 16,
+        columns: 32,
+        rows: 16,
+        heights: Float32Array.from(
+          { length: 33 * 17 },
+          (_, i) => 0.5 * Math.sin(i % 17) + 0.01 * Math.floor(i / 17) ** 2,
+        ),
+      },
+    },
+  });
+  const world = s.app.presentation;
+  const { render } = s;
+  try {
+    s.world.remove(s.camera, Camera2D);
+    render.setQuality("high");
+    const down = { qx: -Math.SQRT1_2, qw: Math.SQRT1_2 };
+    const camera = world.spawn();
+    addTransform3D(world, camera, { ...down, y: 12 });
+    world.add(camera, Camera3D, { projection: "orthographic", height: 4 });
+    const sky = world.spawn();
+    addTransform3D(world, sky);
+    world.add(sky, Light3D, { kind: "ambient", intensity: 0.35 });
+    const sun = world.spawn();
+    const a = Math.atan(0.5) / 2;
+    addTransform3D(world, sun, {
+      qx: -Math.sin(a) * Math.SQRT1_2,
+      qy: -Math.cos(a) * Math.SQRT1_2,
+      qz: -Math.sin(a) * Math.SQRT1_2,
+      qw: Math.cos(a) * Math.SQRT1_2,
+    });
+    world.add(sun, Light3D, {
+      kind: "directional",
+      intensity: 5,
+      castShadow: true,
+      shadowSize: 10,
+      shadowFar: 40,
+    });
+    const peak = world.spawn();
+    addTransform3D(world, peak);
+    world.add(peak, Terrain3D, { source: "ridge", morphBand: 0.5, castShadow: true });
+    world.add(peak, VisibilityRange3D, { tolerance: 12 });
+    world.add(peak, Surface3D, {
+      color: 0xff0000,
+      side: "double",
+      shader: surfaceHandle(TEST_DECAL_TERRAIN),
+    });
+    if (render.spatial.kind !== "rendered") throw new Error("missing 3D renderer");
+    render.spatial
+      .bindUniforms({ world: "presentation", entity: peak }, TEST_DECAL_TERRAIN)
+      .commit({});
+    const plane = world.spawn();
+    addTransform3D(world, plane, { ...down, y: 0.34, scaleX: 16, scaleY: 16 });
+    world.add(plane, Primitive3D, { kind: "plane", receiveShadow: true });
+    world.add(plane, Surface3D, { color: 0x0000ff });
+    async function sample(height: number, expected: number[]) {
+      world.setField(camera, Camera3D, "height", height);
+      s.frame();
+      const image = await s.pixels();
+      shots["terrain-morph-" + height] = image.png;
+      const points = [];
+      for (const x of [128, 128 + 64 / height]) {
+        const [r, , b] = image.at(x, 64);
+        const hit = await pick(s, x, 64);
+        points.push({
+          x,
+          r,
+          b,
+          shown: r! > b! ? peak : plane,
+          picked: hit.kind === "hit" ? hit.entity : hit.kind,
+        });
+      }
+      check(
+        "terrain color, depth and displayed picks agree at " + height + " m span",
+        points.every(({ shown, picked }, i) => shown === expected[i] && picked === shown),
+        { points, expected },
+      );
+      return image.at(128 + Math.round((1.12 * 128) / height), 64)[2]!;
+    }
+    const shade = await sample(4, [peak, peak]);
+    const half = await sample(8, [peak, plane]);
+    const far = await sample(16, [plane, plane]);
+    const zoom = await sample(4, [peak, peak]);
+    check(
+      "terrain casts its current silhouette after a level and zoom change",
+      shade + 40 < half && shade + 40 < far && Math.abs(shade - zoom) < 5,
+      { shade, half, far, zoom },
+    );
+    // Once both endpoints have been drawn, repeatedly zooming must reuse
+    // their GPU state. Keep readback and picking outside this measurement.
+    const counter = new GpuWorkCounter();
+    try {
+      for (const height of [16, 8, 4, 16, 4]) {
+        world.setField(camera, Camera3D, "height", height);
+        s.frame();
+      }
+      const work = counter.take();
+      check(
+        "warm terrain zooms reuse buffers, bindings and pipelines",
+        work.buffers === 0 && work.bindGroups === 0 && work.pipelines === 0,
+        work,
+      );
+    } finally {
+      counter.stop();
+    }
+
+    world.remove(plane, Primitive3D);
+    world.setField(peak, Terrain3D, "visible", false);
+    world.setField(camera, Camera3D, "clearColor", 0xff00ff);
+    // A fixed, decimated tile meets the moving one along a sloped,
+    // non-planar edge. Rotate the whole surface across the pixel grid.
+    const angle = 0.19;
+    for (const x of [0, 16]) {
+      const tile = world.spawn();
+      addTransform3D(world, tile, { qy: Math.sin(angle), qw: Math.cos(angle) });
+      world.add(tile, Terrain3D, {
+        source: "slope",
+        x,
+        endX: x + 16,
+        stride: x === 0 ? 3 : 1,
+        morphBand: x === 0 ? 0 : 0.8,
+      });
+      world.add(tile, VisibilityRange3D, { tolerance: 6 });
+      world.add(tile, Surface3D, { color: 0x00ff00, shader: surfaceHandle(TEST_DECAL_TERRAIN) });
+      render.spatial
+        .bindUniforms({ world: "presentation", entity: tile }, TEST_DECAL_TERRAIN)
+        .commit({});
+    }
+    for (const height of [4, 8, 12]) {
+      world.setField(camera, Camera3D, "height", height);
+      s.frame();
+      const image = await s.pixels();
+      shots["terrain-edge-" + height] = image.png;
+      let holes = 0;
+      for (let y = 16; y < 112; y++)
+        for (let x = 80; x < 176; x++) {
+          const [r, g, b] = image.at(x, y);
+          if (r! > g! || b! > g!) holes++;
+        }
+      check("mixed-stride terrain covers the seam at " + height + " m span", holes === 0, {
+        holes,
+      });
+    }
+  } finally {
+    s.dispose();
+  }
+}
+
 export const SPATIAL_MODEL_PICK_SUITES = {
+  "spatial-terrain-morph": terrainMorph,
+  "spatial-decals-receivers": decalReceivers,
+  "spatial-decals-terrain": decalTerrain,
+  "spatial-decals-views": decalViews,
+  "spatial-pick-cutaway-decals": cutawayDecalReceivers,
   "spatial-pick-cutaway": cutawayPicks,
   "spatial-pick-model-fox": fox,
   "spatial-pick-model-parts": modelParts,
+  "spatial-pick-model-multipart": multipart,
   "spatial-pick-model-slots": highestSlots,
 };

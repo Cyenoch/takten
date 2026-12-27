@@ -8,11 +8,18 @@ P0 #11 · G1–G2 · REQ-031, REQ-032, PERF-009. BUG-008 and PAIN-008 cover text
 - [x] 1.2 Implement indicator clearance and direction reporting. Check all clipped categories, a host capsule, safe rectangles, marker extents, clockwise angle and distance in metres under rotation. (“Aim past the host menu”) — Spatial HUD and Frostline tests check rotated marker corners, capsule clearance, direction changes through zero, distance and visibility.
 - [x] 1.3 Extend the pooled feedback API and document occurrences. Exercise eight simultaneous hits, duplicates, untargeted events, merge windows, two seats, priority retirement, slot reuse and rewind. Check totals and captured coordinates. (“Eight targets in one step”, “Rewind across slot reuse”) — Spatial HUD tests cover eight targets, view identity, deduplication, retirement, unequal display intervals, frozen targets, direct restores and onceEvent replay.
 
+- [x] 1.4 Expose paint-only visibility control, migrate the retained HUD and check pixels under static clipped ancestors. WebKit WebGL2, WebKit WebGPU and Chrome WebGL2 passed all 15 checks, covering 1× and 2× pixels and visibility during shared transitions. Direct dirty-flag writes had left the hidden pixel red at both scales.
+
+- [x] 1.5 Place rising spatial values with a layer offset and account for pop, outline and growth. Check rapid successive hits, camera projection, planar controls and Suncrest combat frames. The gameplay test covers a headshot followed by three shield hits and a change of target and life.
+- [x] 1.6 Check reserved screen regions through camera turns and zoom, including a second target entering the reticle. Verify partial correction of merged values. Matched WebGL2 and WebGPU captures each covered 46 frames with and without values. The reticle and both heads stayed clear. UI regressions cover corrections over several frames, including a new heal during replay.
+
 ## 2. Compile and render vectors
 
 - [x] 2.1 Compile literal paths and fitted stroke icons. Test every declared absolute and relative command, non-square view boxes, holes, winding, 0.125-unit chord error and located budget failures through public tooling and headless inspection. (“Compile a curved icon and hole”, “Reject path data”) — Vector and build tests cover all SVG commands, crossing contours, holes, outer bevels, fitted strokes and pre-expansion budgets. A Web bundle executes numeric paths and icons.
 - [x] 2.2 Add retained arc, sector, dash and polyline output. Compare zero and full sweeps, moving dash phase, high-density edges and draw order across buffer splits on both graphics backends. (“Draw an empty and a complete ring”) — WebKit WebGL2 and WebGPU pixel tests at 1× and 2× verify sweep coverage, moving dashes and the final color after 1,025 overlapping rings. Pipe tests inspect both submitted chunks.
 - [x] 2.3 Bind paint updates and geometry invalidation. Compare pixels and inspected triangles under nested rounded clips, verify zero warmed rebuilds and stable vertices for 600 updates and zero post-unmount notifications. (“Run a cooldown for 600 frames”, “Inspect a changed shape”) — The ui-hud pixel suite checks the clipped corner and center against inspected geometry. Vector tests exercise 600 paint updates, density changes, rotated and rounded clips, exit retention and post-disposal reads.
+
+- [x] 2.4 Limit filled-path intersection tests to overlapping edge ranges and scan only active edges. CPU tests cover shared vertices at the segment limit, crossing contours, holes, both winding rules, chunk splits and located budget failures.
 
 ## 3. Preserve text metrics and opacity
 

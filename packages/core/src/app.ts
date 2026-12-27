@@ -177,8 +177,21 @@ export interface AppOptions {
   readonly defaultPlugins?: readonly AnyPlugin[];
 }
 
-/** Order of frame callbacks. Callbacks in between (0 by default) see this frame's views. */
-export const FRAME_ORDER = { views: -1000, draw: 1000 } as const;
+/** Ordered display callbacks. The default order (0) sees this frame's views before drawing. */
+export const FRAME_ORDER = {
+  input: -1008,
+  bindings: -1007,
+  /** Write the actor basis, animation parameters and one-shots. */
+  poseInput: -1006,
+  animation: -1005,
+  modelPlayback: -1004,
+  /** Read solved sockets and start effects for the current display. */
+  sockets: -1003,
+  effects: -1002,
+  transforms: -1001,
+  views: -1000,
+  draw: 1000,
+} as const;
 
 /** Builds a simulation system once the World exists (so it can create its queries). */
 export type SystemFactory = (app: App) => SystemFn;

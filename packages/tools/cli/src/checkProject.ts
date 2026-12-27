@@ -19,6 +19,7 @@ import {
 } from "@takten/build";
 import {
   CliUsageError,
+  PLATFORM_TARGETS,
   ProblemError,
   problemFile,
   problemsOf,
@@ -172,23 +173,22 @@ export interface CheckProjectReport extends AuditReport {
   readonly problems: Problem[];
 }
 
-const VALID_AUDIT_TARGETS = new Set<SelectableAuditTarget>(["web", "wechat", "douyin"]);
+export const auditTargetHelp = `Target(s) to audit: ${PLATFORM_TARGETS.join(", ")} (repeatable or comma-separated)`;
 
 /** Parses repeatable or comma-separated target flags into validated selectable audit targets. */
 export function parseAuditTargets(values: readonly string[]): SelectableAuditTarget[] {
   const out: SelectableAuditTarget[] = [];
   for (const raw of values) {
     for (const part of raw.split(",")) {
-      const target = part.trim().toLowerCase();
-      if (target === "") continue;
-      if (!VALID_AUDIT_TARGETS.has(target as SelectableAuditTarget)) {
+      const name = part.trim().toLowerCase();
+      if (name === "") continue;
+      const target = PLATFORM_TARGETS.find((candidate) => candidate === name);
+      if (!target) {
         throw new CliUsageError({
-          message: `Invalid audit target "${part.trim()}"; expected one of: web, wechat, douyin`,
+          message: `Invalid audit target "${part.trim()}"; expected one of: ${PLATFORM_TARGETS.join(", ")}`,
         });
       }
-      if (!out.includes(target as SelectableAuditTarget)) {
-        out.push(target as SelectableAuditTarget);
-      }
+      if (!out.includes(target)) out.push(target);
     }
   }
   return out;
@@ -326,20 +326,7 @@ export function checkProjectReport(
     const build = yield* host.service(BuildServiceKey);
     const project = yield* host.project.current;
     const initialFreshness = detectStaleTypes(project);
-    const auditReport = yield* audit.runReport({
-      ...(options?.ignoreUnusedAssets?.length
-        ? { ignoreUnusedAssets: options.ignoreUnusedAssets }
-        : {}),
-      ...(options?.targets?.length ? { targets: options.targets } : {}),
-      ...(options?.revision !== undefined ? { revision: options.revision } : {}),
-    });
-    const problems = [...auditReport.problems];
-
-    const pushUniqueProblem = (problem: Problem) => {
-      if (!problems.some((existing) => Bun.deepEquals(existing, problem))) {
-        problems.push(problem);
-      }
-    };
+    const generatedProblems: Problem[] = [];
 
     let ensureTypesFailed = false;
     let documentCompileFailed = false;
@@ -347,7 +334,7 @@ export function checkProjectReport(
     if (options?.frozenTypes) {
       if (!initialFreshness.fresh) {
         const firstInput = initialFreshness.staleInputs.find((item) => item !== ".takten/");
-        problems.push({
+        generatedProblems.push({
           severity: "error",
           code: "types",
           message: initialFreshness.reason!,
@@ -357,7 +344,7 @@ export function checkProjectReport(
       }
     } else {
       const documentProblemsInEnsureTypes: Problem[] = [];
-      // Release `stage()` inside `audit.run()` never mutates disk `.takten/`; refresh dev types before running `tsc`.
+      // Both Bun AOT during native staging and tsc read the generated project configuration.
       yield* build
         .ensureTypes(undefined, undefined, undefined, (docProblems) => {
           documentProblemsInEnsureTypes.push(...docProblems);
@@ -375,16 +362,11 @@ export function checkProjectReport(
               }
               ensureTypesFailed = true;
               for (const problem of problemsOf(error)) {
-                if (
-                  problem.code === "room-region" &&
-                  problems.some((p) => p.code === problem.code && p.path === problem.path)
-                )
-                  continue;
                 if (problem.code === "document") documentSchemaHadErrors = true;
                 if (problem.code === "document" || problem.code === "bundle") {
                   documentCompileFailed = true;
                 }
-                pushUniqueProblem(problem);
+                generatedProblems.push(problem);
               }
               // Still ensure tsconfigs exist so `tsc` can report type errors alongside schema/module errors.
               yield* build.ensureTypes(undefined, new Set(["configs", "assets"]));
@@ -396,7 +378,7 @@ export function checkProjectReport(
         if (problem.code === "document" || problem.code === "bundle") {
           documentCompileFailed = true;
         }
-        pushUniqueProblem(problem);
+        generatedProblems.push(problem);
       }
 
       const postFreshness = detectStaleTypes(project);
@@ -407,7 +389,7 @@ export function checkProjectReport(
       ) {
         if (!postFreshness.fresh && postFreshness.staleInputs.some((item) => item !== ".takten/")) {
           const firstInput = postFreshness.staleInputs.find((item) => item !== ".takten/");
-          pushUniqueProblem({
+          generatedProblems.push({
             severity: "error",
             code: "types",
             message: postFreshness.reason!,
@@ -422,7 +404,7 @@ export function checkProjectReport(
         !initialFreshness.missing &&
         postFreshness.fresh
       ) {
-        problems.push({
+        generatedProblems.push({
           severity: "info",
           code: "types",
           message: formatRegeneratedNotice(
@@ -431,6 +413,23 @@ export function checkProjectReport(
           ),
         });
       }
+    }
+
+    const auditReport = yield* audit.runReport({
+      ...(options?.ignoreUnusedAssets?.length
+        ? { ignoreUnusedAssets: options.ignoreUnusedAssets }
+        : {}),
+      ...(options?.targets?.length ? { targets: options.targets } : {}),
+      ...(options?.revision !== undefined ? { revision: options.revision } : {}),
+    });
+    const problems = [...auditReport.problems];
+    for (const problem of generatedProblems) {
+      const duplicate = problems.some((existing) =>
+        problem.code === "room-region"
+          ? existing.code === problem.code && existing.path === problem.path
+          : Bun.deepEquals(existing, problem),
+      );
+      if (!duplicate) problems.push(problem);
     }
 
     const missingGeneratedTypes =

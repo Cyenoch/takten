@@ -6,9 +6,12 @@ import {
   Surface3D,
   VisibilityRange3D,
 } from "@takten/graphics3d";
+import { affine3D } from "@takten/math";
 import { projectionSpan3D, showsLayer, type View3D } from "@takten/render";
 import { sampleTransform3D, Transform3D } from "@takten/transform";
 import { Box2, Box3, Matrix4, Vector2, Vector3, type Camera, type Frustum, type Mesh } from "three";
+
+import type { IndoorSky } from "./indoor";
 
 export type Range = ComponentSnapshot<typeof VisibilityRange3D.schema>;
 export interface DetailHistory {
@@ -19,15 +22,48 @@ export interface DetailHistory {
   readonly handle: number;
 }
 
+const axisX = new Vector3();
+const axisY = new Vector3();
+const axisZ = new Vector3();
+
 /** sqrt(max row sum of absolute Gram matrix) bounds scale even under inherited shear. */
 export function worldError(matrix: Matrix4, deviation: number) {
-  const basis = [0, 1, 2].map((i) => new Vector3().setFromMatrixColumn(matrix, i));
-  return (
-    deviation *
-    Math.sqrt(
-      Math.max(...basis.map((axis) => basis.reduce((sum, b) => sum + Math.abs(axis.dot(b)), 0))),
-    )
+  axisX.setFromMatrixColumn(matrix, 0);
+  axisY.setFromMatrixColumn(matrix, 1);
+  axisZ.setFromMatrixColumn(matrix, 2);
+  const xy = Math.abs(axisX.dot(axisY));
+  const xz = Math.abs(axisX.dot(axisZ));
+  const yz = Math.abs(axisY.dot(axisZ));
+  const maxRow = Math.max(
+    axisX.lengthSq() + xy + xz,
+    xy + axisY.lengthSq() + yz,
+    xz + yz + axisZ.lengthSq(),
   );
+  return deviation * Math.sqrt(maxRow);
+}
+
+const projectedBounds = new Box3();
+
+export function projectedError(
+  view: View3D,
+  cameraBounds: Box3,
+  error: number,
+  width: number,
+  height: number,
+) {
+  const { projection, viewport } = view;
+  const raster = Math.max(height, (width * viewport.height) / viewport.width);
+  let pixels = (raster * error) / projectionSpan3D(projection, 1);
+  const { min, max } = cameraBounds;
+  if (projection.kind === "perspective") {
+    const depth = -max.z;
+    const lateral = Math.hypot(Math.max(-min.x, max.x), Math.max(-min.y, max.y));
+    pixels =
+      depth <= projection.near
+        ? Infinity
+        : (pixels * Math.sqrt(1 + (lateral / depth) ** 2)) / depth;
+  }
+  return pixels;
 }
 
 export function selectDetail(
@@ -40,23 +76,13 @@ export function selectDetail(
   width: number,
   height: number,
 ) {
-  const { projection, viewport } = view;
-  const raster = Math.max(height, (width * viewport.height) / viewport.width);
   const distance = bounds.distanceToPoint(camera.position);
-  let pixels = (raster * error) / projectionSpan3D(projection, 1);
-  const { min, max } = bounds.clone().applyMatrix4(camera.matrixWorldInverse);
-  if (projection.kind === "perspective") {
-    const depth = -max.z;
-    const lateral = Math.hypot(Math.max(-min.x, max.x), Math.max(-min.y, max.y));
-    pixels =
-      depth <= projection.near
-        ? Infinity
-        : (pixels * Math.sqrt(1 + (lateral / depth) ** 2)) / depth;
-  }
+  projectedBounds.copy(bounds).applyMatrix4(camera.matrixWorldInverse);
+  const pixels = projectedError(view, projectedBounds, error, width, height);
   const margin = previous?.exact ? range.hysteresis : 0;
   const exact =
     distance === 0 ||
-    -max.z <= projection.near ||
+    -projectedBounds.max.z <= view.projection.near ||
     distance < range.minimumDistance * (1 + margin) ||
     pixels > range.tolerance * (1 - margin) ||
     !!(previous?.exact && previous.age < range.residence);
@@ -64,7 +90,7 @@ export function selectDetail(
 }
 
 const faces = ["left", "right", "bottom", "top", "back", "front"] as const;
-const unit = new Box3(new Vector3(-0.5, -0.5, -0.5), new Vector3(0.5, 0.5, 0.5));
+export const unit = new Box3(new Vector3(-0.5, -0.5, -0.5), new Vector3(0.5, 0.5, 0.5));
 function faceBox(index: number, u = 0, v = 0, width = 1, height = 1) {
   const lo = [u - width / 2, v - height / 2],
     hi = [u + width / 2, v + height / 2];
@@ -73,30 +99,55 @@ function faceBox(index: number, u = 0, v = 0, width = 1, height = 1) {
   return new Box3(new Vector3().fromArray(lo), new Vector3().fromArray(hi));
 }
 
+function roomGeometry(matrix: Matrix4) {
+  const x = new Vector3(),
+    y = new Vector3(),
+    z = new Vector3();
+  matrix.extractBasis(x, y, z);
+  return {
+    matrix: matrix.clone(),
+    bounds: unit.clone().applyMatrix4(matrix),
+    inverse: matrix.clone().invert(),
+    size: new Vector3(x.length(), y.length(), z.length()),
+    center: new Vector3().setFromMatrixPosition(matrix),
+    x,
+    y,
+    z,
+  };
+}
+export type RoomGeometry = ReturnType<typeof roomGeometry>;
+
 /** Prove coverage against the actual submitted opaque boxes. Any gap admits the zone. */
 export function interiors(world: World) {
   const zones = world.query(Read(Interior3D));
   const openings = world.query(Read(Opening3D));
+  const sample = affine3D.identity();
+  const current = new Matrix4();
+  // Retain the derived geometry of unchanged sampled transforms across views.
+  // Rebuild the ID map on every walk, including after a restore or a removal.
+  const geometry: RoomGeometry[] = [];
   return (
     alpha: number,
     view: View3D,
     camera: Camera,
     frustum: Frustum,
+    sky: IndoorSky,
     walls: ReadonlyMap<EntityId, Mesh>,
     custom: (id: EntityId) => boolean,
   ) => {
     const hidden = new Map<EntityId, Matrix4>();
-    const transforms = new Map<EntityId, Matrix4>();
+    const transforms = new Map<EntityId, RoomGeometry>();
     const halfY = projectionSpan3D(view.projection, view.projection.near) / 2;
     const halfX = (halfY * view.viewport.width) / view.viewport.height;
     const near = new Box3(
       new Vector3(-halfX, -halfY, -view.projection.near),
       new Vector3(halfX, halfY, 0),
     );
+    if (!zones.isEmpty()) sky.enabled = true;
     zones.each((id, zone) => {
       if (!world.has(id, Transform3D)) return;
-      const m = sampleTransform3D(world, id, alpha);
-      const matrix = new Matrix4().set(
+      const m = sampleTransform3D(world, id, alpha, sample);
+      current.set(
         m.m00,
         m.m01,
         m.m02,
@@ -114,9 +165,17 @@ export function interiors(world: World) {
         0,
         1,
       );
-      transforms.set(id, matrix);
-      if (!matrix.determinant()) return;
-      const inverse = matrix.clone().invert();
+      const slot = transforms.size;
+      let region = geometry[slot];
+      if (!region?.matrix.equals(current)) {
+        if (!current.determinant()) return;
+        region = geometry[slot] = roomGeometry(current);
+      }
+      transforms.set(id, region);
+      const { matrix, inverse } = region;
+      if (zone.skyVisibility < 1)
+        sky.addRoom(world, id, zone.skyVisibility, region, camera, frustum);
+      if (!faces.every((face) => zone[face])) return;
       if (
         near.clone().applyMatrix4(inverse.clone().multiply(camera.matrixWorld)).intersectsBox(unit)
       )
@@ -158,9 +217,11 @@ export function interiors(world: World) {
       }
       hidden.set(id, inverse);
     });
+    geometry.length = transforms.size;
     // A screen rectangle encloses the projected polygon for either projection.
     // Distinct paths keep separate windows. Never use an occluded path to discard another.
-    if (hidden.size) {
+    const litRooms = sky.active ? sky.roomsIn(world) : undefined;
+    if (hidden.size || litRooms?.size) {
       type Window = { zone: EntityId; rect: Box2 };
       const edges = new Map<EntityId, Window[]>();
       const queue: Window[] = [];
@@ -172,18 +233,17 @@ export function interiors(world: World) {
         if (outgoing) outgoing.push(edge);
         else edges.set(from, [edge]);
       };
-      openings.each((_, portal) => {
-        const matrix = transforms.get(portal.from);
+      openings.each((id, portal) => {
+        const room = litRooms?.get(portal.from);
+        const aperture = room && !portal.to && portal.skyReach > 0 && sky.countOpening(room);
+        if (!aperture && !hidden.size) return;
+        const region = transforms.get(portal.from);
         let rect = screen;
-        if (matrix?.determinant()) {
-          const box = faceBox(
-            faces.indexOf(portal.face),
-            portal.u,
-            portal.v,
-            portal.width,
-            portal.height,
-          ).applyMatrix4(matrix);
-          if (!frustum.intersectsBox(box)) return;
+        if (region) {
+          const index = faces.indexOf(portal.face);
+          const box = faceBox(index, portal.u, portal.v, portal.width, portal.height);
+          if (aperture) sky.addOpening(room, id, box, portal.skyReach, index >> 1);
+          if (!hidden.size || !frustum.intersectsBox(box.applyMatrix4(region.matrix))) return;
           box.applyMatrix4(camera.matrixWorldInverse);
           // Projection through the near plane is ambiguous. Admit the whole incoming window.
           if (box.max.z < -view.projection.near) {

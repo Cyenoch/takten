@@ -275,6 +275,79 @@ function playback(capacity = 4) {
   const machine = library.defineMachine("base", asset);
   return { app, library, machine, asset };
 }
+
+test("restoring more layers than the current machine owns reclaims capacity before binding", () => {
+  const { app, library, machine, asset } = playback(2);
+  const { world } = app;
+  const first = asset.layers![0]!;
+  library.replaceMachine("base", { ...asset, layers: [first, { ...first, id: "second" }] });
+  const actor = world.spawn();
+  world.add(actor, AnimationStateMachine, { machine });
+  app.stepN(7);
+  const snapshot = world.snapshot();
+  const layers = animationLayers(app);
+  const out = status();
+  expect(layers.readLayer(actor, "second", out)).toBe(true);
+  library.replaceMachine("base", asset);
+
+  const bind = () => {
+    const hash = world.stateHash();
+    expect(layers.readLayer(actor, "upper", out)).toBe(true);
+    expect(layers.readLayer(actor, "second", out)).toBe(false);
+    expect(world.stateHash()).toBe(hash);
+    const next = world.spawn();
+    world.add(next, AnimationStateMachine, { machine });
+    app.step();
+    expect(layers.readLayer(actor, "upper", out)).toBe(true);
+    expect(layers.readLayer(next, "upper", out)).toBe(true);
+    expect(world.aliveCount).toBe(4);
+    const bound = world.stateHash();
+    world.destroyImmediate(actor);
+    world.destroyImmediate(next);
+    expect(world.aliveCount).toBe(0);
+    return [bound, world.stateHash()];
+  };
+  const expected = bind();
+  world.restore(snapshot);
+  expect(bind()).toEqual(expected);
+  world.restore(snapshot);
+  expect(bind()).toEqual(expected);
+});
+
+test("removing the restored machine before the next step releases its last retired layer", () => {
+  const { app, machine, library, asset } = playback(1);
+  const { world } = app;
+  const actor = world.spawn();
+  world.add(actor, AnimationStateMachine, { machine });
+  app.step();
+  const snapshot = world.snapshot();
+  library.replaceMachine("base", { ...asset, layers: [] });
+  world.restore(snapshot);
+  expect(animationLayers(app).readLayer(actor, "upper", status())).toBe(false);
+  expect(world.aliveCount).toBe(2);
+  world.remove(actor, AnimationStateMachine);
+  expect(world.aliveCount).toBe(1);
+});
+
+test("retiring all layers on multiple actors preserves slot recycling order after a restore", () => {
+  const { app, machine, library, asset } = playback(4);
+  const { world } = app;
+  const first = world.spawn();
+  const second = world.spawn();
+  world.add(second, AnimationStateMachine, { machine });
+  app.step();
+  world.add(first, AnimationStateMachine, { machine });
+  app.step();
+  const snapshot = world.snapshot();
+  library.replaceMachine("base", { ...asset, layers: [] });
+  app.step();
+  const expected = world.stateHash();
+  world.restore(snapshot);
+  app.step();
+  expect(world.aliveCount).toBe(2);
+  expect(world.stateHash()).toBe(expected);
+});
+
 test("total capacity is checked before any actor is bound", () => {
   const { app, machine } = playback(1);
   const { world } = app;

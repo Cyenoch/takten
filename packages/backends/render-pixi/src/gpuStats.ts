@@ -41,6 +41,28 @@ const areaOf = (size: GPUExtent3D): number => {
   return size.width * (size.height ?? 1);
 };
 
+/**
+ * Time covered by at least one measured render pass. The GPU may begin passes
+ * out of encoding order. Sort the supplied query slots in place by start time.
+ */
+export function gpuDurationMs(
+  times: BigUint64Array,
+  slots = Array.from({ length: times.length / 2 }, (_, i) => i),
+): number {
+  slots.sort((a, b) => Number(times[2 * a]! - times[2 * b]!));
+  let total = 0n;
+  let end = 0n;
+  for (const slot of slots) {
+    const from = times[2 * slot]!;
+    const to = times[2 * slot + 1]!;
+    const start = from > end ? from : end;
+    if (to <= start) continue;
+    total += to - start;
+    end = to;
+  }
+  return Number(total) / 1_000_000;
+}
+
 /** A pass that only clears counts as a switch of the target. */
 export class GpuFrameCounter extends FrameCounter {
   private readonly device: GPUDevice;
@@ -215,19 +237,21 @@ export class GpuFrameCounter extends FrameCounter {
         let ok = false;
         try {
           const data = new BigUint64Array(readBuffer.getMappedRange(0, byteLength));
-          for (let i = 0; i < ranges.length; i++) {
-            const { passIndex, startSlot, endSlot } = ranges[i]!;
+          const frameSlots: number[] = [];
+          const slotsByPass = new Map<number, number[]>();
+          for (const { passIndex, startSlot, endSlot } of ranges) {
             if (!passes[passIndex]) continue;
-            let totalNs = 0n;
-            for (let s = startSlot; s < endSlot && s < slots; s++) {
-              const begin = data[s * 2]!;
-              const end = data[s * 2 + 1]!;
-              if (end > begin) totalNs += end - begin;
+            let passSlots = slotsByPass.get(passIndex);
+            if (!passSlots) slotsByPass.set(passIndex, (passSlots = []));
+            for (let slot = startSlot; slot < endSlot && slot < slots; slot++) {
+              passSlots.push(slot);
+              frameSlots.push(slot);
             }
-            const ms = Number(totalNs) / 1_000_000;
-            passGpuMs.set(passIndex, ms);
-            totalFrameMs += ms;
           }
+          for (const [passIndex, passSlots] of slotsByPass) {
+            passGpuMs.set(passIndex, gpuDurationMs(data, passSlots));
+          }
+          totalFrameMs = gpuDurationMs(data, frameSlots);
           ok = true;
         } catch {
           // Device lost or buffer destroyed after mapAsync resolved.

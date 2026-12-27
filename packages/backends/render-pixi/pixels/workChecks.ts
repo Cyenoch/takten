@@ -192,13 +192,16 @@ async function timeOf({ s, move }: Running): Promise<{ cpuMs: number; gpuMs: num
   }
   const timer = new GpuTimer(device);
   const gpu: number[] = [];
-  for (let i = 0; i < 150; i++) {
-    move();
-    s.app.frame(0);
-    const time = await timer.take();
-    if (i >= 30) gpu.push(time);
+  try {
+    for (let i = 0; i < 150; i++) {
+      move();
+      s.app.frame(0);
+      const time = await timer.take();
+      if (i >= 30) gpu.push(time);
+    }
+  } finally {
+    timer.stop();
   }
-  timer.stop();
   return { cpuMs: ms(mean(cpu)), gpuMs: ms(mean(gpu)) };
 }
 

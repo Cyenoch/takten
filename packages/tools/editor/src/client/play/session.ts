@@ -457,8 +457,6 @@ export class PlaySession {
       return `Incomplete replay at step ${gap.step}: ${gap.reason}`;
     if (this.pendingSeekTarget !== null || this.sandbox.kind !== "ready") return "Seek pending";
     if (this.timeline.divergence) return "This frame differs from the recording";
-    if (!this.timeline.canRetainOriginal)
-      return "Insufficient memory to retain the original recording";
     return null;
   }
 

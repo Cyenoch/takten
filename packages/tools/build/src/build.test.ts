@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { recordingFromBytes } from "@takten/replay";
 import { VisualEffects, visualEffectsPlugin, readVfx } from "@takten/animation/vfx";
-import { Assets, assetsPlugin } from "@takten/assets";
+import { Assets, assetsPlugin, parseTexturePath, readMaterialTexture } from "@takten/assets";
 import { headlessRender } from "@takten/render";
 import { buildApp, createApp } from "@takten/core";
 import { Particles, particlesPlugin } from "@takten/particles";
@@ -58,6 +58,7 @@ import {
   detectStaleTypes,
   devRenderer,
   findDirectClientRpcReferences,
+  inspectMediaArtifacts,
   loadAuthoring,
   scanAssets,
   serverLeakCheck,
@@ -71,6 +72,7 @@ import {
   type StageOptions,
 } from "./index";
 import { withAssetPaths } from "./runtime/assetPaths";
+import { withCompressedTextures } from "./runtime/compressedTextures";
 import { createGameApp, type GameModule } from "./runtime/createGameApp";
 import type { HeadlessGame } from "./runtime/headless";
 
@@ -672,6 +674,93 @@ test("every way to load a file finds it under its published name", async () => {
 describe("images", () => {
   const IMAGES = { use: "@takten/build/images" };
 
+  test("material textures stay byte-exact across dev, atlas and compressed release loading", async () => {
+    const path = "surface.layers.png";
+    const map = "weights.srgba.png";
+    const top = [73, 124, 143, 0, 77, 129, 188, 8];
+    const bottom = [82, 203, 106, 125, 33, 43, 227, 192];
+    const png = await sharp(new Uint8Array([...top, ...bottom, ...bottom, ...top]), {
+      raw: { width: 2, height: 4, channels: 4 },
+    })
+      .png()
+      .toBuffer();
+    const middle = [73, 124, 143, 9, 73, 124, 143, 255];
+    const weights = await sharp(new Uint8Array([...top, ...middle, ...bottom]), {
+      raw: { width: 2, height: 3, channels: 4 },
+    })
+      .png()
+      .toBuffer();
+    const ctx = await newProject(
+      "layers",
+      [
+        { use: "@takten/build/atlas" },
+        { use: "@takten/media/textures", config: { astc: [{ include: ["**/*.png"] }] } },
+        { ...IMAGES, config: { wechat: [{ include: ["**/*.png"], to: "jpg" }] } },
+      ],
+      { [path]: png, [map]: weights },
+    );
+    const project = ctx.project.current;
+    const dev = await ctx.assets.read(project, path);
+    const dir = join(temp, "layers-out");
+    const { published } = await ctx.assets.publish(project, "wechat", dir, { hashNames: true });
+    expect(published.regions).toEqual({});
+    expect(Object.keys(published.files).sort()).toEqual([path, map]);
+    const platform = withCompressedTextures(
+      withAssetPaths(
+        headlessForTests({ readFile: (file) => Bun.file(join(dir, file)).bytes() }, scopes.at(-1)!),
+        published,
+      ),
+      published.compressed ?? [],
+    );
+    const released = await Effect.runPromise(platform.fetchBytes(path));
+    expect(released).toEqual(await dev!.bytes());
+    const { width, layers, data } = readMaterialTexture(released, "layers");
+    expect([width, layers]).toEqual([2, 2]);
+    expect([...data]).toEqual([...bottom, ...top, ...top, ...bottom]);
+    expect(platform.compressedTexture?.(path)).toBeUndefined();
+    const file = published.files[path]!;
+    const audit = await inspectMediaArtifacts(project, "wechat", dir, [
+      { path: file, asset: path, bytes: Bun.file(join(dir, file)).size, sha256: "layer-fixture" },
+    ]);
+    expect(audit.costs[0]).toMatchObject({ kind: "texture", decodedBytes: 32, gpuBytes: 40 });
+    const uploaded = await Effect.runPromise(platform.fetchBytes(map));
+    expect(uploaded).toEqual(await (await ctx.assets.read(project, map))!.bytes());
+    const raster = readMaterialTexture(uploaded, "srgba");
+    expect([raster.width, raster.height, raster.layers]).toEqual([2, 3, 1]);
+    expect([...raster.data]).toEqual([...bottom, ...middle, ...top]);
+    expect(platform.compressedTexture?.(map)).toBeUndefined();
+    expect(() => parseTexturePath(map + "#xywh=0,0,2,2")).toThrow(/weights.srgba.png.*regions/);
+    expect(() => parseTexturePath(map + "?alphaMode=no-premultiply-alpha#xywh=0,0,1,1")).toThrow(
+      /regions/,
+    );
+    const mapped = published.files[map]!;
+    const mapAudit = await inspectMediaArtifacts(project, "wechat", dir, [
+      { path: mapped, asset: map, bytes: Bun.file(join(dir, mapped)).size, sha256: "map-fixture" },
+    ]);
+    expect(mapAudit.costs[0]).toMatchObject({ kind: "texture", decodedBytes: 24, gpuBytes: 28 });
+    await Bun.write(
+      join(project.assetsDir, map),
+      await image(2, 3, BLUE).removeAlpha().png().toBuffer(),
+    );
+    await expect(ctx.assets.read(project, map)).rejects.toThrow(/weights.srgba.png.*RGBA8/);
+    const packed = await Bun.file(join(dir, file)).bytes();
+    for (const count of [1, 3]) {
+      new DataView(packed.buffer, packed.byteOffset).setUint32(4, count, true);
+      await Bun.write(join(dir, file), packed);
+      await expect(Effect.runPromise(platform.fetchBytes(path))).rejects.toThrow(
+        /surface.layers.png.*payload/,
+      );
+    }
+    for (const bad of [
+      await image(2, 3, BLUE).png().toBuffer(),
+      await image(2, 4, BLUE).removeAlpha().png().toBuffer(),
+      await image(2, 4, CLEAR).png({ palette: true }).toBuffer(),
+    ]) {
+      await Bun.write(join(project.assetsDir, path), bad);
+      await expect(ctx.assets.read(project, path)).rejects.toThrow(/surface.layers.png.*RGBA8/);
+    }
+  });
+
   test("a converted image and the project's own file of that name both reach the game", async () => {
     const ctx = await newProject("images", [IMAGES], {
       "hero.webp": await image(4, 4, RED).webp({ lossless: true }).toBuffer(),
@@ -1179,6 +1268,29 @@ export const configure = (_platform, options) => {
     }
   });
 
+  test("the byte loader checks for native decoding without hiding unguarded game calls", async () => {
+    const ctx = await newProject(
+      "binary-entry",
+      [],
+      { "late/extra.bin": Uint8Array.of(1) },
+      { subpackages: { late: ["late/*"] } },
+      {
+        "src/main.ts": `import bytes from "./terrain.land" with { type: "bytes" };
+import { decode } from "./decode.js";
+console.log(bytes, decode("AQ=="));
+${GAME}`,
+        "src/decode.js": "export function decode(value) { return Uint8Array.fromBase64(value); }",
+        "src/terrain.land": "field",
+      },
+    );
+    for (const target of ["web", "wechat", "douyin"] as const) {
+      const { problems } = await ctx.build.stage(target, join(temp, `binary-${target}`));
+      expect(problems.map(({ code, file, line }) => [code, file, line])).toEqual([
+        ["newer-code", "src/decode.js", 1],
+      ]);
+    }
+  });
+
   test("calls that build code from strings, but not methods with the same name", async () => {
     const curve = `class Curve { eval(t = Math.max(1, 2)) { return t * 2; } }
 console.log(new Curve().eval(Math.random()), "do not call eval(x) here", configure instanceof Function);`;
@@ -1414,7 +1526,10 @@ for (const target of ["web", "wechat", "douyin", "native"] as const) {
         `entry-${target}`,
         [],
         { "entry.png": await image(1, 1, BLUE).png().toBuffer() },
-        { startScene: trainingStart },
+        {
+          startScene: trainingStart,
+          targets: { web: { budgets: { main: 100_000_000, total: 200_000_000 } } },
+        },
         {
           "src/main.ts": entryMode(file),
           "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
@@ -1445,7 +1560,17 @@ export const registry = new ComponentRegistry({ names: { layer: ["main"] } }).us
         layout: file,
       });
       expect(result.configured.entry?.catalog[0]?.params).toBeDefined();
-      expect(result.files.some((f) => /assets\/entry.*\.png$/.test(f.path))).toBe(true);
+      expect(result.files.find((f) => /assets\/entry.*\.png$/.test(f.path))?.asset).toBe(
+        "entry.png",
+      );
+      expect(result.budgetReport?.target).toBe(target);
+      if (target === "native") {
+        const used = result.files.reduce((sum, file) => sum + file.bytes, 0);
+        expect(result.budgetReport?.sizes).toEqual([
+          { package: "main", used },
+          { package: "total", used },
+        ]);
+      }
       const code = result.files.filter(
         (f) => f.path.endsWith(".js") || f.path.endsWith("/MacOS/entry-native"),
       );
@@ -2820,6 +2945,23 @@ export const inputs = [];
 export const base = options => createApp(options).use(transformPlugin).use(assetsPlugin).use(spritePlugin).use(cameraPlugin);
 `;
 
+test("Play reports the configuration error when renderer selection fails", async () => {
+  const ctx = await newProject(
+    "failed-renderer-probe",
+    [],
+    {},
+    {},
+    {
+      "src/main.ts": `export const inputs = [];
+export function configure() { throw new Error("invalid lighting preset"); }`,
+    },
+  );
+  const { modules } = await ctx.build.generate();
+  await expect(devRenderer(ctx.project.current, ctx.assets, new Map(), modules)).rejects.toThrow(
+    /src\/main\.ts:2.*invalid lighting preset/,
+  );
+});
+
 test("transform3D initializes the world pose on scene entry without graphics3D", async () => {
   const ctx = await newProject(
     "spatial-transform",
@@ -2958,6 +3100,53 @@ export const configure = options => Effect.gen(function* () {
       );
       expect(modules.join("\n")).not.toMatch(/\/controls\/|gltf-validator|@gltf-transform/);
     }
+  }
+});
+
+test("spatial views ship only the selected filters, reflections and lookup data", async () => {
+  for (const [name, spatial, option, fxaa, smaa, ssr] of [
+    ["planar", false, 'aa: "auto", ssr: {}', false, false, false],
+    ["default", true, "", false, false, false],
+    ["fast", true, 'aa: "fxaa"', true, false, false],
+    ["morphological", true, 'aa: "smaa", ssr: {}', false, true, true],
+    [
+      "per-view",
+      true,
+      'aa: (view) => view.camera ? "auto" : "off", ssr: () => false',
+      true,
+      true,
+      true,
+    ],
+  ] as const) {
+    const entry =
+      SPATIAL_GAME +
+      `
+import { pixiRender } from "@takten/render-pixi";
+export const configure = options => Effect.gen(function* () {
+  const builder = base(options);
+  if (${spatial}) builder.use(graphics3D());
+  return builder.use(pixiRender({ backend: "webgpu", ${option} }));
+});`;
+    const ctx = await newProject("aa-" + name, [], {}, {}, { "src/main.ts": entry });
+    const { dir, modules, problems } = await ctx.build.stage("web", join(temp, "aa-" + name));
+    expect(problems).toEqual([]);
+    expect(modules.some((file) => file.endsWith("/smaaTables.ts"))).toBe(smaa);
+    const scripts = [...new Bun.Glob("**/*.js").scanSync(dir)];
+    const code = (await Promise.all(scripts.map((path) => Bun.file(join(dir, path)).text()))).join(
+      "\n",
+    );
+    // A WebGPU game must also ship the matching WebGL2 fallback.
+    expect(code.includes("vec2 endOfSpan(")).toBe(fxaa);
+    expect(code.includes("fn endOfSpan(")).toBe(fxaa);
+    expect(code.includes("2014-2015, NVIDIA CORPORATION")).toBe(fxaa);
+    expect(code.includes("vec2 diagonalWeights(")).toBe(smaa);
+    expect(code.includes("fn diagonalWeights(")).toBe(smaa);
+    expect(code.includes("smaaWeights")).toBe(smaa);
+    expect(code.includes("vec4 tkReflection(")).toBe(ssr);
+    expect(code.includes("fn tkReflection(")).toBe(ssr);
+    expect(code.includes("spatial.view.hiz")).toBe(ssr);
+    expect(code.includes("spatial.view.reflections")).toBe(ssr);
+    expect(code.includes("ssr requires maxRoughness")).toBe(ssr);
   }
 });
 
@@ -4581,6 +4770,56 @@ test("a project can import an unseen preparation set before any view exists", as
   );
   await expect(ctx.build.generate()).rejects.toThrow(/arrival.*missing.mp3/);
   expect(await Bun.file(file).text()).toBe(next);
+});
+
+test("reusing spatial checks accounts for scene, tolerance, descriptor and private buffers", async () => {
+  const { verifyLevels } = await import("./spatialLevels");
+  const ctx = await newProject("spatial-verification", [{ use: "@takten/media/models" }], {});
+  const project = ctx.project.current;
+  const plate = Bun.file(
+    new URL("../../../backends/render-pixi/pixels/fixtures/vfx/fx/plate.glb", import.meta.url),
+  );
+  const base = await ctx.assets.convert("base.glb", plate, { project, target: "dev" });
+  const exact = await ctx.assets.convert("fine.glb", plate, { project, target: "dev" });
+  const files = new Map([
+    ["base.glb", base],
+    ["fine.glb", exact],
+  ]);
+  const check = (deviation: number, scene = "") =>
+    verifyLevels(
+      project.root,
+      [{ location: "plate", exact: "fine.glb", base: "base.glb", deviation, scene }],
+      files,
+    );
+  await check(0.1);
+  await check(0.1);
+  await expect(check(0.1, "Missing")).rejects.toThrow(/Missing/);
+  const descriptor = (await base.file.content.json()) as {
+    gltf: { nodes: { translation: number[] }[] };
+  };
+  descriptor.gltf.nodes[0]!.translation = [0.05, 0, 0];
+  const shifted = new Blob([JSON.stringify(descriptor)]);
+  files.set("base.glb", { ...base, file: { ...base.file, content: shifted } });
+  await check(0.1);
+  await expect(check(0.01)).rejects.toThrow(/plate.*deviation exceeds/);
+  descriptor.gltf.nodes[0]!.translation = [1, 0, 0];
+  files.set("base.glb", {
+    ...base,
+    file: { ...base.file, content: new Blob([JSON.stringify(descriptor)]) },
+  });
+  await expect(check(0.1)).rejects.toThrow(/plate.*deviation exceeds/);
+  files.set("base.glb", base);
+  files.set("fine.glb", {
+    ...exact,
+    file: {
+      ...exact.file,
+      siblings: exact.file.siblings!.map(({ path, bytes }) => ({
+        path,
+        bytes: new Uint8Array(bytes.length),
+      })),
+    },
+  });
+  await expect(check(0.1)).rejects.toThrow(/plate.*deviation exceeds/);
 });
 
 test("a spatial build validates the delivered base and defers only the exact presentation part", async () => {

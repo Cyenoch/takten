@@ -161,6 +161,13 @@ export const RoomGroup = HttpApiGroup.make("rooms").add(
     success: MatchResult,
     error,
   }),
+  HttpApiEndpoint.get("resultPage", "/matches/:matchId/result/page", {
+    params: { matchId: identifier },
+    query: { page: Schema.NonEmptyString },
+    headers,
+    success: MatchResult,
+    error,
+  }),
 );
 export const RoomApi = HttpApi.make("roomDirectory").add(RoomGroup);
 export function roomPath(prefix: string, roomId: string) {
@@ -207,7 +214,8 @@ export interface RoomDirectory {
   readonly region: RegionConfig;
   discover(): Effect.Effect<RegionStatus, RoomFailure>;
   login(input: typeof Login.Type): Effect.Effect<void, RoomFailure>;
-  result(matchId: string): Effect.Effect<typeof MatchResult.Type, RoomFailure>;
+  /** A game can publish completed pages while the overall match is still in progress. */
+  result(matchId: string, page?: string): Effect.Effect<typeof MatchResult.Type, RoomFailure>;
   open(
     request: JoinRequest,
     active?: SplitRoomFence,
@@ -368,7 +376,12 @@ export const makeRoomDirectory = Effect.fn("Rooms.directory")(function* (
     region,
     login,
     open,
-    result: (matchId) => authorized((headers) => api.result({ headers, params: { matchId } })),
+    result: (matchId, page) =>
+      authorized((headers) =>
+        page === undefined
+          ? api.result({ headers, params: { matchId } })
+          : api.resultPage({ headers, params: { matchId }, query: { page } }),
+      ),
     discover: () =>
       api.discover().pipe(
         Effect.mapError((e) => failure(e)),

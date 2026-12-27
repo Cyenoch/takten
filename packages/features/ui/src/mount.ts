@@ -120,18 +120,25 @@ function leave(node: UiNode): void {
     }
     if (n.tracks.length === 0) ui.animating.delete(n);
   }
-  const exiting = [...walk(node)].filter((n) => startExit(n, n === node));
-  if (exiting.length > 0) {
-    ui.leaving.set(node, exiting);
-  } else {
-    node.parent = null;
-    for (const n of walk(node)) {
-      if (n.disposed) n.vector = undefined;
-      for (let i = n.tracks.length - 1; i >= 0; i--) {
-        removeTrack(n, n.tracks[i]!, false, false, false);
-      }
-      if (n.tracks.length === 0) ui.animating.delete(n);
+  if (!node.lifetime?.discarded) {
+    const exiting = [...walk(node)].filter((n) => startExit(n, n === node));
+    if (exiting.length > 0) {
+      ui.leaving.set(node, exiting);
+      return;
     }
+  }
+  detach(node);
+}
+
+/** Finish removal without waiting for any remaining transitions. */
+export function detach(node: UiNode): void {
+  node.parent = null;
+  for (const n of walk(node)) {
+    if (n.disposed) n.vector = undefined;
+    for (let i = n.tracks.length - 1; i >= 0; i--) {
+      removeTrack(n, n.tracks[i]!, false, false, false);
+    }
+    node.ui.animating.delete(n);
   }
 }
 

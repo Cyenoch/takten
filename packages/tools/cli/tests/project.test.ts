@@ -171,6 +171,13 @@ test("rewind", async () => {
   game.step(7000);
   game.goTo(430);
   expect(world.get(player!, Transform2D).y).toBe(9);
+  // Each boundary edit is part of the recorded run, including the first.
+  for (let y = 10; y <= 110; y++) {
+    world.setField(player!, Transform2D, "y", y);
+    game.step();
+  }
+  game.goTo(430);
+  expect(world.get(player!, Transform2D).y).toBe(10);
   game.close();
 });
 `,

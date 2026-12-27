@@ -4,6 +4,7 @@ import {
   defineNetMessage,
   joinWorld,
   MemoryNetwork,
+  Networked,
   replicationPlugin,
   type PeerAuth,
 } from "@takten/net";
@@ -312,8 +313,12 @@ test("group and single compete atomically, share retry deadlines and release inc
     }),
   ));
 
-for (const grace of [0, 301])
-  test("grace " + grace + " releases once at the deadline", () =>
+for (const [grace, start] of [
+  [0, 0],
+  [301, 0],
+  [301, 0.5],
+] as const)
+  test(`grace ${grace} from ${start} ms releases once at the deadline`, () =>
     run(
       Effect.gen(function* () {
         const { room, changes, join, reserve, pump, transport } = yield* fixture(
@@ -325,6 +330,8 @@ for (const grace of [0, 301])
           if (bytes[0] === 1) hello = bytes;
           return bytes;
         });
+        // A 60 Hz room can process the disconnect between whole milliseconds.
+        if (start) yield* TestClock.adjust(start);
         a.session.close();
         pump();
         if (grace) {
@@ -344,8 +351,7 @@ for (const grace of [0, 301])
         expect((yield* join(yield* reserve("b"))).session.player).toBe(1);
         expect(room.host.players.map((p) => p.player)).toEqual([0, 1]);
       }),
-    ),
-  );
+    ));
 
 test("a declined welcome loses the new generation and settlement fences an attached candidate", () =>
   run(
@@ -491,5 +497,215 @@ test("kicking a spectator frees the place before the delayed close arrives", () 
       const next = yield* reserve("b", "spectator");
       pump();
       expect((yield* join(next)).session.status).toBe("spectating");
+    }),
+  ));
+
+test("ready lobby accepts idle acknowledgments but holds gameplay until the roster freezes", () =>
+  run(
+    Effect.gen(function* () {
+      const { room, join, reserve, pump, commands, start } = yield* fixture({
+        ownerId: "o",
+        start: "ready",
+        minimumPlayers: 2,
+      });
+      const first = yield* join(yield* reserve("a"));
+      first.session.ready();
+      first.session.ready();
+      first.session.send(ping, {});
+      first.local.frame(0.05);
+      pump();
+      const id = room.host.share(room.app.world.spawn());
+      for (let i = 0; i < 10; i++) {
+        yield* TestClock.adjust("1 second");
+        pump();
+      }
+      expect(first.session.status).toBe("playing");
+      expect(first.session.entity(id)).toBeUndefined();
+      expect(commands).toEqual([]);
+      expect(room.app.stepIndex).toBe(0);
+      expect((yield* Effect.flip(start))._tag).toBe("RoomCapacityError");
+      const last = yield* join(yield* reserve("b"));
+      last.session.ready();
+      pump();
+      yield* start;
+      yield* TestClock.adjust("50 millis");
+      pump();
+      expect(room.app.stepIndex).toBe(1);
+      expect(first.session.entity(id)).toBeDefined();
+      first.session.send(ping, {});
+      first.local.frame(0.05);
+      pump();
+      expect(commands).toEqual([1]);
+    }),
+  ));
+
+test("repeating an old lobby acknowledgment cannot extend the delivery deadline", () =>
+  run(
+    Effect.gen(function* () {
+      const { room, join, reserve, pump } = yield* fixture({
+        ownerId: "o",
+        start: "ready",
+        minimumPlayers: 1,
+      });
+      let first: Uint8Array | undefined;
+      const { session } = yield* join(yield* reserve("a"), (bytes) =>
+        bytes[0] === 3 ? (first ??= bytes) : bytes,
+      );
+      session.ready();
+      pump();
+      for (let i = 0; i < 6; i++) {
+        yield* TestClock.adjust("1 second");
+        pump();
+      }
+      expect(session.status).toBe("playing");
+      yield* TestClock.adjust("1 second");
+      pump();
+      expect(session.status).toBe("lost");
+      expect(room.app.stepIndex).toBe(0);
+    }),
+  ));
+
+test("host eviction retires one managed owner, competing claims and grants before seat reuse", () =>
+  run(
+    Effect.gen(function* () {
+      const { room, join, reserve, issue, accept, pump, changes, transport } = yield* fixture({
+        ownerId: "o",
+        maxPlayers: 1,
+      });
+      const { host, app } = room;
+      const current = yield* join(yield* reserve("a"));
+      const actor = app.world.spawn();
+      host.share(actor, { owner: 1 });
+      const unused = yield* issue("a");
+      const candidate = transport.connectClient(yield* reserve("a"));
+      const rejected: string[] = [];
+      candidate.client.onEvent((event) => {
+        if (event.type === "close") rejected.push(event.reason);
+      });
+      const leaves: string[] = [];
+      host.onEvent((event) => {
+        if (event.type === "leave") {
+          expect(room.state.phase === "waiting" && room.state.seats.size).toBe(0);
+          expect(app.world.get(actor, Networked).owner).toBe(0);
+          leaves.push(event.reason);
+        }
+      });
+      host.kick(1, "rotated");
+      expect(host.players.map((p) => p.player)).toEqual([0]);
+      expect(host.releaseSeat(1)).toBe(false);
+      expect(accept(unused.token).ok).toBe(false);
+      expect((yield* join(yield* reserve("b"))).session.player).toBe(1);
+      pump();
+      expect(current.session.status).toBe("lost");
+      expect(rejected).toEqual(["rotated"]);
+      expect(host.releaseSeat(1, "retired")).toBe(true);
+      expect(host.releaseSeat(1)).toBe(false);
+      pump();
+      expect(changes.map((e) => e.kind)).toEqual(["joined", "released", "joined", "released"]);
+      expect(leaves).toEqual(["rotated", "retired"]);
+    }),
+  ));
+
+test("releaseSeat clears pending and suspended reservations and finishes an empty drain", () =>
+  run(
+    Effect.gen(function* () {
+      const { room, manager, join, reserve, issue, accept, changes, start, pump } = yield* fixture({
+        ownerId: "o",
+        maxPlayers: 1,
+      });
+      const stale = yield* issue("a");
+      const pending = yield* reserve("a");
+      expect(room.host.releaseSeat(1)).toBe(true);
+      expect(accept(stale.token).ok).toBe(false);
+      expect(room.host.releaseSeat(1)).toBe(false);
+      expect((yield* join(pending)).session.status).toBe("lost");
+      const old = yield* join(yield* reserve("b"));
+      old.session.close();
+      pump();
+      const retry = yield* reserve("b");
+      expect(room.host.releaseSeat(1)).toBe(true);
+      expect((yield* join(retry)).session.status).toBe("lost");
+      const live = yield* join(yield* reserve("c"));
+      yield* start;
+      yield* Effect.forkChild(manager.drain());
+      yield* TestClock.adjust("1 millis");
+      expect(room.state.phase).toBe("draining");
+      room.host.kick(1, "leaving");
+      pump();
+      yield* TestClock.adjust("1 millis");
+      expect(live.session.status).toBe("lost");
+      expect(room.state.phase).toBe("closed");
+      expect((yield* room.closed).closeReason).toBe("all_left");
+      expect(changes.map((e) => e.kind)).toEqual([
+        "joined",
+        "lost",
+        "released",
+        "joined",
+        "released",
+      ]);
+    }),
+  ));
+
+test("releasing a provisional player seat leaves the committed spectator watching", () =>
+  run(
+    Effect.gen(function* () {
+      const { room, join, reserve, pump, changes } = yield* fixture({
+        ownerId: "o",
+        maxPlayers: 1,
+      });
+      const spectator = yield* join(yield* reserve("viewer", "spectator"));
+      const pending = yield* reserve("viewer");
+      expect(room.host.releaseSeat(1)).toBe(true);
+      pump();
+      expect(spectator.session.status).toBe("spectating");
+      expect((yield* join(pending)).session.status).toBe("lost");
+      expect(changes).toEqual([]);
+      expect((yield* join(yield* reserve("a"))).session.player).toBe(1);
+    }),
+  ));
+
+test("ready can carry the first delivery acknowledgment when an idle reply was dropped", () =>
+  run(
+    Effect.gen(function* () {
+      const { join, reserve, pump, start } = yield* fixture({
+        ownerId: "o",
+        start: "ready",
+        minimumPlayers: 1,
+      });
+      const { session, client } = yield* join(yield* reserve("a"));
+      const send = client.send;
+      client.send = () => "accepted";
+      yield* TestClock.adjust("4 seconds");
+      pump();
+      client.send = send;
+      session.ready();
+      pump();
+      yield* TestClock.adjust("2 seconds");
+      pump();
+      expect(session.status).toBe("playing");
+      yield* start;
+    }),
+  ));
+
+test("waiting state packets accept only the empty acknowledgment tail", () =>
+  run(
+    Effect.gen(function* () {
+      const { room, join, reserve, pump } = yield* fixture({
+        ownerId: "o",
+        start: "ready",
+        minimumPlayers: 1,
+      });
+      const nonempty = yield* join(yield* reserve("a"), (bytes) => {
+        if (bytes[0] === 3) bytes[bytes.length - 1] = 1;
+        return bytes;
+      });
+      const trailing = yield* join(yield* reserve("b"), (bytes) =>
+        bytes[0] === 3 ? new Uint8Array([...bytes, 0]) : bytes,
+      );
+      yield* TestClock.adjust("1 second");
+      pump();
+      expect(nonempty.session.status).toBe("lost");
+      expect(trailing.session.status).toBe("lost");
+      expect(room.app.stepIndex).toBe(0);
     }),
   ));

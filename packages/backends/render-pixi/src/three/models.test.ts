@@ -17,14 +17,20 @@ import { buildApp, createApp } from "@takten/core";
 import { entitySlot } from "@takten/ecs";
 import { runTest } from "@takten/core/testing";
 import {
+  Cutaway3D,
+  Decal3D,
   VisibilityRange3D,
   graphics3D,
   defaultResidency,
+  Light3D,
   Model3D,
   ModelAnimation3D,
   Primitive3D,
+  registerModelPoseSource3D,
   sampleModelPose3D,
   Surface3D,
+  SpatialMaterials,
+  Terrain3D,
   SurfaceOverride3D,
   SurfaceField,
   type ModelSample3D,
@@ -35,16 +41,20 @@ import { compileParticleProgram, Particles, particlesPlugin } from "@takten/part
 import { PlatformError } from "@takten/platform";
 import {
   DEFAULT_LAYERS,
+  type GpuBackend,
   headlessRender,
   PhysicalResourceLedger,
   registerRenderComponents,
   Render,
+  surfaceHandle,
+  targetTexture,
   type View3D,
   view3D,
 } from "@takten/render";
 import { spritePlugin } from "@takten/sprite";
 import {
   addTransform3D,
+  GlobalTransform3D,
   reparent3D,
   refreshTransform3D,
   Transform3D,
@@ -52,11 +62,14 @@ import {
 } from "@takten/transform";
 import { Cause, Deferred, Effect, Exit, Fiber, Scope } from "effect";
 import {
+  type BufferAttribute,
   ClampToEdgeWrapping,
+  Frustum,
   InstancedMesh,
   Mesh,
   LinearFilter,
   LinearMipmapLinearFilter,
+  Matrix4,
   MeshStandardMaterial,
   NearestFilter,
   NoColorSpace,
@@ -65,9 +78,12 @@ import {
   SRGBColorSpace,
   type Scene,
   Vector3,
+  WebGLCoordinateSystem,
 } from "three";
 
-import { modelDescriptor, modelInstance, registerModels } from "./models";
+import { modelDescriptor, modelInstance, registerModels, type ModelInstance } from "./models";
+import { createSurfaceGL } from "./deviceGL";
+import { SpatialFrame } from "./frame";
 import { SpatialPicker } from "./pick";
 import type { SpatialDevice } from "./device";
 import { SpatialScene } from "./scene";
@@ -79,6 +95,10 @@ import {
 } from "../renderTestHarness";
 
 const path = "actor.glb";
+const projection = {
+  coordinateSystem: WebGLCoordinateSystem,
+  capabilities: { reversedDepthBuffer: false },
+} as const;
 
 function fixture() {
   const data: number[] = [];
@@ -262,6 +282,7 @@ const drain = Effect.promise(() => new Promise<void>((resolve) => setImmediate(r
 const surfaceScene = Effect.fnUntraced(function* (
   files: Parameters<typeof registerModels>[1],
   policy = defaultResidency,
+  backend: GpuBackend = "webgl2",
 ) {
   const app = yield* buildApp(
     createApp({ maxEntities: 40, presentationEntities: 16, stepRate: 4, rollback: true })
@@ -274,30 +295,81 @@ const surfaceScene = Effect.fnUntraced(function* (
       .use(headlessRender()),
   );
   const assets = yield* createAssets;
-  const loader = registerModels(assets, files, app, policy);
+  const loader = registerModels(assets, files, app, policy, backend);
+  const materials = new SpatialMaterials(app);
   const scene = new SpatialScene(
     app,
     assets,
     {
-      renderer: { shadowMap: { enabled: false } },
+      backend,
+      renderer: {
+        shadowMap: { enabled: false },
+        ...projection,
+      },
+      createProgram: createSurfaceGL,
+      beginView() {},
+      remainingFragmentSlots: (textures: number) => 16 - textures,
       sample: () => {
         throw new Error("unexpected texture");
       },
     },
     () => undefined,
-    () => true,
-    undefined,
+    (entity, of) => app.get(Render).isEntityVisible!(entity, of),
+    materials,
     undefined,
     policy,
   );
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
       scene.dispose();
+      materials.dispose();
       loader.release();
     }),
   );
-  return { app, world: app.world, scene, assets, source: assets.asset("model3d", path) };
+  return { app, world: app.world, scene, materials, assets, source: assets.asset("model3d", path) };
 });
+
+test.each(["primitive", "model"])(
+  "a simulation %s draws Surface3D.shader with terrain registered only for presentation",
+  (kind) =>
+    runTest(
+      Effect.gen(function* () {
+        const { app, world, assets, scene, materials, source } = yield* surfaceScene(
+          fixture().files,
+        );
+        expect(app.components.has(Terrain3D.name)).toBe(false);
+        yield* assets.whenLoaded([source]);
+        const shader = {
+          name: "solid",
+          sourceFile: "solid.shader.wgsl",
+          sourceHash: "solid",
+          lighting: "unlit",
+          reads: [],
+          uniforms: {},
+          spatial: {
+            stage: "opaque",
+            map: false,
+            normal: false,
+            color: false,
+            depth: false,
+            uv: false,
+          },
+          fragment: "precision highp float;",
+        } as const;
+        const entity = world.spawn();
+        addTransform3D(world, entity);
+        if (kind === "model") world.add(entity, Model3D, { source });
+        else world.add(entity, Primitive3D, { kind: "box" });
+        world.add(entity, Surface3D, {
+          shader: surfaceHandle(shader),
+          slot: kind === "model" ? "Shell" : "",
+        });
+        materials.bind({ world: "game", entity }, shader).commit();
+        scene.beginFrame(1, [crowdView]);
+        expect(scene.prepareView(crowdView).programs.map((p) => p.shader)).toEqual([shader]);
+      }),
+    ),
+);
 
 test("weighted rigid triangles launch a particle along the posed face normal", () =>
   runTest(
@@ -738,7 +810,10 @@ test("two cameras see independent poses and overrides for scenes sharing mesh an
       app.step();
       app.frame(0);
       const device = {
-        renderer: { shadowMap: { enabled: false } },
+        backend: "webgl2" as const,
+        renderer: { shadowMap: { enabled: false }, ...projection },
+        beginView() {},
+        remainingFragmentSlots: (textures: number) => 16 - textures,
         sample: () => {
           throw new Error("unexpected 2D texture");
         },
@@ -1090,12 +1165,15 @@ test.each([false, true])(
         // Observe actual skinned ID geometry at the device boundary, before rasterization.
         const samples: number[][] = [];
         const device = {
+          backend: "webgl2",
           available: true,
+          beginView() {},
           enter() {},
           leave() {},
           retainCoverage() {},
           renderer: {
             shadowMap: { enabled: false },
+            ...projection,
             setRenderTarget() {},
             setClearColor() {},
             clear() {},
@@ -1306,6 +1384,246 @@ test("a transparent single-mesh model reports one hierarchy fallback per view", 
     }),
   ));
 
+test("ranged model batches follow each part across camera, cutaway and shadow changes", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor } = fixture();
+      Object.assign(descriptor.gltf, {
+        nodes: [
+          { name: "body", mesh: 0 },
+          { name: "other", mesh: 0, translation: [8, 0, 0] },
+        ],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+        animations: [],
+        skins: [],
+      });
+      descriptor.clips = [];
+      const { app, scene, assets, source } = yield* surfaceScene(files);
+      yield* assets.whenLoaded([source]);
+      const world = app.presentation;
+      const sun = world.spawn();
+      addTransform3D(world, sun);
+      world.add(sun, Light3D, { kind: "directional", castShadow: true, lowShadow: true });
+      const spawn = (x: number) => {
+        const id = world.spawn();
+        addTransform3D(world, id, { x });
+        world.add(id, Model3D, { source, castShadow: true });
+        world.add(id, VisibilityRange3D, { shadowFar: 10 });
+        return id;
+      };
+      const first = spawn(-1);
+      const second = spawn(0);
+      const camera = app.world.spawn();
+      const picture = (x: number, shadows: boolean) =>
+        scene.prepareView({
+          ...crowdView,
+          camera,
+          pose: { ...crowdView.pose, m03: x },
+          range: {
+            horizonStart: 5,
+            horizonEnd: 10,
+            shadowDistance: 8,
+            shadowFadeStart: 5,
+            shadowStrength: Number(shadows),
+          },
+        }).scene;
+      const render = (x: number, shadows = false) =>
+        picture(x, shadows).children.filter(
+          (node): node is InstancedMesh => node.visible && node instanceof InstancedMesh,
+        );
+      const positions = (x: number, shadows = false) => {
+        const batches = render(x, shadows);
+        expect(batches).toHaveLength(1);
+        const batch = batches[0]!;
+        expect(batch.castShadow).toBe(shadows);
+        expect(batch.layers.mask).toBe(1);
+        return batch.userData.entities.map((id: number, i: number) => [
+          id,
+          batch.instanceMatrix.array[16 * i + 12],
+        ]);
+      };
+      scene.beginFrame(1);
+      expect(positions(0)).toEqual([
+        [first, -1],
+        [second, 0],
+      ]);
+      expect(positions(8)).toEqual([
+        [first, 7],
+        [second, 8],
+      ]);
+      const matrices = render(8)[0]!.instanceMatrix;
+      matrices.clearUpdateRanges();
+      expect(render(8)[0]!.instanceMatrix.updateRanges).toEqual([]);
+      expect(render(0)[0]!.instanceMatrix.updateRanges).toEqual([{ start: 0, count: 32 }]);
+      expect(render(4)).toHaveLength(0);
+      expect(positions(0, true)).toEqual([
+        [first, -1],
+        [first, 7],
+        [second, 0],
+        [second, 8],
+      ]);
+      world.add(first, Cutaway3D, { group: 1 });
+      scene.beginFrame(1);
+      expect(positions(0)).toEqual([
+        [first, -1],
+        [second, 0],
+      ]);
+      expect(render(0, true).map((batch) => batch.userData.entities)).toEqual([
+        [first, first],
+        [second, second],
+      ]);
+      const projector = world.spawn();
+      addTransform3D(world, projector);
+      world.add(projector, Decal3D, { texture: targetTexture(assets, "stamp"), receiverMask: 1 });
+      scene.beginFrame(1);
+      expect(render(0)).toHaveLength(0);
+      world.remove(projector, Decal3D);
+      scene.beginFrame(1);
+      expect(render(0)).toHaveLength(1);
+
+      const ref = { world: "game" as const, entity: camera, seat: 0 };
+      const focus = {
+        groups: 1,
+        at: { x: 0, y: 0, z: 0 },
+        radiusPixels: 12,
+        fadeSeconds: 0,
+      };
+      scene.cutaways.set(ref, focus);
+      const singles: Mesh[] = [];
+      picture(0, false).traverseVisible((node) => {
+        if (node instanceof Mesh && node.layers.isEnabled(0)) singles.push(node);
+      });
+      expect(singles).toHaveLength(4);
+      expect(singles.every((mesh) => !(mesh instanceof InstancedMesh) && !mesh.castShadow)).toBe(
+        true,
+      );
+      world.add(second, Cutaway3D, { group: 1 });
+      expect(render(0)).toHaveLength(1);
+      world.col(Cutaway3D, "feather")[entitySlot(second)] = 0.5;
+      expect(render(0)).toHaveLength(0);
+      world.setField(first, Cutaway3D, "feather", 0.5);
+      expect(render(0)).toHaveLength(1);
+      for (const change of [
+        { mode: "clip" },
+        { minCoverage: 0.25 },
+        { shadow: "match" },
+        { fallback: "dither" },
+      ] as const) {
+        world.set(second, Cutaway3D, change);
+        expect(render(0)).toHaveLength(0);
+        world.set(first, Cutaway3D, change);
+        expect(render(0)).toHaveLength(1);
+      }
+      world.remove(second, Cutaway3D);
+      expect(render(0)).toHaveLength(0);
+      world.setField(first, Cutaway3D, "group", 3);
+      scene.cutaways.set(ref, focus, { ...focus, groups: 2 });
+      expect(render(4)).toHaveLength(0);
+      expect(() => render(0)).toThrow(/group 3 matches multiple cutaway masks/);
+      world.remove(first, Cutaway3D);
+      expect(render(0)).toHaveLength(1);
+      world.setField(first, Transform3D, "scaleX", -1);
+      refreshTransform3D(world, first);
+      scene.beginFrame(1);
+      expect(render(0)).toHaveLength(0);
+      expect(scene.batchStats().map((row) => row.fallback)).toEqual([
+        "reflected or singular transform",
+        "reflected or singular transform",
+      ]);
+      world.setField(first, Transform3D, "scaleX", 1);
+      world.setField(first, Transform3D, "x", -0.25);
+      refreshTransform3D(world, first);
+      scene.beginFrame(1);
+      expect(positions(0)).toEqual([
+        [first, -0.25],
+        [second, 0],
+      ]);
+    }),
+  ));
+
+test("independent animated child matrices batch unless their inherited transform shears", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor } = fixture();
+      Object.assign(descriptor.gltf, {
+        scenes: [{ name: "Main", nodes: [0] }],
+        nodes: [
+          { name: "body", mesh: 0, children: [1] },
+          {
+            name: "joint",
+            mesh: 0,
+            rotation: [0, 0, Math.sin(Math.PI / 8), Math.cos(Math.PI / 8)],
+          },
+        ],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+        skins: [],
+      });
+      descriptor.gltf.animations[0]!.channels.pop();
+      const {
+        app,
+        scene,
+        assets,
+        source: base,
+      } = yield* surfaceScene({
+        ...files,
+        fetchText: (file: string) =>
+          Effect.succeed(JSON.stringify(descriptor).replaceAll(path, file)),
+      });
+      const source = assets.asset("model3d", "detail.glb");
+      yield* assets.whenLoaded([source, base]);
+      const world = app.presentation;
+      const actor = (x: number, scaleX: number, seconds: number) => {
+        const id = world.spawn();
+        addTransform3D(world, id, { x, scaleX });
+        world.add(id, Model3D, { source, receiveShadow: true });
+        world.add(id, ModelAnimation3D, { clip: "Move", playing: false, seconds });
+        world.add(id, VisibilityRange3D, { far: 8, base, deviation: 0.01, tolerance: 1 });
+        return id;
+      };
+      const first = actor(-1.25, 2, 0.125);
+      const second = actor(0.5, 1, 0.25);
+      const draw = () => {
+        scene.beginFrame(1, [crowdView]);
+        return scene.prepareView(crowdView);
+      };
+      const { scene: picture, camera } = draw();
+      const batch = picture.children.find((node) => node instanceof InstancedMesh)!;
+      const matrices = (mesh: InstancedMesh) =>
+        Array.from({ length: mesh.count }, (_, i) => {
+          const matrix = new Matrix4();
+          mesh.getMatrixAt(i, matrix);
+          return matrix.elements[12];
+        });
+      expect(scene.selection.levels.map((item) => item.displayed)).toEqual([base, base]);
+      expect(batch.receiveShadow).toBe(true);
+      expect(batch.userData.entities).toEqual([first, second, second]);
+      expect(matrices(batch)).toEqual([-1.25, 0.5, 1.5]);
+      const separate = picture.children.find((node) => node.userData.entity === first)!;
+      const joint = separate.getObjectByName("joint") as Mesh;
+      expect(separate.visible && joint.layers.test(camera.layers)).toBe(true);
+      expect(joint.matrixWorld.elements[12]).toBeCloseTo(-0.25);
+      expect(scene.batchStats().find((item) => item.fallback)).toMatchObject({
+        key: String(first),
+        fallback: "shear",
+      });
+      scene.prepareView(crowdView, 7, 512, 256);
+      expect(scene.selection.levels.map((item) => item.displayed)).toEqual([source, source]);
+      const exact = picture.children.find(
+        (node): node is InstancedMesh => node.visible && node instanceof InstancedMesh,
+      )!;
+      expect(matrices(exact)).toEqual([-1.25, 0.5, 1.5]);
+      world.setField(second, ModelAnimation3D, "seconds", 0.125);
+      draw();
+      expect(matrices(batch)).toEqual([-1.25, 0.5, 1]);
+      let released = 0;
+      batch.instanceMatrix.addEventListener("dispose", () => released++);
+      world.destroyImmediate(second);
+      draw();
+      expect(released).toBe(1);
+      expect(joint.parent!.layers.test(camera.layers)).toBe(true);
+    }),
+  ));
+
 test("32 actors retain private skeletons over 100 visibility changes and honor both camera masks", () =>
   runTest(
     Effect.gen(function* () {
@@ -1331,12 +1649,19 @@ test("32 actors retain private skeletons over 100 visibility changes and honor b
       scene.beginFrame(1, views);
       const original = meshes(primary).map((mesh) => mesh.skeleton);
       expect(original).toHaveLength(31);
+      const { geometryBytes, textureBytes } = scene.measure();
       for (let i = 0; i < 100; i++) {
         for (const id of ids.slice(0, 31)) world.setField(id, Model3D, "visible", false);
         scene.beginFrame(1, views);
         expect(meshes(primary)).toHaveLength(0);
         expect(meshes(secondary)[0]!.skeleton.bones[0]!.position.x).toBeCloseTo(3);
-        expect(scene.measure().dormantActors).toBe(31);
+        expect(scene.measure()).toMatchObject({
+          dormantActors: 31,
+          skeletons: 1,
+          skinnedVertices: 3,
+          geometryBytes,
+          textureBytes,
+        });
         for (const id of ids) world.setField(id, Model3D, "visible", true);
         scene.beginFrame(1, views);
         expect(meshes(primary).every((mesh, index) => mesh.skeleton === original[index])).toBe(
@@ -1344,7 +1669,13 @@ test("32 actors retain private skeletons over 100 visibility changes and honor b
         );
       }
       scene.beginFrame(1, []);
-      expect(scene.measure().dormantActors).toBe(32);
+      expect(scene.measure()).toMatchObject({
+        dormantActors: 32,
+        skeletons: 0,
+        skinnedVertices: 0,
+        geometryBytes,
+        textureBytes,
+      });
       for (const id of ids) world.destroyImmediate(id);
       scene.beginFrame(1, views);
       expect(scene.measure().skeletons).toBe(0);
@@ -1422,6 +1753,179 @@ test("two model sources share one admission budget and a destroyed pending actor
     }),
   ));
 
+test("view preparation resumes shared transfers and publishes only the surviving actors", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor } = fixture();
+      const { world, scene, assets, source } = yield* surfaceScene(
+        {
+          ...files,
+          fetchText: (file: string) =>
+            Effect.succeed(JSON.stringify(descriptor).replaceAll(path, file)),
+        },
+        { ...defaultResidency, uploadBytesPerFrame: 160 },
+      );
+      const handles = [
+        source,
+        ...["a", "b", "c", "d"].map((name) => assets.asset("model3d", name + ".glb")),
+      ];
+      yield* assets.whenLoaded(handles);
+      const ids = [...handles, handles[3]!].map((handle) => {
+        const id = world.spawn();
+        addTransform3D(world, id);
+        world.add(id, Model3D, { source: handle });
+        return id;
+      });
+      const visible = () =>
+        scene
+          .prepareView(crowdView)
+          .scene.children.filter((root) => root.visible)
+          .map((root) => root.userData.entity);
+      scene.beginFrame(1, [crowdView], "startup");
+      expect(scene.pending).toBe(true);
+      yield* Effect.promise(() => scene.stagePending(() => false));
+      scene.beginFrame(1, [crowdView], "startup");
+      expect(scene.pending).toBe(true);
+      expect(visible()).toEqual(ids.slice(0, 2));
+      yield* Effect.promise(() => {
+        const pending = scene.stagePending(() => true);
+        world.destroyImmediate(ids[2]!);
+        return pending;
+      });
+      scene.beginFrame(1, [crowdView], "startup");
+      expect(scene.pending).toBe(false);
+      expect(visible()).toEqual(ids.filter((id) => id !== ids[2]));
+    }),
+  ));
+
+test.each(["startup", "current"] as const)(
+  "a live frame during %s preparation reuses device transfers and owns the displayed scene",
+  (phase) =>
+    withHeadlessDomAdapter(() =>
+      runTest(
+        Effect.gen(function* () {
+          const app = yield* buildApp(
+            createApp({ maxEntities: 16, presentationEntities: 8 })
+              .use(transformPlugin)
+              .use(assetsPlugin)
+              .use(spritePlugin)
+              .use(cameraPlugin)
+              .use(graphics3D())
+              .use(headlessRender()),
+          );
+          const { world } = app;
+          const assets = yield* createAssets;
+          const { files, descriptor } = fixture();
+          const { platform } = createMockWebGPUPlatform();
+          Object.assign(platform, files, {
+            fetchText: (file: string) =>
+              Effect.succeed(JSON.stringify(descriptor).replaceAll(path, file)),
+          });
+          const frame = new SpatialFrame(
+            app,
+            assets,
+            platform,
+            () => undefined,
+            () => true,
+            {
+              residency: { uploadBytesPerFrame: 160 },
+            },
+          );
+          yield* Effect.addFinalizer(() => Effect.sync(() => frame.dispose()));
+          let uploads = 0,
+            compiles = 0,
+            draws = 0;
+          const loss = new Set<() => void>();
+          const device = {
+            backend: "webgl2",
+            available: true,
+            onContextLoss(listener: () => void) {
+              loss.add(listener);
+              return () => loss.delete(listener);
+            },
+            beginFrame() {},
+            beginView() {},
+            enter() {},
+            leave() {},
+            bindSky() {},
+            release() {},
+            dispose() {},
+            uploadModelTexture() {
+              uploads++;
+            },
+            async compile() {
+              compiles++;
+            },
+            draw() {
+              draws++;
+            },
+            renderer: {
+              ...projection,
+              shadowMap: { enabled: false },
+              setRenderTarget() {},
+              setClearColor() {},
+              clear() {},
+              render() {},
+            },
+          } as unknown as SpatialDevice;
+          frame.connect(createMockOpenWebGPU().renderer, device);
+          const camera = world.spawn();
+          addTransform3D(world, camera, { z: 5 });
+          world.add(camera, Camera3D);
+          const show = () => {
+            frame.begin(1, 0, "high", [crowdView], []);
+            frame.complete();
+            frame.discard();
+          };
+          const add = (source: number) => {
+            const id = world.spawn();
+            addTransform3D(world, id);
+            world.add(id, Model3D, { source });
+          };
+          const handles = ["a", "b", "c", "d"].map((name) =>
+            assets.asset("model3d", name + ".glb"),
+          );
+          yield* assets.whenLoaded(handles);
+          add(handles[0]!);
+          world.flush();
+          if (phase === "current") show();
+          const first = uploads;
+          for (const source of handles.slice(1)) add(source);
+          world.flush();
+          yield* Effect.promise(() => {
+            const pending = frame.prepare(
+              { width: 128, height: 64, pixelRatio: 1 },
+              "high",
+              new AbortController().signal,
+              () => {},
+              undefined,
+              phase,
+            );
+            show();
+            return pending;
+          });
+          if (phase === "startup") {
+            expect(compiles).toBe(0);
+            expect(draws).toBe(0);
+            return;
+          }
+          expect(first).toBeGreaterThan(0);
+          expect(compiles).toBe(1);
+          expect(draws).toBe(1);
+          expect(uploads).toBe(first * handles.length);
+          show();
+          expect(frame.pending).toBe(false);
+          expect(frame.canCapture).toBe(true);
+          expect(uploads).toBe(first * handles.length);
+          for (const notify of loss) notify();
+          show();
+          expect(uploads).toBeGreaterThan(first * handles.length);
+          expect(frame.pending).toBe(true);
+        }),
+      ),
+    ),
+);
+
 test("a deferred model refines only the requesting view, retaining the resident batch", () =>
   runTest(
     Effect.gen(function* () {
@@ -1460,6 +1964,7 @@ test("a deferred model refines only the requesting view, retaining the resident 
       });
       const sampled: number[][] = [];
       const device = {
+        backend: "webgl2",
         available: true,
         enter() {},
         leave() {},
@@ -1552,6 +2057,474 @@ test("a deferred model refines only the requesting view, retaining the resident 
     }),
   ));
 
+test("a large scene and its preparation share model loads at the configured concurrency", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor, closed } = fixture();
+      const bytes = descriptor.gltf.buffers[0]!.byteLength + descriptor.imageBytes;
+      const maxLoads = 3;
+      const app = yield* buildApp(createApp().use(assetsPlugin));
+      const assets = app.get(Assets) as AssetRegistry;
+      const reads: string[] = [];
+      let decoded = 0;
+      let peak = 0;
+      registerModels(
+        assets,
+        {
+          ...files,
+          fetchText: (file) => {
+            reads.push(file);
+            peak = Math.max(peak, reads.length - decoded);
+            return Effect.succeed(JSON.stringify(descriptor).replaceAll(path, file));
+          },
+          loadImage: () =>
+            Effect.gen(function* () {
+              yield* Effect.yieldNow;
+              decoded++;
+              return yield* files.loadImage();
+            }),
+        },
+        app,
+        { ...defaultResidency, maxLoads, maxStagingBytes: maxLoads * bytes },
+      );
+      const roots = Array.from({ length: 256 }, (_, i) => ({
+        asset: "model3d",
+        path: `prop-${i}.glb`,
+      }));
+      const handles = roots.map((root) => assets.byPath(root.asset, root.path));
+      const scope = yield* Scope.make();
+      const prepared = yield* assets
+        .prefetch({ id: "scene", revision: "1", roots })
+        .pipe(Scope.provide(scope), Effect.forkChild);
+      yield* assets.whenLoaded(handles);
+      expect((yield* Fiber.join(prepared)).inspect()).toEqual({ kind: "ready", evidence: handles });
+      expect(peak).toBe(maxLoads);
+      expect(reads.toSorted()).toEqual(roots.map((root) => root.path).sort());
+      expect(assets.retainedBytes()).toBe(roots.length * bytes);
+      yield* Scope.close(scope, Exit.void);
+      assets.advance(0);
+      assets.advance(0);
+      expect(assets.retainedBytes()).toBe(0);
+      expect(closed()).toBe(roots.length);
+    }),
+  ));
+
+test("leaving a scene and superseding a reload cancel only their own queued model reads", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor, closed } = fixture();
+      const app = yield* buildApp(createApp().use(assetsPlugin));
+      const assets = app.get(Assets) as AssetRegistry;
+      const reads: string[] = [];
+      const gate = yield* Deferred.make<void>();
+      registerModels(
+        assets,
+        {
+          ...files,
+          prepareAsset(file) {
+            reads.push(file);
+            return file === "busy.glb" ? Deferred.await(gate) : Effect.void;
+          },
+          fetchText: (file) => Effect.succeed(JSON.stringify(descriptor).replaceAll(path, file)),
+        },
+        app,
+        { ...defaultResidency, maxLoads: 1 },
+      );
+      const actor = assets.byPath("model3d", path);
+      yield* assets.whenLoaded([actor]);
+      const original = modelInstance(assets, actor, "")!;
+      const busy = assets.byPath("model3d", "busy.glb");
+      yield* drain;
+      const departing = assets.declare("model3d", "old.glb");
+      const shared = assets.declare("model3d", "shared.glb");
+      const arriving = assets.declare("model3d", "next.glb");
+      const leave = assets.retain([departing, shared], true);
+      assets.reload("model3d", path);
+      yield* drain;
+      const leaveNext = assets.retain([shared, arriving], true);
+      leave();
+      assets.reload("model3d", path);
+      yield* drain;
+      expect(assets.status(departing).state).toBe("released");
+      expect(assets.status(shared).state).toBe("pending");
+      expect(reads).toEqual([path, "busy.glb"]);
+      yield* Deferred.succeed(gate, undefined);
+      yield* assets.whenLoaded([busy, shared, arriving]);
+      yield* drain;
+      expect(reads.toSorted()).toEqual([path, path, "busy.glb", "next.glb", "shared.glb"]);
+      expect(original.current()).toBe(true);
+      assets.advance(0);
+      expect(original.current()).toBe(false);
+      original.dispose();
+      leaveNext();
+      assets.release([actor, busy]);
+      assets.advance(0);
+      assets.advance(0);
+      expect(closed()).toBe(5);
+      expect(assets.retainedBytes()).toBe(0);
+    }),
+  ));
+
+test("model admission counts each bound image allocation with its own mip chain", () =>
+  runTest(
+    Effect.gen(function* () {
+      yield* captureErrors();
+      const { descriptor, files } = fixture();
+      const { gltf } = descriptor;
+      gltf.samplers.push({ wrapS: 33071, minFilter: 9984 });
+      gltf.textures.push({ source: 0, sampler: 1 }, { source: 0 }, { source: 1 }, { source: 2 });
+      Object.assign(gltf.materials[0]!, {
+        emissiveTexture: { index: 2, texCoord: 1 },
+        occlusionTexture: { index: 3 },
+        normalTexture: { index: 4 },
+      });
+      for (const uri of ["2.png", "3.png"]) {
+        gltf.images.push({ uri });
+        descriptor.resources.push({ uri, path: path + ".parts/abcd/" + uri });
+      }
+      // The 5x3 source has two shared color samplers, a linear base and a linear
+      // mip chain. The 2x1 normal has its own chain. The 1x1 image is unbound.
+      descriptor.imageBytes = 60 + 8 + 4;
+      const buffer = gltf.buffers[0]!.byteLength;
+      // Position (also used by the morph), weights and unsigned byte joint indices.
+      const geometry = 36 + 48 + 12;
+      const device = geometry + 2 * (60 + 8 + 4) + 60 + (8 + 4);
+      const sizes = new Map([
+        ["1.png", { width: 5, height: 3 }],
+        ["2.png", { width: 2, height: 1 }],
+        ["3.png", { width: 1, height: 1 }],
+      ]);
+      let closed = 0;
+      const { assets, source } = yield* surfaceScene(
+        {
+          ...files,
+          fetchText: (file) => Effect.succeed(JSON.stringify(descriptor).replaceAll(path, file)),
+          loadImage: (file) => {
+            const size = sizes.get(file.split("/").at(-1)!)!;
+            const source = { ...size, close: () => closed++ } as ImageBitmap;
+            return Effect.succeed({ ...size, source });
+          },
+        },
+        { ...defaultResidency, maxDeviceBytes: 2 * device - 1 },
+      );
+      yield* assets.whenLoaded([source]);
+      expect(assets.retainedBytes()).toBe(buffer + descriptor.imageBytes);
+      const instance = modelInstance(assets, source, "")!;
+      const release = instance.retain();
+      instance.dispose();
+      const other = assets.asset("model3d", "other.glb");
+      const miss = yield* Effect.flip(assets.whenLoaded([other]));
+      expect(miss.message).toContain("other.glb");
+      expect(miss.message).toContain(
+        `estimated device requires ${device} bytes, available ${device - 1}`,
+      );
+      expect(closed).toBe(3);
+      expect(assets.retainedBytes()).toBe(buffer + descriptor.imageBytes);
+      release();
+      assets.release([source]);
+      assets.advance(0);
+      assets.advance(0);
+      expect(closed).toBe(6);
+      yield* assets.whenLoaded([other]);
+      expect(assets.retainedBytes()).toBe(buffer + descriptor.imageBytes);
+      assets.release([other]);
+      assets.advance(0);
+      assets.advance(0);
+      expect(closed).toBe(9);
+      expect(assets.retainedBytes()).toBe(0);
+    }),
+  ));
+
+test("WebGPU admission includes widened joint indices before uploading the model", () =>
+  runTest(
+    Effect.gen(function* () {
+      yield* captureErrors();
+      const { descriptor, files } = fixture();
+      // Three widens each joint index to four bytes. The two 1x1 maps use distinct color spaces.
+      const device = 36 + 48 + 48 + 4 + 4;
+      const { assets, source } = yield* surfaceScene(
+        {
+          ...files,
+          fetchText: (file) => Effect.succeed(JSON.stringify(descriptor).replaceAll(path, file)),
+        },
+        { ...defaultResidency, maxDeviceBytes: device },
+        "webgpu",
+      );
+      yield* assets.whenLoaded([source]);
+      const other = assets.asset("model3d", "other.glb");
+      const miss = yield* Effect.flip(assets.whenLoaded([other]));
+      expect(miss.message).toContain(`estimated device requires ${device} bytes, available 0`);
+    }),
+  ));
+
+const indexedFrame = Effect.fnUntraced(function* (maxDeviceBytes: number) {
+  const { files, descriptor, closed } = fixture();
+  const { gltf } = descriptor;
+  // A second primitive shares the first one's attributes but adds three 16-bit indices.
+  const original = yield* files.fetchBytes();
+  const bytes = new Uint8Array([...original, 0, 0, 1, 0, 2, 0, 0, 0]);
+  gltf.buffers[0]!.byteLength = bytes.length;
+  const bufferView =
+    gltf.bufferViews.push({ buffer: 0, byteOffset: original.length, byteLength: 6 }) - 1;
+  const indices =
+    gltf.accessors.push({ bufferView, componentType: 5123, type: "SCALAR", count: 3 }) - 1;
+  const { primitives } = gltf.meshes[0]!;
+  primitives.push(Object.assign({}, primitives[0]!, { indices }));
+
+  const app = yield* buildApp(createApp().use(assetsPlugin));
+  const assets = app.get(Assets) as AssetRegistry;
+  const { platform } = createMockWebGPUPlatform();
+  Object.assign(platform, files, {
+    fetchText: (file: string) => Effect.succeed(JSON.stringify(descriptor).replaceAll(path, file)),
+    fetchBytes: () => Effect.succeed(bytes),
+  });
+  const source = assets.asset("model3d", path);
+  const options = {
+    backend: "webgpu",
+    residency: { maxDeviceBytes },
+  } as const;
+  const frame = new SpatialFrame(
+    app,
+    assets,
+    platform,
+    () => undefined,
+    () => true,
+    options,
+  );
+  yield* Effect.addFinalizer(() => Effect.sync(() => frame.dispose()));
+  const connect = (backend: GpuBackend) => {
+    const spatial = {
+      backend,
+      renderer: {
+        ...projection,
+        shadowMap: { enabled: false },
+      },
+      dispose() {},
+      restore() {},
+    } as unknown as SpatialDevice;
+    frame.connect(createMockOpenWebGPU().renderer, spatial);
+    return async (model: ModelInstance, uploadBytesPerFrame: number) => {
+      const ledger = new PhysicalResourceLedger(1);
+      const scene = new SpatialScene(
+        app,
+        assets,
+        spatial,
+        () => undefined,
+        () => true,
+        undefined,
+        ledger,
+        {
+          ...defaultResidency,
+          uploadBytesPerFrame,
+        },
+      );
+      try {
+        await scene.stageRequired(model, () => {});
+        const { buffers, textures } = ledger.snapshot();
+        return { buffers: buffers.estimatedBytes, textures: textures.estimatedBytes };
+      } finally {
+        scene.dispose();
+      }
+    };
+  };
+  const pauseDecode = () => {
+    const started = Deferred.makeUnsafe<void>();
+    const finish = Deferred.makeUnsafe<void>();
+    Object.assign(platform, {
+      loadImage: () =>
+        Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(finish)),
+          Effect.andThen(files.loadImage()),
+        ),
+    });
+    return { started: Deferred.await(started), finish: Deferred.succeed(finish, undefined) };
+  };
+  return { frame, assets, source, connect, closed, pauseDecode };
+});
+
+test("initial WebGL2 fallback admits a queued model at its exact buffer and texture limit", () =>
+  withHeadlessDomAdapter(() =>
+    runTest(
+      Effect.gen(function* () {
+        // Positions, weights, byte joints, 16-bit indices and two 1x1 texture owners.
+        const { assets, source, connect, frame } = yield* indexedFrame(36 + 48 + 12 + 6 + 8);
+        const loading = yield* Effect.forkChild(assets.whenLoaded([source]));
+        yield* drain;
+        const stage = connect("webgl2");
+        yield* Fiber.join(loading);
+        frame.restore();
+        const model = modelInstance(assets, source, "")!;
+        expect(yield* Effect.promise(() => stage(model, 102))).toEqual({
+          buffers: 102,
+          textures: 8,
+        });
+        model.dispose();
+      }),
+    ),
+  ));
+
+test("WebGPU fallback reprices uploaded and untouched shared attributes, including an editor reload", () =>
+  withHeadlessDomAdapter(() =>
+    runTest(
+      Effect.gen(function* () {
+        yield* captureErrors();
+        const { assets, source, connect, frame, closed } = yield* indexedFrame(110 * 3);
+        const stageGPU = connect("webgpu");
+        const idle = assets.asset("model3d", "idle.glb");
+        yield* assets.whenLoaded([source, idle]);
+        const held = modelInstance(assets, source, "")!;
+        const pending = modelInstance(assets, idle, "")!;
+        // WebGPU aligns the six index bytes to eight and expands all twelve joints.
+        expect(yield* Effect.promise(() => stageGPU(held, 140))).toEqual({
+          buffers: 140,
+          textures: 8,
+        });
+        const mesh = held.root.getObjectByProperty("isSkinnedMesh", true) as SkinnedMesh;
+        const joints = mesh.geometry.getAttribute("skinIndex") as BufferAttribute;
+        const original = joints.array;
+        joints.array = new Uint32Array(original);
+        frame.disconnect();
+        const restoreGPU = connect("webgpu");
+        expect(yield* Effect.promise(() => restoreGPU(held, 140))).toEqual({
+          buffers: 140,
+          textures: 8,
+        });
+        frame.disconnect();
+        const incoming = assets.asset("model3d", "incoming.glb");
+        yield* drain;
+        expect(assets.status(incoming).state).toBe("pending");
+        const stageGL = connect("webgl2");
+        // Three binds Uint32Array with vertexAttribIPointer, but skinIndex is a vec4.
+        expect(mesh.geometry.getAttribute("skinIndex").array).toBe(original);
+        yield* assets.whenLoaded([incoming]);
+        expect(yield* Effect.promise(() => stageGL(pending, 102))).toEqual({
+          buffers: 102,
+          textures: 8,
+        });
+        expect(yield* Effect.promise(() => stageGL(held, 102))).toEqual({
+          buffers: 102,
+          textures: 8,
+        });
+        yield* Effect.promise(() =>
+          expect(stageGL(held, 101)).rejects.toThrow("transfer requires 102 bytes, available 101"),
+        );
+
+        const other = assets.asset("model3d", "other.glb");
+        const miss = yield* Effect.flip(assets.whenLoaded([other]));
+        expect(miss.message).toContain("estimated device requires 110 bytes, available 0");
+        pending.dispose();
+        assets.release([idle]);
+        assets.advance(0);
+        assets.advance(0);
+        expect(assets.reload("model3d", path)).toBe(true);
+        yield* drain;
+        assets.advance(0);
+        expect(held.current()).toBe(false);
+        expect(closed()).toBe(2);
+        held.dispose();
+        expect(closed()).toBe(3);
+        yield* assets.whenLoaded([other]);
+      }),
+    ),
+  ));
+
+test("an editor reload decoded across a loss fits the WebGL2 limit with a held revision", () =>
+  withHeadlessDomAdapter(() =>
+    runTest(
+      Effect.gen(function* () {
+        const { assets, source, frame, connect, closed, pauseDecode } = yield* indexedFrame(
+          110 * 2,
+        );
+        connect("webgpu");
+        yield* assets.whenLoaded([source]);
+        const held = modelInstance(assets, source, "")!;
+        const decode = pauseDecode();
+        expect(assets.reload("model3d", path)).toBe(true);
+        yield* decode.started;
+        frame.disconnect();
+        yield* decode.finish;
+        yield* drain;
+        assets.advance(0);
+        expect(held.current()).toBe(true);
+        expect(closed()).toBe(0);
+        connect("webgl2");
+        yield* drain;
+        assets.advance(0);
+        expect(held.current()).toBe(false);
+        expect(closed()).toBe(0);
+        held.dispose();
+        expect(closed()).toBe(1);
+        frame.dispose();
+        expect(closed()).toBe(2);
+      }),
+    ),
+  ));
+
+test.each(["failure", "disposal"])("a decoded candidate is released on recovery %s", (outcome) =>
+  withHeadlessDomAdapter(() =>
+    runTest(
+      Effect.gen(function* () {
+        yield* captureErrors();
+        const { assets, source, frame, connect, closed, pauseDecode } = yield* indexedFrame(148);
+        connect("webgpu");
+        yield* assets.whenLoaded([source]);
+        const decode = pauseDecode();
+        const incoming = assets.asset("model3d", "waiting.glb");
+        const waiting = yield* Effect.forkChild(Effect.flip(assets.whenLoaded([incoming])));
+        yield* decode.started;
+        frame.disconnect();
+        yield* decode.finish;
+        yield* drain;
+        expect(closed()).toBe(0);
+        if (outcome === "failure") {
+          frame.failRecovery(new Error("no graphics device"));
+          const failure = yield* Fiber.join(waiting);
+          expect(failure.message).toContain("waiting.glb");
+          expect(failure.message).toContain("no graphics device");
+          expect(closed()).toBe(1);
+          frame.dispose();
+        } else {
+          frame.dispose();
+          expect((yield* Fiber.join(waiting))._tag).toBe("NoLoaderError");
+          yield* drain;
+        }
+        expect(closed()).toBe(2);
+        expect(assets.retainedBytes()).toBe(0);
+      }),
+    ),
+  ),
+);
+
+test("a failed model decode releases its image and its entire loading reservation", () =>
+  runTest(
+    Effect.gen(function* () {
+      yield* captureErrors();
+      const { descriptor, files, closed } = fixture();
+      const bytes = descriptor.gltf.buffers[0]!.byteLength + descriptor.imageBytes;
+      let width = 2;
+      const { assets, source } = yield* surfaceScene(
+        {
+          ...files,
+          loadImage: () => files.loadImage().pipe(Effect.map((image) => ({ ...image, width }))),
+        },
+        { ...defaultResidency, maxSourceBytes: bytes + 4, maxStagingBytes: bytes + 4 },
+      );
+      const mismatch = yield* Effect.flip(assets.whenLoaded([source]));
+      expect(mismatch.message).toContain("decoded image");
+      expect(closed()).toBe(1);
+      expect(assets.retainedBytes()).toBe(0);
+      // A matching aggregate cannot make a 1x1 source occupy the reported 2x1 texture.
+      descriptor.imageBytes = 8;
+      const invalid = yield* Effect.flip(assets.whenLoaded([source]));
+      expect(invalid.message).toContain("images[0]");
+      expect(closed()).toBe(2);
+      descriptor.imageBytes = 4;
+      width = 1;
+      yield* assets.whenLoaded([source]);
+      expect(assets.retainedBytes()).toBe(bytes);
+    }),
+  ));
+
 test("a one-byte source miss fails before transfer and releasing a held clone restores capacity", () =>
   runTest(
     Effect.gen(function* () {
@@ -1618,7 +2591,9 @@ test("unseen variant preparation survives one reader leaving and rejects work fr
         let fail = false;
         let loads = 0;
         const spatial = {
+          backend: "webgpu",
           available: true,
+          setQuality() {},
           onContextLoss(release: () => void) {
             listeners.add(release);
             return () => listeners.delete(release);
@@ -1632,12 +2607,13 @@ test("unseen variant preparation survives one reader leaving and rejects work fr
             expect(mesh.castShadow).toBe(true);
             draws.push("color");
           },
+          compile() {
+            compiling.resolve();
+            return pending.promise;
+          },
           renderer: {
             shadowMap: { enabled: false },
-            compileAsync() {
-              compiling.resolve();
-              return pending.promise;
-            },
+            ...projection,
             setRenderTarget() {},
             setClearColor() {},
             clear() {},
@@ -1770,7 +2746,341 @@ test("a model decode in progress keeps the surviving prefetch reader and release
     }),
   ));
 
-test("a deforming member does not inherit a rigid chunk rejection", () =>
+test("unchanged ranged models skip hierarchy updates and resume after motion or animation", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { app, scene, assets, source } = yield* surfaceScene(fixture().files);
+      yield* assets.whenLoaded([source]);
+      const world = app.presentation;
+      const id = world.spawn();
+      addTransform3D(world, id, { x: -6.5 });
+      world.add(id, Model3D, { source });
+      world.add(id, VisibilityRange3D, { far: 10 });
+      const draw = () => {
+        scene.beginFrame(1, [crowdView]);
+        return scene.prepareView(crowdView).scene;
+      };
+      const body = draw().getObjectByName("body") as SkinnedMesh;
+      const update = body.updateMatrixWorld;
+      let updates = 0;
+      body.updateMatrixWorld = function (force) {
+        updates++;
+        update.call(this, force);
+      };
+      draw();
+      expect(updates).toBe(0);
+      expect(scene.selection.rejectedChunks).toBe(1);
+      world.setField(id, VisibilityRange3D, "deviation", 6);
+      draw();
+      expect(scene.selection.rejectedChunks).toBe(0);
+      world.setField(id, VisibilityRange3D, "deviation", 0);
+      draw();
+      expect(scene.selection.rejectedChunks).toBe(1);
+      world.add(id, ModelAnimation3D, { clip: "Move", playing: false, seconds: 0.75 });
+      draw();
+      expect(scene.selection.rejectedChunks).toBe(0);
+      world.remove(id, ModelAnimation3D);
+      draw();
+      expect(scene.selection.rejectedChunks).toBe(1);
+      world.setField(id, Transform3D, "x", 0);
+      refreshTransform3D(world, id);
+      draw();
+      expect(scene.selection.rejectedChunks).toBe(0);
+      expect(body.matrixWorld.elements[12]).toBeCloseTo(0);
+
+      const parent = world.spawn();
+      addTransform3D(world, parent, { scaleX: 2 });
+      addTransform3D(world, id, { qz: 0.6, qw: 0.8 });
+      reparent3D(world, id, parent, false);
+      const picture = draw();
+      const root = picture.children.find((node) => node.userData.entity === id)!;
+      expect(root.visible && !body.frustumCulled).toBe(true);
+      scene.prepareView({ ...crowdView, pose: { ...crowdView.pose, m03: 100 } });
+      expect(scene.selection.rejectedChunks).toBe(1);
+      expect(root.visible).toBe(false);
+      scene.prepareView(crowdView);
+      expect(root.visible).toBe(true);
+
+      addTransform3D(world, parent, { scaleX: 1 });
+      draw();
+      expect(body.frustumCulled).toBe(true);
+    }),
+  ));
+
+test("ranged models follow edits, restore and slot reuse across camera and frame boundaries", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { app, scene, assets, source } = yield* surfaceScene(fixture().files);
+      yield* assets.whenLoaded([source]);
+      const w = app.presentation;
+      const front = w.spawn();
+      const side = w.spawn();
+      for (const id of [front, side]) {
+        addTransform3D(w, id, { x: id === front ? 0 : 20 });
+        w.add(id, Model3D, { source, layer: id === front ? 0 : 1 });
+        w.add(id, VisibilityRange3D, { chunk: front, far: 5 });
+      }
+      const primary = { ...crowdView, camera: w.spawn(), cameraWorld: w, layerMask: 1 };
+      const secondary = {
+        ...primary,
+        camera: w.spawn(),
+        layerMask: 2,
+        pose: { ...crowdView.pose, m03: 20 },
+      };
+      const saved = w.snapshot();
+      const views = [primary, secondary];
+      const visible = (view: View3D) =>
+        scene
+          .prepareView(view)
+          .scene.children.filter((root) => root.visible && root.userData.world === w)
+          .map((root) => root.userData.entity);
+      scene.beginFrame(1, views, "startup");
+      expect(visible(secondary)).toEqual([side]);
+      expect(visible(primary)).toEqual([front]);
+      scene.beginFrame(1, views);
+      expect(visible(secondary)).toEqual([side]);
+
+      w.setField(front, Model3D, "layer", 1);
+      scene.beginFrame(1, views);
+      expect(visible(primary)).toEqual([]);
+      expect(visible({ ...secondary, pose: primary.pose })).toEqual([front]);
+      w.setField(front, Model3D, "layer", 0);
+      scene.beginFrame(1, [secondary]);
+      expect(visible(secondary)).toEqual([side]);
+      scene.beginFrame(1, views);
+      expect(visible(primary)).toEqual([front]);
+
+      const render = app.get(Render);
+      render.setEntityVisibilityFilter!((entity) => entity !== front, "presentation");
+      scene.beginFrame(1, views);
+      expect(visible(primary)).toEqual([]);
+      render.setEntityVisibilityFilter!(undefined, "presentation");
+      scene.beginFrame(1, views);
+      expect(visible(primary)).toEqual([front]);
+
+      w.columns(VisibilityRange3D).far[w.indexOf(front, VisibilityRange3D)] = 3;
+      w.setField(side, VisibilityRange3D, "chunk", side);
+      scene.beginFrame(1, views);
+      expect(visible(primary)).toEqual([]);
+      expect(scene.selection.rejectedChunks).toBe(2);
+      w.remove(front, VisibilityRange3D);
+      scene.beginFrame(1, views);
+      expect(visible(primary)).toEqual([front]);
+      w.add(front, VisibilityRange3D, { chunk: front });
+      w.setField(front, Model3D, "visible", false);
+      scene.beginFrame(1, views);
+      expect(visible(primary)).toEqual([]);
+      expect(scene.selection.testedChunks).toBe(1);
+
+      w.restore(saved);
+      scene.beginFrame(1, views);
+      expect(visible(primary)).toEqual([front]);
+      expect(scene.selection.testedChunks).toBe(1);
+
+      // Every placement column can match the previous occupant of the slot.
+      w.destroyImmediate(side);
+      const other = w.spawn();
+      expect(entitySlot(other)).toBe(entitySlot(side));
+      addTransform3D(w, other, { x: 20 });
+      w.add(other, Model3D, { source, layer: 1 });
+      w.add(other, VisibilityRange3D, { chunk: front, far: 5 });
+      scene.beginFrame(1, views);
+      expect(visible(secondary)).toEqual([other]);
+      scene.beginFrame(1, views);
+      expect(visible(secondary)).toEqual([other]);
+
+      w.destroyImmediate(front);
+      const replacement = w.spawn();
+      expect(entitySlot(replacement)).toBe(entitySlot(front));
+      addTransform3D(w, replacement);
+      w.add(replacement, Model3D, { source });
+      w.add(replacement, VisibilityRange3D);
+      scene.beginFrame(1, views);
+      expect(visible(primary)).toEqual([replacement]);
+      expect(scene.selection.testedChunks).toBe(2);
+    }),
+  ));
+
+test("edits to shared models survive a failed pass and an offscreen replacement", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor, closed } = fixture();
+      const { app, scene, assets, source } = yield* surfaceScene(files);
+      yield* assets.whenLoaded([source]);
+      const world = app.presentation;
+      const first = world.spawn();
+      const second = world.spawn();
+      for (const entity of [first, second]) {
+        addTransform3D(world, entity, { x: entity === first ? 0 : 20 });
+        world.add(entity, Model3D, { source, scene: "Main", edgeShadow: entity === second });
+        world.add(entity, VisibilityRange3D, { chunk: first });
+      }
+      const draw = () => {
+        scene.beginFrame(1, [crowdView]);
+        const { scene: picture, edgeShadows } = scene.prepareView(crowdView);
+        const bodies = picture.children
+          .filter((root) => root.visible && root.userData.world === world)
+          .map((root) => root.getObjectByName("body") as SkinnedMesh);
+        return { bodies, edgeShadows };
+      };
+      const initial = draw();
+      expect(initial.bodies).toHaveLength(1);
+      expect(initial.edgeShadows?.size).toBe(0);
+      expect(draw().edgeShadows?.size).toBe(0);
+
+      // Grow the set of placements while an existing model moves into view.
+      const distant = world.spawn();
+      addTransform3D(world, distant, { x: 40 });
+      world.add(distant, Model3D, { source });
+      world.add(distant, VisibilityRange3D, { chunk: first });
+      const slot = entitySlot(second);
+      world.setField(first, Model3D, "scene", "Gone");
+      world.columns(GlobalTransform3D).m03[slot] = 0.25;
+      expect(draw).toThrow('unknown scene "Gone"');
+      world.setField(first, Model3D, "scene", "Main");
+      const moved = draw();
+      expect(moved.bodies).toHaveLength(2);
+      const edited = moved.bodies[1]!;
+      expect(edited.matrixWorld.elements[12]).toBe(0.25);
+      expect(moved.edgeShadows?.has(edited)).toBe(true);
+
+      const offset = 0.25 + 2 ** -37;
+      world.columns(GlobalTransform3D).m03[slot] = offset;
+      expect(draw().bodies[1]!.matrixWorld.elements[12]).toBe(offset);
+      world.columns(Model3D).receiveShadow[slot] = 1;
+      expect(draw().bodies[1]!.receiveShadow).toBe(true);
+
+      world.setField(first, VisibilityRange3D, "chunk", world.spawn());
+      world.setField(second, Model3D, "scene", "Gone");
+      expect(draw).toThrow('unknown scene "Gone"');
+      world.setField(second, Model3D, "scene", "Main");
+      expect(draw().bodies).toHaveLength(2);
+      expect(scene.selection.testedChunks).toBe(2);
+
+      world.columns(VisibilityRange3D).far[slot] = 1;
+      expect(draw().bodies).toHaveLength(1);
+      descriptor.gltf.meshes[0]!.weights = [0.5];
+      assets.reload("model3d", path);
+      yield* drain;
+      assets.advance(0);
+      expect(draw().bodies[0]?.morphTargetInfluences).toEqual([0.5]);
+      expect(closed()).toBe(1);
+      world.columns(VisibilityRange3D).far[slot] = 0;
+      expect(draw().bodies.map((body) => body.morphTargetInfluences)).toEqual([[0.5], [0.5]]);
+    }),
+  ));
+
+test("ranged models follow material overrides, asset swaps and component removal", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor, closed } = fixture();
+      const { app, scene, assets, source } = yield* surfaceScene(files);
+      yield* assets.whenLoaded([source]);
+      const w = app.presentation;
+      const id = w.spawn();
+      addTransform3D(w, id);
+      w.add(id, Model3D, { source });
+      w.add(id, VisibilityRange3D);
+      const body = () => {
+        scene.beginFrame(1, [crowdView]);
+        const picture = scene.prepareView(crowdView).scene;
+        return picture.getObjectByName("body") as SkinnedMesh | undefined;
+      };
+      const sun = w.spawn();
+      addTransform3D(w, sun);
+      w.add(sun, Light3D, { kind: "directional", castShadow: true, lowShadow: true });
+      const original = body()!;
+      expect(body()).toBe(original);
+      expect(original.castShadow).toBe(false);
+      w.setField(id, Model3D, "castShadow", true);
+      expect(body()?.castShadow).toBe(true);
+      w.setField(id, VisibilityRange3D, "shadowFar", 1);
+      expect(body()?.castShadow).toBe(false);
+      w.setField(id, VisibilityRange3D, "shadowFar", 0);
+      expect(body()?.castShadow).toBe(true);
+      expect(original.receiveShadow).toBe(false);
+      w.setField(id, Model3D, "receiveShadow", true);
+      expect(body()?.receiveShadow).toBe(true);
+      w.setField(id, Model3D, "edgeShadow", true);
+      scene.beginFrame(1, [crowdView]);
+      expect(scene.prepareView(crowdView).edgeShadows?.has(original)).toBe(true);
+      w.setField(id, Model3D, "edgeShadow", false);
+      scene.beginFrame(1, [crowdView]);
+      expect(scene.prepareView(crowdView).edgeShadows).toBeUndefined();
+      const imported = original.material;
+      w.add(id, SurfaceOverride3D, {
+        slot: "Shell",
+        fields: SurfaceField.Tint,
+        tint: 0xff0000,
+      });
+      expect((body()!.material as MeshStandardMaterial).color.getHex()).toBe(0xff0000);
+      w.setField(id, SurfaceOverride3D, "slot", "Missing");
+      expect(body).toThrow(/SurfaceOverride3D.slot missing: Missing/);
+      w.remove(id, SurfaceOverride3D);
+      expect(body()?.material).toBe(imported);
+      w.add(id, Surface3D, { slot: "Shell", kind: "basic", color: 0x11ccff });
+      expect((body()!.material as MeshStandardMaterial).color.getHex()).toBe(0x11ccff);
+      w.remove(id, Surface3D);
+      expect(body()?.material).toBe(imported);
+      descriptor.gltf.meshes[0]!.weights = [0.5];
+      assets.reload("model3d", path);
+      yield* drain;
+      expect(body()).toBe(original);
+      assets.advance(0);
+      const next = body();
+      expect(next).not.toBe(original);
+      expect(next?.morphTargetInfluences).toEqual([0.5]);
+      expect(closed()).toBe(1);
+      w.remove(id, Model3D);
+      expect(body()).toBeUndefined();
+      expect(scene.selection.testedChunks).toBe(0);
+      w.add(id, Model3D, { source });
+      expect(body()?.receiveShadow).toBe(false);
+      expect(scene.selection.testedChunks).toBe(1);
+    }),
+  ));
+
+test.each([true, false])(
+  "an attachment source can move or detach an otherwise unchanged ranged model (indexed=%s)",
+  (indexed) =>
+    runTest(
+      Effect.gen(function* () {
+        const { app, scene, assets, source } = yield* surfaceScene(fixture().files);
+        yield* assets.whenLoaded([source]);
+        const w = app.presentation;
+        const id = w.spawn();
+        addTransform3D(w, id, { x: 20 });
+        w.add(id, Model3D, { source });
+        w.add(id, VisibilityRange3D);
+        const draw = () => {
+          scene.beginFrame(1, [crowdView]);
+          return scene
+            .prepareView(crowdView)
+            .scene.children.some((root) => root.visible && root.userData.entity === id);
+        };
+        expect(draw()).toBe(false);
+        let attached: ReturnType<typeof affine3D.identity> | null | undefined;
+        registerModelPoseSource3D(w, {
+          targets: indexed ? () => new Set(attached === undefined ? [] : [id]) : undefined,
+          sample: () => undefined,
+          socket: () => undefined,
+          attachment: () => attached,
+        });
+        expect(draw()).toBe(false);
+        attached = affine3D.identity();
+        expect(draw()).toBe(true);
+        attached = null;
+        expect(draw()).toBe(false);
+        expect(scene.selection.testedChunks).toBe(0);
+        attached = affine3D.identity();
+        expect(draw()).toBe(true);
+        attached = undefined;
+        expect(draw()).toBe(false);
+      }),
+    ),
+);
+
+test("a moving joint and morph can reach into an otherwise offscreen chunk", () =>
   runTest(
     Effect.gen(function* () {
       const { app, scene, assets, source } = yield* surfaceScene(fixture().files);
@@ -1780,17 +3090,74 @@ test("a deforming member does not inherit a rigid chunk rejection", () =>
       const actor = w.spawn();
       const box = w.spawn();
       for (const id of [actor, box]) {
-        addTransform3D(w, id, { x: 100 });
+        addTransform3D(w, id, { x: -6.5 });
         w.add(id, VisibilityRange3D, { chunk, far: 10 });
       }
       w.add(actor, Model3D, { source });
+      w.add(actor, ModelAnimation3D, { clip: "Move", playing: false, seconds: 0.75 });
       w.add(box, Primitive3D);
       scene.beginFrame(1, [crowdView]);
-      const { scene: picture } = scene.prepareView(crowdView);
+      const { scene: picture, camera } = scene.prepareView(crowdView);
       const visible = picture.children.filter((node) => node.visible && node.userData.world === w);
       expect(visible.map((node) => node.userData.entity)).toEqual([actor]);
       expect(scene.selection.rejectedChunks).toBe(0);
-      expect((visible[0]!.getObjectByName("body") as SkinnedMesh).frustumCulled).toBe(false);
+      const body = visible[0]!.getObjectByName("body") as SkinnedMesh;
+      const frustum = new Frustum().setFromProjectionMatrix(
+        new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse),
+      );
+      const hand = body.getVertexPosition(1, new Vector3()).applyMatrix4(body.matrixWorld);
+      expect(hand.x).toBeCloseTo(-1.75);
+      expect(body.frustumCulled && frustum.intersectsObject(body)).toBe(true);
+      w.setField(actor, ModelAnimation3D, "seconds", 0);
+      scene.beginFrame(1, [crowdView]);
+      scene.prepareView(crowdView);
+      expect(frustum.intersectsObject(body)).toBe(false);
+      expect(scene.selection.rejectedChunks).toBe(1);
+      expect(picture.children.some((node) => node.visible && node.userData.world === w)).toBe(
+        false,
+      );
+    }),
+  ));
+
+test("nonuniform joint parents and signed morph weights stay inside each clone's local bounds", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor } = fixture();
+      const { gltf } = descriptor;
+      gltf.meshes[0]!.weights = [-2.5];
+      gltf.scenes[0]!.nodes = [0, 2];
+      Object.assign(gltf.nodes[0]!, { translation: [3, 0, 0], scale: [0.5, 1, 1] });
+      Object.assign(gltf.nodes[1]!, {
+        rotation: [0, 0, Math.sin(Math.PI / 8), Math.cos(Math.PI / 8)],
+      });
+      gltf.nodes.push({ name: "torso" });
+      Object.assign(gltf.nodes[2]!, { children: [1], scale: [4, 0.5, 1] });
+      descriptor.nodeNames.push("Torso");
+      const { world, scene, assets, source } = yield* surfaceScene(files);
+      yield* assets.whenLoaded([source]);
+      for (const x of [-4, 8, 0]) {
+        const id = world.spawn();
+        addTransform3D(world, id, { x, scaleX: x === 0 ? 0 : 3, scaleY: 0.75 });
+        world.add(id, Model3D, { source });
+        if (x > 0) world.add(id, ModelAnimation3D, { clip: "Move", playing: false, seconds: 0.75 });
+      }
+      scene.beginFrame(1, [crowdView]);
+      const meshes = scene
+        .prepareView(crowdView)
+        .scene.children.map((root) => root.getObjectByName("body") as SkinnedMesh);
+      expect(meshes).toHaveLength(3);
+      expect(meshes[0]!.geometry).toBe(meshes[1]!.geometry);
+      // At zero scale Three's inverse bind matrix collapses every vertex to the origin.
+      expect(meshes[2]!.boundingBox!.containsPoint(new Vector3())).toBe(true);
+      expect(meshes[2]!.boundingSphere!.radius).toBe(0);
+      for (const mesh of meshes.slice(0, 2)) {
+        expect(mesh.frustumCulled).toBe(true);
+        for (let i = 0; i < 3; i++) {
+          const point = mesh.getVertexPosition(i, new Vector3());
+          expect(mesh.boundingSphere!.containsPoint(point)).toBe(true);
+          expect(mesh.boundingBox!.containsPoint(point)).toBe(true);
+        }
+      }
     }),
   ));
 

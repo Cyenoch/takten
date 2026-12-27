@@ -1,5 +1,5 @@
 import { join, posix } from "node:path";
-import { splitReference } from "@takten/assets";
+import { materialTextureKind, splitReference } from "@takten/assets";
 import {
   assertValidOpaqueBounds,
   atomicWrite,
@@ -31,6 +31,7 @@ import { BuildServiceKey } from "../build";
 import { resolveAssetsForTarget } from "../overrides";
 
 const IMAGE = /\.(?:png|jpe?g|webp|avif)$/i;
+const atlasImage = (asset: Asset) => IMAGE.test(asset.path) && !materialTextureKind(asset.path);
 const OPAQUE_BOUNDS_CACHE_VERSION = "v1";
 const OPAQUE_BOUNDS_CONCURRENCY = 8;
 
@@ -200,7 +201,7 @@ async function assign(
     group: g,
     assets: [] as Asset[],
   }));
-  for (const asset of assets.filter((a) => IMAGE.test(a.path))) {
+  for (const asset of assets.filter(atlasImage)) {
     const home = assigned.find(
       ({ group: g }) => matchesAny(g.include, asset.path) && !matchesAny(g.exclude, asset.path),
     );
@@ -591,7 +592,7 @@ async function collectTrimConstraints(
     }
   }
 
-  const imagePaths = new Set(assets.filter((a) => IMAGE.test(a.path)).map((a) => a.path));
+  const imagePaths = new Set(assets.filter(atlasImage).map((a) => a.path));
   for (const path of imagePaths) {
     const dot = path.lastIndexOf(".");
     if (dot <= 0) continue;

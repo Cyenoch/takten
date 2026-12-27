@@ -14,6 +14,7 @@ import {
   postChain,
   Quality,
   Render,
+  spatialAnisotropy,
   Vignette,
 } from "./index";
 
@@ -59,13 +60,31 @@ describe("post chain", () => {
 });
 
 test("phones start on the low tier, and a chosen tier stays until it is set back to auto", () => {
-  expect(pickQuality({ mobile: true, halfFloatTargets: true })).toBe("low");
-  expect(pickQuality({ mobile: false, halfFloatTargets: false })).toBe("medium");
-  expect(pickQuality({ mobile: false, halfFloatTargets: true })).toBe("high");
+  expect(
+    pickQuality({ mobile: true, reversedDepth: true, halfFloatTargets: true, maxAnisotropy: 16 }),
+  ).toBe("low");
+  expect(
+    pickQuality({ mobile: false, reversedDepth: false, halfFloatTargets: false, maxAnisotropy: 1 }),
+  ).toBe("medium");
+  expect(
+    pickQuality({ mobile: false, reversedDepth: false, halfFloatTargets: true, maxAnisotropy: 1 }),
+  ).toBe("high");
   const render = setup().app.get(Render);
   const automatic = render.quality;
   render.setQuality("high");
   expect(render.quality).toBe("high");
   render.setQuality("auto");
   expect(render.quality).toBe(automatic);
+});
+
+test("spatial anisotropy is bounded independently by quality, device and material", () => {
+  const caps = { mobile: false, reversedDepth: true, halfFloatTargets: true, maxAnisotropy: 16 };
+  for (const tier of ["low", "medium", "high"] as const) {
+    const limit = { low: 1, medium: 4, high: 8 }[tier];
+    expect(spatialAnisotropy(tier, caps)).toBe(limit);
+    expect(spatialAnisotropy(tier, caps, 16)).toBe(limit);
+    expect(spatialAnisotropy(tier, caps, 1)).toBe(1);
+    expect(spatialAnisotropy(tier, { ...caps, maxAnisotropy: 2 })).toBe(Math.min(2, limit));
+    expect(spatialAnisotropy(tier, caps, 2)).toBe(Math.min(2, limit));
+  }
 });

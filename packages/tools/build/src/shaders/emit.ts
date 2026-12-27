@@ -7,7 +7,7 @@ import {
   glslVarDecl,
   isFloatLikeScalar,
   isHalfType,
-  toHighpType,
+  materializeType,
   TYPE_F32,
   TYPE_I32,
   wgslTypeDecl,
@@ -26,6 +26,7 @@ interface EmitFunctions {
   readonly spatial: boolean;
   readonly definitions: ReadonlyMap<string, FnDecl>;
   readonly inputs: readonly string[];
+  readonly selectOverloads?: Map<string, number>;
 }
 
 function sampleCall(fns: EmitFunctions, name: string, uv: string) {
@@ -41,6 +42,11 @@ class LineBuilder {
   push(text: string, sourceLine: number): void {
     this.lines.push(text);
     this.lineSourceNumbers.push(sourceLine);
+  }
+
+  append(other: LineBuilder): void {
+    for (const [index, line] of other.lines.entries())
+      this.push(line, other.lineSourceNumbers[index]!);
   }
 
   finish(
@@ -132,6 +138,15 @@ function isComparisonOrLogicalOp(op: string): boolean {
   );
 }
 
+const vectorComparisons: Readonly<Record<string, string>> = {
+  "==": "equal",
+  "!=": "notEqual",
+  "<": "lessThan",
+  "<=": "lessThanEqual",
+  ">": "greaterThan",
+  ">=": "greaterThanEqual",
+};
+
 function isAbstractOrFloatLike(t: ShaderType | undefined): boolean {
   if (!t) return true;
   if (t.kind === "scalar") return t.scalar === "abstract-int" || isFloatLikeScalar(t.scalar);
@@ -188,6 +203,8 @@ function emitExpr(
             ? emitContextOfType(expr.inferredType)
             : expectContext;
       const inner = emitExpr(expr.arg, target, fns, ctx);
+      if (target === "glsl" && expr.op === "!" && expr.inferredType?.kind === "vec")
+        return `not(${inner})`;
       return `${expr.op}${wrapIfNeeded(expr.arg, inner)}`;
     }
     case "binary": {
@@ -201,6 +218,8 @@ function emitExpr(
       const rCtx = mergeEmitContext(combined, emitContextOfType(expr.left.inferredType));
       const l = emitExpr(expr.left, target, fns, lCtx);
       const r = emitExpr(expr.right, target, fns, rCtx);
+      if (target === "glsl" && expr.inferredType?.kind === "vec" && vectorComparisons[expr.op])
+        return `${vectorComparisons[expr.op]}(${l}, ${r})`;
       if (expr.op === "%" && target === "glsl" && combined === "float") {
         return `mod(${l}, ${r})`;
       }
@@ -345,6 +364,15 @@ function polymorphicContext(
   return isConcreteType(expr.inferredType) ? emitContextOfType(expr.inferredType) : parentContext;
 }
 
+function selectValues(type: string, mask: ShaderType, left: string, right: string, test: string) {
+  if (mask.kind !== "vec") return `(${test} ? ${right} : ${left})`;
+  const lanes = Array.from(
+    { length: mask.size },
+    (_, i) => `(${test})[${i}] ? (${right})[${i}] : (${left})[${i}]`,
+  );
+  return `${type}(${lanes.join(", ")})`;
+}
+
 function emitCall(
   expr: Extract<ExprNode, { readonly kind: "call" }>,
   target: "glsl" | "wgsl",
@@ -410,6 +438,59 @@ function emitCall(
     return sampleCall(fns, expr.callee, emitExpr(args[0]!, target, fns, "float"));
   }
 
+  if (fns.spatial && expr.callee === "detail") {
+    const uv = emitExpr(args[0]!, target, fns, "float");
+    return target === "glsl"
+      ? `texture2D(tkDetail, ${uv})`
+      : `textureSample(tkDetail, tkDetailSampler, ${uv})`;
+  }
+
+  if (fns.spatial && expr.callee === "mapSize") {
+    const level = `clamp(${emitExpr(args[0]!, target, fns)}, 0, 30)`;
+    return target === "glsl"
+      ? `vec2(max(ivec2(1), textureSize(tkMap, 0) >> ${level}))`
+      : `vec2f(max(vec2u(1u), textureDimensions(tkMap, 0) >> vec2u(u32(${level}))))`;
+  }
+
+  if (fns.spatial && expr.callee === "uvFootprint") {
+    return `tkFootprint(${args.map((a) => emitExpr(a, target, fns, "float")).join(", ")})`;
+  }
+
+  if (fns.spatial && expr.callee === "layerGrad") {
+    const layer = emitExpr(args[0]!, target, fns);
+    const [uv, dx, dy] = args.slice(1).map((arg) => emitExpr(arg, target, fns, "float"));
+    return target === "glsl"
+      ? `textureGrad(tkLayers, vec3(${uv}, float(${layer})), ${dx}, ${dy})`
+      : `textureSampleGrad(tkLayers, tkLayersSampler, ${uv}, ${layer}, ${dx}, ${dy})`;
+  }
+
+  const direct = expr.callee === "mapGrad" || expr.callee === "detailGrad";
+  if (
+    fns.spatial &&
+    (direct || expr.callee === "textureSampleGrad" || expr.callee === "textureSampleLevel")
+  ) {
+    const level = expr.callee === "textureSampleLevel";
+    const color = !direct && args[0]!.kind === "ident" && args[0]!.name === "uTexture";
+    const input = color ? "tkColor" : expr.callee === "detailGrad" ? "tkDetail" : "tkMap";
+    const values = args.slice(direct ? 0 : 2).map((arg) => {
+      const value = emitExpr(arg, target, fns, "float");
+      return color && target === "glsl" ? wrapIfNeeded(arg, value) : value;
+    });
+    if (target === "wgsl") {
+      const sample = level ? "textureSampleLevel" : "textureSampleGrad";
+      return `${sample}(${input}, ${input}Sampler, ${values.join(", ")})`;
+    }
+    // Only the opaque scene attachment has bottom-left texture coordinates in GL.
+    if (color) {
+      values[0] = `(vec2(0.0, 1.0) + vec2(1.0, -1.0) * ${values[0]})`;
+      if (!level) {
+        values[1] = `(vec2(1.0, -1.0) * ${values[1]})`;
+        values[2] = `(vec2(1.0, -1.0) * ${values[2]})`;
+      }
+    }
+    return `${level ? "textureLod" : "textureGrad"}(${input}, ${values.join(", ")})`;
+  }
+
   if (expr.callee === "textureSample") {
     const tex = args[0]!;
     const samp = args[1]!;
@@ -440,13 +521,24 @@ function emitCall(
     const fVal = emitExpr(args[0]!, target, fns, branchCtx);
     const tVal = emitExpr(args[1]!, target, fns, branchCtx);
     const cond = emitExpr(args[2]!, target, fns, "none");
-    if (target === "wgsl") {
-      return `select(${fVal}, ${tVal}, ${cond})`;
+    const call = `select(${fVal}, ${tVal}, ${cond})`;
+    if (target === "wgsl") return call;
+    const result = expr.inferredType!;
+    const mask = args[2]!.inferredType!;
+    if (branchCtx === "float") {
+      const test =
+        result.kind === "vec" && mask.kind === "scalar" ? `bvec${result.size}(${cond})` : cond;
+      return `mix(${fVal}, ${tVal}, ${test})`;
     }
-    if (args[2]!.inferredType?.kind === "vec") {
-      return `mix(${fVal}, ${tVal}, ${cond})`;
-    }
-    return `(${cond} ? ${tVal} : ${fVal})`;
+    // ES 3.00 has no integer or boolean mix. Function arguments evaluate once,
+    // left to right, before selection. Module constants must stay constant expressions.
+    const type =
+      branchCtx === "uint" && result.kind === "scalar" ? "uint" : glslTypeConstructor(result);
+    if (!fns.selectOverloads) return selectValues(type, mask, fVal, tVal, cond);
+    const signature = `${type} select(${type} a, ${type} b, ${glslTypeConstructor(mask)} c)`;
+    const value = selectValues(type, mask, "a", "b", "c");
+    fns.selectOverloads.set(`${signature} { return ${value}; }`, expr.line);
+    return call;
   }
 
   if (expr.callee === "saturate") {
@@ -560,12 +652,7 @@ function emitStmt(
       break;
     case "var": {
       const effectiveType = stmt.declaredType ?? stmt.init?.inferredType ?? TYPE_F32;
-      const resolvedType =
-        effectiveType.kind === "scalar" && effectiveType.scalar === "abstract-int"
-          ? TYPE_I32
-          : effectiveType.kind === "scalar" && effectiveType.scalar === "abstract-float"
-            ? TYPE_F32
-            : effectiveType;
+      const resolvedType = materializeType(effectiveType);
       const ctx = emitContextOfType(resolvedType);
       const initCode = stmt.init ? ` = ${emitExpr(stmt.init, target, fns, ctx)}` : "";
       if (target === "glsl") {
@@ -680,6 +767,38 @@ function glslReturnType(t: ShaderType): string {
   return t.kind === "array" ? `${glslTypeDecl(t.element)}[${t.length}]` : glslTypeDecl(t);
 }
 
+/** Normalize before forming the Gram matrix, then recover the minor axis from the determinant. */
+function emitFootprint(out: LineBuilder, target: "glsl" | "wgsl", line: number) {
+  const glsl = target === "glsl";
+  const scalar = glsl ? "highp float" : "let";
+  const vector = glsl ? "highp vec2" : "let";
+  const result = glsl ? "vec3" : "vec3f";
+  out.push(
+    glsl
+      ? "highp vec3 tkFootprint(highp vec2 dx, highp vec2 dy, highp vec2 dims, highp float aniso) {"
+      : "fn tkFootprint(dx: vec2f, dy: vec2f, dims: vec2f, aniso: f32) -> vec3f {",
+    line,
+  );
+  out.push(`  ${vector} jx = dx * dims;`, line);
+  out.push(`  ${vector} jy = dy * dims;`, line);
+  out.push(`  ${vector} extent = max(abs(jx), abs(jy));`, line);
+  out.push(`  ${scalar} scale = max(extent.x, extent.y);`, line);
+  out.push(`  if (scale <= 1e-8) { return ${result}(0.0); }`, line);
+  out.push(`  ${vector} x = jx / scale;`, line);
+  out.push(`  ${vector} y = jy / scale;`, line);
+  out.push(`  ${scalar} e = dot(x, x);`, line);
+  out.push(`  ${scalar} g = dot(y, y);`, line);
+  out.push(`  ${scalar} f = dot(x, y);`, line);
+  out.push(
+    `  ${scalar} major = sqrt(0.5 * (e + g + sqrt((e - g) * (e - g) + 4.0 * f * f)));`,
+    line,
+  );
+  out.push(`  ${scalar} pMax = major * scale;`, line);
+  out.push(`  ${scalar} pMin = abs(x.x * y.y - x.y * y.x) / major * scale;`, line);
+  out.push(`  return ${result}(pMax, pMin, max(pMin, pMax / max(1.0, aniso)));`, line);
+  out.push("}", line);
+}
+
 export function emitTargetCode(
   target: "glsl" | "wgsl",
   sourceFile: string,
@@ -706,10 +825,15 @@ export function emitTargetCode(
       uTime: "f32",
     });
     if (spatial.depth) parameters.depthGap = "f32";
+    if (spatial.horizon) parameters.horizonVisibility = "f32";
     if (spatial.color)
       Object.assign(parameters, { tkColor: "texture_2d<f32>", tkColorSampler: "sampler" });
     if (spatial.map)
       Object.assign(parameters, { tkMap: "texture_2d<f32>", tkMapSampler: "sampler" });
+    if (spatial.detail)
+      Object.assign(parameters, { tkDetail: "texture_2d<f32>", tkDetailSampler: "sampler" });
+    if (spatial.layers)
+      Object.assign(parameters, { tkLayers: "texture_2d_array<f32>", tkLayersSampler: "sampler" });
     for (const [name, type] of Object.entries(uniforms))
       parameters[name] = wgslTypeDecl(uniformTypeToShaderType(type));
   }
@@ -717,6 +841,7 @@ export function emitTargetCode(
   if (spatial && target === "glsl") {
     const prefix = [
       "precision highp float;",
+      "precision highp int;",
       "precision highp sampler2D;",
       "varying vec2 tkUv;",
       "varying vec4 tkTint;",
@@ -727,13 +852,16 @@ export function emitTargetCode(
       "vec2 screenUv;",
       "vec3 viewNormal, viewDirection;",
     ];
+    if (spatial.horizon) prefix.push("uniform vec2 tkHorizonRange;", "float horizonVisibility;");
     if (spatial.color)
       prefix.push(
         "uniform sampler2D tkColor;",
-        "vec4 source(vec2 p) { return texture2D(tkColor, vec2(p.x, 1.0-p.y)); }",
+        "vec4 source(vec2 p) { return textureLod(tkColor, vec2(p.x, 1.0-p.y), 0.0); }",
       );
     if (spatial.map)
       prefix.push("uniform sampler2D tkMap;", "vec4 map(vec2 p) { return texture2D(tkMap, p); }");
+    if (spatial.detail) prefix.push("uniform sampler2D tkDetail;");
+    if (spatial.layers) prefix.push("uniform highp sampler2DArray tkLayers;");
     if (spatial.depth)
       prefix.push(
         "uniform sampler2D tkDepth;",
@@ -770,12 +898,10 @@ export function emitTargetCode(
       );
   }
 
+  if (spatial && reachableFns.has("uvFootprint")) emitFootprint(out, target, entry.line);
+
   for (const c of consts) {
-    const resolvedType =
-      c.declaredType ??
-      (c.init.inferredType?.kind === "scalar" && c.init.inferredType.scalar === "abstract-int"
-        ? TYPE_I32
-        : toHighpType(c.init.inferredType ?? TYPE_F32));
+    const resolvedType = c.declaredType ?? materializeType(c.init.inferredType ?? TYPE_F32);
     const ctx = emitContextOfType(resolvedType);
     const val = emitExpr(c.init, target, fns, ctx);
     if (target === "glsl") {
@@ -796,6 +922,9 @@ export function emitTargetCode(
     }
   }
 
+  const body = new LineBuilder();
+  const selectOverloads = new Map<string, number>();
+  const bodyFunctions = { ...fns, selectOverloads };
   for (const fn of ordered) {
     const params = fn.params
       .map((p) =>
@@ -803,19 +932,21 @@ export function emitTargetCode(
       )
       .join(", ");
     if (target === "glsl") {
-      out.push(`${glslReturnType(fn.returnType)} ${fn.name}(${params}) {`, fn.line);
+      body.push(`${glslReturnType(fn.returnType)} ${fn.name}(${params}) {`, fn.line);
     } else {
       const ret = fn.returnType.kind === "void" ? "" : ` -> ${wgslTypeDecl(fn.returnType)}`;
       const args = [
         params,
         ...Object.entries(parameters).map(([name, type]) => `${name}: ${type}`),
       ].filter(Boolean);
-      out.push(`fn ${fn.name}(${args.join(", ")})${ret} {`, fn.line);
+      body.push(`fn ${fn.name}(${args.join(", ")})${ret} {`, fn.line);
     }
-    emitStmtList(fn.body, target, out, "  ", fns, fn.returnType);
+    emitStmtList(fn.body, target, body, "  ", bodyFunctions, fn.returnType);
     const closeLine = fn.body.at(-1)?.line ?? fn.line;
-    out.push("}", closeLine);
+    body.push("}", closeLine);
   }
+  for (const [overload, line] of selectOverloads) out.push(overload, line);
+  out.append(body);
 
   if (spatial && target === "glsl") {
     out.push("vec4 tkSurface() {", entry.line);
@@ -826,9 +957,15 @@ export function emitTargetCode(
       "  viewDirection = isOrthographic ? vec3(0.0,0.0,1.0) : normalize(-tkView);",
       entry.line,
     );
+    if (spatial.horizon) {
+      out.push(
+        "  horizonVisibility = 1.0 - smoothstep(0.0, 1.0, (-tkView.z - tkHorizonRange.x) * tkHorizonRange.y);",
+        entry.line,
+      );
+    }
     if (spatial.depth) {
       out.push(
-        "  vec4 point = tkInverseProjection * vec4(vec3(coord, texture2D(tkDepth, coord).r) * 2.0 - 1.0, 1.0);",
+        "  vec4 point = tkInverseProjection * vec4(coord * 2.0 - 1.0, tkDepthNdc(texture2D(tkDepth, coord).r), 1.0);",
         entry.line,
       );
       out.push("  depthGap = max(0.0, tkView.z - point.z / point.w);", entry.line);

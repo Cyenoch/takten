@@ -9,6 +9,9 @@ To unlock crisp grazing-angle sampling and aggressive mobile 3D VRAM reduction (
 ## What Changes
 
 - Enable hardware anisotropic filtering and linear mipmap generation across 3D surfaces and model textures on both WebGL2 (`EXT_texture_filter_anisotropic`, including custom `WebGLSampler` bindings) and WebGPU (`GPUSamplerDescriptor.maxAnisotropy`), bounded by `GpuCaps`, `QualityTier` budgets and linear-filter eligibility rules so nearest-sampled voxel atlases remain unaffected.
+- Select the existing filtered sky level from the perspective projection and physical viewport size. Reuse the environment map when the background and lighting share an image.
+- Give managed spatial materials an optional second color texture. A terrain shader can clamp its weight map to the landscape and repeat a separate detail image at a much finer scale, each with its own mip footprint.
+- Expose the validity of a uniform writer so animated surfaces can rebind after device or timeline replacement.
 - Extend the managed cross-backend shader compiler (`@takten/build`) with explicit-gradient sampling (`textureSampleGrad` / `mapGrad`), fix `textureSampleLevel` on `uMap` so explicit LOD arguments are preserved, and provide `highp`-safe helpers for 2×2 UV Jacobian singular-value footprints, anisotropic mip LOD estimation and exact non-power-of-two (NPOT) mip dimensions.
 - Extend `@takten/media/textures`, `@takten/media/models` and `@takten/render-pixi` to produce, validate, audit and directly upload pre-baked multi-mip ASTC textures (`4x4` through `12x12`) into Three.js `CompressedTexture` objects with linear-space color mipmap downsampling and declared PNG/JPEG fallbacks, bypassing uncompressed RGBA render-target conversion in 3D.
 - Add opt-in mipmap- and anisotropy-aware GPU deblocking for large-block ASTC (`>= 6x6`) supporting both trilinear-only (`aniso = 1`) and hardware anisotropic (`aniso > 1`) sampling via `textureGrad` / `textureSampleGrad`, interior early-out skipping, and a diagnostic inspection mode with instant on/off toggle and amplified absolute-difference visualization (`abs(on - off) * gain`), qualified by a synthetic per-mip block-checkerboard GPU pixel oracle.
@@ -24,8 +27,10 @@ To unlock crisp grazing-angle sampling and aggressive mobile 3D VRAM reduction (
 
 ## Impact
 
-Extends `@takten/render` (`GpuCaps`, `QualityTier`, shader descriptors), `@takten/graphics3d` (`Surface3D` filtering/deblock fields and authoring metadata), `@takten/build` (shader checker/emitter and target budget auditor), `@takten/media` (`textures` and `models` multi-mip ASTC encoding) and `@takten/render-pixi` (`device.ts`, `deviceGL.ts`, `deviceGPU.ts`, `modelLoader.ts`, `measure.ts`, `astc.ts` and `pixels/` verification suites). Remains opt-in for ASTC compression and deblocking; 2D-only games and uncompressed assets incur zero extra runtime bytes or fragment cost.
+Extends `@takten/render` (device and quality limits), `@takten/graphics3d` (versioned material fields and authoring), `@takten/build` (shader compiler and target budget auditor), `@takten/media` (multi-mip ASTC encoding) and `@takten/render-pixi` (3D sampling, residency and pixel tests). ASTC and deblocking are opt-in. A full mip chain adds about one third to a square RGBA8 image's base storage, and hardware anisotropy can increase texture bandwidth. Count actual mip dimensions once per physical allocation. Planar sampling uses the existing Pixi style.
+
+`Surface3D` v3 adds an Arena field. Old scene documents migrate with automatic anisotropy. Rebuild saved binary state and compiled shader artifacts for the new schema and compiler version. Verify determinism within one build when varying presentation quality.
 
 ## Non-Goals
 
-Shipping a runtime universal texture transcoder (WASM or JS) inside games, applying multi-tap deblocking to 2D sprite atlases or numeric data maps (normal, roughness, LUT), or changing simulation Arena layout or step hashes.
+Shipping a runtime universal texture transcoder (WASM or JS) inside games, applying multi-tap deblocking to 2D sprite atlases or numeric data maps (normal, roughness, LUT), or changing simulation steps in response to device capabilities.

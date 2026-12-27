@@ -1,6 +1,7 @@
 import { BlendMode, type BlendOptions } from "@takten/render";
 import {
   AddEquation,
+  AdditiveBlending,
   CustomBlending,
   OneFactor,
   OneMinusSrcAlphaFactor,
@@ -8,12 +9,32 @@ import {
   ZeroFactor,
   type Material,
   type FramebufferTexture,
+  type RenderTarget,
   type Scene,
   Mesh,
   DoubleSide,
 } from "three";
 
 export const destinationMode = new WeakMap<Material, number>();
+
+/** Takten's additive RGB uses a separate coverage equation for alpha. */
+export function isAdditive(material: Material) {
+  return (
+    material.blending === AdditiveBlending ||
+    (material.blending === CustomBlending &&
+      material.blendEquation === AddEquation &&
+      material.blendSrc === OneFactor &&
+      material.blendDst === OneFactor)
+  );
+}
+
+// r188's WebGPU node cache reduces blendDst to zero/nonzero. Separate the
+// fog attenuation shader from normal alpha blending on both originals and clones.
+export function separateAdditiveProgram(material: Material) {
+  if (!isAdditive(material)) return;
+  const base = material.customProgramCacheKey.bind(material);
+  material.customProgramCacheKey = () => base() + "/additive";
+}
 
 /** Three's premultipliedAlpha switch multiplies the outgoing RGB by coverage in the shader. */
 export function setBlend(
@@ -37,6 +58,7 @@ export function setBlend(
         ? OneFactor
         : OneMinusSrcAlphaFactor;
   material.blendDstAlpha = OneMinusSrcAlphaFactor;
+  separateAdditiveProgram(material);
   if (mode === BlendMode.Multiply || mode === BlendMode.Subtract) {
     // The shader combines both operands, including destination alpha, before replacement.
     material.blendDst = material.blendDstAlpha = ZeroFactor;
@@ -95,7 +117,7 @@ export function destinationReaders(scene: Scene) {
   return meshes;
 }
 
-export function bindDestination(meshes: Mesh[], image: FramebufferTexture) {
+export function bindDestination(meshes: Mesh[], image: FramebufferTexture, linear: RenderTarget) {
   const restore = new Map<Mesh, Mesh["onBeforeRender"]>();
   for (const mesh of meshes) {
     const before = mesh.onBeforeRender;
@@ -103,7 +125,8 @@ export function bindDestination(meshes: Mesh[], image: FramebufferTexture) {
     mesh.onBeforeRender = function (...args) {
       before.apply(this, args);
       const bind = destinationInputs.get(args[4]);
-      if (bind) {
+      // WebGPU also calls onBeforeRender for shadow casters on depth-only targets.
+      if (bind && args[0].getRenderTarget() === linear) {
         args[0].copyFramebufferToTexture(image);
         bind(image);
       }

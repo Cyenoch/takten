@@ -1,4 +1,4 @@
-import type { HostSession, PeerAuth, PeerId, WorldAdmission, WorldHost } from "@takten/net";
+import type { PeerAuth, PeerId, WorldAdmission } from "@takten/net";
 import {
   InvalidRoomTransitionError,
   RoomCapacityError,
@@ -12,10 +12,10 @@ import {
   findFirstFreeSeat,
   findPlayerSeat,
   isValidRoomSeat,
+  type PlayerSeat,
   type RoomState,
 } from "./roomState";
 import type { ExpectedTicketFence, JoinTicketPayload } from "./tickets";
-import type { ServerRoomTransport } from "./wsTransport";
 
 export type RoomStartPolicy =
   | {
@@ -119,6 +119,8 @@ type AdmissionResult =
       readonly connectionGen: number;
     };
 
+type AdmissionHost = Parameters<WorldAdmission["bindHost"]>[0];
+
 export class RoomAdmissionController implements WorldAdmission {
   state: RoomState;
   lastKnownNowMs: number;
@@ -132,8 +134,7 @@ export class RoomAdmissionController implements WorldAdmission {
   private readonly members = new Map<string, Group>();
   private readonly listeners = new Set<(event: SeatChange) => void>();
   private frozen?: FrozenRoster;
-  private transport!: ServerRoomTransport;
-  private host!: HostSession | WorldHost;
+  private host!: AdmissionHost;
   private onStart?: () => void;
   private onAllLeft?: () => void;
 
@@ -159,7 +160,7 @@ export class RoomAdmissionController implements WorldAdmission {
       !this.frozen ||
       (this.state.phase !== "running" && this.state.phase !== "draining") ||
       !this.state.seats.has(seat) ||
-      !("setSeatLife" in this.host)
+      !this.host.setSeatLife
     )
       return false;
     const current = this.state.seats.get(seat)!;
@@ -336,7 +337,7 @@ export class RoomAdmissionController implements WorldAdmission {
     this.groups.delete(requestId);
     for (const id of group.seats.keys()) this.members.delete(id);
     // Retire the complete group before a close or seat listener can attempt a start.
-    const retired = [...group.seats.keys()].map((id) => this.remove(id));
+    const retired = [...group.seats.keys()].map((id) => this.remove(id, "player"));
     for (const entry of retired) this.finishRemoval(entry, "reservation cancelled");
     return true;
   }
@@ -459,8 +460,7 @@ export class RoomAdmissionController implements WorldAdmission {
 
   private cancelPending(claim: Claim, reason: string) {
     if (claim.peer === undefined) return;
-    if ("cancelPending" in this.host) this.host.cancelPending(claim.peer, claim.auth, reason);
-    else this.transport.disconnect(claim.peer, reason);
+    this.host.disconnect(claim.peer, reason, claim.auth);
   }
 
   get hasPending() {
@@ -493,10 +493,13 @@ export class RoomAdmissionController implements WorldAdmission {
       !check.ok ||
       check.assignedSeat !== seat ||
       this.pending.get(playerId) !== claim ||
-      this.generations.get(playerId) !== connectionGen
+      this.generations.get(playerId) !== connectionGen ||
+      this.state.phase === "closed"
     )
       return;
     const prior = findPlayerSeat(this.state, playerId);
+    const previousPeer =
+      prior?.status === "connected" ? prior.peer : this.state.spectators.get(playerId)?.peer;
     const joined = applyRoomTransition(
       this.state,
       role === "player"
@@ -531,9 +534,14 @@ export class RoomAdmissionController implements WorldAdmission {
       const started = applyRoomTransition(this.state, { type: "start", nowMs });
       if (started.ok) this.state = started.state;
     }
-    return () => {
-      if (auto) this.onStart?.();
-      if (change) this.emit(change);
+    return {
+      seat,
+      previousPeer,
+      previousSeat: prior?.seat,
+      publish: () => {
+        if (auto) this.onStart?.();
+        if (change) this.emit(change);
+      },
     };
   }
 
@@ -552,7 +560,7 @@ export class RoomAdmissionController implements WorldAdmission {
     const nowMs = this.lastKnownNowMs;
     const policy = this.options.startPolicy;
     let waiting = state;
-    const excluded: number[] = [];
+    const excluded: PlayerSeat[] = [];
     if (policy.start === "ready") {
       const eligible = new Map<number, BoundPlayer>();
       for (const { seat } of state.seats.values()) {
@@ -570,10 +578,10 @@ export class RoomAdmissionController implements WorldAdmission {
       }
       if (eligible.size < policy.minimumPlayers) return this.capacity("not enough ready players");
       const seats = new Map(state.seats);
-      for (const seat of seats.keys()) {
+      for (const [seat, player] of seats) {
         if (eligible.has(seat)) continue;
         seats.delete(seat);
-        excluded.push(seat);
+        excluded.push(player);
       }
       const vacantSeats = [];
       for (let seat = 1; seat <= state.maxPlayers; seat++)
@@ -590,8 +598,7 @@ export class RoomAdmissionController implements WorldAdmission {
     if (this.frozen) {
       this.clearReservations();
       for (const seat of excluded) this.release(seat, "not ready");
-      for (const { peer } of state.spectators.values())
-        this.transport.disconnect(peer, "match started");
+      for (const { peer } of state.spectators.values()) this.host.disconnect(peer, "match started");
     }
     this.readyPeers.clear();
     this.onStart?.();
@@ -608,27 +615,41 @@ export class RoomAdmissionController implements WorldAdmission {
     for (const claim of pending) this.cancelPending(claim, "reservation retired");
   }
 
-  private release(seat: number, reason: string) {
-    if (this.options.initialState.firstSeat === 0) this.host.kick(seat, reason);
-    this.host.releaseSeat(seat, reason);
-    this.emit({ kind: "released", seat, controlGen: this.controlGeneration(seat, false) });
+  /** A kick is a revocation even when the peer is in grace or still awaiting Hello. */
+  releaseSeat(seat: number, reason: string) {
+    this.sweep();
+    if (this.state.phase === "closed" || this.state.phase === "settling") return false;
+    const playerId =
+      this.state.seats.get(seat)?.playerId ??
+      [...this.pending.values()].find(({ auth }) => auth.seat === seat)?.auth.playerId;
+    if (playerId === undefined) return false;
+    this.revoke(playerId, reason, "player");
+    return true;
   }
 
-  revoke(id: string, reason: string) {
+  private release(player: PlayerSeat, reason: string) {
+    const { seat } = player;
+    const controlGen = this.controlGeneration(seat, false);
+    if (player.status === "connected") this.host.disconnect(player.peer, reason);
+    this.host.releasePlayer?.(seat, reason);
+    this.emit({ kind: "released", seat, controlGen });
+  }
+
+  revoke(id: string, reason: string, target: "player" | "principal" = "principal") {
     const group = this.members.get(id);
     if (group) {
       this.cancelGroup(group.request.requestId);
       return;
     }
-    this.finishRemoval(this.remove(id), reason);
+    this.finishRemoval(this.remove(id, target), reason);
   }
 
-  private remove(id: string) {
+  private remove(id: string, target: "player" | "principal") {
     const state = this.state;
     if (state.phase === "closed") return;
     const pending = this.pending.get(id);
     const seat = findPlayerSeat(state, id);
-    const spectator = state.spectators.get(id);
+    const spectator = target === "principal" ? state.spectators.get(id) : undefined;
     this.pending.delete(id);
     this.grants.delete(id);
     const next = this.nextGeneration(id);
@@ -659,7 +680,7 @@ export class RoomAdmissionController implements WorldAdmission {
       });
       if (removed.ok) this.state = removed.state;
     }
-    return { pending, seat: seat?.seat, spectator: spectator?.peer };
+    return { pending, seat, spectator: spectator?.peer };
   }
 
   private finishRemoval(entry: ReturnType<RoomAdmissionController["remove"]>, reason: string) {
@@ -667,7 +688,7 @@ export class RoomAdmissionController implements WorldAdmission {
     const { pending, seat, spectator } = entry;
     if (seat !== undefined) this.release(seat, reason);
     if (pending) this.cancelPending(pending, reason);
-    if (spectator !== undefined) this.transport.disconnect(spectator, reason);
+    if (spectator !== undefined) this.host.disconnect(spectator, reason);
     this.checkAllLeft();
   }
 
@@ -725,41 +746,13 @@ export class RoomAdmissionController implements WorldAdmission {
     }
   }
 
-  bindTransportEvents(
-    transport: ServerRoomTransport,
-    host: HostSession | WorldHost,
-    options: { onStart?: () => void; onDrainingAllLeft?: () => void },
-  ) {
+  bindHost(host: AdmissionHost) {
     this.host = host;
-    this.transport = transport;
+  }
+
+  bindLifecycle(options: { onStart?: () => void; onDrainingAllLeft?: () => void }) {
     this.onStart = options.onStart;
     this.onAllLeft = options.onDrainingAllLeft;
-    // Rollback's hostGame owns seat zero and joins on transport connect.
-    const connected = new Map<PeerId, PeerAuth>();
-    const unsubscribe =
-      this.options.initialState.firstSeat === 0
-        ? transport.onEvent((event) => {
-            if (event.type === "connect") {
-              const auth = transport.resolvePeerAuth(event.peer);
-              const publish =
-                auth && this.attach(auth, event.peer) && this.promotePending(auth, event.peer);
-              if (!publish || !auth) {
-                if (auth) this.releasePendingUpgrade(auth);
-                transport.disconnect(event.peer, "unauthorized");
-                return;
-              }
-              connected.set(event.peer, auth);
-              publish();
-            } else if (event.type === "disconnect") {
-              const auth = connected.get(event.peer);
-              connected.delete(event.peer);
-              if (auth) this.disconnected(auth, event.peer);
-            }
-          })
-        : undefined;
-    return () => {
-      unsubscribe?.();
-      this.listeners.clear();
-    };
+    return () => this.listeners.clear();
   }
 }

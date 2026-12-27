@@ -1,13 +1,13 @@
 ## 1. Shared Depth-Normal Prepass, Contact Shadows & Hi-Z SSR
 
-- [ ] 1.1 Unify the opt-in depth-normal-roughness prepass in `packages/backends/render-pixi/src/three/` so GTAO, screen-space contact shadows, and Hi-Z SSR share a single prepass target tracked in `PhysicalResourceLedger`.
-- [ ] 1.2 Implement IGN-jittered 6–8 tap screen-space contact shadows (`precision highp float;`, standard-Z and reversed-Z parity) modulating primary directional shadow visibility on `medium`/`high` tiers; verify elimination of foot/prop Peter Panning without darkening ambient or emissive terms.
-- [ ] 1.3 Implement conservative odd-dimension-safe Hi-Z depth pyramid generation (`min` for standard-Z, `max` for reversed-Z) and bounded Hi-Z SSR traversal (`high` tier) sampling the roughness-mipmapped opaque color pyramid with smooth edge/grazing/roughness fallback to `ReflectionProbe3D`/IBL across WebGL2 and WebGPU.
+- [x] 1.1 Unify the opt-in depth-normal-roughness prepass in `packages/backends/render-pixi/src/three/` so GTAO, screen-space contact shadows, and Hi-Z SSR share a single prepass target tracked in `PhysicalResourceLedger`.
+- [x] 1.2 Implement IGN-jittered 6–8 tap screen-space contact shadows (`precision highp float;`, standard-Z and reversed-Z parity) modulating primary directional shadow visibility on `medium`/`high` tiers; verify elimination of foot/prop Peter Panning without darkening ambient or emissive terms.
+- [x] 1.3 Implement conservative odd-dimension-safe Hi-Z depth pyramid generation (`min` for standard-Z, `max` for reversed-Z) and bounded Hi-Z SSR traversal (`high` tier) sampling the roughness-mipmapped opaque color pyramid with smooth edge/grazing/roughness fallback to the active environment lighting across WebGL2 and WebGPU. Share prepass and budget, preserve transparent ordering, and verify physical target lifetimes and optional build cost.
 
 ## 2. Single-Frame Deterministic Post-Process AA (SMAA 1x & FXAA 3.11)
 
-- [ ] 2.1 Add post-process AA policy (`"off" | "auto" | "fxaa" | "smaa"`) to camera/view render options and implement lazy-initialized 3-pass SMAA 1x (`SMAANode` on WebGPU, `#version 300 es` `highp` GLSL + embedded Area/Search LUTs on WebGL2) for `medium`/`high` and FXAA 3.11 for `low` on non-MSAA views.
-- [ ] 2.2 Verify bit-identical single-frame determinism across repeated captures, zero bundle/VRAM allocation when unused, and automatic skip when hardware MSAA is active under `"auto"`.
+- [x] 2.1 Add the `"off" | "auto" | "fxaa" | "smaa"` policy per spatial view and destination. Implement lazy three-pass SMAA 1x for `medium`/`high` and FXAA 3.11 for `low` in the display graph using high-precision GLSL ES 3.00 and WGSL.
+- [x] 2.2 Verify deterministic captures, unused shader/table elimination and zero unused AA allocations, current-frame MSAA selection, per-view isolation, alpha coverage, startup and device recovery.
 
 ## 3. Physical Camera Optics (Auto-Exposure, Bokeh DoF, 3D LUT)
 

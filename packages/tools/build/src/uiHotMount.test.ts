@@ -130,7 +130,9 @@ test("dev build emits clear warnings for unresolvable dynamic or unexported moun
   const ctx = await makeProject("dev-warn-dynamic", {
     "src/hud.tsx": `import { Text } from "@takten/ui";\nexport function Hud() { return <Text>Hud</Text>; }\n`,
     "src/main.ts": `
+import { createApp } from "@takten/core";
 import { mountHot } from "@takten/ui";
+import { Effect } from "effect";
 import { Hud } from "./hud";
 
 const PrivateView = () => Hud();
@@ -140,7 +142,7 @@ export function boot(ui: any, cond: boolean) {
   mountHot(ui, "cond", cond ? Hud : PrivateView);
   mountHot(ui, "priv", PrivateView);
 }
-export const configure = () => { throw new Error("unused"); };
+export const configure = () => Effect.succeed(createApp());
 `,
   });
 
@@ -201,7 +203,7 @@ const uiSetup: Plugin = {
     b.startup((app) => {
       const ui = app.get(UiApi);
       mountHot(ui, "hud", Hud, { title: "ProdHud" });
-      mountHotFromHmr(ui, "bg", () => Box({ width: 100, height: 100 }), { safeArea: false });
+      mountHotFromHmr(ui, "bg", () => Box({ width: 100, height: 100 }), undefined, { safeArea: false });
     });
   },
 };
@@ -276,7 +278,7 @@ export const configure = (options: AppOptions) =>
       expect(wechatText).not.toContain(token);
     }
 
-    // Verify the stripped production bundle executes mountHot -> ui.mount with props, safeArea options, and hotSignal -> signal.
+    // Exercise props and mount options in the stripped Web bundle.
     const prodCheckFile = join(ctx.root, "src/prodCheck.ts");
     await Bun.write(
       prodCheckFile,
@@ -305,14 +307,18 @@ export function runProdCheck(platform: Parameters<typeof uiPlugin>[0]["platform"
         );
         const ui = built.get(UiApi);
         const disposeHud = mountHot(ui, "hud", Hud, { title: "ProdHud" });
-        const disposeBg = mountHotFromHmr(ui, "bg", () => Box({ width: 100, height: 100 }), { safeArea: false });
+        const disposeBg = mountHotFromHmr(ui, "bg", () => Box({ width: 100, height: 100 }), undefined, { safeArea: false, exit: false });
         built.frame(1 / 60);
         const tree = inspect(ui.root);
+        const content = ui.root.children[0]!;
+        const hud = content.children[0];
+        const topInsets = content.children.map((view) => ui.rectOf(view).y);
         disposeHud();
         disposeBg();
+        const onlyHudFades = content.painted.length === 1 && content.painted[0] === hud;
         built.frame(1 / 60);
         const afterDispose = inspect(ui.root);
-        return { tree, afterDispose };
+        return { tree, afterDispose, onlyHudFades, topInsets };
       }),
     ),
   );
@@ -336,6 +342,8 @@ export function runProdCheck(platform: Parameters<typeof uiPlugin>[0]["platform"
       runProdCheck(p: ReturnType<typeof headlessForTests>): {
         tree: unknown;
         afterDispose: unknown;
+        onlyHudFades: boolean;
+        topInsets: number[];
       };
     };
     const res = prodMod.runProdCheck(
@@ -344,6 +352,8 @@ export function runProdCheck(platform: Parameters<typeof uiPlugin>[0]["platform"
       }),
     );
     expect(JSON.stringify(res.tree)).toContain("ProdHud:42");
+    expect(res.topInsets).toEqual([20, 0]);
+    expect(res.onlyHudFades).toBe(true);
     expect(JSON.stringify(res.afterDispose)).not.toContain("ProdHud:42");
   } finally {
     await ctx.close();
@@ -644,7 +654,88 @@ export function mountNested(ui: any) {
   }
 });
 
-test("regression: production lowering preserves uiExpr precedence, left-to-right eval order, eager props, and safeArea boolean guard", async () => {
+test("Web bundles preserve semicolon-free mountHot statements, branches and disposer calls", async () => {
+  const ctx = await makeProject("mount-statements", {
+    "src/panel.ts": `
+import { assetsPlugin } from "@takten/assets"
+import { createApp } from "@takten/core"
+import { buildTestApp } from "@takten/core/testing"
+import { headlessRender } from "@takten/render"
+import { textPlugin } from "@takten/text"
+import { transformPlugin } from "@takten/transform"
+import { mountHot, Text, type Ui, UiApi, uiPlugin } from "@takten/ui"
+
+export function Panel({ label = "ready" } = {}) {
+  return Text(label)
+}
+
+export function run(platform: Parameters<typeof uiPlugin>[0]["platform"]) {
+  const app = buildTestApp(
+    createApp({ maxEntities: 32 })
+      .use(transformPlugin)
+      .use(assetsPlugin)
+      .use(headlessRender())
+      .use(textPlugin())
+      .use(uiPlugin({ platform })),
+  )
+  const ui = app.get(UiApi)
+  mountHot(ui, "base", Panel, undefined, { safeArea: false, exit: false })
+  mountHot(ui as Ui, "plain", Panel)
+  for (const enabled of [true, false])
+    if (enabled) mountHot(ui, "on", Panel, { label: "on" })
+    else mountHot(ui, "off", Panel, { label: "off" })
+
+  const order: string[] = []
+  const arg = <T>(name: string, value: T) => {
+    order.push(name)
+    return value
+  }
+  const content = ui.root.children[0]!
+  mountHot(ui, "temporary", Panel, undefined, { exit: false })()
+  const open = () => mountHot(
+    arg("ui", ui),
+    arg("id", "nested"),
+    arg("view", Panel),
+    arg("props", { label: "nested" }),
+    arg("options", { exit: false } as const),
+  )
+  const close = open()
+  app.frame(1 / 60)
+  const top = ui.rectOf(content.children[0]!).y
+  const labels = content.painted.map(view => view.children[0]!.text!.value)
+  close()
+  return { order, top, labels, remaining: content.painted.length }
+}
+`,
+  });
+  try {
+    const entry = `export { run } from ${JSON.stringify(join(ctx.root, "src/panel.ts"))};`;
+    const { headlessForTests } = await import("@takten/platform/testing");
+    for (const [target, minify] of [
+      ["web-dev", false],
+      ["web", false],
+      ["web", true],
+    ] as const) {
+      const bundle = await bundleCode(ctx.project, target, entry, { minify, splitting: false });
+      const runner = join(ctx.root, `${target}-${minify}.mjs`);
+      await Bun.write(runner, await bundle.entry.text());
+      const { run } = await import(pathToFileURL(runner).href);
+      const platform = headlessForTests({
+        viewport: { width: 400, height: 300, safeArea: { top: 20, right: 0, bottom: 0, left: 0 } },
+      });
+      expect(run(platform)).toEqual({
+        order: ["ui", "id", "view", "props", "options"],
+        top: 0,
+        labels: ["ready", "ready", "on", "off", "nested"],
+        remaining: 4,
+      });
+    }
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("regression: production lowering preserves uiExpr precedence, left-to-right eval order, eager props, and mount options", async () => {
   const ctx = await makeProject("prod-lowering-semantics", {
     "src/semantics.ts": `
 import { mountHot } from "@takten/ui";
@@ -666,11 +757,19 @@ export function verifySemantics(uiA: any, uiB: any, cond: boolean) {
   mountHot(uiA, "eager", PropView, makeProps());
   count = 999;
 
-  const nonBoolSafeArea: unknown[] = [];
-  const DefaultedView = (p: { safeArea?: unknown } = {}) => { nonBoolSafeArea.push(p); return null as never; };
+  const receivedProps: unknown[] = [];
+  const DefaultedView = (p: unknown = {}) => { receivedProps.push(p); return null; };
   mountHot(uiA, "rect-sa", DefaultedView, { safeArea: { x: 1 } });
+  mountHot(uiA, "literal", () => null, undefined, { exit: false });
+  mountHot(uiA, "combined", () => null, undefined, { safeArea: true, exit: false });
+  const options = { exit: false } as const;
+  mountHot(uiA, "dynamic", () => null, undefined, options);
+  mountHot(uiA, "exit-prop", (p: typeof options) => { receivedProps.push(p); return null; }, options);
+  mountHot(uiA, "default-prop", DefaultedView, { exit: false });
+  mountHot(uiA, "undefined-options", DefaultedView, (order.push("props"), options), (order.push("options"), undefined));
+  mountHot(uiA, "inset-prop", DefaultedView, { safeArea: false });
 
-  return { r1, r1Cast, r2, order, propsCalls, observed, nonBoolSafeArea };
+  return { r1, r1Cast, r2, order, propsCalls, observed, receivedProps };
 }
 `,
   });
@@ -703,7 +802,7 @@ export function verifySemantics(uiA: any, uiB: any, cond: boolean) {
         order: string[];
         propsCalls: number;
         observed: number[];
-        nonBoolSafeArea: unknown[];
+        receivedProps: unknown[];
       };
     };
 
@@ -719,14 +818,29 @@ export function verifySemantics(uiA: any, uiB: any, cond: boolean) {
     expect(out.r1).toBe("disposer");
     expect(out.r1Cast).toBe("disposer");
     expect(out.r2).toBe("disposer");
-    expect(out.order).toEqual(["ui", "id", "view"]);
+    expect(out.order).toEqual(["ui", "id", "view", "props", "options"]);
     expect(out.propsCalls).toBe(1);
     expect(out.observed).toEqual([10]);
     mountCalls[3]!.fn();
     expect(out.propsCalls).toBe(1);
     expect(out.observed).toEqual([10, 10]);
-    expect(out.nonBoolSafeArea).toEqual([{ safeArea: { x: 1 } }]);
-    expect(mountCalls[4]!.opts).toBeUndefined();
+    expect(out.receivedProps).toEqual([
+      { safeArea: { x: 1 } },
+      { exit: false },
+      { exit: false },
+      { exit: false },
+      { safeArea: false },
+    ]);
+    expect(mountCalls.slice(4).map((call) => call.opts)).toEqual([
+      undefined,
+      { exit: false },
+      { safeArea: true, exit: false },
+      { exit: false },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
   } finally {
     await ctx.close();
   }
@@ -744,6 +858,7 @@ test("regression: dev transform preserves multi-line line numbers and ignores sh
       `    "hud",`,
       `    Hud,`,
       `    { label: "line-check" },`,
+      `    (undefined),`,
       `  );`,
       `  const markerLine = 10;`,
       `  return markerLine;`,
@@ -769,6 +884,7 @@ test("regression: dev transform preserves multi-line line numbers and ignores sh
     const beforeLine = code.split("\n").findIndex((l) => l.includes("const markerLine = 10;"));
     const afterLine = res.code.split("\n").findIndex((l) => l.includes("const markerLine = 10;"));
     expect(afterLine).toBe(beforeLine);
+    expect(() => new Bun.Transpiler({ loader: "ts" }).transformSync(res.code)).not.toThrow();
     expect(res.code).toContain(`mountHot("not", "real", () => null);`);
   } finally {
     await ctx.close();

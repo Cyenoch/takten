@@ -2,6 +2,7 @@ import * as stylex from "@stylexjs/stylex";
 import type { InspectedNode, ResolvedGradient, ResolvedShadow, UiNode } from "@takten/ui";
 import type { CSSProperties, ReactNode } from "react";
 
+import { assetPreviewUrl } from "../../client/platform";
 import type { TsxUiPreviewSession } from "./model";
 
 type RgbaTuple = readonly [number, number, number, number];
@@ -196,7 +197,7 @@ export function renderInspectedNode(
       >
         {assetBasePath && (
           <img
-            src={`/assets/${assetBasePath}`}
+            src={assetPreviewUrl(assetBasePath)}
             alt=""
             {...stylex.props(styles.nodeImage)}
             style={{

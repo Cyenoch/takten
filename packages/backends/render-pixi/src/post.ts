@@ -133,6 +133,7 @@ export class PostRenderer {
     target: Texture,
     view: PostView,
     linearInput = false,
+    dither = true,
   ): void {
     const profile = qualityRenderProfile(view.tier, this.halfFloat);
     let readyCount = 0;
@@ -140,7 +141,16 @@ export class PostRenderer {
       if (this.isReady(stages[i] as PostStage)) readyCount++;
     }
     if (readyCount === 0) {
-      this.stage(renderer, EMPTY_STAGE, picture, target, undefined, view, "ldr", profile.dither);
+      this.stage(
+        renderer,
+        EMPTY_STAGE,
+        picture,
+        target,
+        undefined,
+        view,
+        "ldr",
+        dither && profile.dither,
+      );
       return;
     }
     let from = picture;
@@ -162,7 +172,16 @@ export class PostRenderer {
               cs === "ldr" ? 0 : cs === "hdr-in" || cs === "hdr-io" ? 1 : 2,
             )
           : undefined;
-      this.stage(renderer, stage, from, to, bloomTex, view, cs, isFinal && profile.dither);
+      this.stage(
+        renderer,
+        stage,
+        from,
+        to,
+        bloomTex,
+        view,
+        cs,
+        isFinal && dither && profile.dither,
+      );
       from = to;
     }
   }

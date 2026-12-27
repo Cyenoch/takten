@@ -4,7 +4,7 @@
 
 ### Requirement: Instanced picking and terrain vertex-morphing shader parity
 
-Instanced ID picking (`tkPickId` per-instance attribute) and continuous `Terrain3D` vertex morphing (interpolating fine-to-coarse position and normal deltas by view distance in the vertex shader) SHALL execute identically on WebGL2 and WebGPU in `highp` while preserving exact depth, shadows and displayed-frame picking.
+Instanced ID picking (`tkPickId` per-instance attribute) and continuous `Terrain3D` vertex morphing (interpolating fine-to-coarse position and normal targets with the same per-view weight in each vertex pass) SHALL execute identically on WebGL2 and WebGPU in `highp` while preserving exact depth, shadows and displayed-frame picking.
 
 #### Scenario: Morphed terrain shadow and pick alignment across backends
 

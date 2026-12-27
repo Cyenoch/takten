@@ -2,8 +2,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { loadProject } from "@takten/tools-host";
+import { dirname, join, relative } from "node:path";
+import { ENGINE_ROOT, loadProject } from "@takten/tools-host";
 import { Effect, Fiber } from "effect";
 
 import {
@@ -112,6 +112,237 @@ test("relative imports outside the game keep shared dist files and local package
   await rm(join(shared, "dist/dep.ts"));
   expect(current.verify).toThrow(/stale.*dist\/dep.ts/);
 });
+
+async function writePrivateTypes(dir: string, value: string) {
+  const pkg = join(dir, "node_modules/@scope/private");
+  await Bun.write(join(pkg, "package.json"), '{"name":"@scope/private"}');
+  const declaration = join(pkg, "raw.d.ts");
+  await Bun.write(declaration, `export type Value = "${value}";`);
+  return declaration;
+}
+
+async function checkFrozenTypes(declaration: string, options: string[] = []) {
+  function check(cwd: string) {
+    const result = Bun.spawnSync(
+      [
+        join(dirname(ENGINE_ROOT), "node_modules/.bin/tsc"),
+        "--noEmit",
+        "--strict",
+        ...options,
+        "src/main.ts",
+      ],
+      { cwd },
+    );
+    expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0);
+  }
+  check(root);
+  const project = await loadProject(root);
+  const saved = savedBuildInputs(project);
+  const installed = installedInputHashes(root);
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const view = yield* captureBuildInputs(root, undefined, { frozen: true });
+        const staged = yield* view.host.project.current;
+        yield* Effect.promise(() => Bun.write(declaration, "export {};"));
+        check(staged.root);
+      }),
+    ),
+  );
+  const path = relative(root, declaration).replaceAll("\\", "/");
+  expect(saved.verify).toThrow("stale input: " + path);
+  expect(installedInputHashes(root).get(path)).not.toBe(installed.get(path));
+  const changed = savedBuildInputs(project).receipt;
+  expect(changed.revision).not.toBe(saved.receipt.revision);
+  expect(changed.codeHash).not.toBe(saved.receipt.codeHash);
+}
+
+test("a shared module keeps its private type-only dependency in a frozen snapshot", async () => {
+  await Bun.write(
+    join(root, "src/main.ts"),
+    `import { value } from "../../shared/native";
+import type { Output } from "../../shared/types";
+export const output: Output = value;`,
+  );
+  await Bun.write(join(temp, "shared/types.ts"), 'export type Output = "old";');
+  await Bun.write(
+    join(temp, "shared/native.ts"),
+    `import type * as Raw from "@scope/private/raw";
+export const value: Raw.Value = "old";`,
+  );
+  await checkFrozenTypes(await writePrivateTypes(join(temp, "shared"), "old"));
+});
+
+test.each(["types.d.ts", "types/index.d.ts", "types/api.d.ts"])(
+  "a frozen snapshot resolves the shared declaration %s and its imports",
+  async (file) => {
+    await Bun.write(
+      join(root, "src/main.ts"),
+      `import type { Value } from "../../shared/types";
+export const value: Value = "old";`,
+    );
+    const declaration = join(temp, "shared", file);
+    if (file === "types/api.d.ts") {
+      await Bun.write(join(temp, "shared/types/package.json"), '{"types":"api.d.ts"}');
+    }
+    if (file !== "types/index.d.ts") {
+      await Bun.write(join(temp, "shared/types/index.ts"), 'export type Value = "wrong";');
+    }
+    await Bun.write(declaration, 'export type { Value } from "./raw.d.ts";');
+    const raw = join(dirname(declaration), "raw.d.ts");
+    await Bun.write(raw, 'export type Value = import("@scope/private/raw").Value;');
+    await writePrivateTypes(join(temp, "shared"), "old");
+    await checkFrozenTypes(raw);
+  },
+);
+
+test("a shared declaration follows only leading triple-slash path references", async () => {
+  await Bun.write(
+    join(root, "src/main.ts"),
+    `import type { Value } from "../../shared/types";
+export const value: Value = "old";`,
+  );
+  await Bun.write(
+    join(temp, "shared/types.d.ts"),
+    `/* header */
+/// <reference path="./common.d.ts" />
+export type Value = CommonValue;
+/// <reference path="./unused.d.ts" />`,
+  );
+  const declaration = join(temp, "shared/common.d.ts");
+  await Bun.write(declaration, 'type CommonValue = "old";');
+  const unused = join(temp, "shared/unused.d.ts");
+  await Bun.write(unused, 'type CommonValue = "wrong";');
+  const saved = savedBuildInputs(await loadProject(root));
+  await Bun.write(unused, "export {};");
+  saved.verify();
+  await checkFrozenTypes(declaration);
+});
+
+test("a shared declaration follows a scoped triple-slash types reference", async () => {
+  await Bun.write(
+    join(root, "src/main.ts"),
+    `import type { Value } from "../../shared/types";
+export const value: Value = "old";`,
+  );
+  await Bun.write(
+    join(temp, "shared/types.d.ts"),
+    `/// <reference preserve="true" types='@scope/ambient' />
+export type Value = CommonValue;`,
+  );
+  const types = join(temp, "shared/node_modules/@types/scope__ambient");
+  await Bun.write(
+    join(temp, "node_modules/@types/scope__ambient/index.d.ts"),
+    'type CommonValue = "wrong";',
+  );
+  await Bun.write(join(types, "package.json"), '{"types":"api.d.ts"}');
+  await Bun.write(join(types, "api.d.ts"), '/// <reference path="nested.d.ts" />');
+  await Bun.write(join(types, "nested.d.ts"), '/// <reference types="shared-globals" />');
+  const declaration = join(temp, "node_modules/@types/shared-globals/index.d.ts");
+  await Bun.write(declaration, 'type CommonValue = "old";');
+  await checkFrozenTypes(declaration, ["--typeRoots", "./types"]);
+});
+
+test("a frozen snapshot keeps both a shared JavaScript module and its declaration", async () => {
+  await Bun.write(
+    join(root, "src/main.ts"),
+    `import { value } from "../../shared/value.js";
+export const output: "old" = value;`,
+  );
+  const source = join(temp, "shared/value.js");
+  await Bun.write(source, 'export const value = "old";');
+  const declaration = join(temp, "shared/value.d.ts");
+  await Bun.write(declaration, 'export declare const value: "old";');
+  await checkFrozenTypes(declaration);
+  await checkStagedImport(source);
+});
+
+test.each(["..", "src"])(
+  "a frozen snapshot resolves a type-only package from the nearest %s/node_modules",
+  async (folder) => {
+    await Bun.write(
+      join(root, "src/main.ts"),
+      `import type * as Raw from "@scope/private/raw";
+export const value: Raw.Value = "nearest";`,
+    );
+    if (folder === "src") await writePrivateTypes(temp, "wrong");
+    await checkFrozenTypes(await writePrivateTypes(join(root, folder), "nearest"));
+  },
+);
+
+test("a frozen snapshot keeps a hoisted @types package alongside its JavaScript library", async () => {
+  await Bun.write(
+    join(root, "src/main.ts"),
+    `import type { Value } from "untyped-library";
+export const value: Value = "old";`,
+  );
+  const library = join(temp, "node_modules/untyped-library");
+  await Bun.write(join(library, "package.json"), '{"main":"index.js"}');
+  await Bun.write(join(library, "index.js"), 'export const value = "old";');
+  const types = join(temp, "node_modules/@types/untyped-library");
+  await Bun.write(join(types, "package.json"), '{"types":"index.d.ts"}');
+  const declaration = join(types, "index.d.ts");
+  await Bun.write(declaration, 'export type Value = "old";');
+  await checkFrozenTypes(declaration);
+  expect(installedInputHashes(root).has("../node_modules/untyped-library/index.js")).toBeTrue();
+});
+
+test.each([
+  ["raw", undefined, "raw.d.ts"],
+  ["raw", { "./*": { types: "./*.d.ts" } }, "raw.d.ts"],
+  ["raw", { "./*": "./other/*.d.ts", "./raw": "./exact.d.ts" }, "exact.d.ts"],
+  ["raw", { "./*": [{ browser: "./other.js" }, "./*/*.d.ts"] }, "raw/raw.d.ts"],
+  [
+    "api/raw.js",
+    {
+      "./*": "./other/*.d.ts",
+      "./api/*": "./other/*.d.ts",
+      "./api/*.js": { import: { types: "./types/*.d.ts" } },
+    },
+    "types/raw.d.ts",
+  ],
+] as const)(
+  "a nearer scoped @types subpath %s with exports %j takes priority over a hoisted declaration",
+  async (subpath, exports, entry) => {
+    await Bun.write(
+      join(root, "src/main.ts"),
+      `import type { Value } from "@scope/private/${subpath}";
+export const value: Value = "nearest";`,
+    );
+    const hoisted = await writePrivateTypes(temp, "wrong");
+    if (subpath === "api/raw.js") {
+      await Bun.write(join(dirname(hoisted), "api/raw.d.ts"), 'export type Value = "wrong";');
+    }
+    const types = join(root, "src/node_modules/@types/scope__private");
+    await Bun.write(join(types, "package.json"), JSON.stringify({ exports }));
+    const declaration = join(types, entry);
+    await Bun.write(declaration, 'export type Value = "nearest";');
+    await checkFrozenTypes(declaration);
+  },
+);
+
+test.each(['{"types":"api.d.ts"}', '{"exports":{".":{"types":"./api.d.ts"}}}'])(
+  "a package's own types in %s take priority over @types in the same node_modules",
+  async (manifest) => {
+    await Bun.write(
+      join(root, "src/main.ts"),
+      `import type { Value } from "typed-library";
+export const value: Value = "own";`,
+    );
+    const library = join(temp, "node_modules/typed-library");
+    await Bun.write(join(library, "package.json"), manifest);
+    const declaration = join(library, "api.d.ts");
+    await Bun.write(declaration, 'export type Value = "own";');
+    const fallback = join(temp, "node_modules/@types/typed-library");
+    await Bun.write(join(fallback, "package.json"), "{}");
+    const unused = join(fallback, "index.d.ts");
+    await Bun.write(unused, 'export type Value = "wrong";');
+    const saved = savedBuildInputs(await loadProject(root));
+    await Bun.write(unused, "export {};");
+    saved.verify();
+    await checkFrozenTypes(declaration);
+  },
+);
 
 test("an editor buffer can introduce a shared module and a previously unused direct package", async () => {
   const direct = join(root, "node_modules/direct/value.js");
@@ -257,6 +488,61 @@ test.each(["../tsconfig.json", "..\\tsconfig.json"])(
     expect(next.contentHash).toBe(saved.receipt.contentHash);
   },
 );
+
+test.each(["admin", "admin/api"])(
+  "relative references cannot add unrelated %s/node_modules files to a server snapshot",
+  async (scope) => {
+    await Bun.write(join(root, "takten.json"), '{"name":"server","server":{}}');
+    await Bun.write(
+      join(root, "src/server/main.ts"),
+      'export { version } from "../../admin/api/src/contract";',
+    );
+    const contract = join(root, "admin/api/src/contract.ts");
+    const modules = join(root, scope, "node_modules");
+    const path = relative(dirname(contract), modules).replaceAll("\\", "/");
+    const script = join(modules, "private.js");
+    await Bun.write(script, 'export const version = "private";');
+    await Bun.write(join(modules, "private.d.ts"), 'export declare const version: "private";');
+    await Bun.write(join(modules, "extra/package.json"), '{"types":"api.d.ts"}');
+    await Bun.write(join(modules, "extra/api.d.ts"), "export {};");
+    await Bun.write(
+      contract,
+      `/// <reference path="${path}/private.d.ts" />
+/// <reference types="${path}/extra" />
+export { version } from "${path}/private.js";`,
+    );
+    const project = await loadProject(root);
+    const saved = savedBuildInputs(project);
+    const installed = [...installedInputHashes(root).keys()];
+    expect(installed.filter((file) => file.startsWith(scope + "/node_modules/"))).toEqual([]);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const view = yield* captureBuildInputs(root);
+          const staged = yield* view.host.project.current;
+          expect(existsSync(join(staged.root, scope, "node_modules"))).toBeFalse();
+        }),
+      ),
+    );
+    await Bun.write(script, 'export const version = "changed";');
+    saved.verify();
+    expect(savedBuildInputs(project).receipt).toEqual(saved.receipt);
+  },
+);
+
+test("a shared contract keeps the private types reached through a package declaration", async () => {
+  await Bun.write(
+    join(root, "src/main.ts"),
+    `import type { Value } from "../admin/api/src/contract";
+export const value: Value = "old";`,
+  );
+  await Bun.write(join(root, "admin/api/src/contract.ts"), 'export type { Value } from "shared";');
+  const pkg = join(root, "admin/api/node_modules/shared");
+  await Bun.write(join(pkg, "package.json"), '{"types":"index.d.ts"}');
+  await Bun.write(join(pkg, "index.d.ts"), 'export type { Value } from "./nested";');
+  await Bun.write(join(pkg, "nested.d.ts"), 'export type { Value } from "@scope/private/raw";');
+  await checkFrozenTypes(await writePrivateTypes(pkg, "old"));
+});
 
 test("package imports in an unbundled shared contract use the closest manifest", async () => {
   await Bun.write(join(root, "src/main.ts"), 'export { realm } from "../admin/api/contract";');

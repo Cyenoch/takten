@@ -230,7 +230,7 @@ export const openReplay = Effect.fn("Build.openReplay")(function* (
         : loaded;
       const result = yield* Effect.callback<PlaybackResult, unknown>((resume, signal) => {
         const done = game
-          .replay({ bytes, readFile, signal, ...(inspection && { inspection }) })
+          .replay({ parsed, readFile, signal, ...(inspection && { inspection }) })
           .then(
             (value) => resume(Effect.succeed(value)),
             (cause) => resume(Effect.fail(cause)),

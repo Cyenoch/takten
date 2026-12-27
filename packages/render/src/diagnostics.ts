@@ -810,6 +810,9 @@ export interface RenderFrameDiagnostic {
         readonly testedChunks: number;
         readonly rejectedChunks: number;
         readonly hiddenInteriors: number;
+        /** Bounded local lights outside this camera's frustum. */
+        readonly culledLights: number;
+        /** Visible local lights beyond the quality limit. */
         readonly omittedLights: number;
         readonly levels: readonly {
           readonly entity: number;
@@ -830,6 +833,7 @@ export interface RenderFrameDiagnostic {
   readonly backend: GpuBackend | "none";
   readonly tier: QualityTier;
   readonly deviceGeneration?: number;
+  /** WebGPU measures the union of timestamped render passes, which can overlap. */
   readonly gpuMs?: number;
   readonly gpuUnavailable?: GpuTimingUnavailableReason;
   readonly stats: RenderStats;
@@ -955,6 +959,10 @@ export function summarizeRenderDiagnostic(diag: RenderFrameDiagnostic): RenderDi
     if (bytes > prevPhys) physicalStats.set(physKey, bytes);
   }
 
+  // Individual pass durations can overlap. Only the frame measurement accounts for this.
+  const { gpuMs } = diag;
+  const measuredGpuMs =
+    gpuMs !== undefined && Number.isFinite(gpuMs) && gpuMs >= 0 ? gpuMs : gpuSum;
   const spatialBytes = finiteNonNegative(diag.spatial?.targetBytes ?? 0);
   let totalTargetBytes = spatialBytes;
   let aliasedTargetBytes = 0;
@@ -974,7 +982,7 @@ export function summarizeRenderDiagnostic(diag: RenderFrameDiagnostic): RenderDi
     vertices: finiteNonNegative(diag.stats.vertices),
     passes: diag.passes.length,
     totalCpuMs,
-    totalGpuMs: provenance(gpuSamples) === "unavailable" ? undefined : gpuSum,
+    totalGpuMs: provenance(gpuSamples) === "unavailable" ? undefined : measuredGpuMs,
     timing: { scope: "shared-passes", cpu: provenance(cpuSamples), gpu: provenance(gpuSamples) },
     topBatchBreaks,
     over16FloatFallbacks: [...over16FloatFallbacks],

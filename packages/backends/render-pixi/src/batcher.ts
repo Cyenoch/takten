@@ -150,6 +150,22 @@ export function batchDrawables({ limits }: Renderer, target: Texture): Drawable[
   }));
 }
 
+/** GpuBatchAdaptor starts with normal blending, then applies the spatial sprite's overwrite. */
+export function spatialBatchDrawables(
+  { limits }: Renderer,
+  target: Texture,
+  backdrop?: Texture,
+): Drawable[] {
+  const geometry = batchGeometry();
+  const shader = shadersFor(limits.maxBatchableTextures)[0][0];
+  const overwrite = State.for2d();
+  overwrite.blendMode = "none";
+  const normal = { geometry, shader, state: State.for2d(), target };
+  const drawables = [normal, { ...normal, state: overwrite }];
+  if (backdrop && backdrop !== target) drawables.push({ ...normal, target: backdrop });
+  return drawables;
+}
+
 function batchGeometry(): Geometry {
   const vertices = (usage: number) =>
     new Buffer({

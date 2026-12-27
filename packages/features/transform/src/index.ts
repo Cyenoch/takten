@@ -21,6 +21,7 @@ export {
   addTransform3D,
   currentTransform3D,
   prepareTransform3D,
+  propagatePresentation3D,
   refreshTransform3D,
   reparent3D,
   sampleTransform3D,
@@ -285,7 +286,7 @@ export const transformPlugin: Plugin = {
         }
       };
     };
-    b.presentationFrame("transform.presentation.views", visuals, FRAME_ORDER.views - 1);
+    b.presentationFrame("transform.presentation.views", visuals, FRAME_ORDER.transforms);
     b.presentationFrame("transform.presentation.draw", visuals, FRAME_ORDER.draw - 1);
   },
 };

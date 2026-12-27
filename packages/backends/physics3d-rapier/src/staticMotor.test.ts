@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import { heapStats } from "bun:jsc";
 import { buildApp, createApp, type App } from "@takten/core";
 import { runTest } from "@takten/core/testing";
-import { entitySlot, type ComponentInit, type EntityId } from "@takten/ecs";
-import { createRng } from "@takten/math";
+import { NULL_ENTITY, entitySlot, type ComponentInit, type EntityId } from "@takten/ecs";
+import { createRng, detCos, detSin } from "@takten/math";
 import {
   CharacterController3D,
   CharacterMotor3D,
@@ -12,7 +12,10 @@ import {
   PhysicsTransition3D,
   RigidBody3D,
   Velocity3D,
+  claimMotor3D,
+  createHitBuffer3D,
   driveMotor3D,
+  geometryCatalog3D,
   physics3dPlugin,
   type MotorState3D,
   type MotorIntent3D,
@@ -21,6 +24,7 @@ import {
 import { headlessPlatform } from "@takten/platform/headless";
 import { addTransform3D, ChildOf, Transform3D, transformPlugin } from "@takten/transform";
 import { Effect } from "effect";
+import type { Device } from "./device";
 import { rapierPhysics3d } from "./index";
 import { Native } from "./native";
 
@@ -28,10 +32,10 @@ const platform = headlessPlatform({ readFile: (path) => Bun.file(path).bytes() }
 const backend = rapierPhysics3d();
 const origin = { x: 0, y: 0, z: 0 };
 
-function builder(motors = true) {
+function builder(motors = true, geometry = geometryCatalog3D()) {
   return createApp({ maxEntities: 32, deterministic: true, rollback: true })
     .use(transformPlugin)
-    .use(physics3dPlugin({ backend, motors, settings: { gravityY: -18 } }));
+    .use(physics3dPlugin({ backend, motors, geometry, settings: { gravityY: -18 } }));
 }
 
 function body(
@@ -67,6 +71,452 @@ function drive(app: App, id: EntityId, x: number, z: number, acceleration?: numb
   expect(driveMotor3D(world, id, generation, { x, z, acceleration })).toBe(true);
   app.step();
 }
+
+// This exact float32 pose reproduces the short-cast miss at a 0.1 mm gap.
+const ledgePose = { x: 15.238, y: 3.0655, z: -5.318, qy: 0.10713175, qw: 0.99424483 };
+const ledgeBox = { shape: "box" as const, hx: 0.619, hy: 0.6655, hz: 0.882 };
+
+test("a falling capsule settles on a rotated box with the same support after replay", () =>
+  runTest(
+    Effect.gen(function* () {
+      const geometry = geometryCatalog3D([
+        { kind: "compound", name: "ledge", parts: [{ ...ledgePose, ...ledgeBox }] },
+      ]);
+      for (const grouped of [false, true]) {
+        const app = yield* buildApp(builder(true, geometry));
+        const { world, stepDt } = app;
+        const physics = app.get(Physics3D);
+        const ledge = grouped
+          ? body(app, origin, { shape: "compound", geometry: 0, surface: 12 })
+          : body(app, ledgePose, { ...ledgeBox, surface: 12 });
+        const player = body(
+          app,
+          { x: ledgePose.x, y: 5.29, z: ledgePose.z },
+          { shape: "capsule", radius: 0.44, halfHeight: 0.38, membership: 2, filter: 1 },
+          "kinematic",
+        );
+        world.add(player, CharacterController3D, { skin: 0.016, stepHeight: 0.33 });
+        world.add(player, CharacterMotor3D, { jumpSpeed: 7.5 });
+        app.stepN(16);
+        const before = world.snapshot();
+        const run = () => {
+          const motor = physics.staticMotor(player);
+          const generation = world.getField(player, CharacterMotor3D, "generation");
+          let state = motor.checkpoint();
+          expect(state.phase).toBe("falling");
+          for (let step = 0; step <= 5; step++) {
+            const intent = { x: 0, z: 0, jump: step === 5 };
+            state = motor.advance(state, intent, stepDt);
+            driveMotor3D(world, player, generation, intent);
+            app.step();
+            expect(motor.checkpoint()).toEqual(state);
+            if (step === 0) expect(state.firstContact).toBe(ledge);
+            if (!intent.jump) {
+              expect(state).toMatchObject({
+                grounded: true,
+                support: ledge,
+                groundSurface: 12,
+                velocity: { y: 0 },
+                landed: step === 0,
+              });
+              expect(state.supportNormal.y).toBeCloseTo(1, 5);
+            }
+          }
+          expect(state).toMatchObject({ takeoff: true, grounded: false, phase: "rising" });
+          return world.stateHash();
+        };
+        const result = run();
+        world.restore(before);
+        expect(run()).toBe(result);
+      }
+    }),
+    platform,
+  ));
+
+test("a nearer compound wall neither hides the floor nor supports a capsule by itself", () =>
+  runTest(
+    Effect.gen(function* () {
+      const wall = {
+        shape: "box" as const,
+        x: 16.188,
+        y: 4.7,
+        z: ledgePose.z,
+        hx: 0.5,
+        hy: 3,
+        hz: 2,
+      };
+      const geometry = geometryCatalog3D([
+        { kind: "compound", name: "step", parts: [{ ...ledgePose, ...ledgeBox }, wall] },
+      ]);
+      const app = yield* buildApp(builder(true, geometry));
+      const { world } = app;
+      const physics = app.get(Physics3D);
+      const floor = body(app, origin, { shape: "compound", geometry: 0, surface: 12 });
+      const at = { x: ledgePose.x, y: 4.567099, z: ledgePose.z };
+      const player = body(
+        app,
+        at,
+        { shape: "capsule", radius: 0.44, halfHeight: 0.38 },
+        "kinematic",
+      );
+      world.add(player, CharacterController3D, { skin: 0.016 });
+      world.add(player, CharacterMotor3D);
+      app.step();
+      expect(physics.character(player)).toMatchObject({
+        grounded: true,
+        support: floor,
+        groundSurface: 12,
+      });
+      for (const point of [
+        { ...at, y: 4.5681 },
+        { ...at, z: at.z + 1.5 },
+      ]) {
+        physics.teleport(player, point, "clear");
+        app.step();
+        expect(physics.character(player)).toMatchObject({ grounded: false, groundSurface: 0 });
+      }
+    }),
+    platform,
+  ));
+
+test("ground snap keeps horizontal travel above individual and grouped box tops", () =>
+  runTest(
+    Effect.gen(function* () {
+      // Committed float32 poses with the capsule just inside the contact skin.
+      const standing = (speed: number) => {
+        const v = -Math.SQRT1_2 * speed;
+        return { x: v, z: v };
+      };
+      const slide = 0.14450553059577942 * 60;
+      const walk = Math.SQRT1_2 * 2.88;
+      for (const [kind, width, x, y, z, command] of [
+        ["snap", 18, -1.94045043, 64.835884094, -1.94045043, standing(6.4)],
+        ["snap", 8.25, 3.397576809, 64.835250854, 3.397576809, standing(9)],
+        [
+          "graze",
+          18,
+          -2.297399044,
+          64.835983276,
+          2.297399044,
+          { x: slide, z: -slide, halfHeight: 0.1 },
+        ],
+        [
+          "graze",
+          8.25,
+          -1.347847223,
+          64.835900574,
+          1.347847342,
+          { x: walk, z: -walk, halfHeight: 0.1 },
+        ],
+      ] as const) {
+        const slab = { shape: "box" as const, hx: width, hy: 0.25, hz: width };
+        const geometry = geometryCatalog3D([
+          { kind: "compound", name: "floor", parts: [{ ...origin, ...slab }] },
+        ]);
+        for (const shape of [slab, { shape: "compound" as const, geometry: 0 }]) {
+          const app = yield* buildApp(builder(true, geometry));
+          const { world } = app;
+          const physics = app.get(Physics3D);
+          const floor = body(app, { ...origin, y: 63.75 }, shape);
+          const player = body(
+            app,
+            { x, y, z },
+            { shape: "capsule", radius: 0.44, halfHeight: 0.38 },
+            "kinematic",
+          );
+          world.add(player, CharacterController3D, { skin: 0.016, snap: 0.28 });
+          world.add(player, CharacterMotor3D);
+          app.step();
+          const saved = world.snapshot();
+          const intent = { ...command, acceleration: 0 };
+          const generation = world.getField(player, CharacterMotor3D, "generation");
+          const move = () => {
+            expect(driveMotor3D(world, player, generation, intent)).toBe(true);
+            app.step();
+          };
+          move();
+          const hash = world.stateHash();
+          const result = physics.character(player)!;
+          expect(result.support).toBe(floor);
+          if (kind === "graze") {
+            expect(result.firstContact).toBe(NULL_ENTITY);
+            expect(result.normals).toHaveLength(0);
+          } else {
+            expect(result.firstContact).toBe(floor);
+            expect(result.normals).toEqual([{ x: 0, y: 1, z: 0 }]);
+          }
+          expect(Math.abs(result.achieved.y)).toBeLessThan(0.001);
+          expect(Math.abs(result.achieved.x - intent.x * app.stepDt)).toBeLessThan(0.001);
+          expect(
+            world.getField(player, Transform3D, "y") - 64 - result.halfHeight - 0.44,
+          ).toBeGreaterThan(0.015);
+          world.restore(saved);
+          const motor = physics.staticMotor(player);
+          const next = motor.advance(motor.checkpoint(), intent, app.stepDt);
+          move();
+          expect(motor.checkpoint()).toEqual(next);
+          expect(world.stateHash()).toBe(hash);
+        }
+      }
+    }),
+    platform,
+  ));
+
+// Both starts are committed poses on the same 16 degree incline. A short cast
+// loses the crouched cap, and a grazing contact can lift the standing one.
+for (const [x, y, halfHeight, speed] of [
+  [2.02653384, 40.51342392, 0.1, 10.666301],
+  [0.79302722, 41.14712906, 0.38, 8.6513552],
+] as const) {
+  test(`downhill snap keeps a capsule supported at half-height ${halfHeight}`, () =>
+    runTest(
+      Effect.gen(function* () {
+        const app = yield* buildApp(builder());
+        const { world, stepDt } = app;
+        const physics = app.get(Physics3D);
+        const angle = (-16 * Math.PI) / 180;
+        const slope = body(
+          app,
+          { ...origin, y: 40, qz: detSin(angle / 2), qw: detCos(angle / 2) },
+          { hx: 200, hy: 0.5, hz: 160, surface: 12 },
+        );
+        const player = body(
+          app,
+          { x, y, z: 0 },
+          { shape: "capsule", radius: 0.44, halfHeight },
+          "kinematic",
+        );
+        world.add(player, CharacterController3D, { skin: 0.016, snap: 0.28 });
+        world.add(player, CharacterMotor3D, { jumpSpeed: 7.5 });
+        app.step();
+        const saved = world.snapshot();
+        const run = (predict: boolean) => {
+          const motor = predict ? physics.staticMotor(player) : undefined;
+          const generation = world.getField(player, CharacterMotor3D, "generation");
+          for (let step = 0; step <= 24; step++) {
+            const intent = { x: speed + step * 0.05, z: 0, acceleration: 0, jump: step === 24 };
+            const next = motor?.advance(motor.checkpoint(), intent, stepDt);
+            driveMotor3D(world, player, generation, intent);
+            app.step();
+            if (motor && next) expect(motor.checkpoint()).toEqual(next);
+            const motion = physics.character(player)!;
+            if (intent.jump) {
+              expect(motion.grounded).toBe(false);
+              expect(motion.achieved.y).toBeGreaterThan(0);
+              break;
+            }
+            expect(motion.support).toBe(slope);
+            expect(motion.groundSurface).toBe(12);
+            expect(motion.achieved.x).toBeCloseTo(intent.x * stepDt, 5);
+            const at = world.get(player, Transform3D);
+            const gap =
+              (at.y - 40 - halfHeight) * detCos(angle) - at.x * detSin(angle) - 0.5 - 0.44;
+            expect(gap).toBeCloseTo(0.016, 4);
+          }
+          return world.stateHash();
+        };
+        const hash = run(false);
+        world.restore(saved);
+        expect(run(true)).toBe(hash);
+      }),
+      platform,
+    ));
+}
+
+test("downhill snap respects a finite ledge and other solids on the same body", () =>
+  runTest(
+    Effect.gen(function* () {
+      const angle = (-16 * Math.PI) / 180;
+      for (const path of ["ledge", "wall", "short"] as const) {
+        const app = yield* buildApp(builder());
+        const { world } = app;
+        const physics = app.get(Physics3D);
+        const slope = body(
+          app,
+          { ...origin, y: 40 },
+          {
+            hx: path === "ledge" ? 2 : 200,
+            hy: 0.5,
+            hz: 160,
+            qz: detSin(angle / 2),
+            qw: detCos(angle / 2),
+          },
+        );
+        const x = path === "ledge" ? 1.85 : 0;
+        const y = 40.1 + (0.956 + x * detSin(angle)) / detCos(angle);
+        const player = body(
+          app,
+          { x, y, z: 0 },
+          { shape: "capsule", radius: 0.44, halfHeight: 0.1 },
+          "kinematic",
+        );
+        world.add(player, CharacterController3D, {
+          skin: 0.016,
+          snap: path === "short" ? 0.01 : 0.28,
+        });
+        world.add(player, CharacterMotor3D);
+        if (path === "wall") {
+          const wall = world.spawn();
+          world.relate(wall, ChildOf, slope);
+          addTransform3D(world, wall, { x: 0.59, y: 1 });
+          world.add(wall, Collider3D, { hx: 0.0005, hy: 1.5, hz: 2 });
+        }
+        app.step();
+        expect(physics.character(player)!.support).toBe(slope);
+        drive(app, player, path === "ledge" ? 42 : 10.666301, 0, 0);
+        const motion = physics.character(player)!;
+        if (path === "wall") {
+          expect(motion.support).toBe(slope);
+          expect(motion.achieved.x).toBeCloseTo(0.1335, 3);
+        } else {
+          expect(motion.grounded).toBe(false);
+          expect(motion.support).toBe(NULL_ENTITY);
+        }
+      }
+    }),
+    platform,
+  ));
+
+test("a dynamic push, a kinematic deck and a thin skin retain their controller contacts", () =>
+  runTest(
+    Effect.gen(function* () {
+      // These poses start within the skin, where a floor contact can precede a push.
+      for (const [mode, x, y, z, vx, vz] of [
+        ["push", -0.19870594, 64.83563232, 6.54252815, 14.7979393, -6.6630578],
+        ["kinematic", -1.34784722, 64.83590057, 1.34784734, 2.03646753, -2.03646753],
+        ["thin", 1.67769969, 64.82021332, -2.39223528, 1.55036068, -12.93462944],
+      ] as const) {
+        const app = yield* buildApp(builder());
+        const { world } = app;
+        const physics = app.get(Physics3D);
+        const slab = { hx: 8.25, hy: 0.25, hz: 8.25, membership: 1, filter: 2 };
+        const floor = body(
+          app,
+          { x: mode === "push" ? -slab.hx : 0, y: 63.75, z: 0 },
+          slab,
+          mode === "kinematic" ? "kinematic" : "fixed",
+        );
+        const crate =
+          mode === "push"
+            ? body(app, { x: 1, y: 63.75, z: 0 }, { ...slab, hx: 1 }, "dynamic")
+            : NULL_ENTITY;
+        if (crate) world.setField(crate, RigidBody3D, "gravityScale", 0);
+        const player = body(
+          app,
+          { x, y, z },
+          { shape: "capsule", radius: 0.44, halfHeight: 0.38, membership: 2, filter: 1 },
+          "kinematic",
+        );
+        world.add(player, CharacterController3D, {
+          skin: mode === "thin" ? 0.0005 : 0.016,
+          snap: 0.28,
+          mass: 1,
+        });
+        world.add(player, CharacterMotor3D);
+        app.step();
+        expect(physics.character(player)?.grounded).toBe(true);
+        const generation = world.getField(player, CharacterMotor3D, "generation");
+        expect(
+          driveMotor3D(world, player, generation, {
+            x: vx,
+            z: vz,
+            halfHeight: 0.1,
+            acceleration: 0,
+          }),
+        ).toBe(true);
+        app.step();
+        const result = physics.character(player)!;
+        expect(result.firstContact).toBe(floor);
+        expect(result.normals.length).toBeGreaterThan(0);
+        expect(result.support).toBe(crate || floor);
+        if (crate) expect(world.getField(crate, Velocity3D, "x")).toBeGreaterThan(0);
+      }
+    }),
+    platform,
+  ));
+
+test("accelerating along a wall preserves a warmed public sweep", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const { player, wall } = course(app);
+      // An interacting dynamic body puts the controller in the committed query scene.
+      body(app, { ...origin, x: -10, y: 2 }, {}, "dynamic");
+      app.step();
+      const physics = app.get(Physics3D);
+      const box = { shape: "box" as const, hx: 0.25, hy: 0.25, hz: 0.25 };
+      const pose = { ...origin, x: -5, y: 1 };
+      const right = { ...origin, x: 1 };
+      const hit = createHitBuffer3D();
+      expect(physics.sweepFirst(box, pose, right, 2, hit)).toBe(false);
+      const warm = physics.queryStats();
+      for (let i = 0; i < 40; i++) drive(app, player, 10, 1 + i * 0.15, 42);
+      const contact = physics.character(player)!;
+      expect(contact.firstContact).toBe(wall);
+      expect(contact.normals.some((n) => n.x < -0.99)).toBe(true);
+      expect(physics.sweepFirst(box, pose, right, 2, hit)).toBe(false);
+      const after = physics.queryStats();
+      expect(after.wasmAllocs).toBe(warm.wasmAllocs);
+      expect(after.jsAllocs).toBe(warm.jsAllocs);
+    }),
+    platform,
+  ));
+
+test("a grounded dash cannot cross a wall even when its destination is clear", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const { player, wall } = course(app);
+      app.step();
+      const motor = app.get(Physics3D).staticMotor(player);
+      const next = motor.advance(motor.checkpoint(), 120, 0, 0, app.stepDt);
+      drive(app, player, 120, 0, 0);
+      expect(motor.checkpoint()).toEqual(next);
+      expect(next.firstContact).toBe(wall);
+      expect(next.center.x).toBeCloseTo(0.044, 3);
+    }),
+    platform,
+  ));
+
+test("a real climb cannot snap through a step to the floor behind it", () =>
+  runTest(
+    Effect.gen(function* () {
+      const slab = { shape: "box" as const, hx: 5, hy: 0.25, hz: 8.25, z: 0 };
+      const geometry = geometryCatalog3D([
+        {
+          kind: "compound",
+          name: "step",
+          parts: [
+            { ...slab, x: -5, y: -0.25 },
+            { ...slab, x: 5, y: 0.03 },
+          ],
+        },
+      ]);
+      const app = yield* buildApp(builder(true, geometry));
+      const { world } = app;
+      const step = body(app, { ...origin, y: 64 }, { shape: "compound", geometry: 0 });
+      const player = body(
+        app,
+        { x: -1.6266666667, y: 64.836, z: 0 },
+        { shape: "capsule", radius: 0.44, halfHeight: 0.38 },
+        "kinematic",
+      );
+      world.add(player, CharacterController3D, {
+        skin: 0.016,
+        snap: 0.28,
+        stepHeight: 0.33,
+        stepWidth: 0.2,
+      });
+      world.add(player, CharacterMotor3D);
+      app.step();
+      for (let frame = 0; frame < 24; frame++) drive(app, player, 6.4, 0, 0);
+      const at = world.get(player, Transform3D);
+      expect(at.x).toBeGreaterThan(0.5);
+      expect(at.y).toBeCloseTo(64.836 + 0.28, 2);
+      expect(app.get(Physics3D).character(player)!.support).toBe(step);
+    }),
+    platform,
+  ));
 
 test("the committed placement may be grounded and its first dash slides once at the skin", () =>
   runTest(
@@ -204,6 +654,97 @@ test("reject incompatible dependencies, stale placements and non-representable i
     platform,
   ));
 
+test("a speculative command cannot move the authoritative capsule or leak across restore", () =>
+  runTest(
+    Effect.gen(function* () {
+      const predicted = yield* buildApp(builder());
+      const reference = yield* buildApp(builder());
+      const { player } = course(predicted);
+      const other = course(reference).player;
+      predicted.step();
+      reference.step();
+      const physics = predicted.get(Physics3D);
+      const motor = physics.staticMotor(player);
+      const start = motor.checkpoint();
+      const state = predicted.world.snapshot();
+      const speculative = { ...start, center: { ...start.center, x: -4 } };
+      motor.advance(speculative, 14, 0, 0, predicted.stepDt);
+      drive(predicted, player, 14, 0, 0);
+      drive(reference, other, 14, 0, 0);
+      expect(predicted.world.stateHash()).toBe(reference.world.stateHash());
+
+      motor.advance(motor.checkpoint(), 0, 6, 0, predicted.stepDt);
+      drive(predicted, player, -6, 0, 0);
+      drive(reference, other, -6, 0, 0);
+      expect(predicted.world.stateHash()).toBe(reference.world.stateHash());
+
+      predicted.world.restore(state);
+      const restored = physics.staticMotor(player);
+      restored.advance(restored.checkpoint(), 14, 0, 0, predicted.stepDt);
+      drive(predicted, player, 14, 0, 0);
+      drive(predicted, player, -6, 0, 0);
+      expect(predicted.world.stateHash()).toBe(reference.world.stateHash());
+    }),
+    platform,
+  ));
+
+test("actor edits and changing walls give the same motion as a fresh restore", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const fresh = yield* buildApp(builder());
+      const { world } = app;
+      const { player, wall } = course(app);
+      const crate = () =>
+        body(app, { ...origin, x: 6, y: 2 }, { membership: 4, filter: 5 }, "dynamic");
+      world.setField(player, CharacterMotor3D, "braking", 0);
+      world.setField(player, Collider3D, "membership", 0x8000);
+      let box = crate();
+      app.step();
+      drive(app, player, 0, 0, 0);
+
+      function compare() {
+        drive(app, player, 0, 0, 0);
+        fresh.world.restore(world.snapshot());
+        drive(app, player, 12, 0, 0);
+        drive(fresh, player, 12, 0, 0);
+        expect(app.get(Physics3D).character(player)).toEqual(
+          fresh.get(Physics3D).character(player),
+        );
+        expect(world.stateHash()).toBe(fresh.world.stateHash());
+        return world.getField(player, Transform3D, "x");
+      }
+
+      world.destroyImmediate(box);
+      box = crate();
+      expect(compare()).toBeCloseTo(0.044, 2);
+      world.setField(player, Collider3D, "radius", 0.24);
+      expect(compare()).toBeCloseTo(0.244, 2);
+      world.setField(wall, Collider3D, "membership", 4);
+      expect(compare()).toBeCloseTo(0.444, 2);
+      world.setField(wall, Transform3D, "x", 1.125);
+      world.setField(wall, Collider3D, "membership", 1);
+      expect(compare()).toBeCloseTo(0.644, 2);
+      expect(compare()).toBeCloseTo(0.744, 2);
+      world.setField(wall, Collider3D, "sensor", true);
+      expect(compare()).toBeCloseTo(0.944, 2);
+      world.setField(wall, Transform3D, "x", 1.625);
+      world.setField(wall, Collider3D, "sensor", false);
+      expect(compare()).toBeCloseTo(1.144, 2);
+      world.setField(wall, Transform3D, "x", 2.125);
+      expect(compare()).toBeCloseTo(1.344, 2);
+      world.destroyImmediate(box);
+      world.setField(player, Collider3D, "membership", 0);
+      expect(compare()).toBeCloseTo(1.544, 2);
+      const child = world.spawn();
+      world.relate(child, ChildOf, player);
+      world.add(child, Collider3D, world.get(player, Collider3D));
+      world.remove(player, Collider3D);
+      expect(compare()).toBeCloseTo(1.744, 2);
+    }),
+    platform,
+  ));
+
 test("static lookup observes only this motor's net displacement before the next commit", () =>
   runTest(
     Effect.gen(function* () {
@@ -274,6 +815,180 @@ test("two motors sharing a mask cross a flush seam with independent targets and 
       expect(physics.character(other)!.support).toBe(floor);
       expect(physics.character(player)!.normals.some((n) => n.x < -0.99)).toBe(true);
       expect(physics.character(other)!.normals.some((n) => n.x < -0.99)).toBe(false);
+
+      physics.teleport(other, { x: -2, y: 0.836, z: 1 }, "clear");
+      expect(() => b.checkpoint()).toThrow(/stale/);
+      const next = a.advance(a.checkpoint(), -4, 0, 0, stepDt);
+      drive(app, player, -4, 0, 0);
+      expect(a.checkpoint()).toEqual(next);
+      const replacement = physics.staticMotor(other);
+      const moved = replacement.advance(replacement.checkpoint(), 3, 0, 0, stepDt);
+      drive(app, other, 3, 0, 0);
+      expect(replacement.checkpoint()).toEqual(moved);
+      world.setField(far, Transform3D, "y", -2);
+      app.step();
+      expect(() => a.checkpoint()).toThrow(/stale/);
+      expect(() => replacement.checkpoint()).toThrow(/stale/);
+    }),
+    platform,
+  ));
+
+function sharedCourse(app: App) {
+  const { world } = app;
+  const scene = course(app);
+  const other = body(
+    app,
+    { x: 0, y: 0.78, z: 2 },
+    { ...world.get(scene.player, Collider3D), radius: 0.25, halfHeight: 0.5 },
+    "kinematic",
+  );
+  world.add(other, CharacterController3D, { skin: 0.03, snap: 0.12 });
+  world.add(other, CharacterMotor3D, { acceleration: 24 });
+  return { ...scene, other };
+}
+
+test("a peer becoming fixed invalidates only predictors that can hit it, in either binding order", () =>
+  runTest(
+    Effect.gen(function* () {
+      for (const peerFirst of [false, true]) {
+        const app = yield* buildApp(builder());
+        const { world, stepDt } = app;
+        const { player, other } = sharedCourse(app);
+        app.step();
+        const physics = app.get(Physics3D);
+        if (peerFirst) physics.staticMotor(other);
+        const retained = physics.staticMotor(player);
+        const peer = physics.staticMotor(other);
+        const predicted = retained.advance(retained.checkpoint(), 4, 0, 0, stepDt);
+        world.remove(other, CharacterMotor3D);
+        world.remove(other, CharacterController3D);
+        world.setField(other, RigidBody3D, "type", "fixed");
+        world.setField(other, Transform3D, "x", -4);
+        drive(app, player, 4, 0, 0);
+        expect(() => peer.checkpoint()).toThrow(/stale/);
+        expect(retained.checkpoint()).toEqual(predicted);
+
+        world.set(other, Collider3D, { membership: 1, filter: 2, sensor: true });
+        app.step();
+        expect(retained.checkpoint().geometryRevision).toBe(predicted.geometryRevision);
+        world.setField(other, Collider3D, "sensor", false);
+        app.step();
+        expect(() => retained.checkpoint()).toThrow(/stale/);
+        expect(physics.staticMotor(player).geometryRevision).not.toBe(predicted.geometryRevision);
+      }
+    }),
+    platform,
+  ));
+
+test("control handoffs preserve tied wall hits and bound the native prediction image", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const { world, stepDt } = app;
+      const { player, other, wall } = sharedCourse(app);
+      // A dash along z=0 hits the edges of both wall panels simultaneously.
+      world.setField(wall, Transform3D, "z", -0.5);
+      world.setField(wall, Collider3D, "hz", 0.5);
+      const panel = body(app, { x: 0.625, y: 0, z: 0.5 }, { hx: 0.125, hy: 3, hz: 0.5 });
+      world.setField(other, Transform3D, "z", 0);
+      app.step();
+      const physics = app.get(Physics3D);
+      const survivor = physics.staticMotor(player);
+      const start = survivor.checkpoint();
+      const expected = survivor.advance(start, 30, 0, 0, stepDt);
+      expect([wall, panel]).toContain(expected.firstContact);
+      physics.staticMotor(other);
+      // Rapier serializes pending updates too. Equal-size batches with the same
+      // live geometry must not retain an extra entry per departed owner.
+      const device = physics as Device;
+      const repeat = () => {
+        for (let i = 0; i < 32; i++) {
+          claimMotor3D(world, other, 1 + (i % 2));
+          app.step();
+          const peer = physics.staticMotor(other);
+          const small = peer.advance(peer.checkpoint(), 30, 0, 0, stepDt);
+          expect(small.center.x).toBeCloseTo(0.22, 3);
+          expect(survivor.advance(start, 30, 0, 0, stepDt)).toEqual(expected);
+        }
+        return device["predictions"].get(player)!.scene.native.serialize().byteLength;
+      };
+      const warmed = repeat();
+      expect(repeat()).toBeLessThanOrEqual(warmed);
+    }),
+    platform,
+  ));
+
+test("rebuilding a crouched character keeps its feet planted and respects headroom", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const { world } = app;
+      const { player } = course(app);
+      const physics = app.get(Physics3D);
+      app.step();
+      const generation = world.getField(player, CharacterMotor3D, "generation");
+      const driveHeight = (halfHeight: number) => {
+        expect(driveMotor3D(world, player, generation, { x: 0, z: 0, halfHeight })).toBe(true);
+        app.step();
+        return physics.character(player)!.halfHeight;
+      };
+      expect(driveHeight(0.1)).toBeCloseTo(0.1);
+      const ceiling = body(app, { ...origin, y: 1.3 }, { hx: 2, hy: 0.1, hz: 2 });
+      expect(driveHeight(0.1)).toBeCloseTo(0.1);
+      const y = world.getField(player, Transform3D, "y");
+      world.setField(player, RigidBody3D, "canSleep", false);
+      expect(driveHeight(0.1)).toBeCloseTo(0.1);
+      expect(world.getField(player, Transform3D, "y")).toBeCloseTo(y, 4);
+      world.setField(player, Collider3D, "radius", 0.43);
+      expect(driveHeight(0.38)).toBeCloseTo(0.1);
+      const saved = world.snapshot();
+      expect(driveHeight(0.38)).toBeCloseTo(0.1);
+      world.restore(saved);
+      expect(driveHeight(0.38)).toBeCloseTo(0.1);
+      world.destroyImmediate(ceiling);
+      app.step();
+      expect(driveHeight(0.38)).toBeCloseTo(0.38);
+    }),
+    platform,
+  ));
+
+test("different capsule sizes survive same-tick restore and removal of the first motor", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const { world, stepDt } = app;
+      const { player, other } = sharedCourse(app);
+      app.step();
+      const physics = app.get(Physics3D);
+      const a = physics.staticMotor(player);
+      const b = physics.staticMotor(other);
+      const saved = world.snapshot();
+      const fast = { x: 30, z: 0, halfHeight: 0.1, acceleration: 0 };
+      const slow = { x: 30, z: 0, acceleration: 24 };
+      const small = a.advance(a.checkpoint(), fast, stepDt);
+      const tall = b.advance(b.checkpoint(), slow, stepDt);
+      expect(small.center.x).toBeCloseTo(0.044, 3);
+      expect(tall.center.x).toBeCloseTo(0.4 / 60, 4);
+      world.restore(saved);
+      expect(() => a.checkpoint()).toThrow(/stale/);
+      expect(() => b.checkpoint()).toThrow(/stale/);
+      const first = physics.staticMotor(player);
+      const second = physics.staticMotor(other);
+      expect(second.advance(second.checkpoint(), slow, stepDt)).toEqual(tall);
+      expect(first.advance(first.checkpoint(), fast, stepDt)).toEqual(small);
+      driveMotor3D(world, player, world.getField(player, CharacterMotor3D, "generation"), fast);
+      driveMotor3D(world, other, world.getField(other, CharacterMotor3D, "generation"), slow);
+      app.step();
+      expect(first.checkpoint()).toEqual(small);
+      expect(second.checkpoint()).toEqual(tall);
+
+      world.destroyImmediate(player);
+      expect(() => first.checkpoint()).toThrow(/stale/);
+      const contact = second.advance(tall, 30, 0, 0, stepDt);
+      drive(app, other, 30, 0, 0);
+      expect(second.checkpoint()).toEqual(contact);
+      expect(contact.center.x).toBeCloseTo(0.22, 3);
+      expect(contact.halfHeight).toBe(0.5);
     }),
     platform,
   ));
@@ -1130,6 +1845,55 @@ test("a released buffer, vertical launch and edited settings bind to the committ
       driveMotor3D(world, player, generation, intent);
       app.step();
       expect(next).toEqual(fresh.checkpoint());
+    }),
+    platform,
+  ));
+
+test("a grouped post blocks predicted and restored movement until a committed replacement", () =>
+  runTest(
+    Effect.gen(function* () {
+      const deck = { shape: "box", ...origin, hx: 8, hy: 0.5, hz: 8 } as const;
+      const post = {
+        shape: "cylinder",
+        x: 1.5,
+        y: 1.5,
+        z: 0,
+        radius: 0.25,
+        halfHeight: 1,
+      } as const;
+      const geometry = geometryCatalog3D([
+        { kind: "compound", name: "blocked", parts: [deck, post] },
+        { kind: "compound", name: "open", parts: [deck] },
+      ]);
+      const app = yield* buildApp(builder(true, geometry));
+      const { world } = app;
+      const physics = app.get(Physics3D);
+      const { floor, wall, player } = course(app);
+      world.destroyImmediate(wall);
+      world.setField(floor, Collider3D, "shape", "compound");
+      world.setField(floor, Collider3D, "geometry", 0);
+      app.step();
+      const saved = world.snapshot();
+      const binding = physics.staticMotor(player);
+      let forecast = binding.checkpoint();
+      for (let i = 0; i < 12; i++) forecast = binding.advance(forecast, 12, 0, 0, app.stepDt);
+      const walk = () => {
+        for (let i = 0; i < 12; i++) drive(app, player, 12, 0, 0);
+        return physics.staticMotor(player).checkpoint();
+      };
+      expect(walk()).toEqual(forecast);
+      expect(forecast.center.x).toBeCloseTo(0.794, 2);
+      expect(forecast.groundSurface).toBe(512);
+      const end = world.stateHash();
+      world.setField(floor, Collider3D, "geometry", 1);
+      app.step();
+      expect(() => binding.checkpoint()).toThrow(/stale/);
+      expect(walk().center.x).toBeGreaterThan(2);
+      const replacement = physics.staticMotor(player);
+      world.restore(saved);
+      expect(() => replacement.checkpoint()).toThrow(/stale/);
+      expect(walk()).toEqual(forecast);
+      expect(world.stateHash()).toBe(end);
     }),
     platform,
   ));

@@ -19,6 +19,8 @@ export interface ParticleRows3D {
   readonly priority?: "impact" | "secondary" | "ambient";
   readonly count: number;
   worldPosition(row: number): Readonly<Vec3>;
+  /** Otherwise the velocity attribute is read in world space. */
+  worldVelocity?(row: number): Readonly<Vec3>;
   value(attribute: string, row: number): number | Readonly<Vec3>;
 }
 
@@ -40,6 +42,8 @@ export interface ParticleMaterial3D extends BlendOptions {
 }
 
 interface Appearance extends BlendOptions {
+  /** Fade over this view-space depth gap in metres. Zero keeps ordinary depth testing. */
+  readonly softDepthRange?: number;
   readonly material?: ParticleMaterial3D;
   readonly layer?: number;
   readonly order?: number;
@@ -57,6 +61,19 @@ export type ParticleOutput3D =
       readonly size?: Scalar | Readonly<Vec3>;
       /** XYZ angles in radians. Billboards use the Z rotation about the view axis. */
       readonly rotation?: Readonly<Vec3> | Scalar;
+      /** Velocity-stretched billboards align their height to projected world velocity. */
+      readonly billboardMode?: "camera" | "velocityStretched";
+      /** Seconds of projected motion added to the height. Defaults to 1. */
+      readonly stretchScale?: number;
+      /** Minimum stretched height in world units. */
+      readonly minLength?: number;
+      /** Texture cells are numbered from the top left, row by row. */
+      readonly flipbookCols?: number;
+      readonly flipbookRows?: number;
+      /** Zero-based frame or scalar particle attribute. Clamped to the sheet. */
+      readonly flipbookFrame?: Scalar;
+      /** Cross-fade from the integer frame to its successor. */
+      readonly flipbookBlend?: boolean;
       readonly lit?: boolean;
       /** Upper bound on vertex displacement in world units, added to the culling sphere. */
       readonly displacement?: number;
@@ -70,11 +87,15 @@ export type ParticleOutput3D =
     })
   | (Appearance & {
       readonly kind: "ribbon";
-      /** Consecutive live rows form one strip between worldPosition and this world-space attribute. */
-      readonly edge: string;
       readonly segment?: string;
       readonly breakDistance?: number;
-    })
+    } & (
+        | { /** Other edge in world space. */ readonly edge: string; readonly width?: never }
+        | {
+            /** Camera-facing full width in world units. */ readonly width: Scalar;
+            readonly edge?: never;
+          }
+      ))
   | {
       readonly kind: "light";
       readonly layer?: number;
@@ -84,14 +105,14 @@ export type ParticleOutput3D =
       readonly limit: number;
     };
 
-export interface Ribbon3DOptions extends BlendOptions {
+interface RibbonSettings extends BlendOptions {
+  readonly softDepthRange?: number;
   /** The sampler's clock drives uTime. */
   readonly material?: BlendOptions & {
     readonly shader: SurfaceProgram;
     readonly uniforms: SpatialMaterialValues["uniforms"];
   };
   readonly from: ParticlePoint3D;
-  readonly to: ParticlePoint3D;
   readonly seconds: number;
   readonly maxPoints: number;
   readonly breakDistance?: number;
@@ -102,6 +123,12 @@ export interface Ribbon3DOptions extends BlendOptions {
   readonly color?: number;
   readonly opacity?: number;
 }
+
+export type Ribbon3DOptions = RibbonSettings &
+  (
+    | { readonly to: ParticlePoint3D; readonly width?: never }
+    | { readonly width: number; readonly to?: never }
+  );
 
 export interface RibbonPoint3D {
   readonly from: Readonly<Vec3>;
@@ -165,12 +192,85 @@ export function sampleParticleMaterial3D(
 
 const outputs = new WeakMap<App, Map<ParticleBinding3D, () => boolean>>();
 
+function validateOutput(binding: Exclude<ParticleBinding3D, { kind: "light" }>) {
+  const label = binding.kind === "strip" ? "strip" : (binding.particles.emitter ?? binding.kind);
+  const invalid = (field: string, message: string) => {
+    throw new RangeError(`[graphics3D] ${label}.${field} ${message}`);
+  };
+  const { softDepthRange } = binding;
+  if (softDepthRange !== undefined) {
+    if (!Number.isFinite(softDepthRange) || softDepthRange < 0)
+      invalid("softDepthRange", "must be finite and nonnegative");
+    if (softDepthRange > 0 && binding.material)
+      invalid(
+        "softDepthRange",
+        "requires a standard particle material. Custom materials can read depthGap",
+      );
+  }
+  if (binding.kind === "ribbon" || binding.kind === "strip") {
+    const edge = binding.kind === "ribbon" ? binding.edge : binding.to;
+    const { width } = binding;
+    if ((edge === undefined) === (width === undefined))
+      invalid("width", "provide exactly one width or second edge");
+    if (
+      width !== undefined &&
+      !(typeof width === "number"
+        ? Number.isFinite(width) && width > 0
+        : binding.kind === "ribbon" && typeof width === "string" && width.length)
+    )
+      invalid("width", "must be a finite positive distance or a named width attribute");
+  }
+  if (binding.kind === "billboard" || binding.kind === "quad" || binding.kind === "mesh") {
+    const { billboardMode, stretchScale, minLength } = binding;
+    if (
+      billboardMode !== undefined &&
+      billboardMode !== "camera" &&
+      billboardMode !== "velocityStretched"
+    )
+      invalid("billboardMode", "must be camera or velocityStretched");
+    for (const [field, value] of Object.entries({ stretchScale, minLength })) {
+      if (value === undefined) continue;
+      if (!Number.isFinite(value) || value < 0) invalid(field, "must be finite and nonnegative");
+      if (billboardMode !== "velocityStretched") invalid(field, "requires velocityStretched");
+    }
+    if (billboardMode !== undefined && binding.kind !== "billboard")
+      invalid("billboardMode", "requires a billboard");
+    if (
+      billboardMode === "velocityStretched" &&
+      (binding.material || binding.blend === "multiply" || binding.blend === "subtract")
+    )
+      invalid("billboardMode", "velocityStretched requires a standard instanced billboard");
+    const {
+      flipbookCols = 1,
+      flipbookRows = 1,
+      flipbookFrame = 0,
+      flipbookBlend = false,
+    } = binding;
+    for (const [field, value] of Object.entries({ flipbookCols, flipbookRows }))
+      if (!Number.isSafeInteger(value) || value < 1) invalid(field, "must be a positive integer");
+    if (typeof flipbookFrame === "string" ? !flipbookFrame.length : !Number.isFinite(flipbookFrame))
+      invalid("flipbookFrame", "must be a finite number or a named scalar attribute");
+    if (typeof flipbookBlend !== "boolean") invalid("flipbookBlend", "must be boolean");
+    if (flipbookCols > 1 || flipbookRows > 1) {
+      if (!binding.texture)
+        invalid(flipbookCols > 1 ? "flipbookCols" : "flipbookRows", "requires a texture");
+      if (binding.material || binding.blend === "multiply" || binding.blend === "subtract")
+        invalid("flipbookFrame", "requires a standard instanced particle material");
+    } else if (binding.flipbookFrame !== undefined || flipbookBlend)
+      invalid(
+        binding.flipbookFrame !== undefined ? "flipbookFrame" : "flipbookBlend",
+        "requires a sheet with more than one cell",
+      );
+  }
+}
+
 function register(app: App, bindings: ParticleBinding3D[]) {
   const layers = app.get(Render).layers;
   for (const binding of bindings) {
     if (layers.defs[binding.layer ?? 0]?.space !== "world")
       throw new Error(`[graphics3D] ${binding.kind} requires a world layer`);
     if (binding.kind !== "light") {
+      validateOutput(binding);
       const blend = binding.material?.blend ?? binding.blend ?? "normal";
       if (!Object.hasOwn(blendModes, blend))
         throw new Error("[graphics3D] " + binding.kind + " unsupported blend: " + blend);
@@ -307,14 +407,14 @@ export function createRibbon3D(app: App, options: Ribbon3DOptions) {
         return;
       }
       const a = sampleParticlePoint3D(app, from, alpha);
-      const b = sampleParticlePoint3D(app, to, alpha);
+      const b = to ? sampleParticlePoint3D(app, to, alpha) : a;
       if (!a || !b) {
         if (options.onLoss === "cancel" || !points.length) stop();
         else state = "draining";
         return;
       }
       const start = revision(from);
-      const end = revision(to);
+      const end = to ? revision(to) : start;
       if (teleport || start !== startRevision || end !== endRevision) segment++;
       startRevision = start;
       endRevision = end;

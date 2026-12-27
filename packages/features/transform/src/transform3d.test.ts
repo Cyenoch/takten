@@ -119,7 +119,7 @@ test("a presentation root follows one simulation sample through pause, teleport 
             const pose = sampleTransform3D(world, body, alpha);
             presentation.set(root, Transform3D, { x: pose.m03 });
           },
-        FRAME_ORDER.views - 2,
+        FRAME_ORDER.poseInput,
       ),
   );
   const w = app.world,
@@ -322,7 +322,7 @@ test("visual changes before views and draw leave 2D allocation and snapshots ide
         ({ presentation }) =>
           () =>
             presentation.set(parent, Transform3D, { x: 3 }),
-        FRAME_ORDER.views - 2,
+        FRAME_ORDER.poseInput,
       )
       .presentationFrame(
         "camera",
@@ -363,6 +363,44 @@ test("visual changes before views and draw leave 2D allocation and snapshots ide
   expect(seen).toEqual([5, 10, 5, 10]);
   app.world.restore(baseline.world.snapshot());
   expect(sampleTransform3D(v, child, 0).m03).toBe(10);
+});
+
+test("presentation picks up retained column writes from add observers and between passes", () => {
+  const seen: number[] = [];
+  const app = buildTestApp(
+    createApp({ maxEntities: 4, presentationEntities: 4 })
+      .use(transform3D({ storage: "presentation" }))
+      .presentationFrame(
+        "adjust",
+        () => () => {
+          seen.push(sampleTransform3D(v, child, 1).m03);
+          x[slot] = -0;
+        },
+        FRAME_ORDER.views,
+      ),
+  );
+  const v = app.presentation;
+  const first = v.spawn(),
+    child = v.spawn(),
+    parent = v.spawn();
+  v.relate(child, ChildOf, parent);
+  addTransform3D(v, parent);
+  addTransform3D(v, child, { x: 2 });
+  v.addTag(parent, StaticTransform3D);
+  const { x } = v.columns(Transform3D);
+  const slot = v.slotOf(parent);
+  app.frame(0);
+  expect(sampleTransform3D(v, parent, 1).m03).toBe(-0);
+  v.onAdd(GlobalTransform3D, () => {
+    x[slot] = 3;
+  });
+  v.add(first, Transform3D);
+  app.frame(0);
+  x[slot] = 4;
+  app.frame(0);
+  expect(seen).toEqual([2, 5, 6]);
+  expect(transformStats3D(v)).toMatchObject({ staticEdits: 1, inherited: 1 });
+  expect(sampleTransform3D(v, child, 1).m03).toBe(2);
 });
 
 test("moving a transform-free group through ChildOf snaps only its branch", () => {

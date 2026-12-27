@@ -2,9 +2,9 @@ import type { AssetsApi } from "@takten/assets";
 import { spatialViewsForPreparation } from "@takten/camera";
 import type { App } from "@takten/core";
 import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
-import { defaultResidency, type ResidencyPolicy } from "@takten/graphics3d";
+import { defaultResidency, SpatialMaterials, type ResidencyPolicy } from "@takten/graphics3d";
 import { logger } from "@takten/log";
-import { postChain, trackRenderTimeline, worldOfCamera } from "@takten/render";
+import { Render, postChain, trackRenderTimeline, worldOfCamera } from "@takten/render";
 import type {
   RenderVariant,
   ModelSurfaceOptions,
@@ -19,7 +19,7 @@ import type {
   RenderSize,
   RenderFrameDiagnostic,
 } from "@takten/render";
-import { Container, Sprite, Texture, type Renderer } from "pixi.js";
+import { Container, Sprite, Texture, type Renderer, type TextureSource } from "pixi.js";
 import {
   Box3,
   Vector3,
@@ -32,17 +32,21 @@ import {
   Scene,
 } from "three";
 
-import type { PixiPlatform } from "../backend";
-import type { ViewOutput } from "../compositor";
+import type { PixiPlatform, PixiRenderOptions } from "../backend";
+import type { ViewOutput, WithSpatialSamples } from "../compositor";
 import type { FrameCounter } from "../stats";
 import { checkTargetOrder } from "../targetOrder";
-import { yieldWarmupTask } from "../warmupTask";
-import type { SpatialDevice } from "./device";
+import type { SpatialDevice, ViewSampling } from "./device";
 import { modelDescriptor, modelInstance, registerModels } from "./models";
 import { prepareIds, SpatialPicker } from "./pick";
 import { Cutaways } from "./cutaway";
-import { SpatialMaterials, surfaceWgsl } from "./programs";
+import { prepareSpatialCamera } from "./depth";
+import { surfaceWgsl } from "./programs";
 import { SpatialScene } from "./scene";
+import { reflectionSettings } from "./reflections";
+
+declare const ENGINE_SPATIAL_AA: boolean | undefined;
+declare const ENGINE_SPATIAL_SSR: boolean | undefined;
 
 export type SpatialOverlay = (
   scene: Scene,
@@ -55,13 +59,15 @@ interface Generation {
   readonly renderer: Renderer;
   readonly device: SpatialDevice;
   readonly scene: SpatialScene;
-  readonly picker: SpatialPicker;
+  readonly picker: SpatialPicker | undefined;
 }
 
 interface Output {
   readonly destination: number | undefined;
   readonly view: View3D;
 }
+
+const warmupSize = 4;
 
 const matches = (a: View3D, b: View3D) =>
   a.camera === b.camera && a.cameraWorld === b.cameraWorld && a.seat === b.seat;
@@ -104,6 +110,8 @@ export class SpatialFrame {
   readonly materials: SpatialMaterials;
   readonly cutaways: Cutaways;
   private completedStep: number | undefined;
+  private prepared: SpatialScene | undefined;
+  private preparation?: { scene: SpatialScene };
   private timeline: () => boolean;
   private readonly work: NonNullable<RenderFrameDiagnostic["spatial"]>["views"][number][] = [];
   private readonly viewCostList: ViewCost[] = [];
@@ -119,9 +127,12 @@ export class SpatialFrame {
     platform: PixiPlatform,
     private readonly textureOf: (handle: number) => Texture | undefined,
     private readonly visible: (entity: EntityId, of?: "presentation") => boolean,
-    residency?: Partial<ResidencyPolicy>,
+    private readonly options: Pick<
+      PixiRenderOptions,
+      "residency" | "contactShadows" | "ssr" | "spatialPicking"
+    >,
   ) {
-    this.policy = { ...defaultResidency, ...residency };
+    this.policy = { ...defaultResidency, ...options.residency };
     for (const [name, value] of Object.entries(this.policy)) {
       const minimum = name === "maxLoads" || name === "uploadBytesPerFrame" ? 1 : 0;
       if (!Number.isSafeInteger(value) || value < minimum)
@@ -129,11 +140,13 @@ export class SpatialFrame {
     }
     this.materials = new SpatialMaterials(app);
     this.cutaways = new Cutaways(app);
-    this.models = registerModels(assets, platform, app, this.policy);
+    // The registry can already have readers waiting while the device is opening.
+    this.models = registerModels(assets, platform, app, this.policy, "pending");
     this.timeline = trackRenderTimeline(app);
   }
 
   connect(renderer: Renderer, device: SpatialDevice, ledger?: PhysicalResourceLedger) {
+    this.models.budget.connect(device.backend);
     // Pixi applies blend modes to children. Replace every pixel, including transparent ones.
     const layer = new Container();
     const picture = layer.addChild(new Sprite());
@@ -153,8 +166,12 @@ export class SpatialFrame {
         ledger,
         this.policy,
         this.cutaways,
+        this.options.contactShadows,
       ),
-      picker: new SpatialPicker(this.app, device, () => this.timeline()),
+      picker:
+        this.options.spatialPicking === false
+          ? undefined
+          : new SpatialPicker(this.app, device, () => this.timeline()),
     };
   }
 
@@ -175,9 +192,12 @@ export class SpatialFrame {
   measure() {
     if (!this.generation) return;
     const scene = this.generation.scene.measure();
+    const costs = this.generation.device.textureCosts?.();
     return {
       ...scene,
-      ...this.generation.device.textureCosts?.(),
+      ...costs,
+      textureBytes: scene.textureBytes + (costs?.textureBytes ?? 0),
+      mipBytes: scene.mipBytes + (costs?.mipBytes ?? 0),
       targetBytes: scene.targetBytes + this.generation.device.targetBytes(),
       views: this.work.slice(),
     };
@@ -191,7 +211,8 @@ export class SpatialFrame {
     view: View3D,
     target: number | undefined,
     counter: FrameCounter,
-    draw?: () => void,
+    // A refreshed view also uses the compositor's transient attachments.
+    draw?: () => number,
     pixelRatio = 1,
     viewport = view.viewport,
   ) {
@@ -203,9 +224,10 @@ export class SpatialFrame {
     const instances = scene.instanceCount;
     const { device } = this.generation!;
     const captures = device.captures;
+    let graphBytes: number;
     this.measuring = true;
     try {
-      draw?.();
+      graphBytes = draw?.() ?? 0;
     } finally {
       this.measuring = false;
     }
@@ -256,9 +278,9 @@ export class SpatialFrame {
       draws: viewDraws,
       instances: viewInstances,
       ...(triangles !== undefined ? { triangles } : {}),
-      resolves: draw && samples > 1 ? 1 : 0,
+      resolves: draw && samples > 1 ? 1 + viewCaptures * (targetInfo?.opaqueResolves ?? 0) : 0,
       opaqueCopies: viewCaptures,
-      intermediateBytes: targetInfo?.bytes ?? 0,
+      intermediateBytes: (targetInfo?.bytes ?? 0) + graphBytes,
       depthBytes: targetInfo?.depthBytes ?? 0,
       resolveBytes: targetInfo?.resolveBytes ?? 0,
       multisampleBytes: targetInfo?.multisampleBytes ?? 0,
@@ -267,11 +289,18 @@ export class SpatialFrame {
   }
 
   discard() {
-    this.generation?.picker.discard();
+    this.generation?.picker?.discard();
+    this.releasePrepared();
+  }
+
+  private releasePrepared() {
+    this.prepared?.dispose();
+    this.prepared = undefined;
   }
 
   complete() {
-    this.generation?.picker.commit();
+    this.generation?.scene.endFrame();
+    this.generation?.picker?.commit();
     this.completedStep = this.app.stepIndex;
   }
 
@@ -307,16 +336,31 @@ export class SpatialFrame {
     return this.generation?.device.available === true;
   }
 
+  /** A replacement can finish loading on a different device than the one that requested it. */
+  readonly validateMaterialTexture = (source: TextureSource) => {
+    const device = this.generation?.device;
+    if (!device?.available)
+      throw new Error(
+        `[render-pixi] ${source.label}: cannot replace material texture without an active graphics device`,
+      );
+    device.validateMaterialTexture(source);
+  };
+
   pick(view: View3D, x: number, y: number): Promise<SpatialPick> {
     return (
-      this.generation?.picker.pick(view, x, y) ??
-      Promise.resolve({ kind: "unavailable", reason: "no active graphics device" })
+      this.generation?.picker?.pick(view, x, y) ??
+      Promise.resolve({
+        kind: "unavailable",
+        reason: this.generation ? "spatial picking disabled" : "no active graphics device",
+      })
     );
   }
 
   invalidate() {
+    this.preparation = undefined;
+    this.releasePrepared();
     this.completedStep = undefined;
-    this.generation?.picker.invalidate();
+    this.generation?.picker?.invalidate();
   }
 
   restore() {
@@ -333,14 +377,14 @@ export class SpatialFrame {
   }
 
   failedTarget(destination: number) {
-    this.generation?.picker.invalidateTarget(destination);
+    this.generation?.picker?.invalidateTarget(destination);
     for (const key of this.outputs)
       if (key.destination === destination) this.generation?.device.release(key);
   }
 
   refresh(texture: Texture) {
     this.generation?.device.refresh(texture);
-    this.generation?.picker.commit();
+    this.generation?.picker?.commit();
   }
 
   begin(
@@ -353,6 +397,8 @@ export class SpatialFrame {
     const generation = this.generation;
     if (!generation) return;
     const { device, scene, picker } = generation;
+    // A live frame takes back the startup scene. Reloads use a private scene.
+    if (this.preparation?.scene === scene) this.preparation = undefined;
     this.completedStep = undefined;
     this.work.length = 0;
     this.viewCostList.length = 0;
@@ -361,7 +407,7 @@ export class SpatialFrame {
     for (const { view } of targets) if (view.kind === "3d") active.push(view);
     this.cutaways.advance(seconds);
     scene.beginFrame(alpha, active);
-    picker.retain(views, targets);
+    picker?.retain(views, targets);
     for (let i = this.outputs.length - 1; i >= 0; i--) {
       const key = this.outputs[i]!;
       const retained =
@@ -398,6 +444,7 @@ export class SpatialFrame {
     const { renderer } = device;
     const scene = new Scene();
     const camera = new PerspectiveCamera(60, 1, 0.01, 100);
+    prepareSpatialCamera(camera, renderer);
     const check = () => {
       if (
         signal.aborted ||
@@ -442,19 +489,14 @@ export class SpatialFrame {
           if (part instanceof Mesh) part.castShadow = part.receiveShadow = true;
         });
       }
+      device.setQuality(tier);
       await generation.scene.stageRequired(model, check);
       check();
       await validatePass(gpu, () => {
         renderer.shadowMap.enabled = !!sun;
-        device.enter();
         try {
-          if ("extensions" in renderer && !renderer.extensions.has("KHR_parallel_shader_compile")) {
-            renderer.compile(scene, camera);
-            return;
-          }
-          return renderer.compileAsync(scene, camera);
+          return device.compile(scene, camera, key, warmupSize, tier);
         } finally {
-          device.leave();
           renderer.shadowMap.enabled = shadows;
         }
       });
@@ -463,7 +505,7 @@ export class SpatialFrame {
         const previous = renderer.shadowMap.enabled;
         try {
           renderer.shadowMap.enabled = !!sun;
-          device.draw(scene, camera, key, 4, 4, {
+          device.draw(scene, camera, key, warmupSize, warmupSize, {
             quality: tier,
             clearColor: 0,
             clearAlpha: 0,
@@ -511,18 +553,17 @@ export class SpatialFrame {
     signal: AbortSignal,
     progress: (n: number) => void,
     gpu: GPUDevice | undefined,
+    phase: "startup" | "current",
+    prepareAA?: (view: View3D, destination: number | undefined, samples: number) => Promise<void>,
   ) {
     const generation = this.generation;
     if (!generation || !generation.device.available) return;
     const { device } = generation;
     const renderer = device.renderer;
-    const current = () =>
-      !signal.aborted &&
-      generation === this.generation &&
-      device.available &&
-      device.renderer === renderer;
     const views = spatialViewsForPreparation(this.app, size);
     if (!views.length) {
+      this.preparation = undefined;
+      this.releasePrepared();
       progress(1);
       return;
     }
@@ -540,15 +581,26 @@ export class SpatialFrame {
             undefined,
             this.policy,
             this.cutaways,
+            this.options.contactShadows,
           );
+    const request = { scene };
+    this.preparation = request;
+    const current = () =>
+      request === this.preparation &&
+      !signal.aborted &&
+      generation === this.generation &&
+      device.available &&
+      device.renderer === renderer;
     try {
+      if (scene !== generation.scene) scene.inheritDeviceState(generation.scene);
       device.beginFrame(0, quality);
       const active = views.map(({ view }) => view);
-      scene.beginFrame(1, active);
+      scene.beginFrame(1, active, phase);
       while (scene.pending) {
-        await yieldWarmupTask();
+        await scene.stagePending(current);
         if (!current()) return;
-        scene.beginFrame(1, active);
+        // Resolve additions and removals against the live world before compilation.
+        scene.beginFrame(1, active, phase);
       }
       checkTargetOrder(
         views.flatMap(({ target }) => target ?? []),
@@ -574,20 +626,28 @@ export class SpatialFrame {
             });
             if (!current()) return;
           }
-          await validatePass(gpu, () => {
+          const linearOutput = () =>
+            quality === "high" &&
+            postChain(worldOfCamera(view, this.app.world), view.camera, quality).length > 0;
+          await validatePass(gpu, async () => {
             const prepared = scene.prepareView(view, destination);
-            device.enter();
+            const detach = device.bindSky(
+              prepared.scene,
+              prepared.camera,
+              view.viewport.width,
+              view.viewport.height,
+            );
             try {
-              if (
-                "extensions" in renderer &&
-                !renderer.extensions.has("KHR_parallel_shader_compile")
-              ) {
-                renderer.compile(prepared.scene, prepared.camera);
-                return;
-              }
-              return renderer.compileAsync(prepared.scene, prepared.camera);
+              await device.compile(
+                prepared.scene,
+                prepared.camera,
+                key,
+                warmupSize,
+                quality,
+                linearOutput(),
+              );
             } finally {
-              device.leave();
+              detach?.();
             }
           });
           if (!current()) return;
@@ -596,24 +656,35 @@ export class SpatialFrame {
           pass = "world3D resolve";
           await validatePass(gpu, () => {
             const draw = scene.prepareView(view, destination);
-            const hasPost =
-              postChain(worldOfCamera(view, this.app.world), view.camera, quality).length > 0;
-            device.draw(draw.scene, draw.camera, key, 4, 4, {
+            device.draw(draw.scene, draw.camera, key, warmupSize, warmupSize, {
               clearColor: view.clearColor,
               clearAlpha: 0,
               exposure: draw.exposure,
               filmic: draw.filmic,
-              linearOutput: quality === "high" && hasPost,
+              linearOutput: linearOutput(),
               programs: draw.programs,
+              softParticles: draw.softParticles,
+              surface: draw.surface,
+              edgeShadows: draw.edgeShadows,
+              quality,
+              reflections: this.reflections(view, destination),
             });
           });
           if (!current()) return;
-          pass = "selection";
-          await validatePass(gpu, () => {
-            const draw = scene.prepareView(view, destination);
-            prepareIds(device, draw.scene, draw.camera, this.app.world);
-          });
-          if (!current()) return;
+          if ((typeof ENGINE_SPATIAL_AA === "undefined" || ENGINE_SPATIAL_AA) && prepareAA) {
+            pass = "display antialiasing";
+            const target = device.viewTargetInfo?.(key);
+            if (target) await prepareAA(view, destination, target.samples);
+            if (!current()) return;
+          }
+          if (generation.picker) {
+            pass = "selection";
+            await validatePass(gpu, () => {
+              const draw = scene.prepareView(view, destination);
+              prepareIds(device, draw.scene, draw.camera, this.app.world);
+            });
+            if (!current()) return;
+          }
           progress(++completed / (views.length * 2));
         } catch (cause) {
           if (!current()) return;
@@ -629,12 +700,35 @@ export class SpatialFrame {
           device.release(key);
         }
       }
+      // Three drops a pipeline with its last material or render object. Let the
+      // live scene acquire the warmed programs before retiring their temporary owners.
+      if (scene !== generation.scene && current()) {
+        scene.releasePreparedShadows();
+        this.releasePrepared();
+        this.prepared = scene;
+      }
     } finally {
-      if (scene !== generation.scene) scene.dispose();
+      if (this.preparation === request) this.preparation = undefined;
+      if (scene !== generation.scene && scene !== this.prepared) scene.dispose();
     }
   }
 
-  readonly draw = (view: View3D, out: ViewOutput, target: Texture, linearHdr = false) => {
+  private reflections(view: View3D, destination?: number) {
+    if (
+      (typeof ENGINE_SPATIAL_SSR === "undefined" || ENGINE_SPATIAL_SSR) &&
+      this.options.ssr &&
+      this.app.get(Render).quality === "high"
+    )
+      return reflectionSettings(this.options.ssr, view, destination);
+    return undefined;
+  }
+
+  readonly draw = (
+    view: View3D,
+    out: ViewOutput,
+    target: Texture | WithSpatialSamples,
+    linearHdr = false,
+  ) => {
     if (!this.generation)
       throw new Error(`[render-pixi] camera ${view.camera}: spatial device unavailable`);
     const { renderer, scene, device, picker, layer, picture } = this.generation;
@@ -647,64 +741,108 @@ export class SpatialFrame {
     const vp = out.viewport ?? view.viewport;
     const width = Math.max(1, Math.round(vp.width * out.pixelRatio));
     const height = Math.max(1, Math.round(vp.height * out.pixelRatio));
-    const prepared = scene.prepareView(view, destination, width, height);
+    const prepared = scene.prepareView(view, destination, width, height, key, out.capture);
+    const reflections = out.capture ? undefined : this.reflections(view, destination);
     const restore = this.measuring ? scene.observeFallbacks() : undefined;
     const screen = destination === undefined && !out.capture;
+    // Editor helpers belong to the displayed color pass. They must never enter
+    // the depth and normal data shared with lighting, reflections and screenshots.
+    const roots =
+      screen && (this.overlay || this.inspectors.size)
+        ? prepared.scene.children.slice()
+        : undefined;
     const detach = screen ? this.overlay?.(prepared.scene, prepared.camera) : undefined;
     const cleanup = screen && this.inspectors.size ? new Array<() => void>() : undefined;
+    let release =
+      cleanup || restore || detach
+        ? () => {
+            try {
+              if (cleanup) for (const remove of cleanup.reverse()) remove();
+            } finally {
+              restore?.();
+              detach?.();
+            }
+          }
+        : undefined;
+    function paint(output: Texture, linear: boolean, sampling?: ViewSampling) {
+      picture.texture = device.draw(prepared.scene, prepared.camera, key!, width, height, {
+        sampling,
+        view,
+        frame: prepared.frame,
+        pass: out.capture ? "screenshot" : detach || cleanup?.length ? "overlay" : "display",
+        clearColor: view.clearColor,
+        clearAlpha: out.clear?.[3] ?? 1,
+        exposure: prepared.exposure,
+        filmic: prepared.filmic,
+        linearOutput: linear,
+        programs: prepared.programs,
+        softParticles: prepared.softParticles,
+        surface: prepared.surface,
+        edgeShadows: prepared.edgeShadows,
+        reflections,
+        roots,
+      });
+      try {
+        // Overlays belong only to the world draw, never to picking.
+        const close = release;
+        release = undefined;
+        close?.();
+        picture.setSize(vp.width, vp.height);
+        renderer.render({ container: layer, target: output, clear: false });
+      } finally {
+        picture.texture = Texture.EMPTY;
+      }
+      if (!out.capture)
+        picker?.stage(
+          { ...view, viewport: { ...vp } },
+          prepared.scene,
+          prepared.camera,
+          width,
+          height,
+          destination,
+        );
+    }
     try {
+      // Inspectors and overlays edit the complete graph.
+      if (!roots) scene.useVisibleRoots();
       if (cleanup) {
         for (const inspect of this.inspectors) {
           const remove = inspect(prepared.scene, prepared.camera);
           if (remove) cleanup.push(remove);
         }
       }
-      picture.texture = device.draw(prepared.scene, prepared.camera, key, width, height, {
-        view,
-        clearColor: view.clearColor,
-        clearAlpha: out.clear?.[3] ?? 1,
-        exposure: prepared.exposure,
-        filmic: prepared.filmic,
-        linearOutput: linearHdr,
-        programs: prepared.programs,
-      });
-    } finally {
-      try {
-        if (cleanup) for (const remove of cleanup.reverse()) remove();
-      } finally {
-        restore?.();
-        detach?.();
+      if (typeof target === "function") {
+        const sampling = device.sampling(prepared.scene);
+        target(sampling.samples, (output, linear) => paint(output, linear, sampling));
+      } else {
+        paint(target, linearHdr);
       }
-    }
-    picture.setSize(vp.width, vp.height);
-    try {
-      renderer.render({ container: layer, target, clear: false });
     } finally {
-      picture.texture = Texture.EMPTY;
+      if (!roots) scene.restoreRoots();
+      // Preparation can fail or the graph can cull a fully overwritten spatial draw.
+      release?.();
     }
-    if (!out.capture)
-      picker.stage(
-        { ...view, viewport: { ...vp } },
-        prepared.scene,
-        prepared.camera,
-        width,
-        height,
-        destination,
-      );
   };
 
   disconnect() {
+    this.preparation = undefined;
+    this.releasePrepared();
     this.completedStep = undefined;
     const generation = this.generation;
     this.generation = undefined;
     if (!generation) return;
+    this.models.budget.disconnect();
     this.outputs.length = 0;
     this.cutaways.resetFade();
     this.materials.invalidateWriters();
-    generation.picker.dispose();
+    generation.picker?.dispose();
     generation.layer.destroy({ children: true });
     generation.scene.dispose();
     return generation.device.dispose();
+  }
+
+  failRecovery(error: Error) {
+    this.models.budget.failRecovery(error);
   }
 
   dispose() {

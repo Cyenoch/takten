@@ -48,7 +48,16 @@ export const Velocity3D = defineComponent("Velocity3D", {
 
 /** One shape in the local frame, attached to the nearest RigidBody3D on this entity or an ancestor. */
 export const Collider3D = defineComponent("Collider3D", {
-  shape: enumField(["box", "sphere", "capsule", "cylinder", "hull", "trimesh", "heightfield"]),
+  shape: enumField([
+    "box",
+    "sphere",
+    "capsule",
+    "cylinder",
+    "hull",
+    "trimesh",
+    "heightfield",
+    "compound",
+  ]),
   /** Box half-extents in metres. */
   hx: f32(0.5),
   hy: f32(0.5),
@@ -77,7 +86,7 @@ export const Collider3D = defineComponent("Collider3D", {
   membership: u16(1),
   /** Layers to interact with. Both shapes must admit the other. */
   filter: u16(0xffff),
-  /** Use a shape name from the project's geometryCatalog3D for hulls, fixed triangle surfaces and fixed heightfields. An empty name selects no geometry. ECS stores its index or -1. */
+  /** Use a shape name from the project's geometryCatalog3D for hulls, fixed triangle surfaces, fixed heightfields and fixed compounds. An empty name selects no geometry. ECS stores its index or -1. */
   geometry: i32(-1),
 });
 

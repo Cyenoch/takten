@@ -18,6 +18,7 @@ import {
   type SceneLaunch,
   type SceneSelection,
   prepareScene,
+  prepareScenePresentation,
   provideScenes,
   scenesPlugin,
   type NameList,
@@ -31,6 +32,8 @@ import { Context, Effect, Exit, Scope } from "effect";
 import { loadFiles } from "./loadFiles";
 import { runtimeDefaults } from "./runtimeDefaults";
 import { notLoaded, withSceneData, type ScenesInSubpackages } from "./sceneData";
+
+declare const ENGINE_SPATIAL_SCENE: boolean;
 
 /** Launch selection and maps from the same compiled document snapshot. */
 export interface GameStart {
@@ -310,7 +313,16 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
     // Steps need the maps and clips of the scene. Players can do without an image.
     yield* loadFiles(app);
     const render = app.tryGet(Render);
-    if (render) yield* render.prepare(onPrepareProgress);
+    if (render) {
+      if (
+        (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) &&
+        host.name !== "headless" &&
+        render.spatial.kind === "rendered"
+      ) {
+        yield* Effect.try({ try: () => prepareScenePresentation(app), catch: (error) => error });
+        yield* render.prepare("startup", onPrepareProgress);
+      } else yield* render.prepare(onPrepareProgress);
+    }
     return { app, scene, launch };
   }).pipe(
     Effect.provideService(Platform, platform),

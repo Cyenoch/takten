@@ -74,7 +74,7 @@ export function prepareDevPage(
     const batchModules = code.modules;
     const renderer = yield* Effect.tryPromise({
       try: (signal) =>
-        devRenderer(project, assetsService, code.files, batchModules, signal, documents),
+        devRenderer(project, assetsService, code.files, batchModules, { signal, documents }),
       catch: (cause) => cause,
     });
     const selected = assetsService.runtimeAssets(scanAssets(project), {

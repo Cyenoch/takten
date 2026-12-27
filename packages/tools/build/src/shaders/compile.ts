@@ -1,5 +1,5 @@
 import type { UniformType } from "@takten/render";
-import { ShaderChecker, SURFACE_INPUTS } from "./check";
+import { ShaderChecker, SPATIAL_BUILTINS, SURFACE_INPUTS } from "./check";
 import { emitTargetCode } from "./emit";
 import { tokenizeWgsl } from "./lex";
 import { parseCommentDirectives, ShaderParser } from "./parse";
@@ -76,6 +76,7 @@ export function compileShaderProgram(
     if (
       commentDirs.target !== "planar" &&
       (Object.hasOwn(SURFACE_INPUTS, decl.name) ||
+        SPATIAL_BUILTINS.has(decl.name) ||
         spatialUniforms.has(decl.name) ||
         (commentDirs.target === "pbr" && standardUniforms.has(decl.name)) ||
         decl.name.startsWith("tk") ||
@@ -134,7 +135,7 @@ export function compileShaderProgram(
         );
       spatial.normal = true;
     }
-    const reads = (["map", "normal", "opaqueColor", "depth"] as const).filter(
+    const reads = (["map", "detail", "layers", "normal", "opaqueColor", "depth"] as const).filter(
       (input) => spatial?.[input === "opaqueColor" ? "color" : input],
     );
 

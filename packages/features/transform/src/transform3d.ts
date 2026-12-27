@@ -467,6 +467,13 @@ function propagation(world: World, state: SpatialWorld) {
   let topology = -1;
   let restored = world.restoreCount;
 
+  function markColumnEdits(source: Float64Array, prior: Float64Array) {
+    for (let i = 0; i < order.length; i++) {
+      const slot = entitySlot(order[i]!);
+      if (!Object.is(source[slot], prior[slot])) dirty[slot] = 1;
+    }
+  }
+
   function rebuild() {
     order.length = parents.length = 0;
     all.each((entity) => {
@@ -501,6 +508,15 @@ function propagation(world: World, state: SpatialWorld) {
     // Reuse a branch only if both sides of the last composition still agree.
     const rewound = restored !== world.restoreCount;
     restored = world.restoreCount;
+
+    // Retained columns can change between passes. Each parent replaces its local
+    // edit flag with the propagated result before its children read it.
+    let useScannedEdits = presentation;
+    if (useScannedEdits) {
+      dirty.fill(0);
+      for (const key of fields) markColumnEdits(current[key], cached[key]);
+    }
+
     stats.tested = order.length;
     stats.recomposed = stats.inherited = stats.reset = stats.staticEdits = 0;
     for (let i = 0; i < order.length; i++) {
@@ -509,7 +525,8 @@ function propagation(world: World, state: SpatialWorld) {
       const slot = entitySlot(entity);
       const parentSlot = entitySlot(parent);
       const known = owners[slot] === entity;
-      const edited = !known || !sameLocal(current, cached, slot);
+      const edited =
+        !known || (useScannedEdits ? dirty[slot] === 1 : !sameLocal(current, cached, slot));
       const reparented = previous.parent[slot] !== parent;
       const missing =
         changed && (!world.has(entity, GlobalTransform3D) || !world.has(entity, PrevTransform3D));
@@ -574,6 +591,8 @@ function propagation(world: World, state: SpatialWorld) {
         affine3D.multiply(local, above, local);
       }
       if (missing) {
+        // An add observer can edit a later row. Read the rest at composition time.
+        useScannedEdits = false;
         if (!world.has(entity, GlobalTransform3D)) world.add(entity, GlobalTransform3D);
         if (!world.has(entity, PrevTransform3D)) world.add(entity, PrevTransform3D);
       }
@@ -635,11 +654,19 @@ function visuals(app: App) {
   }
   const world = app.hasPresentation ? app.presentation : app.world;
   const state = register(app, world, true);
-  const propagate = (state.propagate ??= propagation(world, state));
-  return () => {
-    world.flush();
-    propagate();
-  };
+  if (!state.propagate) {
+    const propagate = propagation(world, state);
+    state.propagate = () => {
+      world.flush();
+      propagate();
+    };
+  }
+  return state.propagate;
+}
+
+/** Use the installed presentation transform pass without running a frame. */
+export function propagatePresentation3D(world: World) {
+  worlds.get(world)?.propagate?.();
 }
 
 const views: Plugin = {
@@ -647,7 +674,7 @@ const views: Plugin = {
   build(b) {
     b.relation(ChildOf);
     b.presentationComponent(...spatialComponents);
-    b.presentationFrame("transform3D.presentation.views", visuals, FRAME_ORDER.views - 1);
+    b.presentationFrame("transform3D.presentation.views", visuals, FRAME_ORDER.transforms);
     b.presentationFrame("transform3D.presentation.draw", visuals, FRAME_ORDER.draw - 1);
   },
 };

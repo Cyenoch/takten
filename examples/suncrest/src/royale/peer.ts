@@ -514,12 +514,12 @@ export function valleyPeer(
           if (current) current.draw(frame);
           else waiting?.(frame);
         },
-        FRAME_ORDER.views - 3,
+        FRAME_ORDER.poseInput,
       );
       b.presentationFrame(
         "valley.peer.sockets",
         () => (frame) => current?.attachments(frame),
-        FRAME_ORDER.views - 1,
+        FRAME_ORDER.sockets,
       );
       b.presentationFrame(
         "valley.peer.present",

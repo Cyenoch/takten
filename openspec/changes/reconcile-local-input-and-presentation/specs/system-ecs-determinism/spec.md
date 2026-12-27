@@ -18,6 +18,12 @@ An input-authoritative client SHALL reconcile from the latest validated local ch
 - **THEN** up to 16 replay synchronously, 17 through 32 stage at most eight older steps per frame, and longer or incomplete current histories request a new baseline
 - **AND** three consecutive frames that fail to close the gap trigger recovery, stale generations cannot publish and no partial result replaces the displayed state
 
+#### Scenario: Retire catch-up time with its controller
+
+- **WHEN** the steps due this frame would exceed 32 unconfirmed commands or a step hook requests a fresh control baseline
+- **THEN** the frame reports only steps already executed, and the old control phase discards its remaining time
+- **AND** the next controller can execute its first fixed step as soon as one step of time arrives
+
 #### Scenario: Replay without side effects
 
 - **WHEN** a suffix includes a buffered action, a held trigger and a delayed release

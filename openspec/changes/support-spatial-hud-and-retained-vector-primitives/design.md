@@ -16,6 +16,8 @@ Extend these controls and the retained drawing path. Use the published #10 view 
 
 `@takten/ui` owns the TSX props, node lifetime, placement, feedback pool, vector geometry description and diagnostics. `@takten/text` supplies glyph metrics. `@takten/render` supplies the common `ViewRef` and `VisualPoint` types. A visual point is a literal Vec3 position or a World-tagged full entity reference with optional socket and local offset. Use the same declaration for surface and particle consumers. `@takten/graphics3d` provides the displayed drawable and socket samples through the spatial registration, keeping the planar UI graph free of a mandatory spatial implementation. `@takten/render-pixi` draws the result. `@takten/build` compiles literal paths for the same tool and game revisions.
 
+Expose `setConcealed(node, concealed)` in `@takten/ui`. Update the node and invalidate its painted ancestors only on a visibility change. Reuse the same operation for tracked labels, shared transitions and timeline visibility. This keeps the layout box stable while allowing a stationary marker to disappear in a frame when no other paint changes.
+
 Add the spatial branch to the existing `Follow` and `Offscreen` props. Preserve the existing child and indicator content functions and the optional planar discriminator. Merge the method into `FloatingNumbers<K>`. Merge diagnostic counters into the existing UI inspection report. The following shapes describe additions.
 
 ```ts
@@ -33,6 +35,7 @@ export interface Offscreen3DProps extends Follow3DProps {
 export interface FloatingNumber3D<K extends string> {
   space: "3d";
   at: VisualPoint;
+  offset?: Readonly<Vec2>;
   value: number;
   look?: K;
   target?: WorldRef;
@@ -89,7 +92,13 @@ Resolve the explicit seat, camera World and destination generation at placement 
 
 Capture the displayed world hit point when the event arrives. Reproject this fixed point each frame. Deduplicate by timeline, complete view identity and occurrence before merging by that view, full target identity, look and configured time window. Include World instance and entity generation. Untargeted events never merge. Use the existing bounded pool. Prefer evicting the oldest entry among the lowest-priority looks and expose the decision in inspection. Bound occurrence memory to the retained playback window. Invalidate samples on branch or restore and suppress replayed presentation deliveries. Dispose placement and reactive subscriptions with their mount.
 
+Apply the optional offset in layer units after projecting the captured point. Reuse the pool's finite placement search with the bounds of the enlarged, outlined digits and their vertical travel. Check a growing total again when it needs more room. The layer owns those animated bounds and the active set for each view. Generic clipping middleware handles one anchor and its container, and force layout would move earlier hits during their lifetime. Let the game supply reserved screen rectangles for the current view in UI units. Apply the same clearance calculation as offscreen indicators to every candidate on every reprojection. Hide a value until there is room when the entire view is reserved.
+
+The once-event listener reconciles delivery identities before dispatch. For a merged total keep each rollback-aware contribution with its delivery, captured point and time. Rebuild the total and deduplication keys from surviving deliveries on restore. A changed first contribution also changes the anchor. When a correction spans frames, exclude unclaimed contributions until the listener reclaims them. Reuse their original timestamps. A slot with only unclaimed contributions can be recycled when the pool is full. Expiry, slot reuse and timeline changes discard the corresponding history.
+
 ### Retain geometry and measure the right cost
+
+For filled paths, bound intersection candidates by the edges' overlapping ranges and scan only active edges between consecutive vertices or crossings. Keep both winding rules and the existing span, band and byte limits. Reuse coincident corners within each mesh chunk while preserving triangle order across chunk boundaries. The UI owns this numeric geometry for both tooling and render backends.
 
 Use a shared quad with analytic coverage for arcs, sectors, radial fills and dashed arcs. Angles are clockwise radians and zero differs from a complete turn. Require finite coordinates, 0 ≤ inner ≤ outer and valid UI-unit stroke and dash lengths. Update sweep, paint and dash phase in instance storage. Key tessellated geometry by source geometry, fill rule, stroke joins and scale error bucket. Replace a changed polyline buffer as a geometry revision. Split on index or buffer limits in draw order. Apply ancestor transforms and rounded clips to rendered geometry and inspection just as for `Drawing`.
 

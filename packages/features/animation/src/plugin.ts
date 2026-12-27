@@ -136,7 +136,7 @@ export function animationPlugin(options: AnimationPluginOptions = {}): Plugin {
             dress();
           };
         },
-        FRAME_ORDER.views - 2,
+        FRAME_ORDER.animation,
       );
 
       b.system("postUpdate", "animation.ik", ({ world }) => {

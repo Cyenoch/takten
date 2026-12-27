@@ -30,7 +30,7 @@ import { isAdminDependency, isSharedAdminSource } from "./projectFiles";
 import { installedInputHashes } from "./snapshotDependencies";
 import { NO_DOCUMENTS, NO_PREFABS } from "./projectTypes";
 import { pixiStaticCode } from "./pixiStatic";
-import { platformFiles } from "./platformFiles";
+import { platformFiles, type BuildPlatform } from "./platformFiles";
 import { scenesInSubpackages } from "./assets";
 import { withFiles } from "./generatedFiles";
 import type { PublishedAssets } from "./runtime/assetPaths";
@@ -182,12 +182,17 @@ await runWebReplay(
 `;
 }
 
+/** A touch laptop can also have a trackpad, mouse or pen. */
+export const TOUCH_ONLY =
+  "(pointer: coarse) and (hover: none) and (not (any-pointer: fine)) and (not (any-hover: hover))";
+
 /** The page prompt and game suspension must always follow the same device query. */
 export function rotationQuery({ config }: Project): string | undefined {
   if (config.targets.web?.fit !== "contain") return;
   const { width, height } = config.viewSize;
   if (width === height) return;
-  return `(pointer: coarse) and (orientation: ${width > height ? "portrait" : "landscape"})`;
+  const input = config.targets.web.minimumViewport ? TOUCH_ONLY : "(pointer: coarse)";
+  return `${input} and (orientation: ${width > height ? "portrait" : "landscape"})`;
 }
 
 function webHost(project: Project, dev = false): string {
@@ -209,12 +214,13 @@ export function gameEntry(
     geometry3D,
     modelLayers,
     navigationInspection,
-  }: Partial<LooseRun> = {},
+    nativeWasm = [],
+  }: Partial<LooseRun> & { readonly nativeWasm?: readonly string[] } = {},
 ): string {
   const { imports, wrapScope } = entryPrelude(
     project,
     target,
-    assetPaths,
+    nativeWasm.length ? withFiles(assetPaths, nativeWasm, (path) => path) : assetPaths,
     scene,
     modelLayers,
     navigationInspection,
@@ -252,12 +258,24 @@ const boot = open(${target}Platform(), globalThis.__taktenStart);
 const platform = withAssetPaths(boot.host, published${assetPaths.remote ? ", boot.scope" : ""});
 runMiniGame(boot, platform, startGame(game, start, boot.start));
 `;
-    case "native":
+    case "native": {
+      // Bun AOT interprets modules discovered through a dynamic file path. A static source
+      // import compiles the solver with the game and shares the embedded file with fetchBytes.
+      const wasmImports = nativeWasm.map((path, i) => {
+        const specifier = JSON.stringify(`native-wasm:${path}`);
+        return `import source module${i} from ${specifier};
+import file${i} from ${specifier} with { type: "file" };`;
+      });
+      const wasm = nativeWasm.map(
+        (path, i) => `[${JSON.stringify(path)}, { module: module${i}, file: file${i} }]`,
+      );
       return `
 import { nativePlatform } from "@takten/platform/native";
+${wasmImports.join("\n")}
 import { nativeStart, runNative } from ${JSON.stringify(NATIVE_RUN)};${imports}
 await runNative(
   nativePlatform({
+    ${wasm.length ? `wasm: new Map([${wasm.join(",")}]),` : ""}
     title: ${JSON.stringify(project.config.name)},
     width: ${JSON.stringify(project.config.viewSize.width)},
     height: ${JSON.stringify(project.config.viewSize.height)},
@@ -266,6 +284,7 @@ await runNative(
   startGame(game, start, nativeStart()),
 );
 `;
+    }
     case "headless":
       return `
 import { headlessPlatform } from "@takten/platform/headless";${imports}
@@ -572,9 +591,30 @@ export interface RendererModules {
   readonly transform3D?: boolean;
   readonly graphics3D?: boolean;
   readonly webGPU?: boolean;
+  readonly ssr?: boolean;
+  readonly fxaa?: boolean;
+  readonly smaa?: boolean;
 }
 
 export type ReleaseInputs = RendererModules & Pick<BundleOptions, "files" | "imports">;
+
+function rendererDefines(platform: BuildPlatform, options: RendererModules) {
+  const graphics = options.graphics3D === true;
+  return {
+    // Headless runs load the same scene and timeline data without opening a renderer.
+    ENGINE_SPATIAL_SCENE: JSON.stringify(
+      platform === "headless" || options.transform3D === true || graphics,
+    ),
+    ENGINE_GRAPHICS3D: JSON.stringify(platform !== "headless" && graphics),
+    ENGINE_WEBGPU: JSON.stringify(
+      platform === "native" || (platform === "web" && options.webGPU === true),
+    ),
+    ENGINE_SPATIAL_SSR: JSON.stringify(graphics && options.ssr === true),
+    ENGINE_SPATIAL_AA: JSON.stringify(graphics && (options.fxaa === true || options.smaa === true)),
+    ENGINE_FXAA: JSON.stringify(graphics && options.fxaa === true),
+    ENGINE_SMAA: JSON.stringify(graphics && options.smaa === true),
+  };
+}
 
 export interface BundleOptions extends RendererModules {
   /** `import.meta.env.BUILD_ID`. */
@@ -598,7 +638,7 @@ export interface BundleOptions extends RendererModules {
   /** Run before the engine's own. */
   readonly plugins?: readonly Bun.BunPlugin[];
   /** False keeps the names and lines of a release, for stacks. */
-  readonly minify?: boolean;
+  readonly minify?: Bun.BuildConfig["minify"];
   /** Code by the expression that it replaces. */
   readonly define?: Readonly<Record<string, string>>;
   /** Keep `@takten/*` external so host tools share live module identity with the bundle. */
@@ -645,9 +685,9 @@ export function keepRead(
       }
       build.onLoad({ filter: /./ }, async ({ path, loader: inferred, with: attributes }) => {
         // Bun reports the extension's loader separately from an explicit import type.
-        const loader = explicitFiles.has(path)
-          ? "file"
-          : ((attributes?.type ?? inferred) as Bun.Loader);
+        const type = explicitFiles.has(path) ? "file" : (attributes?.type ?? inferred);
+        // Bun spells the import attribute "bytes" and the plugin loader "binary".
+        const loader = (type === "bytes" ? "binary" : type) as Bun.Loader;
         const known = given[path];
         if (known !== undefined) {
           if (path.endsWith(".wasm") && typeof known !== "string") verifyWasm(path, known);
@@ -749,14 +789,7 @@ export async function bundleCodeEntries(
         (target === "wechat" || target === "douyin") &&
           project.config.openDataContext !== undefined,
       ),
-      // Headless runs load the same scene and timeline data without opening a renderer.
-      ENGINE_SPATIAL_SCENE: JSON.stringify(
-        platform === "headless" || options.transform3D === true || options.graphics3D === true,
-      ),
-      ENGINE_GRAPHICS3D: JSON.stringify(
-        platform !== "headless" && platform !== "native" && options.graphics3D === true,
-      ),
-      ENGINE_WEBGPU: JSON.stringify(platform === "web" && options.webGPU === true),
+      ...rendererDefines(platform, options),
       ENGINE_VFX_AUTHORING: JSON.stringify(dev),
       ...options.define,
     },
@@ -1062,10 +1095,13 @@ export async function compileServerAot(
   return { warnings: aotProblems(project, target, result.logs) };
 }
 
-export interface NativeAotCompileOptions {
-  readonly transform3D?: boolean;
+export interface NativeAotCompileOptions extends Pick<
+  RendererModules,
+  "transform3D" | "graphics3D"
+> {
   /** Absolute path of the standalone executable to write. */
   readonly outfile: string;
+  readonly wasm?: ReadonlyMap<string, Uint8Array>;
   readonly buildId?: string;
   readonly modules?: ReadonlyMap<string, string>;
   readonly toolModules?: ReadonlySet<string>;
@@ -1105,7 +1141,9 @@ export async function compileNativeAot(
   };
   const forbiddenNative: Problem[] = [];
   const warnings: Problem[] = [];
-  const tsconfig = projectTsconfig(project);
+  const generatedConfig = join(project.root, ".takten/tsconfig.json");
+  const tsconfig =
+    projectTsconfig(project) ?? (existsSync(generatedConfig) ? generatedConfig : undefined);
   const result = await Bun.build({
     entrypoints: [entryPath],
     ...(Object.keys(given).length > 0 ? { files: virtualFiles(given) } : {}),
@@ -1120,9 +1158,7 @@ export async function compileNativeAot(
       "import.meta.env.PLATFORM": JSON.stringify("native"),
       ENGINE_VFX_AUTHORING: "false",
       "import.meta.env.BUILD_ID": JSON.stringify(buildId),
-      ...(options.transform3D !== undefined && {
-        ENGINE_SPATIAL_SCENE: JSON.stringify(options.transform3D),
-      }),
+      ...rendererDefines("native", options),
     },
     plugins: [
       forbidBrowserModulesPlugin(project, forbiddenNative, given),
@@ -1133,7 +1169,7 @@ export async function compileNativeAot(
         allowServer: false,
       }),
       platformFiles(dirname(project.entry), "native", options.imports),
-      wasmImports(),
+      wasmImports(options.wasm),
       toolsEffect(false, { allowPixi: false }),
       tsxAutoReactivePlugin({
         project,
@@ -1358,7 +1394,7 @@ export async function bundleCode(
   } = await bundleCodeEntries(
     project,
     target,
-    [{ key: "main", path: generatedEntry(project), source }],
+    [{ key: "main", path: generatedEntry(project, target), source }],
     options,
   );
   const entry = entries.get("main");
@@ -1412,6 +1448,8 @@ export async function buildIdOf(
     const options = {
       buildId: NO_BUILD_ID,
       splitting: false,
+      // Strip Bun's absolute module comments without renaming identifiers by frequency.
+      ...(target === "native" && { minify: { whitespace: true } }),
       ...renderer,
       ...(modules !== undefined && { modules }),
     };

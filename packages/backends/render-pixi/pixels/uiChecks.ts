@@ -3,7 +3,9 @@ import {
   Image,
   Text,
   Vector,
+  Show,
   signal,
+  setConcealed,
   inspectVectorGeometry,
   UiApi,
   type BoxProps,
@@ -172,7 +174,46 @@ const wash = () =>
     ],
   );
 
+async function sharedVisibility() {
+  const scene = await withInterface();
+  const ui = scene.app.get(UiApi);
+  const open = signal(false);
+  let group!: UiNode;
+  let target!: UiNode;
+  ui.mount(() => [
+    at(20, 30, 45, 45, { sharedId: "token", background: "#00ff00" }),
+    Show(open, () => {
+      target = at(20, 20, 45, 45, { sharedId: "token", background: "#00ff00", hit: "block" });
+      group = at(260, 100, 120, 100, { overflow: "hidden", opacity: 0.25 }, [
+        at(0, 0, 120, 100, {}, [target]),
+      ]);
+      return group;
+    }),
+  ]);
+  await Effect.runPromise(scene.assets.whenLoaded());
+  const frame = () => scene.app.frame(1 / 60);
+  frame();
+  frame();
+  open.set(true);
+  for (let i = 0; i < 5; i++) frame();
+  for (const hidden of [false, true, false]) {
+    setConcealed(group, hidden);
+    frame();
+    const rect = ui.rectOf(target);
+    const x = rect.x + rect.width / 2;
+    const y = rect.y + rect.height / 2;
+    const pixel = (await scene.pixels()).at(x, y);
+    check(
+      "transitioning child under " + (hidden ? "hidden" : "visible") + " ancestor",
+      close([hidden ? BLACK : GREEN], [pixel]) && (!hidden || !ui.hitTest(x, y)),
+      { pixel, x, y },
+    );
+  }
+  scene.dispose();
+}
+
 async function retainedHud() {
+  await sharedVisibility();
   for (const dpr of [1, 2]) {
     const scene = await withInterface(dpr, {}, true);
     const ui = scene.app.get(UiApi);
@@ -288,6 +329,16 @@ async function retainedHud() {
       dashBefore,
       shifted.at(269, 46),
     ]);
+    for (const hidden of [true, false]) {
+      setConcealed(clipped, hidden);
+      scene.frame();
+      const drawn = (await scene.pixels()).at(270, 140);
+      check(
+        (hidden ? "conceal" : "restore") + " inside static clips at " + dpr + "x",
+        close([hidden ? BLACK : RED], [drawn]),
+        drawn,
+      );
+    }
     scene.dispose();
   }
 }

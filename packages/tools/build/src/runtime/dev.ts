@@ -1,5 +1,5 @@
 import type { App } from "@takten/core";
-import { Platform, type PlatformApi, type PlatformSocket } from "@takten/platform";
+import { Platform, PlatformError, type PlatformApi, type PlatformSocket } from "@takten/platform";
 import { createRecorder, recordingToBytes } from "@takten/replay";
 import { Effect, type Scope } from "effect";
 
@@ -101,7 +101,13 @@ export function withRoomObservation(platform: PlatformApi): PlatformApi {
     globalThis as typeof globalThis & {
       __taktenRoomView?: {
         headers(url: string): Readonly<Record<string, string>> | undefined;
-        admission(url: string, status: number): void;
+        admission(url: string): ((status: number) => void) | undefined;
+        settled(roomIncarnation: string): void;
+        request(
+          phase: "waiting" | "cancelled",
+          key: string,
+          done: (answer: "ready" | "mismatch" | { reason: string }) => void,
+        ): (() => void) | undefined;
         open(url: string):
           | {
               url: string;
@@ -128,11 +134,28 @@ export function withRoomObservation(platform: PlatformApi): PlatformApi {
     const headers = room.headers(request.url);
     if (!headers) return platform.httpSend(request);
     const response = platform.httpSend({ ...request, header: { ...request.header, ...headers } });
-    if (request.method !== "POST") return response;
+    const admission = request.method === "POST" && room.admission(request.url);
+    if (!admission) return response;
     return response.pipe(
-      Effect.tap((response) => Effect.sync(() => room.admission(request.url, response.statusCode))),
-      Effect.tapError(() => Effect.sync(() => room.admission(request.url, 0))),
+      Effect.tap((response) => Effect.sync(() => admission(response.statusCode))),
+      Effect.tapError(() => Effect.sync(() => admission(0))),
     );
   };
-  return Object.assign(development, { connectSocket, httpSend });
+  const request = (phase: "waiting" | "cancelled", key: string) =>
+    Effect.callback<"ready" | "mismatch", PlatformError>((resume) => {
+      const stop = room.request(phase, key, (answer) =>
+        resume(
+          typeof answer === "string"
+            ? Effect.succeed(answer)
+            : Effect.fail(new PlatformError({ detail: answer.reason })),
+        ),
+      );
+      return stop && Effect.sync(stop);
+    });
+  const roomPlaytest: NonNullable<PlatformApi["roomPlaytest"]> = {
+    cancelled: (roomIncarnation) => Effect.asVoid(request("cancelled", roomIncarnation)),
+    settled: room.settled,
+    nextRound: (pool) => request("waiting", pool),
+  };
+  return Object.assign(development, { connectSocket, httpSend, roomPlaytest });
 }

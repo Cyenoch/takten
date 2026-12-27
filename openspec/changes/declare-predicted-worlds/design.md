@@ -115,6 +115,8 @@ export interface PredictionStats {
 export interface ClientPrediction<C, S, Cue> {
   submit(command: C, displayedTick: number): InputFrame<C>;
   state(): S | undefined;
+  checkpoint(): SelfFrame<S> | undefined;
+  onCheckpoint(consume: (frame: SelfFrame<S>) => void): () => void;
   sampleRemote(id: number, displayedTick: number): MotionSample3D | undefined;
   onCue(consume: (cue: Cue, frame: InputFrame<C>) => void): () => void;
   stats(): PredictionStats;
@@ -154,13 +156,29 @@ Resolve each `remoteMotion` component reference against `components` and each fi
 
 Include the presence of `remoteMotion` and its resolved slot, public field index and mask for each semantic in fixed order, including XYZ axis order and phase code order. Serialize these values independently of object identity. A changed binding invalidates compatibility even when all packet widths match.
 
+Include each projected sparse component's capacity in the fingerprint. Its row limit constrains which changes the client can install together.
+
 Keep target build IDs, recording layouts, presentation plans and the complete host simulation fingerprint separate. `audit-target-specific-game-budgets` supplies the pinned target graph. `compile-scene-presentation-bindings` supplies resolved simulation inputs. A visual edit can change the delivered files independently of the wire identity.
 
 ### Bind before traffic
 
+Publish each installed checkpoint synchronously from the prediction client after applying its public records and notifying spawns. Dispatch buffered baseline outcomes afterwards. The transport can supply several snapshots during one frame. Only the installer sees the matching private state and replica set for each snapshot. The presentation clock and correction callback can coalesce intermediate changes. A generic transport listener would run before validation and multipart assembly. The binding owns subscriptions and releases them on close.
+
 Use `appBuilder.use(world.plugin)` once, then `hostWorld` or `joinWorld` and the corresponding bind. In predicted mode defer the transport subscription until binding installs the handlers. A transport can signal connect synchronously when subscribed. Bind within `bindRoom` before the manager publishes a room. An App can have one live binding of the matching role and declaration. Each App owns its history, counters and callbacks. Only client binding constructs `model(app)`. Host unbind, client close and scope disposal retire their own listeners and pending work once. A binding failure closes the candidate before any Hello can be sent.
 
 `consume` supplies Arena input before the fixed step. `readSelf` reads the committed boundary. `priority` is the sole player visibility and ordering decision. Derive the existing visibility filter from it. The profile rejects a second player filter, player ownership transfers, claim channels and conflicting session rate overrides. Spectator visibility remains separately authorized. Ordinary replication retains its existing options.
+
+Within a priority, give each recipient's waiting actors a turn before repeating accepted updates. Use network ID to break initial ties. Move records to the back in their actual packet order only when the transport accepts or queues the delta. A shared clock or packet number alone would repeatedly favor the same ID within a packet. Keep deferred turns while projecting the latest authorized bytes. Skip records that cannot fit and use the remaining space for whole records in priority order. A fresh baseline starts a new rotation.
+
+For sparse projections, check the aggregate effect of the proposed packet against that recipient's accepted presence masks. The client releases all absent components before installing new ones, so a complete swap can arrive in either order. If the packet would overfill a store, reserve rows in priority order and defer blocked additions. A cyclic exchange or a release bundled with a large update can first publish a complete removal delta with the previously sent jump and all unrelated slots intact. Only the removed slots receive delivery credit. Recompute the remaining changes under the current visibility decision.
+
+When repacking a conflict, index releases by component slot in projected order. Reserve bytes and record slots for the releases that let the oldest eligible actor at that priority send its full change. One holder can release several needed slots. Try alternative combinations against the remaining budget, keeping track of failed requests over at most 14 slots. Emit each holder once in its original position and allow its full change if it still fits. A release alone preserves the holder's turn.
+
+When a change and its releases need separate packets, check for an eligible holder of every missing row before reserving any release. Reserve a same-priority release first. For each store, protect one row at its own releasing priority and below. Already free or relinquished rows use the weakest priority the change still needs. A removal sent on its own reserves only the rows explicitly promised to a same-priority change. Under pressure, select packet records and release sources from the same eligible set.
+
+If the actor next needs a different store, carry the earlier releases through that rotation so that holders cannot continually reclaim the next row. Each extension must introduce a new required store. Once the request repeats without extending the exchange, discard protections outside the current transfer. This bounds the chain by the number of stores even when traffic indefinitely defers a far holder. Spare rows remain available throughout. Commit reservations only with an accepted packet. A full update, loss of visibility, end of pending changes or a new baseline clears them.
+
+Use the ordered transport lane for prediction on adapters that can lose or reorder ordinary datagrams. A connection simulator configured for ordered delivery must preserve that order through the underlying transport as well. Advance occupancy only on accepted writes, including queued writes. Start the next view from its frozen baseline parts. The delivered version history still handles receipts and retransmissions independently.
 
 ### Validate before running
 

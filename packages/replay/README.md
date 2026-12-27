@@ -49,6 +49,8 @@ const MenuCommand = defineRecordedCommand("MenuCommand"); // 4 bytes (u32 code, 
 - **What differs:** with `reference`, a second App that behaves as recorded, the report names the entity, component and field.
 - **Restoring while recording** is fine. If the recording went through that state, it continues from there. Any other state is a jump: a loaded game, or the World of the host when a client joins. Then the recording ends with the last step before the jump, a warning names both steps, and a new recording starts with the new state. `recorder.ended()` gives the one before.
 - **Long sessions:** `keepSteps: N` keeps the last N to 2N steps, also by starting with a state.
+- **Checkpoints:** `ReplayCheckpoints` retains a cursor window, recent states spaced by measured step cost and a compressed archive. The default windows span 16 and 1,800 steps, with an archive interval of 300 steps. `byteLength` measures the snapshot bytes held by one replay, counting shared cursor and recent images once. When recording with `sameBeginning`, pass `recorder.firstStep` as the third argument to `record` to release earlier checkpoints. Use `fork()` for an independent attempt that shares existing snapshots, `dropAfter(step)` when replacing a suffix and `clear()` to release the replay's references.
+- **Raw recordings:** Binary and JSON files share repeated inputs. Resource widths and step positions use unsigned 32-bit values. The binary reader checks payload sizes and sparse run ranges before expanding the inputs. Use `recordingFromParsedJson(value)` to validate a raw recording when a host already parsed its JSON.
 
 ## Recordings that start with a state
 

@@ -1,4 +1,10 @@
-import { Assets } from "@takten/assets";
+import {
+  Assets,
+  prepared,
+  type AssetsApi,
+  type LoaderBinding,
+  type Preparation,
+} from "@takten/assets";
 import {
   DEFAULT_BUSES,
   soundTrim,
@@ -10,6 +16,7 @@ import {
   type BusId,
   type MusicStart,
   type MusicTrack,
+  type SoundProof,
   type VoiceId,
   type VoiceParams,
   type VoiceStart,
@@ -36,6 +43,7 @@ export type AudioAbiBindings = Pick<
   | "audioSeekVoice"
   | "audioVoicePos"
   | "audioSetBusGain"
+  | "audioSetBusEffects"
   | "audioSetSuspended"
 >;
 
@@ -151,14 +159,32 @@ export function nativeAudio(
           }
         }
 
-        const musicFibers = yield* FiberSet.make();
-        const runMusic = yield* FiberSet.runtimePromise(musicFibers)<never>();
-        const loadedSounds = new Map<number, string>();
+        const fibers = yield* FiberSet.make();
+        const runMusic = yield* FiberSet.runtimePromise(fibers)<never>();
+        const runLoad = yield* FiberSet.runtime(fibers)<never>();
         let nextSoundId = 1;
         let nextStreamSoundId = STREAM_SOUND_ID_BASE;
         let nextStreamVoiceId = STREAM_VOICE_ID_BASE;
-        const activeMusicStops = new Set<() => void>();
-        const activeVoices = new Set<VoiceId>();
+
+        const loader = assets.setLoader<DecodedSound>("sound", {
+          load: (path) =>
+            Effect.gen(function* () {
+              const bytes = yield* loadBytes(path);
+              const id = nextSoundId++;
+              const rc = resolvedBindings.audioLoadBytes(resolvedHostPtr, id, bytes);
+              if (rc < 0) {
+                const detail = readHostError(resolvedBindings, resolvedHostPtr);
+                return yield* new PlatformError({
+                  detail: `[audio-native] failed to decode sound "${path}" (code ${rc})${detail ? `: ${detail}` : ""}`,
+                });
+              }
+              return {
+                id,
+                duration: resolvedBindings.audioSoundDuration?.(resolvedHostPtr, id) ?? Infinity,
+              };
+            }),
+          unload: ({ id }) => resolvedBindings.audioUnload(resolvedHostPtr, id),
+        });
 
         const device = new NativeAudioDevice(
           resolvedBindings,
@@ -168,53 +194,21 @@ export function nativeAudio(
           runMusic,
           () => nextStreamSoundId++,
           () => nextStreamVoiceId++,
-          loadedSounds,
-          activeMusicStops,
-          activeVoices,
+          assets,
+          loader,
+          runLoad,
         );
 
-        const loader = assets.setLoader<number>("sound", {
-          load: (path) =>
-            Effect.gen(function* () {
-              const bytes = yield* loadBytes(path);
-              const soundId = nextSoundId++;
-              const rc = resolvedBindings.audioLoadBytes(resolvedHostPtr, soundId, bytes);
-              if (rc < 0) {
-                const detail = readHostError(resolvedBindings, resolvedHostPtr);
-                return yield* new PlatformError({
-                  detail: `[audio-native] failed to decode sound "${path}" (code ${rc})${detail ? `: ${detail}` : ""}`,
-                });
-              }
-              loadedSounds.set(soundId, path);
-              return soundId;
-            }),
-          unload(soundId) {
-            if (loadedSounds.delete(soundId)) {
-              resolvedBindings.audioUnload(resolvedHostPtr, soundId);
-            }
-          },
-        });
-
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            loader.release();
-            device.dispose();
-            for (const stopMusic of activeMusicStops) stopMusic();
-            activeMusicStops.clear();
-            for (const voiceId of activeVoices) {
-              resolvedBindings.audioStopVoice(resolvedHostPtr, voiceId, 0, 0);
-            }
-            activeVoices.clear();
-            for (const soundId of loadedSounds.keys()) {
-              resolvedBindings.audioUnload(resolvedHostPtr, soundId);
-            }
-            loadedSounds.clear();
-          }),
-        );
+        yield* Effect.addFinalizer(() => Effect.sync(() => device.dispose()));
 
         return device;
       }),
   };
+}
+
+interface DecodedSound {
+  readonly id: number;
+  readonly duration: number;
 }
 
 const FINISHED_POLL_INTERVAL_MS = 16;
@@ -224,9 +218,13 @@ class NativeAudioDevice implements AudioDevice {
   readonly output = { path: "native", pan: "native", rate: true, recovery: "seek" } as const;
   readonly musicLookahead = 0.05;
   private readonly finishedBuf = new Uint32Array(64);
+  private readonly loops = new Set<VoiceId>();
+  private readonly oneShots = new Set<VoiceId>();
+  private readonly activeMusicStops = new Set<() => void>();
   private readonly musicEndCallbacks = new Map<number, () => void>();
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private disposed = false;
+  private readonly pending = new Map<VoiceId, VoiceStart>();
 
   constructor(
     private readonly bindings: AudioAbiBindings,
@@ -236,42 +234,44 @@ class NativeAudioDevice implements AudioDevice {
     private readonly runMusic: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>,
     private readonly allocStreamSoundId: () => number,
     private readonly allocStreamVoiceId: () => number,
-    private readonly loadedSounds: Map<number, string>,
-    private readonly activeMusicStops: Set<() => void>,
-    private readonly activeVoices: Set<VoiceId>,
+    private readonly assets: AssetsApi,
+    private readonly loader: LoaderBinding<DecodedSound>,
+    private readonly runLoad: (task: Effect.Effect<void>) => void,
   ) {}
 
   dispose(): void {
     this.disposed = true;
-    this.stopPolling();
+    this.pending.clear();
     this.musicEndCallbacks.clear();
-  }
-
-  private ensurePolling(): void {
-    if (this.disposed || this.pollTimer !== undefined || !this.bindings.audioDrainFinishedVoices) {
-      return;
+    this.updatePolling();
+    for (const stopMusic of this.activeMusicStops) stopMusic();
+    for (const voices of [this.loops, this.oneShots]) {
+      for (const voice of voices) this.bindings.audioStopVoice(this.hostPtr, voice, 0, 0);
+      voices.clear();
     }
-    if (this.activeVoices.size === 0 && this.musicEndCallbacks.size === 0) return;
-    this.pollTimer = setInterval(() => this.drainFinishedVoices(), FINISHED_POLL_INTERVAL_MS);
+    this.loader.release();
   }
 
-  private stopPolling(): void {
-    if (this.pollTimer !== undefined) {
+  private updatePolling(): void {
+    const pendingEnd = this.oneShots.size > 0 || this.musicEndCallbacks.size > 0;
+    if (pendingEnd && !this.disposed && this.bindings.audioDrainFinishedVoices) {
+      this.pollTimer ??= setInterval(() => this.drainFinishedVoices(), FINISHED_POLL_INTERVAL_MS);
+    } else if (this.pollTimer !== undefined) {
       clearInterval(this.pollTimer);
       this.pollTimer = undefined;
     }
   }
 
   /** Drains sample-accurate naturally finished voice IDs from the Rust mixer. */
-  drainFinishedVoices(): void {
-    if (this.disposed || !this.bindings.audioDrainFinishedVoices) return;
+  private drainFinishedVoices(): void {
+    if (this.pollTimer === undefined || !this.bindings.audioDrainFinishedVoices) return;
     while (true) {
       const count = this.bindings.audioDrainFinishedVoices(this.hostPtr, this.finishedBuf);
       if (count <= 0) break;
       const n = Math.min(count, this.finishedBuf.length);
       for (let i = 0; i < n; i++) {
         const id = this.finishedBuf[i]!;
-        if (this.activeVoices.delete(id as VoiceId)) {
+        if (this.oneShots.delete(id as VoiceId) || this.loops.delete(id as VoiceId)) {
           this.host.voiceEnded(id as VoiceId);
         } else {
           const onEnded = this.musicEndCallbacks.get(id);
@@ -283,24 +283,78 @@ class NativeAudioDevice implements AudioDevice {
       }
       if (count < this.finishedBuf.length) break;
     }
-    if (this.activeVoices.size === 0 && this.musicEndCallbacks.size === 0) {
-      this.stopPolling();
-    }
+    this.updatePolling();
   }
 
   supports(feature: AudioFeature): boolean {
-    return feature === "pan" || feature === "pitch" || feature === "musicLayers";
+    return (
+      feature === "pan" ||
+      feature === "pitch" ||
+      feature === "musicLayers" ||
+      feature === "musicEffects" ||
+      feature === "lowpass" ||
+      feature === "highpass" ||
+      feature === "compressor"
+    );
+  }
+
+  prepareSounds(handles: readonly number[]): Preparation<readonly SoundProof[]> {
+    // The loader publishes only after the host has decoded the clip. Prefetch holds those exact versions.
+    return this.assets
+      .prefetch({
+        id: "native sounds",
+        revision: "1",
+        roots: handles.map((handle) => ({ asset: "sound", path: this.assets.nameOf(handle) })),
+      })
+      .pipe(
+        Effect.map((lease) => {
+          const proofs = handles.map((handle): SoundProof => ({
+            kind: "sound",
+            handle,
+            output: "native",
+            outputGeneration: 1,
+            revision: String(this.loader.get(handle)!.id),
+          }));
+          return prepared(proofs, () => {
+            if (this.disposed) return "audio device closed";
+            const state = lease.inspect();
+            return state.kind === "invalidated" ? state.reason : undefined;
+          });
+        }),
+      );
   }
 
   startVoice(voice: VoiceId, start: VoiceStart): void {
-    this.drainFinishedVoices();
-    const soundId = start.sound;
-    if (soundId <= 0 || !this.loadedSounds.has(soundId)) {
+    const sound = this.loader.get(start.sound);
+    if (sound) return this.play(voice, start, sound);
+    if (this.assets.declare("sound", start.path) !== start.sound) {
       this.host.voiceEnded(voice);
       return;
     }
-    const duration = this.bindings.audioSoundDuration?.(this.hostPtr, soundId) ?? Infinity;
-    const trim = start.loop ? soundTrim(this.host.levels[start.path], duration) : undefined;
+    this.pending.set(voice, start);
+    this.runLoad(
+      this.assets.whenLoaded([start.sound]).pipe(
+        Effect.match({
+          onFailure: (error) => {
+            if (!this.pending.delete(voice)) return;
+            log.error("cannot play {path}", { path: start.path, error });
+            this.host.voiceEnded(voice);
+          },
+          onSuccess: () => {
+            const current = this.pending.get(voice);
+            if (!current) return;
+            this.pending.delete(voice);
+            const ready = this.loader.get(current.sound);
+            if (ready) this.play(voice, current, ready);
+            else this.host.voiceEnded(voice);
+          },
+        }),
+      ),
+    );
+  }
+
+  private play(voice: VoiceId, start: VoiceStart, { id: soundId, duration }: DecodedSound): void {
+    const trim = soundTrim(this.host.levels[start.path], duration);
     const playable = trim?.duration ?? duration;
     const offset = start.loop
       ? (this.host.loopPosition?.(voice, playable) ?? start.from)
@@ -329,14 +383,20 @@ class NativeAudioDevice implements AudioDevice {
       this.host.voiceEnded(voice);
       return;
     }
-    this.activeVoices.add(voice);
-    if (!start.loop) {
-      this.ensurePolling();
+    if (start.loop) {
+      this.loops.add(voice);
+    } else {
+      this.oneShots.add(voice);
+      this.updatePolling();
     }
   }
 
   setVoice(voice: VoiceId, params: VoiceParams, seconds: number): void {
-    this.drainFinishedVoices();
+    const waiting = this.pending.get(voice);
+    if (waiting) {
+      this.pending.set(voice, { ...waiting, ...params });
+      return;
+    }
     this.bindings.audioSetVoice(
       this.hostPtr,
       voice,
@@ -348,12 +408,10 @@ class NativeAudioDevice implements AudioDevice {
   }
 
   stopVoice(voice: VoiceId, fadeSeconds: number): void {
-    this.drainFinishedVoices();
-    this.activeVoices.delete(voice);
+    if (this.pending.delete(voice)) return;
+    if (this.oneShots.delete(voice)) this.updatePolling();
+    else this.loops.delete(voice);
     this.bindings.audioStopVoice(this.hostPtr, voice, clampSeconds(fadeSeconds), 0);
-    if (this.activeVoices.size === 0 && this.musicEndCallbacks.size === 0) {
-      this.stopPolling();
-    }
   }
 
   openMusic(paths: readonly string[]): Promise<MusicTrack> {
@@ -426,7 +484,7 @@ class NativeAudioDevice implements AudioDevice {
     let lastOnEnded: (() => void) | undefined;
 
     const clearMusicEndCallback = () => {
-      if (primary) musicEndCallbacks.delete(primary.voiceId);
+      if (primary && musicEndCallbacks.delete(primary.voiceId)) this.updatePolling();
     };
 
     const registerMusicEndCallback = () => {
@@ -436,7 +494,7 @@ class NativeAudioDevice implements AudioDevice {
         musicEndCallbacks.set(primary.voiceId, () => {
           if (!stopped && !paused) onEnded();
         });
-        this.ensurePolling();
+        this.updatePolling();
       }
     };
 
@@ -554,12 +612,38 @@ class NativeAudioDevice implements AudioDevice {
   }
 
   setBusGain(bus: BusId, gain: number, seconds: number): void {
-    this.drainFinishedVoices();
     this.bindings.audioSetBusGain(this.hostPtr, bus, clampBusGain(gain), clampSeconds(seconds));
   }
 
-  setBusEffects(_bus: BusId, _effects: readonly BusEffect[], _seconds: number): void {
-    // DSP bus effects are unsupported in ABI v3 (declared honestly via supports()).
+  setBusEffects(bus: BusId, effects: readonly BusEffect[], seconds: number): void {
+    const chain = new Float32Array(effects.length * 5);
+    for (const [index, effect] of effects.entries()) {
+      const offset = index * 5;
+      switch (effect.type) {
+        case "lowpass":
+        case "highpass":
+          chain[offset] = effect.type === "lowpass" ? 1 : 2;
+          chain[offset + 1] = effect.frequency;
+          chain[offset + 2] = effect.resonance ?? -3;
+          break;
+        case "compressor":
+          chain[offset] = 3;
+          chain[offset + 1] = effect.threshold ?? -24;
+          chain[offset + 2] = effect.ratio ?? 4;
+          chain[offset + 3] = effect.attack ?? 0.003;
+          chain[offset + 4] = effect.release ?? 0.25;
+          break;
+        default:
+          throw new Error(`[audio-native] unsupported bus effect: ${effect.type}`);
+      }
+    }
+    const rc = this.bindings.audioSetBusEffects(this.hostPtr, bus, chain, clampSeconds(seconds));
+    if (rc < 0) {
+      const detail = readHostError(this.bindings, this.hostPtr);
+      throw new Error(
+        `[audio-native] failed to set effects on bus ${bus} (code ${rc})${detail ? `: ${detail}` : ""}`,
+      );
+    }
   }
 
   setTimelineSuspended(suspended: boolean): void {

@@ -83,3 +83,38 @@ Scene entry, recorded transitions and opted-in dynamic spawns through ordinary, 
 
 - **WHEN** an instance changes branch while a selected appearance loads, the old load completes and the new asset fails
 - **THEN** the obsolete version retires, the failure identifies the current part and asset, and a subsequent valid binding starts at the current pose with no replay of earlier effects
+
+### Requirement: Initial scene presentation for spatial warmup
+
+The rendered spatial player SHALL reconcile available start scene visuals and their world transforms after loading the initial files and before preparing the renderer. The first frame SHALL reuse each surviving display and its asset ownership. The operation SHALL leave the simulation, input, game event delivery and frame callbacks idle. A headless start SHALL skip visual preparation.
+
+#### Scenario: Prepare a mixed scene at step zero
+
+- **WHEN** a start scene has a spatial anchor, a visual child and a presentation camera
+- **THEN** renderer preparation sees their initial world poses and loaded assets before any frame
+- **AND** the first frame observes the same visual identities with no repeated publication
+
+#### Scenario: Cancel before the first frame
+
+- **WHEN** renderer preparation fails or is interrupted after the initial displays have been published
+- **THEN** startup releases the displays and their assets through the owning App scope, without advancing the game
+
+#### Scenario: Bind an authored surface during first-frame pose input
+
+- **WHEN** automatic startup preparation encounters a visible surface whose declared shader has no committed inputs yet
+- **THEN** it defers that drawable and prepares the rest of the scene, including validation of committed shaders
+- **AND** a writer committed at first-frame pose input supplies the actual material for the first draw
+
+#### Scenario: Require inputs outside automatic startup
+
+- **WHEN** an explicit preparation or a draw encounters a visible programmable surface with missing inputs, even before a completed frame or after device replacement
+- **THEN** the operation reports the entity and missing committed inputs
+
+#### Scenario: Configure the initial view from published scene parts
+
+- **WHEN** the start scene registers synchronous presentation setup during entry
+- **THEN** it can resolve all available parts of that visit once after publication and before propagation of presentation transforms
+- **AND** spatial preparation sees the configured camera, material inputs and visibility ranges at the current simulation tick
+- **AND** registration closes before this setup runs, so a later registration cannot run on a second preparation of the same visit
+- **AND** frame processing, explicit renderer preparation and device recovery do not run the setup again
+- **AND** setup failure aborts the launch and releases the scene through its normal scope

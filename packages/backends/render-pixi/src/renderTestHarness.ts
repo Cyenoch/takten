@@ -7,9 +7,11 @@ import { Effect, Layer } from "effect";
 import {
   BufferImageSource,
   DOMAdapter,
+  GCSystem,
   GlUboSystem,
   Matrix,
   Rectangle,
+  SystemRunner,
   Texture,
   type Geometry,
   type Renderer,
@@ -428,6 +430,8 @@ export function createMockOpenWebGPU(
       destroyed.renderer++;
     },
   } as unknown as Renderer;
+  renderer.gc = new GCSystem(renderer);
+  renderer.runners.postrender = new SystemRunner("postrender").add(renderer.gc);
 
   const opened: OpenRenderer = {
     renderer,

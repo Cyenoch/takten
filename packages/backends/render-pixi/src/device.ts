@@ -537,7 +537,7 @@ export interface OpenRenderer {
   readonly backend: GpuBackend;
   readonly readsAstc: boolean;
   /** Compiles what `what` needs, so that drawing it for the first time does not wait. Not within a frame. */
-  readonly compile: (what: Drawable) => Promise<void>;
+  readonly compile: (what: Drawable, current: () => boolean) => Promise<void>;
   /** Of WebGPU. */
   readonly device?: GPUDevice;
   /** Only WebGPU has submits. */

@@ -1,5 +1,5 @@
 import type { App, WorldRef } from "@takten/core";
-import type { Vec3 } from "@takten/math";
+import { v2, type Rect, type Vec2, type Vec3 } from "@takten/math";
 import {
   isVisualPointRef,
   projectUnclipped3D,
@@ -15,9 +15,10 @@ import { onCleanup } from "@takten/signals";
 import { easings } from "@takten/tween";
 
 import { bindBox, type BoxProps } from "../box";
+import { clearOccluded } from "../clearance";
 import { toRgbNumber } from "../color";
 import { createNode } from "../create";
-import { toLocal } from "../geometry";
+import { screenRect, toLocal } from "../geometry";
 import type { Label, UiNode } from "../node";
 import { resolveColor, type Color } from "../style";
 import type { Theme } from "../theme";
@@ -58,6 +59,17 @@ const SPOTS = [
   [0.8, -1.2],
   [-0.8, -1.2],
 ] as const;
+const SPATIAL_SPOTS = [
+  [0, 0],
+  [0, -1],
+  [1, 0],
+  [1, -1],
+  [-1, 0],
+  [-1, -1],
+  [0, 1],
+  [1, 1],
+  [-1, 1],
+] as const;
 
 export interface FloatingNumbersOptions<K extends string> {
   /** More looks, or others for `normal`, `strong` and `heal`. */
@@ -66,6 +78,8 @@ export interface FloatingNumbersOptions<K extends string> {
   readonly max?: number;
   /** Hits on one target within this many seconds become one number. Default 0.1; 0 shows each. */
   readonly merge?: number;
+  /** Screen rectangles in UI units to keep clear on every 3D projection. */
+  readonly avoid?: (view: View3D) => readonly Rect[];
   readonly format?: (value: number) => string;
   /** All that `format` can write. Default `0123456789+-.,%×!`. */
   readonly characters?: string;
@@ -88,6 +102,8 @@ export interface FloatingNumber3D<K extends string> {
   readonly space: "3d";
   /** Displayed point captured at event delivery and reprojected each frame. */
   readonly at: VisualPoint;
+  /** Preferred displacement from the projected point, in the layer's UI units. */
+  readonly offset?: Readonly<Vec2>;
   readonly value: number;
   /** Default "normal". */
   readonly look?: K;
@@ -101,7 +117,8 @@ export interface FloatingNumber3D<K extends string> {
 
 export interface FloatingNumberRetirement {
   readonly action: "evicted" | "rejected";
-  readonly reason: "lower-priority" | "oldest-equal-priority" | "below-pool-priority";
+  readonly reason:
+    "lower-priority" | "oldest-equal-priority" | "below-pool-priority" | "pending-replay";
   readonly incomingLook: string;
   readonly incomingPriority: number;
   readonly incomingOccurrence?: string | number;
@@ -138,11 +155,23 @@ export interface InspectedFloatingNumbers {
   readonly retirements: readonly FloatingNumberRetirement[];
 }
 
+interface Contribution {
+  readonly delivery: NonNullable<App["onceDelivery"]>;
+  readonly occurrence: string | number | undefined;
+  readonly time: number;
+  readonly value: number;
+  readonly worldX: number;
+  readonly worldY: number;
+  readonly worldZ: number;
+  readonly offsetX: number;
+  readonly offsetY: number;
+}
+
 interface Item extends Label {
   /** Still alive in the pool (`age < duration`); may be temporarily `visible: false` when offscreen in 3D. */
   active: boolean;
   is3D: boolean;
-  delivery: App["onceDelivery"];
+  readonly contributions: Contribution[];
   /** Has a new value, or also needs a place. Both wait for the frame, as many hits are pushed out before it. */
   pending: "value" | "place" | undefined;
   value: number;
@@ -151,10 +180,14 @@ interface Item extends Label {
   target: number | string | undefined;
   targetRef: WorldRef | undefined;
   viewRef: ViewRef | undefined;
+  viewport: Rect | undefined;
+  obstacles: readonly Rect[] | undefined;
   occurrence: string | number | undefined;
   worldX: number;
   worldY: number;
   worldZ: number;
+  offsetX: number;
+  offsetY: number;
   baseX: number;
   baseY: number;
   spotX: number;
@@ -164,6 +197,22 @@ interface Item extends Label {
   born: number;
   last: number;
   seq: number;
+}
+
+// Before the first reclaimed delivery, born is still Infinity. Use the
+// original display time to order totals that are waiting for replay.
+function birthTime(item: Item) {
+  return item.active ? item.born : item.contributions[0]!.time;
+}
+
+function retiresFirst(item: Item, current: Item) {
+  if (item.active !== current.active) return !item.active;
+  const priority = item.look.priority ?? 0;
+  const other = current.look.priority ?? 0;
+  if (priority !== other) return priority < other;
+  const born = birthTime(item);
+  const previous = birthTime(current);
+  return born < previous || (born === previous && item.seq < current.seq);
 }
 
 function viewKey(ref: ViewRef): string {
@@ -176,40 +225,48 @@ function occurrenceKey(ref: ViewRef, occurrence: string | number): string {
 
 /**
  * A pool of numbers that jump out of what was hit. Fill it from `app.onceEvent`, so that a rollback does not show one
- * twice. Nothing is made or laid out per hit.
+ * twice. The labels are reused without a layout per hit.
  */
 export class FloatingNumbers<K extends string = never> {
   private readonly looks: Readonly<Record<string, NumberLook>>;
+  private readonly styles: readonly NumberLook[];
   private readonly items: Item[] = [];
   private readonly max: number;
   private readonly merge: number;
+  private readonly avoid: FloatingNumbersOptions<K>["avoid"];
   private readonly fps: number;
   private readonly format: (value: number) => string;
   private readonly characters: string;
   private readonly occurrenceWindow: number;
   private readonly occurrenceCap: number;
   private readonly seenOccurrences = new Map<string, number>();
+  /** A rollback can span frames. A reclaimed delivery will not dispatch a second time. */
+  private readonly replaying = new Map<Contribution, Item>();
   private readonly retirements: FloatingNumberRetirement[] = [];
   /** Width of a digit, in font sizes. */
   private digit = 0.6;
+  private readonly advances = new Map<NumberLook, Map<string, number>>();
   private node: UiNode | undefined;
   private theme: Theme | undefined;
   private textVersion = -1;
   private timelineId = "";
   private restoreCount = 0;
   private time = 0;
+  private checkedTime = -1;
   private zoom = 1;
   private count = 0;
 
   constructor(options: FloatingNumbersOptions<K> = {}) {
     this.looks = { ...LOOKS, ...options.looks };
+    this.styles = Object.values(this.looks);
     this.max = options.max ?? 48;
     this.merge = options.merge ?? 0.1;
+    this.avoid = options.avoid;
     this.fps = options.fps ?? 0;
     this.characters = options.characters ?? "0123456789+-.,%×!";
     this.format = options.format ?? ((value) => String(Math.round(value)));
     let maxDuration = 1;
-    for (const look of Object.values(this.looks)) {
+    for (const look of this.styles) {
       if (look.duration > maxDuration) maxDuration = look.duration;
     }
     this.occurrenceWindow = Math.max(5, maxDuration * 4);
@@ -238,36 +295,18 @@ export class FloatingNumbers<K extends string = never> {
     if (!look) throw new Error(`[ui] floating numbers have no look "${name}"`);
     const same = target === undefined ? undefined : this.mergeable2D(target, look);
     if (same) {
-      same.value += value;
-      same.last = this.time;
-      same.pending ??= "value";
+      this.contribute(same, value, hit);
       return;
     }
-    const item = this.free2D(value, name, look);
+    const item = this.freeSlot(name, look) ?? this.replace2D(value);
     if (!item) return;
-    item.delivery = this.node.ui.services.onceDelivery?.();
     item.is3D = false;
-    item.active = true;
-    item.value = value;
-    item.lookName = name;
-    item.look = look;
     item.target = target;
     item.targetRef = undefined;
     item.viewRef = undefined;
-    item.occurrence = undefined;
-    item.worldX = hit.x;
-    item.worldY = hit.y;
-    item.worldZ = 0;
-    item.baseX = 0;
-    item.baseY = 0;
-    item.born = this.time;
-    item.last = this.time;
-    item.spotX = 0;
-    item.spotY = 0;
-    item.visible = true;
-    item.seq = this.count++;
-    item.order = look.fontSize * 1e6 + item.seq;
-    item.pending = "place";
+    item.viewport = undefined;
+    item.obstacles = undefined;
+    this.begin(item, name, look, value, hit);
   }
 
   push3D(hit: FloatingNumber3D<K | keyof typeof LOOKS>): void {
@@ -284,61 +323,102 @@ export class FloatingNumbers<K extends string = never> {
     this.pruneOccurrences();
     const occKey = occurrenceKey(view, occurrence);
     if (this.seenOccurrences.has(occKey)) return;
+    this.remember(occKey);
+    const same = target === undefined ? undefined : this.mergeable3D(view, target, name, look);
+    if (same) {
+      this.contribute(same, value, worldPt, occurrence, hit.offset);
+      return;
+    }
+
+    const item = this.freeSlot(name, look) ?? this.replace3D(name, look, view, occurrence);
+    if (!item) return;
+    item.is3D = true;
+    item.target = undefined;
+    item.targetRef = target ? { world: target.world, entity: target.entity } : undefined;
+    item.viewRef = { ...view };
+    this.begin(item, name, look, value, worldPt, occurrence, hit.offset);
+  }
+
+  private remember(occKey: string): void {
     this.seenOccurrences.set(occKey, this.time);
     if (this.seenOccurrences.size > this.occurrenceCap) {
       const oldest = this.seenOccurrences.keys().next().value;
       if (oldest !== undefined) this.seenOccurrences.delete(oldest);
     }
+  }
 
-    const same = target === undefined ? undefined : this.mergeable3D(view, target, name, look);
-    if (same) {
-      same.value += value;
-      same.last = this.time;
-      same.pending ??= "value";
-      return;
-    }
-
-    const item = this.free3D(name, look, view, occurrence);
-    if (!item) return;
-    item.delivery = this.node.ui.services.onceDelivery?.();
-    item.is3D = true;
+  private begin(
+    item: Item,
+    name: string,
+    look: NumberLook,
+    value: number,
+    at: Readonly<Vec2> & { readonly z?: number },
+    occurrence?: string | number,
+    offset?: Readonly<Vec2>,
+  ) {
+    this.forgetContributions(item);
     item.active = true;
-    item.value = value;
+    item.value = 0;
+    item.born = this.time;
+    item.occurrence = occurrence;
+    item.worldX = at.x;
+    item.worldY = at.y;
+    item.worldZ = at.z ?? 0;
+    item.offsetX = offset?.x ?? 0;
+    item.offsetY = offset?.y ?? 0;
     item.lookName = name;
     item.look = look;
-    item.target = undefined;
-    item.targetRef = target ? { world: target.world, entity: target.entity } : undefined;
-    item.viewRef =
-      view.destination === undefined
-        ? { world: view.world, entity: view.entity, seat: view.seat }
-        : {
-            world: view.world,
-            entity: view.entity,
-            seat: view.seat,
-            destination: view.destination,
-          };
-    item.occurrence = occurrence;
-    item.worldX = worldPt.x;
-    item.worldY = worldPt.y;
-    item.worldZ = worldPt.z;
     item.baseX = 0;
     item.baseY = 0;
-    item.born = this.time;
-    item.last = this.time;
     item.spotX = 0;
     item.spotY = 0;
-    item.visible = false;
+    item.visible = !item.is3D;
     item.seq = this.count++;
     item.order = look.fontSize * 1e6 + item.seq;
     item.pending = "place";
+    this.contribute(item, value, at, occurrence, offset);
+  }
+
+  private contribute(
+    item: Item,
+    value: number,
+    at: Readonly<Vec2> & { readonly z?: number },
+    occurrence?: string | number,
+    offset?: Readonly<Vec2>,
+  ) {
+    const delivery = this.node!.ui.services.onceDelivery?.();
+    if (delivery) {
+      item.contributions.push({
+        delivery,
+        occurrence,
+        value,
+        time: this.time,
+        worldX: at.x,
+        worldY: at.y,
+        worldZ: at.z ?? 0,
+        offsetX: offset?.x ?? 0,
+        offsetY: offset?.y ?? 0,
+      });
+    }
+    item.value += value;
+    item.last = this.time;
+    item.pending ??= "value";
+  }
+
+  private forgetContributions(item: Item): void {
+    if (this.replaying.size) for (const part of item.contributions) this.replaying.delete(part);
+    item.contributions.length = 0;
+  }
+
+  private release(item: Item): void {
+    this.forgetContributions(item);
+    item.active = false;
+    item.visible = false;
+    item.pending = undefined;
   }
 
   clear(): void {
-    for (const item of this.items) {
-      item.active = false;
-      item.visible = false;
-      item.pending = undefined;
-    }
+    for (const item of this.items) this.release(item);
   }
 
   /** Clears pool entries and occurrence deduplication state after a timeline rewind or restore. */
@@ -410,27 +490,70 @@ export class FloatingNumbers<K extends string = never> {
     if (!node) return;
     const current = node.ui.timelineId;
     const restoreCount = node.ui.services.restoreCount?.() ?? 0;
-    if (current !== this.timelineId || restoreCount !== this.restoreCount) {
-      const stepIndex = node.ui.services.stepIndex?.() ?? 0;
+    if (current !== this.timelineId) {
+      this.clearTimeline();
+      this.restoreCount = restoreCount;
+      return;
+    }
+    if (restoreCount !== this.restoreCount) {
+      this.restoreCount = restoreCount;
       this.seenOccurrences.clear();
+      this.retirements.length = 0;
+      this.replaying.clear();
       for (const item of this.items) {
-        if (
-          current === this.timelineId &&
-          item.active &&
-          item.delivery?.live &&
-          item.delivery.step < stepIndex
-        ) {
-          if (item.viewRef && item.occurrence !== undefined)
-            this.seenOccurrences.set(occurrenceKey(item.viewRef, item.occurrence), item.last);
-          continue;
-        }
+        item.value = 0;
+        item.born = Infinity;
+        item.last = -Infinity;
         item.active = false;
         item.visible = false;
         item.pending = undefined;
+        for (const part of item.contributions) this.replaying.set(part, item);
       }
-      this.timelineId = current;
-      this.restoreCount = restoreCount;
-      this.retirements.length = 0;
+    }
+    if (!this.replaying.size && this.checkedTime === this.time) return;
+    this.checkedTime = this.time;
+
+    const stepIndex = node.ui.services.stepIndex?.() ?? 0;
+    for (const [part, item] of this.replaying) {
+      if (!part.delivery.live || part.delivery.step >= stepIndex) continue;
+      this.replaying.delete(part);
+      if (item.viewRef && part.occurrence !== undefined) {
+        const key = occurrenceKey(item.viewRef, part.occurrence);
+        if (this.seenOccurrences.has(key)) continue;
+        this.remember(key);
+      }
+      if (part.time < item.born) {
+        item.born = part.time;
+        item.occurrence = part.occurrence;
+        item.worldX = part.worldX;
+        item.worldY = part.worldY;
+        item.worldZ = part.worldZ;
+        item.offsetX = part.offsetX;
+        item.offsetY = part.offsetY;
+        item.pending = "place";
+      }
+      item.last = Math.max(item.last, part.time);
+      item.active = true;
+      item.value += part.value;
+      item.pending ??= "value";
+    }
+
+    // An event can request a slot before this frame's placement pass.
+    // Retain the original amount and anchor of a faded subtotal only
+    // while a later delivery can still reclaim it.
+    for (const item of this.items) {
+      if (!item.active && !item.contributions.length) continue;
+      if (this.step(this.time - item.last) < item.look.duration) continue;
+      const waiting =
+        this.replaying.size &&
+        item.contributions.some(
+          (part) =>
+            this.replaying.has(part) && this.step(this.time - part.time) < item.look.duration,
+        );
+      if (waiting) {
+        item.active = false;
+        item.visible = false;
+      } else this.release(item);
     }
   }
 
@@ -485,10 +608,12 @@ export class FloatingNumbers<K extends string = never> {
     const { font } = this.theme;
     const styleOf = (size: number) => ({ font, size, lineHeight: 1, weight: "bold" }) as const;
     this.digit = node.ui.text.layout("0", styleOf(100)).width / 100;
+    this.advances.clear();
+    for (const item of this.items) if (item.active) item.pending ??= "value";
     node.labels = {
       items: this.items,
       characters: this.characters,
-      fonts: Object.values(this.looks).map((look) => ({
+      fonts: this.styles.map((look) => ({
         style: styleOf(look.fontSize),
         outlineWidth: OUTLINE,
         outlineColor: 0x000000,
@@ -519,19 +644,11 @@ export class FloatingNumbers<K extends string = never> {
 
     const theme = node.theme.current();
     if (theme !== this.theme || node.ui.text.version !== this.textVersion) this.describe(node);
-    const looks = Object.values(this.looks);
-    const colors = looks.map((look) => toRgbNumber(resolveColor(look.color, theme)));
-
-    // First expire finished entries and project active 3D entries so spot placement knows screen coordinates.
+    let lastView: View3D | undefined;
+    let obstacles: readonly Rect[] | undefined;
+    // Measure all changed totals before choosing a spot, including simultaneous hits.
     for (const item of this.items) {
       if (!item.active) continue;
-      const age = this.step(this.time - item.last);
-      if (age >= item.look.duration) {
-        item.active = false;
-        item.visible = false;
-        item.pending = undefined;
-        continue;
-      }
       if (item.is3D) {
         const through = item.viewRef ? this.resolveView3D(item.viewRef, view) : undefined;
         if (!through || !(scale > 0 && Number.isFinite(scale))) {
@@ -552,28 +669,43 @@ export class FloatingNumbers<K extends string = never> {
           item.visible = false;
           continue;
         }
-        item.baseX = local.x;
-        item.baseY = local.y;
-        item.visible = true;
-      } else {
-        item.visible = true;
+        item.baseX = local.x + item.offsetX;
+        item.baseY = local.y + item.offsetY;
+        item.viewport = through.viewport;
+        if (this.avoid && lastView !== through) {
+          lastView = through;
+          obstacles = this.avoid(through);
+        }
+        item.obstacles = obstacles;
+      }
+      item.visible = true;
+      if (item.pending) {
+        item.font = this.styles.indexOf(item.look);
+        item.color = toRgbNumber(resolveColor(item.look.color, theme));
+        this.write(item);
+      }
+      if (item.is3D) {
+        const inset = this.fitSpot(item, 0, 0);
+        if (!inset) {
+          item.visible = false;
+          continue;
+        }
+        item.baseX += inset.x;
+        item.baseY += inset.y;
       }
     }
 
-    // Format and find non-overlapping spots for pending items.
+    // Keep the previous displacement through re-projection whenever it still fits.
     for (const item of this.items) {
-      if (!item.active || !item.pending) continue;
-      item.font = looks.indexOf(item.look);
-      item.color = colors[item.font] as number;
-      this.write(item);
-      if (item.pending === "place") {
-        if (item.visible) {
-          this.findSpot(item);
-          item.pending = undefined;
-        }
-      } else {
-        item.pending = undefined;
+      if (!item.visible) continue;
+      if (item.pending === "place") this.findSpot(item);
+      else if (item.is3D) {
+        const { spotX, spotY } = item;
+        const spot = spotX || spotY ? this.fitSpot(item, spotX, spotY) : undefined;
+        const displaced = (spotX || spotY) && (!spot || spot.x !== spotX || spot.y !== spotY);
+        if (displaced || this.coveredAt(item, spotX, spotY, 1) > 0) this.findSpot(item);
       }
+      item.pending = undefined;
     }
 
     // Apply pose (pop, fade, rise, world/screen anchor).
@@ -642,11 +774,15 @@ export class FloatingNumbers<K extends string = never> {
     );
   }
 
-  private allocateSlot(value: number, lookName: string, look: NumberLook): Item {
+  private freeSlot(lookName: string, look: NumberLook): Item | undefined {
+    for (const item of this.items) {
+      if (!item.active && !item.contributions.length) return item;
+    }
+    if (this.items.length >= this.max) return undefined;
     const item: Item = {
       active: false,
       is3D: false,
-      delivery: undefined,
+      contributions: [],
       visible: false,
       text: "",
       font: 0,
@@ -657,16 +793,20 @@ export class FloatingNumbers<K extends string = never> {
       color: 0,
       order: 0,
       pending: undefined,
-      value,
+      value: 0,
       lookName,
       look,
       target: undefined,
       targetRef: undefined,
       viewRef: undefined,
+      viewport: undefined,
+      obstacles: undefined,
       occurrence: undefined,
       worldX: 0,
       worldY: 0,
       worldZ: 0,
+      offsetX: 0,
+      offsetY: 0,
       baseX: 0,
       baseY: 0,
       spotX: 0,
@@ -682,57 +822,47 @@ export class FloatingNumbers<K extends string = never> {
   }
 
   /** A slot, or that of the least important number: small, or nearly gone. None if the new one is less important. */
-  private free2D(value: number, lookName: string, look: NumberLook): Item | undefined {
+  private replace2D(value: number): Item | undefined {
     let least: Item | undefined;
     let worth = Math.abs(value);
     for (const item of this.items) {
-      if (!item.active) return item;
+      if (!item.active) {
+        if (!least || retiresFirst(item, least)) least = item;
+        continue;
+      }
+      if (least && !least.active) continue;
       const left = 1 - (this.time - item.last) / item.look.duration;
       if (Math.abs(item.value) * left > worth) continue;
       least = item;
       worth = Math.abs(item.value) * left;
     }
-    if (this.items.length >= this.max) return least;
-    return this.allocateSlot(value, lookName, look);
+    return least;
   }
 
   /** Priority-then-oldest capacity retirement for spatial feedback, recording every decision for inspection. */
-  private free3D(
+  private replace3D(
     lookName: string,
     look: NumberLook,
     view: ViewRef,
     occurrence: string | number,
   ): Item | undefined {
-    for (const item of this.items) {
-      if (!item.active) return item;
-    }
-    if (this.items.length < this.max) {
-      return this.allocateSlot(0, lookName, look);
-    }
     let victim: Item | undefined;
-    let victimPriority = Infinity;
     for (const item of this.items) {
-      const p = item.look.priority ?? 0;
-      if (
-        victim === undefined ||
-        p < victimPriority ||
-        (p === victimPriority &&
-          (item.born < victim.born || (item.born === victim.born && item.seq < victim.seq)))
-      ) {
-        victim = item;
-        victimPriority = p;
-      }
+      if (!victim || retiresFirst(item, victim)) victim = item;
     }
     if (!victim) return undefined;
+    const victimPriority = victim.look.priority ?? 0;
     const incomingPriority = look.priority ?? 0;
-    const rejected = victimPriority > incomingPriority;
+    const rejected = victim.active && victimPriority > incomingPriority;
     this.recordRetirement({
       action: rejected ? "rejected" : "evicted",
-      reason: rejected
-        ? "below-pool-priority"
-        : victimPriority < incomingPriority
-          ? "lower-priority"
-          : "oldest-equal-priority",
+      reason: !victim.active
+        ? "pending-replay"
+        : rejected
+          ? "below-pool-priority"
+          : victimPriority < incomingPriority
+            ? "lower-priority"
+            : "oldest-equal-priority",
       incomingLook: lookName,
       incomingPriority,
       incomingOccurrence: occurrence,
@@ -741,7 +871,7 @@ export class FloatingNumbers<K extends string = never> {
       victimPriority,
       victimOccurrence: victim.occurrence,
       victimView: victim.viewRef,
-      victimBorn: victim.born,
+      victimBorn: birthTime(victim),
     });
     return rejected ? undefined : victim;
   }
@@ -758,14 +888,59 @@ export class FloatingNumbers<K extends string = never> {
     item.text = this.format(item.value);
     item.width = item.text.length * this.digit * look.fontSize;
     item.height = look.fontSize;
+    // A late hit can catch an older one even if their starting boxes are clear.
+    // Reserve the full vertical path once, including the pop of a merged value.
+    if (item.is3D) {
+      // Number labels draw isolated glyphs, without pair kerning.
+      let advances = this.advances.get(look);
+      if (!advances) {
+        const node = this.node!;
+        const style = node.labels!.fonts[item.font]!.style;
+        advances = new Map();
+        for (const char of this.characters) {
+          const layout = node.ui.text.layout(char, style);
+          advances.set(char, layout.glyphs[0]?.advance ?? layout.width);
+        }
+        this.advances.set(look, advances);
+      }
+      let width = 0;
+      for (const char of item.text) width += advances.get(char) ?? look.fontSize;
+      const scale = Math.max(1, look.pop);
+      item.width = (width + 2 * OUTLINE) * scale;
+      item.height = (item.height + 2 * OUTLINE) * scale + Math.abs(look.rise);
+    }
   }
 
   /** Beside the numbers that do not fade yet, as long as there is room near the hit. */
   private findSpot(item: Item): void {
     let best = Infinity;
-    for (const [sx, sy] of SPOTS) {
-      const x = sx * item.width;
-      const y = sy * item.height;
+    const direction = item.is3D && item.offsetX < 0 ? -1 : 1;
+    let width = item.width;
+    let height = item.height;
+    if (item.is3D) {
+      // The preferred position already fits this viewport.
+      if (!this.coveredAt(item, 0, 0, 1)) {
+        item.spotX = item.spotY = 0;
+        return;
+      }
+      for (const other of this.items) {
+        if (
+          other === item ||
+          !other.visible ||
+          !other.viewRef ||
+          !sameViewRef(other.viewRef, item.viewRef!)
+        )
+          continue;
+        width = Math.max(width, other.width);
+        height = Math.max(height, other.height);
+      }
+      width += 2;
+      height += 2;
+    }
+    for (const [sx, sy] of item.is3D ? SPATIAL_SPOTS : SPOTS) {
+      const spot = this.fitSpot(item, sx * width * direction, sy * height);
+      if (!spot) continue;
+      const { x, y } = spot;
       const covered = this.coveredAt(item, x, y, best);
       if (covered >= best) continue;
       best = covered;
@@ -775,21 +950,70 @@ export class FloatingNumbers<K extends string = never> {
     }
   }
 
+  /** Constrain the entire path to this seat after applying the layer's transform. */
+  private fitSpot(item: Item, x: number, y: number): Vec2 | undefined {
+    if (item.viewport) {
+      const node = this.node!;
+      const { scale, safeArea, width, height } = node.ui.viewport.peek();
+      const view = item.viewport;
+      const bounds = screenRect(node, {
+        x: item.baseX + x - item.width / 2,
+        y: item.baseY + y - (item.height + item.look.rise) / 2,
+        width: item.width,
+        height: item.height,
+      });
+      const left = Math.max(safeArea.left, view.x / scale);
+      const top = Math.max(safeArea.top, view.y / scale);
+      const right = Math.min(width - safeArea.right, (view.x + view.width) / scale) - bounds.width;
+      const bottom =
+        Math.min(height - safeArea.bottom, (view.y + view.height) / scale) - bounds.height;
+      let spot = {
+        x: v2.clamp(bounds.x, left, Math.max(left, right)),
+        y: v2.clamp(bounds.y, top, Math.max(top, bottom)),
+      };
+      if (item.obstacles?.length) {
+        const clear = clearOccluded(
+          spot,
+          { left, top, right, bottom },
+          0,
+          0,
+          bounds.width,
+          bounds.height,
+          item.obstacles,
+          item.look.rise > 0,
+        );
+        if (!clear) return;
+        spot = clear;
+      }
+      if (spot.x !== bounds.x || spot.y !== bounds.y) {
+        const from = toLocal(node, bounds.x, bounds.y);
+        const to = toLocal(node, spot.x, spot.y);
+        x += to.x - from.x;
+        y += to.y - from.y;
+      }
+    }
+    return { x, y };
+  }
+
   /** Area that other numbers take from it there. Stops counting at `enough`. */
   private coveredAt(item: Item, x: number, y: number, enough: number): number {
     let covered = 0;
     for (const o of this.items) {
       if (o === item || !o.visible || o.pending === "place") continue;
       if (item.is3D !== o.is3D) continue;
+      // Leave settled labels in place while a changing total finds room.
+      if (item.is3D && !item.pending && o.pending === "value") continue;
       if (item.is3D && item.viewRef && o.viewRef && !sameViewRef(item.viewRef, o.viewRef)) {
         continue;
       }
       const dx = item.is3D ? item.baseX - o.baseX : (item.worldX - o.worldX) * this.zoom;
-      const dy = item.is3D ? item.baseY - o.baseY : (item.worldY - o.worldY) * this.zoom;
+      const dy = item.is3D
+        ? item.baseY - o.baseY - (item.look.rise - o.look.rise) / 2
+        : (item.worldY - o.worldY) * this.zoom;
       const h = (item.height + o.height) / 2 - Math.abs(dy + y - o.spotY);
       if (h <= 0) continue;
       const w = (item.width + o.width) / 2 - Math.abs(dx + x - o.spotX);
-      if (w <= 0 || this.time - o.last >= o.look.duration * (1 - FADE)) continue;
+      if (w <= 0 || (!item.is3D && this.time - o.last >= o.look.duration * (1 - FADE))) continue;
       covered += w * h;
       if (covered >= enough) break;
     }

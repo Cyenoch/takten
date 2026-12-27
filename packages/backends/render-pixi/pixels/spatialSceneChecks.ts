@@ -1,28 +1,46 @@
 import { VisualEffects, visualEffectsPlugin, type VfxDoc } from "@takten/animation/vfx";
 import { spatialEffects } from "@takten/animation/vfx/spatial";
-import { Camera2D, Camera3D } from "@takten/camera";
+import { Camera2D, Camera3D, LocalCamera } from "@takten/camera";
 import { authoring as cameras } from "@takten/camera/authoring";
 import { startLoop } from "@takten/core";
 import {
   Billboard3D,
+  bindParticles3D,
+  Cutaway3D,
   Environment3D,
+  Fog3D,
   Light3D,
   Model3D,
   Primitive3D,
+  Sky3D,
   Surface3D,
 } from "@takten/graphics3d";
 import { authoring as graphics } from "@takten/graphics3d/authoring";
-import { Bloom, ColorAdjust, RenderTarget2D, targetTexture, Tonemap } from "@takten/render";
+import {
+  BlendMode,
+  Bloom,
+  ColorAdjust,
+  RenderTarget2D,
+  surfaceHandle,
+  type SurfaceProgram,
+  targetTexture,
+  Tonemap,
+} from "@takten/render";
 import { ComponentRegistry, compileScene, parseDocument, spawnScene } from "@takten/scene";
 import { authoring as sprite } from "@takten/sprite/authoring";
 import { addTransform, addTransform3D, Transform3D } from "@takten/transform";
 import { authoring as transform } from "@takten/transform/authoring";
 import { Effect } from "effect";
+import { GCSystem, Ticker } from "pixi.js";
 
 import { check, close, shots } from "./report";
 import { BACKEND, makeApp, type Scene } from "./scene";
 import { GpuWorkCounter } from "./gpuWork";
 import { imageAt } from "./images";
+import { cascadedShadows, localShadows } from "./spatialShadowChecks";
+import { spatialIndoor } from "./spatialIndoor";
+
+declare const TEST_SHADOW_RECEIVER: SurfaceProgram;
 
 async function roundTrip() {
   const s = await makeApp(128, 64, { graphics3D: true });
@@ -237,6 +255,130 @@ async function surfaces() {
   }
 }
 
+async function localLightChanges() {
+  const s = await makeApp(64, 64, { graphics3D: true });
+  const { world, render } = s;
+  const counter = new GpuWorkCounter();
+  try {
+    world.remove(s.camera, Camera2D);
+    render.setQuality("high");
+    const camera = world.spawn();
+    addTransform3D(world, camera, { z: 4 });
+    world.add(camera, Camera3D, { projection: "orthographic", height: 2 });
+    const wall = world.spawn();
+    addTransform3D(world, wall);
+    world.add(wall, Primitive3D, { kind: "plane" });
+    world.add(wall, Surface3D);
+    const add = (
+      layer: number,
+      kind: "point" | "spot" | "directional" | "hemisphere",
+      color: number,
+      intensity: number,
+    ) => {
+      const light = world.spawn();
+      addTransform3D(world, light, { z: 2 });
+      world.add(light, Light3D, { layer, kind, color, groundColor: color, intensity });
+    };
+    add(1, "point", 0xff0000, 4);
+    add(1, "spot", 0x00ff00, 4);
+    add(2, "point", 0x0000ff, 4);
+    for (let i = 0; i < 8; i++) {
+      add(3, "point", 0xff0000, 0.5);
+      add(3, "spot", 0x00ff00, 0.5);
+    }
+    const sample = async (layer: number) => {
+      world.set(camera, Camera3D, { layerMask: 1 | (1 << layer) });
+      counter.take();
+      s.frame();
+      const { pipelines } = counter.take();
+      const rgb = (await s.pixels()).at(32, 32).slice(0, 3);
+      return { rgb, pipelines };
+    };
+    const first = await sample(1);
+    const one = await sample(2);
+    const full = await sample(3);
+    const dark = await sample(0);
+    const back = await sample(1);
+    check(
+      "point and spot contributions track all 16 visible local lights and clear at zero",
+      first.rgb[0]! > 120 &&
+        first.rgb[1]! > 120 &&
+        first.rgb[2] === 0 &&
+        one.rgb[0] === 0 &&
+        one.rgb[1] === 0 &&
+        one.rgb[2]! > 120 &&
+        close([full.rgb, dark.rgb, back.rgb], [first.rgb, [0, 0, 0], first.rgb]),
+      { first, one, full, dark, back },
+    );
+    check(
+      "changing the visible point and spot roster reuses warmed lighting programs",
+      [one, full, dark, back].every((sample) => sample.pipelines === 0),
+      { first, one, full, dark, back },
+    );
+    for (let i = 0; i < 9; i++) add(4, "directional", 0xff0000, i === 8 ? 1 : 0);
+    for (let i = 0; i < 5; i++) add(4, "hemisphere", 0x0000ff, i === 4 ? 1 : 0);
+    const sky = await sample(4);
+    check(
+      "the ninth directional light and fifth hemisphere light still reach the receiver",
+      sky.rgb[0]! > 120 && sky.rgb[1] === 0 && sky.rgb[2]! > 120,
+      sky,
+    );
+    world.add(camera, Environment3D, { aoStrength: 1 });
+    const lit = await sample(1);
+    const blue = await sample(2);
+    const unlit = await sample(0);
+    const again = await sample(1);
+    check(
+      "with AO, both the prepass and forward lighting stay warm across local light changes",
+      close([lit.rgb, blue.rgb, unlit.rgb, again.rgb], [first.rgb, one.rgb, dark.rgb, first.rgb]) &&
+        [blue, unlit, again].every((sample) => sample.pipelines === 0),
+      { lit, blue, unlit, again },
+    );
+    if (BACKEND === "webgl2") {
+      // The directional and hemisphere layout has already been used with a different receiver.
+      world.set(wall, Surface3D, { kind: "physical" });
+      await sample(4);
+      world.set(wall, Surface3D, { kind: "standard" });
+      const panel = world.spawn();
+      addTransform3D(world, panel, { x: 0.7, z: 0.1, scaleX: 0.4 });
+      world.add(panel, Primitive3D, { kind: "plane" });
+      world.add(panel, Surface3D, { alphaMode: "mask" });
+      await sample(1);
+      const gl = s.canvas.getContext("webgl2")!;
+      const link = gl.linkProgram;
+      const parameters = gl.getProgramParameter;
+      const linked = new Set<WebGLProgram>();
+      let submitted: number | undefined;
+      gl.linkProgram = (program) => {
+        link.call(gl, program);
+        linked.add(program);
+      };
+      gl.getProgramParameter = (program, key) => {
+        if (key === gl.ACTIVE_UNIFORMS && linked.has(program)) submitted ??= linked.size;
+        return parameters.call(gl, program, key);
+      };
+      try {
+        const changed = await sample(4);
+        const stable = await sample(4);
+        check(
+          "new receivers under familiar lights link together before the first reflection",
+          submitted === 2 &&
+            linked.size === 2 &&
+            stable.pipelines === 0 &&
+            close([changed.rgb, stable.rgb], [sky.rgb, sky.rgb]),
+          { submitted, links: linked.size, changed, stable },
+        );
+      } finally {
+        gl.linkProgram = link;
+        gl.getProgramParameter = parameters;
+      }
+    }
+  } finally {
+    counter.stop();
+    s.dispose();
+  }
+}
+
 async function materialMaps() {
   const s = await makeApp(128, 64, { graphics3D: true });
   const { world, assets } = s;
@@ -287,6 +429,116 @@ async function materialMaps() {
   }
 }
 
+async function edgeShadow() {
+  const counter = new GpuWorkCounter();
+  const s = await makeApp(128, 64, { graphics3D: true });
+  const { world, assets } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    const camera = world.spawn();
+    addTransform3D(world, camera, { z: 4 });
+    world.add(camera, Camera3D, { projection: "orthographic", height: 2, clearColor: 0xffffff });
+    const panel = (x: number, y: number, z: number, w: number, h: number) => {
+      const entity = world.spawn();
+      addTransform3D(world, entity, { x, y, z, scaleX: w, scaleY: h });
+      world.add(entity, Primitive3D, { kind: "plane" });
+      world.add(entity, Surface3D, { kind: "basic", color: 0x4080b0 });
+      return entity;
+    };
+    const actor = panel(-0.5, 0, 0, 1, 1);
+    const weapon = panel(0.125, 0, 0.1, 0.75, 0.25);
+    panel(1.25, 0, 0, 0.5, 0.5);
+    const cover = panel(-1, 0.25, 1, 0.5, 0.25);
+    world.set(cover, Surface3D, { color: 0xfff080 });
+    const frame = assets.texture("frame");
+    await Effect.runPromise(assets.whenLoaded());
+    const sample = async () => {
+      s.frame();
+      const shot = await s.pixels();
+      const rgba = shot.all();
+      return { png: shot.png, red: (x: number, y: number) => rgba[4 * (128 * y + x)]! };
+    };
+    const plain = await sample();
+    world.set(actor, Primitive3D, { edgeShadow: true });
+    world.set(weapon, Primitive3D, { edgeShadow: true });
+    const marked = await sample();
+    shots["spatial-edge"] = marked.png;
+    const delta = (x: number, y: number) => plain.red(x, y) - marked.red(x, y);
+    const band = [31, 30, 29].map((x) => delta(x, 35));
+    check(
+      "the shadow fades outside the silhouette within two pixels",
+      band[0]! > 24 && band[1]! > 2 && band[1]! < band[0]! && band[2] === 0,
+      band,
+    );
+    const interior = [delta(63, 32), delta(64, 32), delta(32, 40), delta(95, 32), delta(112, 32)];
+    check(
+      "equipment, actor interiors and unmarked instances retain their color",
+      interior.every((v) => v === 0) && delta(80, 32) > 24,
+      { interior, muzzle: delta(80, 32) },
+    );
+    const wall = [31, 32, 39].map((x) => delta(x, 24));
+    check(
+      "a nearer wall stays free of silhouette shadows",
+      wall.every((v) => v === 0),
+      wall,
+    );
+    // A nearby tree can simultaneously occlude the player and use camera cutaway.
+    world.add(cover, Cutaway3D, { mode: "clip", feather: 0 });
+    if (s.render.spatial.kind !== "rendered") throw new Error("missing 3D renderer");
+    s.render.spatial.setCutaway(
+      { world: "game", entity: camera, seat: 0 },
+      { at: { x: -1, y: 0.25, z: 0 }, radiusPixels: 4, groups: 1, fadeSeconds: 0 },
+    );
+    const through = await sample();
+    const reveal = [30, 31, 32].map((x) => through.red(x, 24));
+    check(
+      "a cutaway exposes the same silhouette as the main color pass",
+      reveal[0]! > reveal[1]! && reveal[1]! > reveal[2]! && reveal[2] === marked.red(36, 35),
+      reveal,
+    );
+    world.remove(cover, Cutaway3D);
+    world.add(camera, Environment3D, { aoStrength: 0.3, aoRadius: 0.6 });
+    await sample();
+    world.set(actor, Transform3D, { x: -5 });
+    world.set(weapon, Transform3D, { x: -4.375 });
+    counter.take();
+    s.frame();
+    const outside = counter.take();
+    world.set(actor, Transform3D, { x: -0.5 });
+    world.set(weapon, Transform3D, { x: 0.125 });
+    s.frame();
+    const inside = counter.take();
+    check(
+      "turning away and back reuses the surface and warmed programs",
+      !outside.textures && !inside.textures && !outside.pipelines && !inside.pipelines,
+      { outside, inside },
+    );
+    world.set(weapon, Primitive3D, { visible: false });
+    world.set(actor, Surface3D, { texture: frame, alphaMode: "mask" });
+    const cut = await sample();
+    const hole = [40, 48].map((x) => cut.red(x, 32));
+    check("the visible edge follows alpha-tested holes", hole[0]! < 231 && hole[1]! > 250, hole);
+    await s.loseGpu();
+    const restored = await sample();
+    check(
+      "recovery preserves cutout coverage and strength",
+      restored.red(40, 32) === hole[0],
+      restored.red(40, 32),
+    );
+    world.set(cover, Transform3D, { x: -0.5, y: 0, scaleX: 1.5, scaleY: 1.5 });
+    const hidden = await sample();
+    world.set(actor, Primitive3D, { edgeShadow: false });
+    const clear = await sample();
+    check("occluded actors leave no contour", hidden.png === clear.png, [
+      hidden.red(31, 32),
+      clear.red(31, 32),
+    ]);
+  } finally {
+    s.dispose();
+    counter.stop();
+  }
+}
+
 async function shadows() {
   const counter = new GpuWorkCounter();
   const s = await makeApp(128, 64, { graphics3D: true });
@@ -309,6 +561,7 @@ async function shadows() {
       kind: "directional",
       intensity: 3,
       castShadow: true,
+      shadowCascades: 1,
       shadowSize: 5,
     });
     const wall = world.spawn();
@@ -454,14 +707,23 @@ async function reflections() {
       "cube upload",
     ] as const)
       await renderReflections(phase);
-  } else await renderReflections();
+  }
+  // Let the real scheduler queue collection on the next tick, including after device recovery.
+  const { gcFrequency } = GCSystem.defaultOptions;
+  try {
+    GCSystem.defaultOptions.gcFrequency = 0;
+    await renderReflections();
+  } finally {
+    GCSystem.defaultOptions.gcFrequency = gcFrequency;
+  }
 }
 
 async function renderReflections(phase?: Interruption) {
   const s = await makeApp(128, 64, {
-    graphics3D: true,
+    graphics3D: "presentation",
+    presentationEntities: 8,
     published: {
-      files: { sky: "sky.png" },
+      files: { sky: "sky.png", idle: "idle.png" },
       regions: {
         red: { page: "sky", x: 0, y: 0, width: 128, height: 64 },
         green: { page: "sky", x: 128, y: 0, width: 128, height: 64 },
@@ -478,11 +740,16 @@ async function renderReflections(phase?: Interruption) {
       return { data, width: 256, height: 64 };
     },
   });
-  const { world, assets } = s;
+  const { assets } = s;
+  const world = s.app.presentation;
   try {
-    world.remove(s.camera, Camera2D);
+    s.world.remove(s.camera, Camera2D);
+    const idleHandle = assets.texture("idle");
+    const portrait = targetTexture(assets, "portrait");
+    const cameras = [];
     for (const [index, image] of ["red", "green"].entries()) {
       const camera = world.spawn();
+      cameras.push(camera);
       addTransform3D(world, camera, { z: 3 });
       world.add(camera, Camera3D, {
         projection: "orthographic",
@@ -491,6 +758,7 @@ async function renderReflections(phase?: Interruption) {
         viewportWidth: 0.5,
       });
       world.add(camera, Environment3D, { image: assets.texture(image) });
+      world.add(camera, Sky3D, { image: assets.texture("green"), intensity: index ? 1 : 0.5 });
     }
     for (const x of [-0.5, 0.5]) {
       const entity = world.spawn();
@@ -505,12 +773,24 @@ async function renderReflections(phase?: Interruption) {
     }
     await Effect.runPromise(assets.whenLoaded());
     if (phase) await interruptFirstEnvironmentFrame(s, phase);
-    else s.frame();
+    else {
+      await Effect.runPromise(s.render.prepare());
+      s.frame();
+    }
     const { at, png } = await s.pixels();
     const red = [at(16, 24), at(48, 24)];
     const green = [at(80, 24), at(112, 24)];
     const ground = [at(48, 40), at(112, 40)];
     const recovery = phase ? ` after interrupted ${phase}` : "";
+    const sky = [at(4, 4), at(68, 4)];
+    check(
+      "two views use one sky with independent intensity and separate reflections" + recovery,
+      close(sky, [
+        [0, 95, 106],
+        [0, 131, 146],
+      ]),
+      sky,
+    );
     shots["spatial-scene-reflections"] = png;
     check(
       "each camera lights matte and coated spheres with its own environment" + recovery,
@@ -523,7 +803,468 @@ async function renderReflections(phase?: Interruption) {
       ground.every((rgb) => rgb[2]! > 160 && rgb[0]! < 10 && rgb[1]! < 10),
       ground,
     );
+    if (!phase) {
+      await s.loseGpu();
+      s.frame();
+      const restored = await s.pixels();
+      const colors = [
+        restored.at(4, 4),
+        restored.at(68, 4),
+        restored.at(48, 24),
+        restored.at(112, 24),
+      ];
+      check(
+        "device recovery after warmup rebuilds both the visible sky and the IBL cubes",
+        close(colors, [...sky, red[1]!, green[1]!]),
+        colors,
+      );
+    }
+    world.set(cameras[0]!, Sky3D, { image: assets.texture("red"), intensity: 1 });
+    world.remove(cameras[1]!, Sky3D);
+    s.frame();
+    const next = await s.pixels();
+    const switched = [next.at(4, 4), next.at(68, 4), next.at(48, 24), next.at(112, 24)];
+    check(
+      "switching and clearing backgrounds preserves each camera's PBR lighting" + recovery,
+      close(switched, [[146, 0, 146], [0, 0, 0], red[1]!, green[1]!]),
+      switched,
+    );
+    world.add(cameras[0]!, Fog3D, { mode: "distance", density: 5, color: 0x00ffff });
+    s.frame();
+    const fog = await s.pixels();
+    const fogged = [fog.at(4, 4), fog.at(48, 24), fog.at(112, 24)];
+    check(
+      "distance fog covers the foreground and leaves the sky and adjacent view clear" + recovery,
+      close(fogged, [switched[0]!, [0, 255, 255], green[1]!]),
+      fogged,
+    );
+    if (phase) return;
+
+    const measure = () => {
+      s.render.requestFrameDiagnostic();
+      s.app.frame(0);
+      const frame = s.render.consumeFrameDiagnostic()!;
+      const { draws, passes } = frame.stats;
+      return { draws, passes, views: frame.passes.filter((pass) => pass.id === "world3D").length };
+    };
+    const { gc, texture } = s.pixi.renderer()!;
+    const page = s.pixi.textureOf(assets.texture("red"))!.source;
+    const idle = s.pixi.textureOf(idleHandle)!.source;
+    const unloaded: string[] = [];
+    page.on("unload", () => unloaded.push("sky"));
+    idle.on("unload", () => unloaded.push("idle"));
+    const pause = async () => {
+      unloaded.length = 0;
+      texture.initSource(idle);
+      gc.now = performance.now() - gc.maxUnusedTime;
+      gc.addResource(page, "resource");
+      gc.addResource(idle, "resource");
+      await new Promise<Ticker>((resolve) => Ticker.system.addOnce(resolve));
+    };
+    const resumeFrame = async (layout: string) => {
+      const warm = measure();
+      await pause();
+      const resumed = measure();
+      check(
+        layout + " keeps the displayed environment and releases the idle image in the same frame",
+        unloaded.join() === "idle" &&
+          warm.views === 2 &&
+          resumed.views === 2 &&
+          resumed.draws === warm.draws &&
+          resumed.passes === warm.passes,
+        { unloaded, warm, resumed },
+      );
+    };
+    await resumeFrame("a split view after a pause");
+    await pause();
+    const split = await s.pixels();
+    check(
+      "a split screenshot collects only the idle image after both views draw",
+      split.png === fog.png && unloaded.join() === "idle",
+      unloaded,
+    );
+
+    // A full-screen camera can replay a screenshot before Pixi renders anything else.
+    world.set(cameras[0]!, Camera3D, { viewportWidth: 1 });
+    world.set(cameras[1]!, Camera3D, { active: false });
+    s.frame();
+    const reference = await s.pixels();
+    const warm = measure();
+    await pause();
+    const capture = await s.pixels();
+    gc.run();
+    const resumed = measure();
+    check(
+      "a screenshot after a pause keeps the restored sky and lighting warm for the next frame",
+      capture.png === reference.png &&
+        unloaded.join() === "idle" &&
+        resumed.draws === warm.draws &&
+        resumed.passes === warm.passes,
+      { unloaded, warm, resumed },
+    );
+
+    world.set(cameras[1]!, Camera3D, { active: true, viewportX: 0, viewportWidth: 1, order: -1 });
+    world.remove(cameras[1]!, Environment3D);
+    world.add(cameras[1]!, RenderTarget2D, {
+      texture: portrait,
+      width: 64,
+      height: 64,
+    });
+    s.frame();
+    await resumeFrame("a named target before the main view");
   } finally {
+    s.dispose();
+  }
+}
+
+async function atmosphere() {
+  const s = await makeApp(128, 64, {
+    graphics3D: "presentation",
+    presentationEntities: 16,
+    platform: propPlatform(),
+  });
+  const world = s.app.presentation;
+  const counter = new GpuWorkCounter();
+  try {
+    s.world.remove(s.camera, Camera2D);
+    const eye = world.spawn();
+    // The centers of rows 24, 32 and 40 lie at heights +1, 0 and -1.
+    addTransform3D(world, eye, { y: 1 / 16, z: 6 });
+    world.add(eye, Camera3D, { projection: "orthographic", height: 8, far: 100 });
+    world.add(eye, Fog3D, {
+      mode: "combined",
+      color: 0xff0000,
+      density: Math.LN2 / 4,
+      start: 2,
+      falloff: Math.LN2,
+    });
+    const wall = world.spawn();
+    addTransform3D(world, wall, { scaleX: 16, scaleY: 8 });
+    world.add(wall, Primitive3D, { kind: "plane" });
+    world.add(wall, Surface3D, { kind: "basic", color: 0x0000ff });
+    const nearby = world.spawn();
+    addTransform3D(world, nearby, { x: -5, z: 5, scaleX: 2, scaleY: 6 });
+    world.add(nearby, Primitive3D, { kind: "plane" });
+    world.add(nearby, Surface3D, { kind: "basic", color: 0x00ff00 });
+    s.frame();
+    const { at, png } = await s.pixels();
+    const rows = [at(24, 32), at(64, 24), at(64, 32), at(64, 40)];
+    shots["spatial-atmosphere-height"] = png;
+    check(
+      "combined fog starts behind the near wall and transmits 1/√2, 1/2 and 1/4 across the valley",
+      close(rows, [
+        [0, 255, 0],
+        [147, 0, 219],
+        [188, 0, 188],
+        [225, 0, 137],
+      ]),
+      rows,
+    );
+    const sample = async () => {
+      counter.take();
+      s.frame();
+      const work = counter.take();
+      const rgb = (await s.pixels()).at(64, 32);
+      return { rgb, work };
+    };
+    world.set(eye, Fog3D, { mode: "height", falloff: 0, start: 99, density: Math.LN2 / 6 });
+    const flat = await sample();
+    world.set(eye, Fog3D, { density: 0 });
+    const clear = await sample();
+    world.set(eye, Fog3D, { color: 0x00ff00, density: 20 });
+    const dense = await sample();
+    check(
+      "height fog ignores distance start and changing density and color needs no new passes or pipelines",
+      close(
+        [flat.rgb, clear.rgb, dense.rgb],
+        [
+          [188, 0, 188],
+          [0, 0, 255],
+          [0, 255, 0],
+        ],
+      ) &&
+        [flat, clear, dense].every(
+          ({ work }) =>
+            work.pipelines === 0 &&
+            work.draws === clear.work.draws &&
+            work.passes === clear.work.passes,
+        ),
+      { flat, clear, dense },
+    );
+    const local = s.app.get(LocalCamera).presentation;
+    const range = {
+      far: 100,
+      horizonStart: 5,
+      horizonEnd: 7,
+      shadowFadeStart: 4,
+      shadowDistance: 8,
+      shadowStrength: 1,
+    };
+    local.setRange3D(eye, range);
+    world.set(eye, Camera3D, { clearColor: 0x0000ff });
+    world.set(eye, Fog3D, {
+      mode: "distance",
+      color: 0xff0000,
+      start: 2,
+      density: Math.LN2 / 4,
+      falloff: 10,
+    });
+    world.set(wall, Transform3D, { z: -2 });
+    world.set(nearby, Surface3D, { color: 0 });
+    const from = { x: -7, y: 0, z: 0 };
+    const to = { x: 7, y: 0, z: 0 };
+    const detach = bindParticles3D(
+      s.app,
+      { emitter: "beam", count: 1, worldPosition: () => from, value: () => 0 },
+      [{ kind: "beam", from, to, width: 1, blend: "add", color: 0x00ff00 }],
+    );
+    s.frame();
+    const beam = await s.pixels();
+    const line = [beam.at(24, 32), beam.at(64, 32), beam.at(64, 40)];
+    shots["spatial-atmosphere-beam"] = beam.png;
+    check(
+      "occlusion hides the beam and fog and horizon each halve its emission without adding fog light",
+      close(line, [
+        [0, 0, 0],
+        [0, 137, 255],
+        [0, 0, 255],
+      ]),
+      line,
+    );
+    detach();
+    world.set(wall, Transform3D, { z: 0 });
+    world.set(wall, Surface3D, { alphaMode: "blend", opacity: 0.5, color: 0x00ff00 });
+    const straight = await sample();
+    // Identical geometry and alpha encoding, with only the destination factor changed.
+    world.set(wall, Transform3D, { x: -4, scaleX: 8 });
+    const adjacent = world.spawn();
+    addTransform3D(world, adjacent, { x: 4, scaleX: 8, scaleY: 8 });
+    world.add(adjacent, Primitive3D, { kind: "plane" });
+    world.add(adjacent, Surface3D, {
+      kind: "basic",
+      alphaMode: "blend",
+      opacity: 0.5,
+      color: 0x00ff00,
+      blend: BlendMode.Add,
+    });
+    s.frame();
+    const pair = await s.pixels();
+    const mixed = [pair.at(48, 32), pair.at(96, 32)];
+    check(
+      "normal and additive surfaces sharing geometry keep distinct atmospheric attenuation",
+      close(mixed, [
+        [99, 99, 225],
+        [0, 99, 255],
+      ]),
+      mixed,
+    );
+    world.destroyImmediate(adjacent);
+    world.set(wall, Transform3D, { x: 0, scaleX: 16 });
+    world.set(wall, Surface3D, { sourceAlpha: "premultiplied", color: 0x00bc00 });
+    const associated = await sample();
+    if (s.render.spatial.kind !== "rendered") throw new Error("missing 3D renderer");
+    world.set(wall, Surface3D, { shader: surfaceHandle(TEST_SHADOW_RECEIVER), emissive: 0x00ff00 });
+    s.render.spatial
+      .bindUniforms({ world: "presentation", entity: wall }, TEST_SHADOW_RECEIVER)
+      .commit({ uniforms: {} });
+    const managed = await sample();
+    check(
+      "straight, associated and managed PBR surfaces apply half coverage once to fog and horizon light",
+      close(
+        [straight.rgb, associated.rgb, managed.rgb],
+        [
+          [99, 99, 225],
+          [99, 99, 225],
+          [99, 99, 225],
+        ],
+      ),
+      { straight, associated, managed },
+    );
+    world.set(wall, Surface3D, {
+      shader: 0,
+      emissive: 0,
+      alphaMode: "opaque",
+      opacity: 1,
+      color: 0x0000ff,
+    });
+    world.set(wall, Transform3D, { z: -2 });
+    world.remove(eye, Fog3D);
+    const halves = s.assets.texture("halves");
+    const white = s.assets.texture("white");
+    await Effect.runPromise(s.assets.whenLoaded([halves, white]));
+    world.add(eye, Sky3D, { image: halves, intensity: 0.5 });
+    const red = await sample();
+    world.set(eye, Sky3D, { yaw: Math.PI });
+    const green = await sample();
+    world.set(eye, Sky3D, { intensity: 0 });
+    const dark = await sample();
+    world.set(eye, Sky3D, { image: white, intensity: 1 });
+    const changed = await sample();
+    check(
+      "the horizon follows panorama rotation, black skies and image replacement on the same pipeline",
+      close(
+        [red.rgb, green.rgb, dark.rgb, changed.rgb],
+        [
+          [188, 0, 0],
+          [0, 188, 0],
+          [0, 0, 0],
+          [255, 255, 255],
+        ],
+      ) &&
+        green.work.pipelines === 0 &&
+        dark.work.pipelines === 0 &&
+        changed.work.pipelines === 0,
+      { red, green, dark, changed },
+    );
+    const right = world.spawn();
+    addTransform3D(world, right, { z: 6 });
+    world.add(right, Camera3D, {
+      projection: "orthographic",
+      height: 8,
+      viewportX: 0.5,
+      viewportWidth: 0.5,
+      order: 1,
+    });
+    world.add(right, Sky3D, { image: halves, yaw: Math.PI });
+    local.setRange3D(right, range);
+    world.set(eye, Camera3D, { viewportWidth: 0.5 });
+    s.frame();
+    const first = await s.pixels();
+    world.set(right, Camera3D, { order: -1 });
+    counter.take();
+    s.frame();
+    const work = counter.take();
+    const swapped = await s.pixels();
+    const seats = [first.at(32, 32), first.at(96, 32), swapped.at(32, 32), swapped.at(96, 32)];
+    check(
+      "sharing a stationary wall across two skies in either view order needs no new pipelines",
+      close(seats, [
+        [255, 255, 255],
+        [0, 255, 0],
+        [255, 255, 255],
+        [0, 255, 0],
+      ]) && !work.pipelines,
+      { seats, work },
+    );
+    world.destroyImmediate(right);
+    world.set(eye, Camera3D, { viewportWidth: 1 });
+    await s.loseGpu();
+    const restored = await sample();
+    world.remove(eye, Sky3D);
+    world.set(eye, Camera3D, { clearColor: 0xff0000 });
+    const removed = await sample();
+    local.setRange3D(eye, null);
+    const disabled = await sample();
+    check(
+      "device recovery restores the sky and disabling the horizon reveals the unfogged wall",
+      close(
+        [restored.rgb, removed.rgb, disabled.rgb],
+        [
+          [255, 255, 255],
+          [255, 0, 0],
+          [0, 0, 255],
+        ],
+      ),
+      { restored, removed, disabled },
+    );
+    // Both rays cover the same height interval [-2, 2] after the first four meters.
+    // The integrated relative density is (4 - 1/4) / ln(2).
+    world.add(eye, Fog3D, {
+      mode: "combined",
+      start: 4,
+      color: 0xff0000,
+      density: Math.LN2 ** 2 / 3.75,
+      falloff: Math.LN2,
+    });
+    const heights = [];
+    for (const sign of [-1, 1]) {
+      const facing = { qx: -sign * Math.SQRT1_2, qw: Math.SQRT1_2, z: 0 };
+      world.set(eye, Transform3D, { ...facing, y: sign * 6 });
+      world.set(wall, Transform3D, { ...facing, y: -sign * 2 });
+      heights.push((await sample()).rgb);
+    }
+    check(
+      "opposite slopes integrate the same density along the active segment",
+      close(heights, [
+        [188, 0, 188],
+        [188, 0, 188],
+      ]),
+      heights,
+    );
+    const level = { qx: 0, qw: 1 };
+    world.set(eye, Camera3D, {
+      projection: "perspective",
+      fovY: Math.PI / 2,
+      clearColor: 0x00ff00,
+    });
+    world.set(eye, Transform3D, { ...level, z: 6, y: 0 });
+    world.set(wall, Transform3D, { ...level, y: 0, scaleX: 32, scaleY: 16 });
+    local.setRange3D(eye, { ...range, horizonStart: 7, horizonEnd: 9 });
+    const sideRay = Math.hypot(6, (6 * 32.5) / 32);
+    // Keep all nine pixels of the center sample inside the clear segment.
+    const start = 6.25;
+    world.set(eye, Fog3D, { mode: "distance", start, density: Math.LN2 / (sideRay - start) });
+    s.frame();
+    const wide = await s.pixels();
+    const edges = [wide.at(64, 32), wide.at(96, 32)];
+    check(
+      "perspective fog uses ray length while the horizon uses forward depth",
+      close(edges, [
+        [0, 0, 255],
+        [188, 0, 188],
+      ]),
+      edges,
+    );
+
+    // After a display frame, prepare uses a temporary scene sharing the glTF material.
+    world.destroyImmediate(wall);
+    world.destroyImmediate(nearby);
+    local.setRange3D(eye, null);
+    world.set(eye, Camera3D, { projection: "orthographic", height: 2 });
+    world.set(eye, Fog3D, { start: 0, color: 0xff0000, density: Math.LN2 / 6 });
+    world.add(eye, Sky3D, { image: halves });
+    const model = world.spawn();
+    addTransform3D(world, model);
+    world.add(model, Model3D, { source: s.assets.asset("model3d", "prop.glb") });
+    await Effect.runPromise(s.assets.whenLoaded());
+    const initial = await sample();
+    await Effect.runPromise(s.render.prepare());
+    const reloaded = await sample();
+    await Effect.runPromise(s.render.prepare());
+    // The displayed material is now a view-local variant of the warmed source.
+    world.set(eye, Fog3D, { color: 0x0000ff });
+    world.add(model, Cutaway3D, { mode: "clip", feather: 0 });
+    s.render.spatial.setCutaway(
+      { world: "presentation", entity: eye, seat: 0 },
+      {
+        at: { x: -0.25, y: 0, z: -1 },
+        radiusPixels: 4,
+        groups: 1,
+        fadeSeconds: 0,
+      },
+    );
+    const blue = await sample();
+    const opening = (await s.pixels()).at(56, 32);
+    world.remove(eye, Fog3D);
+    const unfogged = await sample();
+    check(
+      "a glTF and its cutaway variant follow the active view through repeated preparation and fog removal",
+      !reloaded.work.pipelines &&
+        !unfogged.work.pipelines &&
+        close(
+          [initial.rgb, reloaded.rgb, blue.rgb, opening, unfogged.rgb],
+          [
+            [188, 188, 0],
+            [188, 188, 0],
+            [0, 188, 188],
+            [255, 0, 0],
+            [0, 255, 0],
+          ],
+        ),
+      { initial, reloaded, blue, opening, unfogged },
+    );
+  } finally {
+    counter.stop();
     s.dispose();
   }
 }
@@ -609,6 +1350,18 @@ async function repeatedProps() {
           colors.slice(3),
         ),
       { grouped, blended },
+    );
+    // The tinted batch owns its coverage buffer and borrows the box used by the blended run.
+    world.destroyImmediate(entities[0]!);
+    world.destroyImmediate(entities[2]!);
+    counter.take();
+    s.frame();
+    const retired = counter.take();
+    const remaining = (await s.pixels()).at(28, 4);
+    check(
+      "retiring the tinted batch keeps the shared box on the GPU",
+      retired.buffers === 0 && close([remaining], [colors[3]!]),
+      { retired, remaining },
     );
   } finally {
     counter.stop();
@@ -1193,9 +1946,15 @@ export const SPATIAL_SCENE_SUITES = {
   "spatial-vfx": spatialEffectsScene,
   "spatial-scene-roundtrip": roundTrip,
   "spatial-scene-surfaces": surfaces,
+  "spatial-scene-local-lights": localLightChanges,
   "spatial-scene-materials": materialMaps,
+  "spatial-edge": edgeShadow,
+  "spatial-indoor": spatialIndoor,
   "spatial-scene-shadows": shadows,
+  "spatial-shadows-local": localShadows,
+  "spatial-shadows-cascades": cascadedShadows,
   "spatial-scene-environment": reflections,
+  "spatial-scene-atmosphere": atmosphere,
   "spatial-scene-instances": repeatedProps,
   "spatial-scene-model": modelSlots,
   "spatial-scene-hdr": hdrPost,

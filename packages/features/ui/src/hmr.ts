@@ -1,21 +1,20 @@
 import {
   batch,
   createContext,
-  getOwner,
   onCleanup,
   provideContext,
   signal,
   tryUseContext,
   untrack,
   type Equals,
-  type Owner,
   type Signal,
   type SignalOptions,
 } from "@takten/signals";
 
+import { ViewContext } from "./create";
 import type { UiChild } from "./element";
 import type { FocusController } from "./focus";
-import { isInside, markLayout, type UiNode } from "./node";
+import { isInside, markLayout, type UiNode, type ViewLifetime } from "./node";
 import type { ScrollNode } from "./scroll";
 import { collectScrollNodes, scrollKeyOf } from "./snapshot";
 import { Ui, type MountOptions } from "./ui";
@@ -111,18 +110,20 @@ interface SavedFocus {
   readonly seats?: readonly SavedSeatFocus[];
 }
 
+type HotView = (props?: unknown) => UiChild;
+type HotRender = (view: HotView) => UiChild;
+
 interface HotMountEntry {
   readonly id: string;
   readonly ui: Ui;
   readonly options: MountOptions;
   readonly signals: Map<string, Signal<unknown>>;
-  readonly hasProps: boolean;
   readonly props: unknown;
-  readonly render: ((view: (props?: unknown) => UiChild) => UiChild) | undefined;
+  readonly render: HotRender | undefined;
   readonly modulePath: string | undefined;
   readonly exportName: string | undefined;
   factoryName: string | undefined;
-  mountOwner: Owner | undefined;
+  mountOwner: ViewLifetime | undefined;
   viewNode: UiNode | undefined;
   pendingScrolls: readonly SavedScroll[] | undefined;
   pendingFocus: SavedFocus | undefined;
@@ -133,8 +134,8 @@ interface HotMountEntry {
 
 export interface HotUiRegistry {
   /** Mounts a hot-reloadable UI view identified by `id` and returns an unmount disposer. */
-  mountHot(ui: Ui, id: string, view: () => UiChild, options?: MountOptions): () => void;
-  /** Mounts a hot-reloadable UI view with `props` identified by `id` and returns an unmount disposer. */
+  mountHot(ui: Ui, id: string, view: () => UiChild): () => void;
+  /** Pass `undefined` for props when only mount options are needed. */
   mountHot<P>(
     ui: Ui,
     id: string,
@@ -143,13 +144,13 @@ export interface HotUiRegistry {
     options?: MountOptions,
   ): () => void;
   /** @internal Mounts a hot-reloadable UI view with build-derived source metadata. */
-  mountHot<P = undefined>(
+  mountHot<P>(
     ui: Ui,
     id: string,
     view: (props: P) => UiChild,
-    propsOrOptions?: unknown,
-    options?: MountOptions,
-    meta?: HotMountMeta,
+    props: P | undefined,
+    options: MountOptions | undefined,
+    meta: HotMountMeta | undefined,
   ): () => void;
   /** @internal Auto-registers an ordinary `ui.mount(...)` view with build-derived metadata. */
   mountAutoHot?<V extends (props: never) => UiChild>(
@@ -180,63 +181,18 @@ export interface HotUiRegistry {
   clear(): void;
 }
 
-function isMountOptionsLike(value: unknown): value is MountOptions {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const keys = Object.keys(value);
-  return (
-    keys.length > 0 &&
-    keys.every((k) => k === "safeArea") &&
-    (typeof (value as MountOptions).safeArea === "boolean" ||
-      (value as MountOptions).safeArea === undefined)
-  );
+function viewFactory(view: HotView, props: unknown, render?: HotRender): () => UiChild {
+  if (render) return () => render(view);
+  return props === undefined ? () => view() : () => view(props);
 }
 
-function resolveMountHotArgs(
-  view: (props?: unknown) => UiChild,
-  propsOrOptions?: unknown,
-  options?: MountOptions,
-): {
-  readonly factory: () => UiChild;
-  readonly hasProps: boolean;
-  readonly props: unknown;
-  readonly mountOptions: MountOptions;
-} {
-  let hasProps = false;
-  let props: unknown;
-  let mountOptions: MountOptions = {};
-  if (options !== undefined) {
-    hasProps = propsOrOptions !== undefined;
-    props = propsOrOptions;
-    mountOptions = options;
-  } else if (
-    propsOrOptions !== undefined &&
-    view.length === 0 &&
-    isMountOptionsLike(propsOrOptions)
-  ) {
-    mountOptions = propsOrOptions;
-  } else if (propsOrOptions !== undefined) {
-    hasProps = true;
-    props = propsOrOptions;
-  }
-  return {
-    factory: hasProps ? () => view(props) : () => view(),
-    hasProps,
-    props,
-    mountOptions,
-  };
-}
-
-function isOwnedBy(node: UiNode, mountOwner: Owner | undefined): boolean {
-  if (!mountOwner) return false;
-  for (let owner: Owner | null | undefined = node.owner; owner; owner = owner.parent) {
-    if (owner === mountOwner) return true;
-  }
-  return false;
+function isOwnedBy(node: UiNode, mountOwner: ViewLifetime | undefined): boolean {
+  return mountOwner !== undefined && node.lifetime === mountOwner;
 }
 
 function findOwnedViewNode(
   content: UiNode | undefined,
-  mountOwner: Owner | undefined,
+  mountOwner: ViewLifetime | undefined,
 ): UiNode | undefined {
   if (!content || !mountOwner) return undefined;
   for (let i = content.children.length - 1; i >= 0; i--) {
@@ -248,7 +204,7 @@ function findOwnedViewNode(
 
 function collectMountScrollNodes(
   ui: Ui,
-  mountOwner: Owner | undefined,
+  mountOwner: ViewLifetime | undefined,
   fallbackViewNode: UiNode | undefined,
   out: ScrollNode[],
 ): void {
@@ -317,7 +273,7 @@ function mergePendingScrolls(entry: HotMountEntry): readonly SavedScroll[] {
 
 function scheduleScrollRestore(
   entry: HotMountEntry,
-  mountOwnerOfMount: () => Owner | undefined,
+  mountOwnerOfMount: () => ViewLifetime | undefined,
   viewNodeOfMount: () => UiNode | undefined,
   saved: readonly SavedScroll[],
 ): void {
@@ -356,7 +312,7 @@ function scheduleScrollRestore(
 
 function isNodeInMount(
   node: UiNode,
-  mountOwner: Owner | undefined,
+  mountOwner: ViewLifetime | undefined,
   viewNode: UiNode | undefined,
 ): boolean {
   return isOwnedBy(node, mountOwner) || (viewNode !== undefined && isInside(node, viewNode));
@@ -364,7 +320,7 @@ function isNodeInMount(
 
 function clearMountAutoFocusPending(
   ui: Ui,
-  mountOwner: Owner | undefined,
+  mountOwner: ViewLifetime | undefined,
   viewNode: UiNode | undefined,
   focus: FocusController,
 ): void {
@@ -445,7 +401,7 @@ function mergePendingFocus(entry: HotMountEntry): SavedFocus | undefined {
 
 function scheduleFocusRestore(
   entry: HotMountEntry,
-  mountOwnerOfMount: () => Owner | undefined,
+  mountOwnerOfMount: () => ViewLifetime | undefined,
   viewNodeOfMount: () => UiNode | undefined,
   savedFocus: SavedFocus | undefined,
 ): void {
@@ -492,32 +448,6 @@ function scheduleFocusRestore(
   onCleanup(stop);
 }
 
-function suppressExitTree(node: UiNode): void {
-  node.exit = false;
-  for (let i = 0; i < node.children.length; i++) suppressExitTree(node.children[i]!);
-}
-
-function suppressOwnedExit(entry: HotMountEntry): void {
-  if (entry.viewNode && isOwnedBy(entry.viewNode, entry.mountOwner)) {
-    suppressExitTree(entry.viewNode);
-  }
-  const content = entry.ui.root.children[0];
-  if (content && entry.mountOwner) {
-    for (let i = 0; i < content.children.length; i++) {
-      const child = content.children[i]!;
-      if (child !== entry.viewNode && isOwnedBy(child, entry.mountOwner)) {
-        suppressExitTree(child);
-      }
-    }
-  }
-  const overlays = entry.ui.root.children[1];
-  if (!overlays || !entry.mountOwner) return;
-  for (let i = 0; i < overlays.children.length; i++) {
-    const child = overlays.children[i]!;
-    if (isOwnedBy(child, entry.mountOwner)) suppressExitTree(child);
-  }
-}
-
 /** Creates an isolated registry for hot-reloadable UI mounts and preserved signal state. */
 export function createHotUiRegistry(): HotUiRegistry {
   const entries = new Map<string, HotMountEntry>();
@@ -530,19 +460,18 @@ export function createHotUiRegistry(): HotUiRegistry {
     savedScrolls: readonly SavedScroll[],
     savedFocus: SavedFocus | undefined,
   ): {
-    readonly mountOwner: Owner | undefined;
+    readonly mountOwner: ViewLifetime | undefined;
     readonly viewNode: UiNode | undefined;
     readonly dispose: () => void;
     commit(): void;
   } {
-    let mountOwner: Owner | undefined;
+    let mountOwner: ViewLifetime | undefined;
     let viewNode: UiNode | undefined;
     let committed = false;
     try {
       const dispose = entry.ui.mount(() => {
         provideContext(getHotScopeContext(), scopeState);
-        const owner = getOwner();
-        mountOwner = owner?.parent ?? owner ?? undefined;
+        mountOwner = tryUseContext(ViewContext);
         onCleanup(() => {
           if (!committed || entry.swapping || entry.disposed || entries.get(entry.id) !== entry) {
             return;
@@ -589,13 +518,11 @@ export function createHotUiRegistry(): HotUiRegistry {
     registry: HotUiRegistry,
     id: string,
     ui: Ui,
-    view: (props?: unknown) => UiChild,
-    factory: () => UiChild,
-    hasProps: boolean,
+    view: HotView,
     props: unknown,
     mountOptions: MountOptions,
     meta: HotMountMeta | undefined,
-    render: ((view: (props?: unknown) => UiChild) => UiChild) | undefined,
+    render?: HotRender,
   ): () => void {
     if (entries.has(id)) {
       registry.unmount(id);
@@ -606,7 +533,6 @@ export function createHotUiRegistry(): HotUiRegistry {
       ui,
       options: mountOptions,
       signals,
-      hasProps,
       props,
       render,
       modulePath: meta?.modulePath,
@@ -632,7 +558,7 @@ export function createHotUiRegistry(): HotUiRegistry {
     };
     entries.set(id, entry);
     try {
-      const mounted = runMount(entry, factory, scopeState, [], undefined);
+      const mounted = runMount(entry, viewFactory(view, props, render), scopeState, [], undefined);
       for (const [k, sig] of scopeState.stagedSignals) signals.set(k, sig);
       entry.mountOwner = mounted.mountOwner;
       entry.viewNode = mounted.viewNode;
@@ -658,27 +584,11 @@ export function createHotUiRegistry(): HotUiRegistry {
       ui: Ui,
       id: string,
       view: (props: P) => UiChild,
-      propsOrOptions?: unknown,
+      props?: P,
       options?: MountOptions,
       meta?: HotMountMeta,
     ) {
-      const resolved = resolveMountHotArgs(
-        view as (props?: unknown) => UiChild,
-        propsOrOptions,
-        options,
-      );
-      return mountEntry(
-        this,
-        id,
-        ui,
-        view as (props?: unknown) => UiChild,
-        resolved.factory,
-        resolved.hasProps,
-        resolved.props,
-        resolved.mountOptions,
-        meta,
-        undefined,
-      );
+      return mountEntry(this, id, ui, view as HotView, props, options ?? {}, meta);
     },
 
     mountAutoHot(ui, view, render, options, meta) {
@@ -687,21 +597,15 @@ export function createHotUiRegistry(): HotUiRegistry {
       }
       const prefix = meta ? `${meta.modulePath}#${meta.exportName}` : view.name || "view";
       const id = `__auto:${prefix}:${++autoIdSeq}`;
-      const viewFn = view as unknown as (props?: unknown) => UiChild;
-      const renderFn = render as unknown as
-        ((v: (props?: unknown) => UiChild) => UiChild) | undefined;
-      const factory = renderFn ? () => renderFn(viewFn) : () => viewFn();
       return mountEntry(
         this,
         id,
         ui,
-        viewFn,
-        factory,
-        false,
+        view as unknown as HotView,
         undefined,
         options ?? {},
         meta,
-        renderFn,
+        render as unknown as HotRender | undefined,
       );
     },
 
@@ -744,7 +648,7 @@ export function createHotUiRegistry(): HotUiRegistry {
 
       entry.swapping = true;
       try {
-        suppressOwnedExit(entry);
+        if (entry.mountOwner) entry.mountOwner.discarded = true;
         oldDispose();
       } finally {
         entry.swapping = false;
@@ -828,12 +732,7 @@ export function createHotUiRegistry(): HotUiRegistry {
           failed.push({ id: entry.id, exportName, reason: "not-a-function" });
           continue;
         }
-        const nextView = candidate as (props?: unknown) => UiChild;
-        const nextFactory = entry.render
-          ? () => entry.render!(nextView)
-          : entry.hasProps
-            ? () => nextView(entry.props)
-            : () => nextView();
+        const nextFactory = viewFactory(candidate as HotView, entry.props, entry.render);
         try {
           this.hotSwap(entry.id, nextFactory);
           swappedIds.push(entry.id);
@@ -908,7 +807,7 @@ function getDefaultRegistry(): HotUiRegistry {
 }
 
 type MountHotFn = {
-  (ui: Ui, id: string, view: () => UiChild, options?: MountOptions): () => void;
+  (ui: Ui, id: string, view: () => UiChild): () => void;
   <P>(
     ui: Ui,
     id: string,
@@ -925,6 +824,7 @@ type HotSignalFn = {
 
 /**
  * Mounts a hot-reloadable UI view into the default HMR registry.
+ * The fourth argument is view props. Use `undefined` there to supply only the fifth argument, mount options.
  * In production builds (`process.env.NODE_ENV === "production"`), degrades directly to `ui.mount`.
  */
 export const mountHot: MountHotFn =
@@ -933,25 +833,20 @@ export const mountHot: MountHotFn =
         ui: Ui,
         _id: string,
         view: (props: P) => UiChild,
-        propsOrOptions?: unknown,
+        props?: P,
         options?: MountOptions,
       ): () => void {
-        const resolved = resolveMountHotArgs(
-          view as (props?: unknown) => UiChild,
-          propsOrOptions,
-          options,
-        );
-        return ui.mount(resolved.factory, resolved.mountOptions);
+        return ui.mount(viewFactory(view as HotView, props), options);
       } as MountHotFn)
     : (function mountHotDev<P = undefined>(
         ui: Ui,
         id: string,
         view: (props: P) => UiChild,
-        propsOrOptions?: unknown,
+        props?: P,
         options?: MountOptions,
         meta?: HotMountMeta,
       ): () => void {
-        return getDefaultRegistry().mountHot(ui, id, view, propsOrOptions, options, meta);
+        return getDefaultRegistry().mountHot(ui, id, view, props, options, meta);
       } as MountHotFn);
 
 type MountAutoHotFn = <V extends (props: never) => UiChild>(

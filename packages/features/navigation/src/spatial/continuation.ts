@@ -1,7 +1,5 @@
 import type { World } from "@takten/ecs";
 import {
-  createGetClosestPointOnPolyResult,
-  getClosestPointOnPoly,
   getEdgeMidPoint,
   getNodeRefType,
   NodeType,
@@ -12,7 +10,7 @@ import {
 import { pathCorridor } from "navcat/blocks";
 import { clearSuffix, publishRoute, publishWindow, replan, type Agent3D } from "./agent";
 import { project, type Endpoint3D, type Location3D, type Surface3D } from "./map";
-import { funnel, type Corridor3D } from "./search";
+import { funnel, surfacePoint, type Corridor3D } from "./search";
 import { releaseSuffix, retainSuffix, suffixRefs, Suffixes } from "./suffix";
 import type { RouteLimits3D } from "./scheduler";
 
@@ -65,7 +63,7 @@ export function createWindows(
     const target: Vec3 = [0, 0, 0];
     if (!getEdgeMidPoint(mesh, refs[end - 1]!, refs[end]!, target))
       throw new Error("[navigation3d] missing corridor portal at " + end);
-    return { polygons: refs.slice(0, end), target };
+    return { polygons: refs.slice(0, end), target: surfacePoint(mesh, refs[end - 1]!, target) };
   }
 
   function publish(a: Agent3D, start: Vec3, route: Corridor3D) {
@@ -99,8 +97,9 @@ export function createWindows(
       replan(world, a);
       return;
     }
-    const active = Array.from({ length: a.length }, (_, i) => a.polygons.get(i));
-    const refs = pathCorridor.mergeStartMoved(active, [location.polygon]);
+    // A later leg can revisit this polygon after an unclaimed crossing.
+    const refs: number[] = [];
+    for (let i = index; i < a.length; i++) refs.push(a.polygons.get(i));
     const remaining = refs.length;
     for (const ref of suffixRefs(world, mesh, a.suffixHead)) {
       refs.push(ref);
@@ -115,18 +114,13 @@ export function createWindows(
     if (refs.length > capacity) {
       window = prefix(refs, end);
     } else {
-      const destination = project(surface, goal, filter);
+      const destination = project(surface, goal, filter, "foot");
       if (destination.status !== "located") {
         replan(world, a);
         return;
       }
       const target = a.incomplete
-        ? getClosestPointOnPoly(
-            createGetClosestPointOnPolyResult(),
-            mesh,
-            refs.at(-1)!,
-            destination.point,
-          ).position
+        ? surfacePoint(mesh, refs.at(-1)!, destination.point)
         : destination.point;
       window = { polygons: refs, target };
     }

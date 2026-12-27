@@ -184,7 +184,7 @@ export const runRound = Effect.fnUntraced(function* (
   const stepSamples: number[] = [];
   const frameSamples: number[] = [];
   const checkpointSamples: number[] = [];
-  const ring = new SnapshotRing(app.world, 60, { storage: "pages", maxBytes: 48 * 1024 ** 2 });
+  const ring = new SnapshotRing(app.world, 60, { storage: "pages" });
   let frameBoundaryHash = 0;
   for (let step = 1; step <= STEPS_PER_ROUND; step++) {
     const start = performance.now();

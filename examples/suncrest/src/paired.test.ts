@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { buildTools, startDevServer } from "@takten/build";
 import { createHostEffect, openWebView } from "@takten/tools-host";
-import { Effect, Scope, Exit } from "effect";
+import { Effect, Scope, Exit, Latch } from "effect";
 import { resolve } from "node:path";
 
 const startDevelopment = Effect.fnUntraced(function* (roomPeers?: 2) {
@@ -50,10 +50,18 @@ test("paired development interrupts a load and starts a new generation with two 
       const room = dev.roomDev!;
       await page.navigate(dev.url);
       const phase = interrupt ? "loading" : "playing";
-      await expect
-        .poll(() => room.status().peers, { timeout: 45000, interval: 100 })
-        .toMatchObject({ A: { phase }, B: { phase } });
+      // Both clients can finish loading between two polls. Interrupt on the transition.
+      const reached = Latch.makeUnsafe();
+      const unsubscribe = room.subscribe((_, { peers }) => {
+        if (peers.A.phase === phase && peers.B.phase === phase) reached.openUnsafe();
+      });
+      try {
+        await Effect.runPromise(reached.await.pipe(Effect.timeout(45000)));
+      } finally {
+        unsubscribe();
+      }
       const { A, B } = room.status().peers;
+      expect({ A, B }).toMatchObject({ A: { phase }, B: { phase } });
       if (!("seat" in A && "seat" in B)) throw new Error("Missing player identities");
       expect(A.seat).not.toBe(B.seat);
       expect(A.roomId).toBe(B.roomId);

@@ -49,7 +49,7 @@ function gameFrame(project: Project) {
       #rotate { display: none; }
       @media ${query} {
         #game { visibility: hidden; }
-        #rotate {
+        #rotate:not([hidden]) {
           display: flex; flex-direction: column; align-items: center; justify-content: center;
           height: 100%; gap: 24px; color: #eef4fb; font: 600 17px system-ui, sans-serif;
         }
@@ -60,7 +60,7 @@ function gameFrame(project: Project) {
         }
       }`,
     prompt: `
-    <div id="rotate" role="status"></div>
+    <div id="rotate" role="status"${targets.web.minimumViewport ? " hidden" : ""}></div>
     <script>
       document.getElementById("rotate").textContent = /^zh/i.test(navigator.language)
         ? "${landscape ? "请横屏游玩" : "请竖屏游玩"}"
@@ -80,6 +80,8 @@ export async function webPage(
   const startCode = (await start.entry.text()).replaceAll(/<\/(?=script)/gi, "<\\/");
   const faviconHref = resolveWebFaviconHref(project);
   const frame = gameFrame(project);
+  // Browsers can fetch a script with src before the inline startup module runs.
+  const source = project.config.targets.web?.minimumViewport ? "data-src" : "src";
   return `<!doctype html>
 <html>
   <head>
@@ -97,7 +99,7 @@ export async function webPage(
   <body>
     <div id="game"></div>${frame.prompt}
     ${START_SCRIPT}${startCode}</script>
-    <script type="module" src="${scriptUrl}" id="${GAME_SCRIPT}"></script>
+    <script type="module" ${source}="${Bun.escapeHTML(scriptUrl)}" id="${GAME_SCRIPT}"></script>
   </body>
 </html>
 `;

@@ -24,6 +24,8 @@ const drawable = {
 /** A unit solid or XY plane at the entity's Transform3D. Scale the transform to resize it. */
 export const Primitive3D = defineComponent("Primitive3D", {
   kind: enumField(["box", "sphere", "plane", "cylinder"]),
+  /** Darken the visible outer silhouette by up to two screen pixels. */
+  edgeShadow: bool(false),
   ...drawable,
 });
 
@@ -44,6 +46,8 @@ export const Model3D = defineComponent("Model3D", {
   skin: u32(0),
   /** Scene selector. An empty string selects the model's default scene. */
   scene: shortString(MODEL_SELECTOR_BYTES),
+  /** Merge visible opaque and cutout parts into a thin exterior shadow. */
+  edgeShadow: bool(false),
   ...drawable,
 });
 
@@ -74,6 +78,8 @@ export const Surface3D = defineComponent("Surface3D", {
   uvOffsetY: f32(),
   wrapU: enumField(["clamp", "repeat", "mirror"]),
   wrapV: enumField(["clamp", "repeat", "mirror"]),
+  /** Maximum anisotropy for trilinear maps. Zero follows the quality tier, one disables it. */
+  anisotropy: u8(0),
   /** A BlendMode for blended fragments. */
   blend: u8(),
   sourceAlpha: enumField(["straight", "premultiplied"]),
@@ -150,6 +156,12 @@ export const Light3D = defineComponent("Light3D", {
   priority: i32(0),
   shadowBias: f32(0),
   shadowNormalBias: f32(0),
+  /** Sparse .layers.png depth field for fixed geometry under a directional light. */
+  bakedShadow: u32(0),
+  /** World metres per horizontal sample in the projected field. */
+  bakedTexelSize: f32(0.16),
+  /** World metres per encoded height step. */
+  bakedHeightUnit: f32(0.01),
   /** Allow a single 1024-square shadow map on low quality. */
   lowShadow: bool(false),
   layer: u8(0),
@@ -161,10 +173,21 @@ export const Light3D = defineComponent("Light3D", {
   angle: f32(1.0471975512),
   /** Fraction of the cone that fades to its edge. */
   penumbra: f32(0),
+  /** Bounded spots cast from medium quality. Bounded points use six faces on high only. */
   castShadow: bool(false),
-  /** Side length of the directional light's square shadow volume. */
+  /** Directional maps. Zero selects the quality tier, one uses the light's own volume. */
+  shadowCascades: u8(0),
+  /** Interpolate from uniform to logarithmic view-depth splits. */
+  shadowSplitLambda: f32(0.75),
+  /** Fraction of each slice that blends into the next one. */
+  shadowCascadeBlend: f32(0.1),
+  /** World units to include toward the sun beyond each view slice. */
+  shadowCasterMargin: f32(40),
+  /** Side length of a single directional shadow volume. */
   shadowSize: f32(10),
+  /** Positive near distance. A local light uses range as its far distance. */
   shadowNear: f32(0.1),
+  /** Far plane of a single map, or maximum view depth for cascades. */
   shadowFar: f32(100),
 });
 
@@ -176,6 +199,10 @@ export const Environment3D = defineComponent("Environment3D", {
   exposure: f32(1),
   toneMapping: enumField(["neutral", "aces"]),
   shadows: bool(true),
+  /** Screen-space occlusion of indirect diffuse and specular light, from 0 (off) to 1. */
+  aoStrength: f32(0),
+  /** Positive world-space search radius for indirect occlusion, in metres. */
+  aoRadius: f32(0.75),
 });
 
 /** Absolute playback controls for a Model3D. Both playheads may select the same clip. */
@@ -228,6 +255,8 @@ export const Interior3D = defineComponent("Interior3D", {
   top: eid(),
   back: eid(),
   front: eid(),
+  /** Fraction of ambient, hemisphere and environment light retained away from openings. */
+  skyVisibility: f32(1),
 });
 
 /** A rectangular opening on a unit interior face. A null destination leads outside. */
@@ -240,6 +269,8 @@ export const Opening3D = defineComponent("Opening3D", {
   v: f32(0),
   width: f32(1),
   height: f32(1),
+  /** Exterior sky falloff in meters from the rectangle. Zero disables transmission. */
+  skyReach: f32(2.5),
 });
 
 /** A tile of a named centered heightfield. The upper cell bounds are exclusive. */
@@ -253,6 +284,8 @@ export const Terrain3D = defineComponent("Terrain3D", {
   endZ: u32(0),
   /** Interior sampling stride in cells. Edges always retain every sample. */
   stride: u32(1),
+  /** Fraction of each projected-error interval spent morphing. Zero keeps a fixed stride. */
+  morphBand: f32(0),
   ...drawable,
 });
 

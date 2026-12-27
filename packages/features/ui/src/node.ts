@@ -291,6 +291,11 @@ export interface DebugSignalBinding {
  */
 export type HitMode = "auto" | "block" | "ignoreSelf" | "ignoreAll";
 
+/** @internal Shared by a mounted view and its portals, including nodes animating out. */
+export interface ViewLifetime {
+  discarded: boolean;
+}
+
 /**
  * One box of the retained tree: plain data that layout, input, focus, transitions and the renderer share.
  * It lives outside any World, so it can never be part of a snapshot or a state hash.
@@ -404,8 +409,10 @@ export interface UiNode extends LayoutNode {
   onResize: ((width: number, height: number) => void) | undefined;
   /** Optional dev-only JSX source location attached by `jsxDEV`. */
   debugSource?: { readonly file: string; readonly line: number; readonly column: number };
-  /** Reactive owner that created this node, used to scope hot-mount cleanup and portals. */
+  /** Reactive owner that created this node, used to scope focus bindings. */
   owner?: Owner | undefined;
+  /** @internal Survives disposal of the component that created this node. */
+  lifetime?: ViewLifetime | undefined;
   /** Per-binding named/dev signals active on this node, for runtime inspection. */
   signalBindings?: Map<object, readonly DebugSignalBinding[]> | undefined;
   /** Named/dev signals attached or bound to this node, for runtime inspection. */
@@ -560,6 +567,13 @@ export function makeNode(ui: Ui, theme: ThemeScope, name: string, animate: Anima
 export function markPaint(node: UiNode): void {
   node.paintDirty = true;
   for (let p = node.parent; p && !p.childPaintDirty; p = p.parent) p.childPaintDirty = true;
+}
+
+/** Hide or reveal a retained subtree without changing its layout. */
+export function setConcealed(node: UiNode, concealed: boolean): void {
+  if (node.concealed === concealed) return;
+  node.concealed = concealed;
+  markPaint(node);
 }
 
 export function markStyle(node: UiNode): void {

@@ -1,4 +1,5 @@
 import {
+  Closed,
   Denied,
   RoomApi,
   Unavailable,
@@ -35,6 +36,12 @@ export interface RoomApiOptions {
     player: AuthenticatedPrincipal,
     matchId: string,
   ) => Effect.Effect<Extract<typeof MatchResult.Type, { state: "complete" }>, RoomFailure>;
+  /** Games authorize completed pages against the authenticated player, even during settlement. */
+  readonly resultPage?: (
+    player: AuthenticatedPrincipal,
+    matchId: string,
+    page: string,
+  ) => Effect.Effect<Extract<typeof MatchResult.Type, { state: "complete" }>, RoomFailure>;
 }
 
 function publicSession({
@@ -45,7 +52,14 @@ function publicSession({
 }: IssuedSessionBundle) {
   return { accessToken, refreshToken, accessExpiresAtMs, refreshExpiresAtMs };
 }
-export function roomApiLayer({ prefix, directory, sessions, auth, result }: RoomApiOptions) {
+export function roomApiLayer({
+  prefix,
+  directory,
+  sessions,
+  auth,
+  result,
+  resultPage,
+}: RoomApiOptions) {
   const api = RoomApi.prefix(prefix as `/${string}`);
   const unavailable = () => new Unavailable({ retryAfterMs: 1000 });
   const denied = () => new Denied({ reason: "session" });
@@ -100,6 +114,15 @@ export function roomApiLayer({ prefix, directory, sessions, auth, result }: Room
             .admit(player, { kind: "resume", ...params, ...payload })
             .pipe(Effect.mapError(admissionError)),
         ),
+      )
+      .handle("resultPage", ({ params, headers, query }) =>
+        Effect.gen(function* () {
+          const player = yield* authenticate(headers.authorization);
+          if (!resultPage) return yield* new Closed({ roomId: "" });
+          return yield* resultPage(player, params.matchId, query.page).pipe(
+            Effect.catchTag("Connection", () => Effect.fail(unavailable())),
+          );
+        }),
       )
       .handle("result", ({ params, headers }) =>
         Effect.gen(function* () {

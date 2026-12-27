@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { geometryCatalog3D, geometryDifference3D } from "./geometry";
+import { createWorld } from "@takten/ecs";
+import { Collider3D } from "./components";
+import { geometryCatalog3D, geometryDifference3D, type CompoundPart3D } from "./geometry";
+import { validateCollider3D } from "./validation";
 
 const hull = {
   name: "crate",
@@ -47,7 +50,7 @@ test("canonical UTF-8 ordering preserves asymmetric samples and isolates caller 
     } else if (shape.kind === "hull") {
       shape.vertices.fill(7);
       expect([...shape.vertices]).toEqual([...hull.vertices]);
-    } else {
+    } else if (shape.kind === "trimesh") {
       shape.indices.fill(1);
       expect([...shape.indices]).toEqual([...ramp.indices]);
     }
@@ -95,4 +98,54 @@ test("malformed geometry fails at the shape and offending coordinate, face or gr
     expect(() => geometryCatalog3D([shape])).toThrow(reason);
   expect(() => geometryCatalog3D([hull, hull])).toThrow(/crate.*duplicate/);
   expect(() => geometryCatalog3D([{ ...hull, name: "" }])).toThrow(/name/);
+});
+
+const wall = { shape: "box", x: 2, y: 1, z: 0, hx: 2, hy: 1, hz: 0.125 } as const;
+const post = { shape: "cylinder", x: 7, y: 2, z: 1, radius: 0.25, halfHeight: 2 } as const;
+
+function group(parts: readonly CompoundPart3D[]) {
+  return geometryCatalog3D([{ name: "gate", kind: "compound", parts }]);
+}
+
+test("fixed groups retain ordered, immutable float32 poses and dimensions", () => {
+  const input = { ...wall, x: 2 + 1e-9 };
+  const parts = [input, post];
+  const catalog = group(parts);
+  input.x = 99;
+  parts.reverse();
+  const shape = catalog.shapes[0]!;
+  if (shape.kind !== "compound") throw new Error("expected a compound");
+  expect(Object.isFrozen(shape.parts)).toBe(true);
+  expect(Object.isFrozen(shape.parts[0])).toBe(true);
+  expect(shape.parts[0]).toEqual({ ...wall, qx: 0, qy: 0, qz: 0, qw: 1 });
+  expect(geometryCatalog3D(catalog.shapes).fingerprint).toBe(catalog.fingerprint);
+  expect(group([wall, post]).fingerprint).toBe(catalog.fingerprint);
+  for (const changed of [
+    [post, wall],
+    [{ ...wall, x: 3 }, post],
+    [{ ...wall, qy: 1, qw: 0 }, post],
+    [wall, { ...post, radius: 0.3 }],
+    [wall, { ...wall, x: 7, y: 2, z: 1 }],
+  ] as const)
+    expect(group(changed).fingerprint).not.toBe(catalog.fingerprint);
+
+  const world = createWorld({ maxEntities: 2, components: [Collider3D] });
+  const id = world.spawn();
+  world.add(id, Collider3D, { shape: "compound", geometry: 0 });
+  const collider = world.get(id, Collider3D);
+  validateCollider3D(collider, "fixed", catalog, id);
+  for (const kind of ["dynamic", "kinematic"] as const)
+    expect(() => validateCollider3D(collider, kind, catalog, id)).toThrow(
+      /compound requires a fixed body/,
+    );
+});
+
+test("invalid compound parts identify the geometry and part before use", () => {
+  expect(() => group([])).toThrow(/gate.*parts.*nonempty/);
+  expect(() => group([wall, { ...post, x: 1e42 }])).toThrow(/gate.*parts\[1\].x/);
+  expect(() => group([{ ...wall, qz: 0.5 }])).toThrow(/gate.*parts\[0\].*unit quaternion/);
+  expect(() => group([{ ...wall, hx: 0 }])).toThrow(/gate.*parts\[0\].hx/);
+  expect(() => group([wall, { ...post, radius: 1e-60 }])).toThrow(/gate.*parts\[1\].radius/);
+  // @ts-expect-error Exercise malformed input from JavaScript.
+  expect(() => group([{ shape: "compound", parts: [post] }])).toThrow(/gate.*parts\[0\].shape/);
 });

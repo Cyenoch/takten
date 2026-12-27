@@ -45,6 +45,8 @@ export interface ProgramView {
   readonly dropped: number;
   value(attribute: string, row: number): number | Vec3;
   worldPosition(row: number): Vec3;
+  /** Particle velocity rotated and scaled by its current local anchor, excluding translation. */
+  worldVelocity(row: number): Vec3;
   /** Copy one logical birth. Rows move during compaction and can be reused immediately. */
   inspect(id: number):
     | {
@@ -137,6 +139,12 @@ class Emitter implements ProgramView {
       ? affine3D.transformPoint(point, this.display, point)
       : point;
   }
+  worldVelocity(row: number) {
+    const velocity = this.value("velocity", row) as Vec3;
+    if (this.plan.def.space === "local")
+      affine3D.transformPoint(velocity, { ...this.display, m03: 0, m13: 0, m23: 0 }, velocity);
+    return velocity;
+  }
   inspect(id: number) {
     const row = this.columns[slot.id]!.subarray(0, this.count).indexOf(id);
     if (row < 0) return undefined;
@@ -145,13 +153,10 @@ class Emitter implements ProgramView {
       if (index >= this.plan.customOffset && index < this.plan.eventOffset)
         attributes[name] = this.value(name, row);
     }
-    const velocity = this.value("velocity", row) as Vec3;
-    if (this.plan.def.space === "local")
-      affine3D.transformPoint(velocity, { ...this.display, m03: 0, m13: 0, m23: 0 }, velocity);
     return {
       age: this.columns[slot.age]![row]!,
       position: this.worldPosition(row),
-      velocity,
+      velocity: this.worldVelocity(row),
       attributes,
     };
   }

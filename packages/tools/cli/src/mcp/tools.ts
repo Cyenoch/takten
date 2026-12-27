@@ -2,6 +2,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import {
   AssetsServiceKey,
+  auditTargets,
   BuildServiceKey,
   runHeadless,
   captureScreenshot,
@@ -21,7 +22,13 @@ import { explainTiles, generateTiles, wfcExplainInput } from "@takten/procgen/au
 import { findSession, saveScope, type SessionAddress, type SessionCatalog } from "@takten/session";
 import { contentCatalog, openWebSocket, SessionClient, SOCKET_PATH } from "@takten/session/client";
 import { loopbackOrigin } from "@takten/session/loopback";
-import { problemsOf, watchFolder, type Project, type ToolHost } from "@takten/tools-host";
+import {
+  PLATFORM_TARGETS,
+  problemsOf,
+  watchFolder,
+  type Project,
+  type ToolHost,
+} from "@takten/tools-host";
 import { Effect, Fiber, Predicate, Queue, Schema, Semaphore, Stream } from "effect";
 
 import { answerText, hashText } from "../answer";
@@ -1041,12 +1048,13 @@ export function projectTools(
             }),
           ),
           targets: Schema.optionalKey(
-            Schema.Array(Schema.Literals(["web", "wechat", "douyin"])).annotate({
-              description: "Explicit target subset to audit (e.g. ['web', 'wechat', 'douyin']).",
+            Schema.Array(Schema.Literals(PLATFORM_TARGETS)).annotate({
+              description:
+                "Client platforms to audit. Defaults to web and the configured client targets.",
             }),
           ),
           filesTarget: Schema.optionalKey(
-            Schema.Literals(["web", "wechat", "douyin"]).annotate({
+            Schema.Literals(PLATFORM_TARGETS).annotate({
               description: "Target whose staged file evidence should be paged via cursor/limit.",
             }),
           ),
@@ -1059,13 +1067,7 @@ export function projectTools(
           Effect.scoped(
             Effect.gen(function* () {
               const view = yield* openSnapshot(host, selection, { frozen });
-              const currentProject = yield* view.host.project.current;
-              const effectiveTargets =
-                targets && targets.length > 0
-                  ? [...new Set(targets)]
-                  : (["web", "wechat", "douyin"] as const).filter(
-                      (t) => t === "web" || Boolean(currentProject.config.targets[t]),
-                    );
+              const effectiveTargets = auditTargets(yield* view.host.project.current, targets);
               const wantsPaging =
                 cursor !== undefined || limit !== undefined || filesTarget !== undefined;
               const resolvedFilesTarget = wantsPaging
@@ -1077,8 +1079,7 @@ export function projectTools(
                     {
                       severity: "error" as const,
                       code: "usage",
-                      message:
-                        "cursor/limit requires filesTarget ('web' | 'wechat' | 'douyin') or a single target",
+                      message: `cursor/limit requires filesTarget (${PLATFORM_TARGETS.join(" | ")}) or a single target`,
                     },
                   ];
                   const result = {
@@ -1148,7 +1149,7 @@ export function projectTools(
               const report = yield* checkProjectReport(view.host, {
                 frozenTypes: frozen,
                 revision: view.receipt.revision,
-                ...(targets && targets.length > 0 ? { targets } : {}),
+                targets: effectiveTargets,
               });
               const summary = summarizeTargetReports(
                 report,
@@ -1191,9 +1192,10 @@ export function projectTools(
           frozen: Schema.Boolean,
           ok: Schema.Boolean,
           problems: Schema.Array(Schema.Unknown),
-          targets: Schema.Array(Schema.String),
+          targets: Schema.Array(Schema.Literals(PLATFORM_TARGETS)),
           reports: Schema.Array(Schema.Unknown),
           incomplete: Schema.Array(Schema.Unknown),
+          filesPage: Schema.optionalKey(Schema.Unknown),
         }),
       ),
       defineTool(

@@ -9,8 +9,7 @@ A light on one render layer. Directional and spot lights point along local −Z.
 - `kind`: one of `"ambient"`, `"directional"`, `"hemisphere"`, `"point"`, `"spot"`. Default: `"ambient"`.
 - `groundColor`: color as "#rrggbb". Default: `"#444444"`. Only has an effect if `kind` is `"hemisphere"`.
 - `priority`: integer. Default: `0`.
-- `shadowBias` (Shadow depth bias): number. Default: `0`.
-- `lowShadow` (Shadows on low quality): true or false. Default: `false`. Allow a single 1024-square shadow map on low quality.
+- `lowShadow` (Shadows on low quality): true or false. Default: `false`. Only has an effect if `kind` is `"directional"`. Allow a single 1024-square shadow map on low quality.
 - `layer`: name from the project's `layer` list. Default: the one with index 0.
 - `color`: color as "#rrggbb". Default: `"#ffffff"`.
 - `intensity`: number of at least 0. Default: `1`.
@@ -20,11 +19,19 @@ A light on one render layer. Directional and spot lights point along local −Z.
 
 ### Shadows
 
+- `shadowBias` (Shadow depth bias): number. Default: `0`. Only has an effect if `castShadow` is `true`.
 - `shadowNormalBias`: number of at least 0 in m. Default: `0`. Only has an effect if `castShadow` is `true`.
-- `castShadow`: true or false. Default: `false`. Only has an effect if `kind` is `"directional"`.
-- `shadowSize`: number of at least 0 in m. Default: `10`. Only has an effect if `castShadow` is `true`. Side length of the directional light's square shadow volume.
-- `shadowNear`: number of at least 0 in m. Default: `0.1`. Only has an effect if `castShadow` is `true`.
-- `shadowFar`: number of at least 0 in m. Default: `100`. Only has an effect if `castShadow` is `true`.
+- `bakedShadow`: path of a texture, or "" for none. Default: `""`. Only has an effect if `kind` is `"directional"`. Sparse .layers.png depth field for fixed geometry under a directional light.
+- `bakedTexelSize`: number of at least 0.000001 in m. Default: `0.16`. Only has an effect if `kind` is `"directional"`. World metres per horizontal sample in the projected field.
+- `bakedHeightUnit` (Baked height step): number of at least 0.000001 in m. Default: `0.01`. Only has an effect if `kind` is `"directional"`. World metres per encoded height step.
+- `castShadow`: true or false. Default: `false`. Only has an effect if `kind` is `"directional"` or `"spot"` or `"point"`. Bounded spots cast from medium quality. Bounded points use six faces on high only.
+- `shadowCascades` (Shadow cascades (0 = quality tier)): integer from 0 to 4. Default: `0`. Only has an effect if `kind` is `"directional"`. Directional maps. Zero selects the quality tier, one uses the light's own volume.
+- `shadowSplitLambda` (Logarithmic split weight): number from 0 to 1. Default: `0.75`. Only has an effect if `kind` is `"directional"`. Interpolate from uniform to logarithmic view-depth splits.
+- `shadowCascadeBlend` (Cascade blend fraction): number from 0 to 1. Default: `0.1`. Only has an effect if `kind` is `"directional"`. Fraction of each slice that blends into the next one.
+- `shadowCasterMargin` (Caster margin): number of at least 0 in m. Default: `40`. Only has an effect if `kind` is `"directional"`. World units to include toward the sun beyond each view slice.
+- `shadowSize`: number of at least 0 in m. Default: `10`. Only has an effect if `kind` is `"directional"`. Side length of a single directional shadow volume.
+- `shadowNear`: number of at least 0 in m. Default: `0.1`. Only has an effect if `castShadow` is `true`. Positive near distance. A local light uses range as its far distance.
+- `shadowFar`: number of at least 0 in m. Default: `100`. Only has an effect if `kind` is `"directional"`. Far plane of a single map, or maximum view depth for cascades.
 
 ## Example
 

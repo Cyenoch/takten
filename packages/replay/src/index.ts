@@ -1,8 +1,8 @@
+export { base64ToBytes, bytesToBase64, ReplayError, type ReplayErrorCode } from "./encoding";
 export {
-  base64ToBytes,
-  bytesToBase64,
   recordingFromBytes,
   recordingFromJson,
+  recordingFromParsedJson,
   recordingToBytes,
   recordingToJson,
 } from "./codec";
@@ -16,7 +16,6 @@ export {
 } from "./command";
 export { diffWorlds, type EntityDifference, type FieldDifference, type WorldView } from "./diff";
 export {
-  DEFAULT_CHECKPOINT_MAX_BYTES,
   DEFAULT_HOT_CAPACITY,
   DEFAULT_INPUT_HOOKS,
   ReplayCheckpoints,
@@ -36,10 +35,8 @@ export {
   FORMAT_VERSION,
   resolveInputs,
   writeInputs,
-  ReplayError,
   type RecordedResource,
   type RecordedState,
   type RecordedStep,
   type Recording,
-  type ReplayErrorCode,
 } from "./recording";

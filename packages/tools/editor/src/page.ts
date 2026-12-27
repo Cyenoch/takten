@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, posix, relative } from "node:path";
-import { bakeDocumentMaps3D } from "@takten/build/navigation3d";
+import { cachedDocumentMaps3D } from "@takten/build/bakes";
 import {
   assertEngineCurrent,
   assertSameImports,
@@ -817,9 +817,11 @@ export const mountEditorPage = ({
       async (request, path) => {
         const hostRefusal = refuseNonLoopbackHost(request, sessionOrigin);
         if (hostRefusal) return hostRefusal;
-        const content = await assetsService.read(session.project, path);
+        const { searchParams } = new URL(request.url);
+        const version = searchParams.get("snapshot");
+        const mode = version === null && searchParams.has("preview") ? "preview" : "runtime";
+        const content = await assetsService.read(session.project, path, mode);
         if (!content) return new Response(`Not found: ${path}`, { status: 404 });
-        const version = new URL(request.url).searchParams.get("snapshot");
         if (version !== null) {
           const bytes = new Uint8Array(await content.arrayBuffer());
           if (sha256Hex(bytes) !== version) {
@@ -969,7 +971,8 @@ export const mountEditorPage = ({
         const spatial =
           !repairModules && recipes?.length
             ? {
-                navigation3D: bakeDocumentMaps3D(
+                navigation3D: await cachedDocumentMaps3D(
+                  project.root,
                   recipes,
                   session.documents.session.documents,
                   next.registry,
@@ -977,14 +980,10 @@ export const mountEditorPage = ({
                 ...(geometry3D && { geometry3D }),
               }
             : undefined;
-        const renderer = await devRenderer(
-          project,
-          assetsService,
-          game.files,
-          repairModules,
-          undefined,
-          spatial,
-        );
+        const renderer = await devRenderer(project, assetsService, game.files, repairModules, {
+          documents: spatial,
+          onConfigurationFailure: (failure) => log.warn("{failure}", { failure }),
+        });
         const bundle = await buildEditorPageBundle(
           project,
           next,

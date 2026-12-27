@@ -44,6 +44,14 @@ test("a real HTTP ticket reaches a protocol-checked socket without losing uint64
     hostname: "127.0.0.1",
     port: 0,
     fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === "/v2/matches/m/result")
+        return Response.json({ state: "complete", result: "won" });
+      if (
+        url.pathname === "/v2/matches/m/result/page" &&
+        req.headers.get("authorization") === "Bearer a"
+      )
+        return Response.json({ state: "complete", result: { page: url.searchParams.get("page") } });
       return Response.json(req.url.endsWith("/session") ? login : wire);
     },
   });
@@ -67,6 +75,14 @@ test("a real HTTP ticket reaches a protocol-checked socket without losing uint64
         expect(opened.ticket.fenceEpoch).toBe(MAX_UINT64);
         expect(opened.ticket.ownerGen).toBe(MAX_UINT64);
         expect(Schema.encodeSync(JoinResponse)(opened.ticket)).toEqual(wire);
+        expect(yield* directory.result(opened.ticket.matchId)).toEqual({
+          state: "complete",
+          result: "won",
+        });
+        expect(yield* directory.result(opened.ticket.matchId, "life/1 + 2")).toEqual({
+          state: "complete",
+          result: { page: "life/1 + 2" },
+        });
       }).pipe(Effect.scoped, Effect.provide(headlessPlatform())),
     );
   } finally {

@@ -88,6 +88,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
   private readonly cues = new PredictionCues<C, Cue>();
   private previewTick?: number;
   private eligibleStep = 0;
+  private readonly checkpoints = new Set<(frame: SelfFrame<S>) => void>();
   private readonly corrections = new Set<
     (before: S, after: S, reason: SelfFrame<S>["correction"]) => void
   >();
@@ -175,18 +176,22 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
       const dt = app.stepDt;
       const max = app.options.maxStepsPerFrame ?? 5;
       if (!reset) this.owed += seconds * this.clock.inputSpeed;
-      const steps = Math.min(max, Math.floor(this.owed / dt));
-      if (this.phase.kind === "playing" && this.history.unconfirmed + steps > 32) {
+      const due = Math.min(max, Math.floor(this.owed / dt));
+      if (this.phase.kind === "playing" && this.history.unconfirmed + due > 32) {
         this.recoveryCause = "overrun";
         this.resync(5);
+        return { steps: 0, alpha: 0 };
       }
       const input = app.tryGet(LiveInput);
-      this.eligibleStep = app.stepIndex + Math.max(0, steps - 1);
+      this.eligibleStep = app.stepIndex + Math.max(0, due - 1);
       input?.deferUntil(this.eligibleStep);
+      const phase = this.phase;
+      let steps = 0;
       try {
-        for (let i = 0; i < steps; i++) {
-          app.step();
+        // A step hook can retire this phase and clear its accumulator.
+        for (; steps < due && this.phase === phase; steps++) {
           this.owed -= dt;
+          app.step();
         }
       } finally {
         input?.deferUntil(0);
@@ -201,6 +206,10 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
   }
   checkpoint() {
     return this.last;
+  }
+  onCheckpoint(fn: (frame: SelfFrame<S>) => void) {
+    this.checkpoints.add(fn);
+    return () => this.checkpoints.delete(fn);
   }
   state() {
     return this.history.state;
@@ -319,7 +328,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
   private flush(maxNew = 4) {
     if (!this.link || !this.last || this.phase.kind !== "playing") return;
     const group = this.batch;
-    while (this.sent < this.frontier) {
+    while (this.sent < this.frontier && !this.link.waitingForDrain) {
       group.length = 0;
       const first = this.sent + 1;
       const suppressed = this.suppression[first & 63];
@@ -584,8 +593,11 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
       if (self.correction === "jump") this.reason = "jump";
       this.pending = self;
     }
+    const installed = this.phase;
     notify();
-    if (baseline) {
+    for (const fn of this.checkpoints) fn(self);
+    // A listener can close the session or request a new baseline.
+    if (baseline && this.phase === installed) {
       this.ctx.clientPhase("ready");
       link.control(self.tick, this.gen, { op: "baselineApplied", tick: self.tick });
       if (link.peer.isGone) return;
@@ -633,6 +645,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     this.link = undefined;
     this.cues.listeners.clear();
     this.cues.results.clear();
+    this.checkpoints.clear();
     this.corrections.clear();
     this.dispositionKeys.clear();
   }

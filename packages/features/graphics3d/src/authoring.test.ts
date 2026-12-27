@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
 import { authoring as camera } from "@takten/camera/authoring";
-import { EditSession } from "@takten/commands";
-import { buildScene, ComponentRegistry, parseDocument, serializeDocument } from "@takten/scene";
+import { CommandError, EditSession } from "@takten/commands";
+import {
+  buildScene,
+  ComponentRegistry,
+  fieldApplies,
+  parseDocument,
+  serializeDocument,
+} from "@takten/scene";
 import { authoring as transform } from "@takten/transform/authoring";
 
 import { authoring } from "./authoring";
@@ -13,6 +19,76 @@ const registry = new ComponentRegistry({ names: { layer: ["actors"] } }).use(
 );
 const file = "stage.scene";
 const entity = "stage/hero/body";
+
+test("saved directional lights keep their fitted volume while new lights follow the tier", () => {
+  const type = registry.get("Light3D")!;
+  expect(type.fields.get("shadowCascades")?.default).toBe(0);
+  for (const field of [
+    "shadowCascades",
+    "shadowSplitLambda",
+    "shadowCascadeBlend",
+    "shadowCasterMargin",
+  ]) {
+    expect(fieldApplies(type, field, { kind: "spot", castShadow: true })).toBe(false);
+    expect(fieldApplies(type, field, { kind: "directional", castShadow: true })).toBe(true);
+  }
+  const light = { kind: "directional", castShadow: true, shadowSize: 12 };
+  const load = (fields: object, versions?: object) => {
+    const source = { versions, entities: { sun: { Transform3D: {}, Light3D: fields } } };
+    const doc = parseDocument(JSON.stringify(source), file, registry);
+    return JSON.parse(serializeDocument(doc, file, registry));
+  };
+  for (const versions of [undefined, { Light3D: 2 }]) {
+    const saved = load(light, versions);
+    expect(saved.versions.Light3D).toBe(3);
+    expect(saved.entities.sun.Light3D).toEqual({ ...light, shadowCascades: 1 });
+  }
+  const current = { Light3D: 3 };
+  expect(load(light, current).entities.sun.Light3D).toEqual(light);
+  const custom = {
+    ...light,
+    shadowCascades: 3,
+    shadowSplitLambda: 0.5,
+    shadowCascadeBlend: 0.2,
+    shadowCasterMargin: 24,
+  };
+  expect(load(custom, current).entities.sun.Light3D).toEqual(custom);
+  for (const invalid of [
+    { shadowCascades: 5 },
+    { shadowSplitLambda: 1.1 },
+    { shadowCascadeBlend: -1 },
+    { shadowCasterMargin: -1 },
+  ])
+    expect(() => load({ ...light, ...invalid }, current)).toThrow(/shadow/);
+});
+
+test("a baked sun resolves its linear depth field independently of live shadow allocation", () => {
+  const build = (fields: object) => {
+    const source = { entities: { sun: { Transform3D: {}, Light3D: fields } } };
+    const doc = parseDocument(JSON.stringify(source), file, registry);
+    return buildScene(file, { registry, documents: new Map([[file, doc]]) });
+  };
+  const light = { kind: "directional", bakedShadow: "sun.layers.png", bakedTexelSize: 0.25 };
+  expect(build(light).entities[0]!.components["Light3D"]).toMatchObject({
+    bakedShadow: { asset: "texture", path: "sun.layers.png" },
+    bakedTexelSize: 0.25,
+  });
+  expect(() => build({ ...light, kind: "spot" })).toThrow(/bakedShadow/);
+  expect(() => build({ ...light, bakedShadow: "color.png" })).toThrow(/bakedShadow/);
+  expect(() => build({ ...light, bakedHeightUnit: 0 })).toThrow(/bakedHeightUnit/);
+});
+
+test("local shadow controls are available on spots and points without directional sizing", () => {
+  const type = registry.get("Light3D")!;
+  for (const kind of ["spot", "point"]) {
+    expect(fieldApplies(type, "castShadow", { kind })).toBe(true);
+    expect(fieldApplies(type, "shadowNear", { kind, castShadow: true })).toBe(true);
+    expect(fieldApplies(type, "shadowSize", { kind, castShadow: true })).toBe(false);
+    expect(fieldApplies(type, "shadowFar", { kind, castShadow: true })).toBe(false);
+    expect(fieldApplies(type, "lowShadow", { kind })).toBe(false);
+  }
+  expect(fieldApplies(type, "castShadow", { kind: "hemisphere" })).toBe(false);
+});
 
 function open() {
   const sources = {
@@ -49,6 +125,7 @@ test("a nested model keeps its part, both selectors and visual dependencies afte
   const set = (part: string, component: string, fields: Record<string, string | number>) =>
     session.run("component.set", { file, entity: part, component, fields }, "user:a");
   set(entity, "Transform3D", { x: 4 });
+  set(entity, "Surface3D", { anisotropy: 2 });
   set(entity, "ModelAnimation3D", { clip: "Walk", clip2: "Run", weight: 0.75 });
   set("stage/eye", "Environment3D", { image: "sun.png" });
   session.run("asset.rename", { from: "assets/sun.png", to: "assets/dawn.png" }, "user:a");
@@ -65,7 +142,7 @@ test("a nested model keeps its part, both selectors and visual dependencies afte
   expect(body.components).toMatchObject({
     Transform3D: { x: 4 },
     Model3D: { source: { asset: "model3d", path: "actor.glb" }, scene: "Hero" },
-    Surface3D: { slot: "Coat", color: 0x113355, kind: "physical", clearcoat: 0.25 },
+    Surface3D: { slot: "Coat", color: 0x113355, kind: "physical", clearcoat: 0.25, anisotropy: 2 },
     ModelAnimation3D: { clip: "Walk", clip2: "Run", weight: 0.75 },
   });
   expect(body.components["Model3D"]?.["source"]).toEqual({ asset: "model3d", path: "actor.glb" });
@@ -79,6 +156,34 @@ test("a nested model keeps its part, both selectors and visual dependencies afte
     Transform3D: { x: 2 },
     ModelAnimation3D: { clip: "Idle", clip2: "Walk", weight: 0.2 },
   });
+});
+
+test("v2 materials migrate without overriding the quality tier and reject invalid anisotropy", () => {
+  const raw = {
+    versions: { Surface3D: 2 },
+    entities: { floor: { Transform3D: {}, Primitive3D: {}, Surface3D: { wrapU: "repeat" } } },
+  };
+  const doc = parseDocument(JSON.stringify(raw), file, registry);
+  const saved = JSON.parse(serializeDocument(doc, file, registry));
+  expect(saved.versions.Surface3D).toBe(3);
+  expect(saved.entities.floor.Surface3D).toEqual({ wrapU: "repeat" });
+  const session = new EditSession({ registry, documents: new Map([[file, doc]]) });
+  const original = session.documents;
+  for (const anisotropy of [-1, 1.5, 17]) {
+    expect(() =>
+      session.run(
+        "component.set",
+        {
+          file,
+          entity: "floor",
+          component: "Surface3D",
+          fields: { anisotropy },
+        },
+        "user:a",
+      ),
+    ).toThrow();
+    expect(session.documents).toBe(original);
+  }
 });
 
 test("invalid selectors and blend weights leave the document untouched", () => {
@@ -104,6 +209,29 @@ test("opening endpoints and bounds are resolved per occurrence before committing
   const document = parseDocument(JSON.stringify({ entities }), file, registry);
   const session = new EditSession({ registry, documents: new Map([[file, document]]) });
   const before = session.documents;
+  expect(registry.get("Interior3D")!.fields.get("skyVisibility")?.default).toBe(1);
+  expect(registry.get("Opening3D")!.fields.get("skyReach")?.default).toBe(2.5);
+  for (const [id, component, field, value] of [
+    ["room", "Interior3D", "skyVisibility", -0.01],
+    ["room", "Interior3D", "skyVisibility", 1.01],
+    ["window", "Opening3D", "skyReach", -1],
+  ] as const) {
+    try {
+      session.run(
+        "component.set",
+        { file, entity: id, component, fields: { [field]: value } },
+        "user:a",
+      );
+      throw new Error("accepted invalid sky lighting");
+    } catch (error) {
+      if (!(error instanceof CommandError)) throw error;
+      expect(error.issues[0]).toMatchObject({
+        file,
+        path: `/entities/${id}/${component}/${field}`,
+      });
+    }
+    expect(session.documents).toBe(before);
+  }
   for (const fields of [{ width: 0 }, { u: 0.5 }, { to: "room" }]) {
     expect(() =>
       session.run(
@@ -118,4 +246,17 @@ test("opening endpoints and bounds are resolved per occurrence before committing
     session.run("component.remove", { file, entity: "room", component: "Interior3D" }, "user:a"),
   ).toThrow(/Interior3D/);
   expect(session.documents).toBe(before);
+  session.run(
+    "component.set",
+    { file, entity: "room", component: "Interior3D", fields: { skyVisibility: 0.18 } },
+    "user:a",
+  );
+  session.run(
+    "component.set",
+    { file, entity: "window", component: "Opening3D", fields: { skyReach: 0 } },
+    "user:a",
+  );
+  const saved = JSON.parse(serializeDocument(session.documents.get(file)!, file, registry));
+  expect(saved.entities.room.Interior3D).toEqual({ skyVisibility: 0.18 });
+  expect(saved.entities.window.Opening3D).toEqual({ ...entities.window.Opening3D, skyReach: 0 });
 });

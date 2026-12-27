@@ -57,7 +57,7 @@ test("one corrected basis feeds the root and its attachment without changing gam
             basis.m03 = shown.x;
             setPresentationBasis3D(app.presentation, root, basis, correction.snapped);
           },
-        FRAME_ORDER.views - 3,
+        FRAME_ORDER.poseInput,
       ),
   );
   const w = app.presentation;

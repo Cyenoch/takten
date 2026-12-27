@@ -9,7 +9,7 @@ import {
 } from "@takten/physics3d";
 
 import type { Native } from "./native";
-import { matrix, type Queries, vector } from "./queries";
+import { type GroundProbe, matrix, type Queries, vector } from "./queries";
 import { groundTolerance } from "./queryScratch";
 
 export interface CharacterInput {
@@ -185,6 +185,7 @@ function groundBelow(
   offsetY: number,
   offsetZ: number,
   reach: number,
+  probe: GroundProbe,
 ) {
   const { scratchFilterSingle, scratchShape, scratchPose, scratchHit, basePose } =
     queries.character;
@@ -210,8 +211,7 @@ function groundBelow(
     scratchHit,
     scratchFilterSingle,
     input.settings.skin,
-    0,
-    false,
+    probe,
   );
   return found && scratchHit.normal.y + 1e-6 >= minimumY ? scratchHit : undefined;
 }
@@ -294,8 +294,6 @@ function clipCarry(
     scratchHit,
     scratchFilterPair as QueryFilter3D,
     input.settings.skin,
-    -2,
-    false,
   );
   if (!blocked) return requested;
   plan.addNormal(
@@ -432,6 +430,23 @@ export function planCharacter(
   relative.y = native.scratch[1]!;
   relative.z = native.scratch[2]!;
   plan.pushes = collectPushes(native, controller, input, plan);
+  // A grazing box contact can report a sideways normal from the floor.
+  // Keep the requested travel only if the entire horizontal path is clear.
+  if (
+    previous.grounded &&
+    !input.jump &&
+    delta.y === 0 &&
+    (delta.x || delta.z) &&
+    !plan.pushes.length &&
+    motion.firstContact !== NULL_ENTITY &&
+    queries.clearHorizontalPath(motion.firstContact, handle, settings, excludeSensors)
+  ) {
+    relative.x = Math.fround(delta.x);
+    relative.y = 0;
+    relative.z = Math.fround(delta.z);
+    motion.normals.length = 0;
+    motion.firstContact = NULL_ENTITY;
+  }
   // A grazing cast starting exactly at the skin can miss the floor, or nudge the
   // capsule upward enough to suppress native snap. Bound descent at the final XZ.
   if (
@@ -443,7 +458,7 @@ export function planCharacter(
   ) {
     const rise = Math.max(0, relative.y);
     const reach = rise + Math.max(-relative.y, settings.snap, groundTolerance);
-    const ground = groundBelow(queries, input, relative.x, rise, relative.z, reach);
+    const ground = groundBelow(queries, input, relative.x, rise, relative.z, reach, "snap");
     if (ground) {
       if (relative.y < rise - ground.distance - groundTolerance) {
         plan.addNormal(ground.collider, ground.normal.x, ground.normal.y, ground.normal.z);
@@ -486,7 +501,7 @@ export function finishCharacter(
   // Start just above the previous contact margin so tangential travel cannot
   // make a resting support look like a separating initial overlap.
   const lift = input.previous?.grounded ? groundTolerance : 0;
-  const hit = groundBelow(queries, input, 0, lift, 0, groundTolerance + lift);
+  const hit = groundBelow(queries, input, 0, lift, 0, groundTolerance + lift, motion);
   const { supportPoint, supportNormal } = motion;
   motion.halfHeight = queries.character.scratchShape.halfHeight;
   motion.groundSurface = hit?.surface ?? 0;

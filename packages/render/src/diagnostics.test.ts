@@ -193,6 +193,13 @@ describe("RenderFrameDiagnostic contract & summarizeRenderDiagnostic", () => {
     expect(parsed.totalCpuMs).toBeCloseTo(2.3, 6);
     expect(parsed.totalGpuMs).toBeCloseTo(0.75, 6);
     expect(parsed.timing).toEqual({ scope: "shared-passes", cpu: "measured", gpu: "partial" });
+    // Concurrent passes each report their active time. Only the frame knows their overlap.
+    const measured = { ...diag, passes: diag.passes.slice(0, 3), gpuMs: 0.52 };
+    expect(summarizeRenderDiagnostic(measured).totalGpuMs).toBe(0.52);
+    expect(summarizeRenderDiagnostic({ ...measured, gpuMs: 0 }).totalGpuMs).toBe(0);
+    expect(summarizeRenderDiagnostic({ ...measured, gpuMs: Number.NaN }).totalGpuMs).toBeCloseTo(
+      0.75,
+    );
     const missing = summarizeRenderDiagnostic({
       ...diag,
       passes: diag.passes.map((pass) => ({ ...pass, gpuMs: undefined })),

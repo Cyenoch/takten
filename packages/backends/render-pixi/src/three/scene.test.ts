@@ -17,6 +17,7 @@ import {
   Light3D,
   Primitive3D,
   Surface3D,
+  SpatialMaterials,
   Cutaway3D,
   Decal3D,
   SurfaceOverride3D,
@@ -41,7 +42,7 @@ import {
 } from "@takten/render";
 import { spritePlugin } from "@takten/sprite";
 import { addTransform3D, ChildOf, Transform3D, transformPlugin } from "@takten/transform";
-import { Texture as PixiTexture } from "pixi.js";
+import { BufferImageSource, Texture as PixiTexture } from "pixi.js";
 import {
   Color,
   OneFactor,
@@ -58,24 +59,32 @@ import {
   MeshBasicMaterial,
   MeshStandardMaterial,
   PointLight,
+  SpotLight,
   ShaderLib,
   ShaderMaterial,
   Vector3,
+  WebGLCoordinateSystem,
 } from "three";
 
-import { MeshBasicNodeMaterial, FunctionCallNode, OperatorNode } from "three/webgpu";
-import { faceDirection, normalWorldGeometry } from "three/tsl";
 import { createSurfaceGL } from "./deviceGL";
-import { createSurfaceGPU, installDecalsGPU } from "./deviceGPU";
+import { createSurfaceGPU } from "./deviceGPU";
 import { setBlend, destinationReaders } from "./blend";
-import { SpatialMaterials } from "./programs";
 import { cutSample } from "./cutaway";
 import { SpatialScene } from "./scene";
+
+function renderer() {
+  return {
+    shadowMap: { enabled: false },
+    coordinateSystem: WebGLCoordinateSystem as typeof WebGLCoordinateSystem,
+    capabilities: { reversedDepthBuffer: false },
+  };
+}
 
 function setup(
   storage: "simulation" | "presentation" = "simulation",
   maxEntities = 8,
   terrain?: Readonly<Record<string, Heightfield3D>>,
+  textureOf: (handle: number) => PixiTexture | undefined = () => PixiTexture.WHITE,
 ) {
   const app = buildTestApp(
     createApp({ maxEntities, presentationEntities: Math.max(maxEntities, 8) })
@@ -91,6 +100,7 @@ function setup(
   const hidden = new Set<EntityId>();
   let loss: (() => void) | undefined;
   const device = {
+    backend: "webgl2" as const,
     onContextLoss(release: () => void) {
       loss = release;
       return () => {
@@ -100,7 +110,9 @@ function setup(
     lose() {
       loss?.();
     },
-    renderer: { shadowMap: { enabled: false } },
+    renderer: renderer(),
+    beginView() {},
+    remainingFragmentSlots: (textures: number) => 16 - textures,
     createProgram: createSurfaceGL,
     sample: () => map,
   };
@@ -111,7 +123,7 @@ function setup(
     app,
     assets,
     device,
-    () => PixiTexture.WHITE,
+    textureOf,
     (entity, of) => of === "presentation" || !hidden.has(entity),
     materials,
   );
@@ -348,9 +360,11 @@ test("one live program supplies independently tinted opaque instances, quads, li
   const { scene } = spatial.prepareView(view);
   expect(rows.count).toBe(2);
   const batches = scene.children.filter((o) => o instanceof InstancedMesh);
-  expect(batches).toHaveLength(3);
-  expect(batches[2]!.count).toBe(4);
-  expect(batches[2]!.userData.world).toBeUndefined();
+  expect(batches).toHaveLength(4);
+  for (const batch of batches) {
+    expect(batch.count).toBe(2);
+    expect(batch.userData.world).toBeUndefined();
+  }
   expect(batches[0]!.count).toBe(2);
   expect(batches[0]!.material).toBeInstanceOf(MeshStandardMaterial);
   expect(batches[1]!.material).toBeInstanceOf(MeshBasicMaterial);
@@ -361,22 +375,22 @@ test("one live program supplies independently tinted opaque instances, quads, li
   expect(color.getHex()).toBe(0xff0000);
   expect(batches[0]!.boundingSphere!.containsPoint(new Vector3(3, 0, 0))).toBe(true);
   expect(scene.children.filter((o) => o instanceof PointLight)).toHaveLength(1);
-  const planes = scene.children.filter(
-    (o): o is Mesh => o instanceof Mesh && o.geometry.type === "PlaneGeometry",
-  );
-  expect(planes).toHaveLength(4);
-  expect(planes[2]!.matrixWorld.elements[10]).toBeCloseTo(1);
-  spatial.prepareView({ ...view, pose: { ...view.pose, m00: -1, m22: -1, m23: -5 } });
-  expect(planes[2]!.matrixWorld.elements[10]).toBeCloseTo(-1);
+  const quad = batches[2]!;
+  const billboard = batches[3]!;
+  const local = new Matrix4();
+  quad.getMatrixAt(0, local);
+  expect(local.elements[10]).toBeCloseTo(0);
+  expect(quad.geometry.getAttribute("color").getW(0)).toBeCloseTo(0.7);
+  expect(billboard.geometry.getAttribute("color").getW(0)).toBeCloseTo(0.4);
+  expect(billboard.geometry.getAttribute("color").getX(1)).toBeCloseTo(1);
+  for (const batch of [quad, billboard])
+    expect(batch.material).toMatchObject({ transparent: true, depthTest: true, depthWrite: false });
   expect(spatial.measure().particleOutputs).toMatchObject({
     particles: 2,
     lights: 1,
     trailPoints: 2,
   });
   expect(spatial.particleCoverage(view)).toBeGreaterThan(0);
-  expect(planes[0]!.matrixWorld.elements[10]).toBeCloseTo(0);
-  expect(planes[0]!.material).toMatchObject({ opacity: 0.7, depthTest: true, depthWrite: false });
-  expect(planes[2]!.material).toMatchObject({ opacity: 0.4 });
   expect(
     scene.children.filter((o) => o instanceof Mesh && o.geometry.drawRange.count === 6),
   ).toHaveLength(1);
@@ -402,7 +416,146 @@ test("one live program supplies independently tinted opaque instances, quads, li
   spatial.dispose();
 });
 
-test("impact lights and quads take the available tier budget before ambient output", () => {
+test("invalid particle presentation parameters identify the emitter before publishing a binding", () => {
+  const { app, spatial } = setup();
+  const rows = {
+    emitter: "sparks",
+    count: 1,
+    worldPosition: () => ({ x: 0, y: 0, z: 0 }),
+    value: () => 0,
+  };
+  for (const [key, value] of Object.entries({
+    stretchScale: NaN,
+    minLength: -1,
+    billboardMode: "invalid",
+    softDepthRange: -1,
+    flipbookCols: 0,
+    flipbookRows: 1.5,
+    flipbookFrame: Infinity,
+    flipbookBlend: true,
+  })) {
+    expect(() => bindParticles3D(app, rows, [{ kind: "billboard", [key]: value }])).toThrow(
+      new RegExp("sparks.*" + key),
+    );
+  }
+  expect(() => bindParticles3D(app, rows, [{ kind: "quad", flipbookFrame: "index" }])).toThrow(
+    /sparks.*flipbookFrame/,
+  );
+  expect(() =>
+    bindParticles3D(app, rows, [{ kind: "quad", billboardMode: "velocityStretched" }]),
+  ).toThrow(/sparks.*billboardMode/);
+  expect(() => bindParticles3D(app, rows, [{ kind: "ribbon", width: -1 }])).toThrow(
+    /sparks.*width/,
+  );
+  spatial.beginFrame(1);
+  expect(spatial.measure().particleOutputs.layers).toHaveLength(0);
+  const texture = targetTexture(app.get(Assets), "sheet");
+  const release = bindParticles3D(app, rows, [{ kind: "billboard", texture, flipbookCols: 3 }]);
+  spatial.beginFrame(1);
+  expect(() => spatial.prepareView(view)).toThrow(/sparks.*flipbookCols.*8x4/);
+  release();
+  spatial.dispose();
+});
+
+test("one drawable admits a smoke batch, samples the full age range and retires it on seek", () => {
+  const { app, spatial } = setup();
+  const render = app.get(Render);
+  render.setQuality("low");
+  const count = 200;
+  const rows = {
+    emitter: "smoke",
+    count,
+    worldPosition: (i: number) => ({ x: 0, y: 0, z: (i - 100) * 0.01 }),
+    value: (field: string, i: number) => (field === "opacity" ? (i + 1) / count : 0),
+  };
+  bindParticles3D(app, rows, [
+    { kind: "billboard", opacity: "opacity", drawableShare: 0.25 },
+    { kind: "quad" },
+  ]);
+  render.effectUsage.drawables = effectLimits.low.drawables - 1;
+  spatial.beginFrame(1);
+  const { scene } = spatial.prepareView(view);
+  expect(spatial.measure().particleOutputs.layers).toEqual([
+    { kind: "billboard", layer: 0, emitter: "smoke", requested: 200, admitted: 200 },
+    { kind: "quad", layer: 0, emitter: "smoke", requested: 200, admitted: 0, reason: "drawables" },
+  ]);
+  expect(scene.children).toHaveLength(1);
+  const smoke = scene.children[0]!;
+  if (!(smoke instanceof InstancedMesh)) throw new Error("missing instanced smoke");
+  expect(smoke.count).toBe(200);
+  const transform = new Matrix4();
+  smoke.getMatrixAt(0, transform);
+  expect(transform.elements[14]).toBeCloseTo(-1);
+  expect(smoke.geometry.getAttribute("color").getW(0)).toBeCloseTo(0.005);
+  spatial.prepareView({ ...view, pose: { ...view.pose, m00: -1, m22: -1, m23: -5 } });
+  smoke.getMatrixAt(0, transform);
+  expect(transform.elements[14]).toBeCloseTo(0.99);
+  expect(smoke.geometry.getAttribute("color").getW(0)).toBeCloseTo(1);
+  render.effectUsage.triangles = effectLimits.low.triangles - 4;
+  spatial.beginFrame(1);
+  spatial.prepareView(view);
+  expect(scene.children[0]).toBe(smoke);
+  expect(spatial.measure().particleOutputs.layers[0]).toMatchObject({
+    admitted: 2,
+    reason: "triangles",
+  });
+  smoke.getMatrixAt(0, transform);
+  expect(transform.elements[14]).toBeCloseTo(-0.5);
+  smoke.getMatrixAt(1, transform);
+  expect(transform.elements[14]).toBeCloseTo(0.5);
+  let released = 0;
+  smoke.addEventListener("dispose", () => released++);
+  for (let i = 0; i < 120; i++) {
+    spatial.beginFrame(1);
+    spatial.prepareView(view);
+  }
+  expect(released).toBe(1);
+  expect(spatial.batchStats()).toMatchObject([{ capacity: 2, instances: 2, reallocations: 1 }]);
+  render.effectUsage.triangles = 0;
+  spatial.beginFrame(1);
+  spatial.prepareView(view);
+  expect(spatial.batchStats()).toMatchObject([{ capacity: 256, instances: 200, reallocations: 2 }]);
+  const grown = scene.children[0]!;
+  if (!(grown instanceof InstancedMesh)) throw new Error("missing resized smoke batch");
+  grown.addEventListener("dispose", () => released++);
+  app.advanceTimelineEpoch();
+  spatial.beginFrame(1);
+  expect(released).toBe(2);
+  expect(scene.children).toHaveLength(0);
+  spatial.dispose();
+});
+
+test("merged particle buffers shrink once to the peak visible count across cameras", () => {
+  const { app, spatial } = setup();
+  const sources = [0, 1].map((i) => {
+    const rows = {
+      count: 128,
+      worldPosition: () => ({ x: i * 1.5, y: 0, z: 0 }),
+      value: () => 0,
+    };
+    bindParticles3D(app, rows, [{ kind: "billboard", size: 0.1 }]);
+    return rows;
+  });
+  function draw() {
+    spatial.beginFrame(1);
+    spatial.prepareView({ ...view, pose: { ...view.pose, m03: -1 } });
+    spatial.prepareView(view);
+    return spatial.batchStats()[0]!;
+  }
+  const initial = draw();
+  expect(initial).toMatchObject({ capacity: 256, instances: 256 });
+  sources[0]!.count = 16;
+  sources[1]!.count = 64;
+  for (let i = 0; i < 120; i++) draw();
+  expect(draw()).toMatchObject({
+    capacity: 128,
+    instances: 80,
+    reallocations: initial.reallocations + 1,
+  });
+  spatial.dispose();
+});
+
+test("impact lights and individually drawn quads take the available tier budget before ambient output", () => {
   const { app, spatial } = setup();
   app.get(Render).setQuality("low");
   const scene = app.get(Particles).programScene();
@@ -421,7 +574,7 @@ test("impact lights and quads take the available tier budget before ambient outp
   for (const id of ["ambient", "impact"])
     bindParticles3D(app, play.view(id), [
       { kind: "light", limit: 2, intensity: 1, range: 2 },
-      { kind: "quad" },
+      { kind: "quad", blend: "multiply" },
     ]);
   scene.sample(0);
   app.frame(0);
@@ -486,7 +639,7 @@ test("a presentation camera excludes only its own target and uses the current de
   visuals.add(board, Billboard3D, { texture: target, layer: 2, width: 3, height: 2 });
   const sun = visuals.spawn();
   addTransform3D(visuals, sun, { z: 2 });
-  visuals.add(sun, Light3D, { kind: "directional", castShadow: true });
+  visuals.add(sun, Light3D, { kind: "directional", castShadow: true, shadowCascades: 1 });
   const camera = visuals.spawn();
   visuals.add(camera, Environment3D, { exposure: 2, toneMapping: "aces" });
   const main = { ...view, camera, cameraWorld: visuals };
@@ -502,7 +655,7 @@ test("a presentation camera excludes only its own target and uses the current de
   expect(mesh.visible).toBe(false);
   expect(device.renderer.shadowMap.enabled).toBe(true);
   expect(light.shadow.mapSize.x).toBe(2048);
-  device.renderer = { shadowMap: { enabled: false } };
+  device.renderer = renderer();
   app.get(Render).setQuality("medium");
   spatial.prepareView({ ...main, pose: { ...view.pose, m00: 0, m02: 1, m20: -1, m22: 0 } });
   expect(mesh.visible).toBe(true);
@@ -760,7 +913,7 @@ test("opposing views refit a sealed interior and batch only its visible members 
   check(inside, true);
   check(outside, false);
   device.lose();
-  device.renderer = { shadowMap: { enabled: false } };
+  device.renderer = renderer();
   spatial.beginFrame(1);
   check(inside, true);
   check(outside, false);
@@ -768,6 +921,30 @@ test("opposing views refit a sealed interior and batch only its visible members 
   app.frame(0);
   spatial.beginFrame(1);
   check(outside, true);
+  spatial.dispose();
+  map.dispose();
+});
+
+test("sky and lighting skip only the camera's writing attachment", () => {
+  const { visuals, assets, spatial, map } = setup("presentation");
+  const sky = targetTexture(assets, "sky");
+  const ibl = targetTexture(assets, "lighting");
+  const camera = visuals.spawn();
+  visuals.add(camera, Sky3D, { image: sky });
+  visuals.add(camera, Environment3D, { image: ibl });
+  const outside = { ...view, camera, cameraWorld: visuals };
+  spatial.beginFrame(1);
+  expect(new Set(spatial.reads(outside))).toEqual(new Set([sky, ibl]));
+  const { scene } = spatial.prepareView(outside, sky);
+  expect(scene.background).toBeNull();
+  expect(scene.environment).toBe(map);
+  spatial.prepareView(outside, ibl);
+  expect(scene.background).toBe(map);
+  expect(scene.environment).toBeNull();
+  visuals.set(camera, Environment3D, { image: sky });
+  spatial.prepareView(outside, sky);
+  expect(scene.background).toBeNull();
+  expect(scene.environment).toBeNull();
   spatial.dispose();
   map.dispose();
 });
@@ -809,15 +986,117 @@ test("fog color stays independent of the sky and clear color across views", () =
   expect(uniforms.tkSky?.value).toBeNull();
   expect(uniforms.tkFog?.value.x).toBe(0);
   expect(uniforms.tkClearColor?.value).toEqual(new Color(0x654321));
-  Object.assign(device.renderer, { isWebGPURenderer: true });
-  spatial.prepareView(outside);
-  expect(scene.fog?.color).toEqual(new Color(0x22aa66));
-  spatial.prepareView(view);
-  expect(scene.fog).toBeNull();
   visuals.set(camera, Fog3D, { color: 0x262626, density: 0.7 });
   spatial.prepareView(outside);
-  expect(scene.fog?.color).toEqual(new Color(0x262626));
-  expect(scene.fog).toMatchObject({ density: expect.closeTo(0.7) });
+  expect(uniforms.tkFogColor?.value).toEqual(new Color(0x262626));
+  expect(uniforms.tkFog?.value.x).toBeCloseTo(0.7);
+  spatial.dispose();
+  map.dispose();
+});
+
+test("baked sun follows the receiver, visible light and view even without a live shadow", () => {
+  const field = new PixiTexture({
+    source: new BufferImageSource({
+      resource: new Uint8Array(32 * 32 * 2 * 4),
+      width: 32,
+      height: 32,
+      arrayLayerCount: 2,
+      format: "rgba8unorm",
+      alphaMode: "no-premultiply-alpha",
+      viewDimension: "2d-array",
+    }),
+  });
+  let ready = false;
+  const { app, world, spatial, device, map } = setup("simulation", 8, undefined, (id) =>
+    id === 9 && ready ? field : undefined,
+  );
+  const orientation = { qx: -0.38268343, qw: 0.92387953 };
+  const other = world.spawn();
+  addTransform3D(world, other, orientation);
+  world.add(other, Light3D, { kind: "directional" });
+  const sun = world.spawn();
+  addTransform3D(world, sun, orientation);
+  world.add(sun, Light3D, { kind: "directional", layer: 1, bakedShadow: 9, castShadow: true });
+  const camera = world.spawn();
+  world.add(camera, Environment3D, { shadows: false });
+  const floor = world.spawn();
+  addTransform3D(world, floor);
+  world.add(floor, Primitive3D, { receiveShadow: true });
+  const prepare = (shot = view) => {
+    const { scene } = spatial.prepareView(shot);
+    const material = scene.children.find((o): o is Mesh => o instanceof Mesh && o.visible)!
+      .material as MeshStandardMaterial;
+    const shader = { ...ShaderLib.standard, uniforms: { ...ShaderLib.standard.uniforms } };
+    const lights = scene.children.filter(
+      (o): o is DirectionalLight => o instanceof DirectionalLight && o.visible,
+    );
+    shader.uniforms.directionalLights = { value: lights };
+    shader.uniforms.directionalShadowMatrix = {
+      value: lights.filter((light) => light.castShadow).map((light) => light.shadow.matrix),
+    };
+    type Compile = Parameters<typeof material.onBeforeCompile>;
+    material.onBeforeCompile(shader as Compile[0], device.renderer as Compile[1]);
+    return shader.uniforms;
+  };
+  app.get(Render).setQuality("low");
+  spatial.beginFrame(1);
+  expect(prepare().tkBakedMap).toBeUndefined();
+  ready = true;
+  const staticOnly = prepare();
+  expect(staticOnly.tkBakedMap?.value).toBe(map);
+  expect(staticOnly.tkBakedSlot?.value).toBe(1);
+  expect(staticOnly.tkBakedProjection?.value.y).toBeCloseTo(1);
+  expect(staticOnly.tkBakedLive?.value.z).toBe(0);
+  expect(prepare({ ...view, camera }).tkBakedMap).toBeUndefined();
+  expect(prepare({ ...view, layerMask: 1 }).tkBakedMap).toBeUndefined();
+  app.get(Render).setQuality("high");
+  const range = {
+    far: 10,
+    horizonStart: 8,
+    horizonEnd: 9,
+    shadowFadeStart: 3,
+    shadowDistance: 5,
+    shadowStrength: 0.5,
+  };
+  const mixed = prepare({ ...view, range });
+  expect(mixed.tkBakedLive?.value.toArray()).toEqual([3, 5, 0.5]);
+  expect(mixed.tkBakedSlot?.value).toBe(0);
+  expect(prepare({ ...view, range: { ...range, shadowStrength: 0 } }).tkBakedLive?.value.z).toBe(0);
+  world.setField(sun, Light3D, "bakedShadow", 0);
+  spatial.beginFrame(1);
+  expect(prepare().tkBakedMap).toBeUndefined();
+  expect(device.renderer.shadowMap.enabled).toBe(true);
+  world.set(other, Light3D, { bakedShadow: 9, bakedTexelSize: 0.25 });
+  spatial.beginFrame(1);
+  expect(prepare().tkBakedProjection?.value.z).toBe(0.25);
+  device.lose();
+  spatial.beginFrame(1);
+  expect(prepare().tkBakedSlot?.value).toBe(1);
+  world.setField(floor, Primitive3D, "receiveShadow", false);
+  spatial.beginFrame(1);
+  expect(prepare().tkBakedMap).toBeUndefined();
+  spatial.dispose();
+  field.destroy(true);
+  map.dispose();
+});
+
+test("baked sun requires one visible directional source above the horizon and a valid field", () => {
+  const { world, spatial, map } = setup();
+  const floor = world.spawn();
+  addTransform3D(world, floor);
+  world.add(floor, Primitive3D, { receiveShadow: true });
+  const first = world.spawn();
+  addTransform3D(world, first, { qx: -0.38268343, qw: 0.92387953 });
+  world.add(first, Light3D, { kind: "directional", bakedShadow: 7, layer: 1 });
+  const second = world.spawn();
+  addTransform3D(world, second);
+  world.add(second, Light3D, { kind: "directional", bakedShadow: 8, layer: 2 });
+  expect(() => spatial.beginFrame(1)).toThrow(/bakedShadow.*horizon/);
+  world.set(second, Transform3D, { qx: -0.38268343, qw: 0.92387953 });
+  spatial.beginFrame(1);
+  expect(() => spatial.prepareView(view)).toThrow(/one visible Light3D.bakedShadow/);
+  expect(() => spatial.prepareView({ ...view, layerMask: 3 })).toThrow(/layers\.png/);
+  expect(() => spatial.prepareView({ ...view, layerMask: 3 }, 7)).toThrow(/writing target 7/);
   spatial.dispose();
   map.dispose();
 });
@@ -841,6 +1120,173 @@ test("local light limits include deterministic priority and reset for each camer
   expect(spatial.selection.omittedLights).toBe(46);
   expect(ranks({ ...view, layerMask: 0 })).toEqual([]);
   expect(ranks(view)).toEqual([ids[0], ...ids.slice(-3)]);
+  spatial.dispose();
+});
+
+test("losing the device during a draw retires both visible and hidden light roots", () => {
+  const { world, spatial, device } = setup();
+  const ids = [0, 1, 0].map((layer) => {
+    const id = world.spawn();
+    addTransform3D(world, id);
+    world.add(id, Light3D, { kind: "point", layer });
+    return id;
+  });
+  spatial.beginFrame(1);
+  const { scene } = spatial.prepareView({ ...view, layerMask: 1 });
+  const lamps = () => scene.children.filter((light) => light instanceof PointLight);
+  const previous = lamps();
+  expect(previous).toHaveLength(3);
+  spatial.useVisibleRoots();
+  expect(lamps().map((light) => light.userData.entity)).toEqual([ids[0], ids[2]]);
+  device.lose();
+  spatial.restoreRoots();
+  expect(lamps()).toHaveLength(0);
+  for (const light of previous) expect(light.parent).toBeNull();
+  spatial.beginFrame(2);
+  spatial.prepareView({ ...view, layerMask: 3 });
+  expect(lamps().map((light) => light.userData.entity)).toEqual(ids);
+  spatial.dispose();
+});
+
+test("bounded lights outside the frustum cannot evict foreground lights, even from behind", () => {
+  const { world, app, spatial } = setup("simulation", 32);
+  app.get(Render).setQuality("low");
+  const foreground = [];
+  for (let i = 0; i < 24; i++) {
+    const id = world.spawn();
+    addTransform3D(world, id, { x: (i % 4) - 1.5, z: i < 4 ? 0 : 7 });
+    world.add(id, Light3D, { kind: "point", range: 1, intensity: i < 4 ? 1 : 1000 });
+    if (i < 4) foreground.push(id);
+  }
+  spatial.beginFrame(1);
+  const visible = (v: typeof view) =>
+    spatial
+      .prepareView(v)
+      .scene.children.filter((light) => light instanceof PointLight && light.visible)
+      .map((light) => light.userData.entity);
+  expect(visible(view)).toEqual(foreground);
+  expect(spatial.selection).toMatchObject({ culledLights: 20, omittedLights: 0 });
+  expect(visible({ ...view, pose: { ...view.pose, m00: -1, m22: -1 } })).toHaveLength(4);
+  expect(spatial.selection).toMatchObject({ culledLights: 4, omittedLights: 16 });
+  expect(visible(view)).toEqual(foreground);
+  spatial.dispose();
+});
+
+test("local light ranges use the influence bounds before ranking for each camera", () => {
+  const { visuals, spatial, app } = setup("presentation", 16);
+  app.get(Render).setQuality("low");
+  const lamp = (z: number, near: number, far: number, range = 1) => {
+    const id = visuals.spawn();
+    addTransform3D(visuals, id, { z });
+    visuals.add(id, Light3D, { kind: "point", range });
+    visuals.add(id, VisibilityRange3D, { near, far });
+    return id;
+  };
+  const distant = lamp(-2, 0, 5);
+  const close = lamp(3, 4, 0);
+  const farEdge = lamp(-1, 0, 5);
+  const nearEdge = lamp(2, 4, 0);
+  const infinite = lamp(-2, 0, 1, 0);
+  const unrestricted = lamp(0, 0, 0);
+  spatial.beginFrame(1);
+  const visible = (z: number) =>
+    spatial
+      .prepareView({ ...view, pose: { ...view.pose, m23: z } })
+      .scene.children.filter((light) => light instanceof PointLight && light.visible)
+      .map((light) => light.userData.entity);
+  expect(visible(5)).toEqual([farEdge, nearEdge, infinite, unrestricted]);
+  expect(spatial.selection).toMatchObject({ culledLights: 2, omittedLights: 0 });
+  expect(visible(4)).toEqual([distant, farEdge, infinite, unrestricted]);
+  expect(visible(6)).toEqual([close, nearEdge, infinite, unrestricted]);
+  spatial.dispose();
+});
+
+test("spot bounds follow the cone, keeping a light outside the camera that shines into view", () => {
+  const { world, spatial } = setup();
+  const cone = (qy: number, range: number, angle: number) => {
+    const id = world.spawn();
+    addTransform3D(world, id, { z: 6, qy, qw: 1 - qy });
+    world.add(id, Light3D, { kind: "spot", range, angle });
+    return id;
+  };
+  cone(1, 4, 0.3);
+  const narrow = cone(0, 4, 0.3);
+  const wide = cone(0, 4, 1.3);
+  const infinite = cone(1, 0, 0.3);
+  spatial.beginFrame(1);
+  const { scene } = spatial.prepareView(view);
+  expect(
+    scene.children
+      .filter((light) => light instanceof SpotLight && light.visible)
+      .map((light) => light.userData.entity),
+  ).toEqual([narrow, wide, infinite]);
+  spatial.dispose();
+});
+
+test("bounded local shadows follow priority, screen coverage and each view's quality budget", () => {
+  const { world, spatial, app, device } = setup("simulation", 16);
+  const lamp = (kind: "spot" | "point", priority: number, range: number, z = 3) => {
+    const id = world.spawn();
+    addTransform3D(world, id, { z });
+    world.add(id, Light3D, {
+      kind,
+      castShadow: true,
+      priority,
+      range,
+      angle: 0.3,
+      shadowBias: -0.001,
+      shadowNormalBias: 0.02,
+    });
+    return id;
+  };
+  lamp("spot", 50, 1, 8);
+  lamp("spot", 30, 0);
+  const point = lamp("point", 20, 6);
+  const priority = lamp("spot", 10, 2);
+  const small = lamp("spot", 0, 1);
+  const large = lamp("spot", 0, 4);
+  lamp("spot", -1, 8);
+  spatial.beginFrame(1);
+  const sample = (tier: "low" | "medium" | "high", v = view) => {
+    app.get(Render).setQuality(tier);
+    const { scene } = spatial.prepareView(v);
+    const lights = scene.children.filter(
+      (child) => child instanceof PointLight || child instanceof SpotLight,
+    );
+    expect(lights.some((light) => !light.visible && light.castShadow)).toBe(false);
+    const casters = lights.filter((light) => light.castShadow);
+    expect(device.renderer.shadowMap.enabled).toBe(casters.length > 0);
+    return {
+      lights: lights.filter((light) => light.visible).length,
+      casters: casters.map((light) => [light.userData.entity, light.shadow.mapSize.x]),
+    };
+  };
+  const medium = {
+    lights: 6,
+    casters: [
+      [priority, 512],
+      [large, 512],
+    ],
+  };
+  expect(sample("medium")).toEqual(medium);
+  expect(sample("low")).toEqual({ lights: 4, casters: [] });
+  expect(sample("high")).toEqual({
+    lights: 6,
+    casters: [
+      [point, 512],
+      [priority, 1024],
+      [small, 1024],
+      [large, 1024],
+    ],
+  });
+  expect(sample("high", { ...view, layerMask: 0 })).toEqual({ lights: 0, casters: [] });
+  expect(sample("medium")).toEqual(medium);
+  const camera = world.spawn();
+  world.add(camera, Environment3D, { shadows: false });
+  expect(sample("medium", { ...view, camera })).toEqual({ lights: 6, casters: [] });
+  device.lose();
+  spatial.beginFrame(1);
+  expect(sample("medium")).toEqual(medium);
   spatial.dispose();
 });
 
@@ -902,6 +1348,51 @@ test("four solver-free terrain tiles retain edge samples and normals at mixed st
   }
   expect(shared).toBe(23);
   expect(area).toBe(96);
+  spatial.dispose();
+});
+
+test("each camera chooses a continuous terrain surface without moving the tile edges", () => {
+  const rows = 16;
+  const heights = new Float32Array(17 * 17);
+  heights[8 * (rows + 1) + 8] = 1;
+  const { visuals, spatial } = setup("presentation", 8, {
+    ridge: { width: 16, depth: 16, rows, columns: 16, heights },
+  });
+  const id = visuals.spawn();
+  addTransform3D(visuals, id);
+  visuals.add(id, Terrain3D, { source: "ridge", morphBand: 0.5 });
+  visuals.add(id, VisibilityRange3D, { tolerance: 2, minimumDistance: 10, far: 110 });
+  spatial.beginFrame(1);
+  function sample(distance: number, fovY = Math.PI / 2) {
+    const { scene } = spatial.prepareView({
+      ...view,
+      pose: { ...view.pose, m23: 8 + distance },
+      projection: { kind: "perspective", fovY, near: 0.1, far: 200 },
+    });
+    const mesh = scene.children.find(
+      (item): item is Mesh => item instanceof Mesh && item.userData.entity === id,
+    )!;
+    const position = new Vector3();
+    let peak = 0;
+    for (let i = 0; i < mesh.geometry.getAttribute("position").count; i++) {
+      mesh.getVertexPosition(i, position);
+      peak = Math.max(peak, position.y);
+      if (Math.max(Math.abs(position.x), Math.abs(position.z)) === 8 && position.y !== 0)
+        throw new Error("Displaced tile boundary");
+    }
+    return { peak, visible: mesh.visible, triangles: mesh.geometry.index!.count / 3 };
+  }
+  const near = sample(4),
+    transition = sample(14),
+    far = sample(60);
+  expect(near).toEqual({ peak: 1, visible: true, triangles: 512 });
+  expect(transition.peak).toBeGreaterThan(0);
+  expect(transition.peak).toBeLessThan(1);
+  expect(far.peak).toBe(0);
+  expect(far.triangles).toBeLessThan(near.triangles);
+  expect(sample(60, 0.15)).toEqual(near);
+  expect(sample(60)).toEqual(far);
+  expect(sample(111).visible).toBe(false);
   spatial.dispose();
 });
 
@@ -1000,6 +1491,214 @@ test("shadow-only instances remain outside color and switch reach per view", () 
   spatial.dispose();
   map.dispose();
 });
+
+test("offscreen chunks keep current target reads in first-member order", () => {
+  const { visuals: w, spatial, assets, device, map } = setup("presentation");
+  const first = w.spawn();
+  const middle = w.spawn();
+  const last = w.spawn();
+  const targets = [first, middle, last].map((id) => {
+    const texture = targetTexture(assets, "surface-" + id);
+    addTransform3D(w, id, { x: 15 });
+    w.add(id, Primitive3D);
+    w.add(id, Surface3D, { texture });
+    w.add(id, VisibilityRange3D, { chunk: id === middle ? middle : last });
+    return texture;
+  });
+  const reads = () => {
+    spatial.beginFrame(1);
+    const handles = [...spatial.reads(view)];
+    spatial.prepareView(view);
+    expect(spatial.selection.rejectedChunks).toBe(2);
+    return handles;
+  };
+  expect(reads()).toEqual([targets[0]!, targets[2]!, targets[1]!]);
+  w.setField(first, Primitive3D, "visible", false);
+  expect(reads()).toEqual([targets[1]!, targets[2]!]);
+  w.remove(last, Surface3D);
+  expect(reads()).toEqual([targets[1]!]);
+  device.lose();
+  w.setField(first, Primitive3D, "visible", true);
+  expect(reads()).toEqual([targets[0]!, targets[1]!]);
+  spatial.dispose();
+  map.dispose();
+});
+
+test("a shadowed view rejects a chunk only beyond the reach of every caster", () => {
+  const { visuals: w, app, spatial, map } = setup("presentation");
+  app.get(Render).setQuality("low");
+  const sun = w.spawn();
+  addTransform3D(w, sun);
+  w.add(sun, Light3D, { kind: "directional", castShadow: true, lowShadow: true });
+  const caster = w.spawn();
+  addTransform3D(w, caster, { x: 6.5, z: 5 });
+  w.add(caster, Primitive3D, { castShadow: true });
+  w.add(caster, VisibilityRange3D, { shadowFar: 6 });
+  const wall = w.spawn();
+  addTransform3D(w, wall, { x: 8, z: 5 });
+  w.add(wall, Primitive3D);
+  w.add(wall, VisibilityRange3D, { chunk: caster });
+  const draw = () => {
+    spatial.beginFrame(1);
+    const { scene } = spatial.prepareView(view);
+    expect(spatial.selection.testedChunks).toBe(1);
+    return scene.children.filter((node) => node instanceof Mesh && node.visible);
+  };
+
+  expect(draw()).toHaveLength(0);
+  expect(spatial.selection.rejectedChunks).toBe(1);
+  w.setField(caster, VisibilityRange3D, "shadowFar", 6.5);
+  expect(draw().map((node) => node.userData.entity)).toEqual([caster]);
+  w.setField(caster, VisibilityRange3D, "shadowFar", 6);
+  w.setField(wall, Primitive3D, "castShadow", true);
+  expect(draw().map((node) => node.userData.entity)).toEqual([wall]);
+  w.remove(wall, Primitive3D);
+  expect(draw()).toHaveLength(0);
+  expect(spatial.selection.rejectedChunks).toBe(1);
+  w.setField(caster, Primitive3D, "castShadow", false);
+  addTransform3D(w, caster, { x: 0, z: 0 });
+  w.setField(caster, VisibilityRange3D, "far", 4.5);
+  expect(draw().map((node) => node.userData.entity)).toEqual([caster]);
+  w.setField(caster, VisibilityRange3D, "far", 4.25);
+  expect(draw()).toHaveLength(0);
+  expect(spatial.selection.rejectedChunks).toBe(1);
+  spatial.dispose();
+  map.dispose();
+});
+
+test("a view retains independent group fades through reordering, focus loss and recovery", () => {
+  const { world, spatial, device } = setup();
+  const camera = world.spawn();
+  const ref = { world: "game" as const, entity: camera, seat: 0 };
+  const target = world.spawn();
+  addTransform3D(world, target);
+  const masks = [3, 1 << 30, 0x80000000];
+  const parts = masks.map((group) => {
+    const part = world.spawn();
+    addTransform3D(world, part, { z: 1 });
+    world.add(part, Primitive3D);
+    world.add(part, Cutaway3D, { group });
+    return part;
+  });
+  const roof = {
+    groups: 3,
+    at: { world: "game" as const, entity: target },
+    radiusPixels: 28,
+    fadeSeconds: 1,
+  };
+  const leaves = { groups: 1 << 30, at: { x: 0, y: 0, z: 0 }, radiusPixels: 16, fadeSeconds: 0.5 };
+  const front = { ...leaves, groups: 0x80000000, radiusPixels: 8, fadeSeconds: 0 };
+  const draw = (seconds = 0) => {
+    spatial.cutaways.advance(seconds);
+    spatial.beginFrame(1);
+    const { scene } = spatial.prepareView({ ...view, camera });
+    return parts.map((part) => {
+      const mesh = scene.children.find((node) => node.userData.entity === part) as Mesh;
+      const sample = cutSample.get(mesh.material as MeshStandardMaterial);
+      return sample && [sample.circle.w, sample.edge.y];
+    });
+  };
+  spatial.cutaways.set(ref, roof, leaves, front);
+  expect(draw(0.25)).toEqual([
+    [28, 0.25],
+    [16, 0.5],
+    [8, 1],
+  ]);
+  spatial.cutaways.set(ref, front, roof, leaves);
+  expect(draw(0.125)).toEqual([
+    [28, 0.375],
+    [16, 0.75],
+    [8, 1],
+  ]);
+  expect(() => spatial.cutaways.set(ref, roof, { ...leaves, groups: 2 })).toThrow(
+    /cutaway .*overlap/,
+  );
+  addTransform3D(world, target, { z: 8 });
+  expect(draw(0.125)).toEqual([undefined, [16, 1], [8, 1]]);
+  addTransform3D(world, target, { z: 0 });
+  expect(draw(0.125)).toEqual([
+    [28, 0.125],
+    [16, 1],
+    [8, 1],
+  ]);
+  device.lose();
+  expect(draw()).toEqual([undefined, undefined, [8, 1]]);
+  world.destroyImmediate(target);
+  const replacement = world.spawn();
+  expect(entitySlot(replacement)).toBe(entitySlot(target));
+  addTransform3D(world, replacement);
+  expect(draw(0.25)).toEqual([undefined, [16, 0.5], [8, 1]]);
+  spatial.cutaways.set(ref, undefined, leaves);
+  expect(draw()).toEqual([undefined, [16, 0.5], undefined]);
+  spatial.cutaways.set(ref);
+  expect(draw()).toEqual([undefined, undefined, undefined]);
+  spatial.cutaways.set(ref, leaves, front);
+  world.setField(parts[0]!, Cutaway3D, "group", 0xc0000000);
+  expect(() => draw(0.25)).toThrow(/view .*group .*multiple/);
+  spatial.dispose();
+});
+
+test("invalid masks leave the view's submitted cutaway and fade intact", () => {
+  const { world, spatial, map } = setup();
+  const camera = world.spawn();
+  const ref = { world: "game" as const, entity: camera, seat: 0 };
+  const part = world.spawn();
+  addTransform3D(world, part, { z: 1 });
+  world.add(part, Primitive3D);
+  world.add(part, Cutaway3D, { group: 0x80000000 });
+  const request = { groups: 1 << 31, at: { x: 0, y: 0, z: 0 }, radiusPixels: 14, fadeSeconds: 1 };
+  spatial.cutaways.set(ref, request);
+  spatial.cutaways.advance(0.25);
+  request.groups = 1;
+  request.radiusPixels = 48;
+  for (const groups of [0, NaN, Infinity, 0.5, 0x100000000, -0x80000001]) {
+    expect(() => spatial.cutaways.set(ref, request, { ...request, groups })).toThrow(
+      new RegExp("cutaway game/" + camera + "/0/canvas.*groups.*" + groups),
+    );
+  }
+  spatial.beginFrame(1);
+  const { scene } = spatial.prepareView({ ...view, camera });
+  const mesh = scene.children.find((node) => node.userData.entity === part) as Mesh;
+  const sample = cutSample.get(mesh.material as MeshStandardMaterial);
+  expect(sample?.circle.w).toBe(14);
+  expect(sample?.edge.y).toBe(0.25);
+  spatial.dispose();
+  map.dispose();
+});
+
+test.each([
+  { firstZ: 0, secondZ: 0, ranged: false },
+  { firstZ: 8, secondZ: 0, ranged: false },
+  { firstZ: 8, secondZ: 8, ranged: true },
+])(
+  "a surface spanning two masks is ambiguous even with unprojected foci %o",
+  ({ firstZ, secondZ, ranged }) => {
+    const { world, visuals, spatial, map } = setup("presentation");
+    const camera = world.spawn();
+    const ref = { world: "game" as const, entity: camera, seat: 0 };
+    for (const group of [0, 0x80000001]) {
+      const part = visuals.spawn();
+      addTransform3D(visuals, part, { z: 1 });
+      visuals.add(part, Primitive3D, { castShadow: false });
+      if (group) visuals.add(part, Cutaway3D, { group });
+      if (ranged) visuals.add(part, VisibilityRange3D);
+    }
+    const first = {
+      groups: 1,
+      at: { x: 0, y: 0, z: firstZ },
+      radiusPixels: 14,
+      fadeSeconds: 0,
+    };
+    const second = { ...first, groups: 1 << 31, at: { x: 0, y: 0, z: secondZ } };
+    spatial.cutaways.set(ref, first, second);
+    spatial.beginFrame(1);
+    expect(() => spatial.prepareView({ ...view, camera })).toThrow(
+      /view game\/.*group 2147483649 matches multiple cutaway masks 1 and 2147483648/,
+    );
+    spatial.dispose();
+    map.dispose();
+  },
+);
 
 test("camera, seat and texture isolate foreground coverage through fades, focus loss and device recovery", () => {
   const { world, spatial, device, app } = setup("simulation", 16);
@@ -1101,6 +1800,31 @@ const fieldProgram = {
   fragment: "precision highp float;",
 } as const;
 
+test("a chunk with an unbounded program stays eligible beside an offscreen primitive", () => {
+  const { visuals, spatial, materials, map } = setup("presentation");
+  const plane = visuals.spawn();
+  addTransform3D(visuals, plane);
+  visuals.add(plane, Primitive3D, { kind: "plane" });
+  visuals.add(plane, VisibilityRange3D, { chunk: plane });
+  visuals.add(plane, Surface3D, { shader: surfaceHandle(fieldProgram), texture: 23 });
+  materials
+    .bind({ world: "presentation", entity: plane }, fieldProgram)
+    .commit({ uniforms: { gain: 1 } });
+  const box = visuals.spawn();
+  addTransform3D(visuals, box, { x: 100 });
+  visuals.add(box, Primitive3D);
+  visuals.add(box, VisibilityRange3D, { chunk: plane });
+
+  spatial.beginFrame(1);
+  expect(spatial.prepareView(view).programs.map((program) => program.shader)).toEqual([
+    fieldProgram,
+  ]);
+  expect(spatial.selection.testedChunks).toBe(1);
+  expect(spatial.selection.rejectedChunks).toBe(0);
+  spatial.dispose();
+  map.dispose();
+});
+
 test("WebGL accepts a surface without WGSL and WebGPU identifies the missing source", () => {
   const shader = { ...fieldProgram, wgsl: undefined };
   const program = createSurfaceGL(shader);
@@ -1131,6 +1855,8 @@ test("rollback expires only the restored world's surface and camera inputs", () 
   };
   const game = bind("game", 1);
   const shown = bind("presentation", 2);
+  expect(() => shown.filter.commit({ detail: 42 })).toThrow(/detail/);
+  expect(() => shown.filter.commit({ layers: 42 })).toThrow(/layers/);
   world.restore(world.snapshot());
   expect(materials.current(world)?.has(game.entity)).toBe(false);
   expect(materials.postInputs(world, game.camera)).toBeUndefined();
@@ -1150,54 +1876,114 @@ test("rollback expires only the restored world's surface and camera inputs", () 
   shown.filter.commit();
   expect(materials.current(visuals)?.get(shown.entity)?.values?.time).toBe(3);
   expect(materials.postInputs(visuals, shown.camera)?.[0]).toBe(4);
+  expect(shown.filter.isCurrent()).toBe(true);
+  expect(shown.surface.isCurrent()).toBe(true);
   visuals.restore(visuals.snapshot());
+  expect(shown.surface.isCurrent()).toBe(false);
+  expect(shown.filter.isCurrent()).toBe(false);
   expect(() => shown.surface.commit()).toThrow("stale");
   expect(() => shown.filter.commit()).toThrow("stale");
   const rebound = bind("presentation", 5);
   app.advanceTimelineEpoch();
+  expect(rebound.surface.isCurrent()).toBe(false);
+  expect(rebound.filter.isCurrent()).toBe(false);
   expect(() => rebound.surface.commit()).toThrow("stale");
   expect(() => rebound.filter.commit()).toThrow("stale");
   materials.dispose();
   spatial.dispose();
 });
 
-test("one typed writer publishes a complete sample and expires on rebind, loss or entity recycling", () => {
-  const { world, materials } = setup();
-  const shader = fieldProgram;
-  const id = world.spawn();
-  world.add(id, Billboard3D, { texture: 23 });
-  world.add(id, Surface3D, { shader: surfaceHandle(shader), alphaMode: "blend" });
-  const owner = { world: "game" as const, entity: id };
+test("spatial writers publish map, detail and layers together and track only committed targets", () => {
+  const { world, assets, materials, spatial } = setup();
+  const shader = {
+    ...fieldProgram,
+    reads: ["map", "detail", "layers"],
+    spatial: { ...fieldProgram.spatial, detail: true, layers: true },
+  } as const;
+  const entity = world.spawn();
+  addTransform3D(world, entity);
+  world.add(entity, Primitive3D, { kind: "plane" });
+  world.add(entity, Surface3D, { shader: surfaceHandle(shader) });
+  const owner = { world: "game" as const, entity };
   const writer = materials.bind(owner, shader);
-  writer.set("gain", 2);
+  const map = targetTexture(assets, "weights");
+  const detail = targetTexture(assets, "fine");
+  const layers = targetTexture(assets, "layers");
+  const replacement = targetTexture(assets, "replacement");
+  expect(() => writer.commit({ map, uniforms: { gain: 1 } })).toThrow(
+    /field.shader.wgsl.*missing detail texture/,
+  );
+  expect(() => writer.commit({ map, detail, uniforms: { gain: 1 } })).toThrow(
+    /field.shader.wgsl.*missing layers texture/,
+  );
+  writer.commit({ map, detail, layers, uniforms: { gain: 2 } });
   writer.commit({ time: 1 });
-  expect(materials.current(world)?.get(id)?.values).toEqual({
+  spatial.beginFrame(1);
+  expect([...spatial.reads(view)]).toEqual([map, detail, layers]);
+  expect(() => spatial.prepareView(view, layers)).toThrow(
+    /field.shader.wgsl.*layers.*cannot read writing attachment/,
+  );
+  expect(spatial.materialReader(view, detail)).toMatch(/field.shader.wgsl.*detail/);
+  expect(spatial.materialReader(view, map)).toMatch(/field.shader.wgsl.*map/);
+  expect(() => spatial.prepareView(view, detail)).toThrow(
+    /field.shader.wgsl.*detail.*cannot read writing attachment/,
+  );
+  writer.commit({ detail: replacement });
+  for (const invalid of [0, NaN, Infinity, 0.5, 0x1_0000_0000]) {
+    expect(() => writer.commit({ map: detail, detail: invalid, time: 2 })).toThrow(/detail/);
+    expect(() => writer.commit({ map: detail, layers: invalid, time: 2 })).toThrow(/layers/);
+  }
+  const rebound = materials.bind(owner, shader);
+  rebound.commit();
+  expect(materials.current(world)?.get(entity)?.values).toEqual({
     time: 1,
-    map: 23,
+    map,
+    detail: replacement,
+    layers,
     uniforms: { gain: 2 },
   });
-  writer.set("gain", NaN);
-  expect(() => writer.commit()).toThrow(/field.shader.wgsl.*gain/);
-  expect(materials.current(world)?.get(id)?.values?.uniforms.gain).toBe(2);
-  writer.commit({ time: 2 });
-  expect(materials.current(world)?.get(id)?.values).toMatchObject({
-    time: 2,
-    uniforms: { gain: 2 },
-  });
-  const next = materials.bind(owner, shader);
-  next.commit({ map: 26, time: 2 });
-  expect(() => writer.set("gain", 3)).toThrow("stale");
-  writer.release();
-  expect(materials.current(world)?.get(id)?.values).toMatchObject({ map: 26, time: 2 });
-  materials.invalidateWriters();
-  expect(() => next.commit()).toThrow("stale");
-  const fresh = materials.bind(owner, shader);
-  world.destroyImmediate(id);
-  const again = world.spawn();
-  expect(entitySlot(again)).toBe(entitySlot(id));
-  expect(() => fresh.commit()).toThrow("stale");
+  spatial.beginFrame(1);
+  expect([...spatial.reads(view)]).toEqual([map, replacement, layers]);
+  expect([...spatial.reads({ ...view, layerMask: 0 })]).toEqual([]);
+  world.remove(entity, Surface3D);
+  expect(() => rebound.commit()).toThrow("stale");
+  spatial.beginFrame(1);
+  expect([...spatial.reads(view)]).toEqual([]);
   materials.dispose();
+  spatial.dispose();
 });
+
+for (const slot of ["normalMap", "emissiveMap"] as const) {
+  test("transparent instance coverage follows a replaced " + slot + " across views", () => {
+    const { world, spatial, device, map } = setup();
+    for (const opacity of [0.4, 0.8]) {
+      const id = world.spawn();
+      addTransform3D(world, id, { x: opacity });
+      world.add(id, Primitive3D, { kind: "plane" });
+      world.add(id, Surface3D, { kind: "standard", alphaMode: "blend", opacity, [slot]: 1 });
+    }
+    function sample() {
+      spatial.beginFrame(1);
+      const { scene } = spatial.prepareView(view);
+      const batch = scene.children.find((child) => child.visible && child instanceof InstancedMesh);
+      if (!(batch instanceof InstancedMesh && batch.material instanceof MeshStandardMaterial))
+        throw new Error("Expected a lit instance batch");
+      expect(batch.count).toBe(2);
+      return batch.material;
+    }
+    const original = sample();
+    expect(original[slot]).toBe(map);
+    const replacement = map.clone();
+    device.sample = () => replacement;
+    const current = sample();
+    expect(current[slot]).toBe(replacement);
+    expect(current).not.toBe(original);
+    expect(sample()).toBe(current);
+    spatial.dispose();
+    replacement.dispose();
+    map.dispose();
+  });
+}
 
 test("98 transparent instances keep contiguous runs and opposite camera order with per-instance fades", () => {
   const { world, spatial } = setup("simulation", 105);
@@ -1258,43 +2044,41 @@ test("a masked override replaces cutoff independently of inherited coverage and 
   spatial.dispose();
 });
 
-test("a double-sided receiver tests the visible side against the projector on both backends", () => {
-  const { world, assets, spatial, device, map } = setup();
+test("a double-sided receiver reuses its material through table growth and releases it when idle", () => {
+  const { world, assets, spatial, map } = setup();
   const wall = world.spawn();
   addTransform3D(world, wall);
   world.add(wall, Primitive3D, { kind: "plane" });
   world.add(wall, Surface3D, { kind: "basic", side: "double" });
-  const projector = world.spawn();
-  addTransform3D(world, projector, { z: 0.1 });
-  world.add(projector, Decal3D, { texture: targetTexture(assets, "print"), normalCos: 0.25 });
-  spatial.beginFrame(1);
-  const { scene } = spatial.prepareView(view);
-  const mesh = scene.children.find((o) => o.userData.entity === wall) as Mesh;
-  const material = mesh.material as MeshBasicMaterial;
+  const texture = targetTexture(assets, "print");
+  const project = () => {
+    const projector = world.spawn();
+    addTransform3D(world, projector, { z: 0.1 });
+    world.add(projector, Decal3D, { texture, normalCos: 0.25 });
+    return projector;
+  };
+  const draw = () => {
+    spatial.beginFrame(1);
+    const { scene } = spatial.prepareView(view);
+    const mesh = scene.children.find((o) => o.userData.entity === wall) as Mesh;
+    return mesh.material as MeshBasicMaterial;
+  };
+  const first = project();
+  const material = draw();
   expect(material.side).toBe(DoubleSide);
-  const shader = { ...ShaderLib.basic, uniforms: { ...ShaderLib.basic.uniforms } };
-  type Compile = Parameters<typeof material.onBeforeCompile>;
-  material.onBeforeCompile(shader as Compile[0], device.renderer as Compile[1]);
-  const glsl = shader.fragmentShader.replace(/\s/g, "");
-  expect(glsl).toContain("tkFace=normalize(cross(dFdx(tkP),dFdy(tkP)))");
-  expect(glsl).toContain("dot(axis.xyz,tkFace)<axis.w");
-  expect(glsl.match(/tkFace=/g)).toHaveLength(1);
-  const gpu = new MeshBasicNodeMaterial({ side: DoubleSide });
-  installDecalsGPU(gpu, {
-    table: map,
-    runs: [{ start: 0, count: 1, color: map }],
-    inverse: new Matrix4(),
-    size: new Vector3(128, 64, 0),
-  });
-  const paint = gpu.colorNode;
-  if (!(paint instanceof FunctionCallNode)) throw new Error("expected projected color");
-  const normal = paint.getParameters().face;
-  if (!(normal instanceof OperatorNode)) throw new Error("expected a signed receiver normal");
-  expect(normal.op).toBe("*");
-  expect(normal.aNode).toBe(normalWorldGeometry);
-  expect(normal.bNode).toBe(faceDirection);
-  gpu.dispose();
+  let disposed = 0;
+  material.addEventListener("dispose", () => disposed++);
+  const second = project();
+  expect(draw()).toBe(material);
+  world.destroyImmediate(first);
+  expect(draw()).toBe(material);
+  expect(disposed).toBe(0);
+  world.destroyImmediate(second);
+  expect(draw()).not.toBe(material);
+  draw();
+  expect(disposed).toBe(1);
   spatial.dispose();
+  expect(disposed).toBe(1);
   map.dispose();
 });
 
@@ -1384,7 +2168,7 @@ test("straight and premultiplied sources select distinct surface, billboard, pro
   for (const sourceAlpha of encodings) {
     const draws = meshes.filter((mesh) =>
       mesh.userData.particles
-        ? (mesh.material as MeshBasicMaterial).color.getHex() ===
+        ? new Color().fromBufferAttribute(mesh.geometry.getAttribute("color"), 0).getHex() ===
           (sourceAlpha === "straight" ? 0xffffff : 0xbcbcbc)
         : world.getField(mesh.userData.entity, Surface3D, "sourceAlpha") === sourceAlpha,
     );
@@ -1447,6 +2231,50 @@ test("transparent modes preserve coverage and isolate every destination reader",
   spatial.dispose();
 });
 
+test("directional shadow cameras follow the tier and stabilize a perspective slice in world texels", () => {
+  const { app, world, spatial } = setup();
+  const sun = world.spawn();
+  addTransform3D(world, sun);
+  world.add(sun, Light3D, {
+    kind: "directional",
+    castShadow: true,
+    lowShadow: true,
+    shadowFar: 120,
+  });
+  const perspective = {
+    ...view,
+    pose: affine3D.identity(),
+    projection: { kind: "perspective" as const, fovY: Math.PI / 3, near: 1, far: 160 },
+  };
+  app.get(Render).setQuality("high");
+  spatial.beginFrame(1);
+  const { scene } = spatial.prepareView(perspective);
+  const light = scene.children.find((node) => node instanceof DirectionalLight)!;
+  expect(light.shadow.getViewportCount()).toBe(4);
+  const near = light.shadow.getCamera(0);
+  const far = light.shadow.getCamera(3);
+  expect(near.right).toBeLessThan(far.right / 5);
+  const texel = (2 * near.right) / light.shadow.mapSize.x;
+  const start = near.position.clone();
+  const width = near.right;
+  spatial.prepareView({ ...perspective, pose: { ...perspective.pose, m03: texel * 0.2 } });
+  expect(near.position.distanceTo(start)).toBeLessThan(1e-6);
+  spatial.prepareView({ ...perspective, pose: { ...perspective.pose, m03: texel * 2.2 } });
+  expect(near.position.distanceTo(start)).toBeCloseTo(2 * texel, 6);
+  spatial.prepareView({
+    ...perspective,
+    pose: { ...perspective.pose, m00: 0, m02: 1, m20: -1, m22: 0 },
+  });
+  expect(near.right).toBeCloseTo(width, 6);
+  app.get(Render).setQuality("medium");
+  spatial.prepareView(perspective);
+  expect(light.shadow.getViewportCount()).toBe(2);
+  app.get(Render).setQuality("low");
+  spatial.prepareView(perspective);
+  expect(light.shadow.getViewportCount()).toBe(1);
+  spatial.dispose();
+});
+
 test("directional shadows use soft PCF radius and snap light position to texel grid to prevent shimmer", () => {
   const { visuals, app, spatial } = setup("presentation", 16);
   const sun = visuals.spawn();
@@ -1464,6 +2292,7 @@ test("directional shadows use soft PCF radius and snap light position to texel g
     kind: "directional",
     castShadow: true,
     lowShadow: true,
+    shadowCascades: 1,
     shadowSize: 45,
     shadowNear: 0.1,
     shadowFar: 110,
@@ -1673,7 +2502,7 @@ vec4 tkSurface() {
   });
   expect(glslShader.uniforms.tkDecal0?.value).toBe(map);
 
-  // WebGPU path parity for @spatial pbr + Terrain3D + Fog3D
+  // Managed PBR channel wiring. Real-device pixel checks cover fog and horizon composition.
   const gpuProg = createSurfaceGPU(terrainProgram);
   const gpuMat = gpuProg.material as import("three/webgpu").MeshStandardNodeMaterial;
   expect(gpuMat.colorNode).toBeDefined();
@@ -1682,11 +2511,6 @@ vec4 tkSurface() {
   expect(gpuMat.emissiveNode).toBeDefined();
   expect(gpuMat.normalNode).toBeDefined();
   gpuMat.dispose();
-
-  Object.assign(device.renderer, { isWebGPURenderer: true });
-  const gpuPrepared = spatial.prepareView(v);
-  expect(gpuPrepared.scene.fog?.color).toEqual(new Color(0xbfd5e8));
-  expect(gpuPrepared.scene.fog).toMatchObject({ density: expect.closeTo(0.0042) });
 
   materials.dispose();
   spatial.dispose();

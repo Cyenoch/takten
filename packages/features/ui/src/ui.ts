@@ -8,14 +8,14 @@ import type { TextApi, TextOptions } from "@takten/text";
 import { createMotionPool } from "@takten/tween";
 
 import { Clearance } from "./clearance";
-import { createNode, UiContext } from "./create";
+import { createNode, UiContext, ViewContext } from "./create";
 import type { UiChild } from "./element";
 import { FocusController, type UiNavigationKeys } from "./focus";
 import { hitTest, reacts, screenRect } from "./geometry";
 import { inspect, type InspectedNode } from "./inspect";
 import { UiApi, type OpenTextInput } from "./layer";
 import { layoutTree } from "./layout/engine";
-import { commit, mountChildren, rootSlot, type Slot } from "./mount";
+import { commit, detach, mountChildren, rootSlot, type Slot } from "./mount";
 import { MultiFocusManager, type FocusChannel } from "./multiFocus";
 import {
   isInside,
@@ -25,6 +25,7 @@ import {
   walk,
   type IconResolver,
   type UiNode,
+  type ViewLifetime,
 } from "./node";
 import { completeTrackFromPool, isMoving, removeTrack, send, velocityOf } from "./motion/track";
 import { SharedElements } from "./motion/shared";
@@ -112,6 +113,8 @@ export interface MountOptions {
    * backgrounds.
    */
   readonly safeArea?: boolean;
+  /** Remove this view and its overlays immediately on disposal. Local exits still animate while mounted. */
+  readonly exit?: false;
 }
 
 export type UiPlatform = Pick<
@@ -404,6 +407,14 @@ export class Ui {
     const keepClear = options.safeArea !== false;
     return runWithOwner(this.owner, () =>
       createScope((dispose) => {
+        const lifetime = { discarded: false };
+        provideContext(ViewContext, lifetime);
+        onCleanup(() => {
+          if (!lifetime.discarded) return;
+          this.pointer.discardView(lifetime);
+          this.shared.discardView(lifetime);
+          this.flushLeaving(lifetime);
+        });
         try {
           batch(() => {
             const node = createNode("View");
@@ -416,17 +427,22 @@ export class Ui {
             if (keepClear) onCleanup(this.keepClear(node));
             mountChildren(node, view);
             this.content.items.push(node);
-            commit(this.content.parent);
             onCleanup(() => {
               this.content.items = this.content.items.filter((item) => item !== node);
               commit(this.content.parent);
             });
+            commit(this.content.parent);
           });
         } catch (error) {
+          lifetime.discarded = true;
           dispose();
           throw error;
         }
-        return dispose;
+        if (options.exit !== false) return dispose;
+        return () => {
+          lifetime.discarded = true;
+          dispose();
+        };
       }),
     );
   }
@@ -547,7 +563,7 @@ export class Ui {
   /** @internal Someone pressed it, with whatever device. */
   press(node: UiNode, mayActivate = node.on.canPress?.() !== false): void {
     const { onPress } = node.on;
-    if (!onPress || !mayActivate) return;
+    if (!onPress || !mayActivate || node.lifetime?.discarded) return;
     const sound = node.pressSound ?? node.theme.current().sounds.press;
     if (sound) this.services.playSound(sound);
     onPress();
@@ -772,6 +788,7 @@ export class Ui {
     this.pointer.release(node);
     this.releaseFocusNode(node);
     this.pendingImages.delete(node);
+    if (node.disposed) this.sliding.delete(node);
   }
 
   /** The node's box on the screen, in UI units. */
@@ -902,7 +919,7 @@ export class Ui {
       }
     }
     // Only now, so that they do not slide to the first place they ever rest at.
-    for (const node of arrived) this.sliding.add(node);
+    for (const node of arrived) if (!node.disposed) this.sliding.add(node);
     arrived.clear();
     // Values written by size and layout callbacks after the last style pass.
     this.flushPaints();
@@ -1099,20 +1116,13 @@ export class Ui {
     }
   }
 
-  private flushLeaving(): void {
+  private flushLeaving(lifetime?: ViewLifetime): void {
     if (this.leaving.size === 0) return;
-    for (const [node] of this.leaving) {
+    for (const node of this.leaving.keys()) {
+      if (lifetime && node.lifetime !== lifetime) continue;
       this.leaving.delete(node);
-      for (const n of walk(node)) {
-        if (n.disposed) n.vector = undefined;
-        const { tracks } = n;
-        for (let i = tracks.length - 1; i >= 0; i--) {
-          removeTrack(n, tracks[i]!, false, false, false);
-        }
-        this.animating.delete(n);
-      }
       const { parent } = node;
-      node.parent = null;
+      detach(node);
       if (!parent) continue;
       parent.painted = parent.painted.filter((n) => n !== node);
       markPaint(parent);

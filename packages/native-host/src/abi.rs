@@ -1,4 +1,8 @@
-//! Flat C ABI v3 exported as `libtakten_native.{dylib,so,dll}` for `bun:ffi`.
+//! Flat C ABI v4 exported as `libtakten_native.{dylib,so,dll}` for `bun:ffi`.
+//!
+//! Use each host on its creating thread. Pointers passed across this boundary
+//! must stay valid and aligned for the call. Output buffers must be exclusive
+//! and disjoint from inputs and the host. C strings must be NUL-terminated.
 
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -8,19 +12,19 @@ use wgpu::Color;
 
 use crate::Host;
 use crate::audio::{AudioEngine, VoiceStart};
-use crate::gpu::GpuState;
+use crate::gpu::{GpuState, TextureSource};
 use crate::input::{GamepadTracker, copy_utf8_truncated, poll_events, set_text_input};
 use crate::media::CropRect;
 use crate::text::TextEngine;
 
-pub const TAKTEN_NATIVE_ABI_VERSION: u32 = 3;
+pub const TAKTEN_NATIVE_ABI_VERSION: u32 = 4;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tn_abi_version() -> u32 {
     TAKTEN_NATIVE_ABI_VERSION
 }
 
-fn write_error_buf(msg: &str, out_ptr: *mut u8, out_cap: usize) -> usize {
+unsafe fn write_error_buf(msg: &str, out_ptr: *mut u8, out_cap: usize) -> usize {
     if out_ptr.is_null() || out_cap == 0 {
         return 0;
     }
@@ -32,15 +36,19 @@ fn write_error_buf(msg: &str, out_ptr: *mut u8, out_cap: usize) -> usize {
     n
 }
 
-fn cstr_to_str<'a>(ptr: *const c_char, fallback: &'a str) -> &'a str {
+// The caller keeps the string alive for the duration of the borrow.
+unsafe fn read_str<'a>(ptr: *const c_char) -> Option<&'a str> {
     if ptr.is_null() {
-        return fallback;
+        return None;
     }
-    unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or(fallback)
+    unsafe { CStr::from_ptr(ptr) }.to_str().ok()
 }
 
+/// # Safety
+/// Call on the main thread. A non-null title must be a C string.
+/// A non-null error buffer must be writable for `out_err_cap` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_init(
+pub unsafe extern "C" fn tn_init(
     width: u32,
     height: u32,
     title_cstr: *const c_char,
@@ -48,25 +56,19 @@ pub extern "C" fn tn_init(
     out_err_ptr: *mut u8,
     out_err_cap: usize,
 ) -> *mut Host {
-    let title = cstr_to_str(title_cstr, "Takten");
+    let title = unsafe { read_str(title_cstr) }.unwrap_or("Takten");
 
+    let fail = |message: &str| {
+        unsafe { write_error_buf(message, out_err_ptr, out_err_cap) };
+        std::ptr::null_mut()
+    };
     let sdl = match sdl3::init() {
         Ok(s) => s,
-        Err(e) => {
-            write_error_buf(&format!("sdl3::init failed: {e}"), out_err_ptr, out_err_cap);
-            return std::ptr::null_mut();
-        }
+        Err(e) => return fail(&format!("sdl3::init failed: {e}")),
     };
     let video = match sdl.video() {
         Ok(v) => v,
-        Err(e) => {
-            write_error_buf(
-                &format!("sdl3 video subsystem failed: {e}"),
-                out_err_ptr,
-                out_err_cap,
-            );
-            return std::ptr::null_mut();
-        }
+        Err(e) => return fail(&format!("sdl3 video subsystem failed: {e}")),
     };
     let mut builder = video.window(title, width.max(1), height.max(1));
     builder.resizable().high_pixel_density();
@@ -75,14 +77,7 @@ pub extern "C" fn tn_init(
 
     let window = match builder.build() {
         Ok(w) => w,
-        Err(e) => {
-            write_error_buf(
-                &format!("sdl3 window creation failed: {e}"),
-                out_err_ptr,
-                out_err_cap,
-            );
-            return std::ptr::null_mut();
-        }
+        Err(e) => return fail(&format!("sdl3 window creation failed: {e}")),
     };
     let refresh_hz = window
         .display_mode()
@@ -92,23 +87,13 @@ pub extern "C" fn tn_init(
 
     let event_pump = match sdl.event_pump() {
         Ok(ep) => ep,
-        Err(e) => {
-            write_error_buf(
-                &format!("sdl3 event_pump failed: {e}"),
-                out_err_ptr,
-                out_err_cap,
-            );
-            return std::ptr::null_mut();
-        }
+        Err(e) => return fail(&format!("sdl3 event_pump failed: {e}")),
     };
     let gamepads = GamepadTracker::new(sdl.gamepad().ok());
 
     let gpu = match GpuState::init(&window, present_mode) {
         Ok(g) => g,
-        Err(e) => {
-            write_error_buf(&e, out_err_ptr, out_err_cap);
-            return std::ptr::null_mut();
-        }
+        Err(e) => return fail(&e),
     };
 
     Box::into_raw(Box::new(Host {
@@ -127,17 +112,27 @@ pub extern "C" fn tn_init(
     }))
 }
 
+/// # Safety
+/// A non-null `host` must be live and shared for the call.
+/// A non-null output must be writable for `out_cap` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_last_error(host: *const Host, out_ptr: *mut u8, out_cap: usize) -> usize {
+pub unsafe extern "C" fn tn_last_error(
+    host: *const Host,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
     if host.is_null() {
         return 0;
     }
     let host = unsafe { &*host };
-    write_error_buf(&host.last_error, out_ptr, out_cap)
+    unsafe { write_error_buf(&host.last_error, out_ptr, out_cap) }
 }
 
+/// # Safety
+/// A non-null `host` must be live and shared for the call.
+/// The output must hold five writable floats.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_window_info(host: *const Host, out_f32_5: *mut f32) {
+pub unsafe extern "C" fn tn_window_info(host: *const Host, out_f32_5: *mut f32) {
     if host.is_null() || out_f32_5.is_null() {
         return;
     }
@@ -152,21 +147,26 @@ pub extern "C" fn tn_window_info(host: *const Host, out_f32_5: *mut f32) {
     out[4] = host.refresh_hz;
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// A non-null title must be a C string.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_set_title(host: *mut Host, title_cstr: *const c_char) {
+pub unsafe extern "C" fn tn_set_title(host: *mut Host, title_cstr: *const c_char) {
     if host.is_null() || title_cstr.is_null() {
         return;
     }
     let host = unsafe { &mut *host };
-    if let Ok(title) = unsafe { CStr::from_ptr(title_cstr) }.to_str() {
-        if let Err(e) = host.window.set_title(title) {
-            host.set_error(format!("set_title failed: {e}"));
-        }
+    if let Some(title) = unsafe { read_str(title_cstr) }
+        && let Err(e) = host.window.set_title(title)
+    {
+        host.set_error(format!("set_title failed: {e}"));
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_set_fullscreen(host: *mut Host, fullscreen: u32) {
+pub unsafe extern "C" fn tn_set_fullscreen(host: *mut Host, fullscreen: u32) {
     if host.is_null() {
         return;
     }
@@ -178,8 +178,10 @@ pub extern "C" fn tn_set_fullscreen(host: *mut Host, fullscreen: u32) {
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_set_present_mode(host: *mut Host, present_mode: u32) {
+pub unsafe extern "C" fn tn_set_present_mode(host: *mut Host, present_mode: u32) {
     if host.is_null() {
         return;
     }
@@ -187,8 +189,11 @@ pub extern "C" fn tn_set_present_mode(host: *mut Host, present_mode: u32) {
     host.gpu.set_present_mode(present_mode);
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// Non-null outputs must hold `4 * max_events` integers and `text_cap` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_poll_events(
+pub unsafe extern "C" fn tn_poll_events(
     host: *mut Host,
     out_i32: *mut i32,
     max_events: u32,
@@ -221,8 +226,29 @@ pub extern "C" fn tn_poll_events(
     )
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_set_text_input(
+pub unsafe extern "C" fn tn_set_relative_mouse_mode(host: *mut Host, enabled: u32) -> u32 {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return 0;
+    };
+    // MouseUtil::set_relative_mouse_mode discards SDL's success flag.
+    if unsafe { sdl3::sys::mouse::SDL_SetWindowRelativeMouseMode(host.window.raw(), enabled != 0) }
+    {
+        return 1;
+    }
+    host.set_error(format!(
+        "set_relative_mouse_mode failed: {}",
+        sdl3::get_error()
+    ));
+    0
+}
+
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_set_text_input(
     host: *mut Host,
     active: u32,
     x: i32,
@@ -237,8 +263,15 @@ pub extern "C" fn tn_set_text_input(
     set_text_input(&host.video, &host.window, active != 0, x, y, w, h);
 }
 
+/// # Safety
+/// A non-null `host` must be live and shared for the call.
+/// A non-null output must be writable for `out_cap` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_clipboard_get(host: *const Host, out_ptr: *mut u8, out_cap: usize) -> usize {
+pub unsafe extern "C" fn tn_clipboard_get(
+    host: *const Host,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
     if host.is_null() || out_ptr.is_null() || out_cap == 0 {
         return 0;
     }
@@ -252,21 +285,27 @@ pub extern "C" fn tn_clipboard_get(host: *const Host, out_ptr: *mut u8, out_cap:
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// A non-null text pointer must address a C string.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_clipboard_set(host: *mut Host, text_cstr: *const c_char) {
+pub unsafe extern "C" fn tn_clipboard_set(host: *mut Host, text_cstr: *const c_char) {
     if host.is_null() || text_cstr.is_null() {
         return;
     }
     let host = unsafe { &mut *host };
-    if let Ok(text) = unsafe { CStr::from_ptr(text_cstr) }.to_str() {
-        if let Err(e) = host.video.clipboard().set_clipboard_text(text) {
-            host.set_error(format!("clipboard_set failed: {e}"));
-        }
+    if let Some(text) = unsafe { read_str(text_cstr) }
+        && let Err(e) = host.video.clipboard().set_clipboard_text(text)
+    {
+        host.set_error(format!("clipboard_set failed: {e}"));
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// The shader buffer must be readable for `wgsl_len` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_register_shader(
+pub unsafe extern "C" fn tn_register_shader(
     host: *mut Host,
     id: u32,
     wgsl_ptr: *const u8,
@@ -294,28 +333,8 @@ pub extern "C" fn tn_register_shader(
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn tn_upload_texture(
-    host: *mut Host,
-    tex_id: u32,
-    rgba_ptr: *const u8,
-    width: u32,
-    height: u32,
-    linear: u32,
-) -> i32 {
-    if host.is_null() || rgba_ptr.is_null() || width == 0 || height == 0 {
-        return -1;
-    }
-    let host = unsafe { &mut *host };
-    let Some(byte_len) = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|p| p.checked_mul(4))
-    else {
-        host.set_error(format!("texture {tex_id} dimensions overflow"));
-        return -2;
-    };
-    let rgba = unsafe { slice::from_raw_parts(rgba_ptr, byte_len) };
-    match host.gpu.upload_texture(tex_id, rgba, width, height, linear != 0) {
+fn gpu_result(host: &mut Host, result: Result<(), String>) -> i32 {
+    match result {
         Ok(()) => {
             host.clear_error();
             0
@@ -327,8 +346,111 @@ pub extern "C" fn tn_upload_texture(
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// The WGSL buffer must be readable for `wgsl_len` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_create_render_target(
+pub unsafe extern "C" fn tn_prepare_spatial(
+    host: *mut Host,
+    program: u32,
+    wgsl_ptr: *const u8,
+    wgsl_len: usize,
+    modes: u32,
+) -> i32 {
+    if host.is_null() || wgsl_ptr.is_null() || wgsl_len == 0 {
+        return -1;
+    }
+    let host = unsafe { &mut *host };
+    let bytes = unsafe { slice::from_raw_parts(wgsl_ptr, wgsl_len) };
+    let result = std::str::from_utf8(bytes)
+        .map_err(|e| format!("spatial program {program}: invalid UTF-8: {e}"))
+        .and_then(|source| host.gpu.prepare_spatial(program, source, modes));
+    gpu_result(host, result)
+}
+
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// The vertex and index buffers must be readable for their respective byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_upload_spatial_mesh(
+    host: *mut Host,
+    mesh: u32,
+    vertices_ptr: *const u8,
+    vertices_len: usize,
+    indices_ptr: *const u8,
+    indices_len: usize,
+    layout: u32,
+) -> i32 {
+    if host.is_null() || vertices_ptr.is_null() || indices_ptr.is_null() {
+        return -1;
+    }
+    let host = unsafe { &mut *host };
+    let vertices = unsafe { slice::from_raw_parts(vertices_ptr, vertices_len) };
+    let indices = unsafe { slice::from_raw_parts(indices_ptr, indices_len) };
+    let result = host
+        .gpu
+        .upload_spatial_mesh(mesh, vertices, indices, layout);
+    gpu_result(host, result)
+}
+
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_destroy_spatial_mesh(host: *mut Host, mesh: u32) {
+    if let Some(host) = unsafe { host.as_mut() } {
+        host.gpu.destroy_spatial_mesh(mesh);
+    }
+}
+
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_dispose_spatial(host: *mut Host) {
+    if let Some(host) = unsafe { host.as_mut() } {
+        host.gpu.dispose_spatial();
+    }
+}
+
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// The RGBA buffer must be readable for `byte_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_upload_texture(
+    host: *mut Host,
+    tex_id: u32,
+    rgba_ptr: *const u8,
+    byte_len: usize,
+    width: u32,
+    height: u32,
+    linear: u32,
+    layers: u32,
+    mip_levels: u32,
+) -> i32 {
+    if host.is_null() || rgba_ptr.is_null() || width == 0 || height == 0 {
+        return -1;
+    }
+    let host = unsafe { &mut *host };
+    let rgba = unsafe { slice::from_raw_parts(rgba_ptr, byte_len) };
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: layers.max(1),
+    };
+    let source = if layers == 0 {
+        TextureSource::Pixels
+    } else {
+        TextureSource::Layers
+    };
+    let result = host
+        .gpu
+        .upload_texture(tex_id, rgba, size, linear != 0, mip_levels, source);
+    gpu_result(host, result)
+}
+
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_create_render_target(
     host: *mut Host,
     tex_id: u32,
     width: u32,
@@ -350,8 +472,10 @@ pub extern "C" fn tn_create_render_target(
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_destroy_texture(host: *mut Host, tex_id: u32) {
+pub unsafe extern "C" fn tn_destroy_texture(host: *mut Host, tex_id: u32) {
     if host.is_null() {
         return;
     }
@@ -359,8 +483,12 @@ pub extern "C" fn tn_destroy_texture(host: *mut Host, tex_id: u32) {
     host.gpu.destroy_texture(tex_id);
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// The uniform, vertex and index buffers must be readable for their byte lengths.
+/// The command buffer must contain `6 * cmd_count` readable u32 words.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_submit_frame(
+pub unsafe extern "C" fn tn_submit_frame(
     host: *mut Host,
     clear_r: f32,
     clear_g: f32,
@@ -427,8 +555,11 @@ pub extern "C" fn tn_submit_frame(
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// The outputs must hold `out_cap` bytes and two writable u32 values.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_readback_rgba(
+pub unsafe extern "C" fn tn_readback_rgba(
     host: *mut Host,
     out_ptr: *mut u8,
     out_cap: usize,
@@ -453,8 +584,11 @@ pub extern "C" fn tn_readback_rgba(
     }
 }
 
+/// # Safety
+/// A non-null `host` must be the unique live pointer returned by `tn_init`.
+/// Free it once on its creating thread, after all calls have returned.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_free(host: *mut Host) {
+pub unsafe extern "C" fn tn_free(host: *mut Host) {
     if !host.is_null() {
         unsafe { drop(Box::from_raw(host)) };
     }
@@ -464,8 +598,10 @@ pub extern "C" fn tn_free(host: *mut Host) {
 // Audio ABI
 // ---------------------------------------------------------------------------
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_init(host: *mut Host) -> i32 {
+pub unsafe extern "C" fn tn_audio_init(host: *mut Host) -> i32 {
     if host.is_null() {
         return -1;
     }
@@ -485,8 +621,11 @@ pub extern "C" fn tn_audio_init(host: *mut Host) -> i32 {
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// The sound buffer must be readable for `bytes_len` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_load_bytes(
+pub unsafe extern "C" fn tn_audio_load_bytes(
     host: *mut Host,
     sound_id: u32,
     bytes_ptr: *const u8,
@@ -510,8 +649,10 @@ pub extern "C" fn tn_audio_load_bytes(
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and shared for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_sound_duration(host: *const Host, sound_id: u32) -> f32 {
+pub unsafe extern "C" fn tn_audio_sound_duration(host: *const Host, sound_id: u32) -> f32 {
     if host.is_null() {
         return -1.0;
     }
@@ -522,8 +663,11 @@ pub extern "C" fn tn_audio_sound_duration(host: *const Host, sound_id: u32) -> f
         .unwrap_or(-1.0)
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// The output must hold `max_count` writable u32 values.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_drain_finished_voices(
+pub unsafe extern "C" fn tn_audio_drain_finished_voices(
     host: *mut Host,
     out_u32: *mut u32,
     max_count: u32,
@@ -539,8 +683,10 @@ pub extern "C" fn tn_audio_drain_finished_voices(
     audio.drain_finished_voices(out) as u32
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_set_bus_parent(host: *mut Host, bus_id: u32, parent_id: u32) {
+pub unsafe extern "C" fn tn_audio_set_bus_parent(host: *mut Host, bus_id: u32, parent_id: u32) {
     if host.is_null() {
         return;
     }
@@ -550,8 +696,10 @@ pub extern "C" fn tn_audio_set_bus_parent(host: *mut Host, bus_id: u32, parent_i
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_unload(host: *mut Host, sound_id: u32) {
+pub unsafe extern "C" fn tn_audio_unload(host: *mut Host, sound_id: u32) {
     if host.is_null() {
         return;
     }
@@ -561,8 +709,10 @@ pub extern "C" fn tn_audio_unload(host: *mut Host, sound_id: u32) {
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_play(
+pub unsafe extern "C" fn tn_audio_play(
     host: *mut Host,
     voice_id: u32,
     sound_id: u32,
@@ -607,8 +757,10 @@ pub extern "C" fn tn_audio_play(
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_set_voice(
+pub unsafe extern "C" fn tn_audio_set_voice(
     host: *mut Host,
     voice_id: u32,
     volume: f32,
@@ -625,8 +777,10 @@ pub extern "C" fn tn_audio_set_voice(
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_stop_voice(
+pub unsafe extern "C" fn tn_audio_stop_voice(
     host: *mut Host,
     voice_id: u32,
     fade_sec: f32,
@@ -641,8 +795,10 @@ pub extern "C" fn tn_audio_stop_voice(
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_seek_voice(host: *mut Host, voice_id: u32, seconds: f32) {
+pub unsafe extern "C" fn tn_audio_seek_voice(host: *mut Host, voice_id: u32, seconds: f32) {
     if host.is_null() {
         return;
     }
@@ -652,8 +808,10 @@ pub extern "C" fn tn_audio_seek_voice(host: *mut Host, voice_id: u32, seconds: f
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and shared for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_voice_pos(host: *const Host, voice_id: u32) -> f32 {
+pub unsafe extern "C" fn tn_audio_voice_pos(host: *const Host, voice_id: u32) -> f32 {
     if host.is_null() {
         return 0.0;
     }
@@ -664,8 +822,15 @@ pub extern "C" fn tn_audio_voice_pos(host: *const Host, voice_id: u32) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_set_bus_gain(host: *mut Host, bus_id: u32, gain: f32, seconds: f32) {
+pub unsafe extern "C" fn tn_audio_set_bus_gain(
+    host: *mut Host,
+    bus_id: u32,
+    gain: f32,
+    seconds: f32,
+) {
     if host.is_null() {
         return;
     }
@@ -675,8 +840,46 @@ pub extern "C" fn tn_audio_set_bus_gain(host: *mut Host, bus_id: u32, gain: f32,
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// When `len` is positive, `effects` must be readable for `len` floats.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_set_suspended(host: *mut Host, suspended: u32) {
+pub unsafe extern "C" fn tn_audio_set_bus_effects(
+    host: *mut Host,
+    bus_id: u32,
+    effects: *const f32,
+    len: usize,
+    seconds: f32,
+) -> i32 {
+    if host.is_null() || (len != 0 && effects.is_null()) {
+        return -1;
+    }
+    let host = unsafe { &mut *host };
+    let Some(audio) = &host.audio else {
+        host.set_error("audio engine not initialized");
+        return -2;
+    };
+    let chain = if len == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(effects, len) }
+    };
+    match audio.set_bus_effects(bus_id, chain, seconds) {
+        Ok(()) => {
+            host.clear_error();
+            0
+        }
+        Err(error) => {
+            host.set_error(error);
+            -3
+        }
+    }
+}
+
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_audio_set_suspended(host: *mut Host, suspended: u32) {
     if host.is_null() {
         return;
     }
@@ -686,8 +889,12 @@ pub extern "C" fn tn_audio_set_suspended(host: *mut Host, suspended: u32) {
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// The input must be readable for `bytes_len` bytes. If present, the output
+/// must hold two writable u32 values.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_upload_image_bytes(
+pub unsafe extern "C" fn tn_upload_image_bytes(
     host: *mut Host,
     tex_id: u32,
     bytes_ptr: *const u8,
@@ -735,8 +942,11 @@ pub extern "C" fn tn_upload_image_bytes(
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// A non-null output must be writable for `out_cap` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_readback_png(host: *mut Host, out_ptr: *mut u8, out_cap: usize) -> i32 {
+pub unsafe extern "C" fn tn_readback_png(host: *mut Host, out_ptr: *mut u8, out_cap: usize) -> i32 {
     if host.is_null() {
         return -1;
     }
@@ -758,8 +968,12 @@ pub extern "C" fn tn_readback_png(host: *mut Host, out_ptr: *mut u8, out_cap: us
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// A non-null alias must be a C string. The input must contain `bytes_len` bytes.
+/// A non-null output must be writable for `out_family_cap` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_font_load(
+pub unsafe extern "C" fn tn_font_load(
     host: *mut Host,
     alias_cstr: *const c_char,
     bytes_ptr: *const u8,
@@ -771,7 +985,7 @@ pub extern "C" fn tn_font_load(
         return -1;
     }
     let host = unsafe { &mut *host };
-    let alias = cstr_to_str(alias_cstr, "");
+    let alias = unsafe { read_str(alias_cstr) }.unwrap_or("");
     let bytes = unsafe { slice::from_raw_parts(bytes_ptr, bytes_len) };
     match host.text.load_font(alias, bytes) {
         Ok(family) => {
@@ -791,8 +1005,12 @@ pub extern "C" fn tn_font_load(
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// A non-null family must be a C string. Non-null text must be readable for
+/// `text_len` bytes. The output must hold three writable floats.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_text_measure(
+pub unsafe extern "C" fn tn_text_measure(
     host: *mut Host,
     family_cstr: *const c_char,
     weight: u32,
@@ -806,7 +1024,7 @@ pub extern "C" fn tn_text_measure(
         return -1;
     }
     let host = unsafe { &mut *host };
-    let family = cstr_to_str(family_cstr, "sans-serif");
+    let family = unsafe { read_str(family_cstr) }.unwrap_or("sans-serif");
     let text = if text_ptr.is_null() || text_len == 0 {
         ""
     } else {
@@ -821,8 +1039,12 @@ pub extern "C" fn tn_text_measure(
     0
 }
 
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// A non-null family must be a C string. Non-null text must be readable for
+/// `text_len` bytes. The output must hold eight writable floats.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_glyph_raster(
+pub unsafe extern "C" fn tn_glyph_raster(
     host: *mut Host,
     family_cstr: *const c_char,
     weight: u32,
@@ -837,7 +1059,7 @@ pub extern "C" fn tn_glyph_raster(
         return -1;
     }
     let host = unsafe { &mut *host };
-    let family = cstr_to_str(family_cstr, "sans-serif");
+    let family = unsafe { read_str(family_cstr) }.unwrap_or("sans-serif");
     let text = if text_ptr.is_null() || text_len == 0 {
         ""
     } else {
@@ -866,8 +1088,10 @@ pub extern "C" fn tn_glyph_raster(
     }
 }
 
+/// # Safety
+/// A non-null `host` must be live and shared for the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_text_atlas_generation(host: *const Host) -> u32 {
+pub unsafe extern "C" fn tn_text_atlas_generation(host: *const Host) -> u32 {
     if host.is_null() {
         return 0;
     }

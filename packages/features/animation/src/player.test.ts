@@ -1117,6 +1117,16 @@ test("a field that a tween and an animation both write in one step is reported o
   }
 });
 
+test("the animation scene resolver can look up a file without starting a load", async () => {
+  const { anim, assets } = setup();
+  const texture = anim.resolveAsset("texture", "detail.png", true);
+  expect(assets.status(texture).state).toBe("released");
+  expect(anim.resolveAsset("sequence", "walk", true)).toBe(assets.sequence("walk"));
+  expect(anim.resolveAsset("texture", "detail.png")).toBe(texture);
+  await runTest(assets.whenLoaded([texture]));
+  expect(assets.status(texture).state).toBe("loaded");
+});
+
 test("Animations.resolveAsset resolves string assets via Text service instead of Assets.byPath", () => {
   const TextKey = Context.Service<{ readonly pin: (text: string) => number }>("@takten/text/Text");
   const pinned: string[] = [];

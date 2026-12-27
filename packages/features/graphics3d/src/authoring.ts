@@ -1,3 +1,4 @@
+import { materialTextureKind } from "@takten/assets";
 import { blendModes } from "@takten/render";
 import { Camera3D } from "@takten/camera";
 import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
@@ -27,6 +28,7 @@ const share = { min: 0, max: 1, step: 0.01 };
 const length = { min: 0, unit: "m" };
 const layer = { names: "layer" };
 const castShadow = { title: { "zh-CN": "投射阴影" }, group: "shadows" };
+const edgeShadow = { title: { en: "Silhouette shadow", "zh-CN": "轮廓阴影" } };
 const drawable = {
   layer,
   castShadow,
@@ -49,6 +51,7 @@ const modes = { loop: { "zh-CN": "循环" }, clamp: { "zh-CN": "停在端点", e
 const lit = { field: "kind", values: ["standard", "physical"] };
 const physical = { field: "kind", values: ["physical"] };
 const spot = { field: "kind", values: ["spot"] };
+const directional = { field: "kind", values: ["directional"] };
 const shadowVolume = {
   ...length,
   group: "shadows",
@@ -86,6 +89,13 @@ export const authoring = defineBuiltinAuthoring({
     };
     for (const [id, entity] of entities) {
       const components = entity.presentation ?? entity.components;
+      const light = components.Light3D;
+      if (light?.bakedShadow) {
+        if (light.kind !== "directional")
+          report(id, "Light3D", "bakedShadow", "a baked shadow needs a directional light");
+        if (materialTextureKind(String(light.bakedShadow)) !== "layers")
+          report(id, "Light3D", "bakedShadow", "expected a .layers.png depth field");
+      }
       const range = components.VisibilityRange3D;
       if (range) {
         if (range.far && Number(range.far) <= Number(range.near ?? 0))
@@ -161,6 +171,8 @@ export const authoring = defineBuiltinAuthoring({
     [
       Terrain3D,
       {
+        version: 2,
+        migrations: { 1: (fields) => fields },
         domain: "presentation",
         fields: {
           source: { title: { en: "Heightfield", "zh-CN": "高度场" } },
@@ -170,6 +182,11 @@ export const authoring = defineBuiltinAuthoring({
           endZ: { title: { en: "End Z (exclusive)", "zh-CN": "结束行（不含）" } },
           ...drawable,
           stride: { min: 1, title: { en: "Sampling stride", "zh-CN": "采样步长" } },
+          morphBand: {
+            min: 0,
+            max: 1,
+            title: { en: "Terrain morph band", "zh-CN": "地形渐变区间" },
+          },
         },
       },
     ],
@@ -177,6 +194,8 @@ export const authoring = defineBuiltinAuthoring({
       Interior3D,
       {
         domain: "presentation",
+        version: 2,
+        migrations: { 1: (fields) => fields },
         fields: {
           left: { title: faces.left },
           right: { title: faces.right },
@@ -184,6 +203,7 @@ export const authoring = defineBuiltinAuthoring({
           top: { title: faces.top },
           back: { title: faces.back },
           front: { title: faces.front },
+          skyVisibility: { ...share, title: { en: "Sky visibility", "zh-CN": "天光保留比例" } },
         },
       },
     ],
@@ -191,6 +211,8 @@ export const authoring = defineBuiltinAuthoring({
       Opening3D,
       {
         domain: "presentation",
+        version: 2,
+        migrations: { 1: (fields) => fields },
         fields: {
           from: { title: { en: "Source zone", "zh-CN": "起始区域" } },
           to: { title: { en: "Destination zone", "zh-CN": "目标区域" } },
@@ -199,6 +221,7 @@ export const authoring = defineBuiltinAuthoring({
           v: { title: { en: "Center V", "zh-CN": "中心 V 坐标" } },
           width: { min: 1e-9, max: 1 },
           height: { min: 1e-9, max: 1 },
+          skyReach: { ...length, title: { en: "Sky reach", "zh-CN": "天光入射距离" } },
         },
       },
     ],
@@ -238,7 +261,11 @@ export const authoring = defineBuiltinAuthoring({
       Primitive3D,
       {
         title: { "zh-CN": "三维几何体" },
-        fields: { ...drawable, kind: { title: { "zh-CN": "形状" }, enumTitles: shapes } },
+        fields: {
+          ...drawable,
+          edgeShadow,
+          kind: { title: { "zh-CN": "形状" }, enumTitles: shapes },
+        },
       },
     ],
     [
@@ -256,6 +283,7 @@ export const authoring = defineBuiltinAuthoring({
         migrations: { 1: (fields) => fields },
         fields: {
           ...drawable,
+          edgeShadow,
           source: { asset: "model3d", inSteps: false, title: { "zh-CN": "模型文件" } },
           scene: { title: { "zh-CN": "模型场景" } },
           skin: { asset: "model3d", inSteps: false, title: { "zh-CN": "兼容蒙皮" } },
@@ -348,8 +376,8 @@ export const authoring = defineBuiltinAuthoring({
     [
       Surface3D,
       {
-        version: 2,
-        migrations: { 1: (fields) => fields },
+        version: 3,
+        migrations: { 1: (fields) => fields, 2: (fields) => fields },
         title: { "zh-CN": "三维材质" },
         fields: {
           uvScaleX: { title: { en: "U scale", "zh-CN": "U 缩放" } },
@@ -358,6 +386,10 @@ export const authoring = defineBuiltinAuthoring({
           uvOffsetY: { title: { en: "V offset", "zh-CN": "V 偏移" } },
           wrapU: { title: { en: "U wrapping", "zh-CN": "U 寻址模式" } },
           wrapV: { title: { en: "V wrapping", "zh-CN": "V 寻址模式" } },
+          anisotropy: {
+            max: 16,
+            title: { en: "Max anisotropy (0 = auto)", "zh-CN": "各向异性上限（0 自动）" },
+          },
           sourceAlpha: {
             title: { en: "Source alpha", "zh-CN": "源透明度格式" },
             enumTitles: {
@@ -418,12 +450,43 @@ export const authoring = defineBuiltinAuthoring({
     [
       Light3D,
       {
-        version: 2,
-        migrations: { 1: (fields) => fields },
+        version: 3,
+        migrations: {
+          1: (fields) => fields,
+          2: (fields, _, mode) =>
+            mode === "full" && fields.kind === "directional"
+              ? { shadowCascades: 1, ...fields }
+              : fields,
+        },
         title: { "zh-CN": "三维光源" },
         fields: {
-          lowShadow: { title: { en: "Shadows on low quality", "zh-CN": "低画质下启用阴影" } },
-          shadowBias: { title: { en: "Shadow depth bias", "zh-CN": "阴影深度偏移" } },
+          bakedShadow: {
+            ...texture,
+            group: "shadows",
+            onlyFor: directional,
+            title: { en: "Baked shadow", "zh-CN": "烘焙阴影" },
+          },
+          bakedTexelSize: {
+            ...shadowVolume,
+            min: 0.000001,
+            onlyFor: directional,
+            title: { en: "Baked texel size", "zh-CN": "烘焙采样间距" },
+          },
+          bakedHeightUnit: {
+            ...shadowVolume,
+            min: 0.000001,
+            onlyFor: directional,
+            title: { en: "Baked height step", "zh-CN": "烘焙高度步长" },
+          },
+          lowShadow: {
+            onlyFor: directional,
+            title: { en: "Shadows on low quality", "zh-CN": "低画质下启用阴影" },
+          },
+          shadowBias: {
+            group: "shadows",
+            onlyFor: shadowVolume.onlyFor,
+            title: { en: "Shadow depth bias", "zh-CN": "阴影深度偏移" },
+          },
           kind: { title: { "zh-CN": "光源类型" }, enumTitles: lights },
           groundColor: {
             title: { en: "Ground color", "zh-CN": "地面颜色" },
@@ -450,10 +513,38 @@ export const authoring = defineBuiltinAuthoring({
             title: { "zh-CN": "半锥角" },
           },
           penumbra: { ...share, onlyFor: spot, title: { "zh-CN": "半影" } },
-          castShadow: { ...castShadow, onlyFor: { field: "kind", values: ["directional"] } },
-          shadowSize: { ...shadowVolume, title: { "zh-CN": "阴影范围" } },
+          castShadow: {
+            ...castShadow,
+            onlyFor: { field: "kind", values: ["directional", "spot", "point"] },
+          },
+          shadowCascades: {
+            group: "shadows",
+            onlyFor: directional,
+            min: 0,
+            max: 4,
+            step: 1,
+            title: { en: "Shadow cascades (0 = quality tier)", "zh-CN": "阴影级数（0 跟随画质）" },
+          },
+          shadowSplitLambda: {
+            ...share,
+            group: "shadows",
+            onlyFor: directional,
+            title: { en: "Logarithmic split weight", "zh-CN": "对数分割权重" },
+          },
+          shadowCascadeBlend: {
+            ...share,
+            group: "shadows",
+            onlyFor: directional,
+            title: { en: "Cascade blend fraction", "zh-CN": "级联过渡比例" },
+          },
+          shadowCasterMargin: {
+            ...shadowVolume,
+            onlyFor: directional,
+            title: { en: "Caster margin", "zh-CN": "光源侧投影余量" },
+          },
+          shadowSize: { ...shadowVolume, onlyFor: directional, title: { "zh-CN": "阴影范围" } },
           shadowNear: { ...shadowVolume, title: { "zh-CN": "阴影近平面" } },
-          shadowFar: { ...shadowVolume, title: { "zh-CN": "阴影远平面" } },
+          shadowFar: { ...shadowVolume, onlyFor: directional, title: { "zh-CN": "阴影远平面" } },
         },
       },
     ],
@@ -465,6 +556,8 @@ export const authoring = defineBuiltinAuthoring({
           image: { ...texture, title: { "zh-CN": "环境贴图" } },
           intensity,
           exposure: { min: 0, title: { "zh-CN": "曝光" } },
+          aoStrength: { min: 0, max: 1, title: { "zh-CN": "环境遮蔽强度" } },
+          aoRadius: { min: 0.001, title: { "zh-CN": "环境遮蔽半径（米）" } },
           toneMapping: {
             title: { "zh-CN": "色调映射" },
             enumTitles: {

@@ -63,7 +63,12 @@ export interface Seen {
     }[];
     readonly embeddedAssets: readonly AssetValue[];
   };
-  readonly pixiRender: readonly { readonly stack: string; readonly backend: string }[];
+  readonly pixiRender: readonly {
+    readonly stack: string;
+    readonly backend: string;
+    readonly aa?: string;
+    readonly ssr?: boolean;
+  }[];
   readonly defineShader: readonly {
     readonly stack: string;
     readonly name: string;
@@ -404,7 +409,7 @@ async function configure(): Promise<void> {
     if (builder.has("graphics3D")) {
       // This runner only configures client targets. Headless inspection and servers skip packaging.
       const capabilities = builder.serviceCapabilities(Render)?.extra;
-      seen = { ...seen, graphics3D: target !== "native" && capabilities?.["graphics3D"] === true };
+      seen = { ...seen, graphics3D: capabilities?.["graphics3D"] === true };
     }
     isConfigured = true;
     setTimeout(() => {

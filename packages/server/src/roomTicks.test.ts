@@ -316,6 +316,8 @@ test("six steps of debt block admission, yield to a second room and recover", ()
       yield* TestClock.adjust("1 millis");
       stall(99);
       expect(room.timing.debt).toBe(6n);
+      const allocation = { region: "local", build: "demo", compatibility: "v1" };
+      expect(manager.capacity(allocation)).toBe("full");
       expect((yield* Effect.flip(manager.createRoom({ ownerId: "c" })))._tag).toBe(
         "RoomCapacityError",
       );
@@ -323,6 +325,7 @@ test("six steps of debt block admission, yield to a second room and recover", ()
       expect(order.slice(0, 6).join("")).toMatch(/^(aaabbb|bbbaaa)$/);
       expect(room.timing.debt).toBe(0n);
       expect(peer.timing.debt).toBe(0n);
+      expect(manager.capacity(allocation)).toBe("create");
       expect((yield* manager.createRoom({ ownerId: "c" })).state.phase).toBe("waiting");
       expect(manager.isDraining()).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),

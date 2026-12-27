@@ -4,7 +4,7 @@ import type { App, FrameClock } from "@takten/core";
 
 import { ByteReader, ByteWriter, MalformedMessage, MAX_UINT64 } from "./bytes";
 import { Delivery, type Told } from "./delivery";
-import type { PeerAuth } from "./host";
+import type { PeerAdmission, PeerAuth } from "./host";
 import { Link, RateLimit } from "./link";
 import { checkedInteger } from "./plugin";
 import { readHello, readTiming, writeHello, writeTiming } from "./protocol";
@@ -162,6 +162,11 @@ export class Peer implements Source {
     this.sending = new RateLimit(MESSAGES_PER_SECOND, now);
     this.receiving = new RateLimit(MESSAGES_PER_SECOND * 1.5, now);
   }
+
+  answered(now: number) {
+    this.unansweredFor = 0;
+    this.awaitingSince = this.delivery.isUnanswered ? now : undefined;
+  }
 }
 
 /** The part of replication that host and clients share. */
@@ -233,7 +238,8 @@ export abstract class WorldSession {
     this.session = this.config.session = {
       beforeStep: () => this.beforeStep(),
       frame: () => {
-        if (this.managedStepRate || this.app.executionPhase === "playing") this.frame();
+        if (this.managedStepRate || this.admission || this.app.executionPhase === "playing")
+          this.frame();
       },
       close: () => this.close("the game was closed"),
     };
@@ -474,10 +480,7 @@ export abstract class WorldSession {
     const rate = r.u8();
     if (rate < 1 || rate > 60) throw new MalformedMessage(`${rate} updates per second`);
     const { isNewest, hasAnswer } = peer.delivery.readHeader(r);
-    if (hasAnswer) {
-      peer.unansweredFor = 0;
-      peer.awaitingSince = peer.delivery.isUnanswered ? now : undefined;
-    }
+    if (hasAnswer) peer.answered(now);
     if (!isNewest) return undefined;
     peer.interval = 1000 / rate;
     const offset = timing.sentAt - now;
@@ -597,8 +600,9 @@ export abstract class WorldSession {
     const viewer = this.simulationViewer;
     if (viewer === undefined) return;
     const stepRate = this.managedStepRate;
-    if (stepRate) {
-      const boundary = (tick: number) => Math.floor((tick * this.rate) / stepRate);
+    if (stepRate || this.admission) {
+      const boundary = (tick: number) =>
+        stepRate ? Math.floor((tick * this.rate) / stepRate) : tick;
       const crossed = boundary(this.app.stepIndex) - boundary(this.app.frameStepStart);
       if (!crossed) {
         for (const peer of this.peers) {
@@ -608,8 +612,11 @@ export abstract class WorldSession {
         return;
       }
       this.skipped += crossed - 1;
-    } else if (now - this.lastUpdateAt < this.interval * 0.9) return;
-    if (!stepRate) this.lastUpdateAt = now;
+    }
+    if (!stepRate) {
+      if (now - this.lastUpdateAt < this.interval * 0.9) return;
+      this.lastUpdateAt = now;
+    }
     this.beforeUpdate();
     if (viewer >= 0) this.replicas.scan(viewer, now);
     let published = false;
@@ -641,7 +648,8 @@ export abstract class WorldSession {
     if (peer.writing || peer.isGone || isCongested(this.transport, peer.id)) return false;
     const { lossy } = this.transport;
     const w = this.writer.reset().u8(WorldMessage.state);
-    const step = this.managedStepRate ? (self < 0 ? IDLE_PROBE : this.app.stepIndex) : 0;
+    const step =
+      self < 0 && this.role === "host" ? IDLE_PROBE : this.managedStepRate ? this.app.stepIndex : 0;
     writeTiming(w, peer.link.timing(step, now));
     w.u8(this.rate);
     peer.delivery.writeHeader(w);
@@ -696,10 +704,7 @@ export abstract class WorldSession {
 }
 
 /** The room owner commits membership synchronously and publishes after both maps agree. */
-export interface WorldAdmission {
-  attach(auth: PeerAuth, peer: PeerId): boolean;
-  promotePending(auth: PeerAuth, peer: PeerId): (() => void) | undefined;
-  disconnected(auth: PeerAuth, peer: PeerId): void;
+export interface WorldAdmission extends PeerAdmission {
   ready(peer: PeerId): boolean;
   canPlace(): boolean;
   controlGeneration(seat: number, advance: boolean): number;
@@ -839,6 +844,19 @@ class HostWorld extends WorldSession {
       });
     }
     this.activate();
+    this.admission?.bindHost({
+      disconnect: (id, reason, claim) => {
+        if (claim) {
+          const pending = this.pendingHandshakes.get(id);
+          if (pending?.auth === claim) this.cancelPending(pending, reason);
+          return;
+        }
+        const peer = this.peersById.get(id);
+        if (peer) this.drop(peer, reason);
+      },
+      releasePlayer: (seat, reason) => this.releasePlayerEntities(seat, reason),
+      setSeatLife: (seat, life) => this.prediction?.setSeatLife?.(seat, life) ?? false,
+    });
     if (!this.predicted) this.subscribe();
   }
 
@@ -935,36 +953,24 @@ class HostWorld extends WorldSession {
     }
   }
 
-  /** @internal Discard the exact pending candidate before a transport can reenter. */
-  cancelPending(peer: PeerId, auth: PeerAuth, reason: string) {
-    const pending = this.pendingHandshakes.get(peer);
-    if (!pending || pending.auth !== auth) return;
-    this.pendingHandshakes.delete(peer);
-    pending.isGone = true;
-    this.transport.disconnect(peer, reason);
-  }
-
-  /** @internal Only a frozen room owner can change an authenticated seat's life. */
-  setSeatLife(seat: number, life: "observing" | "active" | "retired") {
-    return this.prediction?.setSeatLife?.(seat, life) ?? false;
-  }
-
   kick(player: number, reason: string): void {
-    if (!Number.isInteger(player) || player <= HOST || player >= this.maxPlayers) return;
-    this.evictPlayerSeat(player, reason);
+    this.releaseSeat(player, reason);
   }
 
   /**
-   * Releases an occupied or grace-reserved remote player seat (`1 .. maxPlayers - 1`),
-   * clearing reconnection grace and `slotsByPlayerId`, evicting any bound peer or pending
-   * handshake, and returning owned entities to `HOST`. Returns `false` for `HOST` (`0`),
-   * out-of-range seats, or already-vacant seats.
+   * Release an occupied, suspended or pending player seat and return owned entities to HOST.
+   * Returns false for HOST, out-of-range or unoccupied seats. Managed rooms revoke entry grants.
    */
   releaseSeat(seat: number, reason = "seat released"): boolean {
-    if (!Number.isInteger(seat) || seat <= HOST || seat >= this.maxPlayers) {
-      return false;
-    }
+    if (!Number.isInteger(seat) || seat <= HOST || seat >= this.maxPlayers) return false;
+    if (this.admission) return this.admission.releaseSeat(seat, reason);
     return this.evictPlayerSeat(seat, reason);
+  }
+
+  private cancelPending(peer: Peer, reason: string) {
+    this.pendingHandshakes.delete(peer.id);
+    peer.isGone = true;
+    this.transport.disconnect(peer.id, reason);
   }
 
   private evictPlayerSeat(playerNum: number, reason: string): boolean {
@@ -990,8 +996,7 @@ class HostWorld extends WorldSession {
       }
       released = true;
     }
-    if (this.admission) return released;
-    for (const [pendingId, pending] of Array.from(this.pendingHandshakes.entries())) {
+    for (const pending of Array.from(this.pendingHandshakes.values())) {
       const pendingAuth = pending.auth;
       const matchesSeat = pendingAuth?.seat === playerNum;
       const matchesPlayer = pendingAuth !== undefined && evictedPlayerIds.has(pendingAuth.playerId);
@@ -1002,9 +1007,7 @@ class HostWorld extends WorldSession {
           this.committedGenByPlayer.set(pendingAuth.playerId, pendingAuth.connectionGen);
         }
       }
-      this.pendingHandshakes.delete(pendingId);
-      pending.isGone = true;
-      this.transport.disconnect(pendingId, reason);
+      this.cancelPending(pending, reason);
       released = true;
     }
     return released;
@@ -1014,9 +1017,7 @@ class HostWorld extends WorldSession {
     if (this.admission) return;
     for (const pending of Array.from(this.pendingHandshakes.values())) {
       if (now - pending.connectedAt >= this.handshakeTimeoutMs) {
-        this.pendingHandshakes.delete(pending.id);
-        pending.isGone = true;
-        this.transport.disconnect(pending.id, "handshake timed out");
+        this.cancelPending(pending, "handshake timed out");
       }
     }
     for (const [playerId, slot] of Array.from(this.slotsByPlayerId.entries())) {
@@ -1076,10 +1077,15 @@ class HostWorld extends WorldSession {
             !this.admission.ready(peer.id)
           )
             throw new MalformedMessage("invalid ready");
-          peer.delivery.receive(header);
+          if (peer.delivery.receive(header).hasAnswer) peer.answered(this.clock.now());
           return;
         }
-        if (this.admission?.canPlace() === false) return;
+        if (this.admission?.canPlace() === false) {
+          // Idle probes still need delivery credit before the roster is frozen.
+          if (type === WorldMessage.state)
+            this.readAcknowledgment(peer, r, "cannot send entities before placement");
+          return;
+        }
         if (type === WorldMessage.state) {
           const arrival = this.readStateHeader(peer, r);
           if (!arrival) return;
@@ -1094,10 +1100,7 @@ class HostWorld extends WorldSession {
       }
       case "spectator": {
         if (type === WorldMessage.state) {
-          this.readStateHeader(peer, r);
-          const count = r.u8();
-          if (count !== 0) throw new MalformedMessage("spectators cannot send entities");
-          r.end();
+          this.readAcknowledgment(peer, r, "spectators cannot send entities");
         } else if (type === WorldMessage.messages) {
           throw new MalformedMessage("spectators cannot send messages");
         } else {
@@ -1108,6 +1111,12 @@ class HostWorld extends WorldSession {
       case "host":
         throw new MalformedMessage("unexpected host role on server peer");
     }
+  }
+
+  private readAcknowledgment(peer: Peer, r: ByteReader, refusal: string) {
+    this.readStateHeader(peer, r);
+    if (r.u8() !== 0) throw new MalformedMessage(refusal);
+    r.end();
   }
 
   private promotePending(peer: Peer, r: ByteReader): void {
@@ -1121,57 +1130,28 @@ class HostWorld extends WorldSession {
     if (this.predicted && (hello.spectator || auth?.role !== "player"))
       return this.drop(peer, "predicted sessions require an authenticated player");
     if (auth) {
-      const committed = this.committedGenByPlayer.get(auth.playerId) ?? 0;
-      if (auth.connectionGen <= committed) {
-        return this.drop(peer, "stale connection generation");
-      }
-      const existingSpec = this.findActiveSpectatorByPlayerId(auth.playerId);
-      const slot = this.slotsByPlayerId.get(auth.playerId);
-      const previous = slot?.state === "connected" ? this.peersById.get(slot.peerId) : existingSpec;
-      let playerNum: number | undefined;
-      if (auth.role === "spectator") {
-        if (this.countSpectators(existingSpec) >= this.maxSpectators)
-          return this.drop(peer, "there are enough spectators");
-      } else {
-        playerNum = auth.seat ?? slot?.playerNum ?? this.findFreePlayerNum();
-        if (playerNum === undefined) return this.drop(peer, "the game is full");
-        if (slot && slot.playerNum !== playerNum)
-          return this.drop(peer, "seat mismatch for player");
-        for (const [id, other] of this.slotsByPlayerId) {
-          if (id !== auth.playerId && other.playerNum === playerNum)
-            return this.drop(peer, "seat is taken by another player");
-        }
-      }
-
-      const publish = this.admission?.promotePending(auth, peer.id);
-      if (this.admission && !publish) return this.drop(peer, "admission expired or revoked");
+      const accepted = this.admission
+        ? this.admission.promotePending(auth, peer.id)
+        : this.reservePlayer(auth, peer.id);
+      if (!accepted) return this.drop(peer, "admission expired or revoked");
+      if (typeof accepted === "string") return this.drop(peer, accepted);
+      const { previousPeer, previousSeat, publish } = accepted;
+      const previous = previousPeer === undefined ? undefined : this.peersById.get(previousPeer);
+      const playerNum = accepted.seat;
       this.pendingHandshakes.delete(peer.id);
-      this.committedGenByPlayer.set(auth.playerId, auth.connectionGen);
       if (previous) {
         this.peersById.delete(previous.id);
         previous.isGone = true;
       }
       peer.client = auth.playerId;
+      peer.role = playerNum === undefined ? { phase: "spectator" } : { phase: "player", playerNum };
       this.peersById.set(peer.id, peer);
-      if (playerNum === undefined) {
-        peer.role = { phase: "spectator" };
-        this.slotsByPlayerId.delete(auth.playerId);
-      } else {
-        peer.role = { phase: "player", playerNum };
-        this.slotsByPlayerId.set(auth.playerId, {
-          state: "connected",
-          playerNum,
-          playerId: auth.playerId,
-          peerId: peer.id,
-          connectionGen: auth.connectionGen,
-        });
-      }
       this.prediction?.joined(peer);
       publish?.();
       if (previous) this.detachOldPeer(previous, "connected again");
-      if (slot && playerNum === undefined)
-        this.releasePlayerEntities(slot.playerNum, "switched to spectator");
-      if (!peer.isGone && !slot && playerNum !== undefined) {
+      if (previousSeat !== undefined && playerNum === undefined)
+        this.releasePlayerEntities(previousSeat, "switched to spectator");
+      if (!peer.isGone && previousSeat === undefined && playerNum !== undefined) {
         log.info("Player {player} joined", { player: playerNum });
         this.emit({ type: "join", player: playerNum });
       }
@@ -1218,6 +1198,66 @@ class HostWorld extends WorldSession {
       log.info("Player {player} joined", { player: playerNum });
       this.emit({ type: "join", player: playerNum });
     }
+  }
+
+  /** Standalone hosts recheck their local reservations at both connect and Hello. */
+  private reservationConflict({ playerId, connectionGen, seat }: PeerAuth) {
+    if (connectionGen <= (this.committedGenByPlayer.get(playerId) ?? 0))
+      return "stale connection generation";
+    if (seat !== undefined) {
+      const slot = this.slotsByPlayerId.get(playerId);
+      if (slot && slot.playerNum !== seat) return "seat mismatch for player";
+      for (const [id, other] of this.slotsByPlayerId)
+        if (id !== playerId && other.playerNum === seat) return "seat is taken by another player";
+    }
+    return undefined;
+  }
+
+  private attachCandidate(auth: PeerAuth, id: PeerId) {
+    if (this.admission)
+      return this.admission.attach(auth, id) ? undefined : "stale or evicted connection generation";
+
+    const conflict = this.reservationConflict(auth);
+    if (conflict) return conflict;
+    let previous: Peer | undefined;
+    for (const pending of this.pendingHandshakes.values()) {
+      if (pending.auth?.playerId === auth.playerId) previous = pending;
+      else if (auth.seat !== undefined && pending.auth?.seat === auth.seat)
+        return "seat is taken by another player";
+    }
+    if (previous?.auth) {
+      if (auth.connectionGen <= previous.auth.connectionGen) return "stale connection generation";
+      this.cancelPending(previous, "superseded pending handshake");
+    }
+    return undefined;
+  }
+
+  /** Standalone authenticated hosts own their own seat reservations and grace. */
+  private reservePlayer(auth: PeerAuth, peerId: PeerId) {
+    const { playerId, connectionGen } = auth;
+    const conflict = this.reservationConflict(auth);
+    if (conflict) return conflict;
+    const spectator = this.findActiveSpectatorByPlayerId(playerId);
+    const slot = this.slotsByPlayerId.get(playerId);
+    const previousPeer = slot?.state === "connected" ? slot.peerId : spectator?.id;
+    let seat: number | undefined;
+    if (auth.role === "spectator") {
+      if (this.countSpectators(spectator) >= this.maxSpectators)
+        return "there are enough spectators";
+      this.slotsByPlayerId.delete(playerId);
+    } else {
+      seat = auth.seat ?? slot?.playerNum ?? this.findFreePlayerNum();
+      if (seat === undefined) return "the game is full";
+      this.slotsByPlayerId.set(playerId, {
+        state: "connected",
+        playerNum: seat,
+        playerId,
+        peerId,
+        connectionGen,
+      });
+    }
+    this.committedGenByPlayer.set(playerId, connectionGen);
+    return { seat, previousPeer, previousSeat: slot?.playerNum, publish: undefined };
   }
 
   private sendWelcome(peer: Peer, playerByte: number): void {
@@ -1286,65 +1326,13 @@ class HostWorld extends WorldSession {
 
   private receiveEvent(event: TransportEvent): void {
     if (event.type === "connect") {
+      if (this.peersById.has(event.peer) || this.pendingHandshakes.has(event.peer)) return;
       let auth: PeerAuth | undefined;
       if (this.resolvePeerAuth) {
         const resolved = this.resolvePeerAuth(event.peer);
-        if (!resolved) {
-          this.transport.disconnect(event.peer, "unauthorized");
-          return;
-        }
-        const authError = this.validateAuth(resolved);
-        if (authError) {
-          this.transport.disconnect(event.peer, authError);
-          return;
-        }
-        const committed = this.committedGenByPlayer.get(resolved.playerId) ?? 0;
-        if (resolved.connectionGen <= committed) {
-          this.transport.disconnect(event.peer, "stale connection generation");
-          return;
-        }
-        if (resolved.seat !== undefined) {
-          const existingSlot = this.slotsByPlayerId.get(resolved.playerId);
-          if (existingSlot && existingSlot.playerNum !== resolved.seat) {
-            this.transport.disconnect(event.peer, "seat mismatch for player");
-            return;
-          }
-          for (const [otherId, slot] of this.slotsByPlayerId) {
-            if (otherId !== resolved.playerId && slot.playerNum === resolved.seat) {
-              this.transport.disconnect(event.peer, "seat is taken by another player");
-              return;
-            }
-          }
-          for (const pending of this.pendingHandshakes.values()) {
-            if (
-              pending.auth &&
-              pending.auth.playerId !== resolved.playerId &&
-              pending.auth.seat === resolved.seat
-            ) {
-              this.transport.disconnect(event.peer, "seat is taken by another player");
-              return;
-            }
-          }
-        }
-        if (this.admission) {
-          if (!this.admission.attach(resolved, event.peer)) {
-            this.transport.disconnect(event.peer, "stale or evicted connection generation");
-            return;
-          }
-        } else {
-          // Only supersede an older un-promoted pending handshake for the same playerId; never touch live peers here.
-          for (const [pendingId, pending] of Array.from(this.pendingHandshakes.entries())) {
-            if (pending.auth?.playerId === resolved.playerId) {
-              if (resolved.connectionGen <= pending.auth.connectionGen) {
-                this.transport.disconnect(event.peer, "stale connection generation");
-                return;
-              }
-              this.pendingHandshakes.delete(pendingId);
-              pending.isGone = true;
-              this.transport.disconnect(pendingId, "superseded pending handshake");
-            }
-          }
-        }
+        if (!resolved) return this.transport.disconnect(event.peer, "unauthorized");
+        const refusal = this.validateAuth(resolved) ?? this.attachCandidate(resolved, event.peer);
+        if (refusal) return this.transport.disconnect(event.peer, refusal);
         auth = resolved;
       }
       if (this.pendingHandshakes.size >= this.maxPendingHandshakes) {
@@ -1395,10 +1383,11 @@ class HostWorld extends WorldSession {
     peer.inbound.length = peer.inboundBytes = 0;
     this.prediction?.left(peer);
     this.replicas.detachSource(peer);
-    if (peer.role.phase !== "player") {
-      if (peer.auth) this.admission?.disconnected(peer.auth, id);
+    if (this.admission && peer.auth) {
+      this.admission.disconnected(peer.auth, id);
       return;
     }
+    if (peer.role.phase !== "player") return;
     const playerNum = peer.role.playerNum;
     const key = this.slotKeyForPeer(peer);
     if (key === undefined) return;
@@ -1410,7 +1399,7 @@ class HostWorld extends WorldSession {
         return;
       }
     }
-    if (!this.admission && this.gracePeriodMs <= 0) {
+    if (this.gracePeriodMs <= 0) {
       this.slotsByPlayerId.delete(key);
       this.releasePlayerEntities(playerNum, reason);
       return;
@@ -1423,9 +1412,8 @@ class HostWorld extends WorldSession {
       connectionGen: peer.auth ? peer.auth.connectionGen : 0,
       authoritative: peer.auth !== undefined,
       reason,
-      graceUntil: this.admission ? Infinity : now + this.gracePeriodMs,
+      graceUntil: now + this.gracePeriodMs,
     });
-    if (peer.auth) this.admission?.disconnected(peer.auth, id);
   }
 
   private releaseSuspendedSlot(

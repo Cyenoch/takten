@@ -2,7 +2,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { compileRoomManifest } from "./roomManifest";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, posix, resolve } from "node:path";
+import { join, posix, relative, resolve } from "node:path";
 import { VFX_LIBRARY_SUFFIX } from "@takten/animation/vfx";
 import { DocumentError, documentKind, type SceneData } from "@takten/scene";
 import {
@@ -47,11 +47,13 @@ import {
 } from "./assets";
 import { packageSizes, type OutputFile, type PackageSize } from "./budget";
 import {
+  buildIdOf,
   bundleCodeEntries,
   bundleServer,
   compileServerAot,
   gameEntry,
   miniGameSubpackageEntry,
+  NO_BUILD_ID,
   type Bundle,
   type EntryModuleSpec,
 } from "./bundle";
@@ -115,7 +117,7 @@ import {
   type BakeInputs,
   bakeInputsCurrent,
 } from "./typesFreshness";
-import { hashWasm, wasmBlobs } from "./wasmImports";
+import { wasmBlobs } from "./wasmImports";
 import {
   buildFeatureChecks,
   buildFeaturePlan,
@@ -314,7 +316,10 @@ const sha256 = (content: Uint8Array): string =>
 async function listFiles(
   dir: string,
   { origins }: Pick<AssetBuild, "origins">,
+  resourcesDir = dir,
 ): Promise<{ readonly files: OutputFile[]; readonly hostConfig: Uint8Array | undefined }> {
+  const resources = relative(dir, resourcesDir).replaceAll("\\", "/");
+  const prefix = resources ? resources + "/" : "";
   const paths = [...new Bun.Glob("**/*").scanSync({ cwd: dir, onlyFiles: true, dot: true })]
     .map((path) => path.replaceAll("\\", "/"))
     .filter((path) => path !== PRIVATE_CONFIG)
@@ -324,7 +329,7 @@ async function listFiles(
     paths.map(async (path) => {
       const content = await Bun.file(join(dir, path)).bytes();
       if (path === HOST_CONFIG) hostConfig = content;
-      const asset = origins.get(path.replace(/^public\//, ""));
+      const asset = path.startsWith(prefix) ? origins.get(path.slice(prefix.length)) : undefined;
       const file: OutputFile = { path, bytes: content.length, sha256: sha256(content) };
       return asset === undefined ? file : { ...file, asset };
     }),
@@ -1463,7 +1468,7 @@ const createBuildService = (
               const prePassSpecs: EntryModuleSpec[] = [
                 {
                   key: "main",
-                  path: generatedEntry(project),
+                  path: generatedEntry(project, target),
                   source: gameEntry(project, target, noAssets),
                 },
                 ...(!isMiniGameTarget(target)
@@ -1492,7 +1497,6 @@ const createBuildService = (
               abortSignal.throwIfAborted();
               const renderer = rendererModules(configuredResult);
               const {
-                entries: prePassEntries,
                 files: chunks,
                 wasm,
                 read,
@@ -1501,6 +1505,7 @@ const createBuildService = (
               } = await bundleCodeEntries(project, target, prePassSpecs, {
                 modules: batchModMap,
                 keepRead: true,
+                ...(target === "native" && { buildId: NO_BUILD_ID }),
                 ...renderer,
               });
               abortSignal.throwIfAborted();
@@ -1516,9 +1521,9 @@ const createBuildService = (
               const assetsResult = await assetsService.publish(project, platform, dir, {
                 ...(effects && { effects }),
                 graphics3D: renderer.graphics3D,
-                hashNames: platform === "web",
+                hashNames: !isMiniGameTarget(platform),
                 scenes: scenesData,
-                wasm: wasmBlobs(wasm, read),
+                ...(platform !== "native" && { wasm: wasmBlobs(wasm, read) }),
                 compiled: batchCompiled,
                 ...(batchModels && { models: batchModels }),
                 animation: configuredResult.animation === true,
@@ -1528,24 +1533,21 @@ const createBuildService = (
               abortSignal.throwIfAborted();
               const published = files.publish(assetsResult.published, (path) => path);
               const releaseInputs = { ...renderer, files: read, imports: entryImports };
-              const nativeBuildId =
-                platform === "native"
-                  ? hashWasm(
-                      new Bun.CryptoHasher("sha256")
-                        .update(target)
-                        .update(await prePassEntries.get("main")!.arrayBuffer()),
-                      wasm,
-                      read,
-                    )
-                      .digest("hex")
-                      .slice(0, 16)
-                  : undefined;
               const nativeStaged =
                 platform === "native"
                   ? await stageNativePackage(project, dir, published, {
                       batchModules: batchModMap,
                       ...releaseInputs,
-                      ...(nativeBuildId !== undefined && { buildId: nativeBuildId }),
+                      wasm: new Map([...wasm].map(([key, file]) => [key, read.get(file)!])),
+                      // Hash the logical WASM imports and their frozen bytes. Only the executable
+                      // needs the extra source and file imports that Bun compiles into it.
+                      buildId: await buildIdOf(
+                        project,
+                        platform,
+                        [gameEntry(project, platform, published)],
+                        releaseInputs,
+                        batchModMap,
+                      ),
                     })
                   : undefined;
               const codeResult =
@@ -1629,7 +1631,7 @@ const createBuildService = (
           );
         }
         const { files: outputFiles, hostConfig } = yield* Effect.tryPromise({
-          try: () => listFiles(dir, assets),
+          try: () => listFiles(dir, assets, generatedOutRoot),
           catch: (cause) => cause,
         });
         const platform = platformOf(target);

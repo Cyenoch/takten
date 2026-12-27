@@ -1,11 +1,13 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadAuthoring } from "@takten/build";
+import { loadAuthoring, NATIVE_HOST_LIB_ENV, nativeHostLibraryName } from "@takten/build";
 import { defineCommand } from "@takten/commands";
 import { ComponentRegistry } from "@takten/scene";
 import { describeCatalog } from "@takten/session";
+import { ENGINE_ROOT } from "@takten/tools-host";
 import { Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import sharp from "sharp";
@@ -1184,6 +1186,93 @@ export const dataKinds = [
       }),
     ).toBe(false);
   });
+
+  test("audit and check retain an incomplete native target beside the successful web report", async () => {
+    const project = await newProject("broken-native");
+    await configure(project, { targets: { native: {} } });
+    const audit = await engine("audit", project, "--json");
+    expect(audit.code).toBe(1);
+    expect(JSON.parse(audit.stdout).result).toMatchObject({
+      targets: ["web", "native"],
+      reports: [{ target: "web" }],
+      incomplete: [{ target: "native" }],
+    });
+    const { client, json } = await connectAgent(project);
+    try {
+      const check = await json("check", { targets: ["native", "native"], filesTarget: "native" });
+      expect(check.result).toMatchObject({
+        targets: ["native"],
+        reports: [],
+        incomplete: [{ target: "native" }],
+      });
+      expect(check.problems).toContainEqual(
+        expect.objectContaining({ code: "native-forbidden-module", target: "native" }),
+      );
+    } finally {
+      await client.close();
+    }
+  });
+
+  test.skipIf(
+    !existsSync(
+      process.env[NATIVE_HOST_LIB_ENV] ??
+        join(ENGINE_ROOT, "native-host/target/release", nativeHostLibraryName()),
+    ),
+  )(
+    "CLI audit, check and MCP check stage and page native files from the same clean project",
+    async () => {
+      const project = await newProject("native-evidence");
+      await configure(project, { targets: { native: {} } });
+      await Bun.write(
+        join(project, "src/main.ts"),
+        `import { createApp, type AppOptions } from "@takten/core";
+import { Effect } from "effect";
+export const inputs = [];
+export const configure = (options: AppOptions) => Effect.succeed(createApp(options));`,
+      );
+      await Bun.write(join(project, SCENE), '{"entities":{}}');
+      await rm(join(project, ".takten"), { recursive: true, force: true });
+      const audit = await engine("audit", project, "--target", "native", "--json");
+      expect(audit.code).toBe(0);
+      expect(JSON.parse(audit.stdout).result).toMatchObject({
+        targets: ["native"],
+        reports: [{ target: "native" }],
+        incomplete: [],
+      });
+      const check = await engine(
+        "check",
+        project,
+        "--source",
+        "disk",
+        "--files-target",
+        "native",
+        "--limit",
+        "1",
+        "--json",
+      );
+      expect(check.code).toBe(0);
+      const { revision, filesPage } = JSON.parse(check.stdout).result;
+      expect(filesPage).toMatchObject({ target: "native", stale: false, offset: 0, limit: 1 });
+      expect(filesPage.nextCursor).toBeString();
+      const { client, json } = await connectAgent(project);
+      try {
+        const next = await json("check", {
+          filesTarget: "native",
+          cursor: filesPage.nextCursor,
+          limit: 1,
+        });
+        expect(next.result).toMatchObject({
+          revision,
+          targets: ["web", "native"],
+          filesPage: { target: "native", stale: false, offset: 1, limit: 1 },
+        });
+        expect(next.result.filesPage.files[0].path).not.toBe(filesPage.files[0].path);
+      } finally {
+        await client.close();
+      }
+      expect(existsSync(join(project, ".takten/tsconfig.json"))).toBe(false);
+    },
+  );
 
   test("MCP check propagates targets, pages file evidence, refuses stale cursors, and fails mini-game without masking web", async () => {
     const project = await newProject("mcp-check-targets");

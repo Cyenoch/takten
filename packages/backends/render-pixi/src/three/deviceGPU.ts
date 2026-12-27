@@ -1,16 +1,20 @@
 import { ExternalSource, Texture, type WebGPURenderer as PixiRenderer } from "pixi.js";
 import {
   ACESFilmicToneMapping,
-  DepthTexture,
+  AlwaysDepth,
   Vector2,
   Vector3,
   Vector4,
   ExternalTexture,
+  type FramebufferTexture,
   HalfFloatType,
   LinearSRGBColorSpace,
+  LinearMipmapLinearFilter,
   LinearToneMapping,
+  type Light,
+  PointLight,
+  SpotLight,
   Mesh,
-  MeshBasicMaterial,
   NoBlending,
   OrthographicCamera,
   PlaneGeometry,
@@ -19,8 +23,13 @@ import {
   SRGBColorSpace,
 } from "three";
 import {
+  AnalyticLightNode,
+  Lighting,
+  NodeUtils,
+  type NodeBuilder,
   type Node,
   NodeMaterial,
+  MeshBasicNodeMaterial,
   MeshStandardNodeMaterial,
   PMREMGenerator,
   QuadMesh,
@@ -28,24 +37,30 @@ import {
   WebGPURenderer,
   type CubeRenderTarget,
 } from "three/webgpu";
-import { BlendMode } from "@takten/render";
+import PointLightDataNode from "three/addons/tsl/lighting/data/PointLightDataNode.js";
+import SpotLightDataNode from "three/addons/tsl/lighting/data/SpotLightDataNode.js";
+import DynamicLightsNode from "three/addons/tsl/lighting/DynamicLightsNode.js";
+import { BlendMode, spatialLightLimits } from "@takten/render";
 import type { ViewInputs } from "./viewMaterials";
-import { destinationInputs } from "./blend";
+import { destinationInputs, separateAdditiveProgram } from "./blend";
 import { surfaceSettings, surfaceWgsl, type DeviceProgram } from "./programs";
+import { edgeShadowGPU } from "./edgeShadow";
 import {
   cameraProjectionMatrixInverse,
+  cameraViewMatrix,
+  cameraWorldMatrix,
   getViewPosition,
+  isDepthInFront,
   highpModelNormalViewMatrix,
   positionWorld,
-  normalWorldGeometry,
-  faceDirection,
   bool,
   Fn,
   Discard,
   output,
   attribute,
-  materialColor,
+  diffuseColor,
   materialEmissive,
+  materialNormal,
   normalViewGeometry,
   normalMap,
   float,
@@ -53,24 +68,119 @@ import {
   positionView,
   positionViewDirection,
   screenUV,
+  screenCoordinate,
   screenSize,
+  sampler,
   uniform,
+  uniformTexture,
   wgslFn,
   colorSpaceToWorking,
   renderOutput,
   texture,
+  textureLoad,
   premultiplyAlpha,
   unpremultiplyAlpha,
   uv,
   vertexColor,
+  vertexIndex,
   vec4,
   vec3,
   vec2,
 } from "three/tsl";
 import type { RendererOptions } from "../device";
 import { gpuCaps } from "../gpuCaps";
+import { fallbackDepthTexture, prepareSpatialCamera, spatialDepthTexture } from "./depth";
 import type { ParticleCompute } from "../compute/runtime";
-import { spatialDevice, type SpatialDevice } from "./device";
+import { captureBeforeTransparency, spatialDevice, type SpatialDevice } from "./device";
+import { installParticleGPU } from "./particleGPU";
+import { installIndoorGPU } from "./indoorGPU";
+import { installBakedShadowGPU } from "./bakedShadowGPU";
+import { surfaceGPU, installVisibilityGPU } from "./visibilityGPU";
+import { reflectionsGPU } from "./reflectionsGPU";
+import { setupDirectionalShadow, ShadowCulling } from "./cascadesGPU";
+import { createAtmosphereGPU, panoramaUV } from "./atmosphereGPU";
+
+declare const ENGINE_SPATIAL_SSR: boolean | undefined;
+
+const pointBatch = 1;
+const spotBatch = 2;
+
+// Only local lights have a fixed capacity. Keep the other lights and shadow
+// casters in Three's ordinary path, including its per-light shadow nodes.
+class ViewLightsNode extends DynamicLightsNode {
+  batches = 0;
+  private all: Light[] = [];
+  private readonly fixed: Light[] = [];
+  private readonly local: Light[] = [];
+
+  constructor(private readonly slots: Light[]) {
+    super({
+      maxPointLights: spatialLightLimits.high.lights,
+      maxSpotLights: spatialLightLimits.high.lights,
+    });
+  }
+
+  override customCacheKey() {
+    return NodeUtils.hash(super.customCacheKey(), this.batches);
+  }
+
+  override setLights(lights: Light[]) {
+    this.all = lights;
+    this.fixed.length = this.local.length = 0;
+    for (const light of lights) {
+      if (light instanceof PointLight || light instanceof SpotLight) this.local.push(light);
+      else this.fixed.push(light);
+    }
+    // r188 sorts shared uniforms by creation ID. Reserve both counters ahead
+    // of the first analytic light, then let Three bind only the real lights.
+    if (!super.hasLights && (lights.length || this.batches)) super.setLights(this.slots);
+    super.setLights(this.local);
+    const builtin = super.getBuiltinLights();
+    this.fixed.push(...builtin);
+    for (const light of this.local) {
+      if (builtin.includes(light)) continue;
+      this.batches |= light instanceof PointLight ? pointBatch : spotBatch;
+    }
+    return this;
+  }
+
+  // Three sorts scene lights and material nodes together by IDs from two
+  // separate counters. Keep environment/AO terms after analytic lights so
+  // rebuilding a shadow node does not reorder the same shader.
+  override setupLightsNode(builder: NodeBuilder) {
+    return super
+      .setupLightsNode(builder)
+      .filter((node) => {
+        if (node instanceof PointLightDataNode) return this.batches & pointBatch;
+        if (node instanceof SpotLightDataNode) return this.batches & spotBatch;
+        return true;
+      })
+      .sort(
+        (a, b) => Number(b instanceof AnalyticLightNode) - Number(a instanceof AnalyticLightNode),
+      );
+  }
+
+  override getBuiltinLights() {
+    return this.fixed;
+  }
+
+  // Three saves and restores the complete input around nested renders.
+  override getLights() {
+    return this.all;
+  }
+
+  override get hasLights() {
+    return this.fixed.length > 0 || this.batches !== 0;
+  }
+}
+
+class ViewLighting extends Lighting {
+  private readonly slots = [new PointLight(), new SpotLight()];
+
+  override createNode(lights: Light[] = []) {
+    return new ViewLightsNode(this.slots).setLights(lights);
+  }
+}
 
 export async function openSpatialGPU(
   pixi: PixiRenderer,
@@ -80,7 +190,9 @@ export async function openSpatialGPU(
   compute?: boolean,
 ): Promise<SpatialDevice> {
   const canvas = platform.createCanvas(4, 4);
-  const renderer = new WebGPURenderer({ canvas, device, alpha: true });
+  const renderer = new WebGPURenderer({ canvas, device, alpha: true, reversedDepthBuffer: true });
+  renderer.lighting = new ViewLighting();
+  renderer.drawingPipeline = new ShadowCulling();
   renderer.frameAutoUpdate = false;
   // PixiRender observes device.lost even when the device was explicitly destroyed.
   renderer.onDeviceLost = () => {};
@@ -129,18 +241,54 @@ function createDevice(
   const color = pass(decoded);
   const associated = pass(premultiplyAlpha(decoded));
   // r188 renderOutput unassociates before tone mapping and reassociates in the output space.
-  const neutral = pass(renderOutput(linear, LinearToneMapping, SRGBColorSpace, false));
-  const filmic = pass(renderOutput(linear, ACESFilmicToneMapping, SRGBColorSpace, false));
   const linearExposure = uniform(1);
-  const linearNeutral = pass(
-    linear.a
-      .lessThanEqual(0)
-      .select(vec4(0), vec4(linear.rgb.max(0).mul(linearExposure), linear.a.clamp(0, 1))),
-  );
-  const linearFilmic = pass(
-    renderOutput(linear, ACESFilmicToneMapping, LinearSRGBColorSpace, false),
-  );
-  const quad = new QuadMesh(neutral);
+  function outputPasses(input: Node<"vec4">) {
+    return {
+      neutral: pass(renderOutput(input, LinearToneMapping, SRGBColorSpace, false)),
+      filmic: pass(renderOutput(input, ACESFilmicToneMapping, SRGBColorSpace, false)),
+      linearNeutral: pass(
+        input.a
+          .lessThanEqual(0)
+          .select(vec4(0), vec4(input.rgb.max(0).mul(linearExposure), input.a.clamp(0, 1))),
+      ),
+      linearFilmic: pass(renderOutput(input, ACESFilmicToneMapping, LinearSRGBColorSpace, false)),
+    };
+  }
+  const plain = outputPasses(linear);
+  function edgePasses(target: RenderTarget) {
+    const edges = uniformTexture(target.textures[1]!);
+    const depth = uniformTexture(target.depthTexture!);
+    const shadow = wgslFn<Record<string, Node>>(edgeShadowGPU);
+    const factor = Fn((builder) => {
+      builder.addSamplerNode(edges);
+      return shadow({
+        pixel: screenCoordinate,
+        edges,
+        edgeSampler: edges,
+        depth,
+        reversed: bool(renderer.reversedDepthBuffer),
+      }) as Node<"float">;
+    })();
+    const passes = outputPasses(vec4(linear.rgb.mul(factor), linear.a));
+    return { passes, edges, depth };
+  }
+  let outlined: ReturnType<typeof edgePasses> | undefined;
+  const quad = new QuadMesh(plain.neutral);
+  // Automatic MSAA resolves cover color only. textureLoad uses sample zero
+  // for multisampled depth, preserving an actual surface at silhouettes.
+  const msDepth = textureLoad(undefined, screenCoordinate);
+  const resolvedColor = textureLoad(undefined, screenCoordinate);
+  function resolve(writeColor: boolean) {
+    const material = new NodeMaterial();
+    material.blending = NoBlending;
+    material.colorWrite = writeColor;
+    material.depthFunc = AlwaysDepth;
+    material.depthNode = msDepth.r;
+    material.fragmentNode = writeColor ? resolvedColor : vec4(0);
+    return material;
+  }
+  const resolveDepth = resolve(false);
+  const resolveBoth = resolve(true);
   return spatialDevice<RenderTarget, CubeRenderTarget>({
     particleCompute,
     volumes,
@@ -148,9 +296,20 @@ function createDevice(
     renderer,
     pixi,
     Target: RenderTarget,
+    createSurface: () => surfaceGPU(renderer),
     createProgram: createSurfaceGPU,
-    viewMaterial(source, { cut, decals, mode, instances }) {
+    setupDirectionalShadow,
+    copyLightLayout(displayed, staging) {
+      const source = renderer.lighting.getNode(displayed) as ViewLightsNode;
+      const target = renderer.lighting.getNode(staging) as ViewLightsNode;
+      target.batches = source.batches;
+    },
+    createAtmosphere: createAtmosphereGPU,
+    viewMaterial(source, inputs) {
+      const { cut, decals, mode, instances, particle } = inputs;
       const material = renderer.library.fromMaterial(source.clone());
+      separateAdditiveProgram(material);
+      if (particle) installParticleGPU(material, particle);
       if (instances) {
         const coverage = attribute("tkCoverage", "vec2");
         material.opacityNode = coverage.x;
@@ -172,7 +331,7 @@ function createDevice(
         );
         const keep = clip.w
           .lessThanEqual(0)
-          .or(ndc.z.greaterThanEqual(circle.z))
+          .or(isDepthInFront(ndc.z, circle.z).not())
           .or(distance.greaterThanEqual(1))
           .or(removed.lessThanEqual(threshold));
         material.maskNode = keep;
@@ -186,6 +345,11 @@ function createDevice(
         }
       }
       if (decals) installDecalsGPU(material, decals);
+      if (inputs.lighting) installVisibilityGPU(material, inputs);
+      if (inputs.indoor && material instanceof MeshStandardNodeMaterial)
+        installIndoorGPU(material, inputs.indoor);
+      if (inputs.baked && material instanceof MeshStandardNodeMaterial)
+        installBakedShadowGPU(material, inputs.baked);
       if (mode !== undefined) {
         const dst = texture(undefined, screenUV);
         destinationInputs.set(material, (image) => {
@@ -209,12 +373,106 @@ function createDevice(
       return material;
     },
     createFilter: () => new PMREMGenerator(renderer),
-    caps: () => gpuCaps(pixi, platform),
+    createSkyShader(direction) {
+      const material = new NodeMaterial();
+      const corner = vec3(
+        vertexIndex.equal(1).select(3, -1),
+        vertexIndex.equal(2).select(3, -1),
+        1,
+      );
+      const ray = uniform(direction).mul(corner).toVarying();
+      const panorama = texture();
+      const intensity = uniform(1);
+      const mip = uniform(0);
+      material.vertexNode = vec4(corner.xy, 0, 1);
+      material.fragmentNode = vec4(
+        panorama.sample(panoramaUV(ray)).level(mip).rgb.mul(intensity),
+        1,
+      );
+      return {
+        material,
+        bind(map, scale, level) {
+          panorama.value = map;
+          intensity.value = scale;
+          mip.value = level;
+        },
+      };
+    },
+    caps: () => ({ ...gpuCaps(pixi, platform), limits: device.limits }),
     samples: antialias ? 4 : 0,
     beginFrame: (seconds) => renderer.updateFrame(seconds),
     enter() {},
     leave: () => renderer.setRenderTarget(null),
     bind: (target) => renderer.setRenderTarget(target),
+    ...((typeof ENGINE_SPATIAL_SSR === "undefined" || ENGINE_SPATIAL_SSR) && {
+      createReflections: () => reflectionsGPU(renderer),
+    }),
+    createSnapshot(source, color, depth, mipmaps) {
+      const { width, height } = source;
+      const target = new RenderTarget(width, height, {
+        type: source.texture.type,
+        count: color ? 1 : 0,
+        ...(mipmaps && { generateMipmaps: true, minFilter: LinearMipmapLinearFilter }),
+        depthBuffer: depth,
+        depthTexture: depth
+          ? spatialDepthTexture(width, height, renderer.reversedDepthBuffer)
+          : null,
+      });
+      if (!mipmaps && (!depth || !source.samples)) {
+        // r188 copies in the current command encoder and resumes with loadOp=load.
+        // The types only name FramebufferTexture. The backend also takes render
+        // textures, including DepthTexture as used by ViewportDepthTextureNode.
+        const copy = (image: RenderTarget["texture"]) =>
+          renderer.copyFramebufferToTexture(image as FramebufferTexture);
+        return captureBeforeTransparency(renderer, source, target, color, () => {
+          if (color) copy(target.texture);
+          if (target.depthTexture) copy(target.depthTexture);
+        });
+      }
+      return {
+        target,
+        color,
+        // The opaque render and the reflection composite each resolve color.
+        // A multisampled depth input requires a separate shader resolve.
+        resolves: source.samples ? 1 + Number(mipmaps) + Number(depth) : 0,
+        render(scene, camera, composite) {
+          const { autoClear, opaque, transparent } = renderer;
+          try {
+            renderer.transparent = false;
+            renderer.render(scene, camera);
+            if (!composite?.reuse) {
+              if (depth && source.samples) {
+                msDepth.value = source.depthTexture!;
+                if (color) resolvedColor.value = source.texture;
+                quad.material = color ? resolveBoth : resolveDepth;
+                renderer.setRenderTarget(target);
+                quad.render(renderer);
+              } else {
+                // r188 generates the destination mip chain after this native copy.
+                renderer.copyTextureToTexture(source.texture, target.texture);
+                if (depth)
+                  renderer.copyTextureToTexture(source.depthTexture!, target.depthTexture!);
+              }
+            }
+          } finally {
+            renderer.setRenderTarget(source);
+            renderer.transparent = transparent;
+          }
+          composite?.draw();
+          // Load the same multisampled attachments. r188 refreshes shadows
+          // once per camera within our explicit renderer.updateFrame().
+          try {
+            renderer.autoClear = false;
+            renderer.opaque = false;
+            renderer.render(scene, camera);
+            return true;
+          } finally {
+            renderer.autoClear = autoClear;
+            renderer.opaque = opaque;
+          }
+        },
+      };
+    },
     publish(target) {
       const { width, height } = target;
       const format = target.texture.type === HalfFloatType ? "rgba16float" : "rgba8unorm";
@@ -246,24 +504,31 @@ function createDevice(
         get(source: typeof owner): { texture: GPUTexture };
       };
       texture.sourceTexture = backend.get(owner).texture;
-      return () => {};
+      return { dispose() {} };
     },
     decode(source, role) {
       input.value = source;
       quad.material = role === "data" ? data : role === "premultiplied" ? associated : color;
       quad.render(renderer);
     },
-    encode(source, options) {
+    encode(source, options, edges) {
       linear.value = source;
       renderer.toneMappingExposure = options.exposure;
       linearExposure.value = options.exposure;
+      let passes = plain;
+      if (edges) {
+        outlined ??= edgePasses(edges);
+        outlined.edges.value = edges.textures[1]!;
+        outlined.depth.value = edges.depthTexture!;
+        passes = outlined.passes;
+      }
       quad.material = options.linearOutput
         ? options.filmic
-          ? linearFilmic
-          : linearNeutral
+          ? passes.linearFilmic
+          : passes.linearNeutral
         : options.filmic
-          ? filmic
-          : neutral;
+          ? passes.filmic
+          : passes.neutral;
       quad.render(renderer);
     },
     async dispose() {
@@ -271,10 +536,10 @@ function createDevice(
         color,
         associated,
         data,
-        neutral,
-        filmic,
-        linearNeutral,
-        linearFilmic,
+        ...Object.values(plain),
+        ...Object.values(outlined?.passes ?? {}),
+        resolveDepth,
+        resolveBoth,
       ])
         material.dispose();
       await renderer.dispose();
@@ -286,9 +551,13 @@ function createDevice(
 export function probeMesh(spatial: SpatialDevice): Texture {
   const scene = new Scene();
   const geometry = new PlaneGeometry(2, 2);
-  const material = new MeshBasicMaterial({ color: 0x3366cc });
+  const material = new MeshBasicNodeMaterial({ color: 0x3366cc });
+  // Draw the probe in camera space. This builds Three's lazy camera-world uniform
+  // before scene lights so their shared WGSL field order is stable on reload.
+  material.positionNode = cameraWorldMatrix.mul(vec4(positionLocal.xy, -1, 1)).xyz;
   scene.add(new Mesh(geometry, material));
   const camera = new OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  prepareSpatialCamera(camera, spatial.renderer);
   camera.position.z = 1;
   try {
     return spatial.draw(scene, camera, spatial, 4, 4, {
@@ -324,10 +593,22 @@ export function createSurfaceGPU(
     uTime: time,
   };
   const color = shader.spatial.color ? texture() : undefined;
+  const horizon = shader.spatial.horizon ? uniform(new Vector2()) : undefined;
+  if (horizon) {
+    const distance = positionView.z.negate().sub(horizon.x).mul(horizon.y);
+    inputs.horizonVisibility = distance.smoothstep(0, 1).oneMinus();
+  }
   const map = shader.spatial.map ? texture() : undefined;
-  const depth = shader.spatial.depth ? texture(new DepthTexture(1, 1), screenUV) : undefined;
+  // These slots may point at the same texture on first draw and diverge on a later commit.
+  const detail = shader.spatial.detail ? uniformTexture() : undefined;
+  const layers = shader.spatial.layers ? uniformTexture() : undefined;
+  const depth = shader.spatial.depth
+    ? texture(fallbackDepthTexture(material), screenUV)
+    : undefined;
   if (color) inputs.tkColor = inputs.tkColorSampler = color;
   if (map) inputs.tkMap = inputs.tkMapSampler = map;
+  if (detail) inputs.tkDetail = inputs.tkDetailSampler = detail;
+  if (layers) inputs.tkLayers = inputs.tkLayersSampler = layers;
   if (depth) {
     const solid = getViewPosition(screenUV, depth, cameraProjectionMatrixInverse);
     inputs.depthGap = positionView.z.sub(solid.z).max(0);
@@ -350,7 +631,13 @@ export function createSurfaceGPU(
   const entry = wgslFn<Record<string, Node>>(code);
   const channels = shader.channels ?? [];
   const sample = (index: number) =>
-    entry(channels.length ? { ...inputs, tkChannel: float(index) } : inputs) as Node<"vec4">;
+    Fn((builder) => {
+      // A native WGSL function takes explicit samplers even when Three would use textureLoad.
+      for (const input of [color, map, detail, layers]) if (input) builder.addSamplerNode(input);
+      return entry(
+        channels.length ? { ...inputs, tkChannel: float(index) } : inputs,
+      ) as Node<"vec4">;
+    })();
   const result = sample(0);
   const emissionScale = uniform(1);
   const cutoff = uniform(0);
@@ -374,6 +661,8 @@ export function createSurfaceGPU(
         material.normalNode = normalMap(value.xyz.normalize().mul(0.5).add(0.5));
     }
   } else {
+    // Unlit fragments own their final color. Three's fog would add RGB even at zero coverage.
+    material.fog = false;
     const opacity = result.a.mul(modulation.a);
     material.fragmentNode = Fn(() => {
       Discard(opacity.lessThan(cutoff));
@@ -389,7 +678,8 @@ export function createSurfaceGPU(
     shader,
     material,
     tint: tint.value,
-    update(values, image, sampling) {
+    horizon: horizon?.value,
+    update(values, image, detailImage, layerImage, sampling) {
       transform.value.set(
         sampling?.uvScaleX ?? 1,
         sampling?.uvScaleY ?? 1,
@@ -403,6 +693,8 @@ export function createSurfaceGPU(
       opaque.value = !material.transparent;
       time.value = values.time;
       if (map && image) map.value = image;
+      if (detail && detailImage) detail.value = detailImage;
+      if (layers && layerImage) layers.value = layerImage;
       for (const { name, node } of params) {
         const value = values.uniforms[name]!;
         if (typeof value === "number") node.value = value;
@@ -416,31 +708,67 @@ export function createSurfaceGPU(
   };
 }
 
+// A native WGSL call needs a sampler even for nearest-filtered textures.
+function decalSampler(image: ReturnType<typeof uniformTexture>) {
+  return Fn((builder) => {
+    builder.addSamplerNode(image);
+    return sampler(image);
+  })();
+}
+
 export function installDecalsGPU(
   material: NodeMaterial,
   decals: NonNullable<ViewInputs["decals"]>,
 ) {
-  // materialColor includes map alpha when present. WGSL requests a vec4 input.
-  let base = material.colorNode ?? materialColor;
-  for (const run of decals.runs) {
-    const image = texture(run.color);
-    const table = texture(decals.table);
-    base = wgslFn<Record<string, Node>>(projectPaint)({
-      base,
+  let base: Node<"vec3"> = diffuseColor.rgb;
+  const paint = wgslFn<Record<string, Node>>(projectPaint);
+  const perturb = wgslFn<Record<string, Node>>(projectNormal);
+  // r188 deduplicates render updates by the previous texture. Object updates keep
+  // independent slots current when they start with the same image and then diverge.
+  const table = uniformTexture(decals.table).onObjectUpdate(() => decals.table);
+  for (const [index, run] of decals.runs.entries()) {
+    const image = uniformTexture(run.color).onObjectUpdate(() => decals.runs[index]!.color);
+    const limits = uniform(new Vector2()).onRenderUpdate((_, node) => {
+      const { start, count } = decals.runs[index]!;
+      return node.value.set(start, start + count);
+    });
+    const inputs = {
       world: positionWorld,
-      face: normalWorldGeometry.mul(faceDirection),
       rows: table,
       paint: image,
-      paintSampler: image,
-      limits: uniform(new Vector2(run.start, run.start + run.count)),
-    }) as Node<"vec4">;
+      paintSampler: decalSampler(image),
+      limits,
+    };
+    base = paint({ base, ...inputs }) as Node<"vec3">;
+    if (run.normal) {
+      const normal = uniformTexture(run.normal).onObjectUpdate(() => decals.runs[index]!.normal);
+      material.normalNode = perturb({
+        ...inputs,
+        baseNormal: material.normalNode ?? materialNormal,
+        view: cameraViewMatrix,
+        normalMap: normal,
+        normalSampler: decalSampler(normal),
+      }) as Node<"vec3">;
+    }
   }
-  material.colorNode = base;
+  // r188 multiplies vertex and instance tints after colorNode. Paint the covered
+  // diffuse RGB before lighting and expose the node to Three's cache and observer.
+  const projected = Object.assign(material, { decalNode: base });
+  const setup = material.setupDiffuseColor;
+  material.setupDiffuseColor = function (builder) {
+    setup.call(this, builder);
+    diffuseColor.rgb.assign(projected.decalNode);
+  };
 }
 
-const projectPaint = `fn projectPaint(base:vec4f,world:vec3f,face:vec3f,rows:texture_2d<f32>,paint:texture_2d<f32>,paintSampler:sampler,limits:vec2f)->vec4f {
-  var D=base.rgb;
+// Three evaluates color and surface normals separately. Both channels use the same
+// box, facing, gradient and alpha tests, including the receiver's cutout coverage.
+const projectionInputs =
+  "world:vec3f,rows:texture_2d<f32>,paint:texture_2d<f32>,paintSampler:sampler,limits:vec2f";
+const projectRows = `
   let dx=dpdx(world); let dy=dpdy(world);
+  // WebGPU raster Y points down. Match the visible triangle used by WebGL.
+  let face=normalize(cross(dy,dx));
   for(var i=i32(limits.x);i<i32(limits.y);i++) {
     let box=mat4x4f(textureLoad(rows,vec2i(0,i),0),textureLoad(rows,vec2i(1,i),0),textureLoad(rows,vec2i(2,i),0),textureLoad(rows,vec2i(3,i),0));
     let p=(box*vec4f(world,1.0)).xyz;
@@ -448,13 +776,30 @@ const projectPaint = `fn projectPaint(base:vec4f,world:vec3f,face:vec3f,rows:tex
     let tint=textureLoad(rows,vec2i(5,i),0);
     let params=textureLoad(rows,vec2i(6,i),0);
     if(abs(p.x)>0.5 || abs(p.y)>0.5 || p.z>params.z || p.z< -1.0-params.z || dot(axis.xyz,face)<axis.w){continue;}
-    let c=textureSampleGrad(paint,paintSampler,p.xy+0.5,(box*vec4f(dx,0.0)).xy,(box*vec4f(dy,0.0)).xy)*tint;
-    if(c.a<params.x){continue;}
+    let du=(box*vec4f(dx,0.0)).xy;
+    let dv=(box*vec4f(dy,0.0)).xy;
+    let c=textureSampleGrad(paint,paintSampler,p.xy+0.5,du,dv)*tint;
+    if(c.a<params.x){continue;}`;
+
+const projectPaint = `fn projectPaint(base:vec3f,${projectionInputs})->vec3f {
+  var D=base;
+  ${projectRows}
     let S=c.rgb*c.a;
     switch i32(params.y) {
       case 0:{D=S+D*(1.0-c.a);} case 1:{D=S+D;} case 2:{D=S*D+D*(1.0-c.a);}
       case 3:{D=S+D-S*D;} case 4:{D=D*(1.0-c.a);} default:{D=max(D-S,vec3f(0.0));}
     }
   }
-  return vec4f(D,base.a);
+  return D;
+}`;
+
+const projectNormal = `fn projectNormal(baseNormal:vec3f,view:mat4x4f,normalMap:texture_2d<f32>,normalSampler:sampler,${projectionInputs})->vec3f {
+  var N=baseNormal;
+  ${projectRows}
+    let t=textureLoad(rows,vec2i(7,i),0).xyz;
+    let n=textureSampleGrad(normalMap,normalSampler,p.xy+0.5,du,dv).xyz*2.0-1.0;
+    let projected=mat3x3f(t,cross(axis.xyz,t),axis.xyz)*n;
+    N=normalize(mix(N,(view*vec4f(projected,0.0)).xyz,c.a));
+  }
+  return N;
 }`;

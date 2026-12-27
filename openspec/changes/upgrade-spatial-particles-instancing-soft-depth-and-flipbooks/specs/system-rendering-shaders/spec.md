@@ -14,6 +14,23 @@ When `softDepthRange > 0`, 3D particle fragment shaders MUST read the single-pas
 - **WHEN** a view's opaque capture budget (`effectLimits[tier].scenePasses`) skips depth capture
 - **THEN** soft particles render with standard depth testing without reading an unbound depth texture and record the skipped input in view diagnostics
 
+#### Scenario: Ordinary particles and hidden soft particles incur no extra capture
+
+- **WHEN** no visible output requests a positive soft-depth range and the view has no other opaque input consumer
+- **THEN** the view renders with ordinary depth testing and retains no sampled opaque target
+
+#### Scenario: Screenshots reuse the completed view input
+
+- **WHEN** a screenshot repaints the same frame repeatedly, including after shader preparation
+- **THEN** each camera uses its own completed opaque input or its original budget-skip decision
+- **AND** a new frame, a replacement camera, a resized target or a new device cannot consume stale depth
+
+#### Scenario: Editor helpers are excluded from screenshot inputs
+
+- **WHEN** the displayed frame contains helper geometry in some views and the first screenshot removes it
+- **THEN** only admitted opaque inputs drawn with helpers are redrawn to remove the helper color and depth
+- **AND** subsequent screenshots reuse the cleaned inputs, preserving the frame's budget and any previous skips
+
 ### Requirement: Sub-UV Flipbook Cross-Fade and Flow-Map Blending
 
 Standard 3D particle shaders MUST support dual-frame sub-UV flipbook sampling with fractional frame interpolation and optional motion-vector flow-map UV warping in `precision highp float;` across WebGL2 and WebGPU.

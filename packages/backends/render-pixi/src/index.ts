@@ -17,6 +17,9 @@ export {
   PixiRender,
   type PixiPlatform,
   type PixiRenderOptions,
+  type SpatialAA,
+  type SpatialSSR,
+  type ContactShadows,
   type PixiSync,
   type PixiSyncContext,
 } from "./backend";

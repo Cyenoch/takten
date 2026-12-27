@@ -998,6 +998,13 @@ const configSchema = Schema.Struct({
     web: Schema.optionalKey(
       Schema.Struct({
         fit: Schema.optionalKey(Schema.Literals(["fill", "contain"])),
+        /** Minimum usable game surface at startup, in CSS pixels. */
+        minimumViewport: Schema.optionalKey(
+          Schema.Struct({
+            width: Schema.Int.check(Schema.isGreaterThan(0)),
+            height: Schema.Int.check(Schema.isGreaterThan(0)),
+          }),
+        ),
         /** Project budgets for web builds, in bytes. Exceeding emits a warning (no hard host limit). */
         budgets: Schema.optionalKey(
           Schema.Struct({

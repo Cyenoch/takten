@@ -12,6 +12,9 @@ import {
 import { Effect, FiberMap, Layer } from "effect";
 
 import { NativeRender, type NativeRenderOptions } from "./backend";
+import type { NativeSpatialScene } from "./spatialScene";
+
+declare const ENGINE_GRAPHICS3D: boolean | undefined;
 
 export {
   BUILTIN_SHADER_ADDITIVE,
@@ -51,6 +54,7 @@ export {
   writeGlobalUniforms,
 } from "./batch";
 export { buildCustomFragmentGlsl, customShaderFlagsForBlend } from "./customShader";
+export type { NativeSurfaceProgram } from "./spatialGpu";
 export {
   NativeRender,
   type NativeContributor,
@@ -99,15 +103,16 @@ export function nativeRender(
     name: "render",
     requires: ["transform", "assets", "sprite"],
     build(b) {
-      if (b.has("graphics3D")) {
-        throw new Error(
-          "[render-native] native target selects graphics3D() in its application configuration. Select a native 2D configuration.",
-        );
-      }
+      const graphics3D = b.has("graphics3D");
       registerRenderComponents(b);
       b.provide(Render, {
         backend: "native",
-        capabilities: { deterministic: false, rollback: false, presentationOnly: true },
+        capabilities: {
+          deterministic: false,
+          rollback: false,
+          presentationOnly: true,
+          ...(graphics3D && { extra: { graphics3D } }),
+        },
         layer: Layer.effect(
           Render,
           Effect.gen(function* () {
@@ -115,6 +120,22 @@ export function nativeRender(
             const assets = yield* Assets;
             const platform = yield* Platform;
             const nativeHost = yield* NativeHost;
+            let scene: NativeSpatialScene | undefined;
+            if (graphics3D) {
+              if (typeof ENGINE_GRAPHICS3D !== "undefined" && !ENGINE_GRAPHICS3D) {
+                throw new Error("[render-native] graphics3D() was excluded by this build");
+              }
+              if (typeof ENGINE_GRAPHICS3D === "undefined" || ENGINE_GRAPHICS3D) {
+                const { makeNativeScene } = yield* Effect.promise(() => import("./spatialScene"));
+                scene = yield* makeNativeScene(
+                  app,
+                  assets,
+                  platform,
+                  nativeHost,
+                  options.surfacePrograms,
+                );
+              }
+            }
             const pageFibers = yield* FiberMap.make<string>();
             const runPageFiber = yield* FiberMap.runtime(pageFibers)<never>();
             const vp = platform.getViewport();
@@ -127,18 +148,15 @@ export function nativeRender(
                 layers: options.layers ?? DEFAULT_LAYERS,
               },
               nativeHost,
+              scene,
             );
+            yield* Effect.addFinalizer(() => Effect.sync(() => backend.dispose()));
             backend.resize(vp.width, vp.height, vp.devicePixelRatio);
             backend.bindAssets(assets, platform, runPageFiber);
             const stopResize = platform.onResize((next) => {
               backend.resize(next.width, next.height, next.devicePixelRatio);
             });
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() => {
-                stopResize();
-                backend.dispose();
-              }),
-            );
+            yield* Effect.addFinalizer(() => Effect.sync(stopResize));
             return backend;
           }),
         ),

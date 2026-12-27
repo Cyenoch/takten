@@ -13,6 +13,7 @@ A rectangular opening on a unit interior face. A null destination leads outside.
 - `v` (Center V): number. Default: `0`.
 - `width`: number from 1e-9 to 1. Default: `1`.
 - `height`: number from 1e-9 to 1. Default: `1`.
+- `skyReach`: number of at least 0 in m. Default: `2.5`. Exterior sky falloff in meters from the rectangle. Zero disables transmission.
 
 ## Example
 

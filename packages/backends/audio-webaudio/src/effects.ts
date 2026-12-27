@@ -486,6 +486,19 @@ export class Effects implements Pick<
   }
 
   private begin(id: VoiceId, voice: Voice, sound: Sound, buffer: AudioBuffer): void {
+    try {
+      this.connect(id, voice, sound, buffer);
+    } catch (error) {
+      try {
+        if (voice.playing) this.connected.get(voice.playing.source)?.();
+      } finally {
+        this.end(id);
+      }
+      throw error;
+    }
+  }
+
+  private connect(id: VoiceId, voice: Voice, sound: Sound, buffer: AudioBuffer): void {
     const { ctx } = this;
     const { volume, pan, pitch } = voice.params;
     const { from, loop, path } = voice.start;
@@ -532,23 +545,23 @@ export class Effects implements Pick<
       pitch: rate,
       trim: envelope,
     };
-    if (trimNode) {
-      source.connect(trimNode);
-      trimNode.connect(gainNode);
-    } else source.connect(gainNode);
     voice.waiter = undefined;
     this.touch(sound);
     sound.users++;
     const release = () => {
       this.connected.delete(source);
+      sound.users--;
       source.onended = null;
       source.disconnect();
       trimNode?.disconnect();
       if (panner) gainNode.disconnect();
       route.disconnect();
-      sound.users--;
     };
     this.connected.set(source, release);
+    if (trimNode) {
+      source.connect(trimNode);
+      trimNode.connect(gainNode);
+    } else source.connect(gainNode);
     source.onended = () => {
       if (!this.connected.has(source)) return;
       release();
@@ -560,13 +573,7 @@ export class Effects implements Pick<
       source.loopEnd = trim.start + trim.duration;
     }
     // Without a piece it ends by itself, but not only after the silence behind it.
-    try {
-      source.start(onset, offset, duration ?? rest);
-    } catch (error) {
-      release();
-      this.end(id);
-      throw error;
-    }
+    source.start(onset, offset, duration ?? rest);
     if (envelope)
       envelope.gain.endBy(rate.timeFor(envelope.remaining, onset), now, DECLICK_SECONDS);
   }
@@ -589,20 +596,22 @@ export class Effects implements Pick<
             if (this.ctx !== ctx) return;
             sound.decodingOn = undefined;
             sound.deferred = undefined;
-            if (Exit.isSuccess(exit)) {
-              const buffer = exit.value;
-              sound.revision++;
-              sound.buffer = buffer;
-              this.decodedBytes += bytesOf(buffer);
-              this.touch(sound);
-              for (const waiter of Array.from(sound.waiters)) waiter.onDecoded(buffer);
-              // After the voices that waited for it have started, or it could be dropped under them.
-              this.trim();
-              Deferred.doneUnsafe(deferred, exit);
-            } else {
-              const failure = Exit.findErrorOption(exit);
-              const cause = failure._tag === "Some" ? failure.value : exit.cause;
-              for (const waiter of Array.from(sound.waiters)) waiter.onFailed(cause);
+            try {
+              if (Exit.isSuccess(exit)) {
+                const buffer = exit.value;
+                sound.revision++;
+                sound.buffer = buffer;
+                this.decodedBytes += bytesOf(buffer);
+                this.touch(sound);
+                this.notify(sound, (waiter) => waiter.onDecoded(buffer));
+                // Waiting voices must claim the buffer before it can be evicted.
+                this.trim();
+              } else {
+                const failure = Exit.findErrorOption(exit);
+                const cause = failure._tag === "Some" ? failure.value : exit.cause;
+                this.notify(sound, (waiter) => waiter.onFailed(cause));
+              }
+            } finally {
               Deferred.doneUnsafe(deferred, exit);
             }
           }),
@@ -610,6 +619,16 @@ export class Effects implements Pick<
       ),
     );
     return deferred;
+  }
+
+  private notify(sound: Sound, deliver: (waiter: SoundWaiter) => void) {
+    for (const waiter of Array.from(sound.waiters)) {
+      try {
+        deliver(waiter);
+      } catch (error) {
+        log.error("cannot settle a voice for {path}", { path: sound.path, error });
+      }
+    }
   }
 
   /** Loads a sound outside the asset registry, which reports only the first load. */

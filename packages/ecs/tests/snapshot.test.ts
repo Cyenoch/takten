@@ -791,7 +791,7 @@ describe("SnapshotRing with a state that changes its size", () => {
     "a rejected %s capture preserves the slot and statistics",
     (storage) => {
       const world = makeWorld();
-      const ring = new SnapshotRing(world, 1, { storage, maxBytes: 1 << 20 });
+      const ring = new SnapshotRing(world, 1, { storage });
       writeImage(world, [1, 2, 3]);
       ring.capture(world);
       const before = ring.stats();
@@ -919,7 +919,7 @@ describe("inspectSnapshot", () => {
 });
 
 describe("shared rollback history", () => {
-  const options = { storage: "pages", maxBytes: 1 << 20 } as const;
+  const options = { storage: "pages" } as const;
 
   test("10,000 variable-length captures, replacements, forks and clears agree with full storage", () => {
     const Payload = defineRawResource("Payload", 12_317, { resizable: true });
@@ -927,6 +927,7 @@ describe("shared rollback history", () => {
     const full = new SnapshotRing(world, 7);
     const pages = new SnapshotRing(world, 7, options);
     const ticks: number[] = [];
+    let largest = 0;
     let seed = 42;
     const random = (n: number) => {
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -938,6 +939,7 @@ describe("shared rollback history", () => {
         full.clear();
         pages.clear();
         ticks.length = 0;
+        largest = 0;
         expect(pages.stats().sharedPages).toBe(0);
       } else if (ticks.length && op < 24) {
         const tick = ticks[random(ticks.length)]!;
@@ -951,6 +953,7 @@ describe("shared rollback history", () => {
         const data = world.resizeRawResource(Payload, 8100 + random(4218));
         data[random(data.length)] = random(256);
         expect(pages.capture(world)).toEqual(full.capture(world));
+        largest = Math.max(largest, world.snapshotByteLength);
         ticks.push(world.tick);
         if (ticks.length > 7) ticks.shift();
       }
@@ -958,7 +961,7 @@ describe("shared rollback history", () => {
       expect(stats.count).toBe(ticks.length);
       expect(stats.logicalBytes).toBe(full.stats().logicalBytes);
       expect(stats.residentBytes).toBeLessThanOrEqual(stats.peakBytes);
-      expect(stats.peakBytes).toBeLessThanOrEqual(options.maxBytes);
+      expect(stats.scratchBytes).toBe(largest);
       expect(pages.latestTick).toBe(full.latestTick);
       for (const tick of ticks) expect(pages.getBuffer(tick)).toEqual(full.getBuffer(tick));
     }
@@ -1000,35 +1003,31 @@ describe("shared rollback history", () => {
     expect(world.snapshot()).toEqual(canonical);
   });
 
-  test("one byte short at wrap keeps the old branch and its shared pages", () => {
-    const world = makeWorld();
-    const id = world.spawn();
-    world.add(id, Wide);
-    const first = world.snapshot();
-    const fill = (ring: SnapshotRing) => {
-      world.restore(first);
+  test.each(["full", "pages"] as const)(
+    "%s history releases discarded images after wrap, rewind and clear",
+    (storage) => {
+      const world = makeWorld();
+      world.add(world.spawn(), Wide);
+      const ring = new SnapshotRing(world, 3, { storage });
+      const empty = ring.stats();
       ring.capture(world);
-      world.advanceTick();
-      ring.capture(world);
-      expect(ring.stats().sharedPages).toBeGreaterThan(0);
-      world.advanceTick();
-    };
-    const measured = new SnapshotRing(world, 2, options);
-    fill(measured);
-    measured.capture(world);
-    const required = measured.stats().peakBytes;
-    const ring = new SnapshotRing(world, 2, { storage: "pages", maxBytes: required - 1 });
-    fill(ring);
-    const before = ring.stats();
-    expect(() => ring.capture(world)).toThrow(
-      `requires ${required} bytes, available ${required - 1}`,
-    );
-    expect(ring.stats()).toEqual(before);
-    expect(ring.latestTick).toBe(1);
-    expect(ring.getBuffer(0)).toEqual(first);
-    expect(ring.getBuffer(1)).toEqual(measured.getBuffer(1));
-    expect(ring.has(2)).toBe(false);
-  });
+      const single = ring.stats();
+      for (let i = 0; i < 3; i++) {
+        world.advanceTick();
+        ring.capture(world);
+      }
+      const filled = ring.stats();
+      expect(filled.count).toBe(3);
+      expect(filled.residentBytes).toBeGreaterThan(single.residentBytes);
+      expect(ring.has(0)).toBe(false);
+      if (storage === "pages") expect(filled.sharedPages).toBeGreaterThan(0);
+      expect(ring.restore(world, 1)).toBe(true);
+      expect(ring.stats()).toEqual({ ...single, peakBytes: filled.peakBytes });
+      expect(ring.latestTick).toBe(1);
+      ring.clear();
+      expect(ring.stats()).toEqual({ ...empty, peakBytes: filled.peakBytes });
+    },
+  );
 
   test.each(["full", "pages"] as const)(
     "a %s restore hides the future, preserves observer captures and faults after publication",
@@ -1047,7 +1046,7 @@ describe("shared rollback history", () => {
         },
       });
       const world = createWorld({ maxEntities: 8, resources: [Observer] });
-      ring = new SnapshotRing(world, 3, { ...options, storage });
+      ring = new SnapshotRing(world, 3, { storage });
       ring.capture(world);
       world.advanceTick();
       ring.capture(world);

@@ -32,13 +32,13 @@ const Input = defineRawResource("TestInput", 4);
 const Mover = defineComponent("Mover", { x: f32(0), speed: f32(1) });
 
 /** Something that moves with its speed and the player's input, and a child that hangs on it. */
-async function game(prepare: (app: App) => void = () => {}, maxBytes?: number) {
+async function game(prepare: (app: App) => void = () => {}) {
   // A clock that stands still: states are kept every 60 steps, however loaded the machine is.
   const timeline = new Timeline({
     inputs: [Input],
     contentHash: "a",
     codeHash: "b",
-    checkpoints: { now: () => 0, ...(maxBytes !== undefined && { maxBytes }) },
+    checkpoints: { now: () => 0 },
   });
   const app = createApp()
     .use(transformPlugin)
@@ -179,8 +179,10 @@ test("disposing a timeline in replay releases only previously active samplers", 
   app.setStepHookEnabled("scenes.sample", false);
   app.stepN(3);
   timeline.seek(1);
+  expect(timeline.snapshotAtOrBefore(1)).not.toBeNull();
   timeline.dispose();
   timeline.dispose();
+  expect(timeline.snapshotAtOrBefore(1)).toBeNull();
   expect(app.stepHookEnabled("input.sample")).toBe(true);
   expect(app.stepHookEnabled("scenes.sample")).toBe(false);
 });
@@ -472,15 +474,18 @@ test("following the pointer onto a step whose state was kept while playing shows
   }
 });
 
-test("a constrained attempt leaves the original cursor and inputs available", async () => {
-  const of = await game(undefined, 1);
+test("returning from an attempt restores the original cursor, state and inputs", async () => {
+  const of = await game();
   const { timeline } = of;
   play(of, 80);
   timeline.seek(20);
   const source = timeline.masterRecording();
   const cursor = look(of);
-  expect(timeline.canRetainOriginal).toBeFalse();
-  expect(() => timeline.takeOver()).toThrow(/retain the original/);
+  timeline.takeOver();
+  expect(timeline.inAttempt).toBeTrue();
+  play(of, 35);
+  timeline.returnToOriginal();
+  expect(timeline.step).toBe(20);
   expect(timeline.inAttempt).toBeFalse();
   expect(look(of)).toEqual(cursor);
   expect(timeline.masterRecording()).toEqual(source);

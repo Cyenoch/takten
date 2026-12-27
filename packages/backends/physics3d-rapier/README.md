@@ -6,7 +6,9 @@ Select `physics3dPlugin({ backend: rapierPhysics3d() })` after the transform plu
 
 The package uses the published bindings and binary of `@dimforge/rapier3d-deterministic@0.21.0`. SHA-256 of `rapier_wasm3d_bg.wasm` is `4e9890fd2df60072f9db06a33e4030221249c1b3687b722b2388c21f09e97551`. The serialized world, handles, committed definitions, contacts and character motion share a bounded Arena image. Requests queued for a later step live in a separate resizable Arena resource.
 
-Changing the solver, image format, image capacity or collision catalog changes the World layout. Keep a recording with its original build. For a new simulation version, migrate game-owned progression and spawn a new scene. Recover a failed solve from a valid checkpoint. Replace the runtime generation if the native module traps. Use `physics.stats()` to distinguish used image bytes, reserved capacity and shared WASM linear memory.
+Changing the solver, image format, image capacity or collision catalog changes the World layout. Physics3D v6 rejects earlier checkpoints and recordings. Regenerate them with the matching build, or keep a recording with its original build. For a new simulation version, migrate game-owned progression and spawn a new scene. Recover a failed solve from a valid checkpoint. Replace the runtime generation if the native module traps. Use `physics.stats()` to distinguish used image bytes, reserved capacity and shared WASM linear memory.
+
+The v6 image stores the complete Rapier snapshot between the handle tables and the variable contact and character records. It pads the snapshot on the left to a four-byte boundary and reverses the order of the 32-bit words. This keeps unchanged terrain at a fixed distance from the end on the same history pages as contact records grow or shrink. Restore verifies the full image, reverses the words in the isolated candidate and passes exactly the original bytes to Rapier.
 
 ### Fixed cover and prediction
 
@@ -14,9 +16,27 @@ The [static motor](../../features/physics3d/README.md#predicting-a-motor-against
 
 An early comparison at a ramp edge found that a moving leaf in Rapier's spatial index changed the order of simultaneous floor and wall hits. Eligible authoritative motors now share a fixed index per collision mask. Each predictor owns an independent index built from the same committed solids in full collider ID order. Both add the capsule after indexing and refit its pose directly before querying. Every advance reuses the same controller and ground probe. The App still solves the complete scene and publishes contacts once per subdivision.
 
-The v3 image preserves committed controller settings, jump levels, selected capsule height, support normal and first contact across restores, including snapshots taken with pending edits. Each motor profile adds 108 bytes plus a four-byte presence flag per controller. Derived indexes and predictor handles live only in the device scope.
+The image preserves committed controller settings, jump levels, selected capsule height, support normal and first contact across restores, including snapshots taken with pending edits. Each motor profile adds 108 bytes plus a four-byte presence flag per controller. Derived indexes and predictor handles live only in the device scope.
 
 Run `bun examples/suncrest/scripts/staticMotor.ts` to capture a real twelve-input dash into cover at 60 Hz. The fixture checks 300 warm-up corrections, times 2,000 corrections against the authoritative endpoint, and restores and rebinds 120 times. It reports process peak memory, JavaScript heap after full collections, shared WASM bytes and persistent native allocations. Time only on an idle qualification host.
+
+### Dense fixed scenery
+
+Use a named [fixed compound](../../features/physics3d/README.md#collision-geometry) for nearby boxes and cylinders that share a surface, lifetime and collision policy. Keep a separate collider for each independently interactive object. During a fixed index rebuild, Rapier supplies the committed geometry for each collider. Each index still owns its own broad phase, capsule handles and controller.
+
+The following headless measurements use a four metre terrain grid, 10,000 solid trunks, 300 buildings of 20 boxes, 2,200 cover boxes, 32 moving characters, 32 sensors, eight dynamic bodies and four joints. The grouped variants use 100 m regions for trees and cover and three colliders per building for walls, floor and roof. Each run on an Apple M5 Pro with Bun 1.5.0 warmed up for 16 steps, then sampled 96 steps and ten restores. Durations are p50 / p95 milliseconds. Motion includes 32 predictions and the App step, including capture. Restore measures the World alone. The last column times rebinding and advancing all 32 predictors before the next step.
+
+| Grid and placement    | Peak image bytes |        Motion |     Capture |       Restore | First predictions |
+| --------------------- | ---------------: | ------------: | ----------: | ------------: | ----------------: |
+| 500 × 500, individual |        9,487,216 | 10.99 / 13.52 | 3.56 / 4.07 | 15.43 / 26.73 |     66.24 / 85.39 |
+| 500 × 500, grouped    |        4,992,784 |   5.59 / 7.88 | 2.39 / 3.14 |   4.76 / 9.72 |       6.44 / 7.76 |
+| 512 × 512, grouped    |        5,050,212 |   7.07 / 9.75 | 2.94 / 3.89 |  5.48 / 16.89 |      7.99 / 14.53 |
+
+These figures describe one local workload. Size `imageBytes` for the busiest supported scene, including transient bodies and active contacts. Account separately for rollback history, hashing and rendering. A 60-slot page-shared history peaked at 93,355,052 bytes for the 500-cell grouped scene. Replaying the same inputs with zero, one and 32 predictions preserved each authoritative frame hash, including a run with dynamic body replacements.
+
+Rapier 0.21.0 can select the wrong cell for rays close to a grid line, even on a 512 × 512 field. Terrain rays use Rapier's candidate set and committed pose, then traverse the crossed cells of the finite catalog grid in order. They use the same triangle diagonal as `heightfieldMesh` and return the first crossing and its face normal. A small sphere can miss a remote slope even against an isolated native triangle. Sphere sweeps and overlaps use those same cells, expanded by the query radius. A sweep projects onto a triangle face or intersects its finite edges and vertices. Upright motor probes use the cap radius plus the configured skin for ground support and head clearance.
+
+The first ray or sphere query retains one sample copy per heightfield geometry. All occurrences, preview, prediction and authority share the copy across restores. A 512 × 512 field uses 1,052,676 bytes for this copy. The device releases it on disposal. The native heightfield still determines solver contacts, character movement, other shape sweeps and the complete rollback image.
 
 ## Deployment
 
@@ -50,8 +70,8 @@ Apple M5 Pro, Bun 1.5.0, 60 Hz. The fixture has awake unit cubes in 5 × 5 layer
 |   100 | 0.282 / 0.335 | 0.025 / 0.031 | 0.143 / 0.151 | 0.028 / 0.043 |           2.68 / 3.56 |                13,583,520 |  2,424,832 |
 |   200 | 0.563 / 0.799 | 0.053 / 0.074 | 0.278 / 0.324 | 0.060 / 0.071 |           4.92 / 5.80 |                36,408,480 |  3,473,408 |
 
-CI checks the 100-cube history budget and runs the restore and disposal fixture. The benchmark reports active pairs, awake bodies, memory use and timings. Compare timings on an idle host. Keep the 100-cube correction below 4 ms p50 and 8 ms p95 with a history of at most 64,000,000 bytes on this fixture. Two interleaved Apps held 28 persistent native allocations and 20 WASM pages after 4,000, 8,000 and 12,000 restores. Disposal returned the count to zero.
+CI checks that all 40 checkpoints survive the 100-cube run and exercises restore and disposal. The benchmark reports active pairs, awake bodies, memory use and timings. Compare timings on an idle host. Keep the 100-cube correction below 4 ms p50 and 8 ms p95. Two interleaved Apps using v6 held 46 persistent native allocations and 20 WASM pages after 4,000, 8,000 and 12,000 restores. Disposal returned the count to zero.
 
-A 128 × 128 grid of triangles needed 3,249,900 image bytes. The default 1 MiB rejected it before publication. `rapierPhysics3d({ imageBytes: 4 * 1024 * 1024 })` produced a 3,273,652-byte World. The same samples as a heightfield needed 85,828 image bytes and a 109,580-byte World.
+A 128 × 128 grid of triangles needed 3,249,904 image bytes. The default 1 MiB rejected it before publication. `rapierPhysics3d({ imageBytes: 4 * 1024 * 1024 })` produced a 3,259,752-byte World. The same samples as a heightfield needed 85,832 image bytes and a 95,680-byte World.
 
 The joint fixture verifies less than 5 mm of vertical anchor drift under gravity and less than 5 mm of excess travel at a 0.2 m slider limit. The CCD fixture launches a sphere of radius 0.05 m at 220 m/s against a 0.04 m dynamic box. With CCD enabled the projectile stays on the incident side during the first step and reports an impact. Without CCD it passes through.

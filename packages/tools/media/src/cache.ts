@@ -1,22 +1,54 @@
-import { join } from "node:path";
-import { enginePackageDir, replaceFile, type Project } from "@takten/tools-host";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { bakeFingerprint, cachedBake } from "@takten/build/bakes";
+import type { Project } from "@takten/tools-host";
 
-const versions = new Map<string, Promise<string>>();
+// Both mesh importers open glTF and evaluate voxel sources.
+const modelTools = [
+  "@takten/assets",
+  "@takten/commands",
+  "@takten/atlas",
+  "@takten/voxel",
+  "@takten/animation",
+  "@takten/math",
+  "@takten/tween",
+  "@gltf-transform/core",
+  "@gltf-transform/extensions",
+  "gltf-validator",
+  "sharp",
+];
+const collisionTools = [
+  ...modelTools,
+  "@takten/build",
+  "@takten/physics2d",
+  "@takten/physics3d",
+  "@takten/physics3d-rapier",
+];
 
-/** Changes with the code of this package and the versions of the packages it uses, so old results are not reused. */
-async function toolVersion(name: string): Promise<string> {
-  const root = enginePackageDir(name);
-  if (!root) throw new Error(`[media] Cannot resolve tool package ${name}`);
-  const hasher = new Bun.CryptoHasher("sha256");
-  hasher.update(name);
-  for (const path of [
-    "package.json",
-    ...new Bun.Glob("src/**/*.ts").scanSync(root),
-    ...new Bun.Glob("dist/**/*.js").scanSync(root),
-  ].sort()) {
-    hasher.update(`${path}\0`).update(await Bun.file(join(root, path)).bytes());
-  }
-  return hasher.digest("hex");
+// Resolve from the actual importer. Voxel uses tween when evaluating its palette.
+const versions = new Map<string, string>();
+function toolVersion(name: string): string {
+  const known = versions.get(name);
+  if (known) return known;
+  const from =
+    name === "@takten/tween"
+      ? dirname(Bun.resolveSync("@takten/voxel", import.meta.dir))
+      : import.meta.dir;
+  const manifest = Bun.resolveSync(name + "/package.json", from);
+  const root = dirname(manifest);
+  const files = name.startsWith("@takten/")
+    ? [
+        ...new Bun.Glob("src/**/*.ts").scanSync(root),
+        ...new Bun.Glob("dist/**/*.js").scanSync(root),
+      ].sort()
+    : [];
+  const fingerprint = bakeFingerprint(
+    name,
+    readFileSync(manifest),
+    ...files.flatMap((path) => [path, readFileSync(join(root, path))]),
+  );
+  versions.set(name, fingerprint);
+  return fingerprint;
 }
 
 /**
@@ -29,48 +61,19 @@ export async function cached(
   content: Uint8Array,
   options: unknown,
   make: () => Promise<Uint8Array>,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
-  const tools =
-    kind === "collision"
-      ? [
-          "@takten/media",
-          "@takten/build",
-          "@takten/atlas",
-          "@takten/voxel",
-          "@takten/math",
-          "@takten/physics2d",
-          "@takten/physics3d",
-          "@takten/physics3d-rapier",
-        ]
-      : kind === "models"
-        ? [
-            "@takten/media",
-            "@takten/atlas",
-            "@takten/voxel",
-            "@takten/animation",
-            "@takten/math",
-            "@takten/tween",
-          ]
-        : ["@takten/media"];
-  const hashes = await Promise.all(
-    tools.map((name) => {
-      let value = versions.get(name);
-      if (!value) {
-        value = toolVersion(name);
-        versions.set(name, value);
-      }
-      return value;
-    }),
+  const tools = kind === "models" ? modelTools : kind === "collision" ? collisionTools : [];
+  const hashes = [toolVersion("@takten/media"), ...tools.map(toolVersion)];
+  const { outputs } = await cachedBake(
+    project.root,
+    {
+      name: "media." + kind,
+      cache: "media",
+      inputs: [...hashes, JSON.stringify(options), content],
+      signal,
+    },
+    async () => ({ data: await make() }),
   );
-  const key = new Bun.CryptoHasher("sha256")
-    .update(`${hashes.join("")}\0${JSON.stringify(options)}\0`)
-    .update(content)
-    .digest("hex")
-    .slice(0, 32);
-  const file = join(project.root, ".takten/cache/media", `${kind}-${key}`);
-  if (await Bun.file(file).exists()) return Bun.file(file).bytes();
-  const result = await make();
-  // Two builds of one project may run at the same time; neither may read half a file.
-  await replaceFile(file, result);
-  return result;
+  return outputs.data;
 }

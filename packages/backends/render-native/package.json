@@ -12,9 +12,11 @@
     }
   },
   "dependencies": {
+    "@takten/animation": "workspace:*",
     "@takten/assets": "workspace:*",
     "@takten/core": "workspace:*",
     "@takten/ecs": "workspace:*",
+    "@takten/graphics3d": "workspace:*",
     "@takten/log": "workspace:*",
     "@takten/math": "workspace:*",
     "@takten/particles": "workspace:*",
@@ -28,5 +30,8 @@
     "@takten/transform": "workspace:*",
     "@takten/ui": "workspace:*",
     "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/camera": "workspace:*"
   }
 }

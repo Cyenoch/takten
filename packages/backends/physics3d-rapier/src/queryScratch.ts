@@ -553,6 +553,38 @@ export function passesColliderFilter(
 // Rapier's 0.1 mm normal nudge plus float32 cast error at the skin.
 export const groundTolerance = 0.001;
 
+// Two overlapping intervals of the same size cover a corridor axis. Keep
+// enough room at both the outer face and the seam for a float32 centre.
+class ClearanceAxis {
+  half = 0;
+  first = 0;
+  last = 0;
+
+  fit(position: number, extent: number, negative: boolean) {
+    const center = Math.fround(position);
+    const half = Math.fround(extent);
+    const rounding = (Math.abs(center) + half) * 2 ** -23;
+    // The pair spans four half sizes. Leave space for both centres to round outwards.
+    const span = half + 2 * rounding;
+    if (!Number.isFinite(Math.fround(Math.abs(center) + span))) return -1;
+    let level = 0;
+    let size = Math.fround(groundTolerance * 0.5);
+    while (size * 2 <= span) {
+      size *= 2;
+      level++;
+    }
+    this.half = size;
+    const offset = Math.max(0, half - size);
+    let low = center - offset;
+    let high = center + offset;
+    if (Math.fround(low) > low) low -= rounding;
+    if (Math.fround(high) < high) high += rounding;
+    this.first = negative ? low : high;
+    this.last = negative ? high : low;
+    return level;
+  }
+}
+
 /** Per-scene capsule probes and controller callbacks. */
 export class CharacterScratch {
   readonly delta = { x: 0, y: 0, z: 0 };
@@ -565,6 +597,29 @@ export class CharacterScratch {
   readonly scratchFilterSingle = { layers: 0xffff, mask: 0xffff, exclude: NULL_ENTITY as EntityId };
   readonly scratchExcludePair: [EntityId, EntityId] = [NULL_ENTITY, NULL_ENTITY];
   readonly scratchFilterPair = { layers: 0xffff, mask: 0xffff, exclude: this.scratchExcludePair };
+
+  readonly pathX = new ClearanceAxis();
+  readonly pathY = new ClearanceAxis();
+  readonly pathZ = new ClearanceAxis();
+  private readonly clearanceBoxes = new Map<number, RawShape>();
+
+  clearanceBox(skin: number) {
+    const { basePose, scratchShape, delta, pathX, pathY, pathZ } = this;
+    const padded = scratchShape.radius + skin;
+    const lift = groundTolerance * 0.5;
+    const x = pathX.fit(basePose.x + delta.x * 0.5, padded + Math.abs(delta.x) * 0.5, delta.x < 0);
+    const y = pathY.fit(basePose.y + lift, padded + scratchShape.halfHeight - lift, true);
+    const z = pathZ.fit(basePose.z + delta.z * 0.5, padded + Math.abs(delta.z) * 0.5, delta.z < 0);
+    if (x < 0 || y < 0 || z < 0) return undefined;
+    // One byte per scale, independent of the exact velocity.
+    const key = (x * 256 + y) * 256 + z;
+    let box = this.clearanceBoxes.get(key);
+    if (!box) {
+      box = this.native.own(this.native.raw.RawShape.cuboid(pathX.half, pathY.half, pathZ.half));
+      this.clearanceBoxes.set(key, box);
+    }
+    return box;
+  }
 
   private deckHandles = new Float64Array(16);
   deckCount = 0;

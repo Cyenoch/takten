@@ -83,7 +83,8 @@ function volumeMesh(resource: GPUTexture, options: FluidVolumeOptions) {
   external.type = HalfFloatType;
   const grid = texture3D(external);
   const depth = texture(new DepthTexture(1, 1), screenUV);
-  const near = getViewPosition(screenUV, float(0), cameraProjectionMatrixInverse);
+  // This WebGPU-only pass starts at the reversed near plane.
+  const near = getViewPosition(screenUV, float(1), cameraProjectionMatrixInverse);
   const solid = getViewPosition(screenUV, depth, cameraProjectionMatrixInverse);
   const corner = new Vector3().copy(min);
   const extent = new Vector3().copy(size);
@@ -235,6 +236,7 @@ export class FluidVolumes {
     this.frustum.setFromProjectionMatrix(
       this.projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse),
       camera.coordinateSystem,
+      camera.reversedDepth,
     );
     for (const [binding, volume] of this.live) {
       if (

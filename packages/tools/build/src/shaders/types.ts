@@ -18,7 +18,7 @@ export const MAX_UNIFORM_BLOCK_SIZE = 16_384;
 export { MAX_SHADER_UNIFORM_VECTORS };
 
 export const SHADER_EXTENSION = ".shader.wgsl";
-export const SHADER_CACHE_VERSION = "v7";
+export const SHADER_CACHE_VERSION = "v12";
 
 export const SCALAR_BYTES: Readonly<Record<ScalarUniformType, number>> = {
   float: 4,
@@ -454,6 +454,13 @@ export const TYPE_MAT3: ShaderType = { kind: "mat", size: 3 };
 
 export function isFloatLikeScalar(s: ScalarKind): boolean {
   return s === "f32" || s === "f16" || s === "abstract-float";
+}
+
+/** Materialize inferred literals without changing an explicitly chosen precision. */
+export function materializeType(type: ShaderType): ShaderType {
+  if (type.kind === "scalar" && type.scalar === "abstract-int") return TYPE_I32;
+  if (type.kind === "scalar" && type.scalar === "abstract-float") return TYPE_F32;
+  return type;
 }
 
 export function isHalfType(t: ShaderType): boolean {

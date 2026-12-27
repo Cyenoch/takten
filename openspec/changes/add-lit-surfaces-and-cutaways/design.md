@@ -91,7 +91,7 @@ export interface CutawayFocus {
   fadeSeconds: number;
 }
 export interface CutawayRenderDelta {
-  setCutaway(view: ViewRef, focus: CutawayFocus | undefined): void;
+  setCutaway(view: ViewRef, ...foci: (CutawayFocus | undefined)[]): void;
 }
 export interface BlendDelta {
   blend?: BlendName;
@@ -108,6 +108,8 @@ Apply UV scale and offset before sampling with the declared axis wraps. Preserve
 ### Project decals and cut one view
 
 Reconstruct receiver positions from opaque depth. Transform into the decal box, project along local −Z, test layer, receiver mask, extents and facing cosine, then derive UVs. Apply decals by order and stable identity to surface channels before shading. A forward profile must explicitly select a lit overlay or clipped geometry with acceptable channel semantics. Bias affects depth comparison only. Use a bounded expiring pool of footprint instances sharing texture and parameter storage.
+
+Replace all foci for one view in one call. Ignore absent entries and clear the view when none remain. Accept nonzero signed or unsigned 32-bit integers and store their unsigned bit patterns. Reject invalid or overlapping group masks before replacing the previous set. Track fade progress by mask so reordering or losing one focus leaves every other fade intact. Project each focus once per view. Check surface membership against every submitted mask before merging instances, including masks whose focus is behind the camera. Only projected foci need separate coverage. Report ambiguous membership before drawing.
 
 For marked meshes intersecting the requested groups, reject bounds outside the focus circle, then compare focus and fragment depth in that view. Clip only foreground fragments inside the radius. Evaluate feather and minimum coverage using presentation seconds, a hard test, a stable screen threshold or a stencil with an explicit dither alternative. Store a single coverage sample for depth prepass, color and displayed picks. A removed fragment exposes the next object. Held targets retain that sample. Keep intact shadows by default. For `match` evaluate the same focus cut in the shadow pass and isolate incompatible view parameters. Restore coverage on missing or behind-eye focus, scene replacement or explicit clearing.
 

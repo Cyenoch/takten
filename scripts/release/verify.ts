@@ -41,7 +41,8 @@ const FORBIDDEN_TARBALL_PATTERNS = [
   /\.test\.[cm]?[jt]sx?$/,
   /\.spec\.[cm]?[jt]sx?$/,
   /\.bench\.[cm]?[jt]sx?$/,
-  /^package\/tests\//,
+  /\/(tests|fixtures)\//,
+  /\/(?:[^/]+TestHarness|diagnosticHarness|testGame|testReplay)\.(?:js|d\.ts)$/,
   /^package\/bench\//,
   /^package\/bench-compare\//,
   /^package\/effect-check\//,
@@ -973,6 +974,71 @@ export async function runV2() {
   },
 );
 
+// This project lives outside the CLI's install tree. Unselected platform files
+// are still typechecked, even on builders without the optional native host.
+const verifySpatialConsumer = Effect.fn("release.verify.spatial")(function* (
+  tempDir: string,
+  manifest: string,
+) {
+  const host = join(tempDir, "isolated-host");
+  const project = join(tempDir, "spatial");
+  mkdirSync(host);
+  writeFileSync(join(host, "package.json"), manifest);
+  yield* runCommandOrFail(
+    ["bun", "install", "--linker", "isolated"],
+    "Spatial CLI install failed",
+    { cwd: host },
+  );
+  for (const dir of ["assets", "scenes", "src"]) mkdirSync(join(project, dir), { recursive: true });
+  writeFileSync(join(project, "takten.json"), '{"name":"Spatial"}\n');
+  writeFileSync(join(project, "scenes/main.scene"), '{"entities":{}}\n');
+  writeFileSync(
+    join(project, "src/authoring.ts"),
+    `import { ComponentRegistry } from "@takten/scene";
+export const registry = new ComponentRegistry();
+`,
+  );
+  writeFileSync(
+    join(project, "src/main.ts"),
+    `import { assetsPlugin } from "@takten/assets";
+import { audioPlugin } from "@takten/audio";
+import { cameraPlugin } from "@takten/camera";
+import { createApp, type AppOptions } from "@takten/core";
+import { graphics3D } from "@takten/graphics3d";
+import { rapier3dWasm } from "@takten/physics3d-rapier";
+import { spritePlugin } from "@takten/sprite";
+import { transformPlugin } from "@takten/transform";
+import { Effect } from "effect";
+import { sound, display } from "./device";
+
+export const physicsModule: string = rapier3dWasm;
+export const inputs = [];
+export const configure = (options: AppOptions) => Effect.succeed(createApp(options)
+  .use(transformPlugin).use(assetsPlugin).use(spritePlugin).use(cameraPlugin)
+  .use(graphics3D()).use(audioPlugin({ backend: sound() })).use(display()));
+`,
+  );
+  writeFileSync(
+    join(project, "src/device.ts"),
+    `export { pixiRender as display } from "@takten/render-pixi";
+export { webAudio as sound } from "@takten/audio-webaudio";
+`,
+  );
+  writeFileSync(
+    join(project, "src/device.native.ts"),
+    `export { nativeRender as display } from "@takten/render-native";
+export { nativeAudio as sound } from "@takten/audio-native";
+`,
+  );
+  const native = process.env.TAKTEN_NATIVE_HOST_LIB && process.env.TAKTEN_NATIVE_SDL3_LIB;
+  const targets = native ? "web,native" : "web";
+  yield* runCommandOrFail(
+    [join(host, "node_modules/.bin/takten"), "check", project, "--target", targets],
+    "Installed spatial game failed for " + targets,
+    { cwd: host },
+  );
+});
+
 const verifyIsolatedCliTemplates = Effect.fn("release.verify.isolatedCliTemplates")(function* (
   entries: readonly ReleaseManifestEntry[],
 ) {
@@ -1032,6 +1098,8 @@ const verifyIsolatedCliTemplates = Effect.fn("release.verify.isolatedCliTemplate
       // Bun can hardlink installed manifests to its global cache.
       unlinkSync(sdkManifest);
       writeFileSync(sdkManifest, JSON.stringify({ ...current, version: "0.0.0" }));
+
+      yield* verifySpatialConsumer(tempDir, readFileSync(join(cliHostDir, "package.json"), "utf8"));
 
       // Verify all 3 isolated templates in parallel.
       yield* Effect.forEach(
@@ -1138,7 +1206,7 @@ const runVerify = Effect.fn("release.verify")(function* (argv: readonly string[]
         Effect.tap(() =>
           Effect.sync(() =>
             console.log(
-              "Verified isolated takten CLI (3 game templates, editor boot, admin build and API export).",
+              "Verified isolated takten CLI (3 game templates, spatial game, editor boot, admin build and API export).",
             ),
           ),
         ),

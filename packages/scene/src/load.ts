@@ -26,8 +26,8 @@ import { isFileAsset } from "./sceneAssets";
 // Part of `@takten/scene/runtime`, which ships with games: nothing here may import the registry or the parser.
 
 /**
- * Turns an asset path into the handle a component stores:
- * `(kind, path) => kind === "sequence" ? assets.sequence(path) : assets.asset(kind, path)`.
+ * Resolves a component handle. When deferred, look it up without starting I/O.
+ * Use `resolveFileAsset(assets, kind, path, deferred)` for files and sequences.
  * Packages may add kinds of their own: `"string"` for `Text2D.text` is `pinText(world, path)`.
  */
 export type ResolveAsset = (kind: string, path: string, deferred?: boolean) => number;

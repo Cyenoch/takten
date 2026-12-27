@@ -1,8 +1,14 @@
-import { parseTexturePath, type AssetLoader } from "@takten/assets";
+import {
+  materialTextureKind,
+  parseTexturePath,
+  readMaterialTexture,
+  type AssetLoader,
+} from "@takten/assets";
 import { PlatformError, type DownloadError, type PlatformApi as Platform } from "@takten/platform";
 import { isCanvasTexturePath, isTargetPath } from "@takten/render";
 import { Deferred, Effect, FiberMap, type Scope } from "effect";
 import {
+  BufferImageSource,
   CompressedSource,
   ImageSource,
   Rectangle,
@@ -39,23 +45,29 @@ interface SharedImage {
  * instead, but still passes the element. WebGL2 ignores UNPACK_PREMULTIPLY_ALPHA_WEBGL for bitmaps,
  * so a fallback needs the bitmap decoded with the texture's alpha mode.
  */
-const forWebGPU = (
-  image: unknown,
+export const loadTextureImage = Effect.fn("Render.loadTextureImage")(function* (
+  platform: Pick<Platform, "loadImage">,
+  url: string,
   alphaMode: ImageAlphaMode,
-): Effect.Effect<unknown, PlatformError> =>
-  typeof HTMLImageElement !== "undefined" && image instanceof HTMLImageElement
-    ? Effect.tryPromise({
-        try: () =>
-          createImageBitmap(image, {
-            premultiplyAlpha: alphaMode === "premultiply-alpha-on-upload" ? "premultiply" : "none",
-          }),
-        catch: (cause) =>
-          new PlatformError({
-            detail: `[render-pixi] failed to decode image bitmap: ${cause instanceof Error ? cause.message : String(cause)}`,
-            cause,
-          }),
-      })
-    : Effect.succeed(image);
+  webGPU: boolean,
+) {
+  const loaded = yield* platform.loadImage(url);
+  const image = loaded.source;
+  if (!webGPU || typeof HTMLImageElement === "undefined" || !(image instanceof HTMLImageElement))
+    return loaded;
+  const source = yield* Effect.tryPromise({
+    try: () =>
+      createImageBitmap(image, {
+        premultiplyAlpha: alphaMode === "premultiply-alpha-on-upload" ? "premultiply" : "none",
+      }),
+    catch: (cause) =>
+      new PlatformError({
+        detail: `[render-pixi] failed to decode image bitmap: ${cause instanceof Error ? cause.message : String(cause)}`,
+        cause,
+      }),
+  });
+  return { ...loaded, source };
+});
 
 function splitTextureAlphaQuery(url: string): {
   readonly fetchUrl: string;
@@ -78,7 +90,9 @@ function splitTextureAlphaQuery(url: string): {
   const fetchUrl = rest ? `${base}?${rest}` : base;
   return {
     fetchUrl,
-    cacheKey: `${fetchUrl}?alphaMode=no-premultiply-alpha`,
+    cacheKey: materialTextureKind(fetchUrl)
+      ? fetchUrl
+      : `${fetchUrl}?alphaMode=no-premultiply-alpha`,
     alphaMode: "no-premultiply-alpha",
   };
 }
@@ -88,11 +102,12 @@ function splitTextureAlphaQuery(url: string): {
  * region alone frees nothing. What a camera draws into has no file to load again and stays.
  */
 export const createTextureLoader = (
-  platform: Pick<Platform, "loadImage" | "texturePath" | "compressedTexture">,
+  platform: Pick<Platform, "loadImage" | "fetchBytes" | "texturePath" | "compressedTexture">,
   scaleMode: TextureFilter,
   readsAstc: () => boolean,
   /** Whether the game asked for WebGPU. */
   webGPU: boolean,
+  validateMaterialTexture?: (source: TextureSource) => void,
 ): Effect.Effect<AssetLoader<Texture, TextureLoadError>, never, Scope.Scope> =>
   Effect.gen(function* () {
     const images = new Map<string, SharedImage>();
@@ -105,6 +120,26 @@ export const createTextureLoader = (
       alphaMode: ImageAlphaMode,
     ): Effect.Effect<LoadedImage, TextureLoadError> =>
       Effect.gen(function* () {
+        const kind = materialTextureKind(fetchUrl);
+        if (kind) {
+          const bytes = yield* platform.fetchBytes(fetchUrl);
+          const { width, height, layers, data } = yield* Effect.try({
+            try: () => readMaterialTexture(bytes, kind),
+            catch: (cause) => new Error(`[render-pixi] ${fetchUrl}: ${String(cause)}`, { cause }),
+          });
+          const source = new BufferImageSource({
+            label: fetchUrl,
+            resource: data,
+            width,
+            height,
+            format: kind === "layers" ? "rgba8unorm" : "rgba8unorm-srgb",
+            viewDimension: kind === "layers" ? "2d-array" : "2d",
+            arrayLayerCount: layers,
+            scaleMode,
+            alphaMode: "no-premultiply-alpha",
+          });
+          return { source, width, height };
+        }
         const compressed = readsAstc() ? platform.compressedTexture?.(fetchUrl) : undefined;
         if (compressed) {
           const bytes = yield* compressed;
@@ -118,8 +153,7 @@ export const createTextureLoader = (
             height,
           };
         }
-        const { source: loaded } = yield* platform.loadImage(fetchUrl);
-        const resource = webGPU ? yield* forWebGPU(loaded, alphaMode) : loaded;
+        const { source: resource } = yield* loadTextureImage(platform, fetchUrl, alphaMode, webGPU);
         // Pixi's type leaves out ImageData, which no platform returns; mini-game images have the same shape.
         const source = new ImageSource({
           resource: resource as ImageResource,
@@ -223,6 +257,9 @@ export const createTextureLoader = (
             Effect.ensuring(Effect.suspend(() => (kept ? Effect.void : leave(image)))),
           );
         }),
+      validateReplacement(_handle, { source }) {
+        if (source instanceof BufferImageSource) validateMaterialTexture?.(source);
+      },
       unload(texture) {
         const image = imageOf.get(texture);
         texture.destroy(texture instanceof RenderTexture);
@@ -238,6 +275,6 @@ export const createTextureLoader = (
       },
       inUse: (texture) => texture instanceof RenderTexture,
       shared: (texture) => texture.source,
-      byteSize: (texture) => texture.source.width * texture.source.height * 4,
+      byteSize: ({ source }) => source.width * source.height * source.arrayLayerCount * 4,
     };
   });

@@ -33,6 +33,7 @@ test("scene compilation identifies visual-only root motion and a second platform
     };
     const clip = { length: 1, tracks: { [field]: { keys: { 0: 1, 1: 2 } } } };
     return compileDocuments(
+      import.meta.dir,
       { registry },
       files("", { "ride.scene": { entities } }),
       files("assets/", { "ride.clip.json": clip }),

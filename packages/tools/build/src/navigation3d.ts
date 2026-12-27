@@ -1,8 +1,9 @@
-import { affine3D, hashString } from "@takten/math";
+import { affine3D, xxHash32Words } from "@takten/math";
 import {
   project,
-  surfaceDigest,
+  encodeSurface,
   distance3D,
+  MAX_CROSSINGS,
   type MapRecipe3D,
   type Surface3D,
   type NavigationAsset3D,
@@ -22,7 +23,12 @@ import {
   type NavMesh,
 } from "navcat";
 import type { Vec3 } from "mathcat";
-import { generateSoloNavMesh } from "navcat/blocks";
+import { mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
+import {
+  buildNavigationTiles,
+  terrainSourceBytes,
+  type SampledTerrain3D,
+} from "./navigationTiles3d";
 import { collisionSurface } from "./collisionSurface";
 
 function floors(mesh: NavMesh) {
@@ -52,11 +58,22 @@ function mapError(scene: string, reason: string) {
   });
 }
 
+export function selectedCollision3D(
+  fixed: readonly FixedOccurrence3D[],
+  layers = 65535,
+  ledgeLayers = 0,
+) {
+  return fixed
+    .filter((o) => o.collider.membership & layers)
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .map((o) => ({ ...o, limited: Boolean(o.collider.membership & ledgeLayers) }));
+}
+
 export function bakeNavigation3D(
   recipe: MapRecipe3D,
   fixed: readonly FixedOccurrence3D[],
 ): NavigationAsset3D {
-  const { scene, profile, layers = 65535 } = recipe;
+  const { scene, profile, layers = 65535, ledge } = recipe;
   function fail(reason: string): never {
     throw mapError(scene, reason);
   }
@@ -70,109 +87,95 @@ export function bakeNavigation3D(
     layers > 65535
   )
     fail("invalid clearance profile or layer mask");
+  if (
+    ledge !== undefined &&
+    (!Number.isInteger(ledge?.layers) ||
+      ledge.layers < 1 ||
+      ledge.layers > 65535 ||
+      !Number.isFinite(ledge.climb) ||
+      ledge.climb < 0 ||
+      ledge.climb > climb)
+  )
+    fail("invalid ledge layer mask or climb limit");
   const positions: number[] = [],
     indices: number[] = [];
-  let left = Infinity,
-    right = -Infinity,
-    bottom = Infinity,
-    top = -Infinity,
-    near = Infinity,
-    far = -Infinity;
-  const selected = fixed
-    .filter((o) => o.collider.membership & layers)
-    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  for (const { id, collider, geometry, world } of selected) {
+  const terrain: SampledTerrain3D[] = [];
+  let available = 32 * 1024 * 1024;
+  function chargeSource(id: string, bytes: number) {
+    available -= bytes;
+    if (available < 0) fail(id + ": collision source exceeds 32 MiB");
+  }
+  const selected = selectedCollision3D(fixed, layers, ledge?.layers);
+  const ledgeRanges: [number, number][] = [];
+  for (const { id, collider, geometry, world, limited } of selected) {
     let segments = 8;
-    if (["sphere", "capsule", "cylinder"].includes(collider.shape)) {
-      const tolerance = Math.min(cellSize, cellHeight) / 4;
-      while (collider.radius * (1 - Math.cos(Math.PI / segments) ** 2) > tolerance) {
-        segments *= 2;
-        if (segments > 128) fail(id + ": curved surface exceeds chord tolerance");
+    let curveRadius = ["sphere", "capsule", "cylinder"].includes(collider.shape)
+      ? collider.radius
+      : 0;
+    if (geometry?.kind === "compound") {
+      for (const part of geometry.parts) {
+        if (part.shape === "cylinder") curveRadius = Math.max(curveRadius, part.radius);
       }
     }
-    const shape = collisionSurface(collider, geometry, segments);
-    if (!shape) fail(id + ": missing geometry");
+    const tolerance = Math.min(cellSize, cellHeight) / 4;
+    while (curveRadius * (1 - Math.cos(Math.PI / segments) ** 2) > tolerance) {
+      segments *= 2;
+      if (segments > 128) fail(id + ": curved surface exceeds chord tolerance");
+    }
+    if (collider.shape === "heightfield" && geometry?.kind === "heightfield") {
+      // Reading a catalog heightfield snapshots the full sample buffer.
+      const sampled = { ...geometry };
+      chargeSource(id, terrainSourceBytes(sampled));
+      terrain.push({ geometry: sampled, world, limited });
+      continue;
+    }
+    const source = collisionSurface(collider, geometry, segments);
+    if (!source) fail(id + ": missing geometry");
+    // Render meshes split positions at UV and normal seams, which navigation never consumes.
+    let shape = source;
+    if (collider.shape !== "trimesh") {
+      source.deleteAttribute("normal").deleteAttribute("uv");
+      shape = mergeVertices(source, Number.EPSILON);
+      source.dispose();
+    }
     const attr = shape.getAttribute("position");
     const count = shape.index?.count ?? attr.count;
-    if (indices.length + count > 300000 || positions.length + attr.count * 3 > 900000)
-      fail(id + ": triangle or vertex budget exceeded");
+    chargeSource(id, attr.count * 24 + count * 4);
     const offset = positions.length / 3;
+    if (limited) ledgeRanges.push([offset, offset + attr.count]);
     for (let i = 0; i < attr.count; i++) {
       const point = { x: attr.getX(i), y: attr.getY(i), z: attr.getZ(i) };
       const { x, y, z } = affine3D.transformPoint(point, world, point);
       positions.push(x, y, z);
-      left = Math.min(left, x);
-      right = Math.max(right, x);
-      bottom = Math.min(bottom, y);
-      top = Math.max(top, y);
-      near = Math.min(near, z);
-      far = Math.max(far, z);
     }
     for (let i = 0; i < count; i++) indices.push(offset + (shape.index?.getX(i) ?? i));
     shape.dispose();
   }
-  if (!positions.length) fail("no selected fixed collision surfaces");
-  const width = Math.ceil((right - left) / cellSize),
-    depth = Math.ceil((far - near) / cellSize);
-  const levels = Math.ceil((top - bottom) / cellHeight);
-  if (
-    !(
-      width > 0 &&
-      depth > 0 &&
-      width * depth <= 1048576 &&
-      width <= 4096 &&
-      depth <= 4096 &&
-      levels < 65535
-    ) ||
-    height / cellHeight > 255 ||
-    radius / cellSize > 127
-  )
-    fail("raster capacity exceeded");
-  // Bound the sum of rasterized triangle footprints, including overlapping decks.
-  let spans = 0;
-  for (let i = 0; i < indices.length; i += 3) {
-    const a = 3 * indices[i]!,
-      b = 3 * indices[i + 1]!,
-      c = 3 * indices[i + 2]!;
-    const cells = (axis: number) => {
-      const x = positions[a + axis]!,
-        y = positions[b + axis]!,
-        z = positions[c + axis]!;
-      return Math.ceil((Math.max(x, y, z) - Math.min(x, y, z)) / cellSize) + 1;
-    };
-    spans += cells(0) * cells(2);
-    if (spans > 8388608) fail("raster span budget exceeded");
+  if (!positions.length && !terrain.length) fail("no selected fixed collision surfaces");
+  const vertices = Float64Array.from(positions);
+  const triangles = Uint32Array.from(indices);
+  // The spatial index can reorder triangles but preserves their vertex indices.
+  let ledgeVertices: Uint8Array | undefined;
+  if (ledgeRanges.length) {
+    chargeSource("ledge mask", vertices.length / 3);
+    ledgeVertices = new Uint8Array(vertices.length / 3);
+    for (const [start, end] of ledgeRanges) ledgeVertices.fill(1, start, end);
   }
-  const { navMesh: mesh, intermediates } = generateSoloNavMesh(
-    { positions, indices },
-    {
-      cellSize,
-      cellHeight,
-      walkableRadiusVoxels: Math.ceil(radius / cellSize + 0.5),
-      walkableRadiusWorld: radius,
-      walkableHeightVoxels: Math.ceil(height / cellHeight),
-      walkableHeightWorld: height,
-      walkableClimbVoxels: Math.floor(climb / cellHeight + 1e-9),
-      walkableClimbWorld: climb,
-      walkableSlopeAngleDegrees: slope,
-      borderSize: 0,
-      minRegionArea: 8,
-      mergeRegionArea: 20,
-      maxSimplificationError: 1.3,
-      maxEdgeLength: 12,
-      maxVerticesPerPoly: 6,
-      detailSampleDistance: 6 * cellSize,
-      detailSampleMaxError: cellHeight,
-    },
+  const { mesh, bounds, terrainHash } = buildNavigationTiles(
+    recipe,
+    vertices,
+    triangles,
+    terrain,
+    ledgeVertices,
+    fail,
   );
-  const issue = intermediates.buildContext.logs.find((log) => log.type !== 0);
-  if (issue) fail(issue.message);
-  if (!mesh.nodes.length) fail("no walkable ground for profile");
-  if (mesh.nodes.length > 32768 || intermediates.compactHeightfield.spanCount > 1048576)
-    fail("polygon or span budget exceeded");
+  const geometryHash = xxHash32Words(
+    triangles,
+    xxHash32Words(new Uint32Array(vertices.buffer), terrainHash),
+  );
   const areas = [...(recipe.areas ?? [])].sort(byName);
   const links = [...(recipe.links ?? [])].sort(byName);
-  if (areas.length > 63 || links.length > 256) fail("area or link capacity exceeded");
+  if (areas.length > 63 || links.length > MAX_CROSSINGS) fail("area or link capacity exceeded");
   for (const [index, area] of areas.entries()) {
     if (
       !area.name.trim() ||
@@ -208,7 +211,8 @@ export function bakeNavigation3D(
     scene,
     profile,
     mesh,
-    geometry: hashString(JSON.stringify([positions, indices])),
+    bounds,
+    geometry: geometryHash,
     floors: floors(mesh),
     areas,
     links,
@@ -250,9 +254,26 @@ export function bakeNavigation3D(
       fail(link.name + ": link attached to a different floor");
   }
   if (mesh.nodes.some((node) => node.links.length > 32)) fail("adjacency capacity exceeded");
-  const data = JSON.stringify(surface);
-  if (data.length > 16 * 1024 * 1024) fail("map exceeds 16 MiB");
-  return { data, digest: surfaceDigest(data) };
+  const asset = encodeSurface(surface);
+  const bytes = Buffer.byteLength(asset.data);
+  if (bytes > 16 * 1024 * 1024)
+    fail(`map exceeds 16 MiB (${bytes} bytes, ${mesh.nodes.length} nodes)`);
+  return asset;
+}
+
+export function* navigationBakes3D(
+  recipes: readonly MapRecipe3D[],
+  fixed: ReadonlyMap<string, readonly FixedOccurrence3D[]>,
+) {
+  const names = new Set<string>();
+  for (const recipe of recipes) {
+    const occurrences = fixed.get(recipe.scene);
+    const key = recipe.name ?? recipe.scene;
+    if (!occurrences || !key.trim() || key === "__proto__" || names.has(key))
+      throw mapError(recipe.scene, "invalid or duplicate map " + key);
+    names.add(key);
+    yield { key, recipe, occurrences };
+  }
 }
 
 export function bakeMaps3D(
@@ -260,21 +281,14 @@ export function bakeMaps3D(
   fixed: ReadonlyMap<string, readonly FixedOccurrence3D[]>,
 ) {
   const navigation3D: Record<string, NavigationAsset3D> = {};
-
-  for (const recipe of recipes) {
-    const occurrences = fixed.get(recipe.scene);
-    const key = recipe.name ?? recipe.scene;
-    if (!occurrences || !key.trim() || key === "__proto__" || Object.hasOwn(navigation3D, key))
-      throw mapError(recipe.scene, "invalid or duplicate map " + key);
+  for (const { key, recipe, occurrences } of navigationBakes3D(recipes, fixed))
     navigation3D[key] = bakeNavigation3D(recipe, occurrences);
-  }
-
   return navigation3D;
 }
 
 export { mapPage } from "@takten/navigation/spatial/map";
 
-export function bakeDocumentMaps3D(
+export function documentMapOccurrences3D(
   recipes: readonly MapRecipe3D[],
   documents: DocumentSet,
   registry: ComponentRegistry,
@@ -293,5 +307,14 @@ export function bakeDocumentMaps3D(
         fixedOccurrences3D(resolveDocument(documents, registry, scene).entities, registry),
       );
   }
-  return bakeMaps3D(recipes, fixed);
+  return fixed;
+}
+
+export function bakeDocumentMaps3D(
+  recipes: readonly MapRecipe3D[],
+  documents: DocumentSet,
+  registry: ComponentRegistry,
+  isValid?: (scene: string) => boolean,
+) {
+  return bakeMaps3D(recipes, documentMapOccurrences3D(recipes, documents, registry, isValid));
 }

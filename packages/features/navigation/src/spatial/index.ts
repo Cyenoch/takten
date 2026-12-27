@@ -6,6 +6,7 @@ import { Navigation3D, provideNavigation3D, NavigationStep3D } from "../layer";
 import { NavAgent3D, MAX_PATH, Requests3D } from "./agent";
 import { openSurface, type Clearance3D, type NavigationAsset3D } from "./map";
 import { defineSuffixes, releaseSuffix, Suffixes } from "./suffix";
+import { frontierBytes, MAX_FRONTIER } from "./search";
 import { createRoutes, RouteWork, type RouteLimits3D } from "./scheduler";
 
 export { NavAgent3D, setDestination3D, stopAgent3D } from "./agent";
@@ -33,7 +34,7 @@ export function navigation3DPlugin(
     if (
       !Number.isSafeInteger(value) ||
       value < (key === "retries" || key === "suffix" ? 0 : 1) ||
-      value > 65535
+      value > (key === "frontier" ? MAX_FRONTIER : 65535)
     )
       throw new Error("[navigation3d] invalid " + key);
   }
@@ -57,7 +58,7 @@ export function navigation3DPlugin(
             limits.retries,
             limits.stallSteps,
           ].join("."),
-        8 * (14 + 11 * limits.frontier),
+        frontierBytes(surface, limits.frontier),
         { resizable: true },
       );
       b.component(withCapacity("navigation3d", "agents", NavAgent3D, capacity)).resource(

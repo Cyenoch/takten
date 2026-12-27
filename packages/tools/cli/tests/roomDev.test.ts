@@ -238,6 +238,7 @@ describe("takten dev --room-peers 2 & MCP room_dev_*", () => {
         source: started.source,
         revision: started.revision,
         generation: started.generation,
+        round: 1,
         peers: { A: { phase: "connecting" }, B: { phase: "connecting" } },
       });
 
@@ -660,6 +661,114 @@ test("two browser games play, transfer input and recover through the owner and r
     expect((await observer.call("room_dev_status", handle)).failed).toBe(true);
   } finally {
     await Promise.all([owner.client.close(), observer.client.close(), foreign.client.close()]);
+  }
+});
+
+test("paired Web views can withdraw consent, play another room and recover without reloading", async () => {
+  const project = await createRoomCliProject("room-rematch");
+  await writeDuel(project);
+  const servers: Bun.Subprocess[] = [];
+  try {
+    const cli = join(import.meta.dir, "../src/main.ts");
+    const url = await serve(cli, servers, "dev", project, "--room-peers", "2", "--no-services");
+    await using view = await openWebView({ width: 1100, height: 640 });
+    await view.navigate(url);
+    const phases = () =>
+      view.evaluate(`["A", "B"].map(label => document.getElementById("phase-"+label).textContent)`);
+    const host = async () =>
+      (await (await fetch(new URL("/api/state", url))).json()) as {
+        players: number;
+        tickets: number;
+        resumes: number;
+        step: number;
+      };
+    const key = (peer: "A" | "B", code: "Enter" | "Escape") =>
+      view.evaluate(`(() => {
+        const win = document.getElementById("frame-${peer}").contentWindow;
+        win.dispatchEvent(new win.KeyboardEvent("keydown", { code: "${code}" }));
+        win.dispatchEvent(new win.KeyboardEvent("keyup", { code: "${code}" }));
+      })()`);
+    await expect.poll(phases, { timeout: 20000 }).toEqual(["playing", "playing"]);
+    await view.evaluate(`(() => {
+      window.games = ["A","B"].map(peer => document.getElementById("frame-"+peer).contentDocument);
+      games[0].defaultView.settleDuel();
+      games[0].defaultView.closeDuel();
+    })()`);
+    await expect.poll(phases).toEqual(["settled", "playing"]);
+    const first = await host();
+    await key("A", "Enter");
+    await expect.poll(phases).toEqual(["waiting", "playing"]);
+    await key("A", "Escape");
+    await expect.poll(phases).toEqual(["settled", "playing"]);
+    await eventually(host, (state) => state.step > first.step);
+    await view.evaluate('document.getElementById("focus-B").click()');
+    await eventually(() => view.evaluate("games[1].defaultView.__taktenInputEnabled()"), Boolean);
+    await view.evaluate("games[1].defaultView.closeDuel()");
+    await expect.poll(phases).toEqual(["settled", "reconnecting"]);
+    await expect
+      .poll(() => view.evaluate("games[1].defaultView.__taktenInputEnabled()"))
+      .toBe(false);
+    await view.evaluate("games[1].defaultView.settleDuel()");
+    await expect.poll(phases).toEqual(["settled", "settled"]);
+    await eventually(() => view.evaluate("games[1].defaultView.__taktenInputEnabled()"), Boolean);
+    await key("A", "Enter");
+    await key("B", "Enter");
+    await expect.poll(phases).toEqual(["settled", "waiting"]);
+    expect(await host()).toMatchObject({ tickets: 2, resumes: 0 });
+    await view.evaluate('document.getElementById("focus-A").click()');
+    await eventually(() => view.evaluate("games[0].defaultView.__taktenInputEnabled()"), Boolean);
+    await view.evaluate('games[0].defaultView.duelPool = "different"');
+    await key("A", "Enter");
+    await expect
+      .poll(() => view.evaluate("games.map(doc => doc.defaultView.duelDecision)"))
+      .toEqual(["mismatch", "mismatch"]);
+    expect(await phases()).toEqual(["settled", "settled"]);
+    expect(await host()).toMatchObject({ tickets: 2, resumes: 0 });
+    await view.evaluate('games[0].defaultView.duelPool = "duel"');
+    await key("A", "Enter");
+    await expect.poll(phases).toEqual(["waiting", "settled"]);
+    await view.evaluate('document.getElementById("focus-B").click()');
+    await eventually(() => view.evaluate("games[1].defaultView.__taktenInputEnabled()"), Boolean);
+    // Block delivery of B's grant while A receives it and starts matchmaking.
+    await view.evaluate(`(() => {
+      const win = games[1].defaultView;
+      const delayed = [];
+      const hold = event => {
+        if (event.data?.type === "takten:room-dev-progress" && event.data.decision?.result === "ready") {
+          delayed.push(event.data);
+          event.stopImmediatePropagation();
+        }
+      };
+      win.addEventListener("message", hold, true);
+      window.deliverGrant = () => {
+        win.removeEventListener("message", hold, true);
+        for (const message of delayed) win.postMessage(message, location.origin);
+      };
+    })()`);
+    await key("B", "Enter");
+    await eventually(host, (state) => state.tickets === 3);
+    await key("B", "Escape");
+    await expect.poll(() => view.evaluate("games[1].defaultView.duelDecision")).toBe("withdrawn");
+    await view.evaluate('games[1].defaultView.duelPool = "different"');
+    await key("B", "Enter");
+    await view.evaluate("deliverGrant()");
+    await expect.poll(() => view.evaluate("games[1].defaultView.duelDecision")).toBe("mismatch");
+    expect(await host()).toMatchObject({ tickets: 3, resumes: 0 });
+    await view.evaluate('games[1].defaultView.duelPool = "duel"');
+    await key("B", "Enter");
+    await expect.poll(phases, { timeout: 15000 }).toEqual(["playing", "playing"]);
+    expect(
+      await view.evaluate(`["A","B"].every((peer, i) =>
+      games[i] === document.getElementById("frame-"+peer).contentDocument &&
+      document.getElementById("detail-"+peer).textContent.includes("rematch"))`),
+    ).toBe(true);
+    expect(await host()).toMatchObject({ players: 2, tickets: 4 });
+    await view.evaluate('document.getElementById("reconnect-A").click()');
+    await expect.poll(phases, { timeout: 5000 }).toEqual(["reconnecting", "playing"]);
+    await expect.poll(phases, { timeout: 15000 }).toEqual(["playing", "playing"]);
+    expect(await host()).toMatchObject({ players: 2, tickets: 5, resumes: 1 });
+  } finally {
+    await stopAll(servers);
   }
 });
 

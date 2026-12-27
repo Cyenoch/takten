@@ -36,6 +36,9 @@ export const CMD_KIND_SET_GLOBALS = 3;
 export const CMD_KIND_SET_VIEWPORT = 4;
 export const CMD_KIND_SET_CUSTOM = 5;
 export const CMD_KIND_SET_RENDER_TARGET = 6;
+export const CMD_KIND_BEGIN_SPATIAL = 7;
+export const CMD_KIND_DRAW_SPATIAL = 8;
+export const CMD_KIND_END_SPATIAL = 9;
 
 export const SHADER_FLAG_ADDITIVE = 2;
 export const SHADER_FLAG_UI_SDF = 4;
@@ -157,7 +160,9 @@ export class NativeBatchBuffer {
   private uboCapSlots = 8;
   uboData: Float32Array;
   uboBytes: Uint8Array;
-  private _uboSlots = 0;
+  uboWords: Uint32Array;
+  spatialIndices = 0;
+  private frameFloats = 0;
 
   private vtxCapVerts: number;
   private vtxBuffer: ArrayBuffer;
@@ -195,6 +200,7 @@ export class NativeBatchBuffer {
   constructor(initialQuads = 512, initialCommands = 64) {
     this.uboData = new Float32Array(this.uboCapSlots * GLOBALS_ALIGN_FLOATS);
     this.uboBytes = new Uint8Array(this.uboData.buffer);
+    this.uboWords = new Uint32Array(this.uboData.buffer);
 
     this.vtxCapVerts = Math.max(64, initialQuads * 4);
     this.vtxBuffer = new ArrayBuffer(this.vtxCapVerts * VERTEX_STRIDE_BYTES);
@@ -231,6 +237,11 @@ export class NativeBatchBuffer {
     return this._cmdCount;
   }
 
+  /** Restore this projection after an offscreen UI pass. */
+  get globalsOffset(): number {
+    return this.activeGlobalsOffset;
+  }
+
   get drawCalls(): number {
     return this._drawCalls;
   }
@@ -244,7 +255,7 @@ export class NativeBatchBuffer {
   }
 
   get activeUboBytes(): number {
-    const slots = Math.max(1, this._uboSlots);
+    const slots = Math.max(1, Math.ceil(this.frameFloats / GLOBALS_ALIGN_FLOATS));
     return slots * GLOBALS_ALIGN_BYTES;
   }
 
@@ -265,7 +276,8 @@ export class NativeBatchBuffer {
   }
 
   reset(): void {
-    this._uboSlots = 0;
+    this.frameFloats = 0;
+    this.spatialIndices = 0;
     this._vtxCount = 0;
     this._sdfVtxCount = 0;
     this._idxCount = 0;
@@ -291,10 +303,11 @@ export class NativeBatchBuffer {
     let nextCap = this.uboCapSlots;
     while (nextCap < slots) nextCap *= 2;
     const next = new Float32Array(nextCap * GLOBALS_ALIGN_FLOATS);
-    next.set(this.uboData.subarray(0, this._uboSlots * GLOBALS_ALIGN_FLOATS));
+    next.set(this.uboData.subarray(0, this.frameFloats));
     this.uboCapSlots = nextCap;
     this.uboData = next;
     this.uboBytes = new Uint8Array(next.buffer);
+    this.uboWords = new Uint32Array(next.buffer);
   }
 
   private ensureVtxCap(needed: number): void {
@@ -345,6 +358,34 @@ export class NativeBatchBuffer {
     this.cmdData = nextCmd;
   }
 
+  /** Dynamic uniforms start at 256-byte offsets. Storage rows and instances can
+   * occupy the gap before the next slot. All sizes and offsets here count floats. */
+  reserveFrameData(floats: number, alignment = GLOBALS_ALIGN_FLOATS): number {
+    const offset = Math.ceil(this.frameFloats / alignment) * alignment;
+    const end = offset + floats;
+    if (end > this.uboData.length) this.ensureUboSlots(Math.ceil(end / GLOBALS_ALIGN_FLOATS));
+    this.frameFloats = end;
+    return offset;
+  }
+
+  spatialCommand(kind: number, a = 0, b = 0, c = 0, d = 0, e = 0): number {
+    this.breakBatch();
+    this.ensureCmdCap(this._cmdCount + 1);
+    const offset = this._cmdCount++ * CMD_STRIDE_WORDS;
+    this.cmdData[offset] = kind;
+    this.cmdData[offset + 1] = a;
+    this.cmdData[offset + 2] = b;
+    this.cmdData[offset + 3] = c;
+    this.cmdData[offset + 4] = d;
+    this.cmdData[offset + 5] = e;
+    return offset;
+  }
+
+  countSpatial(draws: number, indices: number): void {
+    this._drawCalls += draws;
+    this.spatialIndices += indices;
+  }
+
   /** Allocates a 256-byte-aligned `GlobalUniforms` slot and returns its byte offset. */
   pushGlobals(
     width: number,
@@ -355,8 +396,7 @@ export class NativeBatchBuffer {
     worldColorB = 1,
     worldColorA = 1,
   ): number {
-    const slot = this._uboSlots++;
-    this.ensureUboSlots(this._uboSlots);
+    const offset = this.reserveFrameData(GLOBALS_UBO_FLOATS);
     writeGlobalUniforms(
       this.uboData,
       width,
@@ -366,9 +406,9 @@ export class NativeBatchBuffer {
       worldColorG,
       worldColorB,
       worldColorA,
-      slot * GLOBALS_ALIGN_FLOATS,
+      offset,
     );
-    return slot * GLOBALS_ALIGN_BYTES;
+    return offset * 4;
   }
 
   /** Switches active `GlobalUniforms` dynamic UBO byte offset (256-byte aligned). */
@@ -441,10 +481,7 @@ export class NativeBatchBuffer {
     paramCount = 0,
     clampEdge = false,
   ): number {
-    const slot = this._uboSlots;
-    this._uboSlots += CUSTOM_UBO_SLOTS;
-    this.ensureUboSlots(this._uboSlots);
-    const base = slot * GLOBALS_ALIGN_FLOATS;
+    const base = this.reserveFrameData(CUSTOM_UBO_SLOTS * GLOBALS_ALIGN_FLOATS);
     const out = this.uboData;
 
     out[base + 0] = texU0;
@@ -499,7 +536,7 @@ export class NativeBatchBuffer {
     if (count < CUSTOM_UBO_MAX_FLOATS) {
       out.fill(0, base + 36 + count, base + 36 + CUSTOM_UBO_MAX_FLOATS);
     }
-    return slot * GLOBALS_ALIGN_BYTES;
+    return base * 4;
   }
 
   /** Binds the custom material uniform slot and secondary `uMap` texture for subsequent custom draws. */
@@ -867,7 +904,7 @@ export class NativeBatchBuffer {
     this.recordDraw(shaderId, texId, firstIdx, iCount, false);
   }
 
-  /** Appends one analytical SDF UI quad (rounded box, border, gradient, or soft drop shadow). */
+  /** Appends one analytical SDF UI quad (rounded box, border, gradient, soft drop shadow or arc). */
   pushSdfQuad(
     x0: number,
     y0: number,
@@ -910,7 +947,7 @@ export class NativeBatchBuffer {
     gradCos: number,
     gradSin: number,
     shadowBlur: number,
-    gradEnabled: number,
+    mode: number,
   ): void {
     const baseSdf = this._sdfVtxCount;
     const firstIdx = this._idxCount;
@@ -918,17 +955,24 @@ export class NativeBatchBuffer {
     this.ensureIdxCap(firstIdx + 6);
 
     const f = this.sdfF32;
-    const xs = [x0, x1, x2, x3];
-    const ys = [y0, y1, y2, y3];
-    const lxs = [lx0, lx1, lx2, lx3];
-    const lys = [ly0, ly1, ly2, ly3];
-
     let o = baseSdf * SDF_VERTEX_STRIDE_FLOATS;
+    f[o] = x0;
+    f[o + 1] = y0;
+    f[o + 2] = lx0;
+    f[o + 3] = ly0;
+    f[o + SDF_VERTEX_STRIDE_FLOATS] = x1;
+    f[o + SDF_VERTEX_STRIDE_FLOATS + 1] = y1;
+    f[o + SDF_VERTEX_STRIDE_FLOATS + 2] = lx1;
+    f[o + SDF_VERTEX_STRIDE_FLOATS + 3] = ly1;
+    f[o + 2 * SDF_VERTEX_STRIDE_FLOATS] = x2;
+    f[o + 2 * SDF_VERTEX_STRIDE_FLOATS + 1] = y2;
+    f[o + 2 * SDF_VERTEX_STRIDE_FLOATS + 2] = lx2;
+    f[o + 2 * SDF_VERTEX_STRIDE_FLOATS + 3] = ly2;
+    f[o + 3 * SDF_VERTEX_STRIDE_FLOATS] = x3;
+    f[o + 3 * SDF_VERTEX_STRIDE_FLOATS + 1] = y3;
+    f[o + 3 * SDF_VERTEX_STRIDE_FLOATS + 2] = lx3;
+    f[o + 3 * SDF_VERTEX_STRIDE_FLOATS + 3] = ly3;
     for (let k = 0; k < 4; k++) {
-      f[o + 0] = xs[k]!;
-      f[o + 1] = ys[k]!;
-      f[o + 2] = lxs[k]!;
-      f[o + 3] = lys[k]!;
       f[o + 4] = halfW;
       f[o + 5] = halfH;
       f[o + 6] = rTL;
@@ -954,7 +998,7 @@ export class NativeBatchBuffer {
       f[o + 26] = gradCos;
       f[o + 27] = gradSin;
       f[o + 28] = shadowBlur;
-      f[o + 29] = gradEnabled;
+      f[o + 29] = mode;
       o += SDF_VERTEX_STRIDE_FLOATS;
     }
 

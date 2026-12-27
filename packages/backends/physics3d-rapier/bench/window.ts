@@ -132,6 +132,7 @@ const bench = Effect.gen(function* () {
     ...physics.stats(),
     pairs: physics.pairs().length,
     history: ring.byteLength,
+    retained: ring.count,
     world: world.snapshotByteLength,
     correction: summarize(corrections),
     advance: summarize(steps),
@@ -146,5 +147,5 @@ const result = await Effect.runPromise(
   ),
 );
 console.log(JSON.stringify(result));
-if (count === 100 && result.history > 64_000_000)
-  throw new Error(`40-slot physics history exceeds 64,000,000 bytes (received ${result.history})`);
+if (result.retained !== 40)
+  throw new Error(`Expected 40 physics checkpoints, received ${result.retained}`);

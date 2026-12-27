@@ -45,7 +45,11 @@ export interface ConfiguredGame {
   readonly graphics3D?: true;
   /** Read from the same target-specific module that provided configure. */
   readonly entry?: NonNullable<Seen["entry"]>;
-  readonly pixiRender: readonly (CodePlace & { readonly backend: string })[];
+  readonly pixiRender: readonly (CodePlace & {
+    readonly backend: string;
+    readonly aa?: string;
+    readonly ssr?: boolean;
+  })[];
   readonly defineShader: readonly (CodePlace & {
     readonly name: string;
     readonly hasWgsl: boolean;
@@ -87,7 +91,11 @@ const SEEN = `
 const seen = ${JSON.stringify(NOTHING_SEEN)};
 const services = (config, api) => (api === undefined ? {} : undefined);
 const note = {
-  pixiRender: (options) => ({ backend: String(options?.backend ?? "webgl2") }),
+  pixiRender: (options) => ({
+    backend: String(options?.backend ?? "webgl2"),
+    ...(options?.ssr && { ssr: true }),
+    ...(options?.aa && { aa: typeof options.aa === "function" ? "auto" : String(options.aa) }),
+  }),
   defineShader: (def) => ({ name: String(def.name), hasWgsl: def.wgsl !== undefined }),
   wechatServices: services,
   douyinServices: services,
@@ -244,7 +252,14 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
           ),
         }),
       ),
-      pixiRender: Schema.Array(Schema.Struct({ ...call, backend: Schema.String })),
+      pixiRender: Schema.Array(
+        Schema.Struct({
+          ...call,
+          backend: Schema.String,
+          aa: Schema.optionalKey(Schema.String),
+          ssr: Schema.optionalKey(Schema.Boolean),
+        }),
+      ),
       defineShader: Schema.Array(
         Schema.Struct({ ...call, name: Schema.String, hasWgsl: Schema.Boolean }),
       ),

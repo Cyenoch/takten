@@ -7,6 +7,7 @@ Builds, serves, runs, tests, and audits Takten projects.
 | Entrypoint                                                                                                                                                                                                 | Purpose                                                                                                                                                                                                                                                                          |
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `@takten/build`                                                                                                                                                                                            | Tool host build/asset/audit plugins (`buildTools`), bundling, dev server, and headless runners.                                                                                                                                                                                  |
+| `@takten/build/bakes`                                                                                                                                                                                      | Project script cache, navigation bakes and input fingerprints for Bun. See [Project bakes](#project-bakes).                                                                                                                                                                      |
 | `@takten/build/play`                                                                                                                                                                                       | Browser/WebView playtest and screenshot scenario API (`PlayedGame`, `defineScreenshotScenario`, `openPlayHost`, `takeScreenshot`, `captureScreenshot`, `loadScreenshotScenario`, `resolveScreenshotOutPath`). Mapped into consuming project tsconfigs (`.takten/tsconfig.json`). |
 | `@takten/build/testing`                                                                                                                                                                                    | In-process headless test runner (`createTestGame`, `GameRun`) for `bun test`. Mapped into consuming project tsconfigs.                                                                                                                                                           |
 | `@takten/build/tsx-preload`                                                                                                                                                                                | Bun runtime/test preload registering Takten's compile-time TSX auto-reactive transform for `bun test`. Mapped into consuming project tsconfigs.                                                                                                                                  |
@@ -20,6 +21,10 @@ Set `"targets": { "web": { "fit": "contain" } }` in `takten.json` to center the 
 
 On a touch screen, a contained landscape or portrait game pauses and asks the player to rotate when the viewport faces the other way. Returning to the matching orientation resumes the same session once the tab is visible. For WeChat and Douyin set the project’s `orientation` to match the frame.
 
+Set `"minimumViewport": { "width": 960, "height": 540 }` under `targets.web` to wait for that much usable game space in CSS pixels before loading the game. Black bars and unsafe insets are excluded. The page asks players to enlarge the window, rotate the device or open the game on a computer. The copy action keeps the page origin and path and omits the query and fragment.
+
+The size check runs once on Web development, release and Cloudflare pages. With this option, a fine or hovering pointer lets a touch laptop play in either orientation. Development captures and paired room tests use the sizes chosen by the tools.
+
 ## Project snapshots
 
 `captureBuildInputs(root, select)` in `@takten/build` returns a private project host and a receipt in the caller's Effect `Scope`. Supply the authenticated session snapshot as an effect, or omit `select` to capture saved files. Capture verifies the input paths and bytes around selection, applies accepted text and deletions, and keeps generated files and lazy asset reads in that scope. The receipt carries `source`, `revision`, `codeHash`, `contentHash` and `assetHash`.
@@ -29,6 +34,26 @@ On a touch screen, a contained landscape or portrait game pauses and asks the pl
 Disk sessions resolve authoring modules with isolated imports. Importers can refresh pictures, clips and caches in a temporary copy while CLI and MCP inspect the saved files. Collision previews report the complete candidate and any output limits it exceeds. Acceptance and publication enforce those limits. Run `takten types` to refresh imported assets and generated modules in the project.
 
 Before publishing development modules, the build compares the compiled scene and prefab paths and their input bytes with the current project. A new path invalidates a pending generation even if its bytes match an existing file. Platform override directories supply replacements for logical assets and stay outside the development document list.
+
+## Project bakes
+
+Bun scripts and tests can import `cachedBake` and `bakeFingerprint` from `@takten/build/bakes`. Give each producer and output layout a distinct name. List every source and generator file, including dependencies, and pass any in-memory parameters or binary views in a stable order. For directory inputs, enumerate the current files on every run. The fingerprint covers each view's type and byte range.
+
+```ts
+const { outputs, hit } = await cachedBake(
+  root,
+  { name: "terrain", files: ["scripts/terrain.ts"], inputs: [JSON.stringify(options), heights] },
+  () => renderTerrain(options, heights),
+);
+```
+
+The producer returns a record of `Uint8Array` outputs, optionally as a promise. Publish those bytes to the project's asset paths on either a hit or a miss. Clearing `.takten/cache/bakes` forces fresh computation.
+
+For engine dependencies, add the paths returned by `engineSourceInputs([Bun.resolveSync("@takten/math", import.meta.dir)])` from `@takten/build/bakes` to `files`. It follows runtime imports through relative modules and Takten packages. Include third-party versions, binary assets and other inputs separately.
+
+Use `await cachedDocumentMaps3D(root, recipes, documents, registry)` for navigation in project scripts. The optional fifth argument receives `(mapName, hit)` for each map. The build shares these records across generated types, tests, client and server targets. A map key covers the selected collision shapes and geometry, world transforms, navigation rules, compiler sources and dependency versions. Browser tools use the synchronous `@takten/build/navigation3d` entry.
+
+When a script stages a temporary project for screenshots, use `yield* openPlayHost(stagingDir, { bakeRoot: root })` from `@takten/build/play` to share the original project's navigation cache. Pass the exact directory containing the original `takten.json`. Play reads the staged project and writes generated modules in its private snapshot. By default, the project containing `stagingDir` owns the cache.
 
 ## Visual effect delivery
 
@@ -56,7 +81,9 @@ The game receives the original PNG pages and frame regions. The build keeps the 
 
 ## Spatial builds and model files
 
-Register `graphics3D()` before the renderer on each client that draws 3D. The build reads the selected Render provider's capabilities during configuration. A WebGL2 game includes Three's WebGL renderer. Choosing `backend: "webgpu"` on the web additionally includes the WebGPU modules. Use a 2D configuration on native targets.
+Register `graphics3D()` before the renderer on each client that draws 3D. The build reads the selected Render provider's capabilities during configuration. A WebGL2 game includes Three's WebGL renderer. Choosing `backend: "webgpu"` on the web additionally includes the WebGPU modules.
+
+For desktop games use the native renderer and audio provider in the native entry. The CLI includes both providers. The platform host and SDL3 are shared libraries. Install the SDL3 development package, check out the engine revision matching the CLI release and run `cargo build --release --locked --manifest-path packages/native-host/Cargo.toml` from that checkout. For an installed CLI, set `TAKTEN_NATIVE_HOST_LIB` to the absolute path of the built library in `packages/native-host/target/release` and `TAKTEN_NATIVE_SDL3_LIB` to the SDL3 runtime library. Run `takten build <game> --target native` on the target platform. The build copies the libraries alongside the executable and records their hashes in `native.json`.
 
 Spatial web builds use Pixi's static shader and buffer bindings so the same entry runs in a desktop WebView with a strict Content Security Policy. Mini games use these bindings for all configurations.
 

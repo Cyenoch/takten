@@ -226,6 +226,13 @@ test("rotating local and world launches, cone angles and once-only inheritance",
   const plan = compileParticleProgram({
     emitters: [
       { ...base, id: "local", space: "local" },
+      {
+        ...base,
+        id: "streak",
+        space: "local",
+        transform: "scaled",
+        spawn: [{ id: "speed", write: "velocity", value: { x: 0, y: 2, z: 0 } }],
+      },
       { ...base, id: "world" },
       {
         id: "cone",
@@ -249,10 +256,19 @@ test("rotating local and world launches, cone angles and once-only inheritance",
         kind: "transform",
         sample: (t) => ({ revision: "a", value: t ? { ...pose, x: t, qw: 0, qz: 1 } : pose }),
       },
+      scaled: {
+        kind: "transform",
+        sample: () => ({
+          revision: "s",
+          value: { ...pose, x: 12, y: -8, qw: 0, qz: 1, scaleY: 3 },
+        }),
+      },
     },
   });
   sample(2);
   expect(play.view("local").worldPosition(0)).toEqual({ x: 1, y: 0, z: 0 });
+  expect(play.view("streak").worldVelocity(0)).toEqual({ x: 0, y: -6, z: 0 });
+  expect(play.view("streak").value("velocity", 0)).toEqual({ x: 0, y: 2, z: 0 });
   expect(play.view("world").worldPosition(0)).toEqual({ x: 1, y: 0, z: 0 });
   sample(3);
   expect(play.view("local").worldPosition(0).x).toBe(2);

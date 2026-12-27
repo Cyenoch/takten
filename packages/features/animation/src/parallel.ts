@@ -41,6 +41,8 @@ export interface Binding {
 interface Controller {
   machine: Machine;
   layers: Binding[];
+  /** All original slots when the restored binding must be replaced. */
+  retired?: EntityId[];
   /** Read-only projection between an asset change and the next World binding pass. */
   preview?: Binding[];
 }
@@ -72,6 +74,7 @@ export function checkLayerBudget(app: App, world: World, needed: number, actor: 
 /** Only the index and immutable dependency plans live here. Every clock and write belongs to this World. */
 export class ParallelMachines implements AnimationLayerApi {
   private readonly actors = new Map<EntityId, Controller>();
+  private readonly unowned: EntityId[] = [];
   private readonly owners;
   private readonly slots;
   private readonly weights: number[] = [];
@@ -97,8 +100,12 @@ export class ParallelMachines implements AnimationLayerApi {
     const controller = this.actors.get(actor);
     if (!controller) return;
     this.actors.delete(actor);
-    for (const { slot } of controller.layers)
-      if (this.world.isAlive(slot)) this.world.destroyImmediate(slot);
+    if (controller.retired) {
+      // A snapshot from an earlier binding can contain just the trailing slots.
+      controller.retired.forEach((slot) => this.world.destroyImmediate(slot));
+    } else {
+      for (const { slot } of controller.layers) this.world.destroyImmediate(slot);
+    }
     this.animator.models.clear(actor);
   }
   private plan(machine: Machine) {
@@ -120,7 +127,8 @@ export class ParallelMachines implements AnimationLayerApi {
       if (stale) {
         // The next bind needs the old IDs and machine identities to migrate or release all slots.
         for (const controller of this.actors.values()) {
-          const first = controller.layers[0]!;
+          const first = controller.layers[0];
+          if (!first) continue;
           const base = world.getField(first.slot, AnimationLayerState3D, "base");
           const plans = this.plan(library.machineOf(base));
           controller.preview = controller.layers.flatMap((binding, i) => {
@@ -136,15 +144,37 @@ export class ParallelMachines implements AnimationLayerApi {
       return;
     }
     this.actors.clear();
-    this.slots.each((slot, data) => {
-      const { base, actor, layer, generation } = data;
-      const machine = library.machineOf(base);
-      const plan = this.plan(machine)[layer];
-      if (!plan) return;
+    this.unowned.length = 0;
+    // Packed rows can arrive out of order. Keep every restored ID until its plan is resolved.
+    this.slots.each((slot, { base, actor, layer }) => {
+      if (!world.has(actor, AnimationStateMachine)) {
+        this.unowned.push(slot);
+        return;
+      }
       let controller = this.actors.get(actor);
-      if (!controller) this.actors.set(actor, (controller = { machine, layers: [] }));
-      controller.layers[layer] = { slot, plan, actor, order: layer + 1, generation };
+      if (!controller) {
+        controller = { machine: library.machineOf(base), layers: [], retired: [] };
+        this.actors.set(actor, controller);
+      }
+      controller.retired![layer] = slot;
     });
+    for (const [actor, controller] of this.actors) {
+      const slots = controller.retired!;
+      const plans = this.plan(controller.machine);
+      for (let layer = 0; layer < slots.length; layer++) {
+        const slot = slots[layer];
+        const plan = plans[layer];
+        if (
+          !slot ||
+          !plan ||
+          world.getField(slot, AnimationStateMachine, "machine") !== plan.handle
+        )
+          break;
+        const generation = world.getField(slot, AnimationLayerState3D, "generation");
+        controller.layers.push({ slot, plan, actor, order: layer + 1, generation });
+      }
+      if (controller.layers.length === slots.length) delete controller.retired;
+    }
     this.restored = world.restoreCount;
   }
   /** Plan the whole World before allocating a single slot or advancing a clock. */
@@ -178,17 +208,24 @@ export class ParallelMachines implements AnimationLayerApi {
       checkLayerBudget(this.app, world, needed, actor);
       if (
         current?.machine === machine &&
+        !current.retired &&
         current.layers.length === plans.length &&
         current.layers.every((b, i) => b.plan === plans[i])
       )
         continue;
       pending.push({ actor, base: m.machine, machine, plans });
     }
+    // Reads can refresh the index too. Only reclaim slots after the whole bind has passed validation.
+    if (this.unowned.length) {
+      for (const slot of this.unowned) world.destroyImmediate(slot);
+      this.unowned.length = 0;
+    }
     for (const { actor, machine, plans } of pending) {
       const current = this.actors.get(actor);
       if (
         current &&
-        (current.machine.name !== machine.name ||
+        (current.retired ||
+          current.machine.name !== machine.name ||
           current.layers.length !== plans.length ||
           !plans.length ||
           current.layers.some(

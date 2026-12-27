@@ -1,8 +1,9 @@
 ## 1. Multipart Rigid Instancing & Tight Skinned/Morph Frustum Bounds
 
-- [ ] 1.1 Precompute per-joint bind-space bounding spheres and per-morph-target max displacement radii during model load in `packages/backends/render-pixi/src/three/modelLoader.ts` and update per-frame `boundingSphere` in `scene.ts` so `SkinnedMesh` and morph meshes stay `frustumCulled = true` without edge popping.
-- [ ] 1.2 Remove the single-part-only instancing restriction in `packages/backends/render-pixi/src/three/scene.ts` and `instances.ts` so rigid multipart `Model3D` submeshes submit per-primitive world transforms to `Instances` while preserving `SurfaceOverride3D`, shadows, and GPU picking entity IDs.
-- [ ] 1.3 Add unit/render tests confirming off-screen skinned actors are culled, extended-limb actors near frustum edges remain visible, and 100 3-part rigid models emit 3 instanced draws.
+- [x] 1.1 Precompute per-joint bind-space bounding spheres and per-morph-target max displacement radii during model load in `packages/backends/render-pixi/src/three/modelLoader.ts` and update per-frame `boundingSphere` in `scene.ts` so `SkinnedMesh` and morph meshes stay `frustumCulled = true` without edge popping.
+- [x] 1.2 Remove the single-part-only instancing restriction in `packages/backends/render-pixi/src/three/scene.ts` and `instances.ts` so rigid multipart `Model3D` submeshes submit per-primitive world transforms to `Instances` while preserving `SurfaceOverride3D`, shadows, and GPU picking entity IDs.
+- [x] 1.3 Add unit/render tests confirming off-screen skinned actors are culled, extended-limb actors near frustum edges remain visible, and 100 3-part rigid models emit 3 instanced draws.
+- [x] 1.4 Group inactive cutaway marks on non-casting ranged placements per view and verify alternating views, held picks, shadow coverage and interior visibility.
 
 ## 2. Heterogeneous Multi-Geometry `BatchedMesh`
 

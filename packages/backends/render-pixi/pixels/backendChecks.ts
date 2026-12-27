@@ -211,8 +211,13 @@ async function compare(kind: string, fill: Fill) {
   }
 }
 
-async function mixed(backend: GpuBackend) {
-  const s = await makeApp(WIDTH, HEIGHT, { graphics3D: true, dpr: DPR, backend });
+async function mixed(backend: GpuBackend, edges: boolean) {
+  const s = await makeApp(WIDTH, HEIGHT, {
+    graphics3D: true,
+    dpr: DPR,
+    backend,
+    ...(edges && { aa: "auto" as const }),
+  });
   const { world, render } = s;
   try {
     world.remove(s.camera, Camera2D);
@@ -221,7 +226,11 @@ async function mixed(backend: GpuBackend) {
     world.add(camera, Camera3D, { projection: "orthographic", height: 3, clearColor: 0x183858 });
     const actors = [-1, 0, 1].map((x) => {
       const actor = world.spawn();
-      addTransform3D(world, actor, { x, scaleX: 0.8 });
+      addTransform3D(world, actor, {
+        x,
+        scaleX: 0.8,
+        ...(edges && { qz: Math.sin(TILT / 2), qw: Math.cos(TILT / 2) }),
+      });
       world.add(actor, Primitive3D, { kind: "box" });
       world.add(actor, Surface3D, { kind: "basic", color: 0x4080c0 });
       return actor;
@@ -263,7 +272,7 @@ async function mixed(backend: GpuBackend) {
         { ids, expected },
       );
       const png = await Effect.runPromise(render.screenshot());
-      shots[`compare-mixed-${tier}-${backend}`] = png;
+      shots[`compare-${edges ? "spatial-aa" : "mixed"}-${tier}-${backend}`] = png;
       pictures.push(await decoded(png));
     }
     return pictures;
@@ -277,15 +286,18 @@ export const BACKEND_SUITES: Record<string, () => Promise<unknown>> = Object.fro
   Object.entries(KINDS).map(([kind, fill]) => [`compare-${kind}`, () => compare(kind, fill)]),
 );
 
-BACKEND_SUITES["compare-mixed"] = async () => {
-  const gl = await mixed("webgl2");
-  const gpu = await mixed("webgpu");
-  TIERS.forEach((tier, i) => {
-    const found = difference(gl[i]!, gpu[i]!);
-    check(
-      `${tier}: spatial instances, transparent overlap and HUD`,
-      found.largest <= TOLERANCE,
-      found,
-    );
-  });
-};
+for (const edges of [false, true]) {
+  const label = edges ? "spatial-aa" : "mixed";
+  BACKEND_SUITES["compare-" + label] = async () => {
+    const gl = await mixed("webgl2", edges);
+    const gpu = await mixed("webgpu", edges);
+    TIERS.forEach((tier, i) => {
+      const found = difference(gl[i]!, gpu[i]!);
+      check(
+        `${tier}: ${label} spatial instances, transparent overlap and HUD`,
+        found.largest <= TOLERANCE,
+        found,
+      );
+    });
+  };
+}

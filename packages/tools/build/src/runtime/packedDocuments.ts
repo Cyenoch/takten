@@ -1,4 +1,4 @@
-import { base64ToBytes } from "@takten/replay";
+import { base64ToBytes } from "@takten/replay/encoding";
 import { strFromU8, unzlibSync } from "fflate";
 import type { GameAppOptions } from "./createGameApp";
 

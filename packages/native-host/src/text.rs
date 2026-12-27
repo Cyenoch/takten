@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style as FontStyle, SwashCache,
-    SwashContent, Weight, Wrap,
+    SwashContent, Weight, Wrap, fontdb,
 };
 
 use crate::gpu::{GLYPH_ATLAS_SIZE, GLYPH_ATLAS_TEX_ID, GpuState};
@@ -110,11 +110,23 @@ impl ShelfPacker {
     }
 }
 
+struct FontAlias {
+    family: String,
+    faces: Vec<fontdb::ID>,
+    fixed_weight: Option<Weight>,
+}
+
+fn family_names(requested: &str) -> impl Iterator<Item = &str> {
+    requested
+        .split(',')
+        .map(|part| part.trim().trim_matches('"').trim_matches('\''))
+        .filter(|name| !name.is_empty())
+}
+
 pub struct TextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
-    /// Maps requested font aliases (e.g. `"engine-font-1"`) to loaded fontdb family names.
-    family_aliases: HashMap<String, String>,
+    family_aliases: HashMap<String, FontAlias>,
     packer: ShelfPacker,
     cache: HashMap<GlyphCacheKey, AtlasGlyph>,
     atlas_generation: u32,
@@ -148,41 +160,99 @@ impl TextEngine {
             raw_bytes.to_vec()
         };
 
-        let before_ids: Vec<_> = self.font_system.db().faces().map(|f| f.id).collect();
-        self.font_system.db_mut().load_font_data(ttf_bytes);
-        let added_family = self
-            .font_system
-            .db()
+        // Parse before touching the live database so a bad reload preserves the current face.
+        let mut incoming = fontdb::Database::new();
+        incoming.load_font_data(ttf_bytes);
+        let face = incoming
             .faces()
-            .find(|f| !before_ids.contains(&f.id))
-            .and_then(|f| f.families.first().map(|(name, _)| name.clone()))
+            .next()
             .ok_or_else(|| format!("font '{alias}' contained no readable font faces"))?;
+        let (family, language) = face
+            .families
+            .iter()
+            .find(|(name, _)| !name.trim().is_empty())
+            .ok_or_else(|| format!("font '{alias}' has no family name"))?;
 
-        if !alias.is_empty() {
-            self.family_aliases
-                .insert(alias.to_string(), added_family.clone());
+        let previous = self.family_aliases.remove(alias);
+        let cached = self.cache.len();
+        self.cache.retain(|key, _| {
+            !family_names(&key.family).any(|name| {
+                name == alias
+                    || family.eq_ignore_ascii_case(name)
+                    || previous
+                        .as_ref()
+                        .is_some_and(|old| old.family.eq_ignore_ascii_case(name))
+            })
+        });
+        if self.cache.len() != cached {
+            self.atlas_generation = self.atlas_generation.wrapping_add(1);
         }
-        Ok(added_family)
+        if let Some(old) = previous {
+            // Drop cosmic-text's cached fonts along with the replaced database entries.
+            let mut db = std::mem::take(self.font_system.db_mut());
+            for id in old.faces {
+                db.remove_face(id);
+            }
+            self.font_system =
+                FontSystem::new_with_locale_and_db(self.font_system.locale().into(), db);
+        }
+
+        let db = self.font_system.db_mut();
+        let mut faces = Vec::with_capacity(incoming.len());
+        for mut info in incoming.faces().cloned() {
+            // Select the file by its alias even if another face has the same name and weight.
+            if !alias.is_empty() {
+                info.families.push((alias.to_owned(), *language));
+            }
+            faces.push(db.push_face_info(info));
+        }
+        if !alias.is_empty() {
+            // A file alias selects that face, even when the UI requests "normal" for an
+            // extra-bold file. cosmic-text otherwise falls back to a matching system weight.
+            let fixed_weight = match faces.as_slice() {
+                [id] => self
+                    .font_system
+                    .get_font(*id, face.weight)
+                    .filter(|font| {
+                        font.as_swash()
+                            .variations()
+                            .find_by_tag(u32::from_be_bytes(*b"wght"))
+                            .is_none()
+                    })
+                    .map(|_| face.weight),
+                _ => None,
+            };
+            self.family_aliases.insert(
+                alias.to_string(),
+                FontAlias {
+                    family: family.clone(),
+                    faces,
+                    fixed_weight,
+                },
+            );
+        }
+        Ok(family.clone())
     }
 
-    fn resolve_family<'a>(&'a self, requested: &'a str) -> Family<'a> {
-        // Strip CSS quotes/fallbacks (e.g. `"engine-font-1", system-ui, sans-serif`)
-        for part in requested.split(',') {
-            let trimmed = part.trim().trim_matches('"').trim_matches('\'');
-            if trimmed.is_empty() {
-                continue;
-            }
+    fn build_attrs<'a>(&'a self, requested: &'a str, weight: u16, italic: bool) -> Attrs<'a> {
+        let mut attrs = Attrs::new().weight(Weight(weight.clamp(100, 900)));
+        if italic {
+            attrs = attrs.style(FontStyle::Italic);
+        }
+        for trimmed in family_names(requested) {
             if let Some(mapped) = self.family_aliases.get(trimmed) {
-                return Family::Name(mapped.as_str());
-            }
-            match trimmed.to_ascii_lowercase().as_str() {
-                "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" => {
-                    return Family::SansSerif;
+                if let Some(weight) = mapped.fixed_weight {
+                    attrs = attrs.weight(weight);
                 }
-                "serif" | "ui-serif" => return Family::Serif,
-                "monospace" | "ui-monospace" => return Family::Monospace,
-                "cursive" => return Family::Cursive,
-                "fantasy" => return Family::Fantasy,
+                return attrs.family(Family::Name(trimmed));
+            }
+            let family = match trimmed.to_ascii_lowercase().as_str() {
+                "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont"
+                | "ui-sans-serif" => Family::SansSerif,
+                "serif" | "ui-serif" => Family::Serif,
+                "monospace" | "ui-monospace" => Family::Monospace,
+                "cursive" => Family::Cursive,
+                "fantasy" => Family::Fantasy,
                 _ => {
                     // Use exact family name if installed in fontdb.
                     let exists = self.font_system.db().faces().any(|f| {
@@ -190,21 +260,13 @@ impl TextEngine {
                             .iter()
                             .any(|(name, _)| name.eq_ignore_ascii_case(trimmed))
                     });
-                    if exists {
-                        return Family::Name(trimmed);
+                    if !exists {
+                        continue;
                     }
+                    Family::Name(trimmed)
                 }
-            }
-        }
-        Family::SansSerif
-    }
-
-    fn build_attrs<'a>(&'a self, family: &'a str, weight: u16, italic: bool) -> Attrs<'a> {
-        let mut attrs = Attrs::new()
-            .family(self.resolve_family(family))
-            .weight(Weight(weight.clamp(100, 900)));
-        if italic {
-            attrs = attrs.style(FontStyle::Italic);
+            };
+            return attrs.family(family);
         }
         attrs
     }
@@ -233,10 +295,7 @@ impl TextEngine {
         if let Some(run) = buffer.layout_runs().next() {
             advance = run.line_w;
             if let Some(first) = run.glyphs.first() {
-                if let Some(font) = self
-                    .font_system
-                    .get_font(first.font_id, Weight(weight.clamp(100, 900)))
-                {
+                if let Some(font) = self.font_system.get_font(first.font_id, first.font_weight) {
                     let face = font.as_swash();
                     let m = face.metrics(&[]);
                     if m.units_per_em > 0 {
@@ -486,16 +545,79 @@ fn dilate_alpha_circle(src: &[u8], w: u32, h: u32, radius: f32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cosmic_text::skrifa::{FontRef, Tag, raw::TableProvider};
+
+    const FONT: &[u8] = include_bytes!("../../tools/media/tests/fixtures/zcool-kuaile-subset.ttf");
+
+    fn table_offset(font: &FontRef<'_>, tag: &[u8; 4]) -> usize {
+        font.table_directory()
+            .table_records()
+            .iter()
+            .find(|record| record.tag() == Tag::new(tag))
+            .unwrap()
+            .offset() as usize
+    }
 
     #[test]
     fn measures_latin_and_cjk_with_positive_advances() {
         let mut engine = TextEngine::new();
         let [adv_en, asc_en, desc_en] = engine.measure("sans-serif", 400, false, 24.0, "Hello");
-        assert!(adv_en > 20.0, "expected positive Latin advance, got {adv_en}");
+        assert!(
+            adv_en > 20.0,
+            "expected positive Latin advance, got {adv_en}"
+        );
         assert!(asc_en > 0.0 && desc_en >= 0.0);
 
         let [adv_zh, _, _] = engine.measure("sans-serif", 400, false, 24.0, "蛋爆");
         assert!(adv_zh > 24.0, "expected positive CJK advance, got {adv_zh}");
+    }
+
+    #[test]
+    fn a_static_font_alias_uses_the_loaded_face_at_normal_css_weight() {
+        let mut engine = TextEngine::new();
+        let font = FontRef::new(FONT).unwrap();
+        let mut bold = FONT.to_vec();
+        let weight = font.os2().unwrap().shape().us_weight_class_byte_range();
+        bold[table_offset(&font, b"OS/2")..][weight].copy_from_slice(&800u16.to_be_bytes());
+        engine.load_font("engine-font-1", &bold).unwrap();
+        let family = r#""engine-font-1", system-ui"#;
+        let [advance, _, _] = engine.measure(family, 400, false, 100.0, "Title");
+        let [extra_bold, _, _] = engine.measure(family, 800, false, 100.0, "Title");
+        assert!(advance > 0.0);
+        assert!(
+            (advance - extra_bold).abs() < 0.01,
+            "{advance} != {extra_bold}"
+        );
+    }
+
+    #[test]
+    fn replacing_an_alias_selects_the_new_face_even_with_identical_family_and_weight() {
+        let mut engine = TextEngine::new();
+        let width =
+            |engine: &mut TextEngine, family| engine.measure(family, 400, false, 100.0, "Label")[0];
+        engine.load_font("title", FONT).unwrap();
+        engine.load_font("label", FONT).unwrap();
+        let original = width(&mut engine, "title");
+
+        let font = FontRef::new(FONT).unwrap();
+        // Halve the advances without changing the family or weight.
+        let mut replacement = FONT.to_vec();
+        let head = font.head().unwrap();
+        replacement[table_offset(&font, b"head")..][head.shape().units_per_em_byte_range()]
+            .copy_from_slice(&(2 * head.units_per_em()).to_be_bytes());
+        engine.load_font("title", &replacement).unwrap();
+        assert!((width(&mut engine, "'title', sans-serif") * 2.0 - original).abs() < 0.01);
+        assert_eq!(width(&mut engine, "label"), original);
+        // A readable face can still contain only zero-length names.
+        let mut unnamed = FONT.to_vec();
+        let names = font.name().unwrap();
+        let records =
+            &mut unnamed[table_offset(&font, b"name")..][names.shape().name_record_byte_range()];
+        for record in records.as_chunks_mut::<12>().0 {
+            record[8..10].fill(0);
+        }
+        assert!(engine.load_font("title", &unnamed).is_err());
+        assert!((width(&mut engine, "title") * 2.0 - original).abs() < 0.01);
     }
 
     #[test]

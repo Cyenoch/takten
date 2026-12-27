@@ -125,30 +125,54 @@ export const configure = (options) =>
         Effect.scoped(
           Effect.gen(function* () {
             const session = yield* post("session");
+            let incarnation;
             const connect = (path) =>
               Effect.gen(function* () {
                 const ticket = yield* post(path, session.token);
+                incarnation = ticket.roomIncarnation;
                 const socket = yield* platform.connectSocket(ticket.wsUrl, {
                   protocols: ["ticket." + ticket.ticket, "takten.v1"],
                 });
                 return createPlatformSocketNetTransport(socket);
               });
-            const client = yield* joinGame(app, {
-              clock: platform.clock,
-              transport: yield* connect("matches"),
-            });
             globalThis.samplePads = () => platform.input.getGamepads().length;
-            globalThis.duel = () => ({
-              state: state(app),
-              phase: client.status,
-              seat: client.seat,
-              step: client.finalStep,
+            const play = Effect.gen(function* () {
+              const client = yield* joinGame(app, {
+                clock: platform.clock,
+                transport: yield* connect("matches"),
+              });
+              globalThis.duel = () => ({
+                state: state(app),
+                phase: client.status,
+                seat: client.seat,
+                step: client.finalStep,
+              });
+              globalThis.settleDuel = () => platform.roomPlaytest.settled(incarnation);
+              globalThis.closeDuel = () => client.close();
+              yield* autoReconnect(client, {
+                connect: connect("rooms/duel/resume"),
+                schedule: Schedule.max([Schedule.spaced("350 millis"),Schedule.recurs(5)]),
+              });
             });
-            yield* autoReconnect(client, {
-              connect: connect("rooms/duel/resume"),
-              schedule: Schedule.max([Schedule.spaced("350 millis"),Schedule.recurs(5)]),
+            const key = (code) => Effect.callback((resume, signal) => {
+              const press = (event) => {
+                if (event.code !== code || event.repeat) return;
+                window.removeEventListener("keydown", press);
+                resume(Effect.void);
+              };
+              window.addEventListener("keydown", press, { signal });
             });
-            yield* Effect.never;
+            yield* Effect.scoped(play);
+            for (;;) {
+              yield* key("Enter");
+              const result = yield* Effect.raceFirst(
+                platform.roomPlaytest.nextRound(globalThis.duelPool ?? "duel"),
+                Effect.as(key("Escape"), "withdrawn"),
+              );
+              globalThis.duelDecision = result;
+              if (result === "ready") break;
+            }
+            yield* play;
           }),
         ).pipe(
           Effect.catch(() =>
@@ -183,13 +207,15 @@ await Effect.runPromise(
         ticketSecret: process.env.TICKET_SECRET,
         buildApp: ({ platform }) => duel(platform),
       });
-      const room = yield* rooms.createRoom({
-        roomId: "duel",
+      const create = (roomId) => rooms.createRoom({
+        roomId,
         ownerId: "host",
         autoStartAtPlayers: 2,
         seed: 1,
       });
-      const players = new Set();
+      const room = yield* create("duel");
+      const rematch = yield* Effect.cached(create("rematch"));
+      const players = new Map();
       let tickets = 0;
       let resumes = 0;
       const apiLayer = HttpRouter.use((router) =>
@@ -225,10 +251,12 @@ await Effect.runPromise(
                   if (!players.has(playerId)) return json({}, { status: 403 });
                   resumes++;
                 }
-                const issued = yield* rooms.issueJoinTicket({ roomId: room.roomId, playerId });
-                players.add(playerId);
+                const current = players.get(playerId);
+                const target = current && path === "matches" ? yield* rematch : current ?? room;
+                const issued = yield* rooms.issueJoinTicket({ roomId: target.roomId, playerId });
+                players.set(playerId, target);
                 tickets++;
-                return json({ ticket: issued.token, wsUrl: server.wsUrl(room.roomId) });
+                return json({ ticket: issued.token, wsUrl: server.wsUrl(target.roomId), roomIncarnation: target.roomInstanceId });
               }).pipe(Effect.catch(() => Effect.succeed(json({}, { status: 409 })))),
             );
           yield* router.add(

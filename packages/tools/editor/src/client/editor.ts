@@ -56,7 +56,7 @@ import { openColumnUsagesState, openTargetUsagesState } from "./usagesModel";
 import { iconFor, iconOf, type EntityIcon } from "./entityIcon";
 import { issueLines, issueReason } from "./issues";
 import { t } from "./messages";
-import { assetUrl } from "./platform";
+import { assetPreviewUrl } from "./platform";
 import { NO_VALUES, withPose, type Pose, type PoseValues } from "./pose";
 import type { ServiceClient } from "./service";
 import { Store, type Observable } from "./store";
@@ -1671,7 +1671,7 @@ export class EditorService {
 
   /** For an `<img>`: the address of a file of the assets folder, by the name documents use. */
   assetUrl(path: string): string {
-    return assetUrl(path);
+    return assetPreviewUrl(path);
   }
 
   /** Runs one command as its own undo step. False when it was refused, which the user has been told. */

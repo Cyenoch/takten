@@ -35,6 +35,13 @@ import { rapierPhysics3d } from "./index";
 const platform = headlessPlatform({ readFile: (path) => Bun.file(path).bytes() });
 const pose = { x: 0, y: 0, z: 0 };
 const recording = { inputs: [], codeHash: "physics", contentHash: "stage" };
+function imageOffset(bytes: Uint8Array) {
+  const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+  const magic = words.indexOf(0x33504406);
+  expect(magic).toBeGreaterThan(0);
+  return (magic - 1) * 4; // Checksum precedes the format marker.
+}
+
 function stage(app: App, count: number) {
   const { world } = app;
   const floor = world.spawn();
@@ -144,11 +151,8 @@ test("save and replay restore loaded motors with a pending impulse in fresh and 
       const track = original.recorder.recording();
       const fresh = (yield* recorded()).app;
       const bad = checkpoint.slice();
-      const start = bad.findIndex(
-        (v, i) => v === 4 && bad[i + 1] === 0x44 && bad[i + 2] === 0x50 && bad[i + 3] === 0x33,
-      );
-      expect(start).toBeGreaterThan(0);
-      bad[start + 20] = bad[start + 20]! ^ 1;
+      const jointCount = imageOffset(bad) + 24;
+      bad[jointCount] = bad[jointCount]! ^ 1;
       const before = fresh.world.stateHash();
       expect(
         () => new ReplayPlayer(fresh, { ...track, state: packState(bad) }, recording),
@@ -304,24 +308,36 @@ test("invalid native data, lifetime maps and pending commands fail before replac
       const hash = world.stateHash();
       const before = physics.debug();
       const generation = world.restoreCount;
-      const at =
-        good.findIndex(
-          (v, i) => v === 4 && good[i + 1] === 0x44 && good[i + 2] === 0x50 && good[i + 3] === 0x33,
-        ) - 4;
-      expect(at).toBeGreaterThan(0);
-      for (const bad of ["version", "native", "mapping", "request"]) {
+      const at = imageOffset(good);
+      for (const [field, value, failure] of [
+        [1, 0x33504401, /image version v6.*Regenerate/],
+        [1, 0x33504404, /image version v6.*Regenerate/],
+        [1, 0x33504405, /image version v6.*Regenerate/],
+        [3, 0xffffffff, /record lengths/],
+        [7, 0xffffffff, /record lengths/],
+        [3, 4, /Rapier rejected/],
+        ["padding", 0xab, /solver padding/],
+        [8, 0, /handle mapping/],
+        ["request", 255, /invalid request/],
+      ] as const) {
         const bytes = good.slice();
-        const words = new Uint32Array(bytes.buffer, at, physics.stats().imageBytes / 4);
-        if (bad === "version") words[1] = 0x33504401;
-        else if (bad === "mapping") words[8] = 0;
-        else if (bad === "native") words[3] = 1;
-        else {
+        if (field === "request") {
           const command = world.readRawResource(requests);
           const offset = Buffer.from(bytes).indexOf(command);
           expect(offset).toBeGreaterThan(at);
-          bytes[offset + 4] = 255;
+          bytes[offset + 4] = value;
+        } else {
+          const words = new Uint32Array(bytes.buffer, at, physics.stats().imageBytes / 4);
+          if (field === "padding") {
+            // This snapshot ends with contact pairs and has no character records.
+            expect(words[3]! % 4).not.toBe(0);
+            const lastSolverWord = words.length - words[7]! * 12 - 1;
+            bytes[at + lastSolverWord * 4] = value;
+          } else {
+            words[field] = value;
+          }
+          words[0] = xxHash32Words(words.subarray(1));
         }
-        words[0] = xxHash32Words(words.subarray(1));
         // One literal run in the save format, with no zero run.
         const prefix = [];
         let count = bytes.length;
@@ -334,15 +350,7 @@ test("invalid native data, lifetime maps and pending commands fail before replac
         packed.set(prefix);
         packed.set(bytes, prefix.length);
         const save = { ...captureWorld(world), bytes: Base64.encode(packed) };
-        expect(() => restoreWorld(world, save)).toThrow(
-          bad === "version"
-            ? /version, step or checksum/
-            : bad === "native"
-              ? /Rapier rejected/
-              : bad === "mapping"
-                ? /handle mapping/
-                : /invalid request/,
-        );
+        expect(() => restoreWorld(world, save)).toThrow(failure);
         expect(world.restoreCount).toBe(generation);
         expect(world.stateHash()).toBe(hash);
         expect(physics.debug()).toEqual(before);

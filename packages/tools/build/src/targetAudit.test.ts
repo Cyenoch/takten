@@ -306,6 +306,13 @@ describe("AppBuilder.inspect() non-destructive contract", () => {
 });
 
 describe("real ASTC hashed variants, 2048/2049 threshold, and audio metadata", () => {
+  test("a native model is charged to its source after compilation", async () => {
+    const result = await inspectMediaArtifacts(makeProject(temp), "native", temp, [
+      makeFile("Game.app/Contents/Resources/assets/runner.glb.bin", 2048, "sha", "runner.glb"),
+    ]);
+    expect(result.costs[0]).toMatchObject({ origin: "runner.glb", kind: "model", bytes: 2048 });
+  });
+
   test("handles real hashed Web ASTC outputs without false positives, reports inflated GPU bytes, and deduplicates low-tier OversizedTexture", async () => {
     const dir = join(temp, "media-real-astc");
     const png2048 = await sharp({
@@ -688,6 +695,15 @@ describe("mobile fragment precision, duplicate WASM, reproducibility, and multi-
     expect(computeSimulationFingerprint(headlessOutput)).toBe(
       computeSimulationFingerprint(mixedOutput),
     );
+    const native = (sha256: string) =>
+      computeSimulationFingerprint({
+        ...headlessOutput,
+        target: "native",
+        files: [makeFile("Game.app/Contents/MacOS/Game", 1000)],
+        wasmSources: { "wasm/rapier.wasm": { sha256, bytes: 100 } },
+      });
+    expect(native("deadbeef")).toBe(computeSimulationFingerprint(headlessOutput));
+    expect(native("beadfeed")).not.toBe(native("deadbeef"));
 
     const checks = buildFeatureChecks({
       ...mixedOutput,

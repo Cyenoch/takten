@@ -49,12 +49,19 @@ export interface Replica {
   source: Source | undefined;
 }
 
-export interface ProjectedRecord {
+interface Presence {
+  readonly present: number;
+  readonly jump: number;
+}
+
+export interface ProjectedRecord extends Presence {
   readonly id: number;
   readonly bytes: Uint8Array;
   readonly told: readonly Told[];
   readonly priority: number;
+  readonly turn: number;
   readonly reset: boolean;
+  readonly releaseOnly?: true;
 }
 const HEADER_SLOT = 15;
 /** Told to a peer that has the entity and should no longer: it was destroyed, or is not visible to them any more. */
@@ -64,6 +71,10 @@ const keyOf = (id: number, slot: number) => id * 16 + slot;
 const FLAG_HEADER = 1;
 const FLAG_GONE = 2;
 const MAX_SAMPLES = 64;
+const RELEASE_BYTES = 10;
+/** The releasing priority of each store in a split update. */
+type RowPlan = "ready" | "blocked" | number[];
+export type PendingTransfers = Map<number, readonly number[]>;
 
 const onWire = ({ headerVersion }: Replica) => headerVersion & 0xff;
 
@@ -95,11 +106,226 @@ function forgetSlots(delivery: Delivery, id: number): void {
   for (let slot = 0; slot <= HEADER_SLOT; slot++) delivery.forget(keyOf(id, slot));
 }
 
+/** Sparse rows held by one recipient after its accepted, ordered snapshots. */
+export class SparseView {
+  private readonly holders = new Map<number, Presence>();
+  private readonly writer = new ByteWriter();
+  private readonly limits: number[];
+  private readonly mask: number;
+  private free: number[];
+  private waiting: PendingTransfers | undefined;
+
+  constructor(components: readonly ReplicatedComponent[]) {
+    this.limits = components.map(({ def }) => (def.storage === "sparse" ? def.capacity : 0));
+    this.mask = this.limits.reduce((mask, n, slot) => (n ? mask | (1 << slot) : mask), 0);
+    this.free = this.limits.slice();
+  }
+
+  /** Carry a split only while its actor still has a visible, pending change. */
+  resumeTransfers() {
+    if (!this.waiting?.size) return undefined;
+    return { previous: this.waiting, visible: new Map<number, readonly number[]>() };
+  }
+
+  private adjustFree(
+    free: number[],
+    { id, present }: ProjectedRecord,
+    before = this.holders.get(id)?.present ?? 0,
+  ) {
+    const changed = (before ^ present) & this.mask;
+    if (!changed) return;
+    for (let i = 0; i < free.length; i++) {
+      if (changed & (1 << i)) free[i]! += before & (1 << i) ? 1 : -1;
+    }
+  }
+
+  /** The receiver releases all absent slots before it installs any additions. */
+  fits(records: readonly ProjectedRecord[]) {
+    const free = this.free.slice();
+    for (const record of records) this.adjustFree(free, record);
+    return free.every((n) => n >= 0);
+  }
+
+  private release(record: ProjectedRecord, removed: number): ProjectedRecord {
+    // Keep the jump, other components and the actor's turn pending.
+    const { id } = record;
+    const old = this.holders.get(id)!;
+    const present = old.present & ~removed;
+    const w = this.writer.reset().u32(id).u8(0).u16(removed).u16(present).u8(old.jump);
+    return {
+      ...record,
+      present,
+      jump: old.jump,
+      bytes: w.bytes().slice(),
+      told: record.told.filter(({ key }) => removed & (1 << (key - keyOf(id, 0)))),
+      releaseOnly: true,
+    };
+  }
+
+  /** Index only the holders that this recipient can see releasing a row. */
+  private releaseSources(records: readonly ProjectedRecord[]) {
+    const sources: Map<ProjectedRecord, number>[] = [];
+    for (const record of records) {
+      if (record.reset) continue;
+      const removed = (this.holders.get(record.id)?.present ?? 0) & ~record.present & this.mask;
+      if (!removed) continue;
+      for (let i = 0; i < this.free.length; i++)
+        if (removed & (1 << i)) (sources[i] ??= new Map()).set(record, removed);
+    }
+    return sources;
+  }
+
+  /** Only a split transfer needs another packing pass over the projected candidates. */
+  reserveRows(records: readonly ProjectedRecord[], waiting: PendingTransfers) {
+    const free = this.free.slice();
+    const sources = this.releaseSources(records);
+    const reserved = new Set<ProjectedRecord>();
+
+    // Try alternative holders when overlapping releases do not fit. Each step
+    // removes a slot from a mask of at most 14 bits. Remember failed budgets
+    // for this request so equivalent combinations are only tried once.
+    let failed: Map<number, number> | undefined;
+    const cover = (priority: number, needed: number, room: number): boolean => {
+      const candidates = sources[31 - Math.clz32(needed)];
+      if (!candidates || room < 1 || (failed?.get(needed) ?? 0) >= room) return false;
+      for (const [holder, removed] of candidates) {
+        if (holder.priority !== priority) break;
+        const rest = needed & ~removed;
+        if (rest && !cover(priority, rest, room - 1)) continue;
+        // Commit only a complete plan. Each holder keeps its packet position.
+        reserved.add(holder);
+        for (let i = 0; i < free.length; i++) {
+          if (!(removed & (1 << i))) continue;
+          sources[i]!.delete(holder);
+          free[i]!++;
+        }
+        return true;
+      }
+      (failed ??= new Map()).set(needed, room);
+      return false;
+    };
+
+    const deferFrom = free.map(() => Infinity);
+    const plan = (
+      record: ProjectedRecord,
+      transfer: number,
+      room: number,
+      promised: boolean,
+    ): RowPlan => {
+      const { priority } = record;
+      const added = transfer & record.present;
+      if (!added) return "ready";
+      let needed = 0;
+      for (let i = 0; i < free.length; i++) {
+        if (!(added & (1 << i))) continue;
+        // Another release can supply an extra row without spending the reserved one.
+        const keep = priority >= deferFrom[i]! ? 1 : 0;
+        if (free[i]! < keep) return "blocked";
+        if (free[i] === keep) needed |= 1 << i;
+      }
+      if (!needed) return "ready";
+      failed?.clear();
+      if (cover(priority, needed, room)) return "ready";
+
+      // A split needs a visible release for every missing row. A lower-priority
+      // holder still waits for its own turn, even in a multi-store exchange.
+      const rows: number[] = [];
+      const prior = waiting.get(record.id);
+      let extendsChain = false;
+      let samePrioritySlot = 0;
+      let weakest = 0;
+      for (let i = 0; i < free.length; i++) {
+        if (!(needed & (1 << i))) continue;
+        const holder = sources[i]?.keys().next().value;
+        if (!holder) return "blocked";
+        rows[i] = holder.priority;
+        if (prior && !prior[i]) extendsChain = true;
+        weakest = Math.max(weakest, holder.priority);
+        if (!samePrioritySlot && holder.priority === priority) samePrioritySlot = 1 << i;
+      }
+      if (samePrioritySlot && !promised) cover(priority, samePrioritySlot, 1);
+      // Keep released rows across a rotation of distinct stores. If the same
+      // dependency stalls again, abandoned stores are available to others.
+      for (let i = 0; i < free.length; i++) {
+        if (transfer & (1 << i)) rows[i] ??= weakest;
+        if (extendsChain && prior?.[i]) rows[i] = Math.min(rows[i] ?? Infinity, prior[i]!);
+      }
+      return rows;
+    };
+
+    return (record: ProjectedRecord, available: number, groupBytes: number, slots: number) => {
+      const promised = reserved.delete(record);
+      const old = this.holders.get(record.id)?.present ?? 0;
+      const transfer = (old ^ record.present) & this.mask;
+      const removed = transfer & old;
+      if (removed && !promised && !record.reset) {
+        for (let i = 0; i < free.length; i++) if (removed & (1 << i)) sources[i]!.delete(record);
+      }
+      // Only a single record can use the larger first-record allowance.
+      // A split may reserve another holder before we try a release alone.
+      const fits = (bytes: number) =>
+        slots > reserved.size &&
+        bytes <= (reserved.size ? groupBytes - reserved.size * RELEASE_BYTES : available);
+      let release: RowPlan = "blocked";
+      if (fits(record.bytes.length)) {
+        const room = Math.min(
+          slots - reserved.size - 1,
+          Math.floor((groupBytes - record.bytes.length) / RELEASE_BYTES) - reserved.size,
+        );
+        release = plan(record, transfer, room, promised);
+        if (release === "ready") {
+          // A promised release is already included in the free row counts.
+          this.adjustFree(free, record, promised ? old & ~removed : old);
+          return record;
+        }
+        if (release === "blocked") waiting.delete(record.id);
+        else {
+          waiting.set(record.id, release);
+          for (let i = 0; i < free.length; i++) {
+            if (release[i]) deferFrom[i] = Math.min(deferFrom[i]!, release[i]!);
+          }
+        }
+      }
+
+      if (!removed || !fits(RELEASE_BYTES)) return;
+      if (promised && release === "blocked") {
+        const rows: number[] = [];
+        for (let i = 0; i < free.length; i++) {
+          if (removed & (1 << i)) rows[i] = record.priority;
+        }
+        waiting.set(record.id, rows);
+      }
+      const removal = this.release(record, removed);
+      if (!promised) this.adjustFree(free, removal);
+      return removal;
+    };
+  }
+
+  accept(records: readonly ProjectedRecord[], reset: boolean, waiting?: PendingTransfers) {
+    if (reset) {
+      this.holders.clear();
+      this.free = this.limits.slice();
+    }
+    for (const record of records) {
+      const { id, present, jump } = record;
+      if (waiting && !record.releaseOnly) waiting.delete(id);
+      const previous = this.holders.get(id);
+      if (!previous && !(present & this.mask)) continue;
+      if (previous?.present === present && previous.jump === jump) continue;
+      this.adjustFree(this.free, record, previous?.present ?? 0);
+      if (present & this.mask) this.holders.set(id, { present, jump });
+      else this.holders.delete(id);
+    }
+    this.waiting = waiting;
+  }
+}
+
 /** The shared entities of one World, and their bytes on the wire. */
 export class Replicas {
   readonly byId = new Map<number, Replica>();
   private readonly byEntity = new Map<EntityId, Replica>();
   private readonly recordBytes: number;
+  private projectionWriter?: ByteWriter;
   private scannedAt = 0;
   private readonly readers: readonly (((eid: EntityId) => Values) | undefined)[];
 
@@ -314,7 +540,6 @@ export class Replicas {
     delivery.accepted(told, now);
   }
 
-  /** Plan without consuming delivery credit. Even a removal can be declined by the transport. */
   clearView() {
     for (const replica of this.byId.values()) {
       this.delete(replica);
@@ -322,6 +547,7 @@ export class Replicas {
     }
   }
 
+  /** Plan without consuming delivery credit. Even a removal can be declined by the transport. */
   project(
     delivery: Delivery,
     seat: number,
@@ -329,8 +555,11 @@ export class Replicas {
     priority: HostProjection<unknown, unknown>["priority"],
     baseline: boolean,
     now: number,
+    splits?: ReturnType<SparseView["resumeTransfers"]>,
   ): ProjectedRecord[] {
     const result: ProjectedRecord[] = [];
+    // Each record owns its bytes, including records frozen for later baseline parts.
+    const writer = (this.projectionWriter ??= new ByteWriter());
     for (const replica of this.byId.values()) {
       const { id, eid, data, versions, jumps } = replica;
       if (id === self) continue;
@@ -340,46 +569,61 @@ export class Replicas {
         if (known)
           result.push({
             id,
+            present: 0,
+            jump: 0,
             priority: 0,
-            bytes: new ByteWriter().u32(id).u8(FLAG_GONE).bytes(),
+            turn: 0,
+            bytes: writer.reset().u32(id).u8(FLAG_GONE).bytes().slice(),
             told: [{ key: keyOf(id, GONE_SLOT), version: GONE_VERSION }],
             reset: true,
           });
         continue;
       }
       const header = !known;
-      const told: Told[] = [];
-      if (header) told.push({ key: keyOf(id, HEADER_SLOT), version: replica.headerVersion });
       let changed = 0,
         present = 0;
-      versions.forEach((version, slot) => {
+      for (let slot = 0; slot < versions.length; slot++) {
         if (data[slot]) present |= 1 << slot;
-        const key = keyOf(id, slot);
-        if (header || delivery.isDue(key, version, now, 250)) {
+        if (header || delivery.isDue(keyOf(id, slot), versions[slot]!, now, 250))
           changed |= 1 << slot;
-          told.push({ key, version });
-        }
-      });
+      }
       if (!header && !changed) continue;
-      const w = new ByteWriter().u32(id).u8(header ? FLAG_HEADER : 0);
-      if (header) w.u8(HOST).u8(onWire(replica)).u16(replica.kind);
+      if (splits) {
+        const rows = splits.previous.get(id);
+        if (rows) splits.visible.set(id, rows);
+      }
+
+      const told: Told[] = [];
+      const w = writer
+        .reset()
+        .u32(id)
+        .u8(header ? FLAG_HEADER : 0);
+      if (header) {
+        told.push({ key: keyOf(id, HEADER_SLOT), version: replica.headerVersion });
+        w.u8(HOST).u8(onWire(replica)).u16(replica.kind);
+      }
       w.u16(changed).u16(present).u8(jumps);
-      data.forEach((bytes, slot) => {
-        if (bytes && changed & (1 << slot)) {
-          w.raw(bytes);
-          if (this.isInterpolated(slot))
-            w.u16(Math.min(65535, Math.max(0, now - replica.movingSince[slot]!)));
-        }
-      });
+      for (let slot = 0; slot < data.length; slot++) {
+        if (!(changed & (1 << slot))) continue;
+        told.push({ key: keyOf(id, slot), version: versions[slot]! });
+        const bytes = data[slot];
+        if (!bytes) continue;
+        w.raw(bytes);
+        if (this.isInterpolated(slot))
+          w.u16(Math.min(65535, Math.max(0, now - replica.movingSince[slot]!)));
+      }
       result.push({
         id,
-        bytes: w.bytes(),
+        present,
+        jump: jumps,
+        bytes: w.bytes().slice(),
         priority: { urgent: 1, near: 2, far: 3 }[level],
+        turn: baseline ? 0 : delivery.turn(replica),
         told,
         reset: header,
       });
     }
-    return result.sort((a, b) => a.priority - b.priority || a.id - b.id);
+    return result.sort((a, b) => a.priority - b.priority || a.turn - b.turn || a.id - b.id);
   }
 
   acceptProjection(
@@ -389,11 +633,13 @@ export class Replicas {
     reset: boolean,
   ) {
     if (reset) delivery.resetParts();
-    for (const record of records) if (record.reset) forgetSlots(delivery, record.id);
-    delivery.accepted(
-      records.flatMap((r) => r.told),
-      now,
-    );
+    const told: Told[] = [];
+    for (const record of records) {
+      if (record.reset) forgetSlots(delivery, record.id);
+      if (!record.releaseOnly) delivery.served(this.byId.get(record.id)!);
+      told.push(...record.told);
+    }
+    delivery.accepted(told, now);
   }
 
   /** Check the entire candidate, including transient sparse capacity, before touching the Arena. */
@@ -447,7 +693,7 @@ export class Replicas {
     );
     this.components.forEach(({ def }, slot) => {
       if (def.storage !== "sparse") return;
-      let count = world.stats().componentCounts[def.name] ?? 0;
+      let count = world.componentCount(def);
       for (const r of remove) if (world.has(r.eid, def)) count--;
       for (const r of records) {
         if (r.gone) continue;

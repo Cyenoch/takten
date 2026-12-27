@@ -9,6 +9,7 @@ import {
   ProblemError,
 } from "@takten/tools-host";
 
+import { rotationQuery } from "./bundle";
 import { TAKTEN_FAVICON_DATA_URI } from "./runtime/start/taktenBrand";
 import { contrastInk } from "./runtime/start/webScreen";
 import {
@@ -87,6 +88,16 @@ test("takten.json startScreen defaults to Takten brand palette and rejects inval
   ]) {
     const badRoot = await makeProject({ startScreen: bad });
     await expect(loadProject(badRoot)).rejects.toThrow(ProblemError);
+  }
+});
+
+test("web minimumViewport requires a positive integer width and height in CSS pixels", async () => {
+  const load = async (minimumViewport: unknown) =>
+    loadProject(await makeProject({ targets: { web: { minimumViewport } } }));
+  const size = { width: 960, height: 540 };
+  expect((await load(size)).config.targets.web?.minimumViewport).toEqual(size);
+  for (const invalid of [{ width: 960 }, { ...size, height: 0 }, { ...size, width: 0.5 }]) {
+    await expect(load(invalid)).rejects.toThrow(ProblemError);
   }
 });
 
@@ -199,6 +210,125 @@ test("contrastInk picks accessible dark or light button ink for any accent hex",
   expect(contrastInk("#ffffff")).toBe("#090d14");
   expect(contrastInk("#1d4ed8")).toBe("#f8fafc");
   expect(contrastInk("#111827")).toBe("#f8fafc");
+});
+
+test("Web startup waits for usable space, then opens the screen before requesting the game once", async () => {
+  const root = await makeProject({
+    targets: { web: { fit: "contain", minimumViewport: { width: 960, height: 540 } } },
+  });
+  const project = await loadProject(root);
+  const head = `<script>
+    const options = new URLSearchParams(location.search);
+    if (options.has("paired")) globalThis.__taktenRoomView = {};
+    const inputs = options.getAll("input");
+    Object.defineProperty(navigator, "languages", {value: [options.get("lang") || "en"]});
+    if (inputs.length) {
+      const media = matchMedia.bind(window);
+      window.matchMedia = query => media(query.replace(/\\(((?:any-)?(?:pointer|hover): [a-z]+)\\)/g,
+        (_, feature) => inputs.includes(feature) ? "(min-width: 0px)" : "(max-width: 0px)"));
+    }
+    Object.defineProperty(navigator, "clipboard", {value: {
+      async writeText(text) {
+        if (options.has("denied")) throw new DOMException("Denied", "NotAllowedError");
+        globalThis.copied = text;
+      },
+    }});
+    globalThis.started = new Promise(resolve => { globalThis.recordStart = resolve; });
+  </script>`;
+  const page = async (dev: boolean) =>
+    webPage(project, "./code/start.js", await bundleStart(project, { dev }), head);
+  const release = await page(false);
+  const development = await page(true);
+  const requests: string[] = [];
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      const headers = { "Cache-Control": "no-store" };
+      if (url.pathname.endsWith("/")) {
+        return new Response(url.searchParams.has("dev") ? development : release, {
+          headers: { ...headers, "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      requests.push(url.pathname);
+      if (url.pathname === "/missing/code/start.js") return new Response(null, { status: 404 });
+      return new Response(
+        "recordStart([!!globalThis.engineStart, location.search, location.hash]);",
+        {
+          headers: { ...headers, "Content-Type": "text/javascript" },
+        },
+      );
+    },
+  });
+  try {
+    await using view = await openWebView({ width: 760, height: 540 });
+    const game = `${server.url}games/starfall/`;
+    const heading = 'document.querySelector("main h1")?.textContent';
+    const touch = "input=pointer: coarse&input=hover: none";
+    await view.navigate(`${game}?online&${touch}&lang=zh-HK#private`);
+    expect(await view.evaluate(heading)).toBe("请在电脑上继续");
+    await view.evaluate('document.querySelector("button").click()');
+    expect(await view.evaluate("globalThis.copied")).toBe(game);
+    expect(await view.evaluate('document.querySelector("button").textContent')).toBe(
+      "已复制游戏链接",
+    );
+
+    await view.navigate(`${game}?dev&denied&${touch}&invite=private#private`);
+    expect(await view.evaluate(heading)).toBe("Continue on a computer");
+    await view.evaluate('document.querySelector("button").click()');
+    expect(await view.evaluate('document.querySelector("input:read-only")?.value')).toBe(game);
+
+    await view.resize(600, 1000);
+    const suspend = `matchMedia(${JSON.stringify(rotationQuery(project))}).matches`;
+    await view.navigate(`${game}?${touch}`);
+    expect(await view.evaluate(heading)).toBe("Rotate your device");
+    expect(await view.evaluate(suspend)).toBe(true);
+    await view.resize(960, 1100);
+    await view.evaluate(
+      "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))",
+    );
+    expect(await view.evaluate(heading)).toBe("Rotate your device");
+    expect(requests).toEqual([]);
+    await view.resize(600, 1000);
+    await view.navigate(`${game}?${touch}&input=any-pointer: fine`);
+    expect(await view.evaluate(heading)).toBe("Enlarge your window");
+    expect(await view.evaluate(suspend)).toBe(false);
+    await view.navigate(`${game}?${touch}&input=any-hover: hover`);
+    expect(await view.evaluate(heading)).toBe("Enlarge your window");
+    expect(await view.evaluate(suspend)).toBe(false);
+
+    await view.resize(960, 539);
+    await view.navigate(`${game}?online&play#room`);
+    expect(await view.evaluate(heading)).toBe("Enlarge your window");
+    expect(await view.evaluate("!!globalThis.engineStart")).toBe(false);
+    expect(requests).toEqual([]);
+    await view.resize(960, 540);
+    expect(await view.evaluate("started")).toEqual([true, "?online&play", "#room"]);
+    await view.resize(760, 540);
+    expect(await view.evaluate('!!document.querySelector("main")')).toBe(false);
+    await view.resize(1024, 576);
+    expect(requests).toEqual(["/games/starfall/code/start.js"]);
+
+    await view.navigate(`${server.url}missing/`);
+    expect(
+      await view.evaluate(`new Promise(resolve => {
+      const check = () => {
+        const failure = document.querySelector('[role="alertdialog"]');
+        if (failure) resolve(failure.innerText);
+        else requestAnimationFrame(check);
+      };
+      check();
+    })`),
+    ).toContain("start.js: 404");
+
+    await view.resize(760, 540);
+    await view.navigate(`${game}?dev&play`);
+    expect(await view.evaluate("started")).toEqual([false, "?dev&play", ""]);
+    await view.navigate(`${game}?dev&paired`);
+    expect(await view.evaluate("started")).toEqual([true, "?dev&paired", ""]);
+  } finally {
+    server.stop(true);
+  }
 });
 
 test("default webStart renders Takten emblem, custom options, minDisplayMs, and alertdialog recovery", async () => {

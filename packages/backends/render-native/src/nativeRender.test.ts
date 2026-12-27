@@ -1,9 +1,25 @@
 import { describe, expect, test } from "bun:test";
-import { AssetLoadError, Assets, type AssetStatus } from "@takten/assets";
-import { CurrentApp, Time, type App } from "@takten/core";
+import { AssetLoadError, Assets, assetsPlugin, type AssetStatus } from "@takten/assets";
+import { Camera3D, cameraPlugin } from "@takten/camera";
+import { buildApp, createApp, CurrentApp, Time, type App } from "@takten/core";
+import { runTest } from "@takten/core/testing";
 import { defineBlueprint, entry, World } from "@takten/ecs";
+import {
+  Cutaway3D,
+  graphics3D,
+  Primitive3D,
+  registerModelPoseSource3D,
+  Surface3D,
+  Terrain3D,
+  VisibilityRange3D,
+} from "@takten/graphics3d";
 import { affine3D } from "@takten/math";
-import type { NativeHostBindings, NativeHostHandle } from "@takten/platform/native";
+import { headlessPlatform } from "@takten/platform/headless";
+import {
+  NativeHost,
+  type NativeHostBindings,
+  type NativeHostHandle,
+} from "@takten/platform/native";
 import {
   BlendMode,
   DEFAULT_LAYERS,
@@ -19,20 +35,23 @@ import {
   view3D,
 } from "@takten/render";
 import type { CompiledPrefab } from "@takten/scene/runtime";
-import { Flash2D, NineSlice, SliceFill, Sprite, TilingSprite } from "@takten/sprite";
+import { Flash2D, NineSlice, SliceFill, Sprite, spritePlugin, TilingSprite } from "@takten/sprite";
 import { CHUNK_SIZE, TileLayer, Tilemaps, type LiveLayer } from "@takten/tilemap";
 import {
   addTransform,
+  addTransform3D,
   ChildOf,
   DrawnOffsets,
   GlobalTransform2D,
   Inherit2D,
   PrevGlobalTransform2D,
   Transform2D,
+  transformPlugin,
 } from "@takten/transform";
 import { Effect, Layer } from "effect";
 
-import { encodeBase64, NativeRender, sortDrawItems, type NativeDrawItem } from "./backend";
+import { NativeRender, sortDrawItems, type NativeDrawItem } from "./backend";
+import { nativeRender } from "./index";
 import { nativeTilemap, visibleWorldRect } from "./tilemap";
 import {
   BUILTIN_SHADER_ADDITIVE,
@@ -43,6 +62,9 @@ import {
   BUILTIN_SHADER_MATERIAL_SCREEN,
   BUILTIN_SHADER_UI_SDF,
   CMD_KIND_CLEAR_SCISSOR,
+  CMD_KIND_BEGIN_SPATIAL,
+  CMD_KIND_DRAW_SPATIAL,
+  CMD_KIND_END_SPATIAL,
   CMD_KIND_DRAW_INDEXED,
   CMD_KIND_SCISSOR,
   CMD_KIND_SET_CUSTOM,
@@ -74,84 +96,7 @@ import {
   PrefabPortraitNotReadyError,
 } from "./prefabPortrait";
 
-function makeFakeRenderBindings() {
-  const shaders: { id: number; wgsl: string; flags: number }[] = [];
-  const textures = new Map<number, { w: number; h: number; linear: boolean; isRt?: boolean }>();
-  const renderTargetCreates: { texId: number; w: number; h: number }[] = [];
-  const submits: {
-    clear: [number, number, number, number];
-    uboBytes: number;
-    uboF32: Float32Array;
-    vtxBytes: number;
-    vtxF32: Float32Array;
-    idxBytes: number;
-    cmds: Uint32Array;
-    cmdCount: number;
-  }[] = [];
-
-  const bindings: NativeHostBindings = {
-    init: () => 1,
-    lastError: () => 0,
-    windowInfo() {},
-    setTitle() {},
-    setFullscreen() {},
-    setPresentMode() {},
-    pollEvents: () => 0,
-    setTextInput() {},
-    clipboardGet: () => 0,
-    clipboardSet() {},
-    registerShader(_host, id, wgslBytes, flags) {
-      shaders.push({ id, wgsl: new TextDecoder().decode(wgslBytes), flags });
-      return 0;
-    },
-    uploadTexture(_host, texId, _rgba, width, height, linear) {
-      textures.set(texId, { w: width, h: height, linear, isRt: false });
-      return 0;
-    },
-    createRenderTarget(_host, texId, width, height) {
-      renderTargetCreates.push({ texId, w: width, h: height });
-      textures.set(texId, { w: width, h: height, linear: true, isRt: true });
-      return 0;
-    },
-    destroyTexture(_host, texId) {
-      textures.delete(texId);
-    },
-    submitFrame(_host, clearR, clearG, clearB, clearA, ubo, vtx, idx, cmds, cmdCount) {
-      const uboCopy = ubo.slice();
-      const vtxCopy = vtx.slice();
-      submits.push({
-        clear: [clearR, clearG, clearB, clearA],
-        uboBytes: ubo.byteLength,
-        uboF32: new Float32Array(uboCopy.buffer, uboCopy.byteOffset, uboCopy.byteLength / 4),
-        vtxBytes: vtx.byteLength,
-        vtxF32: new Float32Array(vtxCopy.buffer, vtxCopy.byteOffset, vtxCopy.byteLength / 4),
-        idxBytes: idx.byteLength,
-        cmds: cmds.slice(0, cmdCount * CMD_STRIDE_WORDS),
-        cmdCount,
-      });
-      return 0;
-    },
-    readbackRgba(_host, outBuf, outWH) {
-      outWH[0] = 2;
-      outWH[1] = 2;
-      outBuf.fill(255, 0, 16);
-      return 0;
-    },
-    free() {},
-    audioInit: () => 0,
-    audioLoadBytes: () => 0,
-    audioUnload() {},
-    audioPlay: () => 0,
-    audioSetVoice() {},
-    audioStopVoice() {},
-    audioSeekVoice() {},
-    audioVoicePos: () => 0,
-    audioSetBusGain() {},
-    audioSetSuspended() {},
-  };
-
-  return { bindings, shaders, textures, renderTargetCreates, submits };
-}
+import { makeFakeRenderBindings } from "./testing/nativeHost";
 
 describe("batcher.wgsl", () => {
   test("defines expected bindings and entry points", () => {
@@ -345,6 +290,126 @@ describe("NativeBatchBuffer", () => {
 });
 
 describe("NativeRender", () => {
+  test("prepares a spatial camera once, batches visible instances and recovers after a failed view", async () => {
+    const { nativePrimitives } = await import("../../../tools/build/src/nativeModel");
+    const primitives = nativePrimitives();
+    const fake = makeFakeRenderBindings();
+    const meshes = new Set<number>();
+    let uploads = 0;
+    const bindings: NativeHostBindings = {
+      ...fake.bindings,
+      prepareSpatial: () => 0,
+      uploadSpatialMesh(_host, mesh) {
+        meshes.add(mesh);
+        uploads++;
+        return 0;
+      },
+      destroySpatialMesh(_host, mesh) {
+        meshes.delete(mesh);
+      },
+      disposeSpatial() {},
+    };
+    const host = {
+      ptr: 1,
+      bindings,
+      atlasGeneration: () => 1,
+    } as unknown as NativeHostHandle;
+    const builder = createApp({ maxEntities: 8, presentationEntities: 6 })
+      .layer(
+        headlessPlatform({
+          async readFile(path) {
+            expect(path).toBe(primitives.name);
+            return new Uint8Array(await primitives.content.arrayBuffer());
+          },
+        }),
+      )
+      .layer(Layer.succeed(NativeHost, host))
+      .use(transformPlugin)
+      .use(assetsPlugin)
+      .use(spritePlugin)
+      .use(cameraPlugin)
+      .use(
+        graphics3D({
+          storage: "presentation",
+          terrain: { hill: { columns: 1, rows: 1, width: 2, depth: 2, heights: [0, 1, 0, 0] } },
+        }),
+      )
+      .use(nativeRender());
+    expect(builder.serviceCapabilities(Render)?.extra?.graphics3D).toBe(true);
+    expect(uploads).toBe(0);
+    await runTest(
+      Effect.gen(function* () {
+        const app = yield* buildApp(builder);
+        const world = app.presentation;
+        const render = app.get(Render);
+        const camera = world.spawn();
+        addTransform3D(world, camera, { z: 5 });
+        world.add(camera, Camera3D);
+        const hill = world.spawn();
+        addTransform3D(world, hill);
+        world.add(hill, Terrain3D, { source: "hill" });
+        const boxes = [0, 1, 1000, -1].map((x) => {
+          const entity = world.spawn();
+          addTransform3D(world, entity, { x });
+          world.add(entity, Primitive3D);
+          return entity;
+        });
+        const last = boxes[3]!;
+        world.add(last, VisibilityRange3D, { far: 1 });
+        yield* render.prepare("startup");
+        const prepared = uploads;
+        expect(meshes.size).toBe(5);
+        const draw = () => {
+          app.frame(0);
+          const { cmds } = fake.submits.at(-1)!;
+          const counts: number[] = [];
+          for (let at = 0; at < cmds.length; at += CMD_STRIDE_WORDS)
+            if (cmds[at] === CMD_KIND_DRAW_SPATIAL) counts.push(cmds[at + 3]!);
+          expect(cmds[0]).toBe(CMD_KIND_BEGIN_SPATIAL);
+          expect(cmds.at(-CMD_STRIDE_WORDS)).toBe(CMD_KIND_END_SPATIAL);
+          return counts;
+        };
+        expect(draw()).toEqual([2, 1]);
+        world.add(boxes[1]!, Surface3D, { slot: "missing" });
+        expect(() => app.frame(0)).toThrow("material slot requires Model3D");
+        world.remove(boxes[1]!, Surface3D);
+        render.resize(640, 480, 1.5);
+        expect(draw()).toEqual([2, 1]);
+        expect(render.displayedViews[0]?.viewport.width).toBe(640);
+        world.remove(hill, Terrain3D);
+        world.set(boxes[0]!, Primitive3D, { visible: false });
+        expect(draw()).toEqual([1]);
+        world.setField(last, VisibilityRange3D, "far", 0);
+        expect(draw()).toEqual([2]);
+        if (render.spatial.kind !== "rendered") throw new Error("Expected a native spatial view");
+        const ref = { world: "presentation", entity: camera, seat: 0 } as const;
+        render.spatial.setCutaway(ref, {
+          groups: 1,
+          at: { x: 0, y: 0, z: -1 },
+          radiusPixels: 300,
+          fadeSeconds: 0,
+        });
+        world.add(last, Cutaway3D);
+        expect(draw()).toEqual([1, 1]);
+        world.add(boxes[1]!, Cutaway3D);
+        expect(draw()).toEqual([2]);
+        world.setField(last, Cutaway3D, "mode", "clip");
+        expect(draw()).toEqual([1, 1]);
+        render.spatial.setCutaway(ref);
+        expect(draw()).toEqual([2]);
+        registerModelPoseSource3D(world, {
+          socket: () => undefined,
+          sample: () => undefined,
+          attachment: (entity) => (entity === last ? null : undefined),
+        });
+        expect(draw()).toEqual([1]);
+        expect(meshes.size).toBe(4);
+        expect(uploads).toBe(prepared);
+      }),
+    );
+    expect(meshes.size).toBe(0);
+  });
+
   test("registers built-in shaders, sorts/submits sprites, tracks stats, and rejects Canvas2D", async () => {
     const fake = makeFakeRenderBindings();
     const world = new World({
@@ -422,9 +487,24 @@ describe("NativeRender", () => {
     // Canvas texture throws explicit error.
     expect(() => render.createCanvasTexture({ width: 10, height: 10 } as any)).toThrow(/Canvas2D/i);
 
-    // Screenshot calls readback
     const url = await Effect.runPromise(render.screenshot());
-    expect(url.startsWith("data:application/octet-stream;base64,")).toBe(true);
+    expect(url).toBe(
+      "data:application/octet-stream;base64," + Buffer.alloc(16, 255).toString("base64"),
+    );
+
+    // A smaller readback must not include bytes left in the buffer by the previous frame.
+    let png = Uint8Array.from({ length: 320_000 }, (_, i) => i & 255);
+    fake.bindings.readbackPng = (_host, output) => {
+      if (output.length < png.length) return -png.length;
+      output.set(png);
+      return png.length;
+    };
+    for (const length of [png.length, 9, 8, 7]) {
+      png = png.subarray(0, length);
+      expect(await Effect.runPromise(render.screenshot())).toBe(
+        "data:image/png;base64," + Buffer.from(png).toString("base64"),
+      );
+    }
 
     render.destroyTexture(2);
     expect(render.textureSize(2)).toBeUndefined();
@@ -1497,9 +1577,18 @@ vec4 effect(vec2 uv) {
     };
 
     const loadCalls: string[] = [];
+    const layers = new Uint8Array([1, 0, 0, 0, 2, 0, 0, 0, 1, 254, 3, 0, 5, 6, 7, 8]);
+    const materialUploads: unknown[] = [];
+    fake.bindings.uploadTexture = (_host, _id, bytes, width, height, _linear, material) => {
+      materialUploads.push({ bytes, width, height, material });
+      return 0;
+    };
     const slowStarted = Promise.withResolvers<void>();
     let releaseSlow: ((bytes: Uint8Array) => void) | undefined;
     const platformStub = {
+      texturePath: (path: string) => (path.endsWith(".layers.png") ? "packed/" + path : path),
+      fetchBytes: (url: string) =>
+        Effect.succeed(url === "packed/ground.layers.png" ? layers : layers.subarray(0, 9)),
       loadImage: (url: string) => {
         loadCalls.push(url);
         if (url === "slow.png") {
@@ -1543,6 +1632,19 @@ vec4 effect(vec2 uv) {
     render.bindAssets(assetsStub, platformStub);
 
     const texLoader = loaders.get("texture")!;
+    const ground = await Effect.runPromise(
+      texLoader.load("ground.layers.png", (ask: any) => ask()),
+    );
+    expect(ground).toMatchObject({ width: 1, height: 1 });
+    expect(materialUploads).toEqual([
+      { bytes: layers.subarray(8), width: 1, height: 1, material: { kind: "layers", layers: 2 } },
+    ]);
+    const broken = await Effect.runPromiseExit(
+      texLoader.load("bad.srgba.png", (ask: any) => ask()),
+    );
+    expect(broken._tag).toBe("Failure");
+    expect(materialUploads).toHaveLength(1);
+    expect(loadCalls).toHaveLength(0);
     // 1. Two concurrent regions of the same atlas call loadImage and uploadImageBytes ONLY ONCE.
     const [r1, r2] = await Effect.runPromise(
       Effect.all(
@@ -1575,7 +1677,7 @@ vec4 effect(vec2 uv) {
     expect(uploads.length).toBe(2);
   });
 
-  test("sortDrawItems is stable across equal keys and encodeBase64 matches RFC 4648 without Buffer", () => {
+  test("sortDrawItems is stable across equal keys", () => {
     const items: NativeDrawItem[] = Array.from({ length: 50 }, (_, idx) => ({
       layer: 0,
       zIndex: 0,
@@ -1587,20 +1689,6 @@ vec4 effect(vec2 uv) {
     expect(items.map((item) => (item.emit as any).order)).toEqual(
       Array.from({ length: 50 }, (_, idx) => idx),
     );
-
-    const enc = (s: string) => encodeBase64(new TextEncoder().encode(s));
-    expect(enc("")).toBe("");
-    expect(enc("f")).toBe("Zg==");
-    expect(enc("fo")).toBe("Zm8=");
-    expect(enc("foo")).toBe("Zm9v");
-    expect(enc("foob")).toBe("Zm9vYg==");
-    expect(enc("fooba")).toBe("Zm9vYmE=");
-    expect(enc("foobar")).toBe("Zm9vYmFy");
-
-    const large = new Uint8Array(40_000);
-    for (let i = 0; i < large.length; i++) large[i] = (i * 31) & 0xff;
-    const encoded = encodeBase64(large);
-    expect(encoded.length).toBe(Math.ceil(large.length / 3) * 4);
   });
 
   test("shares canonical PrefabPortraitNotReadyError, defaults maxUnusedEntries to 0, and tracks scaleMode/rendered", () => {

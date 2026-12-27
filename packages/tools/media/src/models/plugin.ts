@@ -84,16 +84,23 @@ export const modelsPlugin = definePlugin({
                   animationVersion: 2,
                   ...(motion && { motion: sha256Hex(motionKind.serialize(motion)) }),
                 };
-                const packed = await cached(project, name, source, options, async () => {
-                  const result = await deliverModel(path, voxel ?? bytes, motion, signal);
-                  const inputs = readModelAnimation
-                    ? {
-                        ...("targets" in result && { targets: result.targets }),
-                        ...(motion && { sockets: motion.sockets, takes: motion.clips }),
-                      }
-                    : undefined;
-                  return serialize(await compileModel(path, result.bytes, inputs));
-                });
+                const packed = await cached(
+                  project,
+                  name,
+                  source,
+                  options,
+                  async () => {
+                    const result = await deliverModel(path, voxel ?? bytes, motion, signal);
+                    const inputs = readModelAnimation
+                      ? {
+                          ...("targets" in result && { targets: result.targets }),
+                          ...(motion && { sockets: motion.sockets, takes: motion.clips }),
+                        }
+                      : undefined;
+                    return serialize(await compileModel(path, result.bytes, inputs));
+                  },
+                  signal,
+                );
                 const {
                   descriptor,
                   siblings,

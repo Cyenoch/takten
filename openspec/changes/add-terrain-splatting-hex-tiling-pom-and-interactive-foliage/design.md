@@ -16,6 +16,18 @@
 
 ## Architecture & Decisions
 
+### Linear material layers for spatial shaders
+
+The shared spatial shader contract exposes a linear layer input and an explicit-gradient sample. A material supplies its texture once through the managed uniform writer. Layers keep separate mip chains and repeat independently. This lets the same draw combine a clamped landscape mask, repeating detail and authored tangent normals at different metre scales. Packing linear material channels preserves a single texture binding even when the shader chooses different layers on either side of a path.
+
+The renderer owns decoding, filtering, device recovery, residency and release. The engine compiler checks material channel access and emits equivalent WebGL2 and WebGPU samples. The game selects biome weights, colour, relief scale and wear. In particular, albedo transfer functions or alpha association would corrupt signed normal coordinates and roughness. A repeated subregion of a conventional atlas would also mix neighbouring tiles during minification.
+
+### Straight sRGB maps with an independent fourth channel
+
+An authored `*.srgba.png` is a single rectangular RGBA8 image. The build keeps the same lossless path as `*.layers.png` and writes bottom-up rows for spatial UVs. Native sRGB texture storage decodes the first three channels for filtering and keeps alpha linear. This preserves dark mask values and independent visibility data. Premultiplying into an eight-bit intermediate would discard RGB precision where visibility is low.
+
+The material binds the asset through the existing `map` input alongside `detail` and `layers`. Sampler views share one upload and mip chain while retaining their own wrap modes, UV transforms and quality settings. The source owns the pixels for device recovery. Release and hot reload retire the corresponding native storage.
+
 ### 1. Multi-Layer Height-Blended `TerrainSurface3D` & Triplanar Cliffs
 
 - Define `TerrainSurface3D` in `packages/features/graphics3d/src/components.ts`:

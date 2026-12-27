@@ -85,21 +85,24 @@ export const registerBackendRoutes = Effect.fn("Dev.backendRoutes")(function* (
       if (room && !paired && (!room.origin || refuseLoopbackOrigin(request, room.origin)))
         return unavailable(403);
       let peer: PeerLabel | undefined;
+      const round = paired?.round;
       let id: string | undefined;
       let path: string | undefined;
       if (paired) {
-        const match = /^([^/]+)\/([AB])\/([a-f0-9-]{36})(\/.*)$/.exec(rest);
+        const match = /^([^/]+)\/(\d+)\/([AB])\/([a-f0-9-]{36})(\/.*)$/.exec(rest);
         if (!match) return new Response(null, { status: 400 });
-        if (match[1] !== generation) return new Response(null, { status: 410 });
+        if (match[1] !== generation || match[2] !== String(round))
+          return new Response(null, { status: 410 });
         if (
           !paired.ownsViews(request) ||
           !paired.origin ||
           refuseLoopbackOrigin(request, paired.origin)
         )
           return new Response(null, { status: 403 });
-        peer = match[2] as PeerLabel;
-        id = match[3];
-        path = match[4]!;
+        peer = match[3] as PeerLabel;
+        id = match[4];
+        if (!paired.isAdmissionReady(peer, id)) return new Response(null, { status: 410 });
+        path = match[5]!;
         if (
           !path.startsWith(config.wsPrefix + "/") ||
           new URL(request.url).search ||
@@ -117,10 +120,14 @@ export const registerBackendRoutes = Effect.fn("Dev.backendRoutes")(function* (
         ...(path && { upstreamPath: path }),
         omitCookies: !!room,
         signal: AbortSignal.any([signal, abort]),
-        isStale: stale,
+        isStale: () =>
+          stale() || (!!paired && (paired.round !== round || !paired.isAdmissionReady(peer, id))),
+        onInvalidUpgrade() {
+          paired?.failGeneration(generation, "Peer " + peer + ": invalid handshake or protocol");
+        },
         registerBridge(bridge, protocol, headers) {
           bridges.add(bridge);
-          if (!paired || !peer || !id) return;
+          if (!paired || !peer || !id) return true;
           const raw = headers["x-takten-room-admission"];
           let decoded: string | undefined;
           if (typeof raw === "string") {
@@ -136,10 +143,9 @@ export const registerBackendRoutes = Effect.fn("Dev.backendRoutes")(function* (
               generation,
               "Peer " + peer + ": missing authenticated admission or protocol mismatch",
             );
-            bridge.destroy();
-            return;
+            return false;
           }
-          paired.registerPeerBridge(generation, peer, bridge, id, evidence.success);
+          return paired.registerPeerBridge(generation, peer, bridge, id, evidence.success);
         },
         unregisterBridge(bridge) {
           bridges.delete(bridge);

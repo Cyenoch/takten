@@ -630,6 +630,66 @@ describe("coming and going", () => {
 });
 
 describe("shared elements", () => {
+  test("immediate unmount retires shared origins even after a child has left", () => {
+    const { ui, frames } = setup(() => null);
+    ui.timeScale.set(0);
+    let previous: (() => void) | undefined;
+    for (const left of [20, 160, 340, 520]) {
+      const open = signal(true);
+      let card!: UiNode;
+      const dispose = ui.mount(
+        () =>
+          Show(
+            open,
+            () => (card = Box({ ...square, marginLeft: left, sharedId: "card", exit: false })),
+          ),
+        { exit: false },
+      );
+      previous?.();
+      frames();
+      expect(ui.rectOf(card).x).toBe(left);
+      expect(card.concealed).toBe(false);
+      expect(ui.shared.flying.size).toBe(0);
+      if (left === 160) open.set(false);
+      dispose();
+      previous = dispose;
+    }
+    expect(ui.motionPool.activeCount).toBe(0);
+  });
+
+  test("immediate unmount reveals the previous holder and preserves other shared transitions", () => {
+    let card!: UiNode;
+    let detail!: UiNode;
+    let badge!: UiNode;
+    const moveBadge = signal(false);
+    const { ui, frames } = setup(() => [
+      (card = Box({ ...square, sharedId: "card", hit: "block" })),
+      Show(
+        moveBadge,
+        () => (badge = Box({ ...square, sharedId: "badge", marginLeft: 500 })),
+        () => Box({ ...square, sharedId: "badge", marginLeft: 200, exit: false }),
+      ),
+    ]);
+    const dispose = ui.mount(
+      () => (detail = Box({ ...square, sharedId: "card", marginLeft: 350, crossfade: true })),
+      { exit: false },
+    );
+    frames(3);
+    expect(ui.shared.flying.has(detail)).toBe(true);
+    expect(card.paint.opacity).toBeLessThan(1);
+    moveBadge.set(true);
+    dispose();
+    expect(ui.shared.flying.has(detail)).toBe(false);
+    expect(ui.hitTest(50, 50)?.id).toBe(card.id);
+    expect(card.paint.opacity).toBe(1);
+    frames();
+    expect(ui.shared.flying.has(card)).toBe(false);
+    expect(ui.shared.flying.has(badge)).toBe(true);
+    expect(ui.rectOf(badge).x).toBeCloseTo(200);
+    frames(90);
+    expect(ui.rectOf(badge).x).toBe(500);
+  });
+
   const listAndDetail = (detail: () => UiChild) => {
     const open = signal(false);
     let card!: UiNode;

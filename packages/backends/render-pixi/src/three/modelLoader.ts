@@ -1,8 +1,10 @@
 import type { ResidencyPolicy } from "@takten/graphics3d";
 import { DataReader, readModelDescriptor3D, type ModelDescriptor3D } from "@takten/assets";
 import type { LoadedImage, PlatformApi } from "@takten/platform";
-import { Effect } from "effect";
+import type { GpuBackend } from "@takten/render";
+import { Deferred, Effect, Result } from "effect";
 import {
+  BufferAttribute,
   BufferGeometry,
   ClampToEdgeWrapping,
   LinearFilter,
@@ -22,7 +24,10 @@ import {
 } from "three";
 import { GLTFLoader, type GLTF } from "three/addons/loaders/GLTFLoader.js";
 import { clone } from "three/addons/utils/SkeletonUtils.js";
-import { shareModelTextures } from "./modelTextures";
+import { loadTextureImage } from "../textures";
+import { bytesOf, geometryByteLength } from "./measure";
+import { cloneModelBounds, prepareModelBounds } from "./modelBounds";
+import { shareModelTextures, textureStorage } from "./modelTextures";
 
 export type ModelFiles = Pick<
   PlatformApi,
@@ -37,6 +42,7 @@ export interface ModelSource {
   readonly slots: ReadonlyMap<Material, string>;
   readonly bytes: number;
   readonly resources: readonly (BufferGeometry | Material | Texture)[];
+  readonly geometryBytes: ReadonlyMap<BufferGeometry, number>;
   readonly dispose: () => void;
   /** One reference from the registry plus live clones and retained pictures. */
   references: number;
@@ -101,8 +107,24 @@ function checkBindings(gltf: DataReader) {
 function makeTexture(gltf: DataReader, index: number, images: LoadedImage[]) {
   const def = gltf.at("textures").item(index);
   const source = def.at("source").integer(0, images.length - 1);
-  const texture = new Texture(images[source]!.source);
+  const image = images[source]!;
+  const texture = new Texture(image.source);
+  if (
+    image.width <= 0 ||
+    image.height <= 0 ||
+    texture.width !== image.width ||
+    texture.height !== image.height
+  )
+    gltf
+      .at("images")
+      .item(source)
+      .fail(
+        `decoded image dimensions ${image.width}x${image.height} disagree with texture ${texture.width}x${texture.height}`,
+      );
   texture.flipY = false;
+  // Loading precedes device selection. Only the device's trilinear sampler views
+  // opt in to anisotropy, even if the host changed Three's global default.
+  texture.anisotropy = 1;
   texture.wrapS = texture.wrapT = RepeatWrapping;
   if (def.has("sampler")) {
     const sampler = gltf.at("samplers").item(def.at("sampler").integer());
@@ -156,6 +178,7 @@ function collectSource(model: GLTF, descriptor: ModelDescriptor3D, resources: Se
       }
     });
   }
+  for (const object of resources) if (object instanceof Mesh) prepareModelBounds(object);
   return slots;
 }
 
@@ -191,6 +214,7 @@ async function parseModel(
     const root = clone(scene);
     const nodes = new Map<number, Object3D>();
     function bind(original: Object3D, copy: Object3D) {
+      cloneModelBounds(original, copy);
       const index = model.parser.associations.get(original)?.nodes;
       if (index !== undefined) nodes.set(index, copy);
       for (let i = 0; i < original.children.length; i++)
@@ -224,41 +248,122 @@ async function parseModel(
 const failure = (part: string) => (cause: unknown) =>
   new Error(`${part}: ${String(cause)}`, { cause });
 
+function checkBudget(domain: string, required: number, available: number) {
+  if (!Number.isSafeInteger(required) || required > available)
+    throw new Error(`${domain} requires ${required} bytes, available ${available}`);
+}
+
 /** Source reservations live until the last clone or held picture retires. */
 export class ModelBudget {
   private source = 0;
   private staging = 0;
   private device = 0;
-  constructor(private readonly policy: ResidencyPolicy) {}
-  reserve(path: string, bytes: number, deviceBytes: number) {
-    for (const [domain, required, available] of [
-      ["source", bytes, this.policy.maxSourceBytes - this.source],
-      ["staging", bytes, this.policy.maxStagingBytes - this.staging],
-      ["estimated device", deviceBytes, this.policy.maxDeviceBytes - this.device],
-    ] as const) {
-      if (!Number.isSafeInteger(required) || required > available)
-        throw new Error(
-          path + " " + domain + " requires " + required + " bytes, available " + available,
-        );
+  private readonly live = new Map<
+    Map<BufferGeometry, number>,
+    Map<BufferAttribute, BufferAttribute["array"]>
+  >();
+  private backend: GpuBackend | Deferred.Deferred<void, Error>;
+
+  constructor(
+    private readonly policy: ResidencyPolicy,
+    backend: GpuBackend | "pending",
+  ) {
+    this.backend = backend === "pending" ? Deferred.makeUnsafe() : backend;
+  }
+
+  disconnect() {
+    this.backend = Deferred.makeUnsafe();
+  }
+
+  connect(backend: GpuBackend) {
+    if (this.live.size) {
+      const next = new Map<BufferGeometry, number>();
+      let delta = 0;
+      for (const [sizes, originals] of this.live) {
+        // WebGL binds widened joints as integer inputs, but skinIndex is a vec4.
+        if (backend === "webgl2") {
+          for (const [attribute, array] of originals) attribute.array = array;
+        }
+        const buffers = new Set<object>();
+        for (const [geometry, prior] of sizes) {
+          const size = geometryByteLength(geometry, backend === "webgpu", buffers);
+          next.set(geometry, size);
+          delta += size - prior;
+        }
+      }
+      checkBudget("estimated device", this.device + delta, this.policy.maxDeviceBytes);
+      for (const sizes of this.live.keys()) {
+        for (const geometry of sizes.keys()) sizes.set(geometry, next.get(geometry)!);
+      }
+      this.device += delta;
     }
+    const pending = this.backend;
+    this.backend = backend;
+    if (typeof pending !== "string") Deferred.doneUnsafe(pending, Effect.void);
+  }
+
+  failRecovery(error: Error) {
+    if (typeof this.backend !== "string") Deferred.doneUnsafe(this.backend, Effect.fail(error));
+  }
+
+  withBackend<A>(use: (backend: GpuBackend) => A) {
+    return Effect.gen({ self: this }, function* () {
+      while (typeof this.backend !== "string") yield* Deferred.await(this.backend);
+      // Select the layout and charge the revision in the same synchronous turn.
+      const backend = this.backend;
+      return yield* Effect.fromResult(Result.try(() => use(backend)));
+    });
+  }
+
+  reserve(bytes: number) {
+    checkBudget("source", bytes, this.policy.maxSourceBytes - this.source);
+    checkBudget("staging", bytes, this.policy.maxStagingBytes - this.staging);
     this.source += bytes;
     this.staging += bytes;
-    this.device += deviceBytes;
+    const geometryBytes = new Map<BufferGeometry, number>();
+    let textureBytes = 0;
     let state: "loading" | "resident" | "released" = "loading";
-    const publish = () => {
-      if (state === "loading") {
-        this.staging -= bytes;
-        state = "resident";
-      }
-    };
     return {
-      publish,
+      publish: (resources: ModelSource["resources"], textures: number) =>
+        this.withBackend((backend) => {
+          if (state !== "loading") return geometryBytes;
+          const buffers = new Set<object>();
+          let required = textures;
+          for (const resource of resources) {
+            if (!(resource instanceof BufferGeometry)) continue;
+            const size = geometryByteLength(resource, backend === "webgpu", buffers);
+            geometryBytes.set(resource, size);
+            required += size;
+          }
+          checkBudget("estimated device", required, this.policy.maxDeviceBytes - this.device);
+          this.device += required;
+          textureBytes = textures;
+          // Three replaces unnormalized narrow integer arrays on WebGPU upload.
+          // Keep the original views once per shared attribute without copying data.
+          const originals = new Map<BufferAttribute, BufferAttribute["array"]>();
+          for (const buffer of buffers) {
+            if (
+              buffer instanceof BufferAttribute &&
+              !buffer.normalized &&
+              buffer.array.BYTES_PER_ELEMENT < 4
+            )
+              originals.set(buffer, buffer.array);
+          }
+          this.live.set(geometryBytes, originals);
+          this.staging -= bytes;
+          state = "resident";
+          return geometryBytes;
+        }),
       release: () => {
         if (state === "released") return;
-        publish();
+        if (state === "loading") this.staging -= bytes;
+        else {
+          this.live.delete(geometryBytes);
+          this.device -= textureBytes;
+          for (const size of geometryBytes.values()) this.device -= size;
+        }
         state = "released";
         this.source -= bytes;
-        this.device -= deviceBytes;
       },
     };
   }
@@ -289,11 +394,9 @@ export const loadModel = Effect.fn("Render.loadModel")(function* (
     return yield* Effect.fail(
       new Error(path + ": missing decoded image budget, rebuild the model"),
     );
-  const imageBytes = descriptor.imageBytes ?? 0;
-  const textureCount = gltf.optional("textures", (f) => f.list().length, 0);
+  const bytes = bufferBytes + (descriptor.imageBytes ?? 0);
   const reservation = yield* Effect.try({
-    try: () =>
-      budget.reserve(path, bufferBytes + imageBytes, bufferBytes + 2 * imageBytes * textureCount),
+    try: () => budget.reserve(bytes),
     catch: failure(path),
   });
   const resources = new Set<Disposable>();
@@ -320,10 +423,13 @@ export const loadModel = Effect.fn("Render.loadModel")(function* (
       },
       { concurrency: "unbounded" },
     );
+    const webGPU = yield* budget
+      .withBackend((backend) => backend === "webgpu")
+      .pipe(Effect.mapError(failure(path)));
     const images = yield* Effect.forEach(
       descriptor.resources.slice(buffers.length),
       ({ path: part }) =>
-        files.loadImage(part).pipe(
+        loadTextureImage(files, part, "no-premultiply-alpha", webGPU).pipe(
           Effect.mapError(failure(part)),
           Effect.tap(({ source }) => Effect.sync(() => sources.add(source))),
           // A host decode can complete after cancellation. Take ownership before delivering it.
@@ -370,24 +476,31 @@ export const loadModel = Effect.fn("Render.loadModel")(function* (
           }
           clips.set(clip.name, clip);
         }
-        return { cloneScene, slots, clips };
+        const shared = [...resources].filter(
+          (item): item is BufferGeometry | Material =>
+            item instanceof BufferGeometry || item instanceof Material,
+        );
+        // Only resolved material bindings distinguish sampler views from separate storage.
+        const textures = shareModelTextures(shared.filter((item) => item instanceof Material));
+        let textureBytes = 0;
+        for (const texture of textures) {
+          resources.add(texture);
+          if (textureStorage(texture) === texture) textureBytes += bytesOf(texture);
+        }
+        return { cloneScene, slots, clips, textureBytes, resources: [...shared, ...textures] };
       },
       catch: failure(path),
     }).pipe(Effect.uninterruptible);
-    const bytes = bufferBytes + decoded;
-    const shared = [...resources].filter(
-      (item): item is BufferGeometry | Material =>
-        item instanceof BufferGeometry || item instanceof Material,
-    );
-    const textures = shareModelTextures(shared.filter((item) => item instanceof Material));
-    for (const texture of textures) resources.add(texture);
-    reservation.publish();
+    const { textureBytes, ...shared } = model;
+    const geometryBytes = yield* reservation
+      .publish(shared.resources, textureBytes)
+      .pipe(Effect.mapError(failure(path)));
     return {
       path,
       descriptor,
-      ...model,
+      ...shared,
+      geometryBytes,
       bytes,
-      resources: [...shared, ...textures],
       dispose,
       references: 1,
     } satisfies ModelSource;

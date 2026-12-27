@@ -9,7 +9,6 @@ type CallExpressionNode = Extract<Node, { type: "CallExpression" }>;
 type ImportDeclarationNode = Extract<Node, { type: "ImportDeclaration" }>;
 type ImportSpecifierNode = Extract<Node, { type: "ImportSpecifier" }>;
 type ImportNamespaceSpecifierNode = Extract<Node, { type: "ImportNamespaceSpecifier" }>;
-type ObjectExpressionNode = Extract<Node, { type: "ObjectExpression" }>;
 type FunctionDeclarationNode = Extract<Node, { type: "FunctionDeclaration" }>;
 type ClassDeclarationNode = Extract<Node, { type: "ClassDeclaration" }>;
 type VariableDeclarationNode = Extract<Node, { type: "VariableDeclaration" }>;
@@ -101,15 +100,6 @@ function unwrapTsExpression(node: ExpressionNode): ExpressionNode {
   return cur;
 }
 
-function isUndefinedExpr(node: ExpressionNode): boolean {
-  const unwrapped = unwrapTsExpression(node);
-  if (unwrapped.type === "Identifier" && unwrapped.name === "undefined") return true;
-  if (unwrapped.type === "UnaryExpression" && unwrapped.operator === "void") {
-    return unwrapped.argument.type === "NumericLiteral" || unwrapped.argument.type === "Identifier";
-  }
-  return false;
-}
-
 function isSimpleIdExpr(node: ExpressionNode): boolean {
   const unwrapped = unwrapTsExpression(node);
   return (
@@ -117,33 +107,6 @@ function isSimpleIdExpr(node: ExpressionNode): boolean {
     unwrapped.type === "NumericLiteral" ||
     unwrapped.type === "BooleanLiteral"
   );
-}
-
-function isSimplePropsObject(
-  node: ObjectExpressionNode,
-): "props-only" | "safe-area-only" | "unknown" {
-  if (node.properties.length === 0) return "props-only";
-  let safeAreaValue: ExpressionNode | undefined;
-  let count = 0;
-  for (const prop of node.properties) {
-    if (prop.type !== "ObjectProperty") return "unknown";
-    if (prop.computed) return "unknown";
-    const keyName =
-      prop.key.type === "Identifier"
-        ? prop.key.name
-        : prop.key.type === "StringLiteral"
-          ? prop.key.value
-          : undefined;
-    if (keyName === undefined) return "unknown";
-    count++;
-    if (keyName === "safeArea") safeAreaValue = prop.value as ExpressionNode;
-  }
-  if (safeAreaValue === undefined) return "props-only";
-  const unwrapped = unwrapTsExpression(safeAreaValue);
-  if (count === 1 && (unwrapped.type === "BooleanLiteral" || isUndefinedExpr(safeAreaValue))) {
-    return "safe-area-only";
-  }
-  return "unknown";
 }
 
 function collectPatternNames(pattern: PatternNode, out: string[]): void {
@@ -387,125 +350,49 @@ function buildProdMountCall(
   for (let i = 0; i < Math.min(args.length, 5); i++) {
     if (args[i]!.type === "SpreadElement") return { replacement: "", ok: false };
   }
-  const uiExpr = args[0] as ExpressionNode;
-  const idExpr = args[1] as ExpressionNode;
-  const viewExpr = args[2] as ExpressionNode;
-  const uiText = sliceAndConsumeEdits(code, uiExpr.start!, uiExpr.end!, edits);
-  const simpleId = isSimpleIdExpr(idExpr);
-  const idText = simpleId ? "" : sliceAndConsumeEdits(code, idExpr.start!, idExpr.end!, edits);
-  const viewText = sliceAndConsumeEdits(code, viewExpr.start!, viewExpr.end!, edits);
-  const unwrappedView = unwrapTsExpression(viewExpr);
+  const ui = args[0] as ExpressionNode;
+  const id = args[1] as ExpressionNode;
+  const view = args[2] as ExpressionNode;
+  const props = args[3];
+  const options = args[4];
+  const source = (node: Node) => {
+    const text = sliceAndConsumeEdits(code, node.start!, node.end!, edits);
+    return node.type === "SequenceExpression" ? `(${text})` : text;
+  };
+  const simpleId = isSimpleIdExpr(id);
+  const unwrappedView = unwrapTsExpression(view);
   const simpleView =
     unwrappedView.type === "Identifier" ||
     unwrappedView.type === "ArrowFunctionExpression" ||
     unwrappedView.type === "FunctionExpression";
-  const receiverUi = formatReceiver(uiExpr, uiText);
-
-  if (args.length === 3) {
-    if (simpleId && simpleView) {
-      return { replacement: `${receiverUi}.mount(${viewText})`, ok: true };
-    }
-    if (simpleId) {
-      return {
-        replacement: `((__u, __v) => __u.mount(() => __v()))(${uiText}, ${viewText})`,
-        ok: true,
-      };
-    }
-    const callBody = simpleView ? `__u.mount(__v)` : `__u.mount(() => __v())`;
-    return {
-      replacement: `((__u, _id, __v) => ${callBody})(${uiText}, ${idText}, ${viewText})`,
-      ok: true,
-    };
+  if (!props && simpleId && simpleView) {
+    return { replacement: `${formatReceiver(ui, source(ui))}.mount(${source(view)})`, ok: true };
   }
 
-  const arg4 = args[3] as ExpressionNode;
-  const arg4Undefined = isUndefinedExpr(arg4);
-  const arg4Text = arg4Undefined ? "" : sliceAndConsumeEdits(code, arg4.start!, arg4.end!, edits);
-
-  if (args.length === 4) {
-    if (arg4Undefined) {
-      if (simpleId && simpleView) {
-        return { replacement: `${receiverUi}.mount(${viewText})`, ok: true };
-      }
-      if (simpleId) {
-        return {
-          replacement: `((__u, __v) => __u.mount(() => __v()))(${uiText}, ${viewText})`,
-          ok: true,
-        };
-      }
-      const callBody = simpleView ? `__u.mount(__v)` : `__u.mount(() => __v())`;
-      return {
-        replacement: `((__u, _id, __v) => ${callBody})(${uiText}, ${idText}, ${viewText})`,
-        ok: true,
-      };
-    }
-    const unwrappedArg4 = unwrapTsExpression(arg4);
-    if (unwrappedArg4.type === "ObjectExpression") {
-      const shape = isSimplePropsObject(unwrappedArg4);
-      if (shape === "props-only") {
-        // Bind props eagerly in left-to-right order so reactive watches inside ui.mount never track props setup.
-        return simpleId
-          ? {
-              replacement: `((__u, __v, __p) => __u.mount(() => __v(__p)))(${uiText}, ${viewText}, ${arg4Text})`,
-              ok: true,
-            }
-          : {
-              replacement: `((__u, _id, __v, __p) => __u.mount(() => __v(__p)))(${uiText}, ${idText}, ${viewText}, ${arg4Text})`,
-              ok: true,
-            };
-      }
-      if (
-        shape === "safe-area-only" &&
-        (unwrappedView.type === "ArrowFunctionExpression" ||
-          unwrappedView.type === "FunctionExpression") &&
-        unwrappedView.params.length === 0
-      ) {
-        return simpleId
-          ? {
-              replacement: `${receiverUi}.mount(${viewText}, ${arg4Text})`,
-              ok: true,
-            }
-          : {
-              replacement: `((__u, _id, __v, __o) => __u.mount(__v, __o))(${uiText}, ${idText}, ${viewText}, ${arg4Text})`,
-              ok: true,
-            };
-      }
-    }
-    const guardParams = simpleId ? "__u, __v, __a" : "__u, _id, __v, __a";
-    const guardArgs = simpleId
-      ? `${uiText}, ${viewText}, ${arg4Text}`
-      : `${uiText}, ${idText}, ${viewText}, ${arg4Text}`;
-    return {
-      replacement: `((${guardParams}) => typeof __a === "object" && __a !== null && !Array.isArray(__a) && Object.keys(__a).length > 0 && Object.keys(__a).every((__k) => __k === "safeArea") && (typeof __a.safeArea === "boolean" || __a.safeArea === undefined) && __v.length === 0 ? __u.mount(__v, __a) : __u.mount(() => __v(__a)))(${guardArgs})`,
-      ok: true,
-    };
+  // Evaluate each expression once, in call order, before the reactive mount starts.
+  const params = ["__u"];
+  const values = [source(ui)];
+  if (!simpleId) {
+    params.push("_id");
+    values.push(source(id));
   }
-
-  const arg5 = args[4] as ExpressionNode;
-  const arg5Text = sliceAndConsumeEdits(code, arg5.start!, arg5.end!, edits);
-  if (arg4Undefined) {
-    if (simpleId && simpleView) {
-      return { replacement: `${receiverUi}.mount(${viewText}, ${arg5Text})`, ok: true };
-    }
-    return simpleId
-      ? {
-          replacement: `((__u, __v, __o) => __u.mount(() => __v(), __o))(${uiText}, ${viewText}, ${arg5Text})`,
-          ok: true,
-        }
-      : {
-          replacement: `((__u, _id, __v, __o) => __u.mount(() => __v(), __o))(${uiText}, ${idText}, ${viewText}, ${arg5Text})`,
-          ok: true,
-        };
+  params.push("__v");
+  values.push(source(view));
+  let factory = simpleView ? "__v" : "() => __v()";
+  if (props) {
+    params.push("__p");
+    values.push(source(props));
+    factory = "() => __p === void 0 ? __v() : __v(__p)";
   }
-  return simpleId
-    ? {
-        replacement: `((__u, __v, __p, __o) => __u.mount(() => __v(__p), __o))(${uiText}, ${viewText}, ${arg4Text}, ${arg5Text})`,
-        ok: true,
-      }
-    : {
-        replacement: `((__u, _id, __v, __p, __o) => __u.mount(() => __v(__p), __o))(${uiText}, ${idText}, ${viewText}, ${arg4Text}, ${arg5Text})`,
-        ok: true,
-      };
+  if (options) {
+    params.push("__o");
+    values.push(source(options));
+  }
+  const mount = `__u.mount(${factory}${options ? ", __o" : ""})`;
+  return {
+    replacement: `((${params.join(", ")}) => ${mount})(${values.join(", ")})`,
+    ok: true,
+  };
 }
 
 function applyTextEdits(code: string, edits: readonly TextEdit[]): string {
@@ -1245,10 +1132,13 @@ export function transformUiHotMountSource(
           const built = buildProdMountCall(code, args, edits);
           if (!built.ok) return;
           if (calleeRefNode) recordRef(calleeRefNode);
+          // A lowered call can start with "(" and continue the previous line. Babel's
+          // statement parent is a list item, so unbraced branches keep their bodies.
+          const startsStatement = callPath.getStatementParent()?.node.start === callPath.node.start;
           edits.push({
             start: callPath.node.start!,
             end: callPath.node.end!,
-            text: built.replacement,
+            text: startsStatement ? `;${built.replacement}` : built.replacement,
           });
           return;
         }
@@ -1307,12 +1197,11 @@ export function transformUiHotMountSource(
             : args.length === 4
               ? ", undefined, "
               : ", ";
-        const tail = code.slice(lastArg.end!, callPath.node.end! - 1);
-        const newlineCount = (tail.match(/\n/g) ?? []).length;
+        const insert = findLastArgInsertion(code, lastArg.end!, callPath.node.end! - 1);
         edits.push({
-          start: lastArg.end!,
-          end: callPath.node.end! - 1,
-          text: `${padding}${metaLiteral}${"\n".repeat(newlineCount)}`,
+          start: insert.pos,
+          end: insert.end,
+          text: `${padding}${metaLiteral}`,
         });
       },
     },

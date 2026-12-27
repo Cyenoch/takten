@@ -29,3 +29,21 @@ Floating feedback SHALL capture the world hit point at delivery, suppress duplic
 
 - **WHEN** two seats display hits on the same actor, the pool fills, the actor is recycled and the timeline rewinds
 - **THEN** each view has independent totals, retirement identifies its priority decision and the replacement and restored view inherit no stale value
+
+#### Scenario: A second value appears while the first is rising
+
+- **WHEN** hits with different looks arrive at the same visible point in a stationary view and one total grows during the overlap
+- **THEN** placement SHALL keep their animated digits apart when a free candidate exists and preserve the captured world point through zoom and reprojection
+- **AND** an optional offset SHALL move the label in layer units after projection without changing visibility of the source point
+
+#### Scenario: Turn the camera toward another target
+
+- **WHEN** a rising number would overlap a game-reserved screen region after reprojection
+- **THEN** placement SHALL clear the region within the current view and safe area, or conceal the number until it fits again
+- **AND** the number SHALL keep its original world point and lifetime
+
+#### Scenario: Correct one hit in a total
+
+- **WHEN** a rollback removes or replaces one of several merged once-event deliveries
+- **THEN** the displayed amount SHALL include each surviving delivery once, anchored to the earliest surviving hit
+- **AND** when a correction spans several displayed frames, the pool SHALL exclude unconfirmed amounts and restore reclaimed deliveries once within their original lifetime, subject to pool capacity

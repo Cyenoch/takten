@@ -6,6 +6,10 @@
   "type": "module",
   "description": "Input recording, replay with a first-divergence report, and seeking.",
   "exports": {
+    "./encoding": {
+      "types": "./src/encoding.ts",
+      "default": "./src/encoding.ts"
+    },
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"

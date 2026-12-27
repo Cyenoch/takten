@@ -5,7 +5,7 @@ import { ColorAdjust } from "@takten/render";
 import { setText, Text2D, textPlugin } from "@takten/text";
 import { addTransform, addTransform3D } from "@takten/transform";
 import { Effect } from "effect";
-import { Mesh, MeshBasicMaterial, PlaneGeometry } from "three";
+import { Group, Mesh, MeshBasicMaterial, PlaneGeometry } from "three";
 import { pixiText, type PixiRender } from "../src/index";
 import { textPlatform } from "./checks";
 
@@ -153,7 +153,40 @@ async function preparation() {
     world.add(actor, Primitive3D, { kind: "box" });
     world.add(actor, Surface3D, { kind: "basic", color: 0x3399cc });
     const progress: number[] = [];
-    await Effect.runPromise(render.prepare((n) => progress.push(n)));
+    const prepare = () => Effect.runPromise(render.prepare((n) => progress.push(n)));
+    if (BACKEND === "webgl2") {
+      const gl = s.canvas.getContext("webgl2")!;
+      const link = gl.linkProgram;
+      const use = gl.useProgram;
+      const linked = new Set<WebGLProgram>();
+      const used = new Set<WebGLProgram>();
+      gl.linkProgram = (program) => {
+        link.call(gl, program);
+        if (
+          gl
+            .getAttachedShaders(program)
+            ?.some((shader) =>
+              gl.getShaderSource(shader)?.includes("#define SHADER_TYPE MeshBasicMaterial"),
+            )
+        )
+          linked.add(program);
+      };
+      gl.useProgram = (program) => {
+        use.call(gl, program);
+        if (program && linked.has(program)) used.add(program);
+      };
+      try {
+        await prepare();
+        check(
+          "preparation compiles and uses one offscreen program for the box",
+          linked.size === 1 && used.size === 1,
+          { linked: linked.size, used: used.size },
+        );
+      } finally {
+        gl.linkProgram = link;
+        gl.useProgram = use;
+      }
+    } else await prepare();
     const before = await Effect.runPromiseExit(render.screenshot());
     check(
       "preparation warms the camera and ID variants before publishing a frame",
@@ -165,13 +198,25 @@ async function preparation() {
     );
     let attached = 0,
       detached = 0;
-    helper.position.z = 1;
+    const rig = new Group();
+    rig.add(helper);
+    const unused = new Group();
+    unused.visible = false;
+    let hiddenUpdates = 0;
+    const update = unused.updateMatrixWorld;
+    unused.updateMatrixWorld = function (force) {
+      hiddenUpdates++;
+      update.call(this, force);
+    };
     (render as PixiRender).setSpatialOverlay((scene) => {
       attached++;
-      scene.add(helper);
+      rig.position.z = attached * 0.25;
+      helper.position.z = attached * 0.5;
+      scene.add(rig, unused);
       return () => {
         detached++;
-        helper.removeFromParent();
+        rig.removeFromParent();
+        unused.removeFromParent();
       };
     });
     const probe = helper.clone();
@@ -186,7 +231,8 @@ async function preparation() {
       "capture omits editor helpers and removes them after the viewport draw",
       attached === 1 &&
         detached === 1 &&
-        !helper.parent &&
+        !rig.parent &&
+        helper.matrixWorld.elements[14] === 0.75 &&
         !probe.parent &&
         close([pixel], [[51, 153, 204]]),
       { attached, detached, pixel },
@@ -211,6 +257,11 @@ async function preparation() {
       "removing an inspector preserves other overlays and simulation state",
       attached === 2 && detached === 2 && hash === world.stateHash(),
       { attached, detached },
+    );
+    check(
+      "a reattached overlay updates its descendants while hidden roots stay idle",
+      helper.matrixWorld.elements[14] === 1.5 && !unused.parent && !hiddenUpdates,
+      { z: helper.matrixWorld.elements[14], hiddenUpdates },
     );
     s.app.stepN(1);
     const advanced = await Effect.runPromiseExit(render.screenshot());
@@ -318,6 +369,7 @@ async function failedShader() {
 export const SPATIAL_COMPOSITION_SUITES = {
   "spatial-composition": composition,
   "spatial-hud": changingHud,
+  "spatial-startup": async () => (await import("./spatialStartup")).startup(),
   "spatial-preparation": preparation,
   ...(BACKEND === "webgl2" && { "spatial-preparation-failure": failedShader }),
 };

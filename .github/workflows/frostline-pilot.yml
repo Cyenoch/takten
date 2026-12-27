@@ -30,8 +30,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Build Frostline web and room-container artifacts
         run: |
-          bun packages/tools/cli/src/main.ts build examples/frostline --target web
-          bun packages/tools/cli/src/main.ts build examples/frostline --target server --room-container
+          bun packages/tools/cli/src/main.ts build examples/suncrest --target web
+          bun packages/tools/cli/src/main.ts build examples/suncrest --target server --room-container
       - name: Log in to GitHub Container Registry
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -46,7 +46,7 @@ jobs:
 
           CTX=$(mktemp -d)
           trap 'rm -rf "${CTX}"' EXIT
-          cp -R examples/frostline/dist/web "${CTX}/web"
+          cp -R examples/suncrest/dist/web "${CTX}/web"
           cat <<'EOF' > "${CTX}/default.conf"
           server {
               listen 80;
@@ -110,7 +110,7 @@ jobs:
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             -t "${SERVER_IMG}:${SHA}" \
-            examples/frostline/dist/server
+            examples/suncrest/dist/server
 
           docker build \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \

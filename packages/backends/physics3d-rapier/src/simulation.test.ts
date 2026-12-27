@@ -4,6 +4,7 @@ import { runTest } from "@takten/core/testing";
 import { SnapshotRing, type EntityId, type ComponentInit } from "@takten/ecs";
 import {
   Collider3D,
+  createHitBuffer3D,
   PhysicsTransition3D,
   Joint3D,
   JointBodyA3D,
@@ -61,7 +62,7 @@ function spawn(
 }
 function captureHistory({ world }: App) {
   return (["full", "pages"] as const).map((storage) => {
-    const ring = new SnapshotRing(world, 2, { storage, maxBytes: 8 << 20 });
+    const ring = new SnapshotRing(world, 2, { storage });
     ring.capture(world);
     return ring;
   });
@@ -148,8 +149,8 @@ test.each(["full", "pages"] as const)(
       const { world } = app;
       const id = spawn(app, 0, 3);
       app.step();
-      const ring = new SnapshotRing(world, 3, { storage, maxBytes: 8 << 20 });
-      const image = [...app.resources.values()].find((def) => def.name.startsWith("Physics3D:v3:"));
+      const ring = new SnapshotRing(world, 3, { storage });
+      const image = [...app.resources.values()].find((def) => def.name.startsWith("Physics3D:v6:"));
       if (!image || image.kind !== "resizableRaw") throw new Error("Missing solver image");
       const data = world.rawResource(image);
       data[36] = data[36]! ^ 1;
@@ -379,6 +380,53 @@ for (const type of ["fixed", "spherical", "prismatic", "revolute"] as const)
       }
     }));
 
+test.each([
+  [128, 128],
+  [256, 256],
+  [309, 335], // The sensor toggles the solver payload across 512 KiB.
+  [416, 416],
+])("paged history shares %i by %i terrain across sensor hits", (rows, columns) => {
+  const heights = Float32Array.from(
+    { length: (rows + 1) * (columns + 1) },
+    (_, i) => i / (rows * columns),
+  );
+  const terrain = geometryCatalog3D([
+    {
+      name: "slope",
+      kind: "heightfield",
+      rows,
+      columns,
+      width: 128,
+      depth: 128,
+      heights,
+    },
+  ]);
+  return scenario((app, physics) => {
+    const { world } = app;
+    spawn(app, 0, 0, "fixed", { shape: "heightfield", geometry: 0 });
+    const sensor = spawn(app, 0, 3, "fixed", { sensor: true });
+    const actor = spawn(app, 2, 3, "kinematic");
+    const ring = new SnapshotRing(world, 60, { storage: "pages" });
+    app.step();
+    for (let step = 0; step < 60; step++) {
+      physics.teleport(actor, { x: (step % 2) * 2, y: 3, z: 0 }, "clear");
+      app.step();
+      ring.capture(world);
+    }
+    expect(ring.count).toBe(60);
+    const { sharedPages, peakBytes, logicalBytes } = ring.stats();
+    expect(sharedPages).toBeGreaterThan(0);
+    expect(logicalBytes - peakBytes).toBeGreaterThanOrEqual(heights.byteLength * (ring.count - 1));
+    const hash = world.stateHash();
+    expect(physics.pairs()).toEqual([]);
+    expect(ring.restore(world, world.tick - 1)).toBe(true);
+    expect(physics.pairs()).toMatchObject([{ a: sensor, b: actor, sensor: true }]);
+    physics.teleport(actor, { x: 2, y: 3, z: 0 }, "clear");
+    app.step();
+    expect(world.stateHash()).toBe(hash);
+  }, terrain);
+});
+
 test("a moving hull lands on an indexed ramp beside asymmetric terrain, with stable heights after restore", () => {
   const rows = 8,
     columns = 4;
@@ -522,7 +570,7 @@ test.each(["full", "pages"] as const)(
       const box = spawn(app, 0, 2);
       app.step();
       const checkpoint = world.snapshot();
-      const ring = new SnapshotRing(world, 2, { storage, maxBytes: 8 << 20 });
+      const ring = new SnapshotRing(world, 2, { storage });
       ring.capture(world);
       const off = world.observe(RigidBody3D, {
         onAdd: () => () => {
@@ -647,3 +695,454 @@ test("Rapier image capacity overflow throws structured physics3d CapacityError, 
     }),
     platform,
   ));
+
+test("terrain rays cover four metre grid lines and retain the exact footprint after restore", () => {
+  const cells = 500;
+  const catalog = geometryCatalog3D([
+    {
+      name: "ground",
+      kind: "heightfield",
+      rows: cells,
+      columns: cells,
+      width: 2000,
+      depth: 2000,
+      heights: new Float32Array((cells + 1) ** 2),
+    },
+  ]);
+  return runTest(
+    Effect.map(game(32, catalog, rapierPhysics3d({ imageBytes: 2 * 1024 * 1024 })), (app) => {
+      const physics = app.get(Physics3D);
+      const ground = spawn(app, 0, 0, "fixed", { shape: "heightfield", geometry: 0, surface: 17 });
+      app.step();
+      const saved = app.world.snapshot();
+      const hit = createHitBuffer3D();
+      const sample = () => {
+        for (const x of [-1000, -508, -492, 0, 1000]) {
+          const start = { x, y: 12, z: -508 };
+          expect(physics.occluded(start, down, 12)).toBe(true);
+          expect(physics.rayFirst(start, down, 12, hit)).toBe(true);
+          expect(hit).toMatchObject({
+            collider: ground,
+            surface: 17,
+            distance: 12,
+            normal: { y: 1 },
+          });
+          expect(physics.ray(start, down, 12)[0]).toEqual(hit);
+          expect(physics.occluded(start, down, 11.99)).toBe(false);
+        }
+        const diagonal = physics.ray({ x: -524, y: 12, z: -508 }, { x: 4, y: -3, z: 0 }, 21)[0]!;
+        expect(diagonal.distance).toBeCloseTo(20, 4);
+        expect(diagonal.point!.x).toBeCloseTo(-508, 4);
+        expect(physics.ray({ x: 1000.01, y: 5, z: 0 }, down, 6)).toEqual([]);
+      };
+      sample();
+      app.world.destroyImmediate(ground);
+      app.step();
+      expect(physics.ray({ x: -508, y: 5, z: -508 }, down, 6)).toEqual([]);
+      app.world.restore(saved);
+      sample();
+    }),
+    platform,
+  );
+});
+
+for (const [columns, rows, crease] of [
+  [8, 8, 4],
+  [10, 6, 4],
+  [2, 1, 0],
+] as const) {
+  test(`rays on either side of the crease in a ${columns} × ${rows} terrain keep the incident face`, () => {
+    const width = columns * 4;
+    const catalog = geometryCatalog3D([
+      {
+        name: "crease",
+        kind: "heightfield",
+        columns,
+        rows,
+        width,
+        depth: rows * 4,
+        heights: Array.from({ length: (columns + 1) * (rows + 1) }, (_, i) =>
+          Math.abs(Math.floor(i / (rows + 1)) * 4 - width / 2 - crease),
+        ),
+      },
+    ]);
+    return scenario((app, physics) => {
+      const terrain = spawn(app, 0, 0, "fixed", {
+        shape: "heightfield",
+        geometry: 0,
+      });
+      app.step();
+      const saved = app.world.snapshot();
+      const hit = createHitBuffer3D();
+      const verify = () => {
+        // Snapping either adjacent float32 value to the grid line loses a slope.
+        const sides = crease === 0 ? [-(2 ** -149), 2 ** -149] : [4 - 2 ** -22, 4 + 2 ** -21];
+        for (const x of sides) {
+          for (const y of [-3, 3]) {
+            for (const z of [-4, 0, 4]) {
+              const start = { x, y: Math.abs(x - crease) - y, z: -z };
+              const direction = { x: 0, y, z };
+              const distance = z === 0 ? 3 : 5;
+              expect(physics.rayFirst(start, direction, distance, hit)).toBe(true);
+              expect(hit.collider).toBe(terrain);
+              expect(hit.distance).toBe(distance);
+              expect(hit.normal.x / hit.normal.y).toBeCloseTo(Math.sign(crease - x), 6);
+              expect(hit.normal.y * y).toBeLessThan(0);
+              expect(physics.ray(start, direction, distance)).toEqual([hit]);
+              expect(physics.occluded(start, direction, distance)).toBe(true);
+              expect(physics.occluded(start, direction, distance - 0.00001)).toBe(false);
+            }
+          }
+        }
+      };
+      verify();
+      app.world.restore(saved);
+      verify();
+    }, catalog);
+  });
+}
+
+test("a ray touching only a terrain corner returns the inclusive endpoint from both sides", () => {
+  const catalog = geometryCatalog3D([
+    {
+      name: "slope",
+      kind: "heightfield",
+      columns: 1,
+      rows: 1,
+      width: 4,
+      depth: 4,
+      heights: [0, 0, 0.625, 0.625],
+    },
+  ]);
+  return scenario((app, physics) => {
+    const terrain = spawn(app, 0, 0, "fixed", {
+      shape: "heightfield",
+      geometry: 0,
+    });
+    app.step();
+    const hit = createHitBuffer3D();
+    const distance = Math.sqrt(5 * 5 + 19 * 19 + 1);
+    for (const sign of [-1, 1]) {
+      const direction = { x: -5 * sign, y: 19 * sign, z: sign };
+      const origin = {
+        x: -2 - direction.x,
+        y: -direction.y,
+        z: -2 - direction.z,
+      };
+      expect(physics.rayFirst(origin, direction, distance, hit)).toBe(true);
+      expect(hit.distance).toBe(Math.fround(distance));
+      expect(Math.sign(hit.normal.y)).toBe(-sign);
+      expect(hit.normal.x / hit.normal.y).toBeCloseTo(-0.625 / 4, 6);
+      expect(physics.ray(origin, direction, distance)).toEqual([hit]);
+      expect(physics.occluded(origin, direction, distance, { exclude: [terrain] })).toBe(false);
+      expect(physics.occluded(origin, direction, distance - 0.0001)).toBe(false);
+      expect(physics.occluded({ ...origin, z: origin.z - 0.0001 }, direction, distance + 1)).toBe(
+        false,
+      );
+    }
+    const start = { x: -22, y: 80, z: 0 };
+    const slant = { x: 0.25, y: -1, z: 0 };
+    expect(physics.rayFirst(start, slant, 83, hit)).toBe(true);
+    expect(hit.point.x).toBeCloseTo(-2, 5);
+    expect(hit.point.y).toBeCloseTo(0, 5);
+  }, catalog);
+});
+
+test("terrain rays starting on a slope distinguish entry, departure and a later crossing", () => {
+  const catalog = geometryCatalog3D([
+    {
+      name: "valley",
+      kind: "heightfield",
+      columns: 2,
+      rows: 1,
+      width: 4,
+      depth: 4,
+      heights: [2, 2, 0, 0, 2, 2],
+    },
+  ]);
+  return scenario((app, physics) => {
+    const ground = spawn(app, 0, 0, "fixed", {
+      shape: "heightfield",
+      geometry: 0,
+      surface: 17,
+    });
+    const lower = spawn(app, -2, -4, "fixed", {
+      shape: "heightfield",
+      geometry: 0,
+      surface: 33,
+    });
+    app.step();
+    const start = { x: -1, y: 1, z: 0 };
+    const hit = createHitBuffer3D();
+    expect(physics.rayFirst(start, down, 0, hit)).toBe(true);
+    expect(hit).toMatchObject({
+      collider: ground,
+      initialOverlap: false,
+      distance: 0,
+      surface: 17,
+    });
+    expect(hit.normal.x).toBeCloseTo(Math.SQRT1_2, 6);
+    expect(physics.occluded(start, { x: 0, y: 0, z: 1 }, 3)).toBe(false);
+    expect(physics.occluded(start, { x: 0, y: 1, z: 0 }, 3)).toBe(false);
+    expect(physics.rayFirst(start, right, 3, hit)).toBe(true);
+    expect(hit.distance).toBe(2);
+    expect(hit.normal.x).toBeCloseTo(-Math.SQRT1_2, 6);
+    expect(physics.ray(start, right, 3)).toEqual([hit]);
+
+    const from = { ...start, y: 3 };
+    const hits = physics.ray(from, down, 8);
+    expect(hits.map((h) => h.collider)).toEqual([ground, lower]);
+    expect(hits[0]!.normal!.x).toBeGreaterThan(0);
+    expect(hits[1]!.normal!.x).toBeLessThan(0);
+    const saved = app.world.snapshot();
+    app.world.restore(saved);
+    const before = physics.queryStats();
+    Object.assign(hit.point, from);
+    Object.assign(hit.normal, down);
+    expect(physics.rayFirst(hit.point, hit.normal, 8, hit)).toBe(true);
+    expect(hits[0]!).toEqual(hit);
+    expect(physics.rayFirst(from, down, 8, hit, { exclude: ground })).toBe(true);
+    expect(hits[1]!).toEqual(hit);
+    expect(physics.queryStats()).toMatchObject({
+      jsAllocs: before.jsAllocs,
+      wasmAllocs: before.wasmAllocs,
+      resultWrappers: before.resultWrappers,
+    });
+  }, catalog);
+});
+
+test("horizontal rays crossing both halves of one cell take the nearest face in either direction", () => {
+  const catalog = geometryCatalog3D([
+    {
+      name: "ridge",
+      kind: "heightfield",
+      columns: 1,
+      rows: 1,
+      width: 2,
+      depth: 2,
+      heights: [0, 2, 2, 0],
+    },
+  ]);
+  return scenario((app, physics) => {
+    spawn(app, 0, 0, "fixed", { shape: "heightfield", geometry: 0 });
+    app.step();
+    for (const sign of [-1, 1]) {
+      const start = { x: -2 * sign, y: 1, z: -2 * sign };
+      const direction = { x: sign, y: 0, z: sign };
+      const hit = createHitBuffer3D();
+      expect(physics.rayFirst(start, direction, 6, hit)).toBe(true);
+      expect(hit.point.x).toBeCloseTo(-0.5 * sign, 6);
+      expect(hit.point.z).toBeCloseTo(-0.5 * sign, 6);
+      expect(hit.normal.x / hit.normal.y).toBeCloseTo(-sign, 6);
+      expect(physics.ray(start, direction, 6)).toEqual([hit]);
+      expect(physics.occluded(start, direction, 2)).toBe(false);
+    }
+  }, catalog);
+});
+
+test("asymmetric terrain clips incoming rays, transforms normals and keeps solid ground", () => {
+  const field = { kind: "heightfield", rows: 7, columns: 10, width: 40, depth: 14 } as const;
+  const catalog = geometryCatalog3D([
+    {
+      ...field,
+      name: "a",
+      heights: Array.from({ length: 88 }, (_, i) => 1 + Math.floor(i / 8) / 4 + (i % 8) / 8),
+    },
+    { ...field, name: "b", heights: new Float32Array(88) },
+  ]);
+  return scenario((app, physics) => {
+    const ground = spawn(app, 6, 3, "fixed", {
+      shape: "heightfield",
+      x: 2,
+      qy: 1,
+      qw: 0,
+      geometry: 0,
+    });
+    app.step();
+    const start = { x: 16, y: 17, z: 3 };
+    const diagonal = { x: -4, y: -3, z: 0 };
+    const hit = createHitBuffer3D();
+    const sample = () => {
+      expect(physics.rayFirst(start, down, 14, hit)).toBe(true);
+      expect(hit.point.y).toBeCloseTo(5, 5);
+      expect(hit.normal.x / hit.normal.y).toBeCloseTo(1 / 16, 5);
+      expect(hit.normal.z / hit.normal.y).toBeCloseTo(1 / 16, 5);
+      const edge = { x: -12, y: 17, z: -7 };
+      expect(physics.rayFirst(edge, down, 18, hit)).toBe(true);
+      expect(hit.point.y).toBeCloseTo(7.375, 5);
+      expect(hit.normal.x / hit.normal.y).toBeCloseTo(1 / 16, 5);
+      expect(hit.normal.z / hit.normal.y).toBeCloseTo(1 / 16, 5);
+      const fromOutside = { ...start, x: 32 };
+      expect(physics.rayFirst(fromOutside, diagonal, 21, hit)).toBe(true);
+      expect(hit.distance).toBeCloseTo(20, 4);
+      expect(physics.ray(fromOutside, diagonal, 21)[0]).toEqual(hit);
+      expect(physics.occluded({ x: 28.01, y: 9, z: 3 }, down, 8)).toBe(false);
+      expect(physics.occluded({ x: 27.99, y: 9, z: 3 }, right, 8)).toBe(false);
+      expect(physics.occluded({ x: 16, y: 17, z: 7.01 }, down, 14)).toBe(false);
+    };
+    sample();
+    const saved = app.world.snapshot();
+    app.world.setField(ground, Collider3D, "geometry", 1);
+    sample();
+    const box = spawn(app, 8, 4);
+    app.stepN(100);
+    expect(app.world.get(box, Transform3D).y).toBeCloseTo(3.5, 2);
+    expect(physics.ray(start, down, 15)[0]!.point!.y).toBeCloseTo(3, 5);
+    app.world.restore(saved);
+    sample();
+  }, catalog);
+});
+
+test("a ray grazing a grid line still meets the rising ground ahead of it", () => {
+  const catalog = geometryCatalog3D([
+    {
+      name: "gully",
+      kind: "heightfield",
+      columns: 5,
+      rows: 1,
+      width: 100,
+      depth: 4,
+      heights: [100, 100, 100, 100, -10, -10, 0, 0, 0, 0, 0, 0],
+    },
+  ]);
+  return scenario((app, physics) => {
+    spawn(app, 0, 0, "fixed", { shape: "heightfield", geometry: 0 });
+    app.step();
+    // Multiplying the last double west of x=10 by the grid scale rounds to 0.5.
+    const start = { x: 9.999999999999998, y: -5e-16, z: 0 };
+    const hit = createHitBuffer3D();
+    expect(physics.rayFirst(start, { x: -1, y: 0, z: 0 }, 50, hit)).toBe(true);
+    expect(hit.distance).toBeCloseTo(20 + 20 / 11, 5);
+  }, catalog);
+});
+
+test("a ray entering a finite terrain can cross the surface after the outer edge", () => {
+  const catalog = geometryCatalog3D([
+    {
+      name: "trench",
+      kind: "heightfield",
+      columns: 10,
+      rows: 1,
+      width: 10,
+      depth: 2,
+      heights: [0, 0, -3, -3, ...new Float32Array(18)],
+    },
+  ]);
+  return scenario((app, physics) => {
+    spawn(app, 0, 0, "fixed", { shape: "heightfield", geometry: 0 });
+    app.step();
+    const from = { x: -7, y: 1, z: 0 };
+    const direction = { x: 1, y: -1, z: 0 };
+    const hit = createHitBuffer3D();
+    expect(physics.occluded(from, direction, 3)).toBe(false);
+    expect(physics.rayFirst(from, direction, 4, hit)).toBe(true);
+    expect(hit.point.x).toBeCloseTo(-4.5, 5);
+    expect(hit.point.y).toBeCloseTo(-1.5, 5);
+    expect(physics.ray(from, direction, 4)[0]).toEqual(hit);
+    expect(physics.ray({ x: 4.5, y: 1, z: 0 }, direction, 3)).toEqual([]);
+  }, catalog);
+});
+
+test("compound ray endpoints include tied colliders in identity order", () => {
+  const catalog = geometryCatalog3D([
+    {
+      kind: "compound",
+      name: "plate",
+      parts: [{ shape: "box", x: 0, y: 0, z: 0, hx: 2, hy: 1, hz: 2 }],
+    },
+  ]);
+  return scenario((app, physics) => {
+    const plate = { shape: "compound", geometry: 0 } as const;
+    const a = spawn(app, 0, 0, "fixed", plate);
+    const b = spawn(app, 0, 0, "fixed", plate);
+    app.step();
+    const start = { x: 0, y: 11, z: 0 };
+    const hit = createHitBuffer3D();
+    expect(physics.ray(start, down, 10).map((h) => h.collider)).toEqual([a, b]);
+    expect(physics.rayFirst(start, down, 10, hit)).toBe(true);
+    expect(hit.collider).toBe(a);
+    expect(hit.normal.y).toBe(1);
+    expect(physics.occluded(start, down, 10)).toBe(true);
+    expect(physics.occluded(start, down, 9.99999)).toBe(false);
+    expect(physics.ray(start, down, 9.99999)).toEqual([]);
+    expect(physics.rayFirst(start, down, 9.99999, hit)).toBe(false);
+  }, catalog);
+});
+
+test("a fixed group's rotated solids share a filtered identity, leave a gap and restore contacts", () => {
+  const turn = Math.SQRT1_2;
+  const geometry = geometryCatalog3D([
+    {
+      name: "awning",
+      kind: "compound",
+      parts: [
+        { shape: "box", x: 1, y: 0, z: 0, hx: 1, hy: 0.125, hz: 0.5, qz: turn, qw: turn },
+        { shape: "cylinder", x: 4, y: 0, z: 0, radius: 0.25, halfHeight: 1.5, qx: turn, qw: turn },
+      ],
+    },
+  ]);
+  return scenario((app, physics) => {
+    const { world } = app;
+    const body = spawn(app, 10, 0, "fixed", null);
+    const collider = world.spawn();
+    world.relate(collider, ChildOf, body);
+    addTransform3D(world, collider, { x: 1, qy: turn, qw: turn });
+    world.add(collider, Collider3D, {
+      shape: "compound",
+      geometry: 0,
+      x: 2,
+      z: 1,
+      surface: 42,
+      membership: 4,
+      filter: 2,
+    });
+    app.step();
+    const origin = { x: 12, y: 0, z: 0 };
+    const forward = { ...zero, z: -1 };
+    const filter = { layers: 4, mask: 2 };
+    const ray = () => physics.ray(origin, forward, 8, filter);
+    const sweep = physics.sweep({ shape: "sphere", radius: 0.25 }, origin, forward, 8, filter);
+    const area = physics.overlap(
+      { shape: "box", hx: 1, hy: 1, hz: 2 },
+      { ...origin, z: -4.5 },
+      filter,
+    );
+    for (const hits of [ray(), sweep, area]) {
+      expect(hits).toHaveLength(1);
+      expect(hits[0]).toMatchObject({ body, collider, sensor: false });
+    }
+    expect(ray()[0]!.surface).toBe(42);
+    expect(ray()[0]!.distance).toBeCloseTo(2.875, 4);
+    expect(sweep[0]!.distance).toBeCloseTo(2.625, 3);
+    expect(sweep[0]!.normal!.z).toBeCloseTo(1, 3);
+    const fromAbove = (z: number) => physics.ray({ x: 12, y: 3, z }, down, 5, filter);
+    expect(fromAbove(-3)[0]!.distance).toBeCloseTo(2, 4);
+    expect(fromAbove(-6)[0]!.distance).toBeCloseTo(2.75, 3);
+    expect(fromAbove(-4.5)).toEqual([]);
+    expect(physics.ray(origin, forward, 8, { ...filter, mask: 1 })).toEqual([]);
+
+    const actor = spawn(app, 12, 0, "kinematic", { membership: 2, filter: 4, z: -3 });
+    app.step();
+    expect(physics.pairs()[0]).toMatchObject({ a: collider, b: actor, sensor: false });
+    const checkpoint = world.snapshot();
+    const hits = ray();
+    const edit = () => {
+      world.setField(collider, Collider3D, "sensor", true);
+      app.step();
+      expect(ray()).toEqual([]);
+      expect(physics.ray(origin, forward, 8, { ...filter, sensors: true })[0]).toMatchObject({
+        collider,
+        sensor: true,
+      });
+      expect(physics.pairs()[0]).toMatchObject({ a: collider, b: actor, sensor: true });
+      world.destroyImmediate(collider);
+      app.step();
+      expect(physics.pairs()).toEqual([]);
+      return world.stateHash();
+    };
+    const hash = edit();
+    world.restore(checkpoint);
+    expect(ray()).toEqual(hits);
+    expect(edit()).toBe(hash);
+  }, geometry);
+});

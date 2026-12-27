@@ -425,7 +425,13 @@ test("checkProject supports frozenTypes staleness check and ignoreUnusedAssets r
 });
 
 test("parseAuditTargets, checkProjectReport, and summarizeTargetReports propagate targets and bounded paging", async () => {
-  expect(parseAuditTargets(["web,wechat", "douyin", "web"])).toEqual(["web", "wechat", "douyin"]);
+  expect(parseAuditTargets(["web,wechat", " Native ,douyin", "native", "web"])).toEqual([
+    "web",
+    "wechat",
+    "native",
+    "douyin",
+  ]);
+  expect(() => parseAuditTargets(["headless"])).toThrow(/Invalid audit target/);
   expect(() => parseAuditTargets(["invalid"])).toThrow(/Invalid audit target/);
 
   const project = join(tempDir, "lampwright-multi-target-report");
@@ -506,6 +512,15 @@ test("CLI check enforces --files-target, --limit bounds, failing mini game besid
   expect(
     multiJson.problems.some((p) => p.code === "mobile-fragment-precision" && p.target === "web"),
   ).toBe(false);
+
+  // A browser-only game reaches native staging before its graph is rejected.
+  const native = await runCli(["check", project, "--target", "native", "--limit", "1", "--json"]);
+  expect(native.exitCode).toBe(1);
+  expect(JSON.parse(native.stdout).result).toMatchObject({
+    targets: ["native"],
+    reports: [],
+    incomplete: [{ target: "native" }],
+  });
 
   // 2. --limit out of bounds and --cursor without single target fail explicitly.
   const badLimit = await runCli(["check", project, "--target", "web", "--limit", "0", "--json"]);

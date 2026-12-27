@@ -3,9 +3,12 @@ import {
   type CompiledRenderGraph,
   type PhysicalResourceLedger,
 } from "@takten/render";
-import { RenderTexture, type TEXTURE_FORMATS, type TextureSource } from "pixi.js";
+import { RenderTexture, type TEXTURE_FORMATS, type Texture, type TextureSource } from "pixi.js";
 
+import type { Drawable } from "./device";
 import { bytesPerPixel } from "./stats";
+
+declare const ENGINE_WEBGPU: boolean | undefined;
 
 export interface TargetSpec {
   readonly width: number;
@@ -19,6 +22,11 @@ export interface TargetSpec {
 
 /** Frames without use after which a texture is freed. */
 const KEEP = 60;
+
+interface PooledTarget {
+  readonly texture: RenderTexture;
+  usedAt: number;
+}
 
 interface TransientEntry {
   readonly texture: RenderTexture;
@@ -37,7 +45,8 @@ interface TransientEntry {
  * nested `CanvasGroup`s.
  */
 export class TargetPool {
-  private readonly entries = new Map<string, { texture: RenderTexture; usedAt: number }>();
+  private readonly entries = new Map<string, PooledTarget>();
+  private warmups?: Set<ReadonlySet<Texture>>;
   private readonly transient: TransientEntry[] = [];
   private readonly slotToKey: string[] = [];
   private readonly slotOwners: (string | undefined)[] = [];
@@ -238,6 +247,27 @@ export class TargetPool {
     return out;
   }
 
+  /** Keep only the targets of pending WebGPU pipeline requests past idle expiry. */
+  retainForWarmup(drawables: readonly Drawable[], signal?: AbortSignal): (() => void) | undefined {
+    if (typeof ENGINE_WEBGPU !== "undefined" && !ENGINE_WEBGPU) return;
+    const pending = (this.warmups ??= new Set());
+    const targets = new Set(drawables.map(({ target }) => target));
+    pending.add(targets);
+    const release = () => {
+      pending.delete(targets);
+      signal?.removeEventListener("abort", release);
+    };
+    signal?.addEventListener("abort", release);
+    return release;
+  }
+
+  private preparing(texture: RenderTexture): boolean {
+    if ((typeof ENGINE_WEBGPU === "undefined" || ENGINE_WEBGPU) && this.warmups?.size) {
+      for (const targets of this.warmups) if (targets.has(texture)) return true;
+    }
+    return false;
+  }
+
   /** Borrows an exclusive transient target matching `spec`; caller must return it via `release` in `finally`. */
   acquire(spec: TargetSpec): RenderTexture {
     const width = Math.max(1, spec.width);
@@ -318,7 +348,7 @@ export class TargetPool {
   endFrame(): void {
     this.frame++;
     for (const [key, { texture, usedAt }] of this.entries) {
-      if (this.frame - usedAt <= KEEP) continue;
+      if (this.frame - usedAt <= KEEP || this.preparing(texture)) continue;
       this.trackDestroyed(texture.source);
       texture.destroy(true);
       this.entries.delete(key);
@@ -339,12 +369,30 @@ export class TargetPool {
       texture.destroy(true);
     }
     this.entries.clear();
+    this.warmups?.clear();
     for (let i = 0; i < this.transient.length; i++) {
       this.trackDestroyed(this.transient[i]!.texture.source);
       this.transient[i]!.texture.destroy(true);
     }
     this.transient.length = 0;
   }
+}
+
+/** Count each physical slot once, even when several passes reuse it within a view. */
+export function graphAttachmentBytes(graph: CompiledRenderGraph | undefined): number {
+  if (!graph?.textures.length) return 0;
+  let bytes = 0;
+  const slots = new Set<number>();
+  for (const { aliasSlot, desc } of graph.textures) {
+    if (slots.has(aliasSlot)) continue;
+    slots.add(aliasSlot);
+    bytes += attachmentBytes(
+      Math.round(desc.width * desc.resolution),
+      Math.round(desc.height * desc.resolution),
+      desc,
+    );
+  }
+  return bytes;
 }
 
 export function attachmentBytes(

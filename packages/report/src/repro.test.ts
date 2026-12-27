@@ -1,7 +1,14 @@
 import { expect, test } from "bun:test";
-import { packState, bytesToBase64, recordingToBytes, type Recording } from "@takten/replay";
+import {
+  packState,
+  bytesToBase64,
+  recordingToBytes,
+  recordingToJson,
+  type Recording,
+} from "@takten/replay";
 import {
   buildReproduction,
+  MAX_REPRO_BYTES,
   readReplaySource,
   reportToBytes,
   reproGaps,
@@ -109,17 +116,64 @@ test("legacy edits, removed suffixes and missing service results have located co
     { step: 3, reason: expect.stringContaining("suffix") },
   ]);
   expect(readReplaySource(recordingToBytes(recording)).recording).toEqual(recording);
+  const inline = {
+    ...legacy,
+    masterInputs: {
+      inputs: recording.inputs,
+      initialHash: recording.initialHash,
+      truncated: true,
+      steps: [
+        { step: 0, inputHex: "01", hash: 2 },
+        { step: 1, inputHex: "02", hash: 3 },
+      ],
+    },
+  };
+  expect(readReplaySource(new TextEncoder().encode(JSON.stringify(inline))).recording).toEqual(
+    recording,
+  );
   const report = { recording, buildId: "b", error: null, device: {}, log: [], failingInput: null };
   expect(readReplaySource(reportToBytes(report))).toMatchObject({ kind: "report", report });
   expect(() => parseTaktenRepro(JSON.stringify({ ...legacy, currentStep: 3 }))).toThrow(/cursor/);
 });
 
-test("unsafe allocations are rejected even when a compact recording repeats input bytes", () => {
+test("recording size must match its declared inputs and encoded step count", () => {
   const source = { ...recording, inputs: [{ name: "move", byteLength: 999999999 }] };
-  expect(() => recordingToBytes(source)).toThrow(/limit/);
+  expect(() => recordingToBytes(source)).toThrow(/expected 999999999 input bytes, got 1/);
   const bytes = recordingToBytes(recording);
   new DataView(bytes.buffer).setUint32(bytes.length - 16, 0xffffffff, true);
   expect(() => readReplaySource(bytes)).toThrow(/step count/);
+  const raw = JSON.parse(recordingToJson(recording));
+  raw.inputs[0].byteLength = 999999999;
+  expect(() => readReplaySource(new TextEncoder().encode(JSON.stringify(raw)))).toThrow(
+    /step 0: input must be 999999999 bytes/,
+  );
+});
+
+for (const count of [760_000, 1_000_001]) {
+  test(`raw JSON preserves all ${count} input frames through the replay source reader`, () => {
+    const frame = { input: new Uint8Array([7]), hash: 0xffffffff };
+    const steps = Array.from({ length: count }, () => frame);
+    const bytes = new TextEncoder().encode(recordingToJson({ ...recording, steps }));
+    const source = readReplaySource(bytes);
+    expect(source.kind).toBe("recording");
+    expect(source.recording.steps.length).toBe(count);
+    expect(source.recording.steps.at(-1)).toEqual(frame);
+    expect(source.recording.steps.at(-1)!.input).toBe(source.recording.steps[0]!.input);
+  });
+}
+
+test("tagged reproductions enforce byte, structure and key checks through both readers", () => {
+  const { kind, ...bundle } = fixture();
+  const inputs = [
+    [{ sceneFile: "x".repeat(MAX_REPRO_BYTES) }, /JSON exceeds/],
+    [{ extra: JSON.parse("[".repeat(33) + "0" + "]".repeat(33)) }, /JSON structure/],
+    [{ extra: { constructor: "unsafe" } }, /unsafe JSON key/],
+  ] as const;
+  for (const [patch, error] of inputs) {
+    const text = JSON.stringify({ ...bundle, ...patch, kind });
+    expect(() => parseTaktenRepro(text)).toThrow(error);
+    expect(() => readReplaySource(new TextEncoder().encode(text))).toThrow(error);
+  }
 });
 
 test("export keeps cursor 42, chooses complete checkpoint 40 and reports a minimum size", () => {

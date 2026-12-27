@@ -13,8 +13,7 @@ export function resolveFileAsset(
   path: string,
   deferred = false,
 ): number {
-  if (deferred) return assets.declare(kind, path);
-  return kind === "sequence" ? assets.sequence(path) : assets.byPath(kind, path);
+  return kind === "sequence" ? assets.sequence(path) : assets.byPath(kind, path, deferred);
 }
 
 export const assetsLayer: Layer.Layer<Assets> = Layer.effect(
@@ -129,7 +128,11 @@ export {
   type MissingAsset,
 } from "./registry";
 export {
+  materialTextureKind,
+  type MaterialTextureKind,
   parseTexturePath,
+  readMaterialTextureHeader,
+  readMaterialTexture,
   regionPath,
   validateTextureRegion,
   type RegionPath,

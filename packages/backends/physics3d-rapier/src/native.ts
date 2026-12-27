@@ -146,14 +146,14 @@ export class Native {
     this.bodies.rbRotation(handle, v);
     return { x, y, z, qx: v[0]!, qy: v[1]!, qz: v[2]!, qw: v[3]!, scaleX: 1, scaleY: 1, scaleZ: 1 };
   }
-  /** Build the fixed query index once without contacts being delivered to the App. */
-  indexFixed() {
+  /** Step isolated query data without delivering contacts to the App. */
+  indexFixed(broadPhase = this.broadPhase, narrowPhase = this.narrowPhase) {
     this.pipeline.step(
       this.gravity,
       this.parameters,
       this.islands,
-      this.broadPhase,
-      this.narrowPhase,
+      broadPhase,
+      narrowPhase,
       this.bodies,
       this.colliders,
       this.softBodies,

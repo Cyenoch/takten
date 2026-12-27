@@ -9,6 +9,10 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./native-model": {
+      "types": "./src/nativeModel.ts",
+      "default": "./src/nativeModel.ts"
     }
   },
   "dependencies": {

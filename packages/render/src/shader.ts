@@ -100,12 +100,10 @@ export interface ShaderDef<U extends Uniforms = Uniforms> {
 }
 
 export interface UniformWriter<U extends Uniforms> {
+  /** False after release, replacement, device loss or a change in the owning timeline. */
+  isCurrent(): boolean;
   set<K extends keyof U & string>(name: K, value: UniformValue<U[K]>): void;
-  commit(sample?: {
-    readonly time?: number;
-    readonly map?: number;
-    readonly uniforms?: SpatialMaterialValues<U>["uniforms"];
-  }): void;
+  commit(sample?: Partial<SpatialMaterialValues<U>>): void;
   release(): void;
 }
 
@@ -120,7 +118,7 @@ export interface SurfaceProgram<U extends Uniforms = Uniforms> {
   readonly sourceFile: string;
   readonly sourceHash: string;
   readonly lighting: "pbr" | "unlit";
-  readonly reads: readonly ("map" | "normal" | "opaqueColor" | "depth")[];
+  readonly reads: readonly ("map" | "detail" | "layers" | "normal" | "opaqueColor" | "depth")[];
   readonly channels?: readonly ("tangentNormal" | "materialFactors" | "emission")[];
   readonly spatial: {
     readonly stage: "opaque";
@@ -128,7 +126,10 @@ export interface SurfaceProgram<U extends Uniforms = Uniforms> {
     readonly normal: boolean;
     readonly color: boolean;
     readonly depth: boolean;
+    readonly horizon?: boolean;
     readonly map: boolean;
+    readonly detail?: boolean;
+    readonly layers?: boolean;
   };
   readonly uniforms: U;
   readonly fragment: string;
@@ -138,6 +139,10 @@ export interface SurfaceProgram<U extends Uniforms = Uniforms> {
 export interface SpatialMaterialValues<U extends Uniforms = Uniforms> {
   readonly time: number;
   readonly map?: number;
+  /** Independent straight linear color, repeated on both axes. */
+  readonly detail?: number;
+  /** A *.layers.png texture of repeating square layers with four independent linear channels. */
+  readonly layers?: number;
   readonly uniforms: { readonly [K in keyof U]: UniformValue<U[K]> };
 }
 
@@ -1006,6 +1011,17 @@ export function packShaderParams<U extends Uniforms>(
   return params;
 }
 
+function requireSpatialTexture(
+  file: string,
+  input: "map" | "detail" | "layers",
+  handle?: number,
+): void {
+  if (handle === undefined || handle === 0)
+    throw new Error(`[render] ${file}: missing ${input} texture`);
+  if (!Number.isSafeInteger(handle) || handle > 0xffff_ffff)
+    throw new Error(`[render] ${file}: invalid ${input} texture handle ${handle}`);
+}
+
 /** Validate the complete sample before replacing any previous presentation binding. */
 export function sampleSpatialMaterial(
   shader: SurfaceProgram,
@@ -1017,14 +1033,22 @@ export function sampleSpatialMaterial(
       `[render] ${name}: transparent -> ${shader.spatial.stage} requires completed opaque input`,
     );
   }
-  if (shader.spatial.map && !values.map) throw new Error(`[render] ${name}: missing map texture`);
+  if (shader.spatial.map) requireSpatialTexture(name, "map", values.map);
+  if (shader.spatial.detail) requireSpatialTexture(name, "detail", values.detail);
+  if (shader.spatial.layers) requireSpatialTexture(name, "layers", values.layers);
   if (!Number.isFinite(values.time) || !Number.isFinite(Math.fround(values.time)))
     throw new Error(`[render] ${name}: invalid time`);
   const uniforms: Record<string, number | readonly number[]> = {};
   readMaterialInputs(name, shader.uniforms, values.uniforms, (slot, data) => {
     uniforms[slot.name] = slot.size === 1 ? data[0]! : data;
   });
-  return { time: values.time, map: values.map, uniforms };
+  return {
+    time: values.time,
+    map: values.map,
+    ...(shader.spatial.detail && { detail: values.detail }),
+    ...(shader.spatial.layers && { layers: values.layers }),
+    uniforms,
+  };
 }
 
 /**

@@ -1,5 +1,33 @@
 ## ADDED Requirements
 
+### Requirement: Managed linear material layers
+
+A managed spatial shader SHALL sample packed linear material layers with an integer layer selector and explicit UV gradients on WebGL2 and WebGPU. The renderer SHALL preserve the independent data channels, use a single sampled texture binding for the layers, filter each layer independently, and manage the resource for the lifetime of the source and device.
+
+#### Scenario: Two ground materials meet at grazing angles
+
+- **WHEN** adjacent fragments sample different material layers with repeating coordinates and the same projected gradients
+- **THEN** each sees its own filtered texels and continuous wrap, including normal components at fractional coverage or zero in the fourth channel
+
+#### Scenario: Layered material is replaced or reloaded
+
+- **WHEN** a layered input is replaced, its device is restored, or the view is released
+- **THEN** subsequent frames sample only the committed resource for the current device and unused copies are released
+
+### Requirement: Spatial maps with independent sRGB and alpha channels
+
+On WebGL2 and WebGPU a spatial shader SHALL sample a `*.srgba.png` through the existing map input with hardware sRGB filtering for RGB and an independent linear alpha channel. The renderer SHALL preserve the source bytes during import and upload, share one native texture and its mip chain across sampler views, and honour each binding's filtering, wrapping and UV transform.
+
+#### Scenario: Low visibility does not change the material weights
+
+- **WHEN** a shader samples pixels with the same RGB and different alpha values including zero alongside repeating detail and linear material layers
+- **THEN** the RGB weights agree within texture precision and the separate alpha values remain available at the same coordinates
+
+#### Scenario: A map is shared across views and restored
+
+- **WHEN** a clamped and a repeating binding read the same map before and after device recovery
+- **THEN** both read their own addressed texels with one copy on the active device, and releasing the last source releases the texture and its mip levels
+
 ### Requirement: Gradient-Preserving Hex-Tiling and Triplanar Normal Reorientation
 
 Stochastic hex-tiling shaders MUST pass analytically rotated `dFdx(uv)` / `dFdy(uv)` into `textureGrad` / `textureSampleGrad`, rotate sampled tangent normals back into surface tangent space, and run in `precision highp float;` so tile boundaries never spark mipmap discontinuities or specular seams.

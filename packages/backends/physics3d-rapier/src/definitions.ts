@@ -10,6 +10,7 @@ import {
 import { Collider3D, Joint3D, RigidBody3D, validateRigidPose3D } from "@takten/physics3d";
 import { affine3D, type Pose3D, type Quaternion, type Vec3 } from "@takten/math";
 import { ChildOf, Transform3D } from "@takten/transform";
+import type { HeightfieldQueries } from "./heightfieldRay";
 
 export type Fields = Record<string, AnyScalarFieldDef>;
 export interface Definition<T> {
@@ -19,7 +20,7 @@ export interface Definition<T> {
   readonly a: EntityId;
   readonly b: EntityId;
   readonly local?: Pose3D;
-  directPose?: Pose3D;
+  childPoses?: readonly Pose3D[];
 }
 export type Body = ComponentSnapshot<typeof RigidBody3D.schema>;
 export type Collider = ComponentSnapshot<typeof Collider3D.schema>;
@@ -31,12 +32,19 @@ export function rigid(pose: Pose3D): Pose3D {
   return pose;
 }
 
-export function colliderFrame(world: World, id: EntityId, body: EntityId, c: Collider) {
+export function colliderFrame(
+  world: World,
+  id: EntityId,
+  body: EntityId,
+  c: Collider,
+  childPoses?: Pose3D[],
+) {
   let frame = affine3D.fromTRS(affine3D.identity(), { ...c, scaleX: 1, scaleY: 1, scaleZ: 1 });
   for (let child = id; child !== body; child = world.getTarget(child, ChildOf)) {
     if (world.has(child, Transform3D)) {
       const transform = world.get(child, Transform3D);
       validateRigidPose3D(transform, child);
+      childPoses?.push(transform);
       frame = affine3D.multiply(frame, affine3D.fromTRS(affine3D.identity(), transform), frame);
     }
   }
@@ -137,10 +145,10 @@ export class Definitions<S extends Fields> {
   }
 
   restore(id: EntityId, a: EntityId, b: EntityId, image: Float32Array, offset: number) {
-    // A direct child's packed values include all seven rounded local frame fields.
+    // A child shape's packed values include all seven rounded local frame fields.
     // Only an exact match in this World can carry the f64 input cache across a rewind.
     const prior = this.rows.get(id);
-    if (prior?.directPose && prior.a === a && prior.b === b) {
+    if (prior?.childPoses && prior.a === a && prior.b === b) {
       let i = 0;
       while (i < this.width && Object.is(prior.values[i], image[offset + i])) i++;
       if (i === this.width) return prior;
@@ -181,6 +189,7 @@ export class Definitions<S extends Fields> {
 }
 
 export class Tables {
+  readonly heightfields = new Map<number, HeightfieldQueries>();
   readonly bodies;
   readonly colliders;
   readonly joints;

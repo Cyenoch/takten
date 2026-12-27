@@ -20,7 +20,7 @@ export interface NetOptions {
   readonly version: string;
   /** Most steps that may run on guessed input, and so the most that one correction re-runs. Rollback only; default 12. */
   readonly maxPrediction?: number;
-  /** Local prediction history. Peers may use different budgets or storage. */
+  /** Local prediction history. Peers may use different storage modes. */
   readonly history?: SnapshotRingOptions;
   /**
    * How often, in steps, the state is hashed and copied to compare it between machines. A difference is then found up

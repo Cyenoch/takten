@@ -58,6 +58,15 @@ export async function newerCode({ project, dir, sourceMaps }: BuildOutput): Prom
       for (const match of line.matchAll(NEWER)) {
         const { global, type, method, lookbehind } = match.groups ?? {};
         const name = global ?? type ?? method;
+        // Bun's binary loader emits this feature check outside the source map.
+        // Its ES fallback follows the guarded return, sometimes on the next line.
+        if (
+          global === "Uint8Array.fromBase64" &&
+          /\bif\s*\(Uint8Array\.fromBase64\)\s*return\s+$/.test(
+            (lines[index - 1] ?? "") + "\n" + line.slice(0, match.index),
+          )
+        )
+          continue;
         positions ??= new SourceMap(JSON.parse(map));
         const at = positions.findEntry(index, match.index + match[0].length - 1);
         if (!("originalSource" in at)) {

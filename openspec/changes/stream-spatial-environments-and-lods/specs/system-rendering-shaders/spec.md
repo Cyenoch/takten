@@ -46,6 +46,13 @@ A spatial pass SHALL use one committed set of range, atmosphere, lighting and te
 - **WHEN** two cameras share a program and one updates 22 scalar inputs together 10,000 times after warmup, then repeats the final values
 - **THEN** the selected camera observes each complete update, the other camera keeps its own values, the parameter writer allocates zero new arrays or objects during the measured updates and the idle commit uploads zero bytes
 
+#### Scenario: Composite a transparent surface at the horizon
+
+- **WHEN** a spatial program reads `horizonVisibility` in perspectives or orthographic views with different horizon intervals
+- **THEN** the input SHALL be one before the interval, decline with inverse smoothstep of forward view depth and reach zero at the end
+- **AND** a view without a range SHALL supply one, including after a bounded view used the same program
+- **AND** the input alone SHALL require neither a scene texture nor an additional pass
+
 #### Scenario: Reconcile optimized and uncapped draws
 
 - **WHEN** the same recorded views run with interior culling and grouping enabled and then with those optimizations disabled at identical levels, resolution, lighting and coverage

@@ -42,7 +42,7 @@ for (const storage of ["full", "pages"] as const) {
   test.each([0, 1, 10])(
     `${storage} history plays one impact after a %i-step correction`,
     (depth) => {
-      const history = { storage, maxBytes: 48 * 1024 ** 2 };
+      const history = { storage };
       const reference = prediction({ history });
       const predicted = prediction({ history });
       const end = 20;
@@ -83,12 +83,17 @@ for (const storage of ["full", "pages"] as const) {
     },
   );
 
-  test(`${storage} prediction fails before advancing past its local history budget`, () => {
-    const { timeline } = prediction({ history: { storage, maxBytes: 512 } });
+  test(`${storage} prediction releases its history on a checkpoint load`, () => {
+    const { timeline } = prediction({ history: { storage } });
     const before = timeline.history;
-    expect(() => timeline.advance()).toThrow(/SnapshotRing requires .*available 512/);
+    timeline.saveCheckpoint();
+    const start = timeline.finalCheckpoint(0)!;
+    timeline.advance();
+    const predicted = timeline.history;
+    expect(predicted.residentBytes).toBeGreaterThan(before.residentBytes);
+    timeline.load(start.step, start.bytes);
     expect(timeline.step).toBe(0);
-    expect(timeline.history).toEqual(before);
+    expect(timeline.history).toEqual({ ...before, peakBytes: predicted.peakBytes });
   });
 }
 
@@ -236,8 +241,8 @@ function playArena(conditions: MemoryNetworkOptions, net: Partial<NetOptions> = 
 test("peers agree across different local history modes and report their own memory", () => {
   const { host, client, run, different, deepest } = playArena(
     { latency: 60, jitter: 20, seed: 42 },
-    { history: { storage: "full", maxBytes: 32 * 1024 ** 2 } },
-    { history: { storage: "pages", maxBytes: 16 * 1024 ** 2 } },
+    { history: { storage: "full" } },
+    { history: { storage: "pages" } },
   );
   run(640);
   expect(deepest()).toBeGreaterThan(0);

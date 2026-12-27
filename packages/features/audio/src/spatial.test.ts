@@ -381,7 +381,7 @@ test.each(["onceEvent", "before views"])(
             ({ steps }) => {
               if (when === "before views" && steps && app.stepIndex === steps) startFade();
             },
-          FRAME_ORDER.views - 10,
+          FRAME_ORDER.poseInput,
         ),
     );
     const mixer = app.get(AudioMixer);

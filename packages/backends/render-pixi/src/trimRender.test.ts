@@ -98,6 +98,7 @@ test("createTextureLoader builds Pixi Texture({ source, frame, orig, trim }) and
     const loader = await Effect.runPromise(
       createTextureLoader(
         {
+          fetchBytes: Effect.die,
           texturePath: (p) =>
             p === "hero.png" ? "atlas/main-0.webp#xywh=16,32,20,12&trim=10,14,64,48" : p,
           loadImage: () =>

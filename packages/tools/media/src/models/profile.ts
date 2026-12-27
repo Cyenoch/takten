@@ -7,6 +7,7 @@ import {
   KHRMaterialsClearcoat,
   KHRMaterialsEmissiveStrength,
   KHRMaterialsUnlit,
+  KHRMeshQuantization,
   KHRTextureTransform,
 } from "@gltf-transform/extensions";
 import { DataReader, MODEL_SELECTOR_BYTES } from "@takten/assets";
@@ -42,6 +43,7 @@ export const extensions = [
   KHRMaterialsClearcoat,
   KHRMaterialsEmissiveStrength,
   KHRMaterialsUnlit,
+  KHRMeshQuantization,
   KHRTextureTransform,
 ];
 

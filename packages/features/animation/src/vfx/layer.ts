@@ -388,7 +388,7 @@ export function provideVisualEffects(options: PluginOptions, make: typeof servic
           }),
         ),
       });
-      b.presentationFrame("visualEffects", () => runtime.frame, FRAME_ORDER.views - 2);
+      b.presentationFrame("visualEffects", () => runtime.frame, FRAME_ORDER.effects);
       b.presentationFrame("visualEffectAdmissions", () => runtime.finish, 1);
       if (options.spatial)
         b.presentationFrame(

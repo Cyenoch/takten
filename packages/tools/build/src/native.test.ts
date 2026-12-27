@@ -84,6 +84,7 @@ test("native build rejects pixi.js imported transitively with importing module p
 
 test("native build rejects DOM-only backends with accurate importer path", async () => {
   for (const specifier of [
+    "three",
     "@takten/render-pixi",
     "@takten/platform/web",
     "@takten/audio-webaudio",
@@ -135,9 +136,77 @@ test("compileNativeAot compiles TypeScript directly with trim and stripped funct
   });
 });
 
+test("native AOT embeds the frozen WASM module with its readable source bytes", async () => {
+  const project = await createMinimalProject({
+    "src/main.ts": `
+      import source module from "native-wasm:wasm/score.wasm";
+      import file from "native-wasm:wasm/score.wasm" with { type: "file" };
+      const game = new WebAssembly.Instance(module);
+      console.log((game.exports.score as () => number)(), await Bun.file(file).size);
+    `,
+  });
+  // (module (func (export "score") (result i32) i32.const 42))
+  const bytes = Uint8Array.of(
+    0,
+    97,
+    115,
+    109,
+    1,
+    0,
+    0,
+    0,
+    1,
+    5,
+    1,
+    96,
+    0,
+    1,
+    127,
+    3,
+    2,
+    1,
+    0,
+    7,
+    9,
+    1,
+    5,
+    115,
+    99,
+    111,
+    114,
+    101,
+    0,
+    0,
+    10,
+    6,
+    1,
+    4,
+    0,
+    65,
+    42,
+    11,
+  );
+  const outfile = join(project.root, nativeExecutableName("Score"));
+  await compileNativeAot(project, project.entry, {
+    outfile,
+    wasm: new Map([["wasm/score.wasm", bytes]]),
+  });
+  const proc = Bun.spawnSync([outfile], { stdout: "pipe", stderr: "pipe" });
+  expect(proc.exitCode).toBe(0);
+  expect(proc.stdout.toString().trim()).toBe(`42 ${bytes.length}`);
+});
+
 test("packageNative emits manifest, assets, and ad-hoc signed macOS .app bundle", async () => {
   const project = await createMinimalProject({
-    "src/main.ts": `console.log(JSON.stringify({ ok: true, platform: import.meta.env.PLATFORM }));\n`,
+    "src/main.ts": `console.log((await import("./renderer")).shader);`,
+    "src/renderer.ts": `import "three"; export const shader = "web";`,
+    "src/renderer.native.ts": `
+      declare const ENGINE_SPATIAL_SCENE: boolean;
+      declare const ENGINE_GRAPHICS3D: boolean;
+      declare const ENGINE_WEBGPU: boolean;
+      export const shader = ENGINE_SPATIAL_SCENE && ENGINE_GRAPHICS3D && ENGINE_WEBGPU
+        ? "spatial-wgsl" : "flat";
+    `,
   });
   const outDir = await makeTempDir("takten-native-pkg-");
   await mkdir(join(outDir, "assets"), { recursive: true });
@@ -172,6 +241,7 @@ test("packageNative emits manifest, assets, and ad-hoc signed macOS .app bundle"
     { files: { "hello.txt": "assets/hello.txt" }, regions: {} },
     {
       buildId: "fedcba9876543210",
+      graphics3D: true,
       hostLibPath,
       runtimeLibPaths: [runtimeLibPath],
       entryPath: project.entry,
@@ -199,7 +269,9 @@ test("packageNative emits manifest, assets, and ad-hoc signed macOS .app bundle"
     expect(lib.sha256).toBe(actualSha);
   }
   expect(packaged.manifest).toEqual(manifest);
-  expect(existsSync(join(outDir, manifest.executable))).toBe(true);
+  const launch = Bun.spawnSync([join(outDir, manifest.executable)]);
+  expect(launch.exitCode, launch.stderr.toString()).toBe(0);
+  expect(launch.stdout.toString().trim()).toBe("spatial-wgsl");
 
   if (process.platform === "darwin") {
     expect(manifest.bundle).toBe("NativeTestApp.app");

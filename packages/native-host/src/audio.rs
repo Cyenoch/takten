@@ -1,5 +1,5 @@
 //! Pure-Rust software audio mixer with Symphonia decoding (WAV/PCM/OGG/Vorbis/MP3)
-//! and CPAL output with graceful silent fallback when no output device is available.
+//! and CPAL output.
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -14,8 +14,10 @@ use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
+mod effects;
+
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
-const MAX_BUSES: usize = 32;
+const MAX_BUSES: usize = 256;
 
 #[inline]
 fn sanitize_gain(value: f32) -> f32 {
@@ -126,10 +128,11 @@ impl Ramp {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
 struct BusState {
     gain: Ramp,
     parent: usize,
+    input: [f32; 2],
+    effects: effects::Effects,
 }
 
 impl Default for BusState {
@@ -137,6 +140,8 @@ impl Default for BusState {
         Self {
             gain: Ramp::new(1.0),
             parent: 0,
+            input: [0.0; 2],
+            effects: effects::Effects::default(),
         }
     }
 }
@@ -190,7 +195,7 @@ impl Mixer {
             suspended: false,
             sounds: HashMap::new(),
             voices: HashMap::new(),
-            buses: vec![BusState::default(); MAX_BUSES],
+            buses: vec![BusState::default()],
             finished_scratch: Vec::with_capacity(64),
             finished_voices: Vec::with_capacity(64),
         }
@@ -228,12 +233,19 @@ impl Mixer {
         count
     }
 
+    fn bus(&mut self, index: usize) -> &mut BusState {
+        if index >= self.buses.len() {
+            self.buses.resize_with(index + 1, BusState::default);
+        }
+        &mut self.buses[index]
+    }
+
     /// Sets the parent bus for `bus_id` (`0 < bus_id < MAX_BUSES`, `parent_id < bus_id`).
     pub fn set_bus_parent(&mut self, bus_id: u32, parent_id: u32) {
         let idx = bus_id as usize;
         let parent = parent_id as usize;
         if idx > 0 && idx < MAX_BUSES && parent < idx {
-            self.buses[idx].parent = parent;
+            self.bus(idx).parent = parent;
         }
     }
 
@@ -251,6 +263,7 @@ impl Mixer {
         let loop_start_frame =
             (sanitize_seconds(start.loop_start_sec) as f64 * sample_rate).min(end_frame);
         let bus = (start.bus_id as usize).min(MAX_BUSES - 1);
+        self.bus(bus);
         let safe_fade = sanitize_seconds(start.fade_sec);
         let init_fade = if safe_fade > 0.0 { 0.0 } else { 1.0 };
         let mut fade = Ramp::new(init_fade);
@@ -287,9 +300,7 @@ impl Mixer {
             voice
                 .volume
                 .set(sanitize_gain(volume), safe_sec, self.sample_rate);
-            voice
-                .pan
-                .set(sanitize_pan(pan), safe_sec, self.sample_rate);
+            voice.pan.set(sanitize_pan(pan), safe_sec, self.sample_rate);
             voice
                 .pitch
                 .set(sanitize_pitch(pitch), safe_sec, self.sample_rate);
@@ -297,6 +308,8 @@ impl Mixer {
     }
 
     pub fn stop_voice(&mut self, voice_id: u32, fade_sec: f32, delay_sec: f32) {
+        // A pause can reuse this ID before the next poll sees its natural completion.
+        self.finished_voices.retain(|&id| id != voice_id);
         let safe_delay = sanitize_seconds(delay_sec);
         let safe_fade = sanitize_seconds(fade_sec);
         if safe_delay > 0.0 {
@@ -353,9 +366,24 @@ impl Mixer {
 
     pub fn set_bus_gain(&mut self, bus_id: u32, gain: f32, seconds: f32) {
         let idx = (bus_id as usize).min(MAX_BUSES - 1);
-        self.buses[idx]
+        let sample_rate = self.sample_rate;
+        self.bus(idx)
             .gain
-            .set(sanitize_gain(gain), sanitize_seconds(seconds), self.sample_rate);
+            .set(sanitize_gain(gain), sanitize_seconds(seconds), sample_rate);
+    }
+
+    pub fn set_bus_effects(
+        &mut self,
+        bus_id: u32,
+        records: &[f32],
+        seconds: f32,
+    ) -> Result<(), String> {
+        let index = bus_id as usize;
+        if index >= MAX_BUSES {
+            return Err(format!("audio bus {bus_id} is out of range"));
+        }
+        let sample_rate = self.sample_rate;
+        self.bus(index).effects.set(records, seconds, sample_rate)
     }
 
     pub fn set_suspended(&mut self, suspended: bool) {
@@ -377,15 +405,6 @@ impl Mixer {
 
         self.finished_scratch.clear();
         for f in 0..frames {
-            let mut bus_gains = [1.0f32; MAX_BUSES];
-            bus_gains[0] = self.buses[0].gain.next();
-            for b in 1..MAX_BUSES {
-                let parent = self.buses[b].parent;
-                bus_gains[b] = self.buses[b].gain.next() * bus_gains[parent];
-            }
-
-            let mut mix_l = 0.0f32;
-            let mut mix_r = 0.0f32;
             for (&voice_id, voice) in self.voices.iter_mut() {
                 if voice.stop_delay_frames > 0 {
                     voice.stop_delay_frames -= 1;
@@ -450,10 +469,10 @@ impl Mixer {
                 let angle = (pan + 1.0) * 0.25 * std::f32::consts::PI;
                 let gain_l = angle.cos() * std::f32::consts::SQRT_2;
                 let gain_r = angle.sin() * std::f32::consts::SQRT_2;
-                let total = vol * fade * bus_gains[voice.bus_id];
-
-                mix_l += sample_l * gain_l * total;
-                mix_r += sample_r * gain_r * total;
+                let total = vol * fade;
+                let bus = &mut self.buses[voice.bus_id];
+                bus.input[0] += sample_l * gain_l * total;
+                bus.input[1] += sample_r * gain_r * total;
 
                 let step = (voice.sound.sample_rate as f64 / out_sr) * pitch as f64;
                 voice.frame_pos += step;
@@ -473,12 +492,30 @@ impl Mixer {
 
             if !self.finished_scratch.is_empty() {
                 for (id, notify) in self.finished_scratch.drain(..) {
-                    if self.voices.remove(&id).is_some() && notify {
+                    if let Some(voice) = self.voices.remove(&id)
+                        && notify
+                        && voice.stop_delay_frames == 0
+                    {
                         self.finished_voices.push(id);
                     }
                 }
             }
 
+            // Parent IDs precede their children. Process each sum once, before its fader.
+            let mut output = [0.0; 2];
+            for index in (0..self.buses.len()).rev() {
+                let bus = &mut self.buses[index];
+                let [left, right] = bus.effects.process(std::mem::take(&mut bus.input));
+                let gain = bus.gain.next();
+                if index == 0 {
+                    output = [left * gain, right * gain];
+                } else {
+                    let parent = bus.parent;
+                    self.buses[parent].input[0] += left * gain;
+                    self.buses[parent].input[1] += right * gain;
+                }
+            }
+            let [mix_l, mix_r] = output;
             let base = f * channels;
             if channels == 1 {
                 out[base] = ((mix_l + mix_r) * 0.5).clamp(-1.0, 1.0);
@@ -579,30 +616,24 @@ pub fn decode_audio_bytes(bytes: &[u8]) -> Result<SoundBuffer, String> {
     })
 }
 
-/// Hardware-backed audio engine with silent fallback if no output device is available.
+/// Holds the output stream alive for the lifetime of the mixer.
 pub struct AudioEngine {
     mixer: Arc<Mutex<Mixer>>,
-    _stream: Option<Stream>,
+    _stream: Stream,
 }
 
 impl AudioEngine {
     pub fn init() -> Result<Self, String> {
         let host = cpal::default_host();
-        let Some(device) = host.default_output_device() else {
-            return Ok(Self {
-                mixer: Arc::new(Mutex::new(Mixer::new(DEFAULT_SAMPLE_RATE))),
-                _stream: None,
-            });
-        };
-        let Ok(supported) = device.default_output_config() else {
-            return Ok(Self {
-                mixer: Arc::new(Mutex::new(Mixer::new(DEFAULT_SAMPLE_RATE))),
-                _stream: None,
-            });
-        };
+        let device = host
+            .default_output_device()
+            .ok_or("no default audio output device")?;
+        let supported = device
+            .default_output_config()
+            .map_err(|err| format!("cannot query output configuration: {err}"))?;
         let sample_rate = supported.sample_rate();
         let channels = supported.channels() as usize;
-        let config: StreamConfig = supported.clone().into();
+        let config: StreamConfig = supported.into();
         let mixer = Arc::new(Mutex::new(Mixer::new(sample_rate)));
         let mixer_cb = Arc::clone(&mixer);
         let err_fn = |err| {
@@ -666,33 +697,16 @@ impl AudioEngine {
                     None,
                 )
             }
-            _ => {
-                return Ok(Self {
-                    mixer,
-                    _stream: None,
-                });
-            }
+            format => return Err(format!("unsupported output sample format {format}")),
         };
-
-        match stream_res {
-            Ok(stream) => {
-                if stream.play().is_ok() {
-                    Ok(Self {
-                        mixer,
-                        _stream: Some(stream),
-                    })
-                } else {
-                    Ok(Self {
-                        mixer,
-                        _stream: None,
-                    })
-                }
-            }
-            Err(_) => Ok(Self {
-                mixer,
-                _stream: None,
-            }),
-        }
+        let stream = stream_res.map_err(|err| format!("cannot open output stream: {err}"))?;
+        stream
+            .play()
+            .map_err(|err| format!("cannot start output stream: {err}"))?;
+        Ok(Self {
+            mixer,
+            _stream: stream,
+        })
     }
 
     pub fn load_bytes(&self, sound_id: u32, bytes: &[u8]) -> Result<(), String> {
@@ -770,6 +784,18 @@ impl AudioEngine {
         }
     }
 
+    pub fn set_bus_effects(
+        &self,
+        bus_id: u32,
+        records: &[f32],
+        seconds: f32,
+    ) -> Result<(), String> {
+        self.mixer
+            .lock()
+            .map_err(|e| e.to_string())?
+            .set_bus_effects(bus_id, records, seconds)
+    }
+
     pub fn set_suspended(&self, suspended: bool) {
         if let Ok(mut mixer) = self.mixer.lock() {
             mixer.set_suspended(suspended);
@@ -841,6 +867,63 @@ mod tests {
     }
 
     #[test]
+    fn bus_filters_work_on_children_before_the_parent_fader() {
+        let mut mixer = Mixer::new(48_000);
+        let mut tone = constant_sound(48_000, 2048, 0.5);
+        for frame in Arc::make_mut(&mut tone.samples).as_chunks_mut::<4>().0 {
+            frame[2] = -0.5;
+            frame[3] = -0.5;
+        }
+        mixer.insert_sound(1, tone);
+        mixer.set_bus_parent(2, 1);
+        mixer.play(1, 1, VoiceStart { bus_id: 2, ..START }).unwrap();
+        let mut out = [0.0; 512];
+        mixer
+            .set_bus_effects(1, &[1.0, 940.0, -3.0, 0.0, 0.0], 0.0)
+            .unwrap();
+        mixer.render(&mut out, 2);
+        assert!(out[256..].iter().all(|x| x.abs() < 0.001));
+        mixer.set_bus_effects(1, &[], 0.004).unwrap();
+        mixer.render(&mut out, 2);
+        assert!(out[0].abs() < 0.01);
+        assert!((out[508] - 0.5).abs() < 0.001);
+        assert!((out[510] + 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn compression_links_channels_and_uses_the_combined_bus_signal() {
+        let mut mixer = Mixer::new(48_000);
+        let mut sound = constant_sound(48_000, 512, 0.4);
+        for frame in Arc::make_mut(&mut sound.samples).as_chunks_mut::<2>().0 {
+            frame[1] *= 0.25;
+        }
+        mixer.insert_sound(1, sound);
+        mixer.set_bus_parent(2, 1);
+        for id in [1, 2] {
+            mixer
+                .play(
+                    id,
+                    1,
+                    VoiceStart {
+                        bus_id: id,
+                        ..START
+                    },
+                )
+                .unwrap();
+        }
+        mixer.set_bus_gain(1, 0.5, 0.0);
+        mixer
+            .set_bus_effects(1, &[3.0, -20.0, 2.0, 0.0, 0.0], 0.0)
+            .unwrap();
+        assert!(mixer.set_bus_effects(1, &[4.0, 1.0], 0.0).is_err());
+        let mut out = [0.0; 128];
+        mixer.render(&mut out, 2);
+        let expected = (0.8f32 * 0.1).sqrt() * 0.5;
+        assert!((out[126] - expected).abs() < 0.001);
+        assert!((out[127] - expected * 0.25).abs() < 0.001);
+    }
+
+    #[test]
     fn mixer_reports_natural_completion_and_duration_without_reporting_explicit_stop() {
         let mut mixer = Mixer::new(10_000);
         mixer.insert_sound(1, constant_sound(10_000, 50, 0.5));
@@ -849,17 +932,26 @@ mod tests {
 
         mixer.play(10, 1, START).unwrap();
         mixer.play(11, 1, START).unwrap();
+        mixer.play(12, 1, START).unwrap();
+        mixer.play(13, 1, START).unwrap();
+        mixer.stop_voice(13, 0.0, 0.01); // The clip ends before the scheduled stop.
         mixer.stop_voice(11, 0.001, 0.0); // explicit stop -> should NOT appear in finished_voices
 
         let mut out = vec![0.0f32; 200]; // 100 stereo frames
         mixer.render(&mut out, 2);
         assert_eq!(mixer.active_voice_count(), 0);
 
+        // Pause after the last sample, then resume before the next poll using the same music ID.
+        mixer.stop_voice(12, 0.0, 0.0);
+        mixer.play(12, 1, START).unwrap();
         let mut finished = [0u32; 8];
         let count = mixer.drain_finished_voices(&mut finished);
         assert_eq!(count, 1);
         assert_eq!(finished[0], 10);
         assert_eq!(mixer.drain_finished_voices(&mut finished), 0);
+        mixer.render(&mut out, 2);
+        assert_eq!(mixer.drain_finished_voices(&mut finished), 1);
+        assert_eq!(finished[0], 12);
     }
 
     #[test]
@@ -882,7 +974,11 @@ mod tests {
 
         let mut out = vec![0.0f32; 240]; // 120 frames: 0..100 then wraps to 40 + 20 = 60
         mixer.render(&mut out, 2);
-        assert!((mixer.voice_pos(5) - 0.006).abs() < 1e-4, "got {}", mixer.voice_pos(5));
+        assert!(
+            (mixer.voice_pos(5) - 0.006).abs() < 1e-4,
+            "got {}",
+            mixer.voice_pos(5)
+        );
 
         // Delayed stop: wait 50 frames (0.005s), then fade 20 frames (0.002s)
         mixer.stop_voice(5, 0.002, 0.005);
@@ -945,8 +1041,16 @@ mod tests {
             let mut out = vec![0.0f32; 400]; // 200 stereo frames
             mixer.render(&mut out, 2);
             assert_eq!(mixer.active_voice_count(), 0);
-            assert!(out[0] > 0.7, "expected non-zero fading start sample, got {}", out[0]);
-            assert!(out[100] > 0.2, "expected non-zero mid-fade sample, got {}", out[100]);
+            assert!(
+                out[0] > 0.7,
+                "expected non-zero fading start sample, got {}",
+                out[0]
+            );
+            assert!(
+                out[100] > 0.2,
+                "expected non-zero mid-fade sample, got {}",
+                out[100]
+            );
             assert_eq!(out[398], 0.0);
         }
     }
@@ -1005,7 +1109,7 @@ mod tests {
             let mut output = [0.0; 20];
             mixer.render(&mut output, 2);
             assert!((mixer.voice_pos(id) - 0.007).abs() < 1e-5);
-            for pair in output.chunks_exact(2) {
+            for pair in output.as_chunks::<2>().0 {
                 assert!(pair[channel] > 0.3);
                 assert!(pair[1 - channel].abs() < 1e-5);
             }

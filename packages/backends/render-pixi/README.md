@@ -26,7 +26,9 @@ The [single-frame diagnostic](../../render/README.md#numbers-and-parts-for-tools
 
 `materialSwitches` counts transitions in shader identity or effective blend mode between consecutive recorded Pixi draws within a pass. Each pass starts fresh. Texture limits appear separately in `batchBreaks`. The [two-camera check](pixels/particleChecks.ts) compares the counters with the frame totals and reads pixels before and after ribbon cancellation.
 
-The render audit estimates resident target bytes across camera outputs, compositor passes and the spatial device. A held camera still owns its output. Its pass and output share one resource key when it refreshes. The target budget includes directional shadow attachments, each filtered environment cube and the shared source cube with all mip levels. Imported image and bone textures count toward scene texture bytes. A converted input shared by materials counts once as a device target.
+The render audit estimates resident target bytes across camera outputs, compositor passes and the spatial device. A held camera still owns its output. Its pass and output share one resource key when it refreshes. The target budget includes directional and admitted local shadow attachments, all six faces of a point shadow, each filtered environment cube and the shared source cube with all mip levels. Imported image and bone textures count toward scene texture bytes. A converted input shared by materials counts once as a device target.
+
+Each directional light reuses its shadow target across views and refits cascades before drawing each view. WebGL2 charges the color and depth attachments of a 2×1 or 2×2 atlas. Three cascades occupy three tiles of a four-tile atlas. WebGPU charges one depth layer per cascade. Four 1024×1024 cascades use 32 MiB on WebGL2 and 16 MiB on WebGPU. The renderer releases a shadow target at frame end when no view used it.
 
 ### Spatial residency and view costs
 

@@ -50,14 +50,7 @@ export class Timeline {
     );
     // The two shortest windows cannot amortize the capture scratch and a staged image.
     const storage = maxPrediction < 3 ? "full" : "pages";
-    this.ring = new SnapshotRing(
-      app.world,
-      maxPrediction + 1,
-      config.history ?? {
-        storage,
-        maxBytes: Number.MAX_SAFE_INTEGER,
-      },
-    );
+    this.ring = new SnapshotRing(app.world, maxPrediction + 1, config.history ?? { storage });
     this.usedSteps = maxPrediction + 1;
     this.used = new Uint8Array(this.usedSteps * seats * (1 + input.byteLength));
     this.checkpointCount = Math.ceil(Math.max(60, maxPrediction) / checkpointEvery) + 2;

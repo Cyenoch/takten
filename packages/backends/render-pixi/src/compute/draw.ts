@@ -1,6 +1,6 @@
 import { blendModes } from "@takten/render";
 import { setBlend } from "../three/blend";
-import { Color, Mesh, PlaneGeometry, WebGLCoordinateSystem, type Camera, type Scene } from "three";
+import { Color, Mesh, PlaneGeometry, type Camera, type Scene } from "three";
 import { IndirectStorageBufferAttribute, NodeMaterial, StorageBufferAttribute } from "three/webgpu";
 import {
   cameraProjectionMatrix,
@@ -71,8 +71,6 @@ export function createBillboards(
       camera.projectionMatrix.toArray(data, 16);
       data[32] = output.size;
       count[33] = live;
-      // Three converts a new camera to WebGPU coordinates inside render(), after culling.
-      data[34] = camera.coordinateSystem === WebGLCoordinateSystem ? -1 : 0;
       device.queue.writeBuffer(view, 0, data);
       const encoder = device.createCommandEncoder({ label: "particle view" });
       encoder.clearBuffer(draw, 4, 4);

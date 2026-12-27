@@ -26,6 +26,8 @@ In `packages/backends/render-pixi/src/three/cutaway.ts:132-139`, `Cutaway3D.mode
 
 ### 2. Jump Flood Algorithm (JFA) `Outline3D` & Depth-Normal Edge Ink
 
+For a narrow black edge, `Model3D.edgeShadow` and `Primitive3D.edgeShadow` select a simpler fixed-radius filter. In the browser backend, use one normalized byte alongside the existing depth-normal output. Render the same alpha test, deformation, clipping and depth test as the visible surface. Preserve normal, roughness and metalness precision. Resolve in the existing color conversion pass by darkening pixels immediately outside the union of the marked parts. Compare depths so an opaque foreground remains untouched. At a two-pixel radius this avoids a separate scene render and the downsample and blur targets in Three's general outline effect. The native backend can emit coverage with opaque color when it already has readable depth. Keep equipment in the same mask as the actor and exclude blended materials. Selection, camera state, gameplay lighting and the HUD use their ordinary paths.
+
 - Define `Outline3D` in `packages/features/graphics3d/src/components.ts`:
   - `color: u32(0xffe066)`, `widthPixels: f32(4)`, `opacity: f32(1)`, `occludedOpacity: f32(0.35)`, `priority: i32(0)`.
 - JFA pipeline (active only when `>= 1` visible `Outline3D` exists in the view, pooled `RG16F` / `RGBA16F` ping-pong targets tracked in `PhysicalResourceLedger`):

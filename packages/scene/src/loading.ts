@@ -1,4 +1,4 @@
-import { With, type World } from "@takten/ecs";
+import { Read, With, type World } from "@takten/ecs";
 import {
   AssetLoadError,
   Assets,
@@ -134,7 +134,7 @@ export function missingInSteps(
   const { resolveAsset } = library.options;
   const fields = [...assetFields(withSpawned(library, hash))];
   const read = fields.filter(({ inSteps }) => inSteps);
-  return assets.missingInSteps(read.map(({ asset, path }) => resolveAsset(asset, path)));
+  return assets.missingInSteps(read.map(({ asset, path }) => resolveAsset(asset, path, true)));
 }
 
 /**
@@ -169,10 +169,10 @@ function keptData(world: World, library: SceneLibrary, switches: number): SceneD
     if (!data || !own) return;
     if (
       (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) &&
-      own.components.Model3D
+      (own.components.Model3D || own.components.VisibilityRange3D)
     ) {
-      // The live source can differ from the authored model after a runtime override.
-      const { Model3D: _model, ...components } = own.components;
+      // Live model, skin and LOD handles can all differ from the authored ones.
+      const { Model3D: _model, VisibilityRange3D: _range, ...components } = own.components;
       kept.push({ ...data, presentation: undefined, entities: [{ ...own, components }] });
     } else kept.push({ ...data, presentation: undefined, entities: [own] });
   });
@@ -182,17 +182,49 @@ function keptData(world: World, library: SceneLibrary, switches: number): SceneD
 /** Spawned prefabs and preview Worlds can hold a model without a SceneOrigin. */
 function liveModels(app: App, leaving: ReadonlySet<number>): Set<number> {
   const kept = new Set<number>();
+  if (leaving.size === 0) return kept;
+  const keep = (handle: unknown) => {
+    if (typeof handle === "number" && leaving.has(handle)) kept.add(handle);
+  };
   const collect = (world: World, definitions: App["components"]) => {
     const model = definitions.get("Model3D");
-    if (!model || model.storage === "tag") return;
-    world.query(With(model)).each((id) => {
-      const handle = world.read(id, model, (data) => data.source);
-      if (typeof handle === "number" && leaving.has(handle)) kept.add(handle);
-    });
+    if (model && model.storage !== "tag") {
+      world.query(Read(model)).each((_, data) => {
+        keep(data.source);
+        keep(data.skin);
+      });
+    }
+    const range = definitions.get("VisibilityRange3D");
+    if (range && range.storage !== "tag") {
+      world.query(Read(range)).each((_, data) => keep(data.base));
+    }
   };
   collect(app.world, app.components);
   if (app.hasPresentation) collect(app.presentation, app.presentationComponents);
   return kept;
+}
+
+/** Display bindings can drop their holds before the scene's deferred release.
+ * Only bridge active model transfers or resident files still named by a survivor. */
+function keepSharedDisplays(
+  app: App,
+  library: SceneLibrary,
+  hash: number,
+  retained: Map<number, () => void>,
+) {
+  if (!app.hasPresentation) return;
+  const handles = new Set<number>();
+  const plans = withSpawned(library, hash).flatMap(({ presentation }) => presentation ?? []);
+  for (const { asset, path } of sceneAssets(plans, undefined, true)) {
+    if (asset === "model3d") handles.add(library.options.resolveAsset(asset, path, true));
+  }
+  if (!handles.size) return;
+  const assets = app.get(Assets);
+  for (const handle of liveModels(app, handles)) {
+    if (retained.has(handle)) continue;
+    const status = assets.status(handle).state;
+    if (status === "loaded" || status === "pending") retained.set(handle, assets.retain([handle]));
+  }
 }
 
 /** After a switch: loads what was not prepared, and frees what only scenes before it used. */
@@ -204,6 +236,16 @@ export function createSceneLoading(app: App): () => void {
   /** Scenes to free, once the switch away from them cannot be undone any more. */
   const left = new Set<number>();
   let retainedModels: Set<number> | undefined;
+  const sharedModels =
+    typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE
+      ? new Map<number, () => void>()
+      : undefined;
+  if (sharedModels) {
+    app.onDispose(() => {
+      for (const release of sharedModels.values()) release();
+      sharedModels.clear();
+    });
+  }
   let since = 0;
   app.onTimelineSeek(() => {
     since = app.stepIndex;
@@ -215,7 +257,10 @@ export function createSceneLoading(app: App): () => void {
     if (state.current !== current) {
       // A client can get a World from the host before it has the data of its scene.
       if (!library.scenes.has(state.current) && !library.definitions.has(state.current)) return;
-      if (current !== 0) left.add(current);
+      if (current !== 0) {
+        left.add(current);
+        if (sharedModels) keepSharedDisplays(app, library, current, sharedModels);
+      }
       library.prepared.clear();
       current = state.current;
       since = app.stepIndex;
@@ -243,13 +288,19 @@ export function createSceneLoading(app: App): () => void {
       ...keptData(world, library, state.switches),
     ];
     const gone = old.flatMap((hash) => withSpawned(library, hash));
-    const { resolveAsset } = library.options;
-    const leaving = handlesOf(gone, resolveAsset);
-    const keep = handlesOf(stays, resolveAsset);
-    if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
+    // Presentation readers may already have released these files during the rollback window.
+    const lookup: ResolveAsset = (kind, path) => library.options.resolveAsset(kind, path, true);
+    const leaving = handlesOf(gone, lookup);
+    const keep = new Set(handlesOf(stays, lookup));
+    if (sharedModels) {
       if (retainedModels) leaving.push(...retainedModels);
       retainedModels = liveModels(app, new Set(leaving));
-      keep.push(...retainedModels);
+      for (const handle of retainedModels) keep.add(handle);
+      for (const [handle, release] of sharedModels) {
+        if (keep.has(handle)) continue;
+        sharedModels.delete(handle);
+        release();
+      }
     }
     assets.release(leaving, keep);
     for (const hash of old) left.delete(hash);

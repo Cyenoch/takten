@@ -7,6 +7,7 @@ A unit solid or XY plane at the entity's Transform3D. Scale the transform to res
 ## Fields
 
 - `kind`: one of `"box"`, `"cylinder"`, `"plane"`, `"sphere"`. Default: `"box"`.
+- `edgeShadow` (Silhouette shadow): true or false. Default: `false`. Darken the visible outer silhouette by up to two screen pixels.
 - `layer`: name from the project's `layer` list. Default: the one with index 0. Index in the project's render layers.
 - `visible`: true or false. Default: `true`.
 

@@ -156,7 +156,7 @@ export function placementGeometry(recipe: CollisionRecipe) {
 }
 
 function recipeOwner(shape: GeometryShape3D) {
-  return shape.kind === "heightfield" ? undefined : shape.recipe;
+  return "recipe" in shape ? shape.recipe : undefined;
 }
 
 function projectGeometry(
@@ -203,7 +203,7 @@ export function captureGeometry(
   }
   const baked: { recipe: string; geometry: CollisionShape }[] = [];
   for (const shape of catalog.shapes ?? []) {
-    if (shape.kind === "heightfield" || !shape.recipe || !unplaced.has(shape.recipe)) continue;
+    if (!("recipe" in shape) || !shape.recipe || !unplaced.has(shape.recipe)) continue;
     const mesh = { name: shape.name, vertices: Array.from(shape.vertices) };
     baked.push({
       recipe: shape.recipe,
@@ -216,7 +216,7 @@ export function captureGeometry(
   return { fingerprint: catalog.fingerprint, baked };
 }
 
-/** Keep hand-authored terrain. The selected documents supply every placed recipe. */
+/** Keep hand-authored shapes. The selected documents supply every placed recipe. */
 export function restoreGeometry(base: ComponentRegistry, captured: typeof capturedGeometry.Type) {
   return projectGeometry(
     base,

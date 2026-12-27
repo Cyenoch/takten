@@ -1,16 +1,8 @@
-import type { App } from "@takten/core";
 import type { ComponentSnapshot } from "@takten/ecs";
-import { sampleDrawable3D, sampleSocket3D, type Cutaway3D } from "@takten/graphics3d";
-import { affine3D } from "@takten/math";
-import {
-  isVisualPointRef,
-  trackRenderTimeline,
-  type CutawayFocus,
-  type View3D,
-  type ViewRef,
-} from "@takten/render";
-import { Transform3D } from "@takten/transform";
-import { Box3, Matrix4, Vector3, Vector4, type Material, type Object3D } from "three";
+import { CutawayFoci, type Cutaway3D } from "@takten/graphics3d";
+import { resolveVisualPoint3D, type CutawayFocus, type View3D, type ViewRef } from "@takten/render";
+import { Box3, Matrix4, Vector3, Vector4, type Camera, type Material, type Object3D } from "three";
+import { minSpatialNdc, spatialDepthGLSL } from "./depth";
 
 export type Mark = ComponentSnapshot<typeof Cutaway3D.schema>;
 export interface CoverageSample {
@@ -20,59 +12,31 @@ export interface CoverageSample {
   readonly edge: Vector4;
 }
 
-interface Focus {
-  view: ViewRef;
-  request: CutawayFocus;
+interface FocusSample {
+  groups: number;
+  circle: Vector4 | undefined;
   amount: number;
-  current: () => boolean;
-}
-function key(ref: ViewRef) {
-  return [ref.world, ref.entity, ref.seat, ref.destination ?? "canvas"].join("/");
 }
 
-export class Cutaways {
-  private readonly entries = new Map<string, Focus>();
-  constructor(private readonly app: App) {}
-
-  set(view: ViewRef, request: CutawayFocus | undefined) {
-    const id = key(view);
-    if (!request) {
-      this.entries.delete(id);
-      return;
-    }
+export class Cutaways extends CutawayFoci {
+  private project(request: CutawayFocus, projection: Matrix4, alpha: number, minNdc: number) {
+    const { at, radiusPixels } = request;
+    const point = resolveVisualPoint3D(
+      at,
+      {
+        game: this.app.world,
+        presentation: this.app.hasPresentation ? this.app.presentation : undefined,
+      },
+      alpha,
+    );
+    const p = point && new Vector4(point.x, point.y, point.z, 1).applyMatrix4(projection);
     if (
-      !Number.isFinite(request.radiusPixels) ||
-      request.radiusPixels <= 0 ||
-      !Number.isFinite(request.fadeSeconds) ||
-      request.fadeSeconds < 0
+      !p ||
+      !Number.isFinite(p.x + p.y + p.z + p.w) ||
+      !(p.w > 0 && p.z >= minNdc * p.w && p.z <= p.w)
     )
-      throw new Error(
-        "[render] cutaway " + id + " requires positive radiusPixels and nonnegative fadeSeconds",
-      );
-    const prior = this.entries.get(id);
-    const amount = prior?.current() && prior.request.groups === request.groups ? prior.amount : 0;
-    this.entries.set(id, {
-      view,
-      request,
-      amount: request.fadeSeconds ? amount : 1,
-      current: trackRenderTimeline(this.app),
-    });
-  }
-
-  resetFade() {
-    for (const focus of this.entries.values()) focus.amount = focus.request.fadeSeconds ? 0 : 1;
-  }
-
-  advance(seconds: number) {
-    for (const [id, focus] of this.entries) {
-      const world = focus.view.world === "game" ? this.app.world : this.app.presentation;
-      if (!focus.current() || !world.isAlive(focus.view.entity)) {
-        this.entries.delete(id);
-        continue;
-      }
-      if (focus.request.fadeSeconds)
-        focus.amount = Math.min(1, focus.amount + seconds / focus.request.fadeSeconds);
-    }
+      return;
+    return p.set(p.x / p.w, p.y / p.w, p.z / p.w, radiusPixels);
   }
 
   sample(
@@ -82,53 +46,54 @@ export class Cutaways {
     alpha: number,
     width: number,
     height: number,
-    nearNdc: number,
+    camera: Camera,
   ) {
-    if (!this.entries.size) return;
-    const id = key({
+    const ref: ViewRef = {
       world: view.cameraWorld && view.cameraWorld !== this.app.world ? "presentation" : "game",
       entity: view.camera,
       seat: view.seat ?? 0,
       destination,
-    });
-    const focus = this.entries.get(id);
-    if (!focus || !focus.current()) return;
-    const { at, radiusPixels, groups } = focus.request;
-    let point;
-    if (!isVisualPointRef(at)) point = at;
-    else {
-      const world = at.world === "game" ? this.app.world : this.app.presentation;
-      const { entity } = at;
-      if (world.isActive(entity) && world.has(entity, Transform3D)) {
-        const pose =
-          at.socket === undefined
-            ? sampleDrawable3D(world, entity, alpha)
-            : sampleSocket3D(world, entity, at.socket, alpha);
-        if (pose)
-          point = affine3D.transformPoint(
-            { x: 0, y: 0, z: 0 },
-            pose,
-            at.offset ?? { x: 0, y: 0, z: 0 },
-          );
-      }
-    }
-    const p = point && new Vector4(point.x, point.y, point.z, 1).applyMatrix4(projection);
-    if (
-      !p ||
-      !Number.isFinite(p.x + p.y + p.z + p.w) ||
-      !(p.w > 0 && p.z >= nearNdc * p.w && p.z <= p.w)
-    ) {
-      focus.amount = 0;
-      return;
-    }
-    if (!focus.request.fadeSeconds) focus.amount = 1;
+    };
+    const entry = this.active(ref);
+    if (!entry) return;
+    const { id, foci } = entry;
+    const { reversedDepth } = camera;
+    const minNdc = minSpatialNdc(camera);
     const { width: w, height: h } = view.viewport;
-    const circle = new Vector4(p.x / p.w, p.y / p.w, p.z / p.w, radiusPixels);
     const raster = new Vector4(w / 2, h / 2, width / 2, height / 2);
-    const amount = focus.amount;
+    const samples: FocusSample[] = [];
+    for (const focus of foci) {
+      const circle = this.project(focus, projection, alpha, minNdc);
+      if (!circle) focus.amount = 0;
+      else if (!focus.fadeSeconds) focus.amount = 1;
+      samples.push({ groups: focus.groups, circle, amount: focus.amount });
+    }
+    if (samples.length === 1 && !samples[0]!.circle) return;
     const matrix = projection.clone();
-    return (root: Object3D, mark: Mark): CoverageSample | undefined => {
-      if (!(mark.group & groups)) return;
+    // Check membership before batching can hide an unprojected surface in an unmarked group.
+    const match = (group: number) => {
+      let selected: FocusSample | undefined;
+      for (const focus of samples) {
+        if (!(focus.groups & group)) continue;
+        if (selected)
+          throw new Error(
+            "[render-pixi] view " +
+              id +
+              " group " +
+              group +
+              " matches multiple cutaway masks " +
+              selected.groups +
+              " and " +
+              focus.groups,
+          );
+        selected = focus;
+      }
+      return selected;
+    };
+    const coverage = (root: Object3D, mark: Mark): CoverageSample | undefined => {
+      const selected = match(mark.group);
+      if (!selected?.circle) return;
+      const { circle, amount } = selected;
       if (mark.mode === "stencil" && mark.fallback !== "dither")
         throw new Error(
           "[render-pixi] view " +
@@ -148,10 +113,11 @@ export class Cutaways {
         );
         const dx = (closest.x - circle.x) * raster.x,
           dy = (closest.y - circle.y) * raster.y;
+        const behind = reversedDepth ? projected.max.z <= circle.z : projected.min.z >= circle.z;
         if (
-          projected.min.z >= nearNdc &&
+          projected.min.z >= minNdc &&
           projected.max.z <= 1 &&
-          (projected.min.z >= circle.z || dx * dx + dy * dy > radiusPixels * radiusPixels)
+          (behind || dx * dx + dy * dy > circle.w * circle.w)
         )
           return;
       }
@@ -167,6 +133,7 @@ export class Cutaways {
         ),
       };
     };
+    return { affects: (group: number) => !!match(group)?.circle, coverage };
   }
 }
 
@@ -201,6 +168,7 @@ export function installCut(material: Material, sample: CoverageSample) {
       );
     shader.fragmentShader =
       `precision highp float;
+${spatialDepthGLSL}
 varying vec4 tkClip;
 uniform vec4 tkCircle,tkRaster,tkEdge;
 ` +
@@ -209,7 +177,7 @@ uniform vec4 tkCircle,tkRaster,tkEdge;
         `void main() {
     vec3 ndc=tkClip.xyz/tkClip.w;
     float radius=length((ndc.xy-tkCircle.xy)*tkRaster.xy)/tkCircle.w;
-    if(tkClip.w>0.0 && ndc.z<tkCircle.z && radius<1.0) {
+    if(tkClip.w>0.0 && tkDepthInFront(ndc.z,tkCircle.z) && radius<1.0) {
       vec2 pixel=floor((ndc.xy+1.0)*tkRaster.zw);
       float threshold=tkEdge.z>0.5?0.5:fract(52.982*(fract(dot(pixel,vec2(0.06711,0.00584)))));
       float removed=tkEdge.y*(tkEdge.x>0.0?1.0-smoothstep(1.0-tkEdge.x,1.0,radius):1.0);

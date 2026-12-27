@@ -4,7 +4,7 @@ import { NavigationMesh } from "@takten/navigation";
 import { formatSyncFault, syncTest, type SyncTestOptions } from "@takten/net/synctest";
 import { createSandboxFileStore, Platform, wrapPlatformWithSandbox } from "@takten/platform";
 import { createRecorder, recordingToBytes, replayPlugin } from "@takten/replay";
-import { readReplaySource } from "@takten/report";
+import type { ReplaySource } from "@takten/report";
 import type { InspectionRequest, PlaybackResult } from "./inspectionQuery";
 import { inspectReplay } from "./inspectReplay";
 import { savesPlugin } from "@takten/save";
@@ -46,11 +46,10 @@ export interface HeadlessGame {
     readonly readFile: ReadFile;
   }): Promise<RunResult & { fault?: string }>;
   /**
-   * Stops at the first step that does not end as recorded. `bytes` can also be a problem report, whose error then has
-   * to come back.
+   * Stops at the first step that differs from the recording. For a problem report, the error must recur.
    */
   replay(options: {
-    readonly bytes: Uint8Array;
+    readonly parsed: ReplaySource;
     readonly readFile: ReadFile;
     readonly inspection?: InspectionRequest;
     readonly signal?: AbortSignal;
@@ -137,10 +136,10 @@ export function headlessGame(
         return fault ? { ...result, fault: formatSyncFault(fault) } : result;
       }),
     replay: ({
-      bytes,
+      parsed,
       inspection,
     }: {
-      readonly bytes: Uint8Array;
+      readonly parsed: ReplaySource;
       readonly inspection?: InspectionRequest;
     }): Effect.Effect<PlaybackResult, unknown, Scope.Scope | Platform> =>
       Effect.gen(function* () {
@@ -150,7 +149,6 @@ export function headlessGame(
             if (!game.startupSubpackages?.includes(name)) yield* platform.loadSubpackage(name);
           }
         }
-        const parsed = readReplaySource(bytes);
         const bundle = parsed.kind === "repro" ? parsed.bundle : undefined;
         const { seed, stepRate } = parsed.recording;
         let active: App | undefined;

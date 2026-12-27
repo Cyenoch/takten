@@ -1,6 +1,6 @@
 import type { App, AppBuilder } from "@takten/core";
 import { logger } from "@takten/log";
-import type { HostSession, PeerId, WorldHost } from "@takten/net";
+import type { PeerId } from "@takten/net";
 import type { Platform } from "@takten/platform";
 import { type Headless, headlessPlatform, type HeadlessOptions } from "@takten/platform/headless";
 import type { Workers } from "@takten/platform/workers";
@@ -179,11 +179,9 @@ interface ActiveDoRoom {
   readonly app: App;
   readonly platform: RoomDurableObjectPlatform;
   readonly transport: ServerWsTransport;
-  readonly host: HostSession | WorldHost;
   readonly admission: RoomAdmissionController;
   readonly dispose: () => Promise<void>;
   readonly adaptersByWs: Map<CfWebSocket, CfSocketAdapter>;
-  readonly wsByPlayerId: Map<string, CfWebSocket>;
 }
 
 class DoRoomBootHolder extends Context.Service<
@@ -192,7 +190,6 @@ class DoRoomBootHolder extends Context.Service<
     readonly app: App;
     readonly platform: RoomDurableObjectPlatform;
     readonly transport: ServerWsTransport;
-    readonly host: HostSession | WorldHost;
   }
 >()("@takten/server/cloudflare/DoRoomBootHolder") {}
 
@@ -499,13 +496,11 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
           now,
         });
 
-        const roomRef: { current?: ActiveDoRoom } = {};
         let booted:
           | {
               readonly app: App;
               readonly platform: RoomDurableObjectPlatform;
               readonly transport: ServerWsTransport;
-              readonly host: HostSession | WorldHost;
             }
           | undefined;
 
@@ -535,15 +530,16 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
                   ...(options.maxInboundQueue !== undefined && { burst: options.maxInboundQueue }),
                   now,
                 }),
-              canStart: () =>
-                roomRef.current ? mayRoomStep(roomRef.current.admission.state) : false,
+              canStart: () => mayRoomStep(admission.state),
               closeReason: "durable object room closed",
             });
+            // Keep the Worker clock servicing replication links until admission starts gameplay.
+            if (result.mode === "replication")
+              result.app.setStepper(() => ({ steps: 0, alpha: 0 }));
             return {
               app: result.app,
               platform: result.platform,
               transport: result.transport,
-              host: result.host,
             };
           }),
         );
@@ -580,16 +576,16 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
           app: booted!.app,
           platform: booted!.platform,
           transport: booted!.transport,
-          host: booted!.host,
           admission,
           dispose: lifecycle.dispose,
           adaptersByWs: new Map(),
-          wsByPlayerId: new Map(),
         };
-        roomRef.current = room;
 
-        admission.bindTransportEvents(room.transport, room.host, {
-          onStart: () => this.ensureStepTimer(),
+        admission.bindLifecycle({
+          onStart: () => {
+            if (mode === "replication") room.app.setStepper(undefined);
+            this.ensureStepTimer();
+          },
         });
 
         this.activeRoom = room;
@@ -616,7 +612,6 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
 
       room.transport.broadcastClose(WS_CLOSE_GOING_AWAY, reason);
       room.adaptersByWs.clear();
-      room.wsByPlayerId.clear();
 
       try {
         await room.dispose();
@@ -745,18 +740,6 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
         });
       }
 
-      // If this player already has an open stale WebSocket, detach & close it cleanly first
-      const previousWs = room.wsByPlayerId.get(payload.playerId);
-      if (mode === "rollback" && previousWs !== undefined) {
-        const prevAdapter = room.adaptersByWs.get(previousWs);
-        room.adaptersByWs.delete(previousWs);
-        room.wsByPlayerId.delete(payload.playerId);
-        if (prevAdapter) {
-          room.transport.handleClose(prevAdapter, WS_CLOSE_GOING_AWAY, "superseded by reconnect");
-          prevAdapter.close(WS_CLOSE_GOING_AWAY, "superseded by reconnect");
-        }
-      }
-
       // 4. Create WebSocketPair and accept via Cloudflare Durable Object WebSocket API
       let pair: readonly [CfWebSocket, CfWebSocket];
       try {
@@ -774,8 +757,11 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
           void this.webSocketClose(serverSocket, code, reason, false);
       });
 
+      // Replacing the last peer can synchronously close its socket during attach.
+      room.adaptersByWs.set(serverSocket, adapter);
       const peer = room.transport.attachSocket(adapter, admitted.auth);
       if (peer === undefined || adapter.isClosed()) {
+        room.adaptersByWs.delete(serverSocket);
         room.admission.releasePendingUpgrade(admitted.auth);
         adapter.close(WS_CLOSE_GOING_AWAY, "room rejected attachment");
         if (room.adaptersByWs.size === 0) {
@@ -791,9 +777,6 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
               detail: "room rejected peer attachment",
             });
       }
-
-      room.adaptersByWs.set(serverSocket, adapter);
-      if (mode === "rollback") room.wsByPlayerId.set(payload.playerId, serverSocket);
 
       const attachment: RoomDurableObjectAttachment = {
         roomId,
@@ -849,12 +832,6 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
       const adapter = room.adaptersByWs.get(ws);
       if (adapter) {
         room.adaptersByWs.delete(ws);
-        for (const [pid, trackedWs] of room.wsByPlayerId) {
-          if (trackedWs === ws) {
-            room.wsByPlayerId.delete(pid);
-            break;
-          }
-        }
         room.transport.handleClose(adapter, code, reason);
       }
 
@@ -932,10 +909,10 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
 
       // Release expired disconnected grace seats and invalidate stale connection generations
       room.admission.sweep(nowMs);
+      if (room !== this.activeRoom) return false;
 
-      if (!mayRoomStep(room.admission.state)) {
-        return false;
-      }
+      const running = mayRoomStep(room.admission.state);
+      if (!running && mode !== "replication") return false;
 
       // Reset per-step outbound backpressure counters after flush
       for (const adapter of room.adaptersByWs.values()) {
@@ -944,7 +921,7 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
 
       try {
         room.platform.clock.advance(stepMs);
-        return true;
+        return running;
       } catch (err) {
         log.error("durable object simulation step threw; isolating and releasing room", {
           roomId: room.roomId,

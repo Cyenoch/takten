@@ -17,6 +17,7 @@ import {
   NoLoaderError,
   parseTexturePath,
   regionPath,
+  resolveFileAsset,
   validateTextureRegion,
   type AssetLoader,
   type AssetRegistry,
@@ -182,6 +183,7 @@ describe("handles", () => {
         const walk = assets.defineSequence("walk", ["a.png", "b.png"]);
         expect(assets.defineSequence("walk", ["a.png", "b.png"])).toBe(walk);
         expect(assets.sequence("walk")).toBe(walk);
+        expect(resolveFileAsset(assets, "sequence", "walk", true)).toBe(walk);
         expect(assets.frames(walk)).toEqual([assets.texture("a.png"), assets.texture("b.png")]);
         expect(() => assets.defineSequence("walk", ["b.png"])).toThrow('"walk"');
         expect(() => assets.sequence("run")).toThrow('"run"');
@@ -1354,13 +1356,14 @@ test("scoped prefetch shares work and terminally revokes replaced or closed evid
     }),
   ));
 
-test.each(["whenLoaded", "whenLoaded all", "retain"])(
+test.each(["whenLoaded", "whenLoaded all", "retain", "byPath", "get", "getReady"])(
   "%s takes ownership of an in-flight speculative transfer",
   (reader) =>
     runTest(
       Effect.gen(function* () {
         const assets = yield* createAssets;
-        const { loader, finish } = manualLoader();
+        const { loader, finish, unloaded } = manualLoader();
+        const load = spyOn(loader, "load");
         const started = yield* Deferred.make<void>();
         const binding = assets.setLoader("image", {
           ...loader,
@@ -1374,12 +1377,16 @@ test.each(["whenLoaded", "whenLoaded all", "retain"])(
           .pipe(Scope.provide(scope), Effect.forkChild);
         yield* Deferred.await(started);
         const release = reader === "retain" ? assets.retain([handle]) : undefined;
-        const waiter = !release
-          ? yield* Effect.forkChild(
-              assets.whenLoaded(reader === "whenLoaded" ? [handle] : undefined),
-              { startImmediately: true },
-            )
-          : undefined;
+        if (reader === "get" || reader === "getReady")
+          expect(binding[reader](handle)).toBeUndefined();
+        if (reader === "byPath") expect(assets.byPath("image", "sky")).toBe(handle);
+        const waiter =
+          reader === "whenLoaded" || reader === "whenLoaded all"
+            ? yield* Effect.forkChild(
+                assets.whenLoaded(reader === "whenLoaded" ? [handle] : undefined),
+                { startImmediately: true },
+              )
+            : undefined;
         yield* Scope.close(scope, Exit.void);
         expect(Exit.isFailure(yield* Fiber.await(prefetch))).toBe(true);
         release?.();
@@ -1390,9 +1397,141 @@ test.each(["whenLoaded", "whenLoaded all", "retain"])(
         else yield* assets.whenLoaded([handle]);
         expect(assets.status(handle).state).toBe("loaded");
         expect(binding.get(handle)).toBe("image of sky");
+        expect(load).toHaveBeenCalledTimes(1);
+        binding.release();
+        expect(unloaded).toEqual(["image of sky"]);
       }),
     ),
 );
+
+test("getReady adopts every pending dependency even when the first one is missing", () =>
+  runTest(
+    Effect.gen(function* () {
+      const assets = yield* createAssets;
+      const { loader, finish, unloaded } = manualLoader();
+      const load = spyOn(loader, "load");
+      const images = assets.setLoader("image", { ...loader, inUse: () => false });
+      const paths = ["albedo", "normal"];
+      const handles = paths.map((path) => assets.declare("image", path));
+      const pages = assets.setLoader("page", loader);
+      const page = pages.replace("page", () => "images", handles);
+      const maps = assets.setLoader("map", loader);
+      const map = maps.replace("valley", () => "ready", [page]);
+      const scope = yield* Scope.make();
+      const request = yield* assets
+        .prefetch({ id: "level", revision: "1", roots: [{ asset: "map", path: "valley" }] })
+        .pipe(Scope.provide(scope), Effect.forkChild);
+      while (load.mock.calls.length < paths.length) yield* Effect.yieldNow;
+      expect(maps.getReady(map)).toBeUndefined();
+      yield* Scope.close(scope, Exit.void);
+      expect(Exit.isFailure(yield* Fiber.await(request))).toBe(true);
+      expect(handles.map((id) => assets.status(id).state)).toEqual(["pending", "pending"]);
+      paths.forEach(finish);
+      yield* assets.whenLoaded([map]);
+      expect(maps.getReady(map)).toBe("ready");
+      expect(load).toHaveBeenCalledTimes(2);
+      images.release();
+      expect(unloaded.toSorted()).toEqual(["image of albedo", "image of normal"]);
+    }),
+  ));
+
+/** Both a loader and its newly discovered dependency are still downloading. */
+const loadingMap = Effect.gen(function* () {
+  const assets = yield* createAssets;
+  const { loader, finish } = manualLoader();
+  const started = yield* Deferred.make<void>();
+  const interrupted = yield* Deferred.make<void>();
+  assets.setLoader("image", {
+    ...loader,
+    inUse: () => false,
+    load: (path, needs) =>
+      Deferred.succeed(started, undefined).pipe(
+        Effect.andThen(loader.load(path, needs)),
+        Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)),
+      ),
+  });
+  const maps = assets.setLoader("map", {
+    ...loader,
+    inUse: () => false,
+    load: (path, needs) => {
+      needs(() => assets.asset("image", "clouds"));
+      return loader.load(path, needs);
+    },
+  });
+  const map = assets.declare("map", "ridge");
+  const image = assets.declare("image", "clouds");
+  const scope = yield* Scope.make();
+  const request = yield* assets
+    .prefetch({ id: "level", revision: "1", roots: [{ asset: "map", path: "ridge" }] })
+    .pipe(Scope.provide(scope), Effect.forkChild);
+  yield* Deferred.await(started);
+  const close = Scope.close(scope, Exit.void).pipe(Effect.andThen(Fiber.await(request)));
+  return { assets, map, image, maps, interrupted, close, finish };
+});
+
+test.each(["get", "getReady", "whenLoaded"])(
+  "%s takes over the dependencies of an in-flight speculative parent",
+  (reader) =>
+    runTest(
+      Effect.gen(function* () {
+        const { assets, maps, map, image, close, finish, interrupted } = yield* loadingMap;
+        if (reader === "get" || reader === "getReady") expect(maps[reader](map)).toBeUndefined();
+        const waiter =
+          reader === "whenLoaded"
+            ? yield* Effect.forkChild(assets.whenLoaded([map]), { startImmediately: true })
+            : undefined;
+        expect(Exit.isFailure(yield* close)).toBe(true);
+        expect(assets.status(map).state).toBe("pending");
+        if (reader === "getReady") {
+          for (let i = 0; i < 3; i++) {
+            assets.advance(1);
+            expect(maps.getReady(map)).toBeUndefined();
+            assets.releaseUnused(0);
+          }
+        }
+        expect(assets.status(image).state).toBe("pending");
+        finish("clouds");
+        finish("ridge");
+        if (waiter) yield* Fiber.join(waiter);
+        else yield* assets.whenLoaded([map]);
+        expect(maps.getReady(map)).toBe("image of ridge");
+        expect(Deferred.isDoneUnsafe(interrupted)).toBe(false);
+      }),
+    ),
+);
+
+test.each(["cancel", "release", "replace", "share"])(
+  "%s interrupts a discovered transfer only after it loses its last owner",
+  (action) =>
+    runTest(
+      Effect.gen(function* () {
+        const { assets, maps, image, close, interrupted } = yield* loadingMap;
+        const drop = action === "share" ? assets.retain([image], true) : undefined;
+        if (action === "release") maps.release();
+        if (action === "replace") maps.replace("ridge", () => "clear");
+        yield* close;
+        if (drop) {
+          expect(assets.status(image).state).toBe("pending");
+          drop();
+        }
+        expect(assets.status(image).state).toBe("released");
+        yield* Deferred.await(interrupted);
+      }),
+    ),
+);
+
+test("a replacement can reuse its predecessor's in-flight dependency", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { assets, maps, map, image, close, finish } = yield* loadingMap;
+      maps.replace("ridge", () => "rain", [image]);
+      yield* close;
+      expect(assets.status(image).state).toBe("pending");
+      finish("clouds");
+      yield* assets.whenLoaded([map]);
+      expect(maps.getReady(map)).toBe("rain");
+    }),
+  ));
 
 test("closing the last prefetch scope interrupts transfer and permits a fresh request", () =>
   runTest(
@@ -1415,6 +1554,10 @@ test("closing the last prefetch scope interrupts transfer and permits a fresh re
       const scope = yield* Scope.make();
       const request = yield* assets.prefetch(group).pipe(Scope.provide(scope), Effect.forkChild);
       yield* Deferred.await(started);
+      expect(assets.status(handle).state).toBe("pending");
+      expect(assets.declare("image", "sky")).toBe(handle);
+      expect(assets.byPath("image", "sky", true)).toBe(handle);
+      expect(assets.missingInSteps([handle])).toHaveLength(1);
       yield* Scope.close(scope, Exit.void);
       expect(Exit.isFailure(yield* Fiber.await(request))).toBe(true);
       expect(assets.status(handle).state).toBe("released");

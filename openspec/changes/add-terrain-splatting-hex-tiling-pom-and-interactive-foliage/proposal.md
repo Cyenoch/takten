@@ -9,6 +9,9 @@ Outdoor worlds built on `Terrain3D` and large modular surfaces currently hit fou
 
 # What Changes
 
+- Let managed spatial shaders sample repeating material layers with explicit gradients. Store linear material channels together so one binding can supply the normals, surface variation and height of several ground materials.
+- Preserve an independent linear alpha channel alongside sRGB colour in spatial weight maps, including at zero alpha and across mip levels.
+
 - **Multi-layer height-blended terrain splatting, triplanar cliffs & terrain-prop contact blending**: Add `TerrainSurface3D` supporting 4–8 PBR material layers packed into texture arrays (`sampler2DArray` / atlas), splat-weight maps, height-map-modulated crevice blending (sharp grass-over-stone seams), automatic triplanar projection above configurable slope angles, and opt-in depth-based terrain-to-prop contact blending.
 - **Stochastic Hex-Tiling anti-repetition & micro-detail maps**: Add opt-in 3-tap hexagonal stochastic texture sampling (with rotated normal-map tangent recovery and `textureGrad` derivative preservation to avoid mip seams) plus distance-faded micro-detail albedo/normal overlays on `Surface3D` and `TerrainSurface3D`.
 - **Parallax Occlusion Mapping (POM) with self-shadowing**: Add opt-in height-map POM on `Surface3D` (`heightMap`, `parallaxScale`, `parallaxSteps`, `parallaxSelfShadow`) with grazing-angle step scaling, binary refinement, and `highp` tangent-space raymarching across WebGL2 and WebGPU.

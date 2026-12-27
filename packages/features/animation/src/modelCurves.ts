@@ -97,7 +97,7 @@ export class PoseHierarchy {
   }
 }
 
-function readRotation(out: Pose3D, values: readonly number[], offset: number) {
+function readRotation(out: Pose3D, values: ModelChannelData["values"], offset: number) {
   out.qx = values[offset]!;
   out.qy = values[offset + 1]!;
   out.qz = values[offset + 2]!;

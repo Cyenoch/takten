@@ -38,9 +38,9 @@ export interface ModelChannelData {
   readonly node: number;
   readonly path: "translation" | "rotation" | "scale" | "weights";
   readonly interpolation: "LINEAR" | "STEP" | "CUBICSPLINE";
-  readonly times: readonly number[];
+  readonly times: readonly number[] | Readonly<Float32Array>;
   /** Flat glTF accessor order. Cubic values include both tangents per key. */
-  readonly values: readonly number[];
+  readonly values: readonly number[] | Readonly<Float32Array>;
 }
 
 export interface ModelBindingDoc {

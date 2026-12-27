@@ -2,12 +2,7 @@
 
 ## Context
 
-In `packages/backends/render-pixi/src/three/scene.ts:1172-1188` and `instances.ts:125-206`:
-
-1. `single` is set to `undefined` whenever `parts.length !== 1`, preventing instancing of any multi-material or multi-primitive static model.
-2. `Instances` groups exclusively by `mesh.geometry.id`, so distinct geometries sharing a material never combine.
-3. `SkinnedMesh` unconditionally returns `"skinning"` fallback, emitting 1 draw call per character.
-4. `scene.ts:1173-1178` sets `mesh.frustumCulled = false` for every `SkinnedMesh` and morph mesh, eliminating frustum culling on all animated actors.
+At `f9eeda6f`, `SpatialScene` passed only single-part, unposed rigid models to `Instances`. Skinned and morphed meshes bypassed frustum culling. The first stage addresses these two costs. Distinct geometry buffers and private skin palettes remain separate work items.
 
 ## Goals / Non-Goals
 
@@ -24,11 +19,13 @@ In `packages/backends/render-pixi/src/three/scene.ts:1172-1188` and `instances.t
 
 ### 1. Per-Submesh Rigid Instancing (`scene.ts`, `instances.ts`)
 
-- Remove the `parts.length === 1` gate in `scene.ts:1179-1182` for rigid models (no active per-node pose animation that varies local child matrices across instances, or even better: since `mesh.matrixWorld` already bakes the entity root transform * child local transform after `root.updateMatrixWorld(true)`, EVERY rigid static submesh `part.mesh` can be submitted individually to `Instances.add(entity, subDraw, part.mesh, draws)`!).
-- Wait: verify `SurfaceOverride3D` and `Surface3D` slot overrides on multipart models:
-  - Each submesh already has its own resolved `part.mesh.material` and `part.mesh.geometry`.
-  - Compatibility key `(mark, geometry.id, materialLayoutOrId, layer, layers.mask, castShadow, receiveShadow)` groups identical submeshes across all rigid model instances seamlessly.
-  - Preserve per-instance `entity` attribution inside `batch.userData.entities` so GPU picking (`pick.ts` + `optimize-spatial-picking-culling-and-terrain-lod`) maps every instanced submesh pixel back to the owning entity ID!
+Resolve the pose, detail level and material slots before grouping. Each rigid child contributes its sampled `matrixWorld`, so copies can use different playheads. Within one World and pass, match geometry, resolved material, texture dependencies, layer, color or shadow mask, shadow flags and cutaway state. A replacement texture can withhold the whole model while it is pending or is the active destination.
+
+Resolve the cutaway focus and visible decal receiver masks once per view before selecting ranged placements. A non-casting placement outside those masks can share an inactive group's batch with an unmarked placement. Test eligible meshes against the view frustum before joining their bounds across rooms. Keep the original partition for potential decal receivers because the batch bounds determine projection overlap, normal-map support and sampler usage. Preserve the authored mark for other views, held picks and room visibility. Keep shadow casters partitioned by their authored groups so that merging distant buildings cannot enlarge the bounds tested against each shadow cascade. Batches shared across cameras also keep their original partition.
+
+Transparent, skinned, morphed, imported instanced, grouped-material, programmed, reflected, singular and sheared parts retain individual submission. Keep one root in the draw list for any remaining parts. Clear only batched meshes' layer masks so a visible child of a batched parent can still draw. Restore masks on the next sample or view selection. The instance-to-entity array and retained model source give held pictures stable transforms, owners and source lifetimes.
+
+Count each fallback mesh separately. Three.js r188 reports shadow draws through `onAfterShadow` on WebGL2 and also through `onAfterRender` on WebGPU. Charge each submission and its pending uploads once. Dispose the mesh before detaching borrowed attributes so the WebGPU render object releases its geometry listener. Then detach the shared index and attributes and dispose the private coverage geometry.
 
 ### 2. Heterogeneous Multi-Geometry `BatchedMesh` (`instances.ts`, `scene.ts`)
 
@@ -38,7 +35,7 @@ In `packages/backends/render-pixi/src/three/scene.ts:1172-1188` and `instances.t
   - Allocate a `BatchedMesh(maxInstanceCount, maxVertexCount, maxIndexCount, material)` with power-of-two capacity hysteresis (matching `Instances` 120-frame shrink rule) and `perObjectFrustumCulled = true`.
   - Cache `geometry -> geometryId` registration within the `BatchedMesh` so static geometries upload once and only per-instance matrices/colors update when dirty.
   - Track GPU buffer bytes (`_matricesTexture`, geometry vertex/index buffers, color texture) in `PhysicalResourceLedger` and emit unified `BatchStats` entries.
-  - Verify `BatchedMesh` compatibility with both WebGL2 (`EXT_multi_draw_indirect` when supported, sequential multi-draw fallback inside Three.js `0.188.0`) and WebGPU (`WebGPURenderer` native `BatchedMesh` support).
+  - Verify submissions per backend. Three.js r188 `WebGLRenderer` uses `WEBGL_multi_draw` when available and loops over ranges otherwise. `WebGPUBackend` emits a separate `drawIndexed` or `draw` per merged range. The single-submission requirement for distinct geometries remains open.
 
 ### 3. Instanced Skinned Crowds (`SkinnedInstances`) & Optional VAT
 
@@ -56,16 +53,20 @@ In `packages/backends/render-pixi/src/three/scene.ts:1172-1188` and `instances.t
 
 ### 4. Tight Bone-Envelope & Morph-Delta Frustum Bounds (`modelLoader.ts`, `scene.ts`)
 
-- At model load time (`modelLoader.ts` / `models.ts`), compute and cache once per `SkinnedMesh` geometry:
-  - For each joint `j`, scan all vertices with non-zero weight on joint `j`, transform each vertex into joint `j`'s bind space via `inverseBindMatrices[j]`, and compute the minimal enclosing bind-space sphere `(center_j, radius_j)` (only for joints that influence at least one vertex).
-  - For each morph target attribute `m`, compute the maximum Euclidean vertex delta `maxDelta_m = max_v ||delta_m(v)||`.
-- Per frame (after `skeleton.update()` / `applyPose()`):
-  - For a `SkinnedMesh`, transform each active joint's cached `(center_j, radius_j)` by `bone.matrixWorld` (scaling radius by max column scale of `bone.matrixWorld`) and merge into a scratch `Box3`/`Sphere` -> store in `mesh.boundingSphere` and keep `mesh.frustumCulled = true`!
-  - For a morph mesh, expand the base geometry's `boundingSphere.radius` by `sum_m(|weight_m| * maxDelta_m)` and keep `mesh.frustumCulled = true`!
-  - Only keep `frustumCulled = false` when `hasShear(mesh.matrixWorld)` or an unbounded custom vertex displacement shader is active.
+At load time, transform each influenced vertex into joint space using `boneInverse * bindMatrix`. Keep a sphere per used joint and the maximum vector length per relative position target. Share this data across clones of one source mesh binding. Different skin bindings can share geometry.
+
+After sampling the pose and updating world matrices, compute `sum(abs(weight) * maxDelta)`. Expand a morph-only mesh's rest sphere by this amount. For a skin, scale the expansion into each joint's bind space, transform the expanded sphere by `bindMatrixInverse * bone.matrixWorld` and union the results. Normalized nonnegative skin weights place each blended vertex inside the enclosing sphere. Both transforms use the square root of the largest absolute row sum of the Gram matrix as a conservative scale bound under nonuniform scale and shear.
+
+Store the live sphere and box on each clone in mesh-local space. Three's frustum and box queries apply the world matrix once. Under world shear, keep the transformed box for range selection and skip Three's maximum-column sphere test. A camera may omit color while retaining a caster within `shadowFar`. Dormant clones retain their private skeletons in the residency budget outside the live scene.
+
+### Stage 1 verification
+
+WebKit WebGL2 and WebGPU rendered 100 nested three-part models in three model draws per camera. All 300 sampled centers and the entire RGB image matched the unbatched reference. A single middle-slot override left 299 instances. The same scene checks nested picks, held targets, layer changes, reused entity slots and shadow-only draws. The animated Fox stays pickable across the frustum edge and submits zero palette uploads when both cameras look away.
+
+The Suncrest snapshot used seed 42 and 1280 × 720 with matching simulation hashes at steps 12, 26, 226, 262, 432 and 592. The carrier view dropped from 128 to 94 draws. The pre-landing view dropped from 92 to 30 draws, 507,677 to 119,933 submitted triangles and 32 to one palette upload. All six images matched the bounds-only run exactly. Between the shared-workspace baseline and final runs, 13 pixels in total differed by at most one 8-bit channel level.
 
 ## Risks / Trade-offs
 
 - **Dynamic `BatchedMesh` churn**: Packing frequently spawning/despawning geometries into `BatchedMesh` triggers buffer fragmentation. Restrict automatic `BatchedMesh` admission to stable static geometries (resident for `>= 2` frames or marked static/chunked) and reserve geometric defragmentation for capacity reallocations.
 - **WebGL2 `texelFetch` row precision**: Always index `tkBonePalette` using integer `texelFetch(tkBonePalette, ivec2(...), 0)` (not normalized float UV lookup) so `fp16` precision limits never sample the wrong bone row even with 512+ instanced actors.
-- **Skinned bone-envelope compute cost**: Scanning vertices happens ONCE at model load (O(V)), and per-frame updates iterate only over active joints (~20–60 bones per actor, O(B)), using zero-allocation module-level scratch vectors/spheres.
+- **Pose bounds** take one source scan per binding and position target at load time. Each frame visits only active joints and target weights, reusing scratch vectors, a matrix and a sphere.

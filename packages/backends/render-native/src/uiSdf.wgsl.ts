@@ -1,7 +1,9 @@
 import { GLOBALS } from "./batcher.wgsl";
 
+export const UI_SDF_ARC = 2;
+
 /**
- * Analytical SDF UI box/border/gradient/shadow shader for `@takten/render-native`.
+ * Analytical SDF UI box/border/gradient/shadow and arc shader for `@takten/render-native`.
  * Hoists `dpdx`/`dpdy` before branches to satisfy WebGPU `derivative_uniformity`.
  *
  * Vertex layout (120 bytes = 30 f32):
@@ -13,7 +15,8 @@ import { GLOBALS } from "./batcher.wgsl";
  *   @location(5) aFillColor:    vec4<f32> (offset 56)  straight RGBA
  *   @location(6) aFillColor2:   vec4<f32> (offset 72)  gradient end straight RGBA
  *   @location(7) aBorderColor:  vec4<f32> (offset 88)  straight RGBA
- *   @location(8) aParams:       vec4<f32> (offset 104) (gradCos, gradSin, shadowBlur, gradEnabled)
+ *   @location(8) aParams:       vec4<f32> (offset 104) (gradCos, gradSin, shadowBlur, mode)
+ * Arcs reuse aRadii for (inner, outer, start, sweep) and aBorderWidths.xyz for (dash, gap, phase).
  */
 export const UI_SDF_WGSL = `${GLOBALS}
 struct UiSdfOut {
@@ -66,10 +69,53 @@ fn premul(c: vec4<f32>) -> vec4<f32> {
   return vec4<f32>(c.rgb * c.a, c.a);
 }
 
+fn arcFrame(p: vec2<f32>, angle: f32) -> vec2<f32> {
+  let axis = vec2<f32>(cos(angle), sin(angle));
+  return vec2<f32>(dot(p, axis), dot(p, vec2<f32>(-axis.y, axis.x)));
+}
+
+// Same signed distance and dash origin as @takten/ui evaluateArcSdf.
+fn sdArc(p: vec2<f32>, arc: vec4<f32>, dash: vec3<f32>) -> f32 {
+  let tau = 6.28318530718;
+  let radius = length(p);
+  let radial = select(max(arc.x - radius, radius - arc.y), radius - arc.y, arc.x <= 0.0);
+  let start = arc.z + min(arc.w, 0.0);
+  var distance = radial;
+  if (abs(arc.w) < tau - 1e-5) {
+    let halfSweep = abs(arc.w) * 0.5;
+    let rotated = arcFrame(p, start + halfSweep);
+    let folded = vec2<f32>(rotated.x, abs(rotated.y));
+    let edge = vec2<f32>(cos(halfSweep), sin(halfSweep));
+    let cap = length(folded - edge * clamp(dot(folded, edge), arc.x, arc.y));
+    distance = select(max(radial, -cap), cap, folded.y * edge.x > folded.x * edge.y);
+  }
+  if (dash.x > 0.0 && dash.y > 0.0) {
+    let mid = max(0.5 * (arc.x + arc.y), 1e-4);
+    let fromStart = arcFrame(p, start);
+    var angle = 0.0;
+    if (radius > 0.0) {
+      angle = atan2(fromStart.y, fromStart.x);
+      if (angle < 0.0) { angle += tau; }
+    }
+    let period = dash.x + dash.y;
+    let phase = fract((angle * mid + dash.z) / period) * period;
+    let delta = abs(phase - 0.5 * dash.x);
+    let gap = min(delta, period - delta) - 0.5 * dash.x;
+    distance = max(distance, gap * max(radius, 1e-4) / mid);
+  }
+  return distance;
+}
+
 @fragment fn mainFragment(in: UiSdfOut) -> @location(0) vec4<f32> {
   let ddx = dpdx(in.local);
   let ddy = dpdy(in.local);
   let aa = max(sqrt(0.5 * (dot(ddx, ddx) + dot(ddy, ddy))), 1e-4);
+
+  if (in.params.w == ${UI_SDF_ARC}.0) {
+    let distance = sdArc(in.local, in.radii, in.borderWidths.xyz);
+    let coverage = clamp(0.5 - distance / aa, 0.0, 1.0);
+    return premul(in.fillColor) * globalUniforms.uWorldColorAlpha * coverage;
+  }
 
   let dOuter = sdRoundedBox(in.local, in.halfSize, in.radii);
   let shadowBlur = in.params.z;

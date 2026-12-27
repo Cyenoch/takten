@@ -1,3 +1,4 @@
+import { constants as bufferConstants } from "node:buffer";
 import { resolve } from "node:path";
 import {
   inspectionLimits,
@@ -106,7 +107,7 @@ export const openInspection = Effect.fn("Replay.openInspection")(function* (
   const path = access === "project" ? yield* validateProjectPath(root, file, "read") : undefined;
   const read = readRegularFileBytes(
     path?.absPath ?? resolve(file),
-    MAX_REPRO_BYTES,
+    access === "project" ? MAX_REPRO_BYTES : bufferConstants.MAX_LENGTH,
     file,
     path && { boundaryRoot: path.realRoot, expectedIdentity: path.identity },
   );

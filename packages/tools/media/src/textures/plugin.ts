@@ -37,15 +37,20 @@ export const texturesPlugin = definePlugin({
           "textures",
           {
             extensions: ["png", "jpg", "jpeg", "webp", "avif"],
-            async convert({ path, content }, { project, target }) {
+            async convert({ path, content }, { project, target, signal }) {
               const found = astc.find(({ include }) => matchesAny(include, path));
               if (target === "dev" || !found) return undefined;
               const { block } = found;
               const bytes = await content.bytes();
               let compressed: Uint8Array;
               try {
-                compressed = await cached(project, "astc", bytes, { block }, async () =>
-                  deflateSync(await toAstc(bytes, block), { level: 9 }),
+                compressed = await cached(
+                  project,
+                  "astc",
+                  bytes,
+                  { block },
+                  async () => deflateSync(await toAstc(bytes, block), { level: 9 }),
+                  signal,
                 );
               } catch (cause) {
                 throw new Error(`[textures] ${path}: ${(cause as Error).message}`, { cause });

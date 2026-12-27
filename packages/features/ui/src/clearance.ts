@@ -1,4 +1,4 @@
-import type { Rect } from "@takten/math";
+import type { Rect, Vec2 } from "@takten/math";
 
 import { intersect, reacts } from "./geometry";
 import { isInside, type UiNode } from "./node";
@@ -37,6 +37,91 @@ export function wayOut(r: Rect, occluded: readonly Rect[]): Record<Way, number> 
     out.left = Math.max(out.left, r.x + r.width + GAP - o.x);
   }
   return out;
+}
+
+export interface Bounds {
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+}
+
+function containsPoint(bounds: Bounds, x: number, y: number): boolean {
+  return (
+    x >= bounds.left - 1e-4 &&
+    x <= bounds.right + 1e-4 &&
+    y >= bounds.top - 1e-4 &&
+    y <= bounds.bottom + 1e-4
+  );
+}
+
+/** Shifts `spot` out of `occluded` rectangles while keeping the full marker inside `validBounds`. */
+export function clearOccluded(
+  spot: Vec2,
+  validBounds: Bounds,
+  extLeft: number,
+  extTop: number,
+  markerW: number,
+  markerH: number,
+  occluded: readonly Rect[],
+  preferAbove = false,
+): Vec2 | undefined {
+  const makeRect = (x: number, y: number): Rect => ({
+    x: x - extLeft,
+    y: y - extTop,
+    width: markerW,
+    height: markerH,
+  });
+  if (occluded.length === 0) return containsPoint(validBounds, spot.x, spot.y) ? spot : undefined;
+  let current: Vec2 = { x: spot.x, y: spot.y };
+  for (let pass = 0; pass < 4; pass++) {
+    const own = makeRect(current.x, current.y);
+    const out = wayOut(own, occluded);
+    if (!out) return containsPoint(validBounds, current.x, current.y) ? current : undefined;
+    // Try `wayOut`'s down/left displacements first (smaller displacement first), then up/right as fallback.
+    const candidates: Vec2[] =
+      out.down <= out.left
+        ? [
+            { x: current.x, y: current.y + out.down },
+            { x: current.x - out.left, y: current.y },
+          ]
+        : [
+            { x: current.x - out.left, y: current.y },
+            { x: current.x, y: current.y + out.down },
+          ];
+    // Compute upward/rightward escape distances in case down/left both exit the usable viewport.
+    let up = 0;
+    let right = 0;
+    for (const o of occluded) {
+      const x0 = Math.max(own.x, o.x);
+      const y0 = Math.max(own.y, o.y);
+      const x1 = Math.min(own.x + own.width, o.x + o.width);
+      const y1 = Math.min(own.y + own.height, o.y + o.height);
+      if (x1 - x0 < EPSILON || y1 - y0 < EPSILON) continue;
+      up = Math.max(up, own.y + own.height + GAP - o.y);
+      right = Math.max(right, o.x + o.width + GAP - own.x);
+    }
+    if (up > 0) {
+      const above = { x: current.x, y: current.y - up };
+      if (preferAbove) candidates.unshift(above);
+      else candidates.push(above);
+    }
+    if (right > 0) candidates.push({ x: current.x + right, y: current.y });
+
+    let next: Vec2 | undefined;
+    // Prefer a candidate that is immediately clear and inside bounds; otherwise pick the first in-bounds shift.
+    for (const cand of candidates) {
+      if (!containsPoint(validBounds, cand.x, cand.y)) continue;
+      if (!wayOut(makeRect(cand.x, cand.y), occluded)) return cand;
+      next ??= cand;
+    }
+    if (!next) return undefined;
+    current = next;
+  }
+  return containsPoint(validBounds, current.x, current.y) &&
+    !wayOut(makeRect(current.x, current.y), occluded)
+    ? current
+    : undefined;
 }
 
 /** Where a box comes to rest, whatever it is doing now. */

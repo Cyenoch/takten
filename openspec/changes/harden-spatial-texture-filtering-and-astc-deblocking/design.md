@@ -2,7 +2,7 @@
 
 ## Context
 
-See `proposal.md` for motivation. Today:
+See `proposal.md` for motivation. Before this change:
 
 - `@takten/render-pixi` probes `readsAstc` in `packages/backends/render-pixi/src/device.ts` and `packages/backends/render-pixi/src/gpuDevice.ts`, but `packages/backends/render-pixi/src/gpuCaps.ts` does not probe `EXT_texture_filter_anisotropic` and no 3D texture sets `anisotropy > 1`.
 - `packages/backends/render-pixi/src/three/device.ts` only enables `generateMipmaps: true` when `sampling` is non-default, and converts every Pixi texture (including `CompressedSource`) into an uncompressed RGBA `RenderTarget` via `convert()`.
@@ -25,7 +25,7 @@ See `proposal.md` for motivation. Today:
 
 - Shipping a runtime WASM/JS texture transcoder.
 - Deblocking 2D sprite atlases, UI textures, LUTs or numeric data maps.
-- Altering ECS simulation layout, fixed-step execution or replay hashes.
+- Using presentation quality or device probes to mutate fixed-step simulation state.
 
 ## Decisions
 
@@ -40,10 +40,24 @@ See `proposal.md` for motivation. Today:
 
 ### Hardware anisotropy and WebGL2/WebGPU filter parity
 
-- `gpuCaps()` queries `EXT_texture_filter_anisotropic` (`MAX_TEXTURE_MAX_ANISOTROPY_EXT`, defaulting to `1` when absent) on WebGL2 and reports `16` on WebGPU.
-- Quality tiers cap default spatial anisotropy at `low: 1`, `medium: 4`, `high: 8`, clamped to `min(requested, caps.maxAnisotropy)`.
-- WebGPU mandates `magFilter === "linear" && minFilter === "linear" && mipmapFilter === "linear"` whenever `maxAnisotropy > 1`. Enforce the identical eligibility rule in `device.ts`, `modelLoader.ts` and `deviceGL.ts#bindSampler()`: any nearest-filtered or non-mipmapped texture forces `anisotropy = 1`.
-- Standalone linear `Surface3D` textures in `device.ts#createSample()` enable `generateMipmaps: true` and `LinearMipmapLinearFilter` by default (even with default `clamp` wrap and unit UV scale) unless the source texture uses nearest filtering or is a per-frame dynamic render target where mip regeneration is explicitly disabled.
+- On WebGL2, `gpuCaps()` queries [EXT_texture_filter_anisotropic](https://registry.khronos.org/webgl/extensions/EXT_texture_filter_anisotropic/), reads `MAX_TEXTURE_MAX_ANISOTROPY_EXT` and falls back to one. WebGPU exposes a [sampler request](https://www.w3.org/TR/webgpu/#dom-gpusamplerdescriptor-maxanisotropy) that the implementation may clamp. Takten uses 16 as the request ceiling.
+- Version 3 of `Surface3D` adds `anisotropy`, an integer from 0 to 16. Zero follows the tier. Positive values cap the result at `min(requested, tierLimit, caps.maxAnisotropy)`. The tier limits are 1, 4 and 8 for low, medium and high. The version 2 migration leaves omitted values at zero. Check deterministic replay within one build because the new field changes the component layout.
+- WebGPU requires linear magnification, minification and mip interpolation for anisotropy above one. Use the same eligibility rule on WebGL2. PixiJS 8.23.0 stores these independently in `TextureSource.style`. Read them without changing the source. Preserve nearest magnification and minification, and use `LinearMipmapNearestFilter` for linear images with nearest mip selection. Static linear images get isolated mips after region expansion and color conversion. Live camera and dynamic canvas textures opt into mip generation with non-default sampling.
+- Reuse conversions by source region, transfer role and mip allocation. Separate the texture owner from sampler views for UV transforms, wrapping and anisotropy. Count actual mip bytes once, pin a frozen reader's own version and view, and release transformed-only conversions when the last view retires. A default conversion lives with its producer. Keep mipmapped and single-level model storage distinct because the Three r188 WebGPU sampler does not constrain a nearest-only glTF texture to level zero when sharing a full mip chain.
+- `modelLoader.ts` preserves explicit glTF filters and defaults to trilinear sampling. Group equivalent bindings by physical texture, UV channel and transform, wrapping and filters. At staging and on tier changes, select an immutable `ExternalTexture` view per effective limit. Three r188 binds GL external textures through `WebGLState.bindTexture`. Set `TEXTURE_MAX_ANISOTROPY_EXT` on the independent GL sampler only when supported. On WebGPU, r188 `WebGPUTextureUtils.updateSampler` includes anisotropy in its sampler key.
+- Allocate all replacement views before switching live material slots. Track the source material version in the `SurfaceOverride3D` clone cache. A frozen picture pins the same sampler view used for its color pass and retains the model that owns the physical image. Returning to that limit reuses the pinned view. Release a superseded view after the last reader exits.
+- For perspective views, estimate center texels per pixel as `max(imageWidth, 2 * imageHeight) / (π * min(width * projection[0], height * projection[5]))` using physical dimensions. Sample the equirectangular image in linear light at its base-two logarithm clamped to available mips. The explicit level avoids a derivative spike where longitude wraps. Clamp latitude, use level zero for magnified and orthographic views, and match the WebGL2 horizon blend. Sky and lighting can share one decoded panorama. Only lighting uses the PMREM cube and selects roughness per material.
+
+### Managed material lifetime
+
+- A writer exposes `isCurrent()` using the same ownership predicate that guards `set` and `commit`. Scene controllers can restore their texture bindings and animation time after timeline and device replacement without duplicating backend state. A rejected sample leaves a live writer valid. Releasing a superseded writer leaves the new binding intact.
+
+### Independent detail texture for managed surfaces
+
+- A single image cannot simultaneously supply independent weight and detail texels at different resolutions. The normal and emissive slots already have fixed lighting semantics. Expose one optional `detail` texture handle in the existing presentation writer. A reachable `detail(p)` or `detailGrad(p, dx, dy)` in any spatial entry adds a read. Use [implicit](https://www.w3.org/TR/WGSL/#texturesample) and [explicit](https://www.w3.org/TR/WGSL/#texturesamplegrad) gradient rules identical to `map` and `mapGrad`. Lower the calls directly to native samples so an ordinary local variable named `detail` remains valid.
+- Reuse Three r188's per-uniform texture unit allocation in `WebGLUniforms.setValueT1`. On WebGPU pass `uniformTexture()` for the detail slot to `wgslFn`. In `src/nodes/accessors/TextureNode.js`, ordinary texture nodes share the initial image UUID. Sharing that node persisted after a later writer commit split two initially identical images. The independent uniform preserves both bindings through replacements.
+- The existing device creates a repeat sampler on both axes, shares compatible color conversions and applies the surface anisotropy ceiling. The shader supplies the detail coordinates and gradients. The primary map keeps its own wrap and filtering. Omit the extra binding and texture lookup for programs without a reachable detail read.
+- A successful commit retains omitted inputs for the next update. A missing required handle rejects the entire commit. Track named targets in the existing read list, report the offending input on a feedback edge and draw only when every required texture is ready. Reuse the existing sampler retirement and source invalidation paths.
 
 ### Multi-mip ASTC container and direct 3D GPU upload
 
@@ -57,15 +71,16 @@ See `proposal.md` for motivation. Today:
 ### Explicit-gradient shader primitives and `highp` Jacobian singular values
 
 - Add `mapGrad(uv, ddx, ddy)` and `textureSampleGrad(tex, samp, uv, ddx, ddy)` to `packages/tools/build/src/shaders/{check,emit}.ts`.
-  - Checker allows `mapGrad` / `textureSampleGrad` inside `nonUniformDepth > 0` branches and loops (unlike implicit-derivative `textureSample`), while continuing to require `dFdx`/`dFdy`/`dpdx`/`dpdy` calls themselves to stay in uniform control flow.
-  - Emitter lowers `textureSampleGrad` / `mapGrad` to GLSL `textureGrad(sampler, uv, ddx, ddy)` and WGSL `textureSampleGrad(tex, samp, uv, ddx, ddy)`. Because spatial GLSL already negates emitted `dFdy` calls (`emit.ts:503`), gradients computed with `dFdx`/`dFdy` match WGSL `dpdx`/`dpdy` sign conventions automatically.
-  - Fix `emit.ts:430-431` so `textureSampleLevel(uMap, uMapSampler, uv, lod)` emits `textureLod(tkMap, uv, lod)` / `textureSampleLevel(tkMap, tkMapSampler, uv, lod)` instead of dropping `lod`.
+  - Allow `mapGrad` / `textureSampleGrad` inside varying branches and loops. Require uniform control flow for implicit map reads and derivative calls, including short-circuit operands. A conditional return affects the rest of its function. A discard inside a helper also affects subsequent derivatives in callers under [GLSL ES 3.00 §6.4](https://registry.khronos.org/OpenGL/specs/es/3.0/GLSL_ES_Specification_3.00.pdf).
+  - Emit GLSL `textureGrad` and WGSL [textureSampleGrad](https://www.w3.org/TR/WGSL/#texturesamplegrad). Pair `uMap` with `uMapSampler` and opaque capture `uTexture` with `uTextureSampler`. Spatial GLSL negates `dFdy` for top-left screen coordinates. For the GL capture, also flip the sampled coordinate and both gradient vectors' Y components.
+  - Preserve `lod` in `textureSampleLevel(uMap, uMapSampler, uv, lod)` via GLSL `textureLod` and WGSL `textureSampleLevel`. The single-level opaque capture uses level zero for `source`.
+  - [WGSL function calls](https://www.w3.org/TR/WGSL/#function-calls) evaluate arguments once from left to right, including both values of [`select`](https://www.w3.org/TR/WGSL/#select-builtin). Preserve that order for implicit map reads, explicit levels and gradients. GLSL ES 3.00 §§5.11, 6.1.1 and 8.3 specify conditional evaluation for `?:`, eager function arguments and floating-point `mix` with a Boolean mask. Broadcast a scalar mask across floating vector lanes. For integer and Boolean results, emit the required typed overloads and select their already evaluated parameters. Keep module constants as constant expressions.
 - Rotation-invariant 2×2 UV Jacobian singular-value helper (strictly `highp` to satisfy the mobile ANGLE-Metal `fp16` guard):
   - Scale screen derivatives into base-mip texels: `jx = dUVdx * baseSize`, `jy = dUVdy * baseSize`.
   - Guard against squaring overflow on 2048px+ grazing surfaces by normalizing by `scale = max(max(abs(jx.x), abs(jx.y)), max(abs(jy.x), abs(jy.y)))`. If `scale <= 1e-8`, return `(pMax = 0, pMin = 0)`.
-  - Compute normalized Gram entries `E = dot(nx, nx)`, `G = dot(ny, ny)`, `F = dot(nx, ny)`, discriminant `D = sqrt((E - G) * (E - G) + 4.0 * F * F)`, major squared singular value `lMax = 0.5 * (E + G + D)`, `pMax = sqrt(lMax) * scale`, and cancellation-free minor singular value `pMin = abs(nx.x * ny.y - nx.y * ny.x) / max(sqrt(lMax), 1e-6) * scale`.
-  - Hardware anisotropic scale factor: `rho = max(pMin, pMax / maxAniso)` (collapses smoothly to isotropic `pMax` when `maxAniso == 1.0`), continuous LOD `lod = clamp(log2(max(rho, 1.0)), 0.0, maxMip)`.
-  - Exact NPOT mip dimensions at integer level `L`: `ivec2 mipDim = max(ivec2(1), baseDim >> L)`.
+  - Compute normalized Gram entries `E = dot(nx, nx)`, `G = dot(ny, ny)`, `F = dot(nx, ny)`, discriminant `D = sqrt((E - G) * (E - G) + 4.0 * F * F)`, major squared singular value `lMax = 0.5 * (E + G + D)`, `pMax = sqrt(lMax) * scale`, and `pMin = abs(nx.x * ny.y - nx.y * ny.x) / sqrt(lMax) * scale`. Normalization guarantees a unit-magnitude entry and thus a major singular value of at least one after the zero guard.
+  - `uvFootprint(dx, dy, baseSize, maxAniso)` returns a `vec3<f32>` with `pMax`, `pMin` and estimated `rho = max(pMin, pMax / max(1.0, maxAniso))`. The caller can compute `lod = clamp(log2(max(rho, 1.0)), 0.0, maxMip)`. Hardware implementations can approximate the footprint differently.
+  - `mapSize(level: i32)` queries the physical level-zero dimensions of the map, shifts by `clamp(level, 0, 30)`, floors each axis at one and returns `vec2<f32>`. Integer shifts handle odd dimensions exactly.
 
 ### Mipmap- and anisotropy-aware GPU deblocking & diagnostic verification
 
@@ -92,6 +107,6 @@ See `proposal.md` for motivation. Today:
 
 1. Add `maxAnisotropy` to `GpuCaps`, quality-tier anisotropy policy, and WebGL2/WebGPU sampler plumbing without changing existing scene schemas.
 2. Add `mapGrad` / `textureSampleGrad` and `textureSampleLevel` fix in `@takten/build` shaders with unit and GPU parity tests.
-3. Add versioned `Surface3D` fields (`anisotropy`, `deblock`) with backward-compatible defaults (`0` = tier default, `false` = off) and regenerate authoring docs (`bun run docs`).
+3. Add `Surface3D.anisotropy` with a versioned default of zero and regenerate authoring docs (`bun run docs`). Invalidate the shader cache for the changed emitter.
 4. Extend `@takten/media/textures` and `@takten/media/models` for opt-in `mipmaps: true` multi-mip ASTC (`4x4`–`12x12`), wire direct `CompressedTexture` upload in `@takten/render-pixi`, and enable `targetAudit` multi-mip accounting.
-5. Land GPU deblocking + diagnostic diff mode + synthetic `12x12` checkerboard pixel oracle across WebGL2 and WebGPU.
+5. Introduce `Surface3D.deblock` with its own migration and default of false alongside GPU deblocking, diagnostic diff mode and synthetic checkerboard verification across WebGL2 and WebGPU.

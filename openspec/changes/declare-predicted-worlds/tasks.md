@@ -14,6 +14,13 @@
 - [x] 2.2 Integrate the declaration with the capability check and role-specific configuration. Reject conflicting sync plugins, rollback and deterministic flags, a second visibility filter, transfer of ownership and inconsistent rates. Verify that ordinary replication and offline replay still work.
 - [x] 2.3 Derive compatibility from rules, shared physical inputs and ordered semantics. Change an enum, event order, solver bytes, collision content and a visual texture separately. Verify only the intended changes invalidate a peer before control.
 - [x] 2.4 Report both roles through the existing build audit and CLI and MCP check. Exercise missing roles, duplicate slots, 14/15 components, 255/256 events, 255/256 text units, oversized frames, 16/32/63/64 seats and a server-only import. Compare located errors, target coverage and prior output retention.
+- [x] 2.5 Rotate due public changes per recipient within each priority. Verify continuous motion, mixed sizes and priorities, rejected writes, visibility changes and interrupted baseline recovery through bound clients.
+- [x] 2.6 Check sparse capacity for each recipient's selected changes. Exercise rotation, gap filling, cyclic transfers, ordered delivery under loss, declined writes, old receipts, visibility, priority and baseline replacement through bound clients.
+- [x] 2.7 Preserve turns when sparse holders exchange rows on every snapshot. Verify dependent releases, packet order, declined writes, backpressure and an ordered connection simulator over a lossy transport.
+- [x] 2.8 Limit split transfers to the contested rows. Verify spare capacity, independent changes, first appearances, changing dependencies and recipient-specific pressure through bound clients.
+- [x] 2.9 Report installed checkpoints in packet order. Verify replica removal and re-entry in one frame, multipart baseline completion, cancellation and a delayed Suncrest skill.
+- [x] 2.10 Preserve the releasing priority of each reserved store during mixed-priority exchanges. Verify continuing updates in both client worlds, including when a far release is suppressed.
+- [x] 2.11 Bound reservations to a chain of distinct release dependencies. Check multi-store rotation, interrupted releases, packet congestion, pure removals and abandoned rows at both priorities with two bound clients.
 
 ## 3. Qualify the public workflow
 

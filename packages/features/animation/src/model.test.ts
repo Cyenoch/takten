@@ -40,7 +40,7 @@ import {
   Transform3D,
   ChildOf,
 } from "@takten/transform";
-import { buildApp, createApp } from "@takten/core";
+import { buildApp, createApp, FRAME_ORDER } from "@takten/core";
 import { buildTestApp, runTest } from "@takten/core/testing";
 import {
   CharacterController3D,
@@ -55,7 +55,13 @@ import { rapierPhysics3d } from "@takten/physics3d-rapier";
 import { headlessPlatform } from "@takten/platform/headless";
 import { Effect } from "effect";
 import { assetsPlugin } from "@takten/assets";
-import { ModelAnimation3D, Model3D, sampleDrawable3D, sampleModelPose3D } from "@takten/graphics3d";
+import {
+  ModelAnimation3D,
+  Model3D,
+  modelPoseTargets3D,
+  sampleDrawable3D,
+  sampleModelPose3D,
+} from "@takten/graphics3d";
 import { headlessRender } from "@takten/render";
 import { VisualEffects, visualEffectsPlugin } from "./vfx";
 import { spatialEffects } from "./vfx/spatial";
@@ -142,6 +148,80 @@ test("attached plays sample the active bone and socket and retire before a reuse
   app.frame(0);
   expect([hand.state, tip.state]).toEqual(["retired", "retired"]);
 });
+
+test("a moving presentation socket and its attached item drive the current effect sample", () =>
+  runTest(
+    Effect.gen(function* () {
+      let tipX: number | undefined;
+      let itemX: number | undefined;
+      const app = yield* buildApp(
+        createApp({ maxEntities: 4, presentationEntities: 8 })
+          .presentationFrame(
+            "tool",
+            () =>
+              ({ alpha }) => {
+                tipX = modelSocketOf(target, actor, "tip", alpha).m03;
+                itemX = modelAttachmentOf(target, item, alpha)?.m03;
+              },
+            FRAME_ORDER.sockets,
+          )
+          .use(transformPlugin)
+          .use(transform3D({ storage: "presentation" }))
+          .use(assetsPlugin)
+          .use(headlessRender())
+          .use(visualEffectsPlugin({ spatial: spatialEffects }))
+          .use(animationPlugin()),
+      );
+      const world = app.presentation;
+      const target = presentationAnimation(app);
+      const clip = app
+        .get(Animations)
+        .defineClip("run", compileClip({ model: binding }, "run", schema, models));
+      const root = world.spawn();
+      const actor = world.spawn();
+      const item = world.spawn();
+      addTransform3D(world, root);
+      addTransform3D(world, actor, { x: 1 });
+      world.relate(actor, ChildOf, root);
+      world.add(actor, AnimationPlayer, { clip });
+      addTransform3D(world, item, { x: 2 });
+      world.add(item, SocketAttachment3D, { actor, socket: "tip" });
+      app.frame(0);
+      const fx = app.get(VisualEffects);
+      const handle = yield* fx.prepare(
+        {
+          formatVersion: 2,
+          space: "spatial",
+          layers: [],
+          lifetime: { kind: "sustained", tail: 1 },
+        },
+        "tool.vfx.json",
+      );
+      const tip = fx.start(handle, { seed: 1, anchor: { world, entity: actor, socket: "tip" } });
+      const held = fx.start(handle, { seed: 2, anchor: { world, entity: item } });
+      app.frame(0);
+      expect(tip.sample.anchor.m03).toBe(3);
+      expect(held.sample.anchor.m03).toBe(5);
+      world.set(root, Transform3D, { x: 10 });
+      world.set(item, Transform3D, { x: 4 });
+      app.frame(0.125);
+      expect(tip.sample.anchor.m03).toBeCloseTo(13.5);
+      expect(held.sample.anchor.m03).toBeCloseTo(17.5);
+      expect(tipX).toBe(tip.sample.anchor.m03);
+      expect(itemX).toBe(held.sample.anchor.m03);
+      app.setExecutionPhase("paused_idle");
+      app.frame(1);
+      expect(tip.age).toBeCloseTo(0.125);
+      app.setExecutionPhase("stepping_once");
+      app.step();
+      app.notifyTimelineSeek(1);
+      app.frame(0);
+      expect(tip.age).toBeCloseTo(0.125 + app.stepDt);
+      app.setExecutionPhase("playing");
+      app.frame(app.stepDt);
+      expect(tip.age).toBeCloseTo(0.125 + 2 * app.stepDt);
+    }),
+  ));
 
 function constantClip(x: number, loop: "none" | "loop" = "loop") {
   const take = model.clips[0]!;
@@ -538,6 +618,54 @@ test("the last frame of a canceled gesture interpolates into a held base pose", 
   app.step();
   expect(modelSocketOf(app, actor, "tip", 0.5).m03).toBeCloseTo(2.375);
   expect(modelSocketOf(app, actor, "tip").m03).toBeCloseTo(2);
+});
+
+test("pose targets follow driver edits, restored attachments and recycled entities before sampling", () => {
+  const app = buildTestApp(
+    createApp({ maxEntities: 4, rollback: true })
+      .use(transformPlugin)
+      .use(transform3D())
+      .use(assetsPlugin)
+      .use(animationPlugin()),
+  );
+  const { world } = app;
+  const library = app.get(Animations);
+  const clip = library.defineClip("run", compileClip({ model: binding }, "run", schema, models));
+  const machine = library.defineMachine(
+    "move",
+    defineMachine({ initial: "run", states: { run: { clip: "run" } } }),
+  );
+  const actor = world.spawn();
+  const item = world.spawn();
+  const gesture = world.spawn();
+  const runner = world.spawn();
+  addTransform3D(world, actor, { x: 8 });
+  addTransform3D(world, item);
+  app.step();
+  const targets = () => modelPoseTargets3D(world);
+  expect(targets()?.size).toBe(0);
+  world.add(actor, AnimationPlayer, { clip });
+  world.add(item, SocketAttachment3D, { actor, socket: "tip" });
+  world.add(runner, AnimationStateMachine, { machine });
+  playOneShot(app, gesture, clip);
+  expect(targets()).toEqual(new Set([actor, item, gesture, runner]));
+  app.step();
+  const checkpoint = world.snapshot();
+  const tip = modelSocketOf(app, actor, "tip").m03;
+  expect(sampleDrawable3D(world, item, 1)?.m03).toBe(tip);
+  world.remove(item, SocketAttachment3D);
+  world.remove(actor, AnimationPlayer);
+  expect(targets()).toEqual(new Set([gesture, runner]));
+  expect(sampleDrawable3D(world, item, 1)?.m03).toBe(0);
+  world.destroyImmediate(runner);
+  const replacement = world.spawn();
+  expect(targets()).toEqual(new Set([gesture]));
+  world.add(replacement, AnimationPlayer, { clip });
+  expect(targets()).toEqual(new Set([replacement, gesture]));
+  world.restore(checkpoint);
+  expect(targets()).toEqual(new Set([actor, item, gesture, runner]));
+  expect(sampleDrawable3D(world, item, 1)?.m03).toBe(tip);
+  expect(sampleModelPose3D(world, runner, 1)?.source).toBe(source);
 });
 
 test("headless IK and held items use the same current and interpolated joint sample", () => {

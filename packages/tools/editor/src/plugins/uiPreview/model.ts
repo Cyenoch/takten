@@ -1176,7 +1176,7 @@ export class TsxUiPreviewSession {
           this.mounted = false;
         }
         // Always enable safeArea container so toggling safeArea ON dynamically applies insets.
-        mountHot(this.ui, this.mountId, factory, { safeArea: true });
+        mountHot(this.ui, this.mountId, factory, undefined, { safeArea: true });
         this.mounted = true;
       }
       this.activePortraitReleases = incomingBatch;

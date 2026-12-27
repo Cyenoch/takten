@@ -21,7 +21,7 @@ export interface BadConnection extends Transport {
   readonly isCut: boolean;
   /** As if the cable was pulled: nothing gets through in either direction, and nobody is told. */
   cut(): void;
-  /** What was held up in the meantime arrives now. Unreliable messages that this machine sent are lost. */
+  /** Resume held traffic. On a lossy connection, datagrams sent during the cut are lost. */
   restore(): void;
 }
 
@@ -118,7 +118,8 @@ export function badConnection(
       }
       const copy = new Uint8Array(bytes);
       const deliver = () => {
-        const result = transport.send(peer, copy, reliable);
+        // An ordered simulation needs the reliable lane on a lossy transport.
+        const result = transport.send(peer, copy, reliable || (!lossy && transport.lossy));
         if (result === "closed" || (result === "dropped" && (reliable || !lossy)))
           transport.disconnect(peer, "simulated delivery failed");
       };

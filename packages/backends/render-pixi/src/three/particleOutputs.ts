@@ -11,7 +11,9 @@ import {
   blendModes,
   effectLimits,
   Render,
+  type BatchStats,
   type ParticleOutputDiagnostic,
+  type PhysicalResourceLedger,
   type View3D,
 } from "@takten/render";
 import {
@@ -33,6 +35,7 @@ import {
 } from "three";
 import type { Drawable } from "./instances";
 import type { Surfaces } from "./materials";
+import { ParticleBatch } from "./particleBatch";
 
 function scalar(rows: ParticleRows3D, row: number, input: number | string) {
   const n = typeof input === "number" ? input : rows.value(input, row);
@@ -46,16 +49,17 @@ type Ribbon = Extract<ParticleBinding3D, { kind: "strip" | "ribbon" }>;
 function section(binding: Ribbon, row: number): RibbonPoint3D {
   if (binding.kind === "strip") return binding.points[row]!;
   const { particles, edge, segment, color, opacity } = binding;
+  const from = particles.worldPosition(row);
   return {
-    from: particles.worldPosition(row),
-    to: vector(particles, row, edge),
+    from,
+    to: edge === undefined ? from : vector(particles, row, edge),
     segment: scalar(particles, row, segment ?? 0),
     color: scalar(particles, row, color ?? 0xffffff),
     opacity: scalar(particles, row, opacity ?? 1),
   };
 }
 
-function stripGeometry(capacity: number) {
+function stripGeometry(capacity: number, centerline: boolean) {
   const geometry = new BufferGeometry();
   for (const [name, width] of [
     ["position", 3],
@@ -70,6 +74,11 @@ function stripGeometry(capacity: number) {
   geometry.setIndex(
     new BufferAttribute(new Uint32Array((capacity - 1) * 6), 1).setUsage(DynamicDrawUsage),
   );
+  if (centerline)
+    geometry.setAttribute(
+      "tkRibbon",
+      new BufferAttribute(new Float32Array(capacity * 8), 4).setUsage(DynamicDrawUsage),
+    );
   return geometry;
 }
 
@@ -77,9 +86,12 @@ function writeStrip(geometry: BufferGeometry, binding: Ribbon, first: number, en
   const positions = geometry.getAttribute("position") as BufferAttribute;
   const uv = geometry.getAttribute("uv");
   const colors = geometry.getAttribute("color");
+  const ribbon = geometry.getAttribute("tkRibbon");
   const index = geometry.getIndex()!;
   const tint = new Color();
   const offset = new Vector3();
+  const before = new Vector3();
+  let halfWidth = 0;
   let previous: RibbonPoint3D | undefined;
   let start = 0;
   let vertices = 0;
@@ -89,6 +101,22 @@ function writeStrip(geometry: BufferGeometry, binding: Ribbon, first: number, en
   function finishRun() {
     if (distance > 0) {
       for (let i = start; i < vertices; i++) uv.setX(i, uv.getX(i) / distance);
+    }
+    if (ribbon) {
+      // Only use neighbours in the same continuous run. A hairpin uses its outgoing tangent.
+      for (let i = start; i < vertices; i += 2) {
+        const next = Math.min(i + 2, vertices - 2);
+        before.fromBufferAttribute(positions, Math.max(start, i - 2));
+        offset.fromBufferAttribute(positions, next).sub(before);
+        if (offset.lengthSq() < 1e-12) {
+          before.fromBufferAttribute(positions, i);
+          offset.fromBufferAttribute(positions, next).sub(before);
+        }
+        if (offset.lengthSq() > 0) offset.normalize();
+        else offset.set(1, 0, 0);
+        ribbon.setXYZ(i, offset.x, offset.y, offset.z);
+        ribbon.setXYZ(i + 1, offset.x, offset.y, offset.z);
+      }
     }
     start = vertices;
     distance = 0;
@@ -113,6 +141,15 @@ function writeStrip(geometry: BufferGeometry, binding: Ribbon, first: number, en
     }
     previous = point;
     tint.setHex(point.color);
+    if (ribbon) {
+      const width =
+        binding.kind === "strip" ? binding.width! : scalar(binding.particles, row, binding.width!);
+      if (width < 0)
+        throw new RangeError(`[graphics3D] ribbon.width must be nonnegative at row ${row}`);
+      ribbon.setW(vertices, -width / 2);
+      ribbon.setW(vertices + 1, width / 2);
+      halfWidth = Math.max(halfWidth, width / 2);
+    }
     for (const p of [point.from, point.to]) {
       positions.setXYZ(vertices, p.x, p.y, p.z);
       colors.setXYZW(vertices, tint.r, tint.g, tint.b, point.opacity);
@@ -126,6 +163,12 @@ function writeStrip(geometry: BufferGeometry, binding: Ribbon, first: number, en
   // The spare capacity must not contribute stale points to culling or transparent sort depth.
   for (let i = vertices; i < positions.count; i++) positions.copyAt(i, positions, vertices - 1);
   geometry.computeBoundingSphere();
+  if (ribbon) {
+    geometry.boundingSphere!.radius += halfWidth;
+    geometry.computeBoundingBox();
+    geometry.boundingBox!.expandByScalar(halfWidth);
+    ribbon.needsUpdate = true;
+  }
   if (binding.material?.shader.spatial.normal) {
     // Three computes vertex normals over the entire index buffer, including spare capacity.
     index.array.fill(0, indices);
@@ -191,9 +234,10 @@ function transform(binding: Solid, row: number) {
   if (typeof dimensions === "number") size.setScalar(dimensions);
   else size.copy(dimensions);
   if (binding.kind !== "mesh") size.z = 1;
-  const angle = angles ?? "angle";
+  const angle = binding.billboardMode === "velocityStretched" ? 0 : (angles ?? "angle");
   const value = typeof angle === "string" ? particles.value(angle, row) : angle;
   if (typeof value === "number") rotation.set(0, 0, value);
+  else if (binding.kind === "billboard") rotation.set(0, 0, value.z);
   else rotation.set(value.x, value.y, value.z);
   orientation.setFromEuler(rotation);
 }
@@ -204,6 +248,11 @@ function trim(objects: (Mesh | PointLight)[], count: number) {
     object.removeFromParent();
     object.dispose();
   }
+}
+
+/** Cover the whole age range even when only a fraction of the emitter fits. */
+function sourceRow(slot: number, count: number, total: number) {
+  return count === total ? slot : Math.floor(((slot + 0.5) * total) / count);
 }
 
 const orderByPriority = { impact: 0, secondary: 1, ambient: 2 };
@@ -230,15 +279,19 @@ export class ParticleDraws {
     };
   }
 
+  reportBatches(out: BatchStats[]) {
+    for (const batch of this.batches.values()) batch.report(out);
+  }
+
   /** Project only on diagnostic frames. A batch contributes one enclosing box. */
-  coverage(view: View3D, projectionView: Matrix4) {
+  coverage(view: View3D, projectionView: Matrix4, minNdc: number) {
     const box = new Box3();
     let area = 0;
     function add(mesh: Mesh) {
       if (!mesh.visible || (!Array.isArray(mesh.material) && !mesh.material.visible)) return;
-      if (mesh instanceof InstancedMesh) mesh.computeBoundingBox();
+      if (mesh instanceof InstancedMesh && !mesh.boundingBox) mesh.computeBoundingBox();
       box.setFromObject(mesh).applyMatrix4(projectionView);
-      if (box.max.z < -1 || box.min.z > 1) return;
+      if (box.max.z < minNdc || box.min.z > 1) return;
       const w = Math.min(1, box.max.x) - Math.max(-1, box.min.x);
       const h = Math.min(1, box.max.y) - Math.max(-1, box.min.y);
       if (w > 0 && h > 0) area += w * h;
@@ -247,11 +300,13 @@ export class ParticleDraws {
       if (mesh instanceof InstancedMesh && mesh.userData.particles && mesh.userData.entities)
         add(mesh);
     for (const mesh of this.strips.values()) if (mesh.geometry.drawRange.count) add(mesh);
+    for (const batch of this.batches.values()) batch.coverage(add);
     for (const pool of this.objects.values())
       for (const mesh of pool) if (mesh instanceof Mesh) add(mesh);
     return (area * view.viewport.width * view.viewport.height) / 4;
   }
   private readonly strips = new Map<Ribbon, Mesh>();
+  private readonly batches = new Map<Solid, ParticleBatch>();
   private readonly objects = new Map<ParticleBinding3D, (Mesh | PointLight)[]>();
 
   constructor(
@@ -259,10 +314,18 @@ export class ParticleDraws {
     private readonly surfaces: Surfaces,
     private readonly geometryFor: (shape: Shape) => BufferGeometry,
     private readonly countBatch: (mesh: InstancedMesh) => void,
+    private readonly ledger?: PhysicalResourceLedger,
   ) {}
+
+  private pool(binding: ParticleBinding3D) {
+    let pool = this.objects.get(binding);
+    if (!pool) this.objects.set(binding, (pool = []));
+    return pool;
+  }
 
   sync(app: App, alpha: number, draws: Drawable[]) {
     const stale = new Set(this.strips.keys());
+    const retired = new Set(this.batches.keys());
     const removed = new Set(this.objects.keys());
     const { quality, effectUsage } = app.get(Render);
     const limits = effectLimits[quality];
@@ -292,10 +355,9 @@ export class ParticleDraws {
       };
       if (binding.kind !== "strip" && binding.kind !== "ribbon") {
         const { particles, layer = 0 } = binding;
-        removed.delete(binding);
-        let pool = this.objects.get(binding);
-        if (!pool) this.objects.set(binding, (pool = []));
         if (binding.kind === "light") {
+          removed.delete(binding);
+          const pool = this.pool(binding);
           const remaining = limits.lights - this.lights;
           const count = Math.min(remaining, binding.limit, requested);
           record(count, binding.limit <= remaining ? "limit" : "lights");
@@ -316,10 +378,10 @@ export class ParticleDraws {
           trim(pool, count);
         } else {
           const batch =
-            binding.kind === "mesh" &&
-            binding.opacity === undefined &&
+            binding.kind !== "beam" &&
             !binding.material &&
-            !binding.blend;
+            binding.blend !== "multiply" &&
+            binding.blend !== "subtract";
           const geometry = this.geometryFor(
             binding.kind === "mesh" ? (binding.shape ?? "box") : "plane",
           );
@@ -330,10 +392,26 @@ export class ParticleDraws {
               ? Math.max(1, Math.floor(limits.drawables * binding.drawableShare))
               : requested;
           const count = Math.min(cap, requested, room, Math.floor(triangles / cost));
-          if (!count) trim(pool, 0);
-          else if (batch) this.instances(binding, pool, draws, count);
-          else this.blended(app, alpha, binding, pool, draws, count);
-          const admitted = batch ? count : pool.length;
+          const opaque =
+            binding.kind === "mesh" &&
+            binding.opacity === undefined &&
+            !binding.blend &&
+            !binding.softDepthRange &&
+            (binding.flipbookCols ?? 1) === 1 &&
+            (binding.flipbookRows ?? 1) === 1;
+          let admitted = count;
+          if (count && batch && !opaque) {
+            retired.delete(binding);
+            this.transparent(binding, geometry, draws, count);
+          } else if (count) {
+            removed.delete(binding);
+            const pool = this.pool(binding);
+            if (batch) this.instances(binding, geometry, pool, draws, count);
+            else {
+              this.blended(app, alpha, binding, pool, draws, count);
+              admitted = pool.length;
+            }
+          }
           record(
             admitted,
             admitted < count
@@ -345,7 +423,7 @@ export class ParticleDraws {
                   : "drawables",
           );
           triangles -= cost * admitted;
-          drawables -= pool.length;
+          drawables -= batch ? Number(count > 0) : admitted;
         }
         continue;
       }
@@ -363,8 +441,17 @@ export class ParticleDraws {
       const mode = blendModes[binding.material?.blend ?? binding.blend ?? "normal"];
       const encoding = binding.material?.sourceAlpha ?? binding.sourceAlpha;
       const sample = sampleParticleMaterial3D(binding, requested - 1);
+      const centerline = binding.width !== undefined;
+      const particle =
+        centerline || binding.softDepthRange
+          ? {
+              centerline,
+              normal: sample?.shader.spatial.normal,
+              softDepthRange: binding.softDepthRange,
+            }
+          : undefined;
       const surface = sample
-        ? this.surfaces.program(sample, "strip", 0xffffff, 1, mode, encoding)
+        ? { ...this.surfaces.program(sample, "strip", 0xffffff, 1, mode, encoding), particle }
         : this.surfaces.particle({
             texture: binding.texture,
             blend: true,
@@ -372,23 +459,24 @@ export class ParticleDraws {
             sourceAlpha: encoding,
             plane: true,
             vertexColors: true,
+            particle,
           });
       let mesh = this.strips.get(binding);
       if (!mesh) {
-        mesh = new Mesh(stripGeometry(count), surface.material);
+        mesh = new Mesh(stripGeometry(count, centerline), surface.material);
         if (binding.kind === "ribbon") mesh.userData.particles = binding.particles;
         this.strips.set(binding, mesh);
         this.scene.add(mesh);
       } else if (mesh.geometry.getAttribute("position").count < count * 2) {
         mesh.geometry.dispose();
-        mesh.geometry = stripGeometry(count * 2);
+        mesh.geometry = stripGeometry(count * 2, centerline);
       }
       mesh.material = surface.material;
       mesh.renderOrder = binding.order ?? 0;
       // Trimming a trail must keep the newest endpoint attached to the blade.
       mesh.visible = writeStrip(mesh.geometry, binding, requested - count, requested);
       if (mesh.visible) {
-        mesh.geometry.boundingBox = null;
+        if (!centerline) mesh.geometry.boundingBox = null;
         triangles -= mesh.geometry.drawRange.count / 3;
         drawables--;
         draws.push({ root: mesh, layer: binding.layer ?? 0, surface });
@@ -398,20 +486,85 @@ export class ParticleDraws {
       removeStrip(this.strips.get(binding)!);
       this.strips.delete(binding);
     }
+    for (const binding of retired) {
+      this.batches.get(binding)!.dispose();
+      this.batches.delete(binding);
+    }
     for (const binding of removed) {
       trim(this.objects.get(binding)!, 0);
       this.objects.delete(binding);
     }
   }
 
-  private instances(binding: Solid, pool: (Mesh | PointLight)[], draws: Drawable[], count: number) {
-    const { particles, layer = 0, texture = 0, lit = false, shape = "box", order = 0 } = binding;
+  private transparent(binding: Solid, geometry: BufferGeometry, draws: Drawable[], count: number) {
+    const { texture, lit, blend, sourceAlpha, particles } = binding;
+    const { flipbookCols: cols = 1, flipbookRows: rows = 1 } = binding;
+    const flipbook =
+      cols > 1 || rows > 1 ? { cols, rows, blend: binding.flipbookBlend ?? false } : undefined;
+    const surface = this.surfaces.particle({
+      texture,
+      lit,
+      blend: true,
+      mode: blendModes[blend ?? "normal"],
+      sourceAlpha,
+      plane: binding.kind !== "mesh",
+      vertexColors: true,
+      particle:
+        binding.kind === "billboard" || binding.softDepthRange || flipbook
+          ? {
+              flipbook,
+              billboard:
+                binding.kind === "billboard" ? (binding.billboardMode ?? "camera") : undefined,
+              stretchScale: binding.stretchScale,
+              minLength: binding.minLength,
+              softDepthRange: binding.softDepthRange,
+            }
+          : undefined,
+    });
+    let batch = this.batches.get(binding);
+    if (!batch) {
+      batch = new ParticleBatch(
+        binding,
+        this.scene,
+        geometry,
+        surface,
+        this.countBatch,
+        this.ledger,
+      );
+      this.batches.set(binding, batch);
+    }
+    batch.begin(surface, count);
+    for (let slot = 0; slot < count; slot++) {
+      const row = sourceRow(slot, count, particles.count);
+      transform(binding, row);
+      batch.set(
+        slot,
+        matrix.compose(position, orientation, size),
+        tint.setHex(scalar(particles, row, binding.color ?? 0xffffff)),
+        scalar(particles, row, binding.opacity ?? 1),
+        binding.billboardMode === "velocityStretched"
+          ? (particles.worldVelocity?.(row) ?? vector(particles, row, "velocity"))
+          : undefined,
+        flipbook ? scalar(particles, row, binding.flipbookFrame ?? 0) : undefined,
+      );
+    }
+    draws.push(batch);
+  }
+
+  private instances(
+    binding: Solid,
+    geometry: BufferGeometry,
+    pool: (Mesh | PointLight)[],
+    draws: Drawable[],
+    count: number,
+  ) {
+    const { particles, layer = 0, texture = 0, lit = false, order = 0 } = binding;
     const surface = this.surfaces.particle({ texture, lit });
     let mesh = pool[0] as InstancedMesh | undefined;
     if (!mesh || mesh.instanceMatrix.count < count) {
       const capacity = mesh ? count * 2 : count;
       trim(pool, 0);
-      mesh = new InstancedMesh(this.geometryFor(shape), surface.material, capacity);
+      mesh = new InstancedMesh(geometry, surface.material, capacity);
       mesh.userData.particles = particles;
       mesh.instanceMatrix.setUsage(DynamicDrawUsage);
       this.countBatch(mesh);
@@ -421,13 +574,15 @@ export class ParticleDraws {
     mesh.material = surface.material;
     mesh.renderOrder = order;
     mesh.count = count;
-    for (let row = 0; row < count; row++) {
+    for (let slot = 0; slot < count; slot++) {
+      const row = sourceRow(slot, count, particles.count);
       transform(binding, row);
-      mesh.setMatrixAt(row, matrix.compose(position, orientation, size));
-      mesh.setColorAt(row, tint.setHex(scalar(particles, row, binding.color ?? 0xffffff)));
+      mesh.setMatrixAt(slot, matrix.compose(position, orientation, size));
+      mesh.setColorAt(slot, tint.setHex(scalar(particles, row, binding.color ?? 0xffffff)));
     }
     mesh.instanceMatrix.needsUpdate = true;
     mesh.instanceColor!.needsUpdate = true;
+    mesh.boundingBox = null;
     mesh.computeBoundingSphere();
     mesh.boundingSphere!.radius += binding.displacement ?? 0;
     draws.push({ root: mesh, layer, surface });
@@ -446,8 +601,7 @@ export class ParticleDraws {
     const lit = binding.kind !== "beam" && !!binding.lit;
     let written = 0;
     for (let slot = 0; slot < count; slot++) {
-      // Cover the whole age range even when only a fraction of the emitter fits.
-      const row = Math.floor(((slot + 0.5) * particles.count) / count);
+      const row = sourceRow(slot, count, particles.count);
       let beamAxis;
       if (binding.kind === "beam") {
         const a = endPoint(app, alpha, particles, row, binding.from);
@@ -481,6 +635,9 @@ export class ParticleDraws {
             mode,
             sourceAlpha: encoding,
             plane: shape === "plane",
+            particle: binding.softDepthRange
+              ? { softDepthRange: binding.softDepthRange }
+              : undefined,
             color,
             opacity,
           });
@@ -517,6 +674,8 @@ export class ParticleDraws {
   }
 
   dispose() {
+    for (const batch of this.batches.values()) batch.dispose();
+    this.batches.clear();
     for (const pool of this.objects.values()) trim(pool, 0);
     this.objects.clear();
     for (const mesh of this.strips.values()) removeStrip(mesh);

@@ -1,6 +1,7 @@
 import {
   createDataAssets,
   DataReader,
+  type Assets,
   type AssetsApi,
   type DataAssets,
   type DataFiles,
@@ -110,7 +111,7 @@ function createShapes(assets: AssetsApi, files: DataFiles | undefined) {
 }
 
 /** Components and geometry. Add the renderer's plugin as well (`pixiShapes()`) to see them. */
-export function shapesPlugin(options: ShapesPluginOptions = {}): Plugin {
+export function shapesPlugin(options: ShapesPluginOptions = {}): Plugin<never, Assets, Shapes> {
   return {
     name: "shapes",
     requires: ["transform", "assets"],

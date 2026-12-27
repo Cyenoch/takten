@@ -57,7 +57,7 @@ export interface PublishedAssets {
   readonly packagedWasm?: readonly string[];
   /** Names of local code subpackages (including pure code subpackages with no loose assets). */
   readonly codeSubpackages?: readonly string[];
-  /** Keys of `files` that also have an ASTC form, at `compressedPath(key)`. */
+  /** Zlib-compressed material textures and images with an ASTC variant at `compressedPath(key)`. */
   readonly compressed?: readonly string[];
   /** Subpackages that are not part of a mini game's package. Their `files` are names on the server. */
   readonly remote?: RemoteFiles;

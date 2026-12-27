@@ -215,10 +215,33 @@ export class GlFrameCounter extends FrameCounter {
     this.before(gl, "stencilFunc", () => this.maskSwitches++);
     this.before(gl, "scissor", () => this.maskSwitches++);
     this.before(gl, "linkProgram", () => this.programsCompiled++);
+    let readTarget: WebGLFramebuffer | null = null;
     this.before(gl, "bindFramebuffer", (target: number, framebuffer: WebGLFramebuffer | null) => {
       this.targetSwitches++;
       if (target !== gl.READ_FRAMEBUFFER) this.target = framebuffer;
+      if (target !== gl.DRAW_FRAMEBUFFER) readTarget = framebuffer;
     });
+    // Three renders successive mip levels into a single scratch framebuffer.
+    // Replacing its color image starts a new pass even without another bind.
+    const images = new WeakMap<
+      WebGLFramebuffer,
+      { texture: WebGLTexture | null; face: number; level: number }
+    >();
+    const attach: WebGL2RenderingContext["framebufferTexture2D"] = (
+      target,
+      attachment,
+      face,
+      texture,
+      level,
+    ) => {
+      const buffer = target === gl.READ_FRAMEBUFFER ? readTarget : this.target;
+      if (!buffer || attachment !== gl.COLOR_ATTACHMENT0) return;
+      const last = images.get(buffer);
+      if (last?.texture === texture && last.face === face && last.level === level) return;
+      images.set(buffer, { texture, face, level });
+      if (buffer === this.drawnInto) this.drawnInto = undefined;
+    };
+    this.before(gl, "framebufferTexture2D", attach);
     this.before(gl, "bufferData", (_target, data: number | ArrayBufferView) => {
       if (typeof data !== "number") this.uploadBytes += data.byteLength;
     });

@@ -1,9 +1,9 @@
 import type { AnyDataComponentDef, EntityId, World } from "@takten/ecs";
-import type { AssetsApi, LoaderBinding } from "@takten/assets";
+import { resolveFileAsset, type AssetsApi, type LoaderBinding } from "@takten/assets";
 import { DEFAULT_BUSES, type Buses } from "@takten/audio";
 import type { App } from "@takten/core";
 import { hashString } from "@takten/math";
-import type { NameList } from "@takten/scene/runtime";
+import type { NameList, ResolveAsset } from "@takten/scene/runtime";
 import { Transform2D } from "@takten/transform";
 import { fieldOutput } from "@takten/tween";
 
@@ -132,7 +132,7 @@ export interface AnimationsApi {
   skinOf(handle: number): Skin;
   skinSetOf(handle: number): LoadedSkinSet;
   /** For `loadScene`: handles of every asset kind, part ids for the kind `part`. */
-  resolveAsset(kind: string, path: string): number;
+  readonly resolveAsset: ResolveAsset;
 }
 
 export interface AnimationLibraryOptions {
@@ -289,9 +289,8 @@ export function createAnimations(
     return known;
   };
 
-  const resolveAsset = (kind: string, path: string): number => {
+  const resolveAsset: ResolveAsset = (kind, path, deferred) => {
     if (kind === "part") return partId(path);
-    if (kind === "sequence") return assets.sequence(path);
     if (kind === "string") {
       const text = app.tryGet(TextServiceKey);
       if (!text?.pin) {
@@ -299,7 +298,7 @@ export function createAnimations(
       }
       return text.pin(path);
     }
-    return assets.byPath(kind, path);
+    return resolveFileAsset(assets, kind, path, deferred);
   };
 
   const context: ClipContext = {

@@ -1082,7 +1082,7 @@ describe("@takten/server/cloudflare createRoomDurableObject", () => {
   });
 });
 
-function replicationWorker() {
+function replicationWorker(minPlayersToStart = 1) {
   const roomId = "market";
   const ticketSecret = crypto.randomUUID();
   let now = 1000;
@@ -1092,6 +1092,7 @@ function replicationWorker() {
   const { state, acceptedSockets } = createMockDurableObjectState(roomId);
   const Room = createRoomDurableObject({
     mode: "replication",
+    minPlayersToStart,
     ticketSecret,
     now: () => now,
     enableIntervalTimer: false,
@@ -1198,5 +1199,85 @@ test("replication Worker accepts a fresh external ticket after grace and rejects
   } finally {
     await worker.closeRoom();
     await Effect.runPromise(Scope.close(scope, Exit.void));
+  }
+});
+
+test("waiting replication Worker services idle probes and Hello expiry without stepping", async () => {
+  const { worker, scope, acceptedSockets, upgrade, join, advance, issue } = replicationWorker(2);
+  try {
+    const live = await join(await upgrade());
+    const first = acceptedSockets[0]!;
+    await upgrade(issue("late"));
+    for (let frame = 0; frame < 300; frame++) {
+      advance(1000 / 30);
+      worker.stepOnce();
+    }
+    expect(acceptedSockets[1]!.closedState.closed).toBe(true);
+    expect(worker.getState()?.phase).toBe("waiting");
+    expect(worker.getApp()!.stepIndex).toBe(0);
+    expect(first.sentFrames.length).toBeGreaterThanOrEqual(10);
+    expect(live.status).toBe("playing");
+    expect((await join(await upgrade(issue("other")))).player).toBe(2);
+    expect(worker.stepOnce()).toBe(true);
+    expect(worker.getApp()!.stepIndex).toBe(1);
+  } finally {
+    await worker.closeRoom();
+    await Effect.runPromise(Scope.close(scope, Exit.void));
+  }
+});
+
+test("rollback Worker keeps the last socket until its replacement commits with zero grace", async () => {
+  const roomId = "handoff";
+  const ticketSecret = crypto.randomUUID();
+  const tickets = createTicketAuthority({ secret: ticketSecret });
+  const { state, acceptedSockets } = createMockDurableObjectState(roomId);
+  let rejectPair = false;
+  const Room = createRoomDurableObject({
+    ticketSecret,
+    gracePeriodMs: 0,
+    maxPlayers: 1,
+    enableIntervalTimer: false,
+    buildApp: makeTestGameApp,
+    webSocketPairFactory: () => {
+      if (rejectPair) throw Error("upgrade unavailable");
+      return createMockWebSocketPair();
+    },
+    createUpgradeResponse: () => new Response(null),
+  });
+  const worker = new Room(state, {});
+  const connect = () => {
+    const { token } = tickets.issue({
+      roomId,
+      roomInstanceId: roomId,
+      playerId: "a",
+      role: "player",
+    });
+    return worker.fetch(
+      new Request("https://example.test/rooms/handoff", {
+        headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": "ticket." + token },
+      }),
+    );
+  };
+  try {
+    expect((await connect()).status).toBe(200);
+    const app = worker.getApp();
+    const first = acceptedSockets[0]!;
+    rejectPair = true;
+    await expect(connect()).rejects.toThrow("upgrade unavailable");
+    expect(first.closedState.closed).toBe(false);
+    rejectPair = false;
+    expect((await connect()).status).toBe(200);
+    expect(first.closedState.closed).toBe(true);
+    await worker.webSocketClose(first, 1000, "late close", true);
+    expect(worker.connectedSocketCount()).toBe(1);
+    expect(worker.getApp()).toBe(app);
+    const active = worker.getState();
+    expect(active?.phase === "running" && active.seats.get(0)).toMatchObject({
+      playerId: "a",
+      status: "connected",
+      connectionGen: 3,
+    });
+  } finally {
+    await worker.closeRoom();
   }
 });

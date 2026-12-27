@@ -1,12 +1,14 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { brotliDecompressSync, inflateSync } from "node:zlib";
+import { materialTextureKind, readMaterialTextureHeader } from "@takten/assets";
 import {
   isMiniGameTarget,
   matchesAny,
   platformOf,
   problemFile,
   sha256Hex,
+  type PlatformTarget,
   type Problem,
   type Project,
 } from "@takten/tools-host";
@@ -17,7 +19,7 @@ import { evaluateBudgetSizes, subpackageNameOf, type OutputFile } from "./budget
 import type { BuildOutput } from "./build";
 import { localSubpackages, resolveCodeSubpackages, runtimeSubpackage } from "./subpackages";
 
-export type AuditTarget = "web" | "wechat" | "douyin" | "headless";
+export type AuditTarget = PlatformTarget | "headless";
 
 export interface FeaturePlan {
   readonly prediction?: NonNullable<BuildOutput["configured"]["prediction"]> & {
@@ -110,7 +112,7 @@ export interface IncompleteTarget {
 
 export interface AuditReport {
   readonly revision: string;
-  readonly targets: readonly ("web" | "wechat" | "douyin")[];
+  readonly targets: readonly PlatformTarget[];
   readonly reports: readonly TargetBudgetReport[];
   readonly incomplete: readonly IncompleteTarget[];
   readonly featurePlans: readonly FeaturePlan[];
@@ -198,7 +200,8 @@ const SERVICE_KEYS = {
 } as const;
 
 export function toAuditTarget(target: string): AuditTarget {
-  if (target === "wechat" || target === "douyin" || target === "headless") return target;
+  if (target === "wechat" || target === "douyin" || target === "headless" || target === "native")
+    return target;
   return "web";
 }
 
@@ -218,11 +221,11 @@ function isWasmFile(path: string): boolean {
 /** Classifies a staged output file into its audit artifact category. */
 export function artifactKindOf(path: string, origin = path): ArtifactCost["kind"] {
   if (isWasmFile(path) || isWasmFile(origin)) return "wasm";
-  if (isAstcFile(path) || isAstcFile(origin)) return "texture";
+  if (isAstcFile(path) || isAstcFile(origin) || materialTextureKind(origin)) return "texture";
   const ext = extname(path).toLowerCase();
   if (CODE_EXTS.has(ext)) return "code";
   if (TEXTURE_EXTS.has(ext)) return "texture";
-  if (MODEL_EXTS.has(ext)) return "model";
+  if (MODEL_EXTS.has(ext) || MODEL_EXTS.has(extname(origin).toLowerCase())) return "model";
   if (AUDIO_EXTS.has(ext)) return "audio";
   return "data";
 }
@@ -517,6 +520,7 @@ export async function inspectMediaArtifacts(
         decodedBytes = file.bytes;
       }
     } else if (kind === "texture") {
+      const material = materialTextureKind(origin);
       if (isAstcFile(file.path) || isAstcFile(origin)) {
         variants.push("astc", "compressed");
         const hasFallback = fallbackOrigins.has(baseOrigin);
@@ -555,6 +559,32 @@ export async function inspectMediaArtifacts(
             }
           }
         }
+      } else if (material) {
+        variants.push(material === "layers" ? "rgba8-array" : "rgba8-srgb", "compressed");
+        const header = await Bun.file(join(dir, file.path)).slice(0, 8).bytes();
+        const { width, height, layers, byteLength } = readMaterialTextureHeader(header, material);
+        decodedBytes = byteLength;
+        gpuBytes = decodedBytes;
+        let w = width;
+        let h = height;
+        while (w > 1 || h > 1) {
+          w = Math.max(1, w >> 1);
+          h = Math.max(1, h >> 1);
+          gpuBytes += w * h * layers * 4;
+        }
+        peakUploadBytes = Math.max(peakUploadBytes, gpuBytes);
+        if (!countedResidentOrigins.has(baseOrigin)) {
+          countedResidentOrigins.add(baseOrigin);
+          textureResidentTotal += gpuBytes;
+        }
+        if (width > LOW_TIER_MAX_TEXTURE_EDGE || height > LOW_TIER_MAX_TEXTURE_EDGE)
+          recordOversized(
+            baseOrigin,
+            file.path,
+            width,
+            height,
+            `${layers} layers, ${gpuBytes} B with mips`,
+          );
       } else if (IMAGE_EXTS.has(ext)) {
         variants.push(ext.slice(1));
         if (compressedOrigins.has(baseOrigin)) {
@@ -681,8 +711,14 @@ export function computeSimulationFingerprint(output: BuildOutput): string {
     .map((file) => {
       const info = resolveUncompressedWasmInfo(file, output.dir, output.wasmSources);
       return [logicalWasmKey(file.asset ?? file.path), info.sha256] as const;
-    })
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    });
+  // Native imports are compiled into the executable and have no separate output file.
+  if (output.target === "native") {
+    for (const [path, source] of Object.entries(output.wasmSources ?? {})) {
+      wasmHashes.push([logicalWasmKey(path), source.sha256]);
+    }
+  }
+  wasmHashes.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const solvers: Record<string, string> = {};
   const physics2dProvider = plan?.services[SERVICE_KEYS.physics2d];
   if (physics2dProvider !== undefined) {
@@ -1039,7 +1075,7 @@ export async function buildTargetBudgetReport(
   revision: string,
 ): Promise<TargetBudgetReport> {
   const target = toAuditTarget(output.target);
-  const budgetTarget = target === "wechat" || target === "douyin" ? target : "web";
+  const budgetTarget = target === "headless" ? "web" : target;
   const { sizes, diagnostics } = evaluateBudgetSizes(output.project, budgetTarget, output.files);
   const budgetIssues: DiagnosticIssue[] = diagnostics.map((d) => ({
     code: d.code,

@@ -48,7 +48,7 @@ export class GpuPipelines {
   }
 
   /** Not within a frame. */
-  async compile(what: Drawable): Promise<void> {
+  async compile(what: Drawable, current: () => boolean): Promise<void> {
     const descriptor = this.note(what);
     if (!descriptor) return;
     let pipeline: GPURenderPipeline;
@@ -64,8 +64,8 @@ export class GpuPipelines {
       log.error("WebGPU pipeline compilation failed for {shader}", { shader, error });
       throw error;
     }
-    // Pixi takes its systems away when it is destroyed.
-    if (!pipeline || !this.renderer.pipeline) return;
+    // A cancelled preparation or a lost device can release targets before Pixi shuts down.
+    if (!pipeline || !current() || !this.renderer.pipeline) return;
     this.finished = pipeline;
     try {
       this.ask(what);

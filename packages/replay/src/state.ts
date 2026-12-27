@@ -1,7 +1,8 @@
 import { xxHash32Words, type World } from "@takten/ecs";
 import type { App } from "@takten/core";
 
-import { ReplayError, hex, type RecordedState, type Recording } from "./recording";
+import { ReplayError } from "./encoding";
+import { hex, type RecordedState, type Recording } from "./recording";
 
 /**
  * A state is mostly zeros. Packed it is a list of 32-bit words: how many words follow, how many zeros come after

@@ -1,5 +1,6 @@
 import { BufferUsage } from "pixi.js";
 
+import { gpuDurationMs } from "../src/gpuStats";
 import { BACKEND, type Scene } from "./scene";
 
 type Method = (this: unknown, ...args: never[]) => unknown;
@@ -214,20 +215,11 @@ export class GpuTimer {
     encoder.copyBufferToBuffer(this.resolved, 0, this.read, 0, passes * 16);
     device.queue.submit([encoder.finish()]);
     await this.read.mapAsync(MAP_READ, 0, passes * 16);
-    const times = new BigInt64Array(this.read.getMappedRange(0, passes * 16)).slice();
-    this.read.unmap();
-    const spans = Array.from({ length: passes }, (_, i) => ({
-      from: times[2 * i] as bigint,
-      to: times[2 * i + 1] as bigint,
-    })).sort((a, b) => Number(a.from - b.from));
-    let total = 0n;
-    let end = 0n;
-    for (const { from, to } of spans) {
-      const start = from > end ? from : end;
-      if (to > start) total += to - start;
-      if (to > end) end = to;
+    try {
+      return gpuDurationMs(new BigUint64Array(this.read.getMappedRange(0, passes * 16)));
+    } finally {
+      this.read.unmap();
     }
-    return Number(total) / 1e6;
   }
 
   stop(): void {

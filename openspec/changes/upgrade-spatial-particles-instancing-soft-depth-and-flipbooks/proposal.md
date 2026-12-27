@@ -1,34 +1,31 @@
 # Why
 
-Takten's 3D particle presentation renderer (`packages/backends/render-pixi/src/three/particleOutputs.ts`) currently treats blended 3D particles as individual scene meshes and omits foundational VFX shading features needed for production 3D effects:
+The original `ParticleDraws.blended` path creates a Three.js mesh for every admitted row and looks up a material sample for every tint and opacity pair. `Instances.transparent` already merges adjacent compatible meshes after sorting. An isolated smoke emitter can therefore cost one GPU draw even while consuming hundreds of scene objects and drawable slots. The early drawable limit can discard most of a burst before that merge happens.
 
-1. **Zero instancing for blended billboards, quads, and beams (`particleOutputs.ts:318-322`, `436-517`)**: Only opaque unblended `mesh` bindings without opacity or custom materials enter `this.instances()`. Every single translucent billboard, quad, or beam particle allocates its own Three.js `Mesh`, per-particle material lookup, and scene node — turning a 150-particle smoke or spark burst into 150 separate scene meshes and draw-call overhead.
-2. **Hard geometry intersections (no soft particles)**: Translucent billboards, quads, beams, and ribbons/strips clip abruptly against floors, walls, and characters with harsh razor-sharp intersection lines because they do not fade smoothly against the single-pass opaque depth buffer.
-3. **No built-in sub-UV flipbook or flow-map animation**: Fire, smoke, explosion, and hit-flash sprite sheets cannot advance frames or smoothly cross-fade between adjacent flipbook tiles on standard 3D particle outputs without authoring custom `@spatial` shaders.
-4. **No velocity-stretched billboards, camera-facing centerline ribbons, or translucent lit smoke**: Sparks and rain cannot stretch automatically along particle velocity; ribbons require authoring manual left/right edge vectors instead of expanding a centerline toward the camera; and `lit` smoke particles lack wrap/back-scatter translucency.
+The standard materials also clip sharply at solid surfaces. Sparks require manual orientation, trails require two authored edges, and animated sprite sheets require a custom program. These limitations affect the appearance and cost of layered combat effects.
 
 # What Changes
 
-- **Instanced blended billboards, quads, and velocity-stretched particles**: Replace per-particle `Mesh` allocation in `particleOutputs.ts#blended` with pooled per-emitter `InstancedMesh` buffers carrying per-instance transform/velocity-stretch, RGBA tint+opacity, and flipbook frame attributes, with deterministic back-to-front index sorting (or WBOIT compatibility when enabled on the view).
-- **Soft particles (opaque depth-buffer fade)**: Add opt-in `softDepthRange` (world meters) on 3D billboards, quads, beams, and ribbons/strips sampling the single-pass opaque depth buffer with unified standard-Z / reversed-Z linear depth reconstruction to softly attenuate alpha near solid geometry intersections.
-- **Sub-UV flipbook sheet animation & optional flow-map blending**: Add optional flipbook parameters (`flipbookCols`, `flipbookRows`, `flipbookFrame` scalar/channel, `flipbookBlend` cross-fade, optional flow-map texture and distortion strength) natively inside standard 3D particle materials on WebGL2 and WebGPU.
-- **Velocity-stretched sparks, camera-facing centerline ribbons & wrap-lit smoke**: Add `billboardMode: "camera" | "velocityStretched"` (`stretchScale`, `minLength`), automatic camera-facing centerline ribbon expansion (when `edge` is omitted, expanding by `width` perpendicular to camera view and ribbon tangent), and optional translucent wrap / forward-scattering shading for `lit` particles.
+- Admit a standard blended billboard, quad or mesh binding as one drawable, charge triangles per admitted row, and reuse dynamic instance buffers. Sort against the full transparent scene for each camera and submit adjacent compatible rows together across emitters. Glass and winding changes can split runs.
+- Carry linear tint, opacity, optional velocity and optional sheet frames with each instance. Expand camera-facing and velocity-stretched billboards in the vertex shader. Let trails use a centerline and width, preserving explicit edge pairs.
+- Add optional `softDepthRange` in world units to standard particle materials. Share the view's opaque depth capture with existing consumers. Fall back to ordinary depth testing and report skipped input when the view exhausts its capture budget. Screenshots refresh any admitted input drawn with editor helpers.
+- Add fractional flipbook animation with tile-safe filtering. The proposed follow-on shading work adds a motion-vector flow map, diffuse wrap and directional forward scattering for lit smoke.
 
 # Capabilities
 
 ### Modified Capabilities
 
-- `system-particle-programs` — Extend 3D particle output bindings with velocity-stretched billboards, soft-particle depth range, sub-UV flipbook parameters, camera-facing centerline ribbons, and translucent lit smoke options.
-- `system-3d-rendering` — Render blended billboards, quads, and stretched particles through pooled instanced buffers with back-to-front sorting or WBOIT compatibility, eliminating per-particle `Mesh` churn.
-- `system-rendering-shaders` — Implement `highp`-safe soft-particle depth fade (standard-Z and reversed-Z parity), sub-UV dual-tile flipbook / flow-map blending, and wrap-lit particle shading across WebGL2 and WebGPU.
+- `system-particle-programs` covers validated output bindings and access to world velocity.
+- `system-3d-rendering` covers camera ordering, pooled instances, budgets and ribbon expansion.
+- `system-rendering-shaders` covers depth fade, flipbook sampling and the proposed flow and smoke lighting options.
 
 # Impact
 
-- **Affected packages**: `packages/features/graphics3d`, `packages/features/particles`, `packages/core/render`, `packages/backends/render-pixi`.
-- **Dependencies**: Zero new dependencies. Integrates directly with single-pass opaque depth capture (`unify-spatial-pipeline-parity-and-single-pass-opaque`) and opt-in WBOIT (`add-transmission-pyramid-wboit-and-msaa-blend-preservation`).
-- **Determinism**: Strictly presentation-side particle output rendering; particle simulation rows, seeds, and admission budgets remain unchanged.
+- The affected runtime packages are `@takten/graphics3d`, `@takten/particles` and `@takten/render-pixi`. They reuse Three.js and `@takten/render`'s draw ordering and resource ledger.
+- Quality-tier output admission counts standard instances as a binding. The particle simulation retains its existing limits, fixed-step state and seeds.
+- The current renderer draws a separate single-sample opaque pass for inputs. Single-pass depth sharing and enabling reversed-Z depend on `unify-spatial-pipeline-parity-and-single-pass-opaque`. Weighted blended order-independent transparency (WBOIT) depends on `add-transmission-pyramid-wboit-and-msaa-blend-preservation`.
 
 # Non-Goals
 
-- GPU compute particle simulation rewrite on WebGL2 (WebGPU compute particles already exist in `packages/backends/render-pixi/src/compute/`).
-- Volumetric raymarched smoke (handled in `upgrade-spatial-lighting-ao-tonemapping-and-volumetrics`).
+- Reworking the WebGPU compute particle simulator or adding a WebGL2 compute simulator.
+- Volumetric ray marching.

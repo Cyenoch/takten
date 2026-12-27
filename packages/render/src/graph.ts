@@ -14,7 +14,7 @@ export type TransientTextureFormat = "rgba8unorm" | "rgba16float" | "r32float";
 export type ColorEncoding = "linear" | "srgb" | "data";
 export type TextureUse = "attachment" | "sample" | "copySrc" | "copyDst";
 export type TargetFormat =
-  TransientTextureFormat | "r8unorm" | "depth24plus" | "depth24plus-stencil8";
+  TransientTextureFormat | "r8unorm" | "rg8unorm" | "depth24plus" | "depth24plus-stencil8";
 
 /** Physical storage and interpretation. A subresource is selected at bind time. */
 export interface ViewAttachment {

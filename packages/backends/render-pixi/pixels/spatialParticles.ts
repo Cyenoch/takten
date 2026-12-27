@@ -6,17 +6,23 @@ import { Camera2D, Camera3D } from "@takten/camera";
 import {
   bindParticles3D,
   createRibbon3D,
+  Light3D,
   Primitive3D,
   Surface3D,
   Billboard3D,
 } from "@takten/graphics3d";
 import type { SurfaceProgram } from "@takten/render";
 import { Particles, particlesPlugin, compileParticleProgram } from "@takten/particles";
-import { addTransform3D } from "@takten/transform";
+import { addTransform3D, Transform3D } from "@takten/transform";
 import { Effect } from "effect";
 import { check, close, shots } from "./report";
 import { makeApp } from "./scene";
 import { pixiParticles } from "../src/index";
+import {
+  interleavedParticleBatches,
+  particleCaptureOverlays,
+  sharedParticleGeometry,
+} from "./spatialParticleBatches";
 
 declare const TEST_ENERGY: SurfaceProgram;
 declare const TEST_SHARED_SPATIAL: SurfaceProgram;
@@ -134,7 +140,747 @@ export async function programMaterials() {
   }
 }
 
+async function blendedBatches() {
+  const s = await makeApp(256, 128, { graphics3D: true });
+  const { app, world, render } = s;
+  const buffers = new Set<number>();
+  let allocations = 0;
+  let opaqueTargets = 0;
+  const stop = render.traceResources(({ owner, kind, id }) => {
+    if (owner === "spatial.view.opaque" && kind === "create") opaqueTargets++;
+    if (owner !== "spatial.particles:smoke") return;
+    if (kind === "create") {
+      allocations++;
+      buffers.add(id);
+    } else if (kind === "release" || kind === "loss") buffers.delete(id);
+  });
+  try {
+    world.remove(s.camera, Camera2D);
+    render.setQuality("low");
+    const cameras = [1, -1].map((direction, index) => {
+      const camera = world.spawn();
+      addTransform3D(world, camera, { z: direction * 4, qy: index, qw: 1 - index });
+      world.add(camera, Camera3D, {
+        projection: "orthographic",
+        height: 2,
+        clearColor: 0,
+        viewportX: index / 2,
+        viewportWidth: 0.5,
+        order: index,
+      });
+      return camera;
+    });
+    const rows = {
+      emitter: "smoke",
+      count: 200,
+      worldPosition(row: number) {
+        if (row < 2) return { x: 0, y: 0, z: row ? -0.25 : 0.25 };
+        return { x: ((row % 20) - 10) / 12, y: 0.35 + Math.floor(row / 20) / 20, z: -0.5 };
+      },
+      value(attribute: string, row: number) {
+        switch (attribute) {
+          case "opacity":
+            return row < 2 ? 0.5 : (row + 1) / this.count;
+          case "color":
+            return row < 2 ? (row ? 0xff0000 : 0x0000ff) : 0x00ff00;
+          case "size":
+            return row < 2 ? 0.4 : 0.02 + row * 0.0001;
+          case "angle":
+            return row / 20;
+          default:
+            throw new Error(attribute);
+        }
+      },
+    };
+    const release = bindParticles3D(app, rows, [
+      { kind: "billboard", color: "color", opacity: "opacity", size: "size" },
+    ]);
+    render.requestFrameDiagnostic();
+    s.frame();
+    const initial = render.consumeFrameDiagnostic()?.spatial;
+    const picture = await s.pixels();
+    const center = [picture.at(64, 64), picture.at(192, 64)];
+    check(
+      "200 translucent billboards use one draw per view with opposite tint and opacity order",
+      initial?.particleOutputs?.layers[0]?.admitted === 200 &&
+        initial.views.length === 2 &&
+        initial.views.every(
+          (view) =>
+            view.instances === 200 &&
+            view.captures === 0 &&
+            view.batches?.length === 1 &&
+            view.batches[0]!.draws === 1,
+        ) &&
+        close(center, [
+          [137, 0, 188],
+          [188, 0, 137],
+        ]),
+      { center, initial },
+    );
+    const glass = world.spawn();
+    addTransform3D(world, glass);
+    world.add(glass, Primitive3D, { kind: "plane", layer: 1 });
+    world.add(glass, Surface3D, {
+      kind: "basic",
+      side: "double",
+      color: 0x00ff00,
+      opacity: 0.5,
+      alphaMode: "blend",
+    });
+    render.requestFrameDiagnostic();
+    s.frame();
+    const mixed = render.consumeFrameDiagnostic()?.spatial;
+    const image = await s.pixels();
+    const throughGlass = [image.at(64, 64), image.at(192, 64)];
+    check(
+      "a transparent scene plane splits the smoke in the correct order for each camera",
+      mixed?.views.length === 2 &&
+        mixed.views.every(
+          (view) =>
+            view.instances === 200 && view.batches?.filter((batch) => !batch.fallback).length === 2,
+        ) &&
+        close(throughGlass, [
+          [99, 137, 188],
+          [188, 137, 99],
+        ]),
+      { throughGlass, mixed },
+    );
+    const { spatial } = render;
+    const view = render.views[0]!;
+    if (spatial.kind !== "rendered" || view.kind !== "3d") throw new Error("missing 3D view");
+    const picked = await spatial.pick(view, 64, 64);
+    check(
+      "instanced smoke leaves the glass pickable",
+      picked.kind === "hit" && picked.entity === glass,
+      picked.kind === "hit" ? picked.entity : picked.kind,
+    );
+    const created = allocations;
+    world.setField(cameras[1]!, Camera3D, "layerMask", 1);
+    render.requestFrameDiagnostic();
+    s.frame();
+    const masked = render.consumeFrameDiagnostic()?.spatial?.views;
+    const partial = await s.pixels();
+    const filtered = [partial.at(64, 64), partial.at(192, 64)];
+    check(
+      "different barrier counts reuse the same two buffers and allocate no depth targets",
+      masked?.map((v) => v.batches?.filter((b) => !b.fallback).length).join() === "2,1" &&
+        masked.every((v) => v.instances === 200 && v.captures === 0) &&
+        created === allocations &&
+        buffers.size === 2 &&
+        opaqueTargets === 0 &&
+        close(filtered, [
+          [99, 137, 188],
+          [188, 0, 137],
+        ]),
+      { masked, filtered, created, allocations, buffers: buffers.size, opaqueTargets },
+    );
+    release();
+    world.setField(cameras[1]!, Camera3D, "layerMask", 3);
+    const clearAdd = bindParticles3D(app, { ...rows, count: 2, emitter: "embers" }, [
+      { kind: "billboard", color: "color", opacity: 0.5, blend: "add" },
+    ]);
+    s.frame();
+    check("cancelling a split emitter releases every tracked instance buffer", buffers.size === 0, [
+      ...buffers,
+    ]);
+    const additive = await s.pixels();
+    const throughAdd = [additive.at(64, 64), additive.at(192, 64)];
+    check(
+      "additive sparks stay on their own side of transparent glass",
+      close(throughAdd, [
+        [137, 188, 188],
+        [188, 188, 137],
+      ]),
+      throughAdd,
+    );
+    clearAdd();
+    const embers = [0xff0000, 0x0000ff].map((color, index) =>
+      bindParticles3D(
+        app,
+        {
+          emitter: "sparks-" + index,
+          count: 4,
+          worldPosition: (row) => ({ x: 0, y: 0, z: (row - 1.5) * 0.4 + index * 0.1 }),
+          value: () => 0,
+        },
+        [{ kind: "billboard", blend: "add", opacity: 0.125, color }],
+      ),
+    );
+    render.requestFrameDiagnostic();
+    s.frame();
+    const grouped = render.consumeFrameDiagnostic()?.spatial?.views;
+    const crossed = await s.pixels();
+    const results = [crossed.at(64, 64), crossed.at(192, 64)];
+    check(
+      "compatible additive emitters share one draw on either side of glass",
+      grouped?.length === 2 &&
+        grouped.every(
+          (v) => v.instances === 8 && v.batches?.filter((b) => !b.fallback).length === 2,
+        ) &&
+        close(results, [
+          [165, 188, 165],
+          [165, 188, 165],
+        ]),
+      { results, grouped },
+    );
+    for (const clear of embers) clear();
+    world.set(glass, Surface3D, { opacity: 1, alphaMode: "opaque" });
+    world.setField(glass, Transform3D, "scaleX", 2);
+    const shards = bindParticles3D(
+      app,
+      {
+        emitter: "shards",
+        count: 2,
+        worldPosition: (row) => ({ x: row - 0.5, y: 0, z: 0 }),
+        value: (name, row) => (name === "size" ? { x: row ? -0.75 : 0.75, y: 0.75, z: 0.75 } : 0),
+      },
+      [{ kind: "mesh", size: "size", color: 0xff0000, opacity: 0.5 }],
+    );
+    s.frame();
+    const meshImage = await s.pixels();
+    const nearSides = [32, 96, 160, 224].map((x) => meshImage.at(x, 64));
+    check(
+      "ordinary and mirrored blended boxes keep their near faces against an opaque plane",
+      close(nearSides, Array(4).fill([188, 188, 0])),
+      nearSides,
+    );
+    shards();
+    world.destroyImmediate(glass);
+    const releaseRolled = bindParticles3D(
+      app,
+      {
+        count: 1,
+        value: () => 0,
+        worldPosition: () => ({ x: 0, y: 0, z: 0 }),
+      },
+      [{ kind: "billboard", size: { x: 0.8, y: 0.2, z: 1 }, rotation: Math.PI / 2 }],
+    );
+    for (const [i, camera] of cameras.entries()) {
+      const sign = i ? -1 : 1;
+      world.setField(camera, Transform3D, "x", sign * 4);
+      world.setField(camera, Transform3D, "z", 0);
+      world.setField(camera, Transform3D, "qy", sign * Math.SQRT1_2);
+      world.setField(camera, Transform3D, "qw", Math.SQRT1_2);
+    }
+    s.frame();
+    const turned = await s.pixels();
+    const edges = [turned.at(64, 46), turned.at(192, 46), turned.at(82, 64), turned.at(210, 64)];
+    check(
+      "rolled billboards face side cameras",
+      close(edges, [
+        [255, 255, 255],
+        [255, 255, 255],
+        [0, 0, 0],
+        [0, 0, 0],
+      ]),
+      edges,
+    );
+    releaseRolled();
+    const releaseSparks = bindParticles3D(
+      app,
+      {
+        emitter: "sparks",
+        count: 2,
+        worldPosition: (row) => ({ x: 0, y: row ? -0.4 : 0.4, z: 0 }),
+        value: (name, row) =>
+          name === "velocity" ? (row ? { x: 2, y: 0, z: 0 } : { x: 0, y: 0, z: 2 }) : 0,
+      },
+      [
+        {
+          kind: "billboard",
+          billboardMode: "velocityStretched",
+          stretchScale: 0.4,
+          minLength: 0.5,
+          size: 0.1,
+          color: 0xff0000,
+          blend: "add",
+        },
+      ],
+    );
+    s.frame();
+    const sparks = await s.pixels();
+    const projected = [
+      sparks.at(44, 38),
+      sparks.at(212, 38),
+      sparks.at(64, 103),
+      sparks.at(192, 103),
+      sparks.at(44, 90),
+      sparks.at(192, 111),
+    ];
+    check(
+      "sparks elongate across each view and have finite minimum height head-on",
+      close(projected, [
+        [255, 0, 0],
+        [255, 0, 0],
+        [255, 0, 0],
+        [255, 0, 0],
+        [0, 0, 0],
+        [0, 0, 0],
+      ]),
+      projected,
+    );
+    releaseSparks();
+    world.set(cameras[0]!, Transform3D, { x: 0, z: 4, qy: 0, qw: 1 });
+    const heights = [-0.9, -0.65, -0.65, -0.4, 0.4, 0.65, 0.9];
+    const releaseRibbon = bindParticles3D(
+      app,
+      {
+        emitter: "trail",
+        count: heights.length,
+        worldPosition: (row) => ({ x: 0, y: heights[row]!, z: 0 }),
+        value: (field, row) => {
+          if (field === "width") return row < 4 ? 0.4 : 0.12;
+          throw new Error(field);
+        },
+      },
+      [{ kind: "ribbon", width: "width", breakDistance: 0.3 }],
+    );
+    s.frame();
+    const ribbon = await s.pixels();
+    const samples = [64, 192].flatMap((x) => [
+      ribbon.at(x + 8, 105),
+      ribbon.at(x + 8, 22),
+      ribbon.at(x, 22),
+      ribbon.at(x, 64),
+    ]);
+    const expected = [
+      [255, 255, 255],
+      [0, 0, 0],
+      [255, 255, 255],
+      [0, 0, 0],
+    ];
+    check(
+      "centerline width follows both cameras across repeated points and a break",
+      close(samples, [...expected, ...expected]),
+      samples,
+    );
+    releaseRibbon();
+    const emitter = { x: 0, y: -0.7, z: 0 };
+    const trail = createRibbon3D(app, { from: emitter, width: 0.3, seconds: 2, maxPoints: 8 });
+    trail.sample(0);
+    emitter.y = 0.7;
+    trail.sample(0.01);
+    s.frame();
+    const socket = await s.pixels();
+    const pixels = [socket.at(58, 64), socket.at(198, 64), socket.at(80, 64), socket.at(208, 64)];
+    check(
+      "a moving point draws a constant-width trail facing both cameras",
+      close(pixels, [
+        [255, 255, 255],
+        [255, 255, 255],
+        [0, 0, 0],
+        [0, 0, 0],
+      ]),
+      pixels,
+    );
+    trail.release();
+  } finally {
+    stop();
+    s.dispose();
+  }
+}
+
+async function flipbookParticles() {
+  const s = await makeApp(256, 64, { graphics3D: true });
+  const { app, render, world } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    const camera = world.spawn();
+    addTransform3D(world, camera, { z: 3 });
+    world.add(camera, Camera3D, { projection: "orthographic", height: 1, clearColor: 0 });
+    const texture = s.assets.texture("quad");
+    await Effect.runPromise(s.assets.whenLoaded([texture]));
+    const frames = [-1, 3.4, 8, 99];
+    const rows = {
+      emitter: "sheet",
+      count: frames.length,
+      worldPosition: (row: number) => ({ x: row - 1.5, y: 0, z: 0 }),
+      value: (name: string, row: number) => (name === "frame" ? frames[row]! : 0),
+    };
+    const sheet = { texture, flipbookCols: 4, flipbookRows: 4, flipbookFrame: "frame" };
+    const release = bindParticles3D(app, rows, [
+      { ...sheet, kind: "billboard", flipbookBlend: true },
+    ]);
+    render.requestFrameDiagnostic();
+    s.frame();
+    const first = render.consumeFrameDiagnostic()?.spatial?.views[0];
+    const picture = await s.pixels();
+    const expected = [
+      [255, 0, 0],
+      [170, 203, 0],
+      [0, 0, 255],
+      [255, 255, 255],
+    ];
+    const centers = frames.map((_, i) => picture.at(i * 64 + 32, 32));
+    const pixels = picture.all();
+    let outside = 0;
+    for (let i = 0; i < 256 * 64; i++) {
+      const color = expected[Math.floor((i % 256) / 64)]!;
+      if (color.some((channel, j) => Math.abs(pixels[i * 4 + j]! - channel) > 2)) outside++;
+    }
+    check(
+      "one sheet draw clamps and blends independent frames 3 and 4 without edge bleed",
+      first?.instances === 4 &&
+        first.captures === 0 &&
+        first.batches?.length === 1 &&
+        close(centers, expected) &&
+        outside === 0,
+      { centers, outside, first },
+    );
+    release();
+    const releaseQuad = bindParticles3D(app, rows, [{ ...sheet, kind: "quad" }]);
+    s.frame();
+    const discrete = (await s.pixels()).at(96, 32);
+    check(
+      "a discrete quad keeps frame 3 until frame 4",
+      close([discrete], [[0, 255, 0]]),
+      discrete,
+    );
+    releaseQuad();
+    const streaks = [0, 1].map((i) =>
+      bindParticles3D(
+        app,
+        {
+          count: 1,
+          worldPosition: () => ({ x: i - 0.5, y: 0, z: 0 }),
+          worldVelocity: () => ({ x: 1 - i, y: i, z: 0 }),
+          value: () => 0,
+        },
+        [
+          {
+            ...sheet,
+            kind: "billboard",
+            size: 0.125,
+            billboardMode: "velocityStretched",
+            stretchScale: 0.5,
+            flipbookFrame: i * 8,
+          },
+        ],
+      ),
+    );
+    render.requestFrameDiagnostic();
+    s.frame();
+    const combined = render.consumeFrameDiagnostic()?.spatial?.views[0]?.batches;
+    const pair = await s.pixels();
+    const endpoints = [pair.at(110, 32), pair.at(96, 18), pair.at(174, 32), pair.at(160, 18)];
+    check(
+      "merged streaks retain each emitter's sheet cell and velocity",
+      combined?.length === 1 &&
+        combined[0]!.instances === 2 &&
+        combined[0]!.uploadedBytes === 192 &&
+        close(endpoints, [
+          [255, 0, 0],
+          [0, 0, 0],
+          [0, 0, 0],
+          [0, 0, 255],
+        ]),
+      { combined, endpoints },
+    );
+    streaks[0]!();
+    render.requestFrameDiagnostic();
+    s.frame();
+    const remaining = render.consumeFrameDiagnostic()?.spatial?.views[0]?.batches;
+    const single = await s.pixels();
+    const surviving = [single.at(110, 32), single.at(160, 18)];
+    check(
+      "releasing the merged buffer owner keeps the other emitter visible",
+      remaining?.length === 1 &&
+        remaining[0]!.instances === 1 &&
+        remaining[0]!.uploadedBytes === 96 &&
+        close(surviving, [
+          [0, 0, 0],
+          [0, 0, 255],
+        ]),
+      { remaining, surviving },
+    );
+    streaks[1]!();
+    const ambient = world.spawn();
+    world.add(ambient, Light3D, { kind: "ambient", intensity: Math.PI });
+    const releaseLit = bindParticles3D(
+      app,
+      { ...rows, worldVelocity: () => ({ x: 0, y: 1, z: 0 }) },
+      [
+        {
+          ...sheet,
+          kind: "billboard",
+          billboardMode: "velocityStretched",
+          stretchScale: 0.2,
+          lit: true,
+          opacity: 0.5,
+          flipbookBlend: true,
+          softDepthRange: 0.6,
+        },
+      ],
+    );
+    s.frame();
+    const lit = await s.pixels();
+    const tinted = frames.map((_, i) => lit.at(i * 64 + 32, 32));
+    releaseLit();
+    // Use the same incident radiance and dielectric specular response as standard lit planes.
+    for (const [i, color] of [0xff0000, 0xaacb00, 0x0000ff, 0xffffff].entries()) {
+      const plane = world.spawn();
+      addTransform3D(world, plane, rows.worldPosition(i));
+      world.add(plane, Primitive3D, { kind: "plane" });
+      world.add(plane, Surface3D, { kind: "standard", color, alphaMode: "blend", opacity: 0.5 });
+    }
+    s.frame();
+    const reference = await s.pixels();
+    const planes = frames.map((_, i) => reference.at(i * 64 + 32, 32));
+    check(
+      "lit stretched sheets match lit planes at the interpolated colors and opacity",
+      close(planes, [
+        [188, 21, 21],
+        [125, 149, 21],
+        [21, 21, 188],
+        [188, 188, 188],
+      ]) && close(tinted, planes),
+      { tinted, planes },
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
+async function softIntersections() {
+  const s = await makeApp(384, 128, { graphics3D: true });
+  const { app, world, render } = s;
+  const targets = new Set<number>();
+  const stop = render.traceResources(({ owner, kind, id }) => {
+    if (owner !== "spatial.view.opaque") return;
+    if (kind === "create") targets.add(id);
+    else if (kind === "release" || kind === "loss") targets.delete(id);
+  });
+  try {
+    world.remove(s.camera, Camera2D);
+    const rotation = { qx: -Math.SQRT1_2, qw: Math.SQRT1_2 };
+    const cameras = [0, 1, 2].map((i) => {
+      const camera = world.spawn();
+      addTransform3D(world, camera, { y: 4, ...rotation });
+      world.add(camera, Camera3D, {
+        order: i,
+        projection: i === 1 ? "perspective" : "orthographic",
+        height: 2,
+        near: i === 1 ? 1 : 0.05,
+        far: 25,
+        fovY: 0.5,
+        viewportX: i / 3,
+        viewportWidth: 1 / 3,
+        layerMask: 3,
+      });
+      return camera;
+    });
+    const floor = world.spawn();
+    addTransform3D(world, floor, { ...rotation, scaleX: 4, scaleY: 4 });
+    world.add(floor, Primitive3D, { kind: "plane" });
+    world.add(floor, Surface3D, { kind: "basic", color: 0x0000ff });
+    const center = { x: 0, y: 0, z: 0 };
+    const rows = { emitter: "dust", count: 1, worldPosition: () => center, value: () => 0 };
+    const output = { kind: "billboard", layer: 1, color: 0xff0000, softDepthRange: 0.6 } as const;
+    function frame() {
+      render.requestFrameDiagnostic();
+      s.frame();
+      return render.consumeFrameDiagnostic()?.spatial?.views;
+    }
+    render.setQuality("low");
+    const hard = bindParticles3D(app, rows, [{ ...output, softDepthRange: 0 }]);
+    center.y = 0.15;
+    const simple = frame();
+    const crisp = await s.pixels();
+    const hardPixels = [crisp.at(64, 64), crisp.at(192, 64), crisp.at(320, 64)];
+    check(
+      "zero range keeps all three views on the regular depth test",
+      simple?.length === 3 &&
+        simple.every((v) => v.captures === 0 && !v.skippedSceneInputs) &&
+        targets.size === 0 &&
+        close(hardPixels, [
+          [255, 0, 0],
+          [255, 0, 0],
+          [255, 0, 0],
+        ]),
+      { simple, hardPixels, targets: targets.size },
+    );
+    hard();
+    const release = bindParticles3D(app, rows, [output]);
+    for (const [gap, color] of [
+      [-0.1, [0, 0, 255]],
+      [0.15, [110, 0, 237]],
+      [0.3, [188, 0, 188]],
+      [0.65, [255, 0, 0]],
+    ] as const) {
+      center.y = gap;
+      const views = frame();
+      const picture = await s.pixels();
+      const samples = [picture.at(64, 64), picture.at(192, 64), picture.at(320, 64)];
+      check(
+        `soft billboard at ${gap} m above a floor with the last view over budget`,
+        targets.size === 2 &&
+          views?.length === 3 &&
+          views.map((v) => v.captures).join() === "1,1,0" &&
+          views[2]!.skippedSceneInputs?.includes("softParticles") === true &&
+          close(samples, [[...color], [...color], gap < 0 ? [0, 0, 255] : [255, 0, 0]]),
+        { views, samples },
+      );
+      if (gap === 0.3) {
+        const second = await s.pixels();
+        check(
+          "repeated screenshots preserve each camera's depth admission",
+          second.png === picture.png,
+          [second.at(64, 64), second.at(192, 64), second.at(320, 64)],
+        );
+        await Effect.runPromise(render.prepare());
+        const prepared = await s.pixels();
+        check(
+          "preparing replacement shaders preserves the displayed frame's depth inputs",
+          prepared.png === picture.png,
+          [prepared.at(64, 64), prepared.at(192, 64), prepared.at(320, 64)],
+        );
+      }
+    }
+    center.y = 0.3;
+    world.setField(cameras[0]!, Camera3D, "layerMask", 1);
+    world.setField(cameras[1]!, Camera3D, "viewportHeight", 0.5);
+    const filtered = frame();
+    const resized = await s.pixels();
+    const colors = [resized.at(64, 64), resized.at(192, 32), resized.at(320, 64)];
+    check(
+      "only visible consumers capture depth, including a resized perspective view",
+      filtered?.map((v) => v.captures).join() === "0,1,1" &&
+        close(colors, [
+          [0, 0, 255],
+          [188, 0, 188],
+          [188, 0, 188],
+        ]),
+      { filtered, colors },
+    );
+    release();
+    for (const sourceAlpha of ["straight", "premultiplied"] as const) {
+      const clear = bindParticles3D(app, rows, [{ ...output, blend: "add", sourceAlpha }]);
+      frame();
+      const pixel = (await s.pixels()).at(320, 64);
+      check(
+        `soft additive ${sourceAlpha} attenuates RGB exactly once`,
+        close([pixel], [[188, 0, 255]]),
+        pixel,
+      );
+      clear();
+    }
+    center.x = 10;
+    const detach = bindParticles3D(app, rows, [output]);
+    const outside = frame();
+    check(
+      "offscreen soft particles release depth in all views",
+      targets.size === 0 &&
+        outside?.length === 3 &&
+        outside.every((v) => v.captures === 0 && !v.skippedSceneInputs),
+      outside,
+    );
+    for (const camera of cameras) world.destroyImmediate(camera);
+    const fresh = world.spawn();
+    addTransform3D(world, fresh, { y: 4, ...rotation });
+    world.add(fresh, Camera3D, { projection: "orthographic", height: 2, near: 0.1, far: 12 });
+    center.x = 0;
+    world.setField(floor, Transform3D, "y", 0.15);
+    const added = frame();
+    const first = (await s.pixels()).at(192, 64);
+    check(
+      "a new camera captures its floor on the first frame",
+      added?.length === 1 && added[0]!.captures === 1 && close([first], [[110, 0, 237]]),
+      { first, added },
+    );
+    world.setField(floor, Transform3D, "y", -0.5);
+    frame();
+    const next = (await s.pixels()).at(192, 64);
+    check(
+      "newly published floor depth supersedes all previous screenshots",
+      close([next], [[255, 0, 0]]),
+      next,
+    );
+    await s.loseGpu();
+    world.setField(floor, Transform3D, "y", 0);
+    const restored = frame();
+    const recovered = (await s.pixels()).at(192, 64);
+    check(
+      "a replacement device rebuilds soft particle inputs and instance buffers",
+      restored?.[0]?.captures === 1 &&
+        restored[0].instances === 1 &&
+        close([recovered], [[188, 0, 188]]),
+      { restored, recovered },
+    );
+    detach();
+    // The raised half of the floor exposes a flipped depth lookup on either backend.
+    const step = world.spawn();
+    addTransform3D(world, step, { ...rotation, y: 0.15, z: -0.5, scaleX: 4 });
+    world.add(step, Primitive3D, { kind: "plane" });
+    world.add(step, Surface3D, { kind: "basic", color: 0x0000ff });
+    const fade = { color: 0xff0000, softDepthRange: 0.6 };
+    const removeShapes = bindParticles3D(
+      app,
+      { ...rows, worldPosition: () => ({ ...center, x: -1 }) },
+      [
+        { ...fade, kind: "quad", rotation: { x: -Math.PI / 2, y: 0, z: 0 } },
+        {
+          ...fade,
+          kind: "beam",
+          width: 0.8,
+          from: { ...center, x: -0.4 },
+          to: { ...center, x: 0.4 },
+        },
+      ],
+    );
+    const tip = { ...center, x: 1, z: -0.4 };
+    const strip = createRibbon3D(app, {
+      ...fade,
+      from: tip,
+      width: 0.8,
+      seconds: 10,
+      maxPoints: 4,
+    });
+    strip.sample(0);
+    tip.z = 0.4;
+    strip.sample(0.01);
+    const shared = frame();
+    const ramp = await s.pixels();
+    const faces = [128, 192, 256].flatMap((x) => [ramp.at(x, 48), ramp.at(x, 80)]);
+    const halves = [
+      [110, 0, 237],
+      [188, 0, 188],
+    ];
+    check(
+      "a quad, beam and centerline strip share one correctly oriented depth capture",
+      shared?.length === 1 &&
+        shared[0]!.captures === 1 &&
+        targets.size === 1 &&
+        close(faces, [...halves, ...halves, ...halves]),
+      { shared, faces },
+    );
+    removeShapes();
+    strip.release();
+    world.destroyImmediate(step);
+    bindParticles3D(app, rows, [{ kind: "billboard", color: 0xff0000 }]);
+    const ordinary = frame();
+    const solid = (await s.pixels()).at(192, 64);
+    check(
+      "a single default billboard releases the previous depth target",
+      ordinary?.length === 1 &&
+        ordinary[0]!.captures === 0 &&
+        !ordinary[0]!.skippedSceneInputs &&
+        targets.size === 0 &&
+        close([solid], [[255, 0, 0]]),
+      { ordinary, solid, targets: targets.size },
+    );
+  } finally {
+    stop();
+    s.dispose();
+  }
+}
+
 export async function spatialParticles() {
+  await particleCaptureOverlays();
+  await sharedParticleGeometry();
+  await interleavedParticleBatches();
+  await blendedBatches();
+  await flipbookParticles();
+  await softIntersections();
   const published = (await (await fetch("/published.json")).json()) as PublishedAssets;
   const s = await makeApp(512, 256, { graphics3D: true, published, plugins: [particlesPlugin()] });
   const { app, world, render } = s;
@@ -300,7 +1046,7 @@ export async function spatialParticles() {
       arch,
     );
     const colors = [first.at(90, 207), first.at(166, 207), first.at(346, 207), first.at(422, 207)];
-    // Three solid parts of the arch, two unlit shards and two lit instances.
+    // Three arch parts, two shards, two lit instances and both translucent billboards.
     check(
       "opaque particle instances carry per-row colors",
       close(colors, [
@@ -310,7 +1056,7 @@ export async function spatialParticles() {
         [0, 0, 255],
       ]) &&
         stats?.length === 2 &&
-        stats.every((v) => v.instances === 7),
+        stats.every((v) => v.instances === 9),
       { colors, stats },
     );
     const crossing = [first.at(40, 30), first.at(296, 30), first.at(128, 238), first.at(384, 238)];
@@ -450,6 +1196,25 @@ export async function spatialParticles() {
       phases,
     );
     blade.release();
+    const origin = { x: -0.8, y: 0.5, z: 0 };
+    const stroke = createRibbon3D(app, {
+      ...surface,
+      from: origin,
+      width: 0.2,
+      maxPoints: 8,
+      seconds: 1,
+    });
+    stroke.sample(0);
+    origin.x = 0.8;
+    stroke.sample(0.01);
+    s.frame();
+    const centerline = (await s.pixels()).at(77, 64);
+    check(
+      "the existing spatial graph also shades a centerline ribbon",
+      close([centerline], [[254, 0, 0]]),
+      centerline,
+    );
+    stroke.release();
     const unbind = bindParticles3D(app, play.view("shards"), [
       {
         ...surface,

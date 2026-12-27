@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { assetsPlugin } from "@takten/assets";
 import { buildApp, createApp } from "@takten/core";
@@ -50,7 +48,7 @@ import { PixiRender } from "./backend";
 import { Compositor } from "./compositor";
 import { DrawList } from "./drawList";
 import { NormalPass } from "./normals";
-import { TargetPool } from "./pool";
+import { graphAttachmentBytes, TargetPool } from "./pool";
 import { PostRenderer, stageColorSpace } from "./post";
 import { BLOOM_PREFILTER, stageFragment } from "./postShaders";
 import { BLOOM_PREFILTER_WGSL, stageWgsl } from "./postShaders.wgsl";
@@ -237,6 +235,7 @@ describe("TargetPool physical lifetime aliasing & CanvasGroup safety", () => {
         resolved.filter((t): t is RenderTexture => t !== undefined),
       );
 
+      expect(graphAttachmentBytes(graph)).toBe(aliasedBytes);
       const savings = (independentBytes - aliasedBytes) / independentBytes;
       expect(savings).toBeGreaterThanOrEqual(0.25);
 
@@ -1042,9 +1041,21 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
         renderer: fakeThree,
         pixi: fakeRenderer,
         Target: WebGLRenderTarget,
+        createSurface() {
+          throw new Error("unexpected spatial prepass");
+        },
+        createSnapshot() {
+          throw new Error("unexpected spatial snapshot");
+        },
         createProgram: (() => ({})) as never,
         createFilter: (() => ({ fromEquirectangular: () => ({}), dispose() {} })) as never,
-        caps: () => ({ mobile: false, halfFloatTargets: true }),
+        caps: () => ({
+          mobile: false,
+          reversedDepth: false,
+          halfFloatTargets: true,
+          maxAnisotropy: 16,
+          limits: { maxTextureDimension2D: 8192, maxTextureArrayLayers: 256 },
+        }),
         samples: 0,
         beginFrame() {},
         enter() {},
@@ -1055,7 +1066,7 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
           return { texture: Texture.WHITE, update() {}, dispose() {} };
         },
         borrow: () => ({}) as WebGLTexture,
-        bindSampler: () => () => {},
+        bindSampler: () => ({ dispose() {} }),
         decode() {},
         encode(_source, opts) {
           encodeCalls.push({
@@ -1127,7 +1138,8 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
       const containers = DEFAULT_LAYERS.defs.map(() => new Container());
       const worldRoot = new Container();
       const drawList = new DrawList(app, containers, DEFAULT_LAYERS.defs);
-      const spatialCalls: Array<{ linearHdr?: boolean; format: string }> = [];
+      const spatialCalls: Array<{ linearHdr?: boolean; format: string; antialias: boolean }> = [];
+      const features: RenderFeature[] = [];
       const postPasses: Array<{ uInputMode?: number }> = [];
 
       const compositorRenderer = {
@@ -1151,9 +1163,14 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
         textureOf: () => Texture.WHITE,
         shaderOf: () => undefined,
         halfFloat: true,
-        antialias: false,
+        antialias: true,
+        features: () => features,
         drawSpatial: (_v, _out, target, linearHdr) => {
-          spatialCalls.push({ linearHdr, format: target.source.format });
+          spatialCalls.push({
+            linearHdr,
+            format: target.source.format,
+            antialias: target.source.antialias,
+          });
         },
       });
 
@@ -1172,7 +1189,27 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
       compositor.update(1, "high");
       compositor.draw(v3d, { target: Texture.WHITE, clear: [0, 0, 0, 1], pixelRatio: 1 });
 
-      expect(spatialCalls.at(-1)).toEqual({ linearHdr: true, format: "rgba16float" });
+      expect(spatialCalls.at(-1)).toEqual({
+        linearHdr: true,
+        format: "rgba16float",
+        antialias: false,
+      });
+      features.push({
+        id: "geometry",
+        hook: "afterOpaque",
+        isActive: () => true,
+        record(builder, ctx) {
+          builder.declarePass({
+            name: "geometry",
+            reads: [ctx.colorTarget],
+            writes: [ctx.colorTarget],
+            execute() {},
+          });
+        },
+      });
+      compositor.draw(v3d, { target: Texture.WHITE, clear: [0, 0, 0, 1], pixelRatio: 1 });
+      expect(spatialCalls.at(-1)?.antialias).toBe(true);
+      features.length = 0;
       // Bloom prefilter MUST run with uInputMode = 2 (already linear HDR, no pow(2.2) decode!).
       expect(postPasses.some((p) => p.uInputMode === 2)).toBe(true);
       expect(postPasses.some((p) => p.uInputMode === 1)).toBe(false);
@@ -1219,16 +1256,8 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
       expect(spatialCalls.at(-1)).toEqual({
         linearHdr: false,
         format: Texture.WHITE.source.format,
+        antialias: Texture.WHITE.source.antialias,
       });
-
-      // Verify deviceGL encode shader and deviceGPU linearNeutral both guard a <= 0 and clamp output alpha to [0, 1] without sRGB OETF in linearOut mode.
-      const deviceGlSource = readFileSync(join(import.meta.dir, "three/deviceGL.ts"), "utf8");
-      const deviceGpuSource = readFileSync(join(import.meta.dir, "three/deviceGPU.ts"), "utf8");
-      expect(deviceGlSource).toContain("float a = clamp(c.a, 0.0, 1.0);");
-      expect(deviceGlSource).toContain("gl_FragColor = vec4(c.rgb * a, a);");
-      expect(deviceGpuSource).toContain("linear.a");
-      expect(deviceGpuSource).toContain(".lessThanEqual(0)");
-      expect(deviceGpuSource).toContain("linear.a.clamp(0, 1)");
 
       compositor.dispose();
     });

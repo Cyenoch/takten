@@ -65,7 +65,13 @@ export function applyInputs(n: Native, assembly: Assembly, commands: Map<EntityI
     if (plan.heightDelta) {
       const { from } = assembly.motions.get(input.entity)!;
       bodies.rbSetTranslation(n.bodyHandles.get(input.entity)!, from.x, from.y, from.z, false);
-      n.colliders.coSetHalfHeight(n.colliderHandles.get(input.collider)!, plan.motion.halfHeight);
+    }
+    // Reconciliation may have rebuilt the capsule at its authored height after
+    // the controller checked headroom, even when the character stayed crouched.
+    if (input.halfHeight !== undefined) {
+      const handle = n.colliderHandles.get(input.collider)!;
+      if (n.colliders.coHalfHeight(handle) !== plan.motion.halfHeight)
+        n.colliders.coSetHalfHeight(handle, plan.motion.halfHeight);
     }
     for (const push of plan.pushes) {
       apply(n, n.bodyHandles.get(push.body)!, {
@@ -180,8 +186,8 @@ const stationary = { ...zero, wx: 0, wy: 0, wz: 0, sleeping: false };
 export function stage(world: World, n: Native, assembly: Assembly, commands: Map<EntityId, Input>) {
   const results: { id: EntityId; pose?: Pose3D; velocity: typeof stationary }[] = [];
   const snaps: (() => void)[] = [];
-  const poses = world.columns(Transform3D);
-  const velocities = world.columns(Velocity3D);
+  const poses = world.readColumns(Transform3D);
+  const velocities = world.readColumns(Velocity3D);
   const v = n.scratch;
   function unchangedSleepingDynamic(handle: number, id: EntityId) {
     if (!n.bodies.rbIsSleeping(handle) || !world.has(id, Velocity3D)) return false;

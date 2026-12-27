@@ -60,7 +60,7 @@ export function inputPlugin(
             sampler.frame();
           };
         },
-        FRAME_ORDER.views - 2,
+        FRAME_ORDER.input,
       );
       b.provide(LiveInput, {
         backend: "input",

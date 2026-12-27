@@ -14,6 +14,7 @@ import {
   compilePrefab,
   ComponentRegistry,
   enterScene,
+  markPersistent,
   parseDocument,
   prepareScene,
   provideScenes,
@@ -135,6 +136,82 @@ test("after the rollback window a persistent prefab keeps its model and the depa
   expect(released).toEqual(["Fox.glb", "actor.glb"]);
 });
 
+test("scene retirement follows live skins and base models in both Worlds without reloading them", async () => {
+  const app = buildTestApp(
+    createApp({ maxEntities: 16, presentationEntities: 8, rollback: true })
+      .use(scenesPlugin)
+      .use(transform3D())
+      .use(assetsPlugin)
+      .component(Model3D)
+      .presentationComponent(VisibilityRange3D),
+  );
+  const { world, presentation } = app;
+  const assets = app.get(Assets);
+  const reads: string[] = [];
+  const freed: string[] = [];
+  assets.setLoader("model3d", {
+    load: (path) =>
+      Effect.sync(() => {
+        reads.push(path);
+        return path;
+      }),
+    unload: (path) => void freed.push(path),
+    inUse: () => false,
+  });
+  const entities = {
+    hero: { Transform3D: {}, Model3D: { source: "body.glb", skin: "armor.glb" } },
+    prop: { Transform3D: {}, Model3D: { source: "prop.glb", skin: "paint.glb" } },
+    base: {
+      domain: "presentation",
+      parent: "leaving",
+      Transform3D: {},
+      Model3D: { source: "detail.glb" },
+      VisibilityRange3D: { base: "base.glb", deviation: 0.01 },
+    },
+    leaving: { Transform3D: {}, Model3D: { source: "old.glb" } },
+  };
+  const scenes = new Map(documents);
+  scenes.set(stage, parseDocument(JSON.stringify({ entities }), stage, registry));
+  const options = {
+    documents: scenes,
+    registry,
+    resolveAsset: assets.byPath,
+    names: registry.nameLists,
+  };
+  provideScenes(
+    app,
+    [stage, empty, next].map((file) => buildScene(file, options)),
+    options,
+  );
+  await runTest(prepareScene(app, stage));
+  const visit = enterScene(app, stage);
+  const hero = visit.entities.get("hero")!;
+  markPersistent(world, hero);
+  const prop = presentation.spawn();
+  presentation.add(prop, Model3D, world.get(visit.entities.get("prop")!, Model3D));
+  const base = assets.declare("model3d", "base.glb");
+  presentation.add(prop, VisibilityRange3D, { base, deviation: 0.01 });
+  app.frame(0);
+  const switchTo = (scene: string) => {
+    requestScene(world, scene);
+    for (let i = 0; i < ROLLBACK_WINDOW + 4; i++) app.frame(app.stepDt);
+  };
+  switchTo(empty);
+  expect(assets.status(assets.declare("model3d", "detail.glb")).state).toBe("released");
+  expect(freed).toEqual(["old.glb"]);
+  expect(world.isAlive(hero)).toBe(true);
+  expect(assets.status(base).state).toBe("loaded");
+
+  world.setField(hero, Model3D, "skin", 0);
+  presentation.destroyImmediate(prop);
+  switchTo(next);
+  expect(freed.toSorted()).toEqual(["armor.glb", "base.glb", "old.glb", "paint.glb", "prop.glb"]);
+  world.destroyImmediate(hero);
+  switchTo(empty);
+  expect(freed.toSorted()).toEqual(reads.toSorted());
+  expect(reads).toHaveLength(6);
+});
+
 test("900 recorded steps agree through preloaded, delayed, cancelled, restored and stripped presentation levels", async () => {
   const document = parseDocument(
     JSON.stringify({
@@ -181,7 +258,7 @@ test("900 recorded steps agree through preloaded, delayed, cancelled, restored a
       unload() {},
       inUse: () => false,
     });
-    provideScenes(app, [data], {
+    provideScenes(app, [data, buildScene(empty, { registry, documents })], {
       names: registry.nameLists,
       resolveAsset: assets.byPath,
       ...(stripped && { presentationComponents: null }),
@@ -197,7 +274,7 @@ test("900 recorded steps agree through preloaded, delayed, cancelled, restored a
       expect(app.presentation.getField(id, Model3D, "source")).toBe(fine);
       expect(loaded).toEqual(mode === "preloaded" ? ["panel.glb", "base.glb"] : ["base.glb"]);
     }
-    return { app, assets, gate, mode, fine, anchor: visit.entities.get("anchor")! };
+    return { app, assets, gate, mode, fine, loaded, anchor: visit.entities.get("anchor")! };
   };
   const runs = await Promise.all(
     (["preloaded", "delayed", "cancelled", "restored", "stripped"] as const).map(create),
@@ -234,4 +311,23 @@ test("900 recorded steps agree through preloaded, delayed, cancelled, restored a
     });
     for (const sample of samples.slice(1)) expect(sample).toEqual(samples[0]!);
   }
+  const { app, assets, fine, loaded } = runs[2]!;
+  const base = assets.declare("model3d", "base.glb");
+  expect(assets.status(base).state).toBe("loaded");
+  const reads = loaded.length;
+  requestScene(app.world, empty);
+  for (let i = 0; i < ROLLBACK_WINDOW + 4; i++) {
+    app.frame(app.stepDt);
+    await runTest(Effect.yieldNow);
+  }
+  expect(loaded.slice(reads)).toEqual([]);
+  expect(assets.status(base).state).toBe("released");
+  await runTest(prepareScene(app, stage));
+  const visit = enterScene(app, stage);
+  app.frame(0);
+  expect(loaded.slice(reads)).toEqual(["base.glb"]);
+  expect(assets.status(base).state).toBe("loaded");
+  expect(assets.status(fine).state).toBe("released");
+  const panel = presentationPart(app, visit, "panel")!;
+  expect(app.presentation.getField(panel, VisibilityRange3D, "base")).toBe(base);
 });

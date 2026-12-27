@@ -154,6 +154,8 @@ export interface ClientPrediction<C, S, Cue> {
   submit(command: C, displayedTick?: number, suppressed?: boolean): InputFrame<C>;
   state(): S | undefined;
   checkpoint(): SelfFrame<S> | undefined;
+  /** Each complete checkpoint in delivery order, with its public replicas already installed. */
+  onCheckpoint(consume: (frame: SelfFrame<S>) => void): () => void;
   readonly firstTick: number | undefined;
   resync(reason: number): void;
   /** Borrowed until this client samples another actor. */
@@ -399,7 +401,11 @@ export function definePredictedWorld<C, S, Cue>(
     snapshotRate,
     command.signature,
     self.signature,
-    components.map((c) => [c.codec.signature, c.interpolate]),
+    components.map(({ codec, interpolate, def }) =>
+      def.storage === "sparse"
+        ? [codec.signature, interpolate, def.capacity]
+        : [codec.signature, interpolate],
+    ),
     motion?.signature ?? null,
     events.map((e) => [e.name, e.codec.signature, "host", e.reliable, e.disposition]),
   ];

@@ -1,4 +1,10 @@
-/** What only WebGPU needs. Nothing else may import these files: `loadWebGPU` does when a game turns WebGPU on. */
+/** Only `loadWebGPU` imports these modules when a game turns WebGPU on. */
+import * as antialiasing from "./aaShaders.wgsl";
+
+declare const ENGINE_SPATIAL_AA: boolean | undefined;
+export const aa =
+  typeof ENGINE_SPATIAL_AA === "undefined" || ENGINE_SPATIAL_AA ? antialiasing : undefined;
+
 export { batchWgsl } from "./batcher.wgsl";
 export { debugWgsl } from "./debug.wgsl";
 export { openWebGPU } from "./gpuDevice";

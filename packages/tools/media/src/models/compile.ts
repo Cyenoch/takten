@@ -1,4 +1,4 @@
-import { Logger, NodeIO, type JSONDocument, type Node } from "@gltf-transform/core";
+import { Logger, NodeIO, VertexLayout, type JSONDocument, type Node } from "@gltf-transform/core";
 import { imageSize, readModelDescriptor3D } from "@takten/assets";
 
 import { animationData, type AnimationInputs } from "./animationData";
@@ -92,6 +92,16 @@ export async function compileModel(path: string, bytes: Uint8Array, animation?: 
     }
     return { name, duration };
   });
+  // Three uploads an interleaved view once per component type. Even core glTF
+  // can combine float positions with normalized integer colors or UVs.
+  const mixed = root.listMeshes().some((mesh) =>
+    mesh.listPrimitives().some((primitive) => {
+      const types = primitive.listAttributes().map((attribute) => attribute.getComponentType());
+      return new Set(types).size > 1;
+    }),
+  );
+  if (mixed || document.hasExtension("KHR_mesh_quantization"))
+    io.setVertexLayout(VertexLayout.SEPARATE);
   const output = await io.writeJSON(document);
   const gltf = output.json;
   splitTextureRoles(gltf);

@@ -1,61 +1,58 @@
-# Design: Instanced 3D Particles, Soft Depth Fade, Flipbooks, and Lit Smoke
+# Design for Instanced 3D Particles
 
-## Context
+## Cost and ownership
 
-In `packages/backends/render-pixi/src/three/particleOutputs.ts:318-322`, `batch` is only true when `binding.kind === "mesh" && binding.opacity === undefined && !binding.material && !binding.blend`. Every translucent billboard, quad, beam, and opacity-fading mesh goes to `this.blended()` (`lines 436-517`), which creates one Three.js `Mesh` per live particle and acquires a separate `Material` sample per distinct `(color, opacity)` pair! Moreover, particles have zero depth-buffer fade, no flipbook sub-UV animation, no velocity stretching, and no camera-facing centerline ribbon expansion.
+The previous path pooled one scene mesh per admitted blended row. The transparent pass could turn a compatible run back into one draw, after allocating those meshes and charging each row against the drawable budget. The bottlenecks were per-row preparation, scene traversal, material samples and early rejection. The final draw count depends on the other transparent surfaces in a camera.
 
-## Goals / Non-Goals
+`ParticleDraws` owns a `ParticleBatch` per standard blended output binding. Each binding of an emitter can have its own layer, shape, blend, texture and displacement. Custom programs, beams and destination readers keep their existing paths. Plain opaque meshes use the existing instanced path. Both instanced paths charge one drawable and the actual shape triangle cost per admitted row. The deterministic sample index is `floor((slot + 0.5) * requested / admitted)`. A tier or binding limit on individual drawables still applies to individually drawn outputs.
 
-- **Goals**:
-  - Collapse standard blended `billboard`, `quad`, and `mesh` emitters into 1 pooled `InstancedMesh` per emitter (respecting camera-specific billboard orientation and back-to-front ordering).
-  - Add smooth soft-particle depth fading reusing the single-pass opaque depth buffer (`unify-spatial-pipeline-parity-and-single-pass-opaque`).
-  - Add native sub-UV flipbook + optional flow-map frame cross-fading and velocity-stretched billboards.
-  - Add camera-facing centerline ribbons and wrap/forward-scatter lit smoke shading.
-- **Non-Goals**:
-  - Replacing WebGPU compute particles (`packages/backends/render-pixi/src/compute/`), though WebGPU compute billboards can share the same soft-depth & flipbook fragment module.
+The batch snapshots TRS and linear RGBA once per frame. Each submission owns a dynamic instance matrix, an RGBA instanced color attribute named `tkParticleColor`, and optional `tkParticleVelocity` and scalar `tkParticleFrame` attributes. Both renderers consume RGBA through the native vertex color input. Power-of-two capacities grow on demand. After 120 frames at half capacity or less, resize according to the last peak across all cameras and retire unused trailing buffers.
 
-## Architecture & Decisions
+The scene owns the shape's index, positions, normals and UVs. On retirement, dispose the mesh while Three.js can still identify these attributes as geometry inputs, detach the borrowed attributes and index, then dispose the private geometry and release its ledger entry. This order lets the WebGPU renderer remove its render object without destroying another draw's shared vertex buffer.
 
-### 1. Pooled Instanced Blended Particle Buffers (`particleOutputs.ts`, `materials.ts`)
+## Per-camera ordering
 
-- For any standard `billboard`, `quad`, or `mesh` binding without a custom `@spatial` program and without `Multiply`/`Subtract` destination reads:
-  - Maintain one pooled `InstancedMesh` per binding (power-of-two capacity hysteresis, `DynamicDrawUsage`, tracked in `PhysicalResourceLedger`).
-  - Attach compact per-instance attributes on the shared instanced `BufferGeometry`:
-    - `instanceMatrix` (`mat4` — for `mesh` and `quad`, full TRS; for `billboard` / `velocityStretched`, encode world center `(x, y, z)`, size `(w, h)`, roll `angle`, and velocity vector `(vx, vy, vz)` or compute camera-aligned orientation right inside the vertex shader using `cameraRight`/`cameraUp`/`cameraPosition` so a SINGLE instanced buffer serves multiple simultaneous cameras cleanly without rewriting matrices per view!).
-    - `tkParticleColor` (`vec4` float / normalized `u8x4` — linear/sRGB tint RGB + per-particle opacity A, eliminating per-opacity `Material` proliferation in `Surfaces.acquire`!).
-    - `tkParticleFrame` (`vec2` — fractional flipbook frame index + optional soft-fade / custom fade scalar).
-  - **Ordering per camera**:
-    - When the view uses WBOIT (`add-transmission-pyramid-wboit-and-msaa-blend-preservation`) or additive blending (`BlendMode.Add`), render instances directly in emitter row order with ZERO CPU sorting!
-    - When the view uses sorted `NormalBlending`, sort a reusable scratch index array (`Uint32Array`) by view-space Z (back-to-front, tie-breaking deterministically by particle row index) and write sorted instance attributes (or an instanced indirection buffer) with zero heap allocations per frame.
-  - Custom `@spatial` particle programs and `Multiply`/`Subtract` readers retain their individual barrier submission path cleanly.
+For each camera, cull individual rows against conservative world-space bounds. Project surviving centers onto the camera's depth axis and include them in the same ordered list as glass, models, custom programs and destination readers. `DrawOrder` reuses typed index buffers. Each row keeps a reusable record with its binding, index, depth, radius and winding. Ties use the existing explicit order, world, entity or binding, then mesh or row index.
 
-### 2. Velocity-Stretched Billboards & Camera-Facing Centerline Ribbons
+An entirely additive particle list can use emitter order. In a mixed list, group additive rows only inside consecutive runs bounded by other surfaces. Adjacent rows from different bindings share one draw when the shape geometry, material binding, layer and winding match. The material binding includes the blend, source alpha, texture, lighting, billboard, sheet and depth settings. Each row retains its source transform, color, velocity and frame. Three.js selects front-face winding per draw, so a reflected run factors the reflection into its object matrix and transforms its bounds accordingly.
 
-- **Vertex-shader billboard expansion** (both `camera` and `velocityStretched`):
-  - `camera` mode: expand local quad `(-0.5..0.5)` along rotated `cameraRight` and `cameraUp` in world/view space.
-  - `velocityStretched` mode: project world velocity `V` onto the camera plane (`vScreen = V - dot(V, viewDir) * viewDir`); if `length(vScreen) < 1e-4`, fall back to `cameraUp` with length clamped to `minLength`; otherwise align quad major axis with `normalize(vScreen)` and set length `max(minLength, size.y + length(vScreen) * stretchScale)`.
-- **Camera-facing centerline ribbons**:
-  - When a `ribbon` or `strip` binding supplies `width` instead of explicit `edge`, store centerline position `(x, y, z)`, ribbon tangent `(tx, ty, tz)`, and signed half-width `(+/- 0.5 * width)` in dynamic vertex attributes; the vertex shader computes `side = normalize(cross(tangent, normalize(cameraPos - pos)))` (with finite fallback if parallel) and offsets `pos + side * signedHalfWidth` per camera! That allows one ribbon geometry upload to face multiple cameras simultaneously.
+The contributing binding with the lowest stable sort identity owns the submission buffer, even when another camera reverses the order. The first upload initializes the complete buffer. Subsequent uploads write only the visible prefix for that camera. Frame diagnostics report admitted rows by binding and count physical draws, instances, uploads and reallocations once per run. The final color pass adds every contributing source to `FrameSubmissions.particles` after Three.js confirms submission. Layer masks and frustum culling apply before attribution. Coverage uses a conservative box per visible run. Particles carry no ECS pick identity. A glass surface between particles retains its own pick target. WBOIT can bypass this depth order once the separate transparency change supplies the view policy and resolve pass.
 
-### 3. Soft Particles (Opaque Depth-Buffer Fade)
+## Billboards and trails
 
-- Whenever any visible particle binding sets `softDepthRange > 0`, mark the view as requiring single-pass opaque depth capture (`depth = true` in `device.ts:794`).
-- Bind `picture.opaque.depthTexture`, `tkInverseProjection`, and `uSoftDepthRange` (`1.0 / softDepthRange`):
-  - Reconstruct scene linear depth `sceneViewZ` and particle linear depth `partViewZ` in `precision highp float;` using the unified projection-inverse helper (identical across WebGL2 standard-Z `[0..1] -> [-1..1]` and reversed-Z `[1..0]`).
-  - Compute `float fade = clamp((partViewZ - sceneViewZ) * invSoftDepthRange, 0.0, 1.0);` (smoothstep / quadratic S-curve `fade = fade * fade * (3.0 - 2.0 * fade)` for natural falloff) and multiply into alpha (and into RGB for premultiplied/additive particles so additive glows also fade cleanly without leaving bright halos!).
-- If `captures >= effectLimits[tier].scenePasses` skips opaque depth capture, bind a sentinel `invSoftDepthRange = 0.0` so `fade = 1.0` cleanly without sampling an invalid depth texture.
+The vertex shader maps the rolled billboard basis from view space into the batch's local space. Velocity-stretched billboards project world velocity onto the camera plane. Their height is `max(minLength, abs(size.y) + projectedSpeed * stretchScale)`. Projected speeds below `1e-4` use camera up. The conservative culling radius uses full world speed. Local emitters apply anchor rotation and scale to velocity and exclude translation.
 
-### 4. Sub-UV Flipbook Cross-Fade, Flow-Map Blending & Lit Smoke
+A ribbon or sampled strip accepts either a second edge or a full width in world units. Centerline vertices carry a tangent and signed half-width. Adjacent points supply tangents within one continuous run. Repeated points are skipped, a hairpin uses its outgoing tangent, and breaks reset both tangents and UV distance. The shader crosses the tangent with the view direction and chooses a finite perpendicular when the directions coincide. Orthographic views use parallel rays.
 
-- **Flipbook UV math** (evaluated in `precision highp float;`):
-  - Given `cols`, `rows`, fractional `frame = clamp(tkParticleFrame.x, 0.0, float(cols * rows - 1))`:
-  - `f0 = floor(frame)`, `f1 = min(f0 + 1.0, maxFrame)`, `t = fract(frame)`.
-  - Compute tile UVs with half-texel inset (`inset = 0.5 / textureSize`) so bilinear filtering never bleeds across adjacent atlas tiles.
-  - When `flowMap` is bound (`flowStrength > 0`): sample flow vector `flow = (texture(tkFlowMap, uv0).rg * 2.0 - 1.0) * flowStrength`; sample frame `f0` at `uv0 - flow * t` and frame `f1` at `uv1 + flow * (1.0 - t)`, then `mix(c0, c1, t)`.
-- **Wrap + Forward-Scatter Lit Smoke** (when `lit: true` and `wrap > 0` or `forwardScatter > 0`):
-  - Replace harsh `max(dot(N, L), 0.0)` with energy-conserving wrap diffuse `max(0.0, (dot(N, L) + wrap) / ((1.0 + wrap) * (1.0 + wrap)))` plus Henyey-Greenstein forward scattering `hgPhase(dot(V, -L), g) * forwardScatter` scaled by primary directional light radiance (and shadow visibility when `receiveShadow` is enabled).
+## Soft depth
 
-## Risks / Trade-offs
+A visible, bound consumer with `softDepthRange > 0` requests the view's existing opaque depth input. Each view shares one capture across consumers. The current capture draws opaque geometry into a single-sample target before the final scene pass. Zero range, a hidden layer or a fully culled emitter adds no capture. On a skipped capture the device reports `softParticles`, sets inverse range to zero and leaves ordinary depth testing active. The WebGPU binding uses a valid placeholder while the shader skips the read.
 
-- **Bounding sphere for vertex-shader billboards**: Because billboard vertices expand around the particle center in the vertex shader, compute the `InstancedMesh` bounding sphere by expanding each particle's world position by `max(size.x, size.y, stretchLength)` so frustum culling never clips large billowing smoke clouds.
-- **Additive vs premultiplied soft fade**: Additive particles (`BlendMode.Add`) ignore destination alpha; multiplying `fade` into BOTH `rgb` and `a` guarantees additive fire/sparks fade smoothly into floors instead of keeping full brightness until the depth test clips them.
+WebGL2 uses high-precision fragment arithmetic and the inverse projection. Standard clip-space depth uses `2 * depth - 1`. The reversed-depth branch uses the sampled value directly. WebGPU uses Three.js `getViewPosition`. Both compute `smoothstep(0, 1, (particleZ - sceneZ) / softDepthRange)` in view space. Applying that factor to the associated output once attenuates additive RGB as well as alpha. Custom programs can use their existing `depthGap` input.
+
+A screenshot repaints the published frame. A view can reuse only its own completed opaque input from that frame and device. An admitted input drawn with editor helpers is redrawn once without helpers, then reused for subsequent screenshots. Repaints preserve the original admission decision and consume no extra capture budget. Frame changes, target replacement and device loss invalidate previous captures. Enabling reversed-Z across the pipeline and removing the separate opaque draw require the pipeline change.
+
+## Flipbook and remaining shading work
+
+A top-left, row-major sheet uses a finite scalar cursor clamped to the frame range. Optional blending interpolates the two adjacent frame samples in linear space. Clamp each UV inside a half-texel inset of its own tile. Sheet sampling explicitly uses level zero so a mip containing neighboring tiles cannot contaminate an edge. Ordinary particle textures follow the existing sampler policy.
+
+The proposed flow option reads motion vectors as data, offsets the first tile by `-flow * fract(frame)` and the second by `flow * (1 - fract(frame))`, then applies the same tile clamp. The proposed smoke model uses energy-normalized diffuse wrap and a Henyey–Greenstein forward-scattering term from the primary directional light, including shadow visibility. These options require separate shader and pixel coverage.
+
+## Measurements
+
+With six bursts of eight Suncrest muzzle embers at 1/60 s intervals, the original renderer admitted 8 of 48 on low quality and 32 of 48 on high. The instanced path admitted all 48 on both tiers. In the isolated high-tier scene the previous 32 row meshes plus one merged mesh used seven material objects. The new path used one mesh and one material. Both paths submitted one particle draw.
+
+In a low-tier control, two emitters interleaved 200 transparent billboards each in depth. Grouping by binding alone produced 400 draws per camera. Merging adjacent compatible rows produced one draw per camera and two when a glass plane separated the rows. WebKit WebGL2, WebKit WebGPU and Chrome WebGL2 each uploaded 40,960 bytes for the first view (512 slots) and 32,000 bytes per subsequent view (400 visible slots). The control traced the instance matrix and RGBA array buffers at WebGL `bufferData` and `bufferSubData` and WebGPU `queue.writeBuffer`.
+
+A WebKit control used one opaque plane and 128 moving blended billboards, high quality, 128 × 128 pixels per view, 72 warm-up frames and seven groups of 36 measured frames. CPU times below are medians of group means for `app.frame`, with a GPU completion wait outside each timed interval. They describe this scene on the test host.
+
+| Backend | Views | Previous CPU ms | Instanced CPU ms |
+| ------- | ----: | --------------: | ---------------: |
+| WebGL2  |     1 |           0.194 |            0.111 |
+| WebGL2  |     3 |           0.444 |            0.222 |
+| WebGPU  |     1 |           0.250 |            0.167 |
+| WebGPU  |     3 |           0.583 |            0.278 |
+
+Each default or zero-range view recorded four draws, 261 triangles and zero captures. A range of 0.6 added one capture and one draw of the two-triangle plane per view. The `spatial-particles` pixel group checks single and multiple views, transparent barriers, buffer lifetime, floor intersections, screenshot replay, camera and device replacement, and sheet boundaries.
+
+The same 43 pixel checks passed on WebGL2 and WebGPU in an isolated reversed-depth run. The probe enabled Three.js `reversedDepthBuffer` and checked `camera.reversedDepth` after rendering soft consumers. On WebGL2 the host provided `EXT_clip_control`. Three.js r188 resets the depth mode in `resetState()`, so the probe reapplied `state.buffers.depth.setReversed(true)` and `setClear(1)` after entering Three.js and restored `setReversed(false)` before returning the context to Pixi. The production renderer still uses its existing depth policy.

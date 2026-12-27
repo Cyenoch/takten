@@ -13,6 +13,9 @@ export function rendererModules(configured: ConfiguredGame): Required<RendererMo
     transform3D: configured.transform3D === true,
     graphics3D: configured.graphics3D === true,
     webGPU: configured.pixiRender.some(({ backend }) => backend === "webgpu"),
+    ssr: configured.pixiRender.some(({ ssr }) => ssr === true),
+    fxaa: configured.pixiRender.some(({ aa }) => aa === "fxaa" || aa === "auto"),
+    smaa: configured.pixiRender.some(({ aa }) => aa === "smaa" || aa === "auto"),
   };
 }
 
@@ -22,8 +25,16 @@ export async function devRenderer(
   assets: AssetsServiceShape,
   files: ReadonlyMap<string, Uint8Array>,
   modules?: ReadonlyMap<string, string>,
-  signal?: AbortSignal,
-  documents?: Partial<Pick<CompiledDocuments, "geometry3D" | "navigation3D" | "models">>,
+  {
+    signal,
+    documents,
+    onConfigurationFailure,
+  }: {
+    signal?: AbortSignal;
+    documents?: Partial<Pick<CompiledDocuments, "geometry3D" | "navigation3D" | "models">>;
+    /** An editor can still open the workbench to repair an invalid game. */
+    onConfigurationFailure?: (message: string) => void;
+  } = {},
 ): Promise<RendererModules & { modelLayers: boolean }> {
   const configured = await configureGame(
     project,
@@ -34,6 +45,12 @@ export async function devRenderer(
     documents,
     files,
   );
+  if (configured.failure) {
+    const failure = configured.failure;
+    const message = `[build] ${formatPlace(failure)}: ${failure.message}`;
+    if (!onConfigurationFailure) throw new Error(message);
+    onConfigurationFailure(message);
+  }
   // A game can consume a model clip through its animator without rendering a 3D view.
   return {
     ...rendererModules(configured),

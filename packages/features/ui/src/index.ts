@@ -118,6 +118,7 @@ export {
   type InspectedSignal,
   type InspectedTrack,
 } from "./inspect";
+export { setConcealed } from "./node";
 export type {
   Direction,
   HitMode,

@@ -306,10 +306,12 @@ export const { documents, navigation3D } = unpackDocuments("${packed}", ${bytes}
     }
   }
   const files = Object.keys(documents).map((file) => JSON.stringify(file));
+  // Keep the file union in the type system and the entity graph in one JSON value.
+  // Inferring a literal type for every field of a large level dominates type checking.
   return `export const navigation3D = ${JSON.stringify(navigation3D)};
-export const documents = ${JSON.stringify(documents)} as unknown as Readonly<
+export const documents: Readonly<
   Record<${files.join(" | ") || "never"}, SceneData>
->;`;
+> = /* @__PURE__ */ JSON.parse(${JSON.stringify(JSON.stringify(documents))});`;
 }
 
 export function documentsModule(
@@ -539,6 +541,7 @@ const pixiPaths = (): Readonly<Record<string, string[]>> => {
 
 /** The packages of `@takten/build` that game code and project tests/scripts may import. */
 const BUILD_RUNTIME = "@takten/build/runtime";
+const BAKES = "@takten/build/bakes";
 const PLAY = "@takten/build/play";
 const TESTING = "@takten/build/testing";
 const TSX_PRELOAD = "@takten/build/tsx-preload";
@@ -681,6 +684,7 @@ export const writeGenerated = Effect.fn("Build.writeGenerated")(function* (
           ...importPaths([
             ...engineTypePackages("game"),
             [BUILD_RUNTIME, resolveBuildTypeEntry(import.meta.dir, "runtime/index.ts")],
+            [BAKES, resolveBuildTypeEntry(import.meta.dir, "bakes.ts")],
             [PLAY, resolveBuildTypeEntry(import.meta.dir, "play.ts")],
             [TESTING, resolveBuildTypeEntry(import.meta.dir, "testing.ts")],
             [TSX_PRELOAD, resolveBuildTypeEntry(import.meta.dir, "tsxPreload.ts")],
@@ -749,6 +753,7 @@ export const writeGenerated = Effect.fn("Build.writeGenerated")(function* (
             ...importPaths([
               ...engineTypePackages("game"),
               [BUILD_RUNTIME, resolveBuildTypeEntry(import.meta.dir, "runtime/index.ts")],
+              [TESTING, resolveBuildTypeEntry(import.meta.dir, "testing.ts")],
             ]),
             ...effectMapping,
             ...pixiMapping,

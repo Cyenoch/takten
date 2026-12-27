@@ -18,30 +18,40 @@ import {
 import { setBlend } from "./blend";
 import type { SpatialDevice } from "./device";
 import type { ProgramBinding, DeviceProgram } from "./programs";
+import type { ParticleShader } from "./particleShaders";
 
 export type Surface = ReadonlyCursor<typeof Surface3D.schema>;
 export const defaultSurface = Object.fromEntries(
   Object.entries(Surface3D.schema).map(([key, field]) => [key, field.defaultValue]),
 ) as Surface;
-const samplerDefaults = { uvScaleX: 1, uvScaleY: 1, uvOffsetX: 0, uvOffsetY: 0 };
+const repeatSampling: Sampling = {
+  uvScaleX: 1,
+  uvScaleY: 1,
+  uvOffsetX: 0,
+  uvOffsetY: 0,
+  anisotropy: 0,
+  wrapU: "repeat",
+  wrapV: "repeat",
+};
 export type Override = ReadonlyCursor<typeof SurfaceOverride3D.schema>;
 export type Sampling = Pick<
   Surface,
-  "uvScaleX" | "uvScaleY" | "uvOffsetX" | "uvOffsetY" | "wrapU" | "wrapV"
+  "uvScaleX" | "uvScaleY" | "uvOffsetX" | "uvOffsetY" | "wrapU" | "wrapV" | "anisotropy"
 >;
 function sampler(data?: Sampling) {
   if (!data) return;
-  const { uvScaleX, uvScaleY, uvOffsetX, uvOffsetY, wrapU, wrapV } = data;
+  const { uvScaleX, uvScaleY, uvOffsetX, uvOffsetY, wrapU, wrapV, anisotropy } = data;
   if (
     uvScaleX === 1 &&
     uvScaleY === 1 &&
     !uvOffsetX &&
     !uvOffsetY &&
     wrapU === "clamp" &&
-    wrapV === "clamp"
+    wrapV === "clamp" &&
+    !anisotropy
   )
     return;
-  return { uvScaleX, uvScaleY, uvOffsetX, uvOffsetY, wrapU, wrapV };
+  return { uvScaleX, uvScaleY, uvOffsetX, uvOffsetY, wrapU, wrapV, anisotropy };
 }
 
 export function modifySurface(data: Surface, override: Override) {
@@ -93,6 +103,7 @@ export interface SurfaceBinding {
   readonly sampling?: Sampling;
   readonly material: MeshBasicMaterial | MeshStandardMaterial;
   readonly handles: readonly number[];
+  readonly particle?: ParticleShader;
   view: number;
   ready: boolean;
 }
@@ -100,6 +111,22 @@ export interface SurfaceBinding {
 interface SurfaceGroup {
   readonly bindings: SurfaceBinding[];
   readonly samples: Map<string, SurfaceBinding>;
+}
+
+// View variants are keyed by the source version. A batch owns its own source,
+// so it must publish the same texture changes as an individual draw.
+export function bindLitMaps(
+  material: Material,
+  normalMap: Texture | null,
+  emissiveMap: Texture | null,
+) {
+  if (!(material instanceof MeshStandardMaterial || "isMeshStandardNodeMaterial" in material))
+    return;
+  const lit = material as MeshStandardMaterial;
+  if (lit.normalMap === normalMap && lit.emissiveMap === emissiveMap) return;
+  lit.normalMap = normalMap;
+  lit.emissiveMap = emissiveMap;
+  lit.needsUpdate = true;
 }
 
 /** Reuse each material across frames, sharing only equal samples within a frame. */
@@ -140,7 +167,8 @@ export class Surfaces {
     let group = this.inherited.get(original);
     if (!group) this.inherited.set(original, (group = new Map()));
     const { fields } = override;
-    const key = JSON.stringify(override);
+    // A quality change can replace the imported texture views held by a clone.
+    const key = original.version + "/" + JSON.stringify(override);
     const existing = group.get(key);
     if (existing) {
       existing.used = true;
@@ -168,7 +196,7 @@ export class Surfaces {
   /** A distinct uniform set per draw, shared by every view of that draw. */
   program(
     { shader, values }: { shader: SurfaceProgram; values: SpatialMaterialValues },
-    kind: "mesh" | "plane" | "strip" = "mesh",
+    kind: "mesh" | "terrain" | "plane" | "strip" = "mesh",
     color = 0xffffff,
     opacity = 1,
     mode = 0,
@@ -191,7 +219,15 @@ export class Surfaces {
       if (!this.device.createProgram)
         throw new Error(`[render-pixi] missing spatial shader provider for ${shader.name}`);
       program = this.device.createProgram(shader, kind === "strip");
-      if (kind !== "mesh") {
+      // Three enables vertex tangents for normal maps. A managed terrain
+      // channel supplies its own normal through the same geometry frame.
+      if (
+        kind === "terrain" &&
+        shader.channels?.includes("tangentNormal") &&
+        program.material instanceof MeshStandardMaterial
+      )
+        program.material.defines = { ...program.material.defines, USE_TANGENT: "" };
+      if (kind === "plane" || kind === "strip") {
         program.material.side = DoubleSide;
         program.material.forceSinglePass = true;
       }
@@ -223,19 +259,19 @@ export class Surfaces {
     }
     const { r, g, b } = this.tint.setHex(color);
     program.tint.set(r, g, b, opacity);
+    const handles = [
+      shader.spatial.map ? values.map! : 0,
+      shader.lighting === "pbr" ? (data?.normalMap ?? 0) : 0,
+      shader.lighting === "pbr" ? (data?.emissiveMap ?? 0) : 0,
+    ];
+    if (shader.spatial.detail || shader.spatial.layers)
+      handles.push(shader.spatial.detail ? values.detail! : 0);
+    if (shader.spatial.layers) handles.push(values.layers!);
     return {
       program,
       material: program.material,
-      sampling:
-        sampler(data) ??
-        (!data && shader.spatial.map
-          ? { ...samplerDefaults, wrapU: "repeat", wrapV: "repeat" }
-          : undefined),
-      handles: [
-        shader.spatial.map ? values.map! : 0,
-        shader.lighting === "pbr" ? (data?.normalMap ?? 0) : 0,
-        shader.lighting === "pbr" ? (data?.emissiveMap ?? 0) : 0,
-      ],
+      sampling: sampler(data) ?? (!data && shader.spatial.map ? repeatSampling : undefined),
+      handles,
       values,
     };
   }
@@ -305,6 +341,7 @@ export class Surfaces {
     sourceAlpha = "straight",
     plane = false,
     vertexColors = false,
+    particle,
     color = 0xffffff,
     opacity = 1,
   }: {
@@ -315,11 +352,12 @@ export class Surfaces {
     sourceAlpha?: Surface["sourceAlpha"];
     plane?: boolean;
     vertexColors?: boolean;
+    particle?: ParticleShader;
     color?: number;
     opacity?: number;
   }) {
     return this.acquire(
-      `particle/${texture}/${lit}/${blend}/${mode}/${sourceAlpha}/${plane}/${vertexColors}`,
+      `particle/${texture}/${lit}/${blend}/${mode}/${sourceAlpha}/${plane}/${vertexColors}/${JSON.stringify(particle)}`,
       () => {
         const Material = lit ? MeshStandardMaterial : MeshBasicMaterial;
         const material = new Material({
@@ -333,7 +371,7 @@ export class Surfaces {
         return material;
       },
       texture,
-      { color, opacity },
+      { color, opacity, particle },
     );
   }
 
@@ -341,7 +379,7 @@ export class Surfaces {
     key: string,
     create: () => SurfaceBinding["material"],
     texture: number,
-    tint?: Pick<Surface, "color" | "opacity">,
+    tint?: Pick<Surface, "color" | "opacity"> & { particle?: ParticleShader },
     cutoff = 0,
     normal = 0,
     emissive = 0,
@@ -362,8 +400,13 @@ export class Surfaces {
     let entry = group.bindings[group.samples.size];
     if (!entry) {
       const material = create();
+      // Propagate the built-in encoding to view clones. Managed PBR shades straight RGB
+      // even for an associated source and applies coverage after lighting and fog.
+      if (material.transparent && !material.premultipliedAlpha)
+        material.userData.tkAssociatedColor = true;
       entry = {
         layout: key,
+        particle: tint?.particle,
         sampling,
         material,
         handles: [texture, normal, emissive],
@@ -386,7 +429,7 @@ export class Surfaces {
 
   private sample(
     handle: number,
-    role: "color" | "data" | "premultiplied",
+    role: "color" | "data" | "premultiplied" | "layers",
     sampling?: Sampling,
   ): Texture | null {
     if (!handle) return null;
@@ -398,16 +441,36 @@ export class Surfaces {
   bind(entry: SurfaceBinding | ProgramBinding): boolean {
     if ("view" in entry && entry.view === this.view) return entry.ready;
     const { material, handles } = entry;
-    const [texture = 0, normal = 0, emissive = 0] = handles;
+    const [texture = 0, normal = 0, emissive = 0, detailHandle, layerHandle] = handles;
     // Built-in tint and texture each contribute coverage once. Managed map() always reads straight RGB.
-    const associated =
-      !("program" in entry) && material.transparent && !material.premultipliedAlpha;
-    const map = this.sample(texture, associated ? "premultiplied" : "color", entry.sampling);
+    const map = this.sample(
+      texture,
+      material.userData.tkAssociatedColor ? "premultiplied" : "color",
+      entry.sampling,
+    );
     const normalMap = this.sample(normal, "data", entry.sampling);
     const emissiveMap = this.sample(emissive, "color", entry.sampling);
     const ready = (!texture || !!map) && (!normal || !!normalMap) && (!emissive || !!emissiveMap);
     if ("program" in entry) {
-      if (ready) entry.program.update(entry.values, map ?? undefined, entry.sampling);
+      if (!ready) return false;
+      const anisotropy = entry.sampling?.anisotropy;
+      const detail = detailHandle
+        ? this.sample(
+            detailHandle,
+            "color",
+            anisotropy ? { ...repeatSampling, anisotropy } : repeatSampling,
+          )
+        : undefined;
+      if (detailHandle && !detail) return false;
+      const layers = layerHandle ? this.sample(layerHandle, "layers") : undefined;
+      if (layerHandle && !layers) return false;
+      entry.program.update(
+        entry.values,
+        map ?? undefined,
+        detail ?? undefined,
+        layers ?? undefined,
+        entry.sampling,
+      );
     } else {
       entry.view = this.view;
       entry.ready = ready;
@@ -416,14 +479,7 @@ export class Surfaces {
         entry.material.needsUpdate = true;
       }
     }
-    if (material instanceof MeshStandardMaterial || "isMeshStandardNodeMaterial" in material) {
-      const lit = material as MeshStandardMaterial;
-      if (lit.normalMap !== normalMap || lit.emissiveMap !== emissiveMap) {
-        lit.normalMap = normalMap;
-        lit.emissiveMap = emissiveMap;
-        lit.needsUpdate = true;
-      }
-    }
+    bindLitMaps(material, normalMap, emissiveMap);
     return ready;
   }
 

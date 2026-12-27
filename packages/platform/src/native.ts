@@ -43,7 +43,7 @@ import {
 const log = logger("platform");
 
 /** Shared C ABI version enforced by `openNativeBindings()` via `tn_abi_version()`. */
-export const TAKTEN_NATIVE_ABI_VERSION = 3;
+export const TAKTEN_NATIVE_ABI_VERSION = 4;
 
 export const NATIVE_EVENT = {
   Quit: 1,
@@ -74,7 +74,7 @@ export type NativePresentMode = keyof typeof NATIVE_PRESENT_MODE;
 export type NativeHostPtr = Pointer | number | bigint;
 
 /**
- * Shared C ABI v3 bindings exported by `libtakten_native.{dylib,so,dll}`.
+ * Shared C ABI v4 bindings exported by `libtakten_native.{dylib,so,dll}`.
  * Typed-array arguments map directly to caller-owned buffers with zero per-item copying.
  */
 export interface NativeHostBindings {
@@ -97,6 +97,7 @@ export interface NativeHostBindings {
     maxEvents: number,
     textBuf: Uint8Array,
   ): number;
+  setRelativeMouseMode(host: NativeHostPtr, enabled: boolean): boolean;
   setTextInput(
     host: NativeHostPtr,
     active: boolean,
@@ -108,6 +109,16 @@ export interface NativeHostBindings {
   clipboardGet(host: NativeHostPtr, outBuf: Uint8Array): number;
   clipboardSet(host: NativeHostPtr, text: string): void;
   registerShader(host: NativeHostPtr, id: number, wgslBytes: Uint8Array, flags: number): number;
+  prepareSpatial?(host: NativeHostPtr, program: number, wgsl: Uint8Array, modes: number): number;
+  uploadSpatialMesh?(
+    host: NativeHostPtr,
+    mesh: number,
+    vertices: Uint8Array,
+    indices: Uint32Array,
+    layout: number,
+  ): number;
+  destroySpatialMesh?(host: NativeHostPtr, mesh: number): void;
+  disposeSpatial?(host: NativeHostPtr): void;
   uploadTexture(
     host: NativeHostPtr,
     texId: number,
@@ -115,6 +126,9 @@ export interface NativeHostBindings {
     width: number,
     height: number,
     linear: boolean,
+    material?:
+      | { readonly kind: "srgba" | "layers"; readonly layers: number }
+      | { readonly kind: "model"; readonly mipLevels: number },
   ): number;
   uploadImageBytes?(
     host: NativeHostPtr,
@@ -198,6 +212,12 @@ export interface NativeHostBindings {
   audioSeekVoice(host: NativeHostPtr, voiceId: number, seconds: number): void;
   audioVoicePos(host: NativeHostPtr, voiceId: number): number;
   audioSetBusGain(host: NativeHostPtr, busId: number, gain: number, seconds: number): void;
+  audioSetBusEffects(
+    host: NativeHostPtr,
+    busId: number,
+    effects: Float32Array,
+    seconds: number,
+  ): number;
   audioSetSuspended(host: NativeHostPtr, suspended: boolean): void;
 }
 
@@ -287,7 +307,7 @@ export function resolveNativeLibraryPath(override?: string): string {
 }
 
 /**
- * Opens `libtakten_native.{dylib,so,dll}` via `bun:ffi` using Shared C ABI v3.
+ * Opens `libtakten_native.{dylib,so,dll}` via `bun:ffi` using Shared C ABI v4.
  * Verifies `tn_abi_version()` on open so ABI mismatches fail explicitly.
  * Calling this is the sole place `bun:ffi` is invoked for the native host.
  */
@@ -327,6 +347,10 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
       args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr, ffiUsize],
       returns: FFIType.u32,
     },
+    tn_set_relative_mouse_mode: {
+      args: [FFIType.ptr, FFIType.u32],
+      returns: FFIType.u32,
+    },
     tn_set_text_input: {
       args: [FFIType.ptr, FFIType.u32, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.i32],
       returns: FFIType.void,
@@ -343,8 +367,31 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
       args: [FFIType.ptr, FFIType.u32, FFIType.ptr, ffiUsize, FFIType.u32],
       returns: FFIType.i32,
     },
+    tn_prepare_spatial: {
+      args: [FFIType.ptr, FFIType.u32, FFIType.ptr, ffiUsize, FFIType.u32],
+      returns: FFIType.i32,
+    },
+    tn_upload_spatial_mesh: {
+      args: [FFIType.ptr, FFIType.u32, FFIType.ptr, ffiUsize, FFIType.ptr, ffiUsize, FFIType.u32],
+      returns: FFIType.i32,
+    },
+    tn_destroy_spatial_mesh: {
+      args: [FFIType.ptr, FFIType.u32],
+      returns: FFIType.void,
+    },
+    tn_dispose_spatial: { args: [FFIType.ptr], returns: FFIType.void },
     tn_upload_texture: {
-      args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32],
+      args: [
+        FFIType.ptr,
+        FFIType.u32,
+        FFIType.ptr,
+        ffiUsize,
+        FFIType.u32,
+        FFIType.u32,
+        FFIType.u32,
+        FFIType.u32,
+        FFIType.u32,
+      ],
       returns: FFIType.i32,
     },
     tn_create_render_target: {
@@ -441,6 +488,10 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
     tn_audio_set_bus_gain: {
       args: [FFIType.ptr, FFIType.u32, FFIType.f32, FFIType.f32],
       returns: FFIType.void,
+    },
+    tn_audio_set_bus_effects: {
+      args: [FFIType.ptr, FFIType.u32, FFIType.ptr, ffiUsize, FFIType.f32],
+      returns: FFIType.i32,
     },
     tn_audio_set_suspended: {
       args: [FFIType.ptr, FFIType.u32],
@@ -548,6 +599,8 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
         ptr(textBuf),
         textBuf.byteLength,
       ),
+    setRelativeMouseMode: (host, enabled) =>
+      s.tn_set_relative_mouse_mode(host as Pointer, enabled ? 1 : 0) !== 0,
     setTextInput: (host, active, x, y, w, h) => {
       s.tn_set_text_input(host as Pointer, active ? 1 : 0, x | 0, y | 0, w | 0, h | 0);
     },
@@ -565,14 +618,31 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
         wgslBytes.byteLength,
         flags >>> 0,
       ),
-    uploadTexture: (host, texId, rgba, width, height, linear) =>
+    prepareSpatial: (host, program, wgsl, modes) =>
+      s.tn_prepare_spatial(host as Pointer, program, ptrOrNull(wgsl), wgsl.byteLength, modes),
+    uploadSpatialMesh: (host, mesh, vertices, indices, layout) =>
+      s.tn_upload_spatial_mesh(
+        host as Pointer,
+        mesh,
+        ptrOrNull(vertices),
+        vertices.byteLength,
+        indices.length ? ptr(indices) : null,
+        indices.byteLength,
+        layout,
+      ),
+    destroySpatialMesh: (host, mesh) => s.tn_destroy_spatial_mesh(host as Pointer, mesh),
+    disposeSpatial: (host) => s.tn_dispose_spatial(host as Pointer),
+    uploadTexture: (host, texId, rgba, width, height, linear, material) =>
       s.tn_upload_texture(
         host as Pointer,
         texId >>> 0,
         ptrOrNull(rgba),
+        rgba.byteLength,
         width >>> 0,
         height >>> 0,
         linear ? 1 : 0,
+        material?.kind === "layers" ? material.layers : 0,
+        material?.kind === "model" ? material.mipLevels : material && linear ? 0 : 1,
       ),
     createRenderTarget: (host, texId, width, height) =>
       s.tn_create_render_target(host as Pointer, texId >>> 0, width >>> 0, height >>> 0),
@@ -656,6 +726,14 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
     audioSetBusGain: (host, busId, gain, seconds) => {
       s.tn_audio_set_bus_gain(host as Pointer, busId >>> 0, gain, seconds);
     },
+    audioSetBusEffects: (host, busId, effects, seconds) =>
+      s.tn_audio_set_bus_effects(
+        host as Pointer,
+        busId >>> 0,
+        effects.length ? ptr(effects) : null,
+        effects.length,
+        seconds,
+      ),
     audioSetSuspended: (host, suspended) => {
       s.tn_audio_set_suspended(host as Pointer, suspended ? 1 : 0);
     },
@@ -869,6 +947,7 @@ export interface MutableGamepadState {
 }
 
 export interface NativeInputDecodeState {
+  captured: boolean;
   mouseX: number;
   mouseY: number;
   hasMousePos: boolean;
@@ -878,6 +957,7 @@ export interface NativeInputDecodeState {
 
 export function createNativeInputDecodeState(): NativeInputDecodeState {
   return {
+    captured: false,
     mouseX: 0,
     mouseY: 0,
     hasMousePos: false,
@@ -951,10 +1031,13 @@ export function decodeNativeEvents(
         break;
       }
       case NATIVE_EVENT.MouseMotion: {
-        const x = a / 100;
-        const y = b / 100;
-        const dx = state.hasMousePos ? x - state.mouseX : 0;
-        const dy = state.hasMousePos ? y - state.mouseY : 0;
+        // A click or Esc earlier in this batch may have changed how SDL reports motion.
+        const relative = c !== 0;
+        if (relative !== state.captured) break;
+        const x = relative ? state.mouseX : a / 100;
+        const y = relative ? state.mouseY : b / 100;
+        const dx = relative ? a / 100 : state.hasMousePos ? x - state.mouseX : 0;
+        const dy = relative ? b / 100 : state.hasMousePos ? y - state.mouseY : 0;
         state.mouseX = x;
         state.mouseY = y;
         state.hasMousePos = true;
@@ -971,17 +1054,26 @@ export function decodeNativeEvents(
         break;
       }
       case NATIVE_EVENT.MouseButton: {
-        const mask = sdlMouseButtonMask(a);
+        const mask = sdlMouseButtonMask(Math.abs(a));
         if (mask === 0) break;
-        const down = b !== 0;
-        state.buttons = down ? state.buttons | mask : state.buttons & ~mask;
+        if (!state.captured) {
+          state.mouseX = b / 100;
+          state.mouseY = c / 100;
+          state.hasMousePos = true;
+        }
+        const before = state.buttons;
+        state.buttons = a > 0 ? before | mask : before & ~mask;
+        if (before === state.buttons) break;
+        const type =
+          before === 0 ? "pointerdown" : state.buttons === 0 ? "pointerup" : "pointermove";
         emit({
-          type: down ? "pointerdown" : "pointerup",
+          type,
           id: 0,
           pointerType: "mouse",
           x: state.mouseX,
           y: state.mouseY,
           buttons: state.buttons,
+          ...(type === "pointermove" && { dx: 0, dy: 0 }),
         });
         break;
       }
@@ -1220,6 +1312,11 @@ function browserStyleSocket(
 }
 
 export interface NativePlatformOptions {
+  /** Compiled modules and their readable Bun files, keyed by logical package path. */
+  readonly wasm?: ReadonlyMap<
+    string,
+    { readonly module: WebAssembly.Module; readonly file: string }
+  >;
   readonly width?: number;
   readonly height?: number;
   readonly title?: string;
@@ -1365,8 +1462,24 @@ export function nativePlatform(
       });
 
       const emitInput = (event: RawInputEvent) => {
+        if (event.type === "keydown" && event.code === "Escape") releasePointer();
         capabilities.observeEvent(event);
         events.emit(event);
+      };
+
+      const setCapture = (captured: boolean): boolean => {
+        if (captured === decodeState.captured) return true;
+        if (!bindings.setRelativeMouseMode(hostPtr, captured)) {
+          log.warn("SDL refused relative mouse mode", { captured, error: hostHandle.lastError() });
+          return false;
+        }
+        decodeState.captured = captured;
+        if (!captured) decodeState.hasMousePos = false;
+        emitInput({ type: "capture", captured });
+        return true;
+      };
+      const releasePointer = () => {
+        setCapture(false);
       };
 
       const syncViewport = () => {
@@ -1376,42 +1489,49 @@ export function nativePlatform(
         resized.emit(viewport);
       };
 
-      const pollEvents = () => {
-        const count = bindings.pollEvents(hostPtr, eventBuf, EVENT_BUFFER_CAPACITY, textBuf);
-        if (count <= 0) return;
-        decodeNativeEvents(eventBuf, count, textBuf, decodeState, emitInput, {
-          onQuit() {
-            if (quitRequested) return;
-            quitRequested = true;
-            quits.emit();
-          },
-          onResize() {
-            syncViewport();
-          },
-          onFocus(focused) {
-            if (!focused) {
-              decodeState.buttons = 0;
-              emitInput({ type: "blur" });
-              if (!hidden) {
-                hidden = true;
-                setSubscriptionRefUnsafe(hiddenRef, true);
-                hides.emit();
-              }
-            } else if (hidden) {
-              hidden = false;
-              setSubscriptionRefUnsafe(hiddenRef, false);
-              shows.emit();
+      const handlers: NativeEventHandlers = {
+        onQuit() {
+          if (quitRequested) return;
+          quitRequested = true;
+          quits.emit();
+        },
+        onResize() {
+          syncViewport();
+        },
+        onFocus(focused) {
+          if (!focused) {
+            const wasHidden = hidden;
+            hidden = true;
+            releasePointer();
+            decodeState.buttons = 0;
+            decodeState.hasMousePos = false;
+            emitInput({ type: "blur" });
+            if (!wasHidden) {
+              setSubscriptionRefUnsafe(hiddenRef, true);
+              hides.emit();
             }
-          },
-          onTextInput(chunk) {
-            if (!emitTextEvent) return;
-            textValue += chunk;
-            emitTextEvent({ type: "value", value: textValue });
-          },
-          onGamepadsChanged() {
-            capabilities.syncGamepads(snapshotNativeGamepads(decodeState.gamepads), true);
-          },
-        });
+          } else if (hidden) {
+            hidden = false;
+            setSubscriptionRefUnsafe(hiddenRef, false);
+            shows.emit();
+          }
+        },
+        onTextInput(chunk) {
+          if (!emitTextEvent) return;
+          textValue += chunk;
+          emitTextEvent({ type: "value", value: textValue });
+        },
+        onGamepadsChanged() {
+          capabilities.syncGamepads(snapshotNativeGamepads(decodeState.gamepads), true);
+        },
+      };
+      const pollEvents = () => {
+        let count;
+        do {
+          count = bindings.pollEvents(hostPtr, eventBuf, EVENT_BUFFER_CAPACITY, textBuf);
+          if (count > 0)
+            decodeNativeEvents(eventBuf, count, textBuf, decodeState, emitInput, handlers);
+        } while (count === EVENT_BUFFER_CAPACITY);
       };
 
       const clock = createNativeClock(pollEvents);
@@ -1419,6 +1539,7 @@ export function nativePlatform(
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
           clock.dispose();
+          releasePointer();
           text.dispose();
           sockets.dispose();
           capabilities.dispose();
@@ -1446,34 +1567,16 @@ export function nativePlatform(
                   }),
           });
         }
-        if (isEmbeddedBunfsPath(url)) {
-          return yield* Effect.tryPromise({
-            try: async () => {
-              const data = await Bun.file(url).bytes();
-              const copy = new Uint8Array(data.byteLength);
-              copy.set(data);
-              return copy as Uint8Array<ArrayBuffer>;
-            },
-            catch: (cause) =>
-              new PlatformError({
-                detail: `[platform/native] cannot read embedded asset "${url}": ${cause instanceof Error ? cause.message : String(cause)}`,
-                cause,
-              }),
-          });
-        }
-        const resolvedPath = resolveAssetPath(assetRoot, url);
+        const resolvedPath =
+          options.wasm?.get(url)?.file ??
+          (isEmbeddedBunfsPath(url) ? url : resolveAssetPath(assetRoot, url));
         if (!resolvedPath) {
           return yield* new PlatformError({
             detail: `[platform/native] refused asset path outside assetRoot: "${url}"`,
           });
         }
         return yield* Effect.tryPromise({
-          try: async () => {
-            const data = await readFile(resolvedPath);
-            const copy = new Uint8Array(data.byteLength);
-            copy.set(data);
-            return copy as Uint8Array<ArrayBuffer>;
-          },
+          try: () => Bun.file(resolvedPath).bytes(),
           catch: (cause) =>
             new PlatformError({
               detail: `[platform/native] cannot read "${url}" (${resolvedPath}): ${cause instanceof Error ? cause.message : String(cause)}`,
@@ -1560,9 +1663,11 @@ export function nativePlatform(
           },
           getKeyNames: Effect.fn("Platform.input.getKeyNames")(() => Effect.succeed(new Map())),
           capturePointer: Effect.fn("Platform.input.capturePointer")(() =>
-            Effect.succeed("unsupported" as const),
+            Effect.sync(() =>
+              !hidden && setCapture(true) ? ("granted" as const) : ("denied" as const),
+            ),
           ),
-          releasePointer() {},
+          releasePointer,
           startMotion: Effect.fn("Platform.input.startMotion")(() =>
             Effect.succeed("unsupported" as const),
           ),
@@ -1719,16 +1824,21 @@ export function nativePlatform(
         }),
         httpSend: options.httpSend ?? createFetchHttpSend("[platform/native]"),
         loadWasm: Effect.fn("Platform.loadWasm")(function* (path, imports) {
-          const bytes = yield* fetchBytes(path).pipe(
-            Effect.mapError((cause) =>
-              cause instanceof DownloadError
-                ? cause
-                : new WasmError({ path, detail: cause.message, cause }),
-            ),
-          );
+          const module = options.wasm?.get(path)?.module;
+          const source =
+            module ??
+            (yield* fetchBytes(path).pipe(
+              Effect.mapError((cause) =>
+                cause instanceof DownloadError
+                  ? cause
+                  : new WasmError({ path, detail: cause.message, cause }),
+              ),
+            ));
           return yield* Effect.tryPromise({
             try: async () => {
-              const { instance } = await WebAssembly.instantiate(bytes, imports);
+              if (source instanceof WebAssembly.Module)
+                return WebAssembly.instantiate(source, imports);
+              const { instance } = await WebAssembly.instantiate(source, imports);
               return instance;
             },
             catch: (cause) =>

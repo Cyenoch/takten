@@ -31,6 +31,7 @@ import { zero, type Native } from "./native";
 import type { Queries } from "./queries";
 import type { Input } from "./requests";
 import { StaticControllers } from "./staticIndex";
+import type { StaticScene } from "./staticMotor";
 import {
   needsFreshContact,
   refreshJointContacts,
@@ -40,6 +41,8 @@ import {
   updateCollider,
   updateJoint,
 } from "./update";
+
+const colliderHierarchyComponents = [RigidBody3D, Collider3D] as const;
 
 export interface Motion {
   readonly from: Pose3D;
@@ -101,6 +104,7 @@ export class Assembly {
   };
   private readonly characters;
   private readonly transforms;
+  private colliderHierarchy = -1;
   private indexedColliders: Map<EntityId, Definition<Collider>> | undefined;
   private readonly solids = new Map<EntityId, Definition<Collider> | null>();
   private readonly local: Pose3D = {
@@ -119,6 +123,7 @@ export class Assembly {
     private readonly world: World,
     private readonly catalog: GeometryCatalog3D,
     scratchCapacity: number,
+    private readonly predictions: ReadonlyMap<EntityId, { scene: StaticScene }>,
   ) {
     this.tables = new Tables(world);
     this.staticControllers = new StaticControllers(catalog, scratchCapacity);
@@ -144,7 +149,7 @@ export class Assembly {
     return p;
   }
 
-  private matchesDirectPose(id: EntityId, pose: Pose3D) {
+  private matchesLocalPose(id: EntityId, pose: Pose3D) {
     const slot = entitySlot(id);
     const c = this.transforms;
     return (
@@ -167,6 +172,18 @@ export class Assembly {
     return bodyPose(this.world, id, body, this.readLocal(id));
   }
 
+  // Compare the actual inputs to colliderFrame in child-to-body order, including
+  // raw column writes and any edits still pending at the restored boundary.
+  private matchesChildPoses(id: EntityId, body: EntityId, poses: readonly Pose3D[]) {
+    let index = 0;
+    for (let child = id; child !== body; child = this.world.getTarget(child, ChildOf)) {
+      if (!this.world.has(child, Transform3D)) continue;
+      const pose = poses[index++];
+      if (!pose || !this.matchesLocalPose(child, pose)) return false;
+    }
+    return index === poses.length;
+  }
+
   private resolveCollider(
     id: EntityId,
     body: EntityId,
@@ -177,16 +194,17 @@ export class Assembly {
       tables: { colliders },
     } = this;
     if (id === body) return colliders.resolve(id, body);
-    // A direct child has exactly one transform between its shape and its owner.
-    // Even after a restore, pending ECS edits can differ from the committed solver frame.
-    const isDirectChild = world.getTarget(id, ChildOf) === body && world.has(id, Transform3D);
-    if (isDirectChild && previous?.a === body) {
-      const pose = previous.directPose;
-      if (pose && this.matchesDirectPose(id, pose) && colliders.matches(previous)) return previous;
-    }
-    const frame = colliderFrame(world, id, body, world.get(id, Collider3D));
+    if (
+      previous?.a === body &&
+      previous.childPoses &&
+      this.matchesChildPoses(id, body, previous.childPoses) &&
+      colliders.matches(previous)
+    )
+      return previous;
+    const poses: Pose3D[] = [];
+    const frame = colliderFrame(world, id, body, world.get(id, Collider3D), poses);
     const row = colliders.resolve(id, body, NULL_ENTITY, frame);
-    if (isDirectChild) row.directPose = { ...this.readLocal(id) };
+    row.childPoses = poses;
     return row;
   }
 
@@ -255,26 +273,35 @@ export class Assembly {
         if (nextBodies.get(row.id)?.data.canSleep !== row.data.canSleep) removedBodies.add(row.id);
     }
     this.unstableLayers = 0;
+    let editedLayers = 0;
     const bodiesUnchanged = nextBodies === bodies.rows;
     const colliderRows = colliders.rows;
+    // The hierarchy revision covers ownership. Scalar columns can change independently.
+    const hierarchy = world.hierarchyRevision(ChildOf, colliderHierarchyComponents);
+    const sameHierarchy = hierarchy === this.colliderHierarchy;
     for (const id of colliders.collect()) {
-      const body = colliderOwner(world, id);
       const previous = colliderRows.get(id);
+      const body = sameHierarchy && previous ? previous.a : colliderOwner(world, id);
       const row = this.resolveCollider(id, body, previous);
-      const type = nextBodies.get(body)!.data.type;
-      const changed =
-        row !== previous || (!bodiesUnchanged && type !== bodies.rows.get(body)?.data.type);
+      const nextBody = nextBodies.get(body)!;
+      const priorBody = bodiesUnchanged ? nextBody : bodies.rows.get(body);
+      const type = nextBody.data.type;
+      const changed = row !== previous || type !== priorBody?.data.type;
       if (changed) validateCollider3D(row.data, type, catalog, id);
-      if (!row.data.sensor && (changed || type !== "fixed" || placements.has(body))) {
-        this.unstableLayers |= row.data.membership;
+      if (!row.data.sensor) {
+        const edited = changed || placements.has(body);
+        if (edited || type !== "fixed") this.unstableLayers |= row.data.membership;
+        if (edited || nextBody !== priorBody) editedLayers |= row.data.membership;
       }
     }
     const nextColliders = colliders.next();
     // Removal, a new membership or conversion to a sensor also changes the old layer.
     if (nextColliders !== colliders.rows) {
       for (const [id, old] of colliders.rows) {
-        if (!old.data.sensor && old !== nextColliders.get(id))
+        if (!old.data.sensor && old !== nextColliders.get(id)) {
           this.unstableLayers |= old.data.membership;
+          editedLayers |= old.data.membership;
+        }
       }
     }
     for (const id of joints.collect()) {
@@ -289,8 +316,9 @@ export class Assembly {
     }
     const nextJoints = joints.next();
     this.plan(n, queries, commands, previous, dt, nextColliders, motors);
+    this.colliderHierarchy = hierarchy;
     if (nextBodies !== bodies.rows || nextColliders !== colliders.rows || placements.size)
-      this.staticControllers.clear();
+      this.staticControllers.clear(editedLayers);
     if (
       nextBodies === bodies.rows &&
       nextColliders === colliders.rows &&
@@ -470,7 +498,8 @@ export class Assembly {
         !input.displacement.x &&
         !input.displacement.y &&
         !input.displacement.z
-          ? this.staticControllers.plan(n, this.tables, input, motion.from)
+          ? (this.predictions.get(entity)?.scene.takePlan(input, motion.from, solid) ??
+            this.staticControllers.plan(n, this.tables, input, motion.from))
           : undefined;
       const plan = fixed ?? planCharacter(n, queries, input);
       if (plan.target) {

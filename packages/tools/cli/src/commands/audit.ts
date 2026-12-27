@@ -1,4 +1,4 @@
-import { AssetsServiceKey, AuditServiceKey, BuildServiceKey } from "@takten/build";
+import { AssetsServiceKey, AuditServiceKey, auditTargets, BuildServiceKey } from "@takten/build";
 import {
   CliExitError,
   CliRegistryService,
@@ -23,6 +23,7 @@ import {
   summarizeProblems,
 } from "../answer";
 import {
+  auditTargetHelp,
   formatTargetSummaryLines,
   parseAuditTargets,
   summarizeTargetReports,
@@ -162,9 +163,7 @@ export const auditCommand = definePlugin({
               ),
             ),
             target: Flag.atLeast(Flag.String("target"), 0).pipe(
-              Flag.withDescription(
-                "Target(s) to audit: web, wechat, douyin (repeatable or comma-separated)",
-              ),
+              Flag.withDescription(auditTargetHelp),
             ),
             json: jsonFlag,
           },
@@ -184,11 +183,17 @@ export const auditCommand = definePlugin({
                 overrides,
               });
               const audit = yield* view.host.service(AuditServiceKey);
+              const selected = auditTargets(yield* view.host.project.current, targets);
+              if (selected.includes("native")) {
+                // The AOT compiler reads the project's generated tsconfig in this private snapshot.
+                const build = yield* view.host.service(BuildServiceKey);
+                yield* build.ensureTypes(undefined, new Set(["configs"]));
+              }
               const globs = splitGlobPatterns(ignoreUnusedAssets);
               const report = yield* audit.runReport({
                 revision: view.receipt.revision,
                 ...(globs.length > 0 ? { ignoreUnusedAssets: globs } : {}),
-                ...(targets.length > 0 ? { targets } : {}),
+                targets: selected,
               });
               const problems = sortProblemsBySeverity(report.problems);
               const next_actions = json

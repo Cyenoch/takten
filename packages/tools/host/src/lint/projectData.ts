@@ -936,7 +936,14 @@ export const loadLintContext = Effect.fn("Lint.loadContext")(function* (
       });
       continue;
     }
-    const readRes = readRegularFileUtf8(pathCheck.success.absPath, MAX_CODE_FILE_BYTES, relFile);
+    const readRes = readRegularFileUtf8(
+      pathCheck.success.absPath,
+      Number.MAX_SAFE_INTEGER,
+      relFile,
+      {
+        boundaryRoot: project.root,
+      },
+    );
     if (Result.isFailure(readRes)) {
       rawParsedByFile.set(relFile, {
         raw: undefined,

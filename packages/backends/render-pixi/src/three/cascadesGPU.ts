@@ -1,0 +1,163 @@
+import {
+  type Camera,
+  type Object3D,
+  DepthTexture,
+  type DirectionalLight,
+  type Vector2,
+  GreaterEqualCompare,
+  LessEqualCompare,
+  LinearFilter,
+  RenderTarget,
+  type LightShadow,
+} from "three";
+import { type Node, type NodeFrame, ShadowNode, StandardDrawingPipeline } from "three/webgpu";
+import {
+  Fn,
+  If,
+  PCFShadowFilter,
+  float,
+  mix,
+  normalWorld,
+  positionView,
+  reference,
+  renderGroup,
+  shadowPositionWorld,
+  smoothstep,
+  uniform,
+  vec3,
+  vec4,
+} from "three/tsl";
+import { CascadedShadow } from "./cascades";
+import { casterFrustums, receiverFrustum } from "./casters";
+
+// r188 projects shadow passes like any other camera on WebGPU, bypassing
+// LightShadow.getFrustum(). Use the current face and the actual depth convention.
+export class ShadowCulling extends StandardDrawingPipeline {
+  override begin(camera: Camera, context: unknown) {
+    super.begin(camera, context);
+    casterFrustums.get(camera)?.copy(receiverFrustum(camera));
+  }
+
+  override isCulled(object: Object3D, camera: Camera) {
+    const frustum = object.castShadow && casterFrustums.get(camera);
+    if (!frustum) return super.isCulled(object, camera);
+    return object.frustumCulled && !object.intersectsFrustum(frustum);
+  }
+}
+
+// r188's filter takes the same options as LightShadow.filterNode. The standalone
+// TSL declaration still lists the older positional arguments.
+type FilterInputs = Parameters<NonNullable<LightShadow["filterNode"]>>[0];
+const filter = PCFShadowFilter as unknown as (inputs: FilterInputs) => Node<"float">;
+
+function fadeShadow(visibility: Node<"float">, fade: Node<"vec2">) {
+  const lit = visibility.toVar();
+  If(fade.y.greaterThan(fade.x), () => {
+    lit.assign(mix(lit, 1, smoothstep(fade.x, fade.y, positionView.z.negate())));
+  });
+  return lit;
+}
+
+export function setupDirectionalShadow(light: DirectionalLight, range: Vector2) {
+  const fade = uniform(range).setGroup(renderGroup);
+  const { shadow } = light;
+  if (shadow instanceof CascadedShadow) shadow.shadowNode = new CascadeNode(light, shadow, fade);
+  else
+    shadow.filterNode = Fn(({ depthTexture, shadowCoord, depthLayer }: FilterInputs) =>
+      fadeShadow(filter({ depthTexture, shadowCoord, depthLayer, shadow }), fade),
+    );
+}
+
+/** ShadowNode owns pass state, caster materials, camera refresh and target disposal. */
+class CascadeNode extends ShadowNode {
+  declare light: DirectionalLight;
+  declare shadow: CascadedShadow;
+  declare shadowMap: RenderTarget;
+
+  constructor(
+    light: DirectionalLight,
+    shadow: CascadedShadow,
+    private readonly fade: Node<"vec2">,
+    // r188 orders shared uniforms by node ID. Retain them across map lifetimes.
+    private readonly inputs = {
+      intensity: reference("intensity", "float", shadow).setGroup(renderGroup),
+      bias: reference("bias", "float", shadow).setGroup(renderGroup),
+      direction: uniform(shadow.direction).setGroup(renderGroup),
+      slices: shadow.slices.map((slice) => uniform(slice).setGroup(renderGroup)),
+      matrices: shadow.matrices.map((matrix) => uniform(matrix).setGroup(renderGroup)),
+    },
+  ) {
+    super(light, shadow);
+  }
+
+  override dispose() {
+    super.dispose();
+    // A disposed ShadowNode carries a version for the old depth texture. r188
+    // would invalidate every lit pipeline again one frame after re-enabling it.
+    if (this.shadow.shadowNode === this)
+      this.shadow.shadowNode = new CascadeNode(this.light, this.shadow, this.fade, this.inputs);
+  }
+
+  setupShadow() {
+    const { shadow } = this;
+    const size = shadow.mapSize.x;
+    const reversed = shadow.camera.reversedDepth;
+    // Match Three's comparison depth format. r188 omits the PCF sampler for
+    // FloatType on devices without float32-filterable.
+    const depthTexture = new DepthTexture(
+      size,
+      size,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      LinearFilter,
+      LinearFilter,
+      undefined,
+      undefined,
+      shadow.count,
+    );
+    depthTexture.compareFunction = reversed ? GreaterEqualCompare : LessEqualCompare;
+    this.shadowMap = new RenderTarget(size, size, {
+      count: 0,
+      depth: shadow.count,
+      useArrayDepthTexture: true,
+      depthTexture,
+    });
+    shadow.map = this.shadowMap;
+    const { direction, intensity, bias, slices, matrices } = this.inputs;
+    return Fn(() => {
+      const world = (shadowPositionWorld as Node<"vec3">).toVar();
+      const depth = positionView.z.negate().toVar();
+      const cosine = normalWorld.dot(direction).toVar();
+      const offset = normalWorld.mul(cosine.mul(cosine).oneMinus().max(0).sqrt()).toVar();
+      const visibility = float(1).toVar();
+      for (let i = shadow.count - 1; i >= 0; i--) {
+        const slice = slices[i]!;
+        const matrix = matrices[i]!;
+        If(depth.greaterThanEqual(slice.x).and(depth.lessThan(slice.y)), () => {
+          const uvz = matrix.mul(vec4(world.add(offset.mul(slice.w)), 1)).toVar();
+          const shadowCoord = vec3(uvz.xy, reversed ? uvz.z.sub(bias) : uvz.z.add(bias));
+          const lit = filter({ depthTexture, shadowCoord, shadow, depthLayer: i });
+          const blend = depth.sub(slice.z).div(slice.y.sub(slice.z).max(1e-6)).clamp();
+          visibility.assign(mix(lit, visibility, blend));
+        });
+      }
+      return mix(1, fadeShadow(visibility, this.fade), intensity);
+    })().toVar();
+  }
+
+  override needsRefresh(frame: NodeFrame) {
+    // A screenshot can revisit a camera after another view reused this light's
+    // depth array within the same frame.
+    return this.shadow.needsUpdate || super.needsRefresh(frame);
+  }
+
+  renderShadow({ renderer, scene }: NodeFrame) {
+    this.shadow.updateMatrices();
+    for (let i = 0; i < this.shadow.count; i++) {
+      renderer!.setRenderTarget(this.shadowMap, i);
+      renderer!.render(scene!, this.shadow.getCamera(i));
+    }
+  }
+}

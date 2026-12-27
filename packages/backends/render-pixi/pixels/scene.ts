@@ -8,6 +8,7 @@ import {
 import { Camera2D, cameraPlugin } from "@takten/camera";
 import { graphics3D } from "@takten/graphics3d";
 import { light2dPlugin } from "@takten/light2d";
+import type { Heightfield3D } from "@takten/math";
 import { Collider2D } from "@takten/physics2d";
 import {
   downloadError,
@@ -21,7 +22,12 @@ import { Sprite, spritePlugin } from "@takten/sprite";
 import { addTransform, transformPlugin } from "@takten/transform";
 import { Effect, Exit, Scope } from "effect";
 
-import { pixiRender, type PixiRender } from "../src/index";
+import {
+  pixiRender,
+  type PixiRender,
+  type PixiRenderOptions,
+  type PixiSyncContext,
+} from "../src/index";
 import { imageAt, type Pixels } from "./images";
 
 export const LAYERS = defineLayers("ground", "actors", "offscreen", {
@@ -36,7 +42,8 @@ export const BACKEND: GpuBackend = new URLSearchParams(location.search).has("web
 
 export interface SceneOptions {
   readonly particleCompute?: boolean;
-  readonly graphics3D?: boolean;
+  readonly graphics3D?: boolean | "presentation";
+  readonly terrain?: Readonly<Record<string, Heightfield3D>>;
   readonly maxEntities?: number;
   readonly presentationEntities?: number;
   /** Default: `BACKEND`. */
@@ -48,6 +55,9 @@ export interface SceneOptions {
   readonly layers?: Layers;
   readonly dpr?: number;
   readonly antialias?: boolean;
+  readonly aa?: PixiRenderOptions["aa"];
+  readonly contactShadows?: PixiRenderOptions["contactShadows"];
+  readonly ssr?: PixiRenderOptions["ssr"];
   readonly transparent?: boolean;
   readonly textureFilter?: "linear" | "nearest";
   /** Load images the way a published build does: from atlas pages. */
@@ -213,12 +223,21 @@ export async function makeApp(width: number, height: number, options: SceneOptio
     .use(spritePlugin)
     .use(light2dPlugin)
     .use(cameraPlugin);
-  if (options.graphics3D) builder.use(graphics3D());
+  if (options.graphics3D)
+    builder.use(
+      graphics3D({
+        storage: options.graphics3D === true ? "simulation" : "presentation",
+        terrain: options.terrain,
+      }),
+    );
   builder
     .use(
       pixiRender({
         layers,
         antialias,
+        aa: options.aa,
+        contactShadows: options.contactShadows,
+        ssr: options.ssr,
         textureFilter,
         transparent: options.transparent,
         ...gpuOptions,
@@ -293,21 +312,22 @@ export function deviceChecks(
   height: number,
 ) {
   const drawsWith = app.get(Render) as PixiRender;
-  let renderer: () => unknown = () => undefined;
+  let pixi!: PixiSyncContext;
   drawsWith.addSync((context) => {
-    renderer = context.renderer;
+    pixi = context;
     return { update() {}, dispose() {} };
   });
   const read = new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
   if (!read) throw new Error("[pixels] no 2D context to read pixels with");
   return {
+    pixi,
     /** Loses the WebGL context and gives it back, or destroys the WebGPU device; resolves when it draws again. */
     async loseGpu() {
       if (drawsWith.backend === "webgpu") {
-        const before = renderer();
+        const before = pixi.renderer();
         devices.at(-1)?.destroy();
         const end = performance.now() + 10_000;
-        while (renderer() === undefined || renderer() === before) {
+        while (pixi.renderer() === undefined || pixi.renderer() === before) {
           if (performance.now() > end) throw new Error("[pixels] no new renderer after 10 s");
           await new Promise((resolve) => setTimeout(resolve, 10));
         }

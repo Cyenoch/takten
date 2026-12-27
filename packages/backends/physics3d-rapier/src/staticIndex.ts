@@ -2,7 +2,7 @@ import type { EntityId } from "@takten/ecs";
 import { hashString, xxHash32Words, type Pose3D, type Vec3 } from "@takten/math";
 import type { GeometryCatalog3D } from "@takten/physics3d";
 import { planCharacter, type CharacterInput, type CharacterPlan } from "./character";
-import { createBody, createCollider, groups } from "./create";
+import { attachCollider, createBody, createCollider, groups } from "./create";
 import type { Collider, Definition, Tables } from "./definitions";
 import { Native } from "./native";
 import { Queries } from "./queries";
@@ -38,6 +38,9 @@ export class StaticIndex {
   readonly native: Native;
   readonly queries: Queries;
   readonly surfaces = new Map<EntityId, Definition<Collider>>();
+  private removedCapsules = false;
+  private cleanupBroadPhase?: Native["broadPhase"];
+  private cleanupNarrowPhase?: Native["narrowPhase"];
 
   constructor(
     source: Native,
@@ -55,12 +58,16 @@ export class StaticIndex {
           createBody(native, row.a, tables.bodies.rows.get(row.a)!.data, transform);
         }
         this.surfaces.set(row.id, row);
-        createCollider(native, row, catalog);
+        // Use the committed geometry, including Rapier's compound and terrain acceleration data.
+        const shape = source.colliders.coShape(source.colliderHandles.get(row.id)!);
+        attachCollider(native, row, shape);
       }
       native.indexFixed();
       this.queries = new Queries(
         native,
         { rows: this.surfaces },
+        catalog,
+        tables.heightfields,
         "static",
         undefined,
         scratchCapacity,
@@ -91,8 +98,19 @@ export class StaticIndex {
     const { native } = this;
     const id = capsule.a;
     if (!native.bodyHandles.has(id)) {
+      if (this.removedCapsules) {
+        // A step drains Rapier's modified and removed handles, but stepping
+        // the fixed tree again can change the traversal order of tied hits.
+        this.cleanupBroadPhase ??= native.own(new native.raw.RawBroadPhase());
+        this.cleanupNarrowPhase ??= native.own(new native.raw.RawNarrowPhase());
+        native.indexFixed(this.cleanupBroadPhase, this.cleanupNarrowPhase);
+        this.removedCapsules = false;
+      }
       createBody(native, id, tables.bodies.rows.get(id)!.data, pose);
       createCollider(native, capsule, this.catalog);
+      // The controller reads its shape by handle. Keep it out of the fixed
+      // broad phase even when a later binding drains pending removals.
+      native.colliders.coSetEnabled(native.colliderHandles.get(capsule.id)!, false);
     } else {
       native.bodies.rbSetRotation(
         native.bodyHandles.get(id)!,
@@ -102,6 +120,24 @@ export class StaticIndex {
         pose.qw,
         false,
       );
+    }
+  }
+
+  detach(capsule: Definition<Collider>) {
+    const n = this.native;
+    const collider = n.colliderHandles.get(capsule.id);
+    if (collider !== undefined) {
+      n.colliderHandles.delete(capsule.id);
+      n.colliderIds.delete(collider);
+      n.owners.delete(capsule.id);
+    }
+    const body = n.bodyHandles.get(capsule.a);
+    if (body !== undefined) {
+      // Removing the body also releases its one unindexed collider.
+      n.bodies.remove(body, n.islands, n.colliders, n.softBodies, n.joints, n.articulations);
+      n.bodyHandles.delete(capsule.a);
+      n.bodyIds.delete(body);
+      this.removedCapsules = true;
     }
   }
 
@@ -130,9 +166,16 @@ export class StaticControllers {
     private readonly scratchCapacity: number,
   ) {}
 
-  clear() {
-    for (const index of this.indexes.values()) index?.native.free();
-    this.indexes.clear();
+  clear(editedLayers = 0xffff) {
+    for (const [key, index] of this.indexes) {
+      // An edit can change an attached capsule (membership) or an obstacle
+      // (filter). A capsule with no membership has no bit to track its edits.
+      const membership = key >>> 16;
+      const filter = key & 0xffff;
+      if (membership && !((membership | filter) & editedLayers)) continue;
+      index?.native.free();
+      this.indexes.delete(key);
+    }
   }
 
   plan(source: Native, tables: Tables, input: CharacterInput, pose: Pose3D) {

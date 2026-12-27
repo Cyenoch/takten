@@ -216,9 +216,20 @@ export interface BudgetDiagnostic {
  */
 export function evaluateBudgetSizes(
   project: Project,
-  target: MiniGameTarget | "web",
+  target: MiniGameTarget | "web" | "native",
   files: readonly OutputFile[],
 ): { readonly sizes: BudgetSizeRow[]; readonly diagnostics: BudgetDiagnostic[] } {
+  if (target === "native") {
+    // The executable and all of its resources ship together.
+    const used = totalBytes(files);
+    return {
+      sizes: [
+        { package: "main", used },
+        { package: "total", used },
+      ],
+      diagnostics: [],
+    };
+  }
   const scanned = new Set(scanAssets(project).map(({ path }) => path));
   const largestAssetProp = (pkgFiles: readonly OutputFile[]) => {
     const [largest] = pkgFiles

@@ -3,6 +3,8 @@ import {
   readModelDescriptor3D,
   type ModelDescriptor3D,
   imageSize,
+  materialTextureKind,
+  readMaterialTexture,
   parseTexturePath,
   type AssetLoader,
   type AssetsApi,
@@ -51,7 +53,12 @@ const makeSizeLoader = (
             files.fetchBytes(url).pipe(
               Effect.flatMap((bytes) =>
                 Effect.try({
-                  try: () => imageSize(bytes),
+                  try: () => {
+                    const kind = materialTextureKind(url);
+                    if (!kind) return imageSize(bytes);
+                    const { width, height } = readMaterialTexture(bytes, kind);
+                    return { width, height };
+                  },
                   catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
                 }),
               ),

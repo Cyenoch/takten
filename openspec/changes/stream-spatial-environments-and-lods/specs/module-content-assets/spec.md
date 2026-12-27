@@ -2,9 +2,42 @@
 
 ## ADDED Requirements
 
+### Requirement: Model load admission
+
+Model loads SHALL wait for available concurrency without a limit on the number of queued groups. A waiting request SHALL consume neither an active load permit nor a model byte reservation.
+
+#### Scenario: Request a large model catalog
+
+- **WHEN** a scene and a preparation scope request overlapping sets of models that fit the byte budgets and exceed the available load permits
+- **THEN** each distinct model revision loads once, at most `maxLoads` models load at a time and all retained requests complete as permits become available
+
+#### Scenario: Change scenes and supersede queued work
+
+- **WHEN** a scene releases its last interest in a waiting model or a newer revision supersedes a queued replacement
+- **THEN** the abandoned request performs no model I/O, surviving consumers keep their shared requests and the next scene can use the released capacity
+
 ### Requirement: Scoped spatial prefetch and bounded residency
 
 The asset service SHALL combine visible, shadow, preparation and speculative demand by source revision. It SHALL bound concurrent loads, reserved and resident bytes and uploads per frame across consumers. Each request SHALL be cancellable independently. Eviction SHALL be restricted to unreferenced resources. Reports SHALL expose demand, actual usage, reservations, peaks, refusals and release reasons.
+
+#### Scenario: Prepare a large view over multiple transfer slices
+
+- **WHEN** required models, including multiple uses of one source, span many upload slices
+- **THEN** preparation SHALL share uploaded resources and resume pending transfers without resampling every visible actor for each slice
+- **AND** it SHALL check cancellation and device ownership after yielding and refresh the view from live components before compilation
+
+#### Scenario: Prepare after displaying a view
+
+- **WHEN** a temporary scene prepares several slices of models on the same device as a displayed scene
+- **THEN** both scenes reuse completed transfers, including those made before the temporary scene existed
+- **AND** the first live frame can publish all prepared models without paying for their transfers again
+- **AND** a live frame supersedes suspended preparation on the live scene while an independent temporary scene can continue
+
+#### Scenario: Retire a scene after its presentation has been released
+
+- **WHEN** the rollback window closes after the last presentation reader has released a source
+- **THEN** the scene manager identifies outgoing and retained handles without starting transfers
+- **AND** a later visit loads the mandatory base again while unused detail stays deferred
 
 #### Scenario: Cancel one of two readers
 

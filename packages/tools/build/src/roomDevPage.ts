@@ -8,6 +8,7 @@ const scriptJson = (value: unknown) => JSON.stringify(value).replaceAll("<", "\\
 export function pairedPeerFrameHead(options: {
   readonly peer: PeerLabel;
   readonly generation: string;
+  readonly round: number;
   readonly wsPrefix: string;
   readonly apiPrefix: string;
   readonly rpcPrefix: string;
@@ -20,6 +21,7 @@ export function pairedPeerFrameHead(options: {
 (() => {
   const PEER = ${peer};
   const GENERATION = ${generation};
+  let round = ${scriptJson(options.round)};
   const API_PREFIX = ${scriptJson(options.apiPrefix)};
   const RPC_PREFIX = ${scriptJson(options.rpcPrefix)};
   const WS_PREFIX = ${wsPrefix};
@@ -61,8 +63,8 @@ export function pairedPeerFrameHead(options: {
 
   // 2. Single-owner focus gating + automatic release of held keys & pointers on focus loss.
   let hasFocusOwner = PEER === "A";
-  let connected = true;
-  const enabled = () => hasFocusOwner && connected;
+  let input = "lobby";
+  const enabled = () => hasFocusOwner && input !== "suspended";
   globalThis.__taktenInputEnabled = enabled;
   const heldKeys = new Set();
   const activePointers = new Set();
@@ -146,11 +148,62 @@ export function pairedPeerFrameHead(options: {
     );
   }
 
+  let attempt;
+  let lastConnection;
+  let pending;
+  let submitted;
+  let requestNumber = 0;
+  let grantedPool;
+  // A new wait can start while the host is still deciding the previous withdrawal.
+  function submitRequest() {
+    if (!pending || submitted) return;
+    const { phase, key, id, done, connectionId } = pending;
+    if (!connectionId || pending.round !== round) {
+      pending = undefined;
+      if (phase === "cancelled") done("ready");
+      else if (grantedPool) done(key === grantedPool ? "ready" : "mismatch");
+      else done({ reason: "No paired room has been admitted" });
+      return;
+    }
+    submitted = pending;
+    const details = phase === "waiting" ? { pool: key } : { roomIncarnation: key };
+    report({ phase, connectionId, requestId: id, ...details });
+  }
+  function finishRequest(answer) {
+    const request = submitted;
+    submitted = undefined;
+    if (request !== pending) {
+      submitRequest();
+      return;
+    }
+    pending = undefined;
+    request.done(answer);
+  }
   window.addEventListener("message", (event) => {
     if (event.origin !== ORIGIN || event.source !== window.parent) return;
     const msg = event.data;
     if (!msg || typeof msg !== "object" || msg.generation !== GENERATION) return;
-    if (msg.type === "takten:room-dev-focus") {
+    if (msg.type === "takten:room-dev-progress") {
+      if (msg.round < round) return;
+      const decision = msg.decision;
+      const matches = submitted?.phase === "waiting" &&
+        submitted.id === decision?.requestId && submitted.round === decision.round;
+      if (msg.round > round) {
+        grantedPool = matches ? submitted.key : undefined;
+        round = msg.round;
+        lastConnection = attempt = undefined;
+        input = "lobby";
+      } else if (msg.phase === "settled" || msg.phase === "waiting") {
+        if (input === "playing") releaseAllInput();
+        input = "settled";
+      }
+      if (matches) finishRequest(decision.result);
+    } else if (msg.type === "takten:room-dev-reply") {
+      if (!submitted || submitted.id !== msg.requestId) return;
+      if (!msg.reason && submitted.phase === "cancelled" && attempt === submitted.connectionId)
+        lastConnection = attempt = undefined;
+      finishRequest(msg.reason ? { reason: msg.reason } : "ready");
+    } else if (msg.type === "takten:room-dev-focus") {
       const next = Boolean(msg.focused);
       if (!next && hasFocusOwner) {
         hasFocusOwner = false;
@@ -162,11 +215,9 @@ export function pairedPeerFrameHead(options: {
     }
   });
 
-  let active;
-  let lastConnection;
   const report = (details) =>
     window.parent.postMessage(
-      { type: "takten:room-dev-peer-status", generation: GENERATION, peer: PEER, ...details },
+      { type: "takten:room-dev-peer-status", generation: GENERATION, round, peer: PEER, ...details },
       ORIGIN,
     );
   globalThis.__taktenRoomView = {
@@ -180,25 +231,37 @@ export function pairedPeerFrameHead(options: {
       )
         return { "x-takten-dev-generation": GENERATION };
     },
-    admission(raw, status) {
+    admission(raw) {
       const url = new URL(raw, ORIGIN);
-      if (url.origin !== ORIGIN || !url.pathname.startsWith(API_PREFIX + "/")) return;
-      const path = url.pathname.slice(API_PREFIX.length);
-      const stage =
-        path === "/session"
-          ? "login"
-          : path === "/matches"
-            ? "match"
-            : path.startsWith("/rooms/") && path.endsWith("/resume")
-              ? "resume"
-              : undefined;
-      if (!stage || active) return;
-      if (status >= 200 && status < 300) {
-        if (stage === "login") report({ phase: "authenticated" });
-        if (stage === "match") report({ phase: "admitting" });
-      } else if (stage !== "resume" || [403, 409, 410].includes(status)) {
-        report({ phase: "failed", reason: stage + " failed (" + status + ")" });
+      if (url.origin !== ORIGIN || url.pathname !== API_PREFIX + "/session" || attempt) return;
+      const requested = round;
+      return (status) => {
+        if (requested !== round || attempt) return;
+        if (status >= 200 && status < 300) {
+          report({ phase: "authenticated" });
+        } else {
+          report({ phase: "failed", reason: "login failed (" + status + ")" });
+        }
+      };
+    },
+    settled(roomIncarnation) {
+      if (lastConnection) report({ phase: "settled", connectionId: lastConnection, roomIncarnation });
+    },
+    request(phase, key, done) {
+      if (pending) {
+        done({ reason: "A room request is already pending" });
+        return;
       }
+      const id = ++requestNumber;
+      const connectionId = phase === "cancelled" ? attempt : lastConnection;
+      pending = { id, phase, key, round, connectionId, done };
+      submitRequest();
+      return () => {
+        if (pending?.id !== id) return;
+        pending = undefined;
+        if (phase === "waiting" && submitted?.id === id)
+          report({ phase: "withdrawn", connectionId, requestId: id });
+      };
     },
     open(raw) {
       const parsed = new URL(raw, ORIGIN);
@@ -208,27 +271,33 @@ export function pairedPeerFrameHead(options: {
       )
         return;
       const connectionId = crypto.randomUUID();
+      attempt = connectionId;
+      if (!lastConnection) report({ phase: "admitting", connectionId });
       parsed.pathname =
-        ${scriptJson(ROOM_DEV_ROUTE_BASE + "/ws/")} + GENERATION + "/" + PEER + "/" + connectionId + parsed.pathname;
+        ${scriptJson(ROOM_DEV_ROUTE_BASE + "/ws/")} + GENERATION + "/" + round + "/" + PEER + "/" + connectionId + parsed.pathname;
       let protocol;
       return {
         url: parsed.href,
         event(event) {
+          if (attempt !== connectionId) return;
           if (event.type === "open") {
             protocol = event.protocol;
-            active = connectionId;
+            grantedPool = undefined;
             lastConnection = connectionId;
-          } else if (event.type === "close" && !protocol && !active && !lastConnection) {
-            report({ phase: "failed", reason: "Room handshake failed" });
-          } else if (event.type === "close" && active === connectionId) {
-            active = undefined;
-            connected = false;
-            releaseAllInput();
+          } else if (event.type === "close") {
+            protocol = undefined;
+            if (input === "playing") {
+              input = "suspended";
+              releaseAllInput();
+            }
           }
         },
         phase(phase, seat) {
-          if (active !== connectionId) return;
-          if (phase === "playing") connected = true;
+          if (attempt !== connectionId || !protocol) return;
+          if (phase === "playing" && input !== "settled") {
+            if (input === "lobby") releaseAllInput();
+            input = "playing";
+          }
           report({
             connectionId,
             phase,
@@ -245,7 +314,7 @@ export function pairedPeerFrameHead(options: {
   const fail = () =>
     report({
       phase: "failed",
-      connectionId: lastConnection,
+      connectionId: lastConnection ?? attempt,
       reason: "Game startup or admission failed",
     });
   addEventListener("error", fail);
@@ -362,11 +431,19 @@ export function renderPairedRoomPage({
   };
   let focusedPeer = "A";
 
-  const renderStatus = (next) => {
+  const renderStatus = (next, decision) => {
     if (!next || next.generation !== GENERATION) return;
     for (const label of ["A", "B"]) {
       const peer = next.peers?.[label];
       if (!peer) continue;
+      const reconnect = document.getElementById("reconnect-" + label);
+      reconnect.disabled = !frames[label] || peer.phase === "settled" || peer.phase === "waiting";
+      reconnect.onclick = () => submit("/reconnect", { peer: label, round: next.round });
+      frames[label]?.contentWindow?.postMessage(
+        { type: "takten:room-dev-progress", generation: GENERATION, round: next.round, phase: peer.phase,
+          decision: decision && { round: decision.round, result: decision.result, requestId: decision[label] } },
+        ORIGIN,
+      );
       const pill = document.getElementById("phase-" + label);
       const detail = document.getElementById("detail-" + label);
       if (pill) {
@@ -408,7 +485,7 @@ export function renderPairedRoomPage({
     }
   };
   let pending = Promise.resolve();
-  function submit(path, body) {
+  function submit(path, body, reply) {
     const generation = GENERATION;
     pending = pending
       .then(async () => {
@@ -424,18 +501,21 @@ export function renderPairedRoomPage({
         });
         const data = await res.json();
         if (generation !== GENERATION) return;
+        // A committed grant wins the race. Deliver its exact decision over the event stream.
+        if (body.phase === "withdrawn" && data.status?.round > body.round) return;
+        reply?.(res.ok ? undefined : data.reason || "Control request refused");
         if (!res.ok && data.status && data.error !== "invalid_transition")
           renderStatus(data.status);
         if (!res.ok && !data.status) summary.textContent = data.reason || "Control request refused";
       })
       .catch(() => {
+        if (generation !== GENERATION) return;
+        reply?.("Room control unavailable");
         summary.textContent = "Room control unavailable";
       });
   }
   for (const label of labels) {
     focusBtns[label].onclick = () => setFocus(label);
-    document.getElementById("reconnect-" + label).onclick = () =>
-      submit("/reconnect", { peer: label });
   }
   addEventListener("message", (event) => {
     const msg = event.data;
@@ -450,7 +530,12 @@ export function renderPairedRoomPage({
     if (msg.type === "takten:room-dev-focus-request") setFocus(msg.peer);
     if (msg.type === "takten:room-dev-peer-status") {
       const { type, ...body } = msg;
-      submit("/status", body);
+      submit("/status", body, (reason) => {
+        if (body.requestId && (reason || body.phase !== "waiting"))
+          event.source.postMessage({
+            type: "takten:room-dev-reply", generation: GENERATION, requestId: body.requestId, reason,
+          }, ORIGIN);
+      });
     }
   });
   detach();
@@ -522,7 +607,6 @@ export function renderPairedRoomPage({
         };
         panes[label].append(frame);
         focusBtns[label].disabled = false;
-        document.getElementById("reconnect-" + label).disabled = false;
       }
       renderStatus(data.status);
     } catch {
@@ -551,7 +635,7 @@ export function renderPairedRoomPage({
       status.source +
       ":" +
       status.revision.slice(0, 8);
-    renderStatus(status);
+    renderStatus(status, event.room.decision);
     if (phase === "ready") void mount(GENERATION);
     if (phase === "ended") stop();
   };

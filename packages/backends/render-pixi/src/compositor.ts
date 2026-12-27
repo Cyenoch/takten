@@ -47,7 +47,9 @@ import {
   type WebGLRenderer,
 } from "pixi.js";
 
-import { batchDrawables } from "./batcher";
+import { SpatialFilter, spatialPictureAA, type AAMode } from "./aa";
+import type { PixiRenderOptions } from "./backend";
+import { batchDrawables, spatialBatchDrawables } from "./batcher";
 import type { BloomInputMode, BloomLevelDesc } from "./bloom";
 import { isBatchedSpriteShader } from "./customUniforms";
 import type { Drawable } from "./device";
@@ -65,6 +67,8 @@ import { RunQuads } from "./shadedSprites";
 import { bytesPerPixel } from "./stats";
 import { uiBackdropBlurPipe } from "./uiBackdropBlur";
 import { yieldWarmupTask } from "./warmupTask";
+
+declare const ENGINE_SPATIAL_AA: boolean | undefined;
 
 type Rgba = [number, number, number, number];
 
@@ -86,7 +90,12 @@ export interface ViewOutput {
   };
 }
 
+type PaintSpatial = (target: Texture, linearHdr: boolean) => void;
+export type WithSpatialSamples = (samples: number, paint: PaintSpatial) => void;
+
 export interface CompositorOptions {
+  readonly aa?: PixiRenderOptions["aa"];
+  readonly withSamples?: (view: View3D, out: ViewOutput, render: WithSpatialSamples) => void;
   readonly postInputs?: (world: World, entity: EntityId) => Float32Array | undefined;
   readonly drawSpatial?: (
     view: View3D,
@@ -125,6 +134,7 @@ interface GroupFrameData {
 }
 
 interface ViewFrameState {
+  paintSpatial?: PaintSpatial | undefined;
   view: View;
   out: ViewOutput;
   pixelRatio: number;
@@ -219,6 +229,7 @@ export class Compositor {
   private readonly targets: TargetPool;
   private readonly lights: LightRenderer | undefined;
   private readonly post: PostRenderer;
+  declare readonly filter?: SpatialFilter;
   private readonly copy = new FullscreenPass(
     { gl: COPY_FRAGMENT, wgsl: (code) => code.COPY_WGSL },
     {},
@@ -276,6 +287,20 @@ export class Compositor {
       options.globalGroup,
       options.postInputs,
     );
+    if (
+      (typeof ENGINE_SPATIAL_AA === "undefined" || ENGINE_SPATIAL_AA) &&
+      options.aa &&
+      options.aa !== "off"
+    ) {
+      this.filter = new SpatialFilter(
+        options.aa,
+        renderer,
+        this.targets,
+        options,
+        this.post,
+        this.copy,
+      );
+    }
     canvasGroupPipe(renderer)?.setPool(this.targets);
     uiBackdropBlurPipe(renderer)?.setPool(this.targets);
     this.passCtx = {
@@ -336,8 +361,8 @@ export class Compositor {
           postEffects(of, camera),
         ]);
       });
-      const picture = this.picture(1, 1, 1, tier);
-      const targets = chains.some((chain) => chain.length > 0) ? [canvas, picture] : [canvas];
+      const hasPost = chains.some((chain) => chain.length > 0);
+      const targets = hasPost ? [canvas, this.picture(tier, this.options.antialias)] : [canvas];
       const inPost = chains.flat().map((e) => e.kind === "shader" && shaderOf(e.shader));
       const onSprites = [...defs]
         .filter((d) => !inPost.includes(d))
@@ -347,6 +372,9 @@ export class Compositor {
         this.options.drawSpatial !== undefined &&
         qualityRenderProfile(tier, this.options.halfFloat).linearHdr;
       const drawables = [
+        ...(this.renderer.name === "webgpu" && hasPost && this.options.drawSpatial
+          ? spatialBatchDrawables(this.renderer, this.picture(tier, false))
+          : []),
         ...targets.flatMap((target) => [
           ...batchDrawables(this.renderer, target),
           ...onSprites.map((quads) => quads.into(target)),
@@ -363,6 +391,8 @@ export class Compositor {
         }),
       ];
       // One after the other: where compiling holds up the page, a loading screen can move in between.
+      const release =
+        this.renderer.name === "webgpu" ? this.targets.retainForWarmup(drawables) : undefined;
       const yieldTask = Effect.promise(yieldWarmupTask);
       return Effect.forEach(
         drawables,
@@ -376,6 +406,7 @@ export class Compositor {
       ).pipe(
         Effect.ensuring(
           Effect.sync(() => {
+            release?.();
             for (const quads of onSprites) quads.destroy();
           }),
         ),
@@ -386,11 +417,37 @@ export class Compositor {
   /** Once per frame, before any view. */
   update(alpha: number, tier: QualityTier): void {
     this.tier = tier;
+    if (typeof ENGINE_SPATIAL_AA === "undefined" || ENGINE_SPATIAL_AA) this.filter?.backfill();
     this.lights?.update(alpha, tier);
   }
 
   draw(view: View, out: ViewOutput): ViewPlan {
     const plan = this.acquireViewPlan(view, out);
+    if (
+      (typeof ENGINE_SPATIAL_AA === "undefined" || ENGINE_SPATIAL_AA) &&
+      this.filter &&
+      view.kind === "3d"
+    ) {
+      const filter = this.filter;
+      const requested = filter.mode(view, out.destination);
+      if (requested === "auto" && this.options.antialias) {
+        // Destination readers (including overlays) can disable MSAA for this view alone.
+        this.options.withSamples!(view, out, (samples, paint) => {
+          plan.frameState.paintSpatial = paint;
+          try {
+            this.drawGraph(plan, view, out, filter.select(requested, this.tier, samples));
+          } finally {
+            plan.frameState.paintSpatial = undefined;
+          }
+        });
+        return plan;
+      }
+      return this.drawGraph(plan, view, out, filter.select(requested, this.tier, 1));
+    }
+    return this.drawGraph(plan, view, out);
+  }
+
+  private drawGraph(plan: ViewPlan, view: View, out: ViewOutput, aa?: AAMode): ViewPlan {
     const state = plan.frameState;
     const { app, layers } = this.options;
     const { defs } = layers;
@@ -481,6 +538,7 @@ export class Compositor {
       hasPost,
       state.readyStages.length,
     );
+    if ((typeof ENGINE_SPATIAL_AA === "undefined" || ENGINE_SPATIAL_AA) && aa) tokens.push(aa);
     if (state.grid) {
       tokens.push(
         true,
@@ -558,7 +616,7 @@ export class Compositor {
       plan.tokens.length = tokens.length;
       for (let i = 0; i < tokens.length; i++) plan.tokens[i] = tokens[i]!;
       this._compileCount++;
-      plan.compiled = this.compileViewGraph(plan, profile, outFormat, hasPost);
+      plan.compiled = this.compileViewGraph(plan, profile, outFormat, hasPost, aa);
     }
 
     this._lastGraph = plan.compiled;
@@ -880,6 +938,7 @@ export class Compositor {
     canvasGroupPipe(this.renderer)?.setPool(undefined);
     this.lights?.dispose();
     this.post.dispose();
+    if (typeof ENGINE_SPATIAL_AA === "undefined" || ENGINE_SPATIAL_AA) this.filter?.dispose();
     this.copy.destroy();
     this.pixels.destroy();
     this.targets.dispose();
@@ -945,6 +1004,7 @@ export class Compositor {
     profile: QualityRenderProfile,
     outFormat: TEXTURE_FORMATS,
     hasPost: boolean,
+    aa?: AAMode,
   ): CompiledRenderGraph {
     const state = plan.frameState;
     const { world } = this.options.app;
@@ -953,6 +1013,16 @@ export class Compositor {
     const picFormat = hasPost ? profile.hdrFormat : (outFormat as "rgba8unorm" | "rgba16float");
 
     return buildRenderGraph((builder, outputTarget) => {
+      const display =
+        (typeof ENGINE_SPATIAL_AA === "undefined" || ENGINE_SPATIAL_AA) && aa
+          ? builder.createTexture("display", {
+              ...fullSpec,
+              // Preserve sub-byte gradients until the last dither on capable hardware.
+              format:
+                hasPost && profile.dither && this.options.halfFloat ? "rgba16float" : "rgba8unorm",
+              scaleMode: "linear",
+            })
+          : outputTarget;
       const colorTarget = hasPost
         ? builder.createTexture("picture", {
             width: fullSpec.width,
@@ -960,9 +1030,12 @@ export class Compositor {
             resolution: fullSpec.resolution,
             format: profile.hdrFormat,
             scaleMode: "linear",
-            antialias: this.options.antialias,
+            antialias:
+              state.view.kind === "3d"
+                ? spatialPictureAA(this.options, state.view, state.tier)
+                : this.options.antialias,
           })
-        : outputTarget;
+        : display;
       plan.colorTarget = colorTarget;
 
       const featureCtx: FeatureRecordContext = {
@@ -1188,7 +1261,13 @@ export class Compositor {
           execute: (ctx) => {
             const { view, out } = plan.frameState;
             if (view.kind !== "3d") throw new Error("[render-pixi] mismatched spatial view plan");
-            drawSpatial(view, out, ctx.texture<Texture>(colorTarget), linearHdr3d);
+            const target = ctx.texture<Texture>(colorTarget);
+            if (
+              (typeof ENGINE_SPATIAL_AA === "undefined" || ENGINE_SPATIAL_AA) &&
+              state.paintSpatial
+            )
+              state.paintSpatial(target, linearHdr3d);
+            else drawSpatial(view, out, target, linearHdr3d);
           },
         });
         emitFeatures("afterOpaque");
@@ -1236,15 +1315,17 @@ export class Compositor {
           builder.declarePass({
             name: "postFallbackCopy",
             reads: [colorTarget],
-            writes: [outputTarget],
+            writes: [display],
             execute: (ctx) => {
               const s = plan.frameState;
               this.post.run(
                 this.renderer,
                 s.stages,
                 ctx.texture<Texture>(colorTarget),
-                ctx.texture<Texture>(outputTarget),
+                ctx.texture<Texture>(display),
                 this.fillPostView(s),
+                false,
+                !aa || !this.options.halfFloat,
               );
             },
           });
@@ -1256,7 +1337,7 @@ export class Compositor {
             const stage = state.readyStages[k]!;
             const isFinal = k === readyCount - 1;
             const toHandle = isFinal
-              ? outputTarget
+              ? display
               : builder.createTexture(`post${k}`, {
                   width: fullSpec.width,
                   height: fullSpec.height,
@@ -1267,7 +1348,7 @@ export class Compositor {
             const cs = stageColorSpace(profile.linearHdr, k, readyCount, linearHdr3d);
             const stageFrom = fromHandle;
             const stageIndex = k;
-            const stageDither = isFinal && profile.dither;
+            const stageDither = isFinal && profile.dither && (!aa || !this.options.halfFloat);
 
             if (stage.reader?.kind === "bloom") {
               const count = this.post.bloom.planLevels(
@@ -1386,6 +1467,16 @@ export class Compositor {
         }
       }
 
+      if ((typeof ENGINE_SPATIAL_AA === "undefined" || ENGINE_SPATIAL_AA) && aa)
+        this.filter!.record(
+          builder,
+          aa,
+          fullSpec,
+          display,
+          outputTarget,
+          profile.dither && (!hasPost || this.options.halfFloat),
+          state.tier,
+        );
       emitFeatures("afterPost");
     });
   }
@@ -1488,11 +1579,12 @@ export class Compositor {
   }
 
   /** What a view with post effects is drawn into first. */
-  private picture(width: number, height: number, pixelRatio: number, tier: QualityTier): Texture {
-    const { halfFloat, antialias } = this.options;
+  private picture(tier: QualityTier, antialias: boolean): Texture {
     return this.targets.get("picture", {
-      ...this.wholePixels(width, height, pixelRatio),
-      format: qualityRenderProfile(tier, halfFloat).hdrFormat,
+      width: 1,
+      height: 1,
+      resolution: 1,
+      format: qualityRenderProfile(tier, this.options.halfFloat).hdrFormat,
       antialias,
     });
   }

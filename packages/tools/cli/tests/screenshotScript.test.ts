@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
 
-import { cliIn, finish, PIPES, typeErrors } from "./testbed";
+import { cliIn, configure, finish, PIPES, typeErrors } from "./testbed";
 
 setDefaultTimeout(60_000);
 
@@ -105,6 +105,7 @@ test("PlayedGame drives input, waits conditionally, and captures PNG via @takten
 
 test("takten screenshot <script.ts> drives UI, waits conditionally with waitForText/waitForFocus/waitForScene/waitUntil, and captures contained shots", async () => {
   const project = await newProject("screenshot-ts-driver");
+  await configure(project, { targets: { web: { fit: "contain" } } });
   const mainPath = join(project, "src/main.ts");
   const origMain = await Bun.file(mainPath).text();
 
@@ -121,6 +122,7 @@ test("takten screenshot <script.ts> drives UI, waits conditionally with waitForT
 
 export const overlayReady = signal(false);
 export const started = signal(false);
+const release = signal("");
 
 export function TitleOverlay() {
   return (
@@ -130,23 +132,23 @@ export function TitleOverlay() {
         height="100%"
         background="#1040c0"
         exit={false}
-        justifyContent="center"
-        alignItems="center"
       >
         <Show when={() => overlayReady()}>
           <Box
-            width={240}
+            width={96}
             height={80}
             background="#1040c0"
             focusId="start-btn"
             autoFocus={true}
             role="button"
             label="Play"
+            onPointerUp={({ x, y }) => release.set(x + "," + y)}
             onPress={() => {
               started.set(true);
             }}
           >
             <Text>Play</Text>
+            <Text>{release}</Text>
           </Box>
         </Show>
       </Box>
@@ -220,7 +222,21 @@ export default defineScreenshotScenario(async (game) => {
   await game.waitForFocus("start-btn", { maxSteps: 10, label: "Start button auto-focus" });
   await game.shot("title.png");
 
-  await game.uiClick({ focusId: "start-btn" });
+  // Play occupies the top-left 96x80 of the canvas. (40, 40) is in a bar in either window.
+  await game.frames({ pointer: [{ type: "click", x: 40, y: 40 }] }, 2);
+  await game.waitForText("Play", { maxSteps: 0 });
+  if (game.size.width === 640) {
+    // A drag into the top bar must still deliver the release to Play, without activating it.
+    await game.frames({ pointer: [{ type: "down", x: 40, y: 100 }] }, 1);
+    await game.frames({ pointer: [
+      { type: "move", x: 40, y: 30, buttons: 1 },
+      { type: "up", x: 40, y: 30 },
+    ] }, 1);
+    await game.waitForText("40,-30", { maxSteps: 0 });
+    await game.uiClick({ focusId: "start-btn" });
+  } else {
+    await game.frames({ tap: { x: 115, y: 40 } }, 2);
+  }
   await game.waitForScene("arena", { maxSteps: 20, label: "arena scene transition" });
   await game.shot("entered-arena.png");
 
@@ -247,7 +263,7 @@ export default defineScreenshotScenario(async (game) => {
     "--out-dir",
     shotDir,
     "--size",
-    "640x360",
+    "640x480",
   );
 
   const titleShot = join(shotDir, "title.png");
@@ -278,7 +294,7 @@ export default defineScreenshotScenario(async (game) => {
     "--out",
     finalOut,
     "--size",
-    "640x360",
+    "844x390",
   );
   expect(flagOutText).toContain(titleShot);
   expect(flagOutText).toContain(finalOut);

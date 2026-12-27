@@ -1,5 +1,13 @@
+import type { ModelDescriptor3D } from "@takten/assets";
 import { Camera2D, Camera3D, CameraRig3D, LocalCamera } from "@takten/camera";
-import { Billboard3D, Primitive3D, Surface3D } from "@takten/graphics3d";
+import {
+  Billboard3D,
+  Model3D,
+  Primitive3D,
+  Surface3D,
+  SurfaceField,
+  SurfaceOverride3D,
+} from "@takten/graphics3d";
 import {
   project3D,
   screenRay3D,
@@ -172,6 +180,135 @@ async function coverage() {
       "an epoch change retires the prior display and pending hits",
       branched.every((r) => r === "stale"),
       branched,
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
+async function frozenModelMask() {
+  // A full-screen triangle covers 2 x 16 texels per pixel. An isotropic mip
+  // averages the eight-texel alpha stripes below the mask threshold.
+  const vertices = new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0, 0, 0, 1, 0, 0, 8]);
+  // Match the web platform's image decode. Distinct green and blue channels expose a
+  // WebKit upload that would turn yellow into white without affecting mask coverage.
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 256;
+  const context = canvas.getContext("2d")!;
+  context.fillStyle = "#ff0";
+  for (let x = 0; x < 256; x += 16) context.fillRect(x, 0, 8, 256);
+  const source = new Image();
+  source.src = canvas.toDataURL();
+  await source.decode();
+  const path = "mask.glb";
+  const model: ModelDescriptor3D = {
+    version: 1,
+    scenes: ["Main"],
+    defaultScene: "Main",
+    nodeNames: ["Actor"],
+    materials: ["Mask"],
+    clips: [],
+    bounds: null,
+    imageBytes: 256 * 256 * 4,
+    resources: ["0.bin", "1.png"].map((uri) => ({ uri, path: path + ".parts/abcdef/" + uri })),
+    gltf: {
+      asset: { version: "2.0" },
+      extensionsUsed: ["KHR_materials_unlit"],
+      scenes: [{ name: "Main", nodes: [0] }],
+      nodes: [{ name: "Actor", mesh: 0 }],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, material: 0 }] }],
+      materials: [
+        {
+          name: "Mask",
+          alphaMode: "MASK",
+          alphaCutoff: 0.75,
+          extensions: { KHR_materials_unlit: {} },
+          pbrMetallicRoughness: { baseColorTexture: { index: 0 } },
+        },
+      ],
+      textures: [{ source: 0 }],
+      images: [{ uri: "1.png" }],
+      accessors: [
+        {
+          componentType: 5126,
+          type: "VEC3",
+          count: 3,
+          bufferView: 0,
+          min: [-1, -1, 0],
+          max: [3, 3, 0],
+        },
+        { componentType: 5126, type: "VEC2", count: 3, bufferView: 0, byteOffset: 36 },
+      ],
+      bufferViews: [{ buffer: 0, byteLength: vertices.byteLength }],
+      buffers: [{ uri: "0.bin", byteLength: vertices.byteLength }],
+    },
+  };
+  const s = await makeApp(64, 64, {
+    graphics3D: true,
+    platform: {
+      loadImage: () => Effect.succeed({ width: 256, height: 256, source }),
+      fetchText: () => Effect.succeed(JSON.stringify(model)),
+      fetchBytes: () => Effect.succeed(new Uint8Array(vertices.buffer)),
+    },
+  });
+  const { world, assets, render } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    const camera = () => {
+      const id = world.spawn();
+      addTransform3D(world, id, { z: 3 });
+      world.add(id, Camera3D, { projection: "orthographic", height: 2, clearColor: 0 });
+      return id;
+    };
+    camera();
+    const texture = targetTexture(assets, "frozen-model");
+    world.add(camera(), RenderTarget2D, { texture, width: 64, height: 64, everyFrames: 0 });
+    const actor = world.spawn();
+    addTransform3D(world, actor);
+    world.add(actor, Model3D, { source: assets.asset("model3d", path) });
+    await Effect.runPromise(assets.whenLoaded());
+    const { spatial } = render;
+    if (spatial.kind !== "rendered") throw new Error("missing rendered service");
+    const samples = [];
+    for (const override of [true, false]) {
+      if (override)
+        world.add(actor, SurfaceOverride3D, { fields: SurfaceField.Tint, tint: 0xff0000 });
+      else world.remove(actor, SurfaceOverride3D);
+      for (const tier of ["high", "low", "high"] as const) {
+        render.setQuality(tier);
+        s.frame();
+        const held = render.displayedTarget(texture);
+        const live = render.displayedViews[0];
+        if (held?.kind !== "3d" || live?.kind !== "3d") throw new Error("missing mask views");
+        const pixels = (await s.pixels()).all();
+        const offset = (32 * 64 + 17) * 4;
+        samples.push({
+          tier,
+          override,
+          visible: pixels[offset]! > 127 ? actor : "miss",
+          green: pixels[offset + 1]!,
+          blue: pixels[offset + 2]!,
+          live: result(await spatial.pick(live, 17, 32)),
+          frozen: result(await spatial.pick(held, 17, 32)),
+        });
+      }
+    }
+    check(
+      "glTF keeps the distinct green and blue channels of a decoded image",
+      samples.every(({ blue }) => blue === 0),
+      samples,
+    );
+    const initial = samples[0]!.visible;
+    check(
+      "a frozen glTF mask keeps its displayed coverage through live quality changes",
+      samples.every(
+        ({ live, visible, frozen, tier, override, green }) =>
+          live === visible &&
+          frozen === initial &&
+          (tier === "low" ? visible === "miss" : visible === initial) &&
+          green > 127 === (!override && visible === actor),
+      ),
+      samples,
     );
   } finally {
     s.dispose();
@@ -492,6 +629,7 @@ export const SPATIAL_PICK_SUITES = {
   "spatial-pick-runs": blendedRuns,
   "spatial-pick-closing": closing,
   "spatial-pick-coverage": coverage,
+  "spatial-pick-held-model": frozenModelMask,
   "spatial-pick-held": portrait,
   "spatial-pick-mask": frozenMask,
 };

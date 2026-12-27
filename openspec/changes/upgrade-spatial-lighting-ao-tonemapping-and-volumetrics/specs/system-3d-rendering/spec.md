@@ -13,7 +13,18 @@
 
 ### Requirement: Specular ambient occlusion and half-resolution GTAO
 
-Lit 3D materials with an `aoMap` or active screen-space AO SHALL apply roughness- and view-angle-dependent Specular AO to indirect specular reflections so occluded crevices do not exhibit bright floating reflections. `Environment3D` SHALL support opt-in half-resolution Ground-Truth Ambient Occlusion (GTAO) with depth-aware cross-bilateral upsampling budgeted by quality tier, affecting indirect lighting without darkening direct sunlight.
+Lit materials SHALL apply roughness- and view-dependent specular occlusion to indirect reflections. At medium and high quality, `Environment3D` SHALL support half-resolution Ground-Truth Ambient Occlusion (GTAO) with depth-aware cross-bilateral upsampling. The renderer SHALL combine ambient visibility from the material and view once before evaluating indirect lighting. Direct illumination SHALL retain its full intensity.
+
+#### Scenario: Set the radius and strength of ambient shadows
+
+- **WHEN** a view opts into GTAO by setting `aoStrength` above its default of zero
+- **THEN** the strength scales occlusion over [0, 1] and the world-space radius `aoRadius` defaults to 0.75 metres
+
+#### Scenario: A view uses ambient occlusion without a sun
+
+- **WHEN** a medium or high quality view enables GTAO with ambient lighting and no active shadow-casting directional light
+- **THEN** the renderer applies ambient visibility at opaque contacts with a shared depth prepass and two half-resolution R8 targets rounded up on odd dimensions
+- **AND** switching the feature off releases its attachments and preserves any remaining reader of the shared prepass
 
 #### Scenario: Crevice grounding and indirect specular suppression
 

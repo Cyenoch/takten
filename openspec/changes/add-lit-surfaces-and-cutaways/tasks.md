@@ -13,6 +13,7 @@ P0 #06 · B3–B4 · REQ-001, REQ-002, REQ-003, PERF-004, PERF-005. Shared owner
 - [x] 2.1 Implement receiver filtering, depth reconstruction and declared decal alternatives. Exercise ten overlapping projectors with a 130 metre far plane, layer selection, required normals, fallback and expiry. (“Footprints across an outpost”, “Missing receiver support”)
 - [x] 2.2 Apply per-view focus coverage to depth, main color, shadows and displayed picking. Check four headings, seat and destination isolation, unmarked walls, keep and match depth materials and light layer isolation. (“Look through different parts of one roof”, “Shadow budget and layer isolation”)
 - [x] 2.3 Wire focus loss, fade timing and capability checks. Check paused coverage inputs, explicit stencil fallback, recovery and preparation without a background reader. (“Remove the focus”, “Require stencil”)
+- [x] 2.4 Submit disjoint focus masks together and verify independent pixels, picks, fades, focus loss, recycling, recovery and conflict reporting. (“Independent openings in one view”, “Ambiguous group assignment”)
 
 ## 3. Blend and batch
 

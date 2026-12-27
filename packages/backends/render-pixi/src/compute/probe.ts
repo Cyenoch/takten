@@ -1,7 +1,8 @@
 import { compileParticleProgram, ParticleBudget } from "@takten/particles";
-import { OrthographicCamera, Scene, WebGPUCoordinateSystem } from "three";
+import { OrthographicCamera, Scene } from "three";
 import type { Texture } from "pixi.js";
 import type { SpatialDevice } from "../three/device";
+import { prepareSpatialCamera } from "../three/depth";
 
 /** Exercise a partial group, retirement, depth ties and the actual Three -> Pixi handoff. */
 export async function probeParticles(spatial: SpatialDevice, check: (texture: Texture) => void) {
@@ -35,8 +36,7 @@ export async function probeParticles(spatial: SpatialDevice, check: (texture: Te
       play.finish();
     }
     const camera = new OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
-    camera.coordinateSystem = WebGPUCoordinateSystem;
-    camera.updateProjectionMatrix();
+    prepareSpatialCamera(camera, spatial.renderer);
     camera.position.z = 1;
     camera.updateMatrixWorld();
     check(

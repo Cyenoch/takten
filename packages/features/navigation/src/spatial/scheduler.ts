@@ -14,7 +14,7 @@ import {
 import { Transform3D } from "@takten/transform";
 import { CharacterMotor3D, claimMotor3D } from "@takten/physics3d";
 import type { Vec3 } from "navcat";
-import { createWindows } from "./continuation";
+import { createWindows, legIndex } from "./continuation";
 import {
   clearSuffix,
   NavAgent3D,
@@ -25,6 +25,8 @@ import {
   routeOutcome,
 } from "./agent";
 import {
+  mapPage,
+  MAX_CROSSINGS,
   project,
   routeFilter,
   type Endpoint3D,
@@ -37,9 +39,10 @@ import {
   route3D,
   begin,
   packSearch,
+  trackSearch,
   unpackSearch,
   type RouteRequest3D,
-  type RouteSearch3D,
+  type AgentSearch3D,
 } from "./search";
 import { createSteering3D } from "./steer";
 
@@ -52,10 +55,10 @@ export const RouteWork = defineBinaryResource("RouteWork3D", {
   retried: u32(),
   waiting: u32(),
   exhausted: u32(),
-  closed: fixedArray(bool(), 256),
+  closed: fixedArray(bool(), MAX_CROSSINGS),
   revision: f64(),
-  changedAt: fixedArray(f64(), 256),
-  consulted: fixedArray(bool(), 256),
+  changedAt: fixedArray(f64(), MAX_CROSSINGS),
+  consulted: fixedArray(bool(), MAX_CROSSINGS),
 });
 
 export interface RouteLimits3D {
@@ -93,7 +96,7 @@ export function createRoutes(
       if (work.closed.get(i)) closed.add(link.name);
     });
   };
-  let active: RouteSearch3D | undefined;
+  let active: AgentSearch3D | undefined;
   let restored = world.restoreCount;
   const drop = () => {
     active = undefined;
@@ -152,7 +155,7 @@ export function createRoutes(
     let index = after < 0 ? 0 : after;
     let seen = 0;
     while (work.expanded < limits.expansions) {
-      let search: RouteSearch3D;
+      let search: AgentSearch3D;
       if (work.current !== NULL_ENTITY) {
         agents.seek(indices.get(work.current)!);
         search =
@@ -162,7 +165,7 @@ export function createRoutes(
           surface,
           foot([pose.x, pose.y - a.footOffset, pose.z]),
           filter,
-          search.query.startNodeRef,
+          (ref) => Number(ref === search.query.startNodeRef),
         );
         if (located.status !== "located" || located.polygon !== search.query.startNodeRef) {
           drop();
@@ -181,23 +184,19 @@ export function createRoutes(
         const to: Endpoint3D = foot([a.goalX, a.goalY, a.goalZ]);
         if (a.goalFloor >= 0) to.floor = a.goalFloor;
         if (a.refill) {
-          const location = project(surface, from, filter);
+          const location = project(surface, from, filter, (ref) => legIndex(a, ref));
           if (location.status === "located") windows.refill(a, location, to);
           else replan(world, a);
           if (a.status === "capacity") work.exhausted++;
           continue;
         }
         work.consulted.fill(false);
-        const request = begin(surface, agentFilter, {
-          from,
-          to,
-          partial: a.partial,
-        });
+        const request = begin(surface, agentFilter, { from, to, partial: a.partial }, "foot");
         if ("status" in request) {
           publishRoute(a, request);
           continue;
         }
-        search = request;
+        search = trackSearch(request);
         work.current = id;
         work.generation = a.generation;
       }
@@ -210,8 +209,7 @@ export function createRoutes(
       work.expanded += used;
       if (!result) {
         active = search;
-        const values = new Float64Array(packSearch(search));
-        world.resizeRawResource(image, values.byteLength).set(new Uint8Array(values.buffer));
+        packSearch(search, (bytes) => world.resizeRawResource(image, bytes));
         break;
       }
       if ("polygons" in result) windows.publish(a, search.query.startPosition, result);
@@ -239,6 +237,9 @@ export function createRoutes(
       const index = surface.links.findIndex((link) => link.name === name);
       if (index < 0) throw new Error("[navigation3d] unknown link " + name);
       return !work.closed.get(index);
+    },
+    mapPage(floor: number | undefined, offset: number, limit: number) {
+      return mapPage(surface, floor, offset, limit, api);
     },
     get profile() {
       return { ...surface.profile };

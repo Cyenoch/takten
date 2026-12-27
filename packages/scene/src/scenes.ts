@@ -633,7 +633,7 @@ export const scenesPlugin: Plugin = {
       library.drainScopeCloses();
     });
     if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE)
-      b.presentationFrame("scenes.bindings", createBindings, FRAME_ORDER.views - 4);
+      b.presentationFrame("scenes.bindings", createBindings, FRAME_ORDER.bindings);
     b.presentationFrame("scenes.assets", (app) => {
       const load = createSceneLoading(app);
       const library = app.world.getResource(Library);

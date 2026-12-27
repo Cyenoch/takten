@@ -9,6 +9,7 @@ import "@takten/platform/wasmTextDecoder";
 import * as raw from "@dimforge/rapier3d-deterministic/rapier_wasm3d_bg.js";
 import path from "@dimforge/rapier3d-deterministic/rapier_wasm3d_bg.wasm";
 import { Device } from "./device";
+import { imageVersion } from "./image";
 import { MAX_QUERY_SCRATCH_CAPACITY } from "./queries";
 import { requests } from "./requests";
 
@@ -16,7 +17,7 @@ import { rapier3dIdentity } from "./identity";
 import { bindRapier } from "./bind";
 
 /** Imported path, including the bundler's final name, for hosts that precompile the solver. */
-export { path as rapier3dWasm };
+export const rapier3dWasm: string = path;
 
 const { version, sha256 } = rapier3dIdentity;
 // Generated classes share the module's binding. Rebinding would invalidate every live World.
@@ -68,7 +69,7 @@ export function rapierPhysics3d({
         "physics3d",
         "image",
         defineRawResource(
-          `Physics3D:v3:rapier-${version}:${sha256}:${catalog.fingerprint}`,
+          `Physics3D:v${imageVersion}:rapier-${version}:${sha256}:${catalog.fingerprint}`,
           imageBytes,
           { resizable: true },
         ),

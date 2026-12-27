@@ -1,5 +1,6 @@
 import { configureLogging } from "@takten/log";
-import { Platform, type PlatformApi } from "@takten/platform";
+import { rectContains, type Rect } from "@takten/math";
+import { Platform, type PlatformApi, type PointerInputEvent } from "@takten/platform";
 import { Headless, headlessPlatform } from "@takten/platform/headless";
 import {
   Render,
@@ -67,9 +68,9 @@ export interface PlayInput {
   readonly keys?: Readonly<Record<string, boolean>> | undefined;
   /** Explicit keyboard events, optionally carrying `KeyboardEvent.key`. */
   readonly keyEvents?: readonly KeyPlayEvent[] | undefined;
-  /** Pointer move, down, up, or click events in CSS px from the top left corner. */
+  /** Pointer events in picture pixels, including the space occupied by letterboxing. */
   readonly pointer?: readonly PointerPlayEvent[] | undefined;
-  /** Touches the screen there for one frame. CSS px from the top left corner. */
+  /** Touches the picture at (x, y) for one frame. A tap on a black bar is ignored. */
   readonly tap?: { readonly x: number; readonly y: number } | undefined;
   /** Validated per-seat action blocks injected into the first frame's recorded capture boundary. */
   readonly inputBlocks?: readonly InjectedInputBlock[] | undefined;
@@ -93,15 +94,10 @@ export interface PlayState {
   readonly dropped?: number;
 }
 
-interface UiRectLike {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-}
+type PictureSize = Pick<Rect, "width" | "height">;
 
 interface InspectedUiNodeLike {
-  readonly rect: UiRectLike;
+  readonly rect: Rect;
   readonly label?: string | undefined;
   readonly disabled?: true | undefined;
   readonly children: readonly InspectedUiNodeLike[];
@@ -111,7 +107,7 @@ interface UiApiShape {
   readonly inspect?: () => InspectedUiNodeLike;
   readonly focusById?: (id: string) => void;
   readonly focus?: { readonly byId?: (id: string) => unknown };
-  readonly rectOf?: (node: unknown) => UiRectLike;
+  readonly rectOf?: (node: unknown) => Rect;
   readonly viewport?: { readonly peek: () => { readonly scale: number } };
 }
 
@@ -141,7 +137,7 @@ export interface PlayCalls {
     offset: number,
     limit: number,
   ): ReturnType<typeof inspectPhysics3d> & InspectionBoundary;
-  frames(input: PlayInput, frames: number): Promise<PlayState>;
+  frames(input: PlayInput, frames: number, picture?: PictureSize): Promise<PlayState>;
   goTo(step: number): PlayState;
   entities(query: EntityQuery): {
     total: number;
@@ -172,7 +168,9 @@ export interface PlayCalls {
   /** Clicks a UI node by `focusId` or `label` and runs frames. */
   uiClick(target: UiClickTarget, frames: number): Promise<PlayState>;
   /** Draws the state as it is now. */
-  show(): Promise<DisplayedFrame & { readonly png?: string }>;
+  show(
+    picture: PictureSize,
+  ): Promise<DisplayedFrame & { readonly canvas?: { png: string; rect: Rect } }>;
   measure(advance: boolean): Promise<
     PlayState & {
       readonly cameras: DisplayedFrame["cameras"];
@@ -280,15 +278,19 @@ export const play = Effect.fn("Dev.play")(function* (
     hash: opened.stateHash.toString(16).padStart(8, "0"),
     ...takeLog(),
   });
-  const touch = (type: "pointerdown" | "pointerup", { x, y }: { x: number; y: number }) =>
-    input.emit({
-      type,
-      id: 1,
-      pointerType: "touch",
-      x,
-      y,
-      buttons: type === "pointerdown" ? 1 : 0,
-    });
+  // Use the same pixel boundaries for input and the renderer PNG, even in an enlarged Chrome WebView.
+  const pictureCanvas = (picture: PictureSize): Rect => {
+    const rect = web.getCanvas().getBoundingClientRect();
+    const scaleX = picture.width / window.innerWidth;
+    const scaleY = picture.height / window.innerHeight;
+    return {
+      x: Math.round(rect.left * scaleX),
+      y: Math.round(rect.top * scaleY),
+      width: Math.max(1, Math.round(rect.width * scaleX)),
+      height: Math.max(1, Math.round(rect.height * scaleY)),
+    };
+  };
+  const capturedPointers = new Set<number>();
   const settleUiLayout = () => {
     app.setStepper(() => ({ steps: 0, alpha: 1 }));
     try {
@@ -327,6 +329,7 @@ export const play = Effect.fn("Dev.play")(function* (
     async frames(
       { actions = {}, keys = {}, keyEvents = [], pointer = [], tap, inputBlocks },
       frames,
+      picture,
     ) {
       if (!Number.isInteger(frames) || frames < 0 || frames > 3600)
         throw new RangeError("[run] frames must be an integer from 0 to 3600");
@@ -344,75 +347,46 @@ export const play = Effect.fn("Dev.play")(function* (
               : { type: event.type, code: event.code },
           );
         }
-        const releaseClicks: PointerPlayEvent[] = [];
-        if ((pointer.length > 0 || tap !== undefined) && app.tryGet(UiApiService)) {
-          settleUiLayout();
-        }
-        for (const event of pointer) {
+        const releaseClicks: PointerInputEvent[] = [];
+        const events: readonly PointerPlayEvent[] = tap
+          ? [...pointer, { type: "click", pointerType: "touch", x: tap.x, y: tap.y }]
+          : pointer;
+        if (events.length && app.tryGet(UiApiService)) settleUiLayout();
+        // uiClick already supplies canvas coordinates. External input uses the captured picture.
+        const area = picture && events.length ? pictureCanvas(picture) : undefined;
+        const viewport = web.getViewport();
+        for (const event of events) {
           const id = event.id ?? 1;
           const pointerType = event.pointerType ?? "mouse";
+          const inside = !area || rectContains(area, event.x, event.y);
+          const point = {
+            id,
+            pointerType,
+            x: area ? ((event.x - area.x) * viewport.width) / area.width : event.x,
+            y: area ? ((event.y - area.y) * viewport.height) / area.height : event.y,
+          };
+          // A drag started on the canvas keeps its moves and release outside the canvas.
           if (event.type === "move") {
-            input.emit({
-              type: "pointermove",
-              id,
-              pointerType,
-              x: event.x,
-              y: event.y,
-              buttons: event.buttons ?? 0,
-            });
-          } else if (event.type === "down") {
-            input.emit({
-              type: "pointerdown",
-              id,
-              pointerType,
-              x: event.x,
-              y: event.y,
-              buttons: event.buttons ?? 1,
-            });
+            const hover = inside && !event.buttons && pointerType !== "touch";
+            if (!hover && !capturedPointers.has(id)) continue;
+            input.emit({ type: "pointermove", ...point, buttons: event.buttons ?? 0 });
           } else if (event.type === "up") {
-            input.emit({
-              type: "pointerup",
-              id,
-              pointerType,
-              x: event.x,
-              y: event.y,
-              buttons: event.buttons ?? 0,
-            });
-          } else {
-            if (pointerType === "mouse") {
-              input.emit({
-                type: "pointermove",
-                id,
-                pointerType,
-                x: event.x,
-                y: event.y,
-                buttons: 0,
-              });
+            if (!capturedPointers.has(id)) continue;
+            if (!event.buttons) capturedPointers.delete(id);
+            input.emit({ type: "pointerup", ...point, buttons: event.buttons ?? 0 });
+          } else if (inside) {
+            if (event.type === "click") {
+              if (pointerType === "mouse")
+                input.emit({ type: "pointermove", ...point, buttons: 0 });
+              releaseClicks.push({ type: "pointerup", ...point, buttons: 0 });
+            } else {
+              capturedPointers.add(id);
             }
-            input.emit({
-              type: "pointerdown",
-              id,
-              pointerType,
-              x: event.x,
-              y: event.y,
-              buttons: event.buttons ?? 1,
-            });
-            releaseClicks.push(event);
+            input.emit({ type: "pointerdown", ...point, buttons: event.buttons ?? 1 });
           }
         }
-        if (tap) touch("pointerdown", tap);
         stepFrames(frames, () => {
-          for (const event of releaseClicks) {
-            input.emit({
-              type: "pointerup",
-              id: event.id ?? 1,
-              pointerType: event.pointerType ?? "mouse",
-              x: event.x,
-              y: event.y,
-              buttons: 0,
-            });
-          }
-          if (tap) touch("pointerup", tap);
+          for (const event of releaseClicks) input.emit(event);
         });
       });
       // What fails is in the log, and the game goes on without it like for a player.
@@ -522,7 +496,7 @@ export const play = Effect.fn("Dev.play")(function* (
       const ui = requireUi(`click UI element (${targetName})`);
       settleUiLayout();
       const scale = ui.viewport?.peek().scale ?? 1;
-      let rect: UiRectLike;
+      let rect: Rect;
       let labelForError: string;
       if (target.focusId !== undefined) {
         labelForError = `focusId "${target.focusId}"`;
@@ -570,7 +544,7 @@ export const play = Effect.fn("Dev.play")(function* (
       // Report the work submitted by this frame, including incremental glyph uploads.
       return { ...state(), cameras: capturedCameras(render), pending: render.pending, diagnostic };
     },
-    async show() {
+    async show(picture) {
       await runEffect(loadFiles(app));
       const render = app.tryGet(Render);
       let draws = 0;
@@ -583,7 +557,7 @@ export const play = Effect.fn("Dev.play")(function* (
       if (render?.spatial.kind === "rendered") {
         // The renderer owns the displayed model generation and can reject a lost device.
         const png = await runEffect(render.screenshot());
-        return { ...frame, png };
+        return { ...frame, canvas: { png, rect: pictureCanvas(picture) } };
       }
       await onScreen();
       return frame;

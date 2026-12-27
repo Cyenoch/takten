@@ -18,8 +18,9 @@ import { type Definitions, type Fields, type Tables } from "./definitions";
 import { compare, measuredPair } from "./contacts";
 import { motion } from "./step";
 
+export const imageVersion = 6;
+const magic = 0x33504400 | imageVersion;
 const header = 8;
-const magic = 0x33504404;
 const pairWords = 12;
 const characterWords = 32; // eight vectors, ids, height, flags and normal count
 const profileWords = 27; // seven f64 motor fields, six control words and seven f32 settings
@@ -215,9 +216,11 @@ export function capture(
     bodies.rows.size * (5 + bodies.width) +
     colliders.rows.size * (5 + colliders.width) +
     joints.rows.size * (5 + joints.width);
-  let words = header + tableWords + pairs.length * pairWords + profiles.size * profileWords;
+  const solverStart = header + tableWords;
+  const pairsStart = solverStart + Math.ceil(solver.length / 4);
+  let words = pairsStart + pairs.length * pairWords + profiles.size * profileWords;
   for (const c of characters.values()) words += characterWords + 3 * c.normals.length;
-  const size = (words + Math.ceil(solver.byteLength / 4)) * 4;
+  const size = words * 4;
   if (size > image.maxByteLength)
     throw new CapacityError({
       owner: "physics3d",
@@ -251,7 +254,6 @@ export function capture(
       cached.words.length === tableWords
     ) {
       out.words.set(cached.words, header);
-      out.offset = header + tableWords;
     } else {
       out.put(bodies, n.bodyHandles);
       out.put(colliders, n.colliderHandles);
@@ -260,9 +262,16 @@ export function capture(
         bodies: bodies.rows,
         colliders: colliders.rows,
         joints: joints.rows,
-        words: out.words.slice(header, header + tableWords),
+        words: out.words.slice(header, solverStart),
       });
     }
+    // Pad on the left so words counted from the end stay on the same history
+    // pages even when contact records change length by a single byte.
+    const payloadStart = pairsStart * 4 - solver.length;
+    bytes.fill(0, solverStart * 4, payloadStart);
+    bytes.set(solver, payloadStart);
+    out.words.subarray(solverStart, pairsStart).reverse();
+    out.offset = pairsStart;
     for (const pair of pairs) {
       out.words[out.offset++] = pair.a;
       out.words[out.offset++] = pair.b;
@@ -299,8 +308,6 @@ export function capture(
       out.words[out.offset++] = Number(profile !== undefined);
       if (profile) out.writeProfile(profile);
     }
-    bytes.set(solver, words * 4);
-    bytes.fill(0, words * 4 + solver.length);
     out.words[0] = xxHash32Words(out.words.subarray(1));
   };
 }
@@ -328,17 +335,28 @@ export function prepare(
   if (bytes.length < header * 4 || bytes.length % 4) invalid("size");
   const input = new Cursor(bytes.byteOffset % 4 ? bytes.slice() : bytes);
   const w = input.words;
-  if (w[1] !== magic || !w[2] || w[2] > tick || !w[3] || w[0] !== xxHash32Words(w.subarray(1)))
-    invalid("version, step or checksum");
-  const end = w.length - Math.ceil(w[3]! / 4);
-  const start =
+  if (w[1] !== magic)
+    invalid(
+      `expected image version v${imageVersion}. Regenerate checkpoints and recordings with this build.`,
+    );
+  if (!w[2] || w[2] > tick || !w[3] || w[0] !== xxHash32Words(w.subarray(1)))
+    invalid("step or checksum");
+  const end = w.length;
+  const solverStart =
     header +
     w[4]! * (5 + tables.bodies.width) +
     w[5]! * (5 + tables.colliders.width) +
-    w[6]! * (5 + tables.joints.width) +
-    w[7]! * pairWords;
-  if (start > end || w[4]! > max || w[5]! > max || w[6]! > max) invalid("record lengths");
-  const n = new Native(raw, bytes.subarray(end * 4, end * 4 + w[3]!));
+    w[6]! * (5 + tables.joints.width);
+  const pairsStart = solverStart + Math.ceil(w[3]! / 4);
+  if (pairsStart + w[7]! * pairWords > end || w[4]! > max || w[5]! > max || w[6]! > max)
+    invalid("record lengths");
+  // prepareRawRestore hands the owner an isolated copy of the candidate.
+  w.subarray(solverStart, pairsStart).reverse();
+  const payloadStart = pairsStart * 4 - w[3]!;
+  for (let i = solverStart * 4; i < payloadStart; i++)
+    if (input.bytes[i] !== 0) invalid("solver padding");
+  const solver = input.bytes.subarray(payloadStart, pairsStart * 4);
+  const n = new Native(raw, solver);
   try {
     if (n.bodies.len() !== w[4] || n.colliders.len() !== w[5] || n.joints.len() !== w[6])
       invalid("set sizes");
@@ -376,6 +394,7 @@ export function prepare(
         n.joints.jointBodyHandle2(h) === n.bodyHandles.get(b),
       max,
     );
+    input.offset = pairsStart;
     const pairs: PhysicsPair3D[] = [];
     for (let i = 0; i < w[7]!; i++) {
       const a = w[input.offset++]! as EntityId,

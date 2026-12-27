@@ -120,6 +120,456 @@ function attachCollector(bridge: WsUpstreamBridge) {
   return { messages, closes };
 }
 
+async function connectPeer(
+  room: RoomDevController,
+  peer: "A" | "B",
+  identity: { subjectId: string; seat: number; roomId?: string; roomIncarnation?: string },
+  id = crypto.randomUUID(),
+) {
+  const { clientSide } = await makeSocketPair();
+  const bridge = new WsUpstreamBridge(clientSide, Buffer.alloc(0), () =>
+    room.unregisterPeerBridge(peer, bridge),
+  );
+  const { closes } = attachCollector(bridge);
+  const admission = { roomId: "match", roomIncarnation: "same", ...identity };
+  const accepted = room.registerPeerBridge(room.generation, peer, bridge, id, admission);
+  const report = {
+    generation: room.generation,
+    round: room.round,
+    peer,
+    connectionId: id,
+    roomIncarnation: admission.roomIncarnation,
+  };
+  return { bridge, report, accepted, closes };
+}
+
+test("a paired rematch waits for both players and both bridge closures, with revocable consent", async () => {
+  const room = new RoomDevController();
+  room.setPublicOrigin("http://127.0.0.1:3100");
+  room.activateGeneration(room.generation);
+  cleanups.push(() => room.dispose());
+  const a = await connectPeer(room, "A", { subjectId: "alice", seat: 0 });
+  const b = await connectPeer(room, "B", { subjectId: "bob", seat: 1 });
+  for (const [seat, { report }] of [a, b].entries()) {
+    const evidence = { ...report, seat, protocol: "takten.v1", baselineInstalled: true };
+    for (const phase of ["loading", "ready", "playing"] as const) {
+      expect(
+        room.reportPeerStatus({ ...evidence, phase, startMapped: phase === "playing" }).ok,
+      ).toBe(true);
+    }
+  }
+  a.bridge.closeFromDisconnect();
+  expect(room.status().peers.A.phase).toBe("reconnecting");
+  expect(
+    room.reportPeerStatus({ ...a.report, connectionId: "obsolete", phase: "settled" }).ok,
+  ).toBe(false);
+  expect(room.reportPeerStatus({ ...a.report, phase: "settled", roomIncarnation: "old" }).ok).toBe(
+    false,
+  );
+  for (const evidence of [
+    { seat: 1 },
+    { roomId: "another" },
+    { protocol: "wrong" },
+    { subjectId: "bob" },
+  ]) {
+    expect(room.reportPeerStatus({ ...a.report, phase: "settled", ...evidence }).ok).toBe(false);
+  }
+  const vote = { phase: "waiting", requestId: 1, pool: "duel" } as const;
+  expect(room.reportPeerStatus({ ...a.report, ...vote }).ok).toBe(false);
+  expect(room.reportPeerStatus({ ...a.report, phase: "settled" }).ok).toBe(true);
+  expect(room.reportPeerStatus({ ...a.report, ...vote }).ok).toBe(true);
+  expect(room.status().peers).toMatchObject({ A: { phase: "waiting" }, B: { phase: "playing" } });
+  const lateResume = await connectPeer(room, "A", { subjectId: "alice", seat: 0 });
+  expect(lateResume.accepted).toBe(false);
+  expect(room.activeBridgeCount()).toBe(1);
+  const withdraw = { ...a.report, phase: "withdrawn", requestId: 1 } as const;
+  expect(room.reportPeerStatus(withdraw).ok).toBe(true);
+  expect(room.reportPeerStatus({ ...a.report, ...vote }).ok).toBe(false);
+  expect(room.reportPeerStatus({ ...b.report, phase: "settled" }).ok).toBe(true);
+  expect(room.reportPeerStatus({ ...b.report, ...vote }).ok).toBe(true);
+  expect(room.status().peers).toMatchObject({ A: { phase: "settled" }, B: { phase: "waiting" } });
+  expect(room.reportPeerStatus({ ...a.report, ...vote, requestId: 2 }).ok).toBe(true);
+  expect(room.reportPeerStatus(withdraw).ok).toBe(false);
+  expect(room.reportPeerStatus({ ...a.report, phase: "settled" }).ok).toBe(true);
+  expect(room.status().round).toBe(1);
+  expect(b.bridge.isOpen).toBe(true);
+  b.bridge.closeFromDisconnect();
+  expect(room.status()).toMatchObject({
+    generation: a.report.generation,
+    round: 2,
+    peers: { A: { phase: "connecting" }, B: { phase: "connecting" } },
+  });
+  expect(room.reportPeerStatus(withdraw).ok).toBe(false);
+  expect(
+    room.reportPeerStatus({ generation: room.generation, round: 1, peer: "B", phase: "failed" }).ok,
+  ).toBe(false);
+  const next = await connectPeer(room, "A", {
+    subjectId: "alice",
+    seat: 1,
+    roomIncarnation: "next",
+  });
+  expect(next.accepted).toBe(true);
+  const second = await connectPeer(room, "B", {
+    subjectId: "bob",
+    seat: 0,
+    roomIncarnation: "next",
+  });
+  expect(second.accepted).toBe(true);
+  room.unregisterPeerBridge("A", a.bridge);
+  expect(room.activeBridgeCount()).toBe(2);
+  expect(
+    room.reportPeerStatus({
+      ...next.report,
+      phase: "playing",
+      seat: 1,
+      protocol: "takten.v1",
+      baselineInstalled: true,
+      startMapped: true,
+    }).ok,
+  ).toBe(false);
+  expect(room.status().peers.A.phase).toBe("admitting");
+});
+
+test("different pools decline both requests and a new matching pair can proceed", async () => {
+  const room = new RoomDevController();
+  room.setPublicOrigin("http://127.0.0.1:3100");
+  room.activateGeneration(room.generation);
+  cleanups.push(() => room.dispose());
+  const a = await connectPeer(room, "A", { subjectId: "alice", seat: 0 });
+  const b = await connectPeer(room, "B", { subjectId: "bob", seat: 1 });
+  for (const { bridge, report } of [a, b]) {
+    bridge.closeFromDisconnect();
+    expect(room.reportPeerStatus({ ...report, phase: "settled" }).ok).toBe(true);
+  }
+  const first = { ...a.report, phase: "waiting", pool: "pair/α", requestId: 12 } as const;
+  const second = { ...b.report, phase: "waiting", pool: "pair/β", requestId: 4 } as const;
+  expect(room.reportPeerStatus({ ...a.report, phase: "waiting", requestId: 12 }).ok).toBe(false);
+  expect(room.reportPeerStatus(first).ok).toBe(true);
+  expect(room.reportPeerStatus({ ...first, requestId: 13, pool: second.pool }).ok).toBe(false);
+  expect(room.reportPeerStatus(second).ok).toBe(true);
+  expect(room.status()).toMatchObject({
+    round: 1,
+    peers: { A: { phase: "settled" }, B: { phase: "settled" } },
+  });
+  expect(JSON.stringify(room.status())).not.toContain("pair/");
+  expect(room.reportPeerStatus({ ...first, requestId: 13, pool: second.pool }).ok).toBe(true);
+  expect(room.reportPeerStatus(second).ok).toBe(false);
+  expect(room.reportPeerStatus({ ...a.report, phase: "withdrawn", requestId: 12 }).ok).toBe(false);
+  expect(room.round).toBe(1);
+  expect(room.reportPeerStatus({ ...second, requestId: 5 }).ok).toBe(true);
+  expect(room.round).toBe(2);
+});
+
+test("a confirmed cancellation frees a provisional seat for either player in the same round", async () => {
+  const room = new RoomDevController();
+  room.setPublicOrigin("http://127.0.0.1:3100");
+  room.activateGeneration(room.generation);
+  cleanups.push(() => room.dispose());
+  const a = await connectPeer(room, "A", { subjectId: "alice", seat: 0 });
+  const cancel = { ...a.report, phase: "cancelled" } as const;
+  expect(
+    room.reportPeerStatus({ ...a.report, phase: "loading", seat: 0, protocol: "takten.v1" }).ok,
+  ).toBe(true);
+  for (const wrong of [
+    { connectionId: "obsolete" },
+    { roomIncarnation: "elsewhere" },
+    { subjectId: "bob" },
+    { protocol: "wrong" },
+    { seat: 1 },
+    { round: 2 },
+  ]) {
+    expect(room.reportPeerStatus({ ...cancel, ...wrong }).ok).toBe(false);
+  }
+  expect(a.bridge.isOpen).toBe(true);
+  a.bridge.closeFromDisconnect();
+  expect(room.status().peers.A.phase).toBe("reconnecting");
+  expect(room.reportPeerStatus(cancel).ok).toBe(true);
+  expect(room.status().peers.A).toEqual({ phase: "authenticated" });
+  const b = await connectPeer(room, "B", { subjectId: "bob", seat: 0 });
+  const queued = await connectPeer(room, "A", { subjectId: "alice", seat: 1 });
+  expect(b.accepted && queued.accepted).toBe(true);
+  expect(room.reportPeerStatus(cancel).ok).toBe(false);
+  expect(room.activeBridgeCount()).toBe(2);
+  expect(room.reportPeerStatus({ ...queued.report, phase: "cancelled" }).ok).toBe(true);
+  expect(queued.bridge.isOpen).toBe(false);
+  expect(b.bridge.isOpen).toBe(true);
+  expect(room.round).toBe(1);
+  expect((await connectPeer(room, "A", { subjectId: "stranger", seat: 1 })).accepted).toBe(false);
+  expect(room.lifecycle).toBe("failed");
+});
+
+function openPairedRoom() {
+  const room = new RoomDevController();
+  room.setPublicOrigin("http://127.0.0.1:3100");
+  room.activateGeneration(room.generation);
+  cleanups.push(() => room.dispose());
+  return room;
+}
+
+test("a reassigned seat waits for the previous reservation's exact cancellation", async () => {
+  const room = openPairedRoom();
+  const a = await connectPeer(room, "A", { subjectId: "alice", seat: 1 });
+  const b = await connectPeer(room, "B", { subjectId: "bob", seat: 2 });
+  const cancelA = { ...a.report, phase: "cancelled" } as const;
+  const cancelB = { ...b.report, phase: "cancelled" } as const;
+  expect(
+    room.reportPeerStatus({ ...a.report, phase: "loading", seat: 1, protocol: "takten.v1" }).ok,
+  ).toBe(true);
+  expect(room.reportPeerStatus(cancelB).ok).toBe(true);
+  a.bridge.closeFromDisconnect();
+  const next = await connectPeer(room, "B", { subjectId: "bob", seat: 1 });
+  expect(room.lifecycle).toBe("ready");
+  expect(room.reportPeerStatus({ ...next.report, phase: "admitting" }).ok).toBe(true);
+  expect(room.status().peers).toMatchObject({
+    A: { phase: "reconnecting", seat: 1 },
+    B: { phase: "admitting" },
+  });
+  for (const stale of [
+    cancelB,
+    { ...cancelA, roomIncarnation: "other" },
+    { ...cancelA, roomId: "other" },
+    { ...cancelA, connectionId: "previous" },
+    { ...cancelA, generation: "previous" },
+    { ...cancelA, round: 2 },
+    { ...cancelA, seat: 2 },
+    { ...cancelA, subjectId: "bob" },
+    { ...cancelA, protocol: "wrong" },
+  ]) {
+    expect(room.reportPeerStatus(stale).ok).toBe(false);
+    expect(room.activeBridgeCount()).toBe(0);
+  }
+  expect(room.reportPeerStatus(cancelA).ok).toBe(true);
+  expect(await next.accepted).toBe(true);
+  expect(room.activeBridgeCount("B")).toBe(1);
+  const retry = await connectPeer(room, "A", { subjectId: "alice", seat: 2 });
+  expect(retry.accepted).toBe(true);
+  for (const old of [a, b]) {
+    room.unregisterPeerBridge(old.report.peer, old.bridge);
+    expect(room.reportPeerStatus({ ...old.report, phase: "cancelled" }).ok).toBe(false);
+  }
+  for (const [seat, player] of [
+    [1, next],
+    [2, retry],
+  ] as const) {
+    const evidence = { ...player.report, seat, protocol: "takten.v1", baselineInstalled: true };
+    for (const phase of ["loading", "ready", "playing"] as const)
+      expect(room.reportPeerStatus({ ...evidence, phase, startMapped: true }).ok).toBe(true);
+  }
+  expect(room.activeBridgeCount()).toBe(2);
+  expect(room.round).toBe(1);
+});
+
+test("a disconnected reservation can still recover or settle while another upgrade waits", async () => {
+  for (const decision of ["recover", "settle", "withdraw", "restart"] as const) {
+    const room = openPairedRoom();
+    const holder = { subjectId: "alice", seat: 1 };
+    const a = await connectPeer(room, "A", holder);
+    a.bridge.closeFromDisconnect();
+    const b = await connectPeer(room, "B", { subjectId: "bob", seat: 1 });
+    expect(room.activeBridgeCount()).toBe(0);
+    const cancel = { ...b.report, phase: "cancelled" } as const;
+    expect(room.reportPeerStatus({ ...cancel, roomIncarnation: "different" }).ok).toBe(false);
+    expect(room.reportPeerStatus({ ...b.report, phase: "settled" }).ok).toBe(false);
+    if (decision === "settle") {
+      expect(room.reportPeerStatus({ ...a.report, phase: "settled" }).ok).toBe(true);
+      expect(room.status().peers.A.phase).toBe("settled");
+    } else if (decision === "restart") {
+      room.activateGeneration(room.beginGeneration());
+    } else {
+      if (decision === "withdraw") expect(room.reportPeerStatus(cancel).ok).toBe(true);
+      const resumed = await connectPeer(room, "A", holder);
+      expect(resumed.accepted).toBe(true);
+      expect(resumed.bridge.isOpen).toBe(true);
+    }
+    expect(await b.accepted).toBe(false);
+    expect(b.bridge.isOpen).toBe(false);
+    expect(room.reportPeerStatus({ ...a.report, phase: "cancelled" }).ok).toBe(false);
+    expect(room.activeBridgeCount("B")).toBe(0);
+    expect(room.lifecycle).toBe("ready");
+  }
+});
+
+test("a closed bridge cannot excuse a different room, duplicate subject or locked seat", async () => {
+  for (const { locked, ...conflict } of [
+    { locked: false, roomId: "other" },
+    { locked: false, roomIncarnation: "other" },
+    { locked: false, subjectId: "alice" },
+    { locked: true },
+  ]) {
+    const room = openPairedRoom();
+    const a = await connectPeer(room, "A", { subjectId: "alice", seat: 1 });
+    if (locked) {
+      const evidence = { ...a.report, seat: 1, protocol: "takten.v1", baselineInstalled: true };
+      for (const phase of ["loading", "ready"] as const) {
+        expect(room.reportPeerStatus({ ...evidence, phase }).ok).toBe(true);
+      }
+    }
+    a.bridge.closeFromDisconnect();
+    const b = await connectPeer(room, "B", { subjectId: "bob", seat: 1, ...conflict });
+    expect(b.accepted).toBe(false);
+    expect(b.bridge.isOpen).toBe(false);
+    expect(room.lifecycle).toBe("failed");
+  }
+});
+
+test("two simultaneous attempts cannot both wait for the same reservation", async () => {
+  const room = openPairedRoom();
+  const a = await connectPeer(room, "A", { subjectId: "alice", seat: 1 });
+  a.bridge.closeFromDisconnect();
+  const replacement = { subjectId: "bob", seat: 1 };
+  const first = await connectPeer(room, "B", replacement);
+  const second = await connectPeer(room, "B", replacement);
+  expect(second.accepted).toBe(false);
+  expect(await first.accepted).toBe(false);
+  expect(first.bridge.isOpen || second.bridge.isOpen).toBe(false);
+  expect(room.lifecycle).toBe("failed");
+});
+
+test("the upgrade deadline, client abort and upstream close discard only the waiting bridge", async () => {
+  for (const stop of ["timeout", "abort", "drop"] as const) {
+    const room = openPairedRoom();
+    const a = await connectPeer(room, "A", { subjectId: "alice", seat: 1 });
+    a.bridge.closeFromDisconnect();
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request, server) {
+        return server.upgrade(request) ? undefined : new Response(null, { status: 426 });
+      },
+      websocket: { message() {} },
+    });
+    cleanups.push(() => server.stop(true));
+    const abort = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const id = crypto.randomUUID();
+    const result = upgradeUpstreamWebSocket({
+      request: new Request("http://localhost/rooms/match/ws"),
+      upstreamOrigin: server.url.origin,
+      signal: AbortSignal.any([room.signal, abort.signal]),
+      isStale: () => !room.isAdmissionReady("B", id),
+      timeoutMs: stop === "timeout" ? 250 : 3000,
+      registerBridge(bridge) {
+        started.resolve();
+        return room.registerPeerBridge(room.generation, "B", bridge, id, {
+          subjectId: "bob",
+          roomId: "match",
+          roomIncarnation: "same",
+          seat: 1,
+        });
+      },
+      unregisterBridge: (bridge) => room.unregisterPeerBridge("B", bridge),
+    });
+    await started.promise;
+    expect(room.activeBridgeCount()).toBe(0);
+    if (stop === "abort") abort.abort();
+    if (stop === "drop") await server.stop(true);
+    const outcome = await result;
+    expect(outcome).toBeInstanceOf(Response);
+    expect((outcome as Response).status).toBe(stop === "abort" ? 503 : 502);
+    expect(room.reportPeerStatus({ ...a.report, phase: "cancelled" }).ok).toBe(true);
+    expect(room.activeBridgeCount()).toBe(0);
+    expect((await connectPeer(room, "B", { subjectId: "bob", seat: 1 })).accepted).toBe(true);
+  }
+});
+
+test("a cancelled handshake cannot take a seat or invalidate a later connection", async () => {
+  const room = new RoomDevController();
+  room.setPublicOrigin("http://127.0.0.1:3100");
+  room.activateGeneration(room.generation);
+  cleanups.push(() => room.dispose());
+  const start = {
+    generation: room.generation,
+    round: room.round,
+    peer: "A",
+    phase: "admitting",
+    connectionId: crypto.randomUUID(),
+  } as const;
+  const cancel = { ...start, phase: "cancelled", roomIncarnation: "same" } as const;
+  const player = { subjectId: "alice", seat: 0 };
+  expect(room.reportPeerStatus(cancel).ok).toBe(false);
+  expect(room.reportPeerStatus(start).ok).toBe(true);
+  expect(room.reportPeerStatus({ ...cancel, connectionId: "obsolete" }).ok).toBe(false);
+  expect(room.reportPeerStatus(cancel).ok).toBe(true);
+  expect(room.reportPeerStatus(start).ok).toBe(false);
+  expect(room.status().peers.A.phase).toBe("authenticated");
+  const retry = { ...start, connectionId: crypto.randomUUID() };
+  expect(room.reportPeerStatus(retry).ok).toBe(true);
+  const registered = await connectPeer(room, "A", player, retry.connectionId);
+  expect(registered.accepted).toBe(true);
+  expect(room.reportPeerStatus(cancel).ok).toBe(false);
+  expect(room.reportPeerStatus({ ...registered.report, phase: "cancelled" }).ok).toBe(true);
+  expect(registered.bridge.isOpen).toBe(false);
+  const next = await connectPeer(room, "A", { ...player, seat: 1 });
+  expect(next.accepted).toBe(true);
+  for (const { connectionId } of [start, retry]) {
+    expect((await connectPeer(room, "A", player, connectionId)).accepted).toBe(false);
+    expect(next.bridge.isOpen).toBe(true);
+  }
+  expect(room.lifecycle).toBe("ready");
+});
+
+test("a live roster stays bound after a disconnect and through a replacement handshake", async () => {
+  const room = new RoomDevController();
+  room.setPublicOrigin("http://127.0.0.1:3100");
+  room.activateGeneration(room.generation);
+  cleanups.push(() => room.dispose());
+  const player = { subjectId: "alice", seat: 0 };
+  const a = await connectPeer(room, "A", player);
+  const b = await connectPeer(room, "B", { subjectId: "bob", seat: 1 });
+  for (const phase of ["loading", "ready", "playing"] as const) {
+    expect(
+      room.reportPeerStatus({
+        ...a.report,
+        phase,
+        seat: 0,
+        protocol: "takten.v1",
+        baselineInstalled: true,
+        startMapped: true,
+      }).ok,
+    ).toBe(true);
+    if (phase === "ready")
+      expect(room.reportPeerStatus({ ...b.report, phase: "cancelled" }).ok).toBe(false);
+  }
+  a.bridge.closeFromDisconnect();
+  expect(room.reportPeerStatus({ ...a.report, phase: "cancelled" }).ok).toBe(false);
+  const resumed = await connectPeer(room, "A", player);
+  expect(resumed.accepted).toBe(true);
+  expect(room.reportPeerStatus({ ...resumed.report, phase: "cancelled" }).ok).toBe(false);
+  expect(room.activeBridgeCount()).toBe(2);
+  resumed.bridge.closeFromDisconnect();
+  expect((await connectPeer(room, "A", { ...player, seat: 2 })).accepted).toBe(false);
+  expect(room.lifecycle).toBe("failed");
+});
+
+test("a new round rejects a replaced player or a retired room incarnation", async () => {
+  for (const conflict of [{ subjectId: "stranger" }, { roomIncarnation: "same" }]) {
+    const room = new RoomDevController();
+    room.setPublicOrigin("http://127.0.0.1:3100");
+    room.activateGeneration(room.generation);
+    cleanups.push(() => room.dispose());
+    for (const peer of ["A", "B"] as const) {
+      const { report, bridge } = await connectPeer(room, peer, {
+        subjectId: peer,
+        seat: peer === "A" ? 0 : 1,
+      });
+      bridge.closeFromDisconnect();
+      expect(room.reportPeerStatus({ ...report, phase: "settled" }).ok).toBe(true);
+      expect(
+        room.reportPeerStatus({ ...report, phase: "waiting", requestId: 1, pool: "duel" }).ok,
+      ).toBe(true);
+    }
+    expect(room.round).toBe(2);
+    const result = await connectPeer(room, "A", {
+      subjectId: "A",
+      seat: 1,
+      roomIncarnation: "next",
+      ...conflict,
+    });
+    expect(result.accepted).toBe(false);
+    expect(room.lifecycle).toBe("failed");
+  }
+});
+
 test("conflicting authenticated admissions close both bridges and invalidate pending work", async () => {
   for (const conflict of [
     { subjectId: "alice" },
@@ -131,26 +581,10 @@ test("conflicting authenticated admissions close both bridges and invalidate pen
     room.setPublicOrigin("http://127.0.0.1:3100");
     const { generation, signal } = room;
     room.activateGeneration(generation);
-    const connect = async (peer: "A" | "B", identity: { subjectId: string; seat: number }) => {
-      const { clientSide } = await makeSocketPair();
-      const bridge = new WsUpstreamBridge(clientSide, Buffer.alloc(0), () =>
-        room.unregisterPeerBridge(peer, bridge),
-      );
-      const { closes } = attachCollector(bridge);
-      const id = crypto.randomUUID();
-      const accepted = room.registerPeerBridge(generation, peer, bridge, id, {
-        roomId: "match",
-        roomIncarnation: "same",
-        ...identity,
-      });
-      return { id, accepted, closes };
-    };
-    const a = await connect("A", { subjectId: "alice", seat: 0 });
+    const a = await connectPeer(room, "A", { subjectId: "alice", seat: 0 });
     expect(a.accepted).toBe(true);
     const report = {
-      generation,
-      peer: "A",
-      connectionId: a.id,
+      ...a.report,
       seat: 0,
       protocol: "takten.v1",
     } as const;
@@ -166,7 +600,7 @@ test("conflicting authenticated admissions close both bridges and invalidate pen
     expect(room.reportPeerStatus({ ...report, phase: "ready", baselineInstalled: false }).ok).toBe(
       false,
     );
-    const b = await connect("B", { subjectId: "bob", seat: 1, ...conflict });
+    const b = await connectPeer(room, "B", { subjectId: "bob", seat: 1, ...conflict });
     expect(b.accepted).toBe(false);
     expect(signal.aborted).toBe(true);
     expect(a.closes).toHaveLength(1);
@@ -397,7 +831,7 @@ describe("upgradeUpstreamWebSocket protocol & passthrough edge cases", () => {
         upstreamOrigin: `http://127.0.0.1:${port}`,
         isStale: () => false,
         signal: new AbortController().signal,
-        registerBridge: () => {},
+        registerBridge: () => true,
         unregisterBridge: () => {},
       });
       expect(out).toBeInstanceOf(Response);
@@ -442,7 +876,7 @@ describe("upgradeUpstreamWebSocket protocol & passthrough edge cases", () => {
       upstreamOrigin: `http://127.0.0.1:${badPort}`,
       isStale: () => false,
       signal: new AbortController().signal,
-      registerBridge: () => {},
+      registerBridge: () => true,
       unregisterBridge: () => {},
     });
     expect(badRes).toBeInstanceOf(Response);
@@ -456,7 +890,7 @@ describe("upgradeUpstreamWebSocket protocol & passthrough edge cases", () => {
       upstreamOrigin: `http://127.0.0.1:${badPort}`,
       isStale: () => false,
       signal: new AbortController().signal,
-      registerBridge: () => {},
+      registerBridge: () => true,
       unregisterBridge: () => {},
     });
     expect(clientBadRes).toBeInstanceOf(Response);
@@ -484,7 +918,7 @@ describe("upgradeUpstreamWebSocket protocol & passthrough edge cases", () => {
       upstreamOrigin: `http://[::1]:${v6Server.port}`,
       isStale: () => false,
       signal: new AbortController().signal,
-      registerBridge: () => {},
+      registerBridge: () => true,
       unregisterBridge: () => {},
     });
     expect(v6Out).not.toBeInstanceOf(Response);

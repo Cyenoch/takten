@@ -9,6 +9,7 @@ Four gaps currently leave stylized games, tactical selection interfaces, cutaway
 
 # What Changes
 
+- Add a thin exterior shadow to visible models and primitives. Reuse the opaque surface and output passes for a two-pixel filter so a group of equipped parts can read as one silhouette.
 - **True depth-stencil attachments for `Cutaway3D.mode: "stencil"` & X-ray silhouettes**: Lazily allocate `DEPTH24_STENCIL8` (`depth24plus-stencil8` on WebGPU) on views with active stencil cutaways, X-ray silhouette entities (`Silhouette3D`), or separable SSS, removing the hard error on `Cutaway3D.mode: "stencil"` and supporting clean occluded-character X-ray overlays.
 - **Jump Flood Algorithm (JFA) crisp multi-pixel outlines & depth-normal edge ink**: Add `Outline3D` (per-entity color, width in pixels, occluded-line policy) rendered via silhouette mask -> `O(log2(width))` Jump Flood distance transform -> antialiased distance-field outline composite, plus optional full-screen depth-normal Sobel/Roberts-Cross stylized ink edges.
 - **Stylized Toon / Ramp PBR (`Surface3D.kind: "toon"`)**: Add a first-class stylized material mode with configurable 1D shading ramp texture or step count, shadow-color shift, crisp specular band / anisotropic hair lobe, and Fresnel rim lighting fully integrated with Takten's CSM shadows, lights, decals, and post-processing.

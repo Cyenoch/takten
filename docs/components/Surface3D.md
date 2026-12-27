@@ -28,6 +28,7 @@ Material for a primitive or a local replacement for one material slot on a model
 - `uvOffsetY` (V offset): number. Default: `0`.
 - `wrapU` (U wrapping): one of `"clamp"`, `"mirror"`, `"repeat"`. Default: `"clamp"`.
 - `wrapV` (V wrapping): one of `"clamp"`, `"mirror"`, `"repeat"`. Default: `"clamp"`.
+- `anisotropy` (Max anisotropy (0 = auto)): integer from 0 to 16. Default: `0`. Maximum anisotropy for trilinear maps. Zero follows the quality tier, one disables it.
 - `blend` (Blend mode): one of `"add"`, `"erase"`, `"multiply"`, `"normal"`, `"screen"`, `"subtract"`. Default: `"normal"`. A BlendMode for blended fragments.
 - `sourceAlpha`: one of `"premultiplied"`, `"straight"`. Default: `"straight"`.
 - `polygonOffsetFactor`: number. Default: `0`.

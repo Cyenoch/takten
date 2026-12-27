@@ -811,7 +811,7 @@ class UiSync implements PixiSync {
     }
   }
 
-  /** They neither fade nor are cut off with the screen they belong to, but move as it does. */
+  /** Lift past ancestor fades and clips while respecting explicit subtree visibility. */
   private lift(flying: ReadonlySet<UiNode>): void {
     for (const [node, holder] of this.holders) {
       if (flying.has(node)) continue;
@@ -820,7 +820,9 @@ class UiSync implements PixiSync {
     }
     for (const node of flying) {
       const matrix = this.liftMatrix.identity();
+      let concealed = false;
       for (let n = node.parent; n; n = n.parent) {
+        concealed ||= n.concealed;
         const { container } = this.viewOf(n);
         container.updateLocalTransform();
         matrix.prepend(container.localTransform);
@@ -832,6 +834,7 @@ class UiSync implements PixiSync {
         this.holders.set(node, holder);
         this.dirtyScopes.add(node);
       }
+      holder.visible = !concealed;
       holder.setFromMatrix(matrix);
     }
   }

@@ -28,7 +28,14 @@ export type RoomHostMode = keyof RoomHostByMode;
 
 export type RoomHostOptions = Omit<
   HostOptions,
-  "transport" | "clock" | "plays" | "minPlayers" | "maxSpectators" | "resolvePeerAuth" | "canStart"
+  | "transport"
+  | "clock"
+  | "plays"
+  | "minPlayers"
+  | "maxSpectators"
+  | "resolvePeerAuth"
+  | "admission"
+  | "canStart"
 >;
 
 export type RoomWorldOptions = Omit<
@@ -239,6 +246,7 @@ export const bootRoomHost = <
                 mode: "rollback",
                 host: yield* hostGame(app, {
                   ...options.hostOptions,
+                  admission: options.admission,
                   transport,
                   clock: platform.clock,
                   plays: false,

@@ -27,6 +27,8 @@ export interface ModelPose3D {
 }
 
 export interface ModelPoseSource3D {
+  /** Include all possible pose and attachment results in this display pass, even broken links. */
+  targets?(): ReadonlySet<EntityId>;
   socket(entity: EntityId, id: string, alpha?: number): Affine3D | undefined;
   sample(entity: EntityId, alpha: number): ModelPose3D | undefined;
   /** Undefined for ordinary entities, null for a broken link. */
@@ -54,6 +56,14 @@ export function sampleSocket3D(world: World, entity: EntityId, socket: string, a
 export function registerModelPoseSource3D(world: World, source: ModelPoseSource3D): void {
   sources.set(world, source);
   registerSpatialPointSampler3D(world, graphics3DPointSampler);
+}
+
+const noTargets = new Set<EntityId>();
+
+/** An unindexed source must be sampled for every model. */
+export function modelPoseTargets3D(world: World): ReadonlySet<EntityId> | undefined {
+  const source = sources.get(world);
+  return source ? source.targets?.() : noTargets;
 }
 
 export function sampleModelPose3D(

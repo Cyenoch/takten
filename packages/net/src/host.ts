@@ -29,7 +29,32 @@ export interface PeerAuth {
   readonly connectionGen: number;
 }
 
+/** The room commits a connection before the host retires its predecessor. */
+export interface PeerAdmission {
+  bindHost(operations: {
+    disconnect(peer: PeerId, reason: string, claim?: PeerAuth): void;
+    releasePlayer?(seat: number, reason: string): void;
+    setSeatLife?(seat: number, life: "active" | "observing" | "retired"): boolean;
+  }): void;
+  attach(auth: PeerAuth, peer: PeerId): boolean;
+  promotePending(
+    auth: PeerAuth,
+    peer: PeerId,
+  ):
+    | {
+        readonly seat: number | undefined;
+        readonly previousPeer: PeerId | undefined;
+        readonly previousSeat: number | undefined;
+        publish(): void;
+      }
+    | undefined;
+  disconnected(auth: PeerAuth, peer: PeerId): void;
+  releaseSeat(seat: number, reason: string): boolean;
+}
+
 export interface HostOptions extends SessionOptions {
+  /** @internal Managed rollback commits at connect. Replication waits for Hello. */
+  readonly admission?: PeerAdmission;
   /** Whether this machine has a player of its own, in seat 0. False for a dedicated host. Default true. */
   readonly plays?: boolean;
   /** The game waits at its current step until this many players are ready, the host included. Default 1. */
@@ -113,6 +138,8 @@ class HostSession extends Session {
     private readonly options: HostOptions,
   ) {
     super(app, options);
+    if (options.admission && !options.resolvePeerAuth)
+      throw new Error("[net] managed admission requires authenticated peers");
     const { seats } = this.config;
     this.playsSeat = options.plays ?? true;
     this.minPlayers = checkedInteger("minPlayers", options.minPlayers ?? 1, 0, seats);
@@ -124,6 +151,12 @@ class HostSession extends Session {
     if (this.playsSeat) this.ownFrom = this.startStep;
     this.timeline.saveCheckpoint();
     this.unsubscribe = this.attach(options.transport, (event) => this.receive(event));
+    options.admission?.bindHost({
+      disconnect: (id, reason) => {
+        const peer = this.peers.get(id);
+        if (peer) this.drop(peer, reason);
+      },
+    });
   }
 
   get seat(): number | undefined {
@@ -165,6 +198,7 @@ class HostSession extends Session {
     for (const peer of this.peers.values()) {
       if (peer.seat === seat) return false;
     }
+    if (this.options.admission) return this.options.admission.releaseSeat(seat, "seat released");
     this.lastClient[seat] = undefined;
     return true;
   }
@@ -352,58 +386,58 @@ class HostSession extends Session {
   }
 
   private connected(id: PeerId): void {
-    let auth: PeerAuth | undefined;
-    let assignedSeat: number | undefined;
-    let superseded: Peer | undefined;
-    if (this.options.resolvePeerAuth) {
-      const resolved = this.options.resolvePeerAuth(id);
-      if (!resolved) {
-        this.options.transport.disconnect(id, "unauthorized");
-        return;
-      }
-      const authError = this.validateAuth(resolved);
-      if (authError) {
-        this.options.transport.disconnect(id, authError);
-        return;
-      }
-      const latestGen = this.latestGenByPlayer.get(resolved.playerId);
-      if (latestGen !== undefined && resolved.connectionGen <= latestGen) {
-        this.options.transport.disconnect(id, "stale connection generation");
-        return;
-      }
-      const existing = [...this.peers.values()].find((p) => p.auth?.playerId === resolved.playerId);
-      if (resolved.role === "spectator") {
-        const spectatorSlots = this.maxPeers - this.config.seats;
-        const activeSpectators = [...this.peers.values()].filter(
-          (p) =>
-            p !== existing &&
-            (p.auth ? p.auth.role === "spectator" : p.phase !== "new" && p.seat === undefined),
-        ).length;
-        if (activeSpectators >= spectatorSlots) {
-          this.options.transport.disconnect(id, "there are enough spectators");
-          return;
-        }
-      } else {
-        const seatResult = this.findAuthoritativeSeat(resolved, existing);
-        if ("refusal" in seatResult) {
-          this.options.transport.disconnect(id, seatResult.refusal);
-          return;
-        }
-        assignedSeat = seatResult.seat;
-      }
-      const hasReservedSeat =
-        resolved.role === "player" && this.lastClient.includes(resolved.playerId);
-      if (!existing && !hasReservedSeat && this.peers.size >= this.maxPeers) {
-        this.options.transport.disconnect(id, "the game is full");
-        return;
-      }
-      superseded = existing;
-      this.latestGenByPlayer.set(resolved.playerId, resolved.connectionGen);
-      auth = resolved;
-    } else if (this.peers.size >= this.maxPeers) {
-      this.options.transport.disconnect(id, "the game is full");
+    if (this.peers.has(id)) return;
+    const { transport, resolvePeerAuth, admission } = this.options;
+    if (!resolvePeerAuth) {
+      if (this.peers.size >= this.maxPeers) return transport.disconnect(id, "the game is full");
+      this.addPeer(id);
       return;
     }
+    const auth = resolvePeerAuth(id);
+    if (!auth) return transport.disconnect(id, "unauthorized");
+    if (admission && !admission.attach(auth, id)) return transport.disconnect(id, "unauthorized");
+    const accepted =
+      this.validateAuth(auth) ??
+      (admission ? admission.promotePending(auth, id) : this.reserveConnection(auth));
+    if (!accepted || typeof accepted === "string") {
+      admission?.disconnected(auth, id);
+      return transport.disconnect(id, accepted ?? "unauthorized");
+    }
+
+    // The new peer owns the seat before closing the old socket can reenter this session.
+    this.addPeer(id, auth, accepted.seat);
+    accepted.publish?.();
+    if (accepted.previousPeer !== undefined) {
+      const previous = this.peers.get(accepted.previousPeer);
+      if (previous) this.drop(previous, "connected again");
+    }
+  }
+
+  /** A standalone host manages its own reservations and connection generations. */
+  private reserveConnection(auth: PeerAuth) {
+    const latest = this.latestGenByPlayer.get(auth.playerId);
+    if (latest !== undefined && auth.connectionGen <= latest) return "stale connection generation";
+    const existing = [...this.peers.values()].find((p) => p.auth?.playerId === auth.playerId);
+    let seat: number | undefined;
+    if (auth.role === "spectator") {
+      const spectators = [...this.peers.values()].filter(
+        (p) =>
+          p !== existing &&
+          (p.auth ? p.auth.role === "spectator" : p.phase !== "new" && p.seat === undefined),
+      ).length;
+      if (spectators >= this.maxPeers - this.config.seats) return "there are enough spectators";
+    } else {
+      const result = this.findAuthoritativeSeat(auth, existing);
+      if ("refusal" in result) return result.refusal;
+      seat = result.seat;
+    }
+    const reserved = auth.role === "player" && this.lastClient.includes(auth.playerId);
+    if (!existing && !reserved && this.peers.size >= this.maxPeers) return "the game is full";
+    this.latestGenByPlayer.set(auth.playerId, auth.connectionGen);
+    return { seat, previousPeer: existing?.id, publish: undefined };
+  }
+
+  private addPeer(id: PeerId, auth?: PeerAuth, assignedSeat?: number) {
     const messagesPerSecond = (4 * 1000) / this.stepMs + STATE_PARTS_PER_SECOND;
     this.peers.set(id, {
       id,
@@ -420,8 +454,6 @@ class HostSession extends Session {
       lackedDataFor: 0,
       repairs: [],
     });
-    // Drop the superseded peer AFTER inserting the newcomer so synchronous `leave` listeners see the seat is already claimed.
-    if (superseded && superseded.id !== id) this.drop(superseded, "connected again");
   }
 
   private read(peer: Peer, r: ByteReader): void {
@@ -484,10 +516,7 @@ class HostSession extends Session {
     if (!this.app.options.rollback && this.timeline.step !== this.startStep) {
       return "the game has started; joining later needs createApp({ rollback: true })";
     }
-    if (peer.auth) {
-      const refusal = this.assignAuthoritativeRole(peer, peer.auth);
-      if (refusal) return refusal;
-    } else {
+    if (!peer.auth) {
       // It lost its connection and came back before we noticed.
       for (const other of this.peers.values()) {
         if (other !== peer && other.seat !== undefined) {
@@ -501,6 +530,9 @@ class HostSession extends Session {
       } else if (this.spectators() >= this.maxPeers - this.config.seats) {
         return "there are enough spectators";
       }
+    } else if (!this.options.admission) {
+      const refusal = this.assignAuthoritativeRole(peer, peer.auth);
+      if (refusal) return refusal;
     }
     const state = this.timeline.finalCheckpoint();
     if (!state) throw new Error("[net] the host has no final checkpoint");
@@ -652,11 +684,16 @@ class HostSession extends Session {
     if (!peer) return;
     this.peers.delete(id);
     log.info("Peer {peer} in seat {seat} is gone: {reason}", { peer: id, seat: peer.seat, reason });
-    if (peer.phase === "playing" && peer.seat !== undefined) {
-      // The seat is empty from the first step on that nobody has computed or got input for.
-      const { streams, step } = this.timeline;
-      streams[peer.seat]?.cut(Math.max(step, this.told[peer.seat] as number));
-      this.emit({ type: "leave", seat: peer.seat, reason });
+    try {
+      if (peer.phase === "playing" && peer.seat !== undefined) {
+        // The seat is empty from the first step on that nobody has computed or got input for.
+        const { streams, step } = this.timeline;
+        streams[peer.seat]?.cut(Math.max(step, this.told[peer.seat] as number));
+        this.emit({ type: "leave", seat: peer.seat, reason });
+      }
+    } finally {
+      // The last disconnect can synchronously settle a draining room and dispose its World.
+      if (peer.auth) this.options.admission?.disconnected(peer.auth, id);
     }
   }
 }

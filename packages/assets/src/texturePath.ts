@@ -103,10 +103,45 @@ export function regionPath<P extends string>(
   return `${url}#xywh=${x},${y},${width},${height}&trim=${trim.trimX},${trim.trimY},${trim.origWidth},${trim.origHeight}`;
 }
 
+export type MaterialTextureKind = "layers" | "srgba";
+
+/** These textures keep their logical PNG names and carry lossless RGBA8 payloads. */
+export function materialTextureKind(path: string): MaterialTextureKind | undefined {
+  const query = path.indexOf("?");
+  if (query >= 0) path = path.slice(0, query);
+  if (/\.layers\.png$/i.test(path)) return "layers";
+  if (/\.srgba\.png$/i.test(path)) return "srgba";
+  return undefined;
+}
+
+/** Width and either height or square layer count, both little-endian u32s. */
+export function readMaterialTextureHeader(bytes: Uint8Array, kind: MaterialTextureKind) {
+  if (bytes.byteLength < 8) throw new Error("missing RGBA8 material texture header");
+  const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = header.getUint32(0, true);
+  const extent = header.getUint32(4, true);
+  const height = kind === "layers" ? width : extent;
+  const layers = kind === "layers" ? extent : 1;
+  const byteLength = width * height * layers * 4;
+  if (!byteLength || !Number.isSafeInteger(byteLength))
+    throw new Error("invalid RGBA8 material texture dimensions");
+  return { width, height, layers, byteLength };
+}
+
+/** Bottom-up RGBA8 rows, layer zero first. Keep a view on the platform buffer for upload. */
+export function readMaterialTexture(bytes: Uint8Array, kind: MaterialTextureKind) {
+  const { width, height, layers, byteLength } = readMaterialTextureHeader(bytes, kind);
+  const data = bytes.subarray(8);
+  if (data.byteLength !== byteLength) throw new Error("invalid RGBA8 material texture payload");
+  return { width, height, layers, data };
+}
+
 export function parseTexturePath(path: string): TexturePath {
   const { file: url, fragment } = splitReference(path);
   if (url === "") throw new Error(`[assets] texture path "${path}" has no file`);
   if (fragment === undefined) return { url };
+  if (materialTextureKind(url))
+    throw new Error(`[assets] ${path}: material textures have no regions`);
   const m = /^xywh=(\d+),(\d+),(\d+),(\d+)(?:&trim=(\d+),(\d+),(\d+),(\d+))?$/.exec(fragment);
   const [x, y, width, height] = m ? m.slice(1, 5).map(Number) : [];
   if (x === undefined || y === undefined || !width || !height) {

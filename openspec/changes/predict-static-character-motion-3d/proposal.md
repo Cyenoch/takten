@@ -8,6 +8,7 @@ Players need immediate movement against solid cover while an authoritative comma
 
 - Expose a scoped static capsule predictor using the same movement rules as the authoritative character.
 - Bind it to an immutable collision revision and keep its scratch resources separate from live simulation and editing.
+- Share committed fixed solids between eligible capsules on the same device. Reuse an identical predicted sweep during the authoritative step and resolve live contacts there.
 - Qualify placement, repeated correction, collision parity, native resource lifetime and replay cost.
 
 ## Capabilities

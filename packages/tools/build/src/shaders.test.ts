@@ -739,8 +739,8 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
       expect(out).not.toContain("0.0, 5.0");
       expect(out).not.toContain("pickWeight(0.0)");
     }
-    expect(compiled.fragment).toContain("(hi > 3 ? 0 : hi)");
-    expect(compiled.wgsl).toContain("select(hi, 0, hi > 3)");
+    for (const out of [compiled.fragment, compiled.wgsl])
+      expect(out).toContain("select(hi, 0, hi > 3)");
     expect(compiled.fragment).toContain("min(c, 4u)");
   });
 
@@ -1357,6 +1357,248 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
   expect(() =>
     compileShaderSource(source.replace("viewNormal.z", "viewNormal.zzzzz"), file),
   ).toThrow(/lens.shader.wgsl:5/);
+});
+
+test("the spatial horizon input needs no opaque capture or user uniform", () => {
+  const file = "assets/shaders/haze.shader.wgsl";
+  const source = `// @spatial opaque
+fn coverage() -> f32 { return horizonVisibility; }
+fn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(coverage()); }`;
+  const shader = compileSpatialShaderSource(source, file);
+  expect(shader.spatial).toMatchObject({ horizon: true, depth: false, color: false });
+  expect(shader.uniforms).toEqual({});
+  expect(shader.reads).toEqual([]);
+  expect(() => compileShaderSource(source.replace("// @spatial opaque", ""), file)).toThrow(
+    /horizonVisibility/,
+  );
+});
+
+test("a reachable spatial detail read binds its own sampler across helpers and PBR channels", async () => {
+  const file = "assets/shaders/ground.shader.wgsl";
+  const base = `// @spatial pbr
+fn fine(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+  return detailGrad(p, dx, dy);
+}
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  let detail = map(uv);
+  return detail;
+}`;
+  const source =
+    base +
+    `
+fn emission(uv: vec2<f32>) -> vec3<f32> {
+  let p = uv * 32.0;
+  let dx = dFdx(p);
+  let dy = dFdy(p);
+  var color = detail(p);
+  if (uv.x < 0.5) { color = fine(p, dx, dy); }
+  return color.rgb;
+}`;
+  const shader = compileSpatialShaderSource(source, file);
+  const root = await createShaderProject("ground", { [file]: source });
+  await Bun.write(join(root, "bindings.ts"), compileProjectShaders(await loadProject(root))!.code);
+  const { GROUND_SHADER } = await import(join(root, "bindings.ts"));
+  expect(GROUND_SHADER).toEqual(shader);
+  expect(shader.reads).toEqual(["map", "detail", "normal"]);
+  expect(shader.fragment).toContain("textureGrad(tkDetail, p, dx, dy)");
+  expect(shader.wgsl).toContain("textureSampleGrad(tkDetail, tkDetailSampler, p, dx, dy)");
+  const single = compileSpatialShaderSource(base, file);
+  expect(single.reads).toEqual(["map", "normal"]);
+  expect(single.fragment).not.toContain("tkDetail");
+  expect(single.wgsl).not.toContain("tkDetail");
+  const detailOnly = compileSpatialShaderSource(base.replace("map(uv)", "detail(uv)"), file);
+  expect(detailOnly.reads).toEqual(["detail", "normal"]);
+  expect(detailOnly.wgsl).not.toContain("tkMap");
+  expect(() =>
+    compileSpatialShaderSource(source.replace("fine(p, dx, dy)", "detail(p)"), file),
+  ).toThrow(/ground.shader.wgsl:14.*non-uniform/);
+  for (const call of ["detail(uv.x)", "detailGrad(uv, uv)", "detailGrad(uv, uv, uv.x)"])
+    expect(() => compileSpatialShaderSource(base.replace("map(uv)", call), file)).toThrow(
+      /ground.shader.wgsl:6.*detail/,
+    );
+  expect(() => compileShaderSource(source.replace("@spatial pbr", "@material"), file)).toThrow(
+    /detail/,
+  );
+});
+
+test("layerGrad reflects only reachable array reads and type-checks explicit gradients in branches", () => {
+  const file = "ground.shader.wgsl";
+  const source = `// @spatial pbr
+fn tap(i: i32, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+  return layerGrad(i, p, dx, dy);
+}
+fn effect(uv: vec2<f32>) -> vec4<f32> { return map(uv) * detail(uv); }
+fn tangentNormal(uv: vec2<f32>) -> vec3<f32> {
+  let dx = dFdx(uv);
+  let dy = dFdy(uv);
+  if (uv.x < 0.5) { return tap(1, uv, dx, dy).xyz; }
+  return layerGrad(0, uv, dx, dy).xyz;
+}`;
+  const shader = compileSpatialShaderSource(source, file);
+  expect(shader.reads).toEqual(["map", "detail", "layers", "normal"]);
+  expect(shader.spatial.layers).toBe(true);
+  const unused = compileSpatialShaderSource(
+    source.slice(0, source.indexOf("fn tangentNormal")),
+    file,
+  );
+  expect(unused.reads).toEqual(["map", "detail", "normal"]);
+  for (const args of ["1.0, p, dx, dy", "i, p.x, dx, dy", "i, p, dx", "i, p, dx, dy.y"])
+    expect(() => compileSpatialShaderSource(source.replace("i, p, dx, dy", args), file)).toThrow(
+      /ground.shader.wgsl:3.*layerGrad/,
+    );
+});
+
+test("spatial gradients and explicit levels preserve the bound image and screen axes inside control flow", () => {
+  const file = "floor.shader.wgsl";
+  const src = `// @spatial pbr
+fn tap(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+  return textureSampleGrad(uMap, uMapSampler, p, dx, dy);
+}
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  let dx = dFdx(uv);
+  let dy = dFdy(uv);
+  var color = textureSampleLevel(uMap, uMapSampler, uv, 2.5);
+  if (uv.x > 0.5) {
+    color = mapGrad(fract(uv), dx, dy);
+    for (var i: i32 = 0; i < 2; i++) {
+      color = color + tap(uv, dx, dy);
+    }
+  }
+  return color;
+}`;
+  const shader = compileSpatialShaderSource(src, file);
+  expect(shader.spatial).toMatchObject({ map: true, color: false, uv: true });
+  expect(shader.fragment).toContain("(-dFdy(uv))");
+  expect(shader.fragment).toContain("textureGrad(tkMap, fract(uv), dx, dy)");
+  expect(shader.fragment).toContain("textureGrad(tkMap, p, dx, dy)");
+  expect(shader.fragment).toContain("textureLod(tkMap, uv, 2.5)");
+  expect(shader.wgsl).toContain("dpdy(uv)");
+  expect(shader.wgsl).toContain("textureSampleGrad(tkMap, tkMapSampler, fract(uv), dx, dy)");
+  expect(shader.wgsl).toContain("textureSampleGrad(tkMap, tkMapSampler, p, dx, dy)");
+  expect(shader.wgsl).toContain("textureSampleLevel(tkMap, tkMapSampler, uv, 2.5)");
+  const opaque = src
+    .replace("pbr", "opaque")
+    .replace("uMap, uMapSampler, p", "uTexture, uTextureSampler, p");
+  const capture = compileSpatialShaderSource(opaque, file);
+  expect(capture.spatial.color).toBe(true);
+  expect(capture.fragment).toContain("textureGrad(tkColor, (vec2(0.0, 1.0) + vec2(1.0, -1.0) * p)");
+  expect(capture.wgsl).toContain("textureSampleGrad(tkColor, tkColorSampler, p, dx, dy)");
+  expect(() => compileSpatialShaderSource(opaque.replace("opaque", "pbr"), file)).toThrow(
+    /opaqueColor/,
+  );
+  for (const call of [
+    "mapGrad(uv, dpdx(uv), dy)",
+    "map(uv)",
+    "textureSample(uMap, uMapSampler, uv)",
+  ])
+    expect(() =>
+      compileSpatialShaderSource(src.replace("mapGrad(fract(uv), dx, dy)", call), file),
+    ).toThrow(/non-uniform/);
+  const implicit = src.replace("textureSampleGrad(uMap, uMapSampler, p, dx, dy)", "map(p)");
+  expect(() => compileSpatialShaderSource(implicit, file)).toThrow(/non-uniform/);
+  const cropped = `// @spatial opaque
+fn crop(p: vec2<f32>) -> vec2<f32> {
+  if (p.x < 0.5) { discard; }
+  return p;
+}
+fn coords(p: vec2<f32>) -> vec2<f32> { return crop(p); }
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  let p = coords(uv);
+  return map(p);
+}`;
+  expect(() => compileSpatialShaderSource(cropped, file)).toThrow(
+    /floor.shader.wgsl:9.*non-uniform/,
+  );
+  expect(() =>
+    compileSpatialShaderSource(cropped.replace("discard;", "return p;"), file),
+  ).not.toThrow();
+  expect(() =>
+    compileSpatialShaderSource(
+      cropped.replace("map(p)", "textureSampleLevel(uMap, uMapSampler, p, 0.0)"),
+      file,
+    ),
+  ).not.toThrow();
+  for (const body of [
+    "if (uv.x < 0.5) { return color; } return map(uv);",
+    "if (uv.x < 0.5 || map(uv).x > 0.0) { return color; } return color;",
+    "if (uv.x < 0.5 && dpdy(uv).x > 0.0) { return color; } return color;",
+  ])
+    expect(() => compileSpatialShaderSource(src.replace("return color;", body), file)).toThrow(
+      /non-uniform/,
+    );
+  expect(() => compileSpatialShaderSource(src.replace("fn tap", "fn mapGrad"), file)).toThrow(
+    /"mapGrad" conflicts/,
+  );
+  for (const call of [
+    "mapGrad(uv, dx)",
+    "mapGrad(uv, dx, 1.0)",
+    "textureSampleGrad(uMap, uTextureSampler, uv, dx, dy)",
+    "textureSampleGrad(uMissing, uMissingSampler, uv, dx, dy)",
+    "textureSampleGrad(uMap, uMapSampler, uv, dx, dy.x)",
+    "textureSampleLevel(uMap, uMapSampler, uv, dx)",
+  ])
+    expect(() =>
+      compileSpatialShaderSource(src.replace("mapGrad(fract(uv), dx, dy)", call), file),
+    ).toThrow(/floor.shader.wgsl:10/);
+});
+
+test("select requires matching values and a scalar or lane-matched boolean mask", () => {
+  const constants = compileSpatialShaderSource(
+    `// @spatial opaque
+const threshold = select(f16(0.5), f16(0.25), false);
+const ids = select(vec2<u32>(1u), vec2<u32>(2u), vec2<bool>(true, false));
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  let n = select(ids.x, ids.y, uv.x > f32(threshold));
+  return vec4<f32>(f32(n));
+}`,
+    "choice.shader.wgsl",
+  );
+  expect(constants.wgsl).toContain("const threshold: f32");
+  expect(constants.fragment).toContain("const mediump float threshold");
+  for (const args of [
+    "uv, uv, 1",
+    "uv, uv, vec2<f32>(1.0)",
+    "uv, uv, vec3<bool>(true)",
+    "uv.x, uv.y, vec2<bool>(true)",
+    "uv, uv.x, true",
+    "uv, vec2<i32>(1), false",
+    "1i, 2u, true",
+    "1.0, true, false",
+    "mat2x2<f32>(uv, uv), mat2x2<f32>(uv, uv), true",
+  ]) {
+    const shader = `// @spatial opaque
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  let invalid = select(${args});
+  return vec4<f32>(uv, 0.0, 1.0);
+}`;
+    expect(() => compileSpatialShaderSource(shader, "mask.shader.wgsl")).toThrow(
+      /mask\.shader\.wgsl:3.*select/,
+    );
+  }
+});
+
+test("managed footprint math is emitted only for reachable spatial calls and requires high precision inputs", () => {
+  const compile = (value: string) =>
+    compileSpatialShaderSource(
+      `// @spatial opaque
+fn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(${value}, 1.0); }`,
+      "footprint.shader.wgsl",
+    );
+  const footprint = "uvFootprint(dpdx(uv), dpdy(uv), mapSize(0), 8.0)";
+  const shader = compile(footprint);
+  expect(shader.spatial.map).toBe(true);
+  expect(shader.fragment).toContain("highp vec3 tkFootprint");
+  expect(shader.fragment).toContain("textureSize(tkMap, 0) >>");
+  expect(shader.wgsl).toContain("textureDimensions(tkMap, 0) >>");
+  expect(compile("vec3<f32>(0.0)").wgsl).not.toContain("tkFootprint");
+  for (const invalid of [
+    "mapSize(1.5)",
+    "mapSize()",
+    "uvFootprint(uv, uv, uv)",
+    "uvFootprint(uv, uv, uv, uv)",
+    "uvFootprint(vec2<f16>(uv), uv, uv, 1.0)",
+  ])
+    expect(() => compile(invalid)).toThrow(/footprint.shader.wgsl:2/);
 });
 
 test("a shared material builds and previews the same pair of typed variants, also on a cache hit", async () => {

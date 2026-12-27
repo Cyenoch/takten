@@ -26,11 +26,8 @@ import { network as valleyNetwork } from "../royale/network";
 import { admission } from "./admission";
 const developmentProgram = Effect.gen(function* () {
   const ticketSecret = yield* Config.Redacted("TICKET_SECRET");
-  const queue = admission(
-    process.env.TAKTEN_ROOM_PEERS === "2",
-    yield* Clock.Clock,
-    valleyNetwork.fingerprint,
-  );
+  const paired = process.env.TAKTEN_ROOM_PEERS === "2";
+  const queue = admission(paired, yield* Clock.Clock, valleyNetwork.fingerprint);
   const options = yield* valleyRooms(ticketSecret, queue.ready, queue.parties);
   const rooms = yield* createRoomManager({ ...options, idleTimeoutMs: Infinity });
   const room = yield* rooms.createRoom({
@@ -38,6 +35,7 @@ const developmentProgram = Effect.gen(function* () {
     ownerId: "server",
     start: "ready",
     minimumPlayers: queue.minimumPlayers,
+    startWhenReady: paired,
     allocation: queue.allocation,
   });
   const { apiLayer, start } = queue.bind(rooms, room, () => server.wsUrl(room.roomId));

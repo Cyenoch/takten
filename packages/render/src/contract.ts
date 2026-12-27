@@ -107,6 +107,7 @@ interface ModelInspection {
 
 export interface CutawayFocus {
   readonly at: VisualPoint;
+  /** Nonzero 32-bit mask. Bitwise expressions and unsigned literals select the same groups. */
   readonly groups: number;
   readonly radiusPixels: number;
   readonly fadeSeconds: number;
@@ -123,7 +124,8 @@ export type SpatialRender =
         owner: WorldRef,
         shader: SurfaceProgram<U> | ShaderDef<U>,
       ): UniformWriter<U>;
-      setCutaway(view: ViewRef, focus: CutawayFocus | undefined): void;
+      /** Replace this view's disjoint focus masks together. Omit inactive foci to clear their groups. */
+      setCutaway(view: ViewRef, ...foci: (CutawayFocus | undefined)[]): void;
       /** Logical viewport coordinates, before camera post processing. */
       pick(view: View3D, x: number, y: number): Promise<SpatialPick>;
     });
@@ -202,6 +204,11 @@ export interface RenderApi {
    * A shader that does not compile is reported as an error, as when it is drawn.
    */
   prepare(onProgress?: (fraction: number) => void): Effect.Effect<void, PlatformError>;
+  /** @internal The player prepares published visuals before the first pose input callback. */
+  prepare(
+    request: "startup",
+    onProgress?: (fraction: number) => void,
+  ): Effect.Effect<void, PlatformError>;
   prepare(
     request: VariantRequest,
     onProgress?: (fraction: number) => void,
@@ -809,15 +816,21 @@ export abstract class RenderBase implements RenderApi {
   }
 
   prepare(onProgress?: (fraction: number) => void): Effect.Effect<void, PlatformError>;
+  /** @internal The player prepares published visuals before the first pose input callback. */
+  prepare(
+    request: "startup",
+    onProgress?: (fraction: number) => void,
+  ): Effect.Effect<void, PlatformError>;
   prepare(
     request: VariantRequest,
     onProgress?: (fraction: number) => void,
   ): Preparation<readonly RenderProof[]>;
   prepare(
-    request?: VariantRequest | ((fraction: number) => void),
+    request?: "startup" | VariantRequest | ((fraction: number) => void),
     onProgress?: (fraction: number) => void,
   ): Effect.Effect<void, PlatformError> | Preparation<readonly RenderProof[]> {
-    if (typeof request !== "object") return this.prepareCurrent(request);
+    if (request === "startup") return this.prepareCurrent(onProgress, request);
+    if (typeof request !== "object") return this.prepareCurrent(request, "current");
     return this.prepareVariants(request, onProgress);
   }
 
@@ -835,7 +848,8 @@ export abstract class RenderBase implements RenderApi {
   }
 
   protected prepareCurrent(
-    _onProgress?: (fraction: number) => void,
+    _onProgress: ((fraction: number) => void) | undefined,
+    _phase: "startup" | "current",
   ): Effect.Effect<void, PlatformError> {
     return Effect.void;
   }

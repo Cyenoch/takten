@@ -1,8 +1,8 @@
-import { describe, expect, test } from "bun:test";
-import { Assets, type AssetLoader } from "@takten/assets";
+import { describe, expect, test, vi } from "bun:test";
+import { Assets, assetsLayer, createAssets } from "@takten/assets";
 import { DEFAULT_BUSES, type VoiceId } from "@takten/audio";
 import { PlatformError } from "@takten/platform";
-import { Effect, Layer, Scope } from "effect";
+import { Deferred, Effect, Exit, Scope } from "effect";
 
 import {
   clampBusGain,
@@ -41,6 +41,7 @@ function makeFakeAudioBindings(initResult = 0) {
       return durations.get(soundId) ?? -1;
     },
     audioDrainFinishedVoices(_host, outIds) {
+      calls.push(["drain"]);
       const count = Math.min(outIds.length, finishedQueue.length);
       for (let i = 0; i < count; i++) outIds[i] = finishedQueue.shift()!;
       return count;
@@ -69,6 +70,10 @@ function makeFakeAudioBindings(initResult = 0) {
     audioSetBusGain(_host, busId, gain, seconds) {
       calls.push(["setBusGain", busId, gain, seconds]);
     },
+    audioSetBusEffects(_host, busId, effects, seconds) {
+      calls.push(["setBusEffects", busId, [...effects], seconds]);
+      return 0;
+    },
     audioSetSuspended(_host, suspended) {
       calls.push(["setSuspended", suspended]);
     },
@@ -86,24 +91,6 @@ function makeFakeAudioBindings(initResult = 0) {
     pushFinished(...voiceIds: number[]) {
       finishedQueue.push(...voiceIds);
     },
-  };
-}
-
-function makeFakeAssets() {
-  const loaders = new Map<string, AssetLoader<any>>();
-  const service = {
-    setLoader(kind: string, loader: AssetLoader<any>) {
-      loaders.set(kind, loader);
-      return {
-        release() {
-          loaders.delete(kind);
-        },
-      };
-    },
-  };
-  return {
-    loaders,
-    layer: Layer.succeed(Assets, service as any),
   };
 }
 
@@ -139,7 +126,6 @@ describe("audio parameter clamping", () => {
 describe("nativeAudio", () => {
   test("fails explicitly when tn_audio_init returns negative code", async () => {
     const fake = makeFakeAudioBindings(-1);
-    const assets = makeFakeAssets();
     const backend = nativeAudio({
       bindings: fake.bindings,
       hostPtr: 1,
@@ -150,7 +136,7 @@ describe("nativeAudio", () => {
       Effect.scoped(
         backend
           .create({ busParents: [DEFAULT_BUSES.master], levels: {}, voiceEnded() {} })
-          .pipe(Effect.provide(assets.layer)),
+          .pipe(Effect.provide(assetsLayer)),
       ),
     );
     expect(exit._tag).toBe("Failure");
@@ -159,7 +145,6 @@ describe("nativeAudio", () => {
 
   test("encodes voices, clamping, bus gains, suspend, music streaming, and cleans up on scope close", async () => {
     const fake = makeFakeAudioBindings(0);
-    const assets = makeFakeAssets();
     const endedVoices: VoiceId[] = [];
     const backend = nativeAudio({
       bindings: fake.bindings,
@@ -169,6 +154,7 @@ describe("nativeAudio", () => {
     });
 
     const scope = Effect.runSync(Scope.make());
+    const assets = await Effect.runPromise(createAssets.pipe(Scope.provide(scope)));
     const device = await Effect.runPromise(
       backend
         .create({
@@ -180,21 +166,42 @@ describe("nativeAudio", () => {
           loopPosition: (voice, duration) => (voice === 11 ? 7 % duration : undefined),
           voiceEnded: (v) => void endedVoices.push(v),
         })
-        .pipe(Effect.provide(assets.layer), Effect.provideService(Scope.Scope, scope)),
+        .pipe(Effect.provideService(Assets, assets), Scope.provide(scope)),
     );
 
     expect(device.supports("pan")).toBe(true);
     expect(device.supports("pitch")).toBe(true);
     expect(device.supports("musicLayers")).toBe(true);
-    expect(device.supports("lowpass")).toBe(false);
+    expect(device.supports("lowpass")).toBe(true);
+    expect(device.supports("compressor")).toBe(true);
+    expect(device.supports("musicEffects")).toBe(true);
+    device.setBusEffects(
+      DEFAULT_BUSES.sfx,
+      [
+        { type: "lowpass", frequency: 940 },
+        { type: "compressor", ratio: 3.5, attack: 0 },
+      ],
+      0.25,
+    );
+    expect(fake.calls).toContainEqual([
+      "setBusEffects",
+      DEFAULT_BUSES.sfx,
+      [1, 940, -3, 0, 0, 3, -24, 3.5, 0, 0.25],
+      0.25,
+    ]);
+    fake.bindings.audioSetBusEffects = () => -2;
+    expect(() => device.setBusEffects(DEFAULT_BUSES.sfx, [], 0)).toThrow(
+      `bus ${DEFAULT_BUSES.sfx} (code -2): no audio device`,
+    );
     expect(device.supports("reverb")).toBe(false);
     for (const feature of ["voiceFilter", "voiceSend", "hrtf", "voiceDelay"] as const)
       expect(device.supports(feature)).toBeFalse();
 
     // Load sound effect via registered asset loader
-    const soundLoader = assets.loaders.get("sound")!;
-    const soundId = await Effect.runPromise(soundLoader.load("sfx/hit.wav", (ask) => ask()));
-    expect(soundId).toBe(1);
+    fake.setDuration(1, 4.5);
+    const sound = assets.byPath("sound", "sfx/hit.wav");
+    await Effect.runPromise(assets.whenLoaded([sound]));
+    const soundId = fake.calls.find(([kind]) => kind === "load")![1] as number;
     expect(fake.calls).toContainEqual(["load", 1, 16]);
     expect(fake.calls).toContainEqual(["setBusParent", 1, 0]);
     expect(fake.calls).toContainEqual(["setBusParent", 2, 0]);
@@ -219,7 +226,7 @@ describe("nativeAudio", () => {
       lowpassHz: 2400,
       highpassHz: 125,
       reverbSend: 0.3,
-      sound: soundId,
+      sound,
       path: "sfx/hit.wav",
       bus: DEFAULT_BUSES.sfx,
       volume: -0.5,
@@ -239,23 +246,23 @@ describe("nativeAudio", () => {
       16,
       true,
       0,
-      1.5,
-      0,
-      -1,
+      1.75,
+      0.25,
+      4.25,
     ]);
 
-    fake.setDuration(soundId, 4.5);
-    device.startVoice(11 as VoiceId, {
-      sound: soundId,
+    const hit = {
+      sound,
       path: "sfx/hit.wav",
       bus: DEFAULT_BUSES.sfx,
       volume: 1,
       pitch: 1,
-      pan: 1,
-      loop: true,
-      from: 0,
+      pan: 0,
+      loop: false,
+      from: 0.5,
       duration: undefined,
-    });
+    };
+    device.startVoice(11 as VoiceId, { ...hit, loop: true, pan: 1, from: 0 });
     expect(fake.calls).toContainEqual([
       "play",
       11,
@@ -271,6 +278,14 @@ describe("nativeAudio", () => {
       4.25,
     ]);
     device.stopVoice(11 as VoiceId, 0);
+
+    // This decoder kept the 250 ms encoder delay and padding at the end.
+    device.startVoice(12 as VoiceId, hit);
+    device.startVoice(13 as VoiceId, { ...hit, duration: 0.25 });
+    expect(fake.calls.filter(([kind]) => kind === "play").slice(-2)).toEqual([
+      ["play", 12, soundId, DEFAULT_BUSES.sfx, 1, 0, 1, false, 0, 0.75, 0.25, 4.25],
+      ["play", 13, soundId, DEFAULT_BUSES.sfx, 1, 0, 1, false, 0, 0.75, 0.25, 1],
+    ]);
 
     device.setVoice(10 as VoiceId, { volume: 0.8, pan: 2, pitch: 0.5 }, -1);
     expect(fake.calls).toContainEqual(["setVoice", 10, 0.8, 1, 0.5, 0]);
@@ -316,14 +331,150 @@ describe("nativeAudio", () => {
       true,
     );
 
-    await Effect.runPromise(Scope.close(scope, Effect.void as any));
-    expect(assets.loaders.has("sound")).toBe(false);
+    await Effect.runPromise(Scope.close(scope, Exit.void));
     expect(fake.calls).toContainEqual(["unload", soundId]);
+  });
+
+  test("polls for finite voices only, even when an ambient loop stays live", async () => {
+    const fake = makeFakeAudioBindings();
+    const ended: number[] = [];
+    const backend = nativeAudio({
+      bindings: fake.bindings,
+      hostPtr: 1,
+      loadBytes: () => Effect.succeed(new Uint8Array(32)),
+    });
+    const scope = Effect.runSync(Scope.make());
+    const assets = await Effect.runPromise(createAssets.pipe(Scope.provide(scope)));
+    const device = await Effect.runPromise(
+      backend
+        .create({
+          busParents: [DEFAULT_BUSES.master],
+          levels: {},
+          voiceEnded: (id) => void ended.push(id),
+        })
+        .pipe(Effect.provideService(Assets, assets), Scope.provide(scope)),
+    );
+    const path = "sfx/wind.wav";
+    const sound = assets.byPath("sound", path);
+    await Effect.runPromise(assets.whenLoaded([sound]));
+    const track = await device.openMusic(["music/short.ogg"]);
+    const start = {
+      sound,
+      path,
+      bus: DEFAULT_BUSES.master,
+      volume: 1,
+      pitch: 1,
+      pan: 0,
+      loop: false,
+      from: 0,
+      duration: undefined,
+    };
+    const drains = () => fake.calls.filter(([kind]) => kind === "drain").length;
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      device.startVoice(1 as VoiceId, { ...start, loop: true });
+      device.startVoice(2 as VoiceId, start);
+      device.startVoice(3 as VoiceId, start);
+      fake.pushFinished(2);
+      vi.advanceTimersByTime(50);
+      expect(ended).toEqual([2]);
+      fake.pushFinished(3);
+      vi.advanceTimersByTime(50);
+      expect(ended).toEqual([2, 3]);
+      const idle = drains();
+      vi.advanceTimersByTime(1_000);
+      expect(drains()).toBe(idle);
+      expect(vi.getTimerCount()).toBe(0);
+
+      device.startVoice(4 as VoiceId, start);
+      device.stopVoice(4 as VoiceId, 0);
+      expect(vi.getTimerCount()).toBe(0);
+
+      let musicEnded = 0;
+      track.start({
+        delay: 0,
+        volumes: [1],
+        fadeIn: 0,
+        loop: false,
+        loopStart: 0,
+        loopEnd: undefined,
+        onEnded: () => musicEnded++,
+      });
+      track.pause?.();
+      expect(vi.getTimerCount()).toBe(0);
+      track.resume?.();
+      device.startVoice(5 as VoiceId, start);
+      fake.pushFinished(4, 5);
+      vi.advanceTimersByTime(50);
+      expect(ended).toEqual([2, 3, 5]);
+      expect(musicEnded).toBe(0);
+      fake.pushFinished(0x4000_0000);
+      vi.advanceTimersByTime(50);
+      expect(musicEnded).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+      vi.useRealTimers();
+    }
+    expect(fake.calls).toContainEqual(["stopVoice", 1, 0, 0]);
+  });
+
+  test("cold loops share decoding with preparation, honor changes and never revive stopped voices", async () => {
+    const fake = makeFakeAudioBindings();
+    const source = Deferred.makeUnsafe<Uint8Array<ArrayBuffer>>();
+    const backend = nativeAudio({
+      bindings: fake.bindings,
+      hostPtr: 1,
+      loadBytes: () => Deferred.await(source),
+    });
+    const scope = Effect.runSync(Scope.make());
+    const assets = await Effect.runPromise(createAssets.pipe(Scope.provide(scope)));
+    const device = await Effect.runPromise(
+      backend
+        .create({
+          busParents: [DEFAULT_BUSES.master],
+          levels: {},
+          loopPosition: () => 0.8,
+          voiceEnded: () => {
+            throw new Error("stopped loops must not report natural completion");
+          },
+        })
+        .pipe(Effect.provideService(Assets, assets), Scope.provide(scope)),
+    );
+    const path = "sfx/wind.wav";
+    const sound = assets.declare("sound", path);
+    const start = {
+      sound,
+      path,
+      bus: DEFAULT_BUSES.master,
+      volume: 1,
+      pan: 0,
+      pitch: 1,
+      loop: true,
+      from: 0,
+      duration: undefined,
+    };
+    device.startVoice(1 as VoiceId, start);
+    device.startVoice(2 as VoiceId, start);
+    device.stopVoice(1 as VoiceId, 0);
+    device.setVoice(2 as VoiceId, { volume: 0.4, pan: 0.5, pitch: 1.1 }, 0);
+    const preparation = Effect.runPromise(
+      device.prepareSounds!([sound]).pipe(Scope.provide(scope)),
+    );
+    expect(fake.calls.some(([kind]) => kind === "play")).toBe(false);
+    await Effect.runPromise(Deferred.succeed(source, new Uint8Array(24)));
+    const lease = await preparation;
+    expect(lease.inspect().kind).toBe("ready");
+    expect(fake.calls.filter(([kind]) => kind === "load")).toEqual([["load", 1, 24]]);
+    expect(fake.calls.filter(([kind]) => kind === "play")).toEqual([
+      ["play", 2, 1, DEFAULT_BUSES.master, 0.4, 0.5, 1.1, true, 0, 0.8, 0, -1],
+    ]);
+    await Effect.runPromise(Scope.close(scope, Exit.void));
+    expect(fake.calls.filter(([kind]) => kind === "unload")).toEqual([["unload", 1]]);
   });
 
   test("openMusic unloads already-loaded layers when a subsequent layer fails", async () => {
     const fake = makeFakeAudioBindings(0);
-    const assets = makeFakeAssets();
     const backend = nativeAudio({
       bindings: fake.bindings,
       hostPtr: 1,
@@ -334,10 +485,11 @@ describe("nativeAudio", () => {
     });
 
     const scope = Effect.runSync(Scope.make());
+    const assets = await Effect.runPromise(createAssets.pipe(Scope.provide(scope)));
     const device = await Effect.runPromise(
       backend
         .create({ busParents: [DEFAULT_BUSES.master], levels: {}, voiceEnded() {} })
-        .pipe(Effect.provide(assets.layer), Effect.provideService(Scope.Scope, scope)),
+        .pipe(Effect.provideService(Assets, assets), Scope.provide(scope)),
     );
 
     await expect(device.openMusic(["music/layer0.ogg", "music/bad.ogg"])).rejects.toThrow(
@@ -348,12 +500,11 @@ describe("nativeAudio", () => {
     expect(loadedCalls.length).toBe(1);
     expect(unloadedCalls).toEqual([["unload", loadedCalls[0]![1]]]);
 
-    await Effect.runPromise(Scope.close(scope, Effect.void as any));
+    await Effect.runPromise(Scope.close(scope, Exit.void));
   });
 
   test("drains sample-accurate voice completion without levels metadata and reads native sound duration", async () => {
     const fake = makeFakeAudioBindings(0);
-    const assets = makeFakeAssets();
     const endedVoices: VoiceId[] = [];
     const backend = nativeAudio({
       bindings: fake.bindings,
@@ -362,6 +513,7 @@ describe("nativeAudio", () => {
     });
 
     const scope = Effect.runSync(Scope.make());
+    const assets = await Effect.runPromise(createAssets.pipe(Scope.provide(scope)));
     const device = await Effect.runPromise(
       backend
         .create({
@@ -369,7 +521,7 @@ describe("nativeAudio", () => {
           levels: {}, // deliberately empty: no level JSON metadata
           voiceEnded: (v) => void endedVoices.push(v),
         })
-        .pipe(Effect.provide(assets.layer), Effect.provideService(Scope.Scope, scope)),
+        .pipe(Effect.provideService(Assets, assets), Scope.provide(scope)),
     );
 
     // Multi-level bus hierarchy propagated to Rust mixer
@@ -377,10 +529,17 @@ describe("nativeAudio", () => {
     expect(fake.calls).toContainEqual(["setBusParent", 2, 1]);
 
     // Non-looping SFX without levels metadata completes via audioDrainFinishedVoices
-    const soundLoader = assets.loaders.get("sound")!;
-    const soundId = await Effect.runPromise(soundLoader.load("sfx/nolevel.wav", (ask) => ask()));
+    const sound = assets.declare("sound", "sfx/nolevel.wav");
+    const lease = await Effect.runPromise(
+      device.prepareSounds!([sound]).pipe(Scope.provide(scope)),
+    );
+    expect(lease.inspect()).toMatchObject({
+      kind: "ready",
+      evidence: [{ kind: "sound", handle: sound, output: "native" }],
+    });
+    const soundId = fake.calls.find(([kind]) => kind === "load")![1] as number;
     device.startVoice(42 as VoiceId, {
-      sound: soundId,
+      sound,
       path: "sfx/nolevel.wav",
       bus: DEFAULT_BUSES.sfx,
       volume: 1,
@@ -405,7 +564,7 @@ describe("nativeAudio", () => {
       0.7,
     ]);
     fake.pushFinished(42);
-    // Any API touch (or poll tick) drains finished voices immediately
+    // Suspending or resuming the timeline also drains completed voices.
     device.setTimelineSuspended?.(false);
     expect(endedVoices).toEqual([42 as VoiceId]);
 
@@ -436,6 +595,8 @@ describe("nativeAudio", () => {
     void track.position;
     expect(endedCount).toBe(1);
 
-    await Effect.runPromise(Scope.close(scope, Effect.void as any));
+    await Effect.runPromise(Scope.close(scope, Exit.void));
+    expect(lease.inspect().kind).toBe("invalidated");
+    expect(fake.calls).toContainEqual(["unload", soundId]);
   });
 });

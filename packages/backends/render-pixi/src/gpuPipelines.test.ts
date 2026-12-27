@@ -75,7 +75,7 @@ describe("GpuPipelines", () => {
 
     let caught: unknown;
     try {
-      await pipelines.compile(h.drawable);
+      await pipelines.compile(h.drawable, () => true);
     } catch (error) {
       caught = error;
     }
@@ -95,7 +95,7 @@ describe("GpuPipelines", () => {
     });
   });
 
-  test("still surfaces rejections even if renderer.pipeline is torn down mid-compile", async () => {
+  test("still surfaces rejections when a superseded request loses its renderer mid-compile", async () => {
     const recent = ringSink();
     configureLogging({ level: "debug", sinks: [recent] });
 
@@ -106,7 +106,7 @@ describe("GpuPipelines", () => {
     });
     const pipelines = new GpuPipelines(h.renderer, h.device);
 
-    await expect(pipelines.compile(h.drawable)).rejects.toThrow(/water-ripple/);
+    await expect(pipelines.compile(h.drawable, () => false)).rejects.toThrow(/water-ripple/);
     expect(pipelines.failures).toHaveLength(1);
     expect(recent.records().some((r) => r.level === "error")).toBe(true);
   });
@@ -115,7 +115,7 @@ describe("GpuPipelines", () => {
     const h = makeMockHarness({});
     const pipelines = new GpuPipelines(h.renderer, h.device);
 
-    await pipelines.compile(h.drawable);
+    await pipelines.compile(h.drawable, () => true);
 
     expect(pipelines.failures).toHaveLength(0);
     expect(pipelines.lastError).toBeUndefined();

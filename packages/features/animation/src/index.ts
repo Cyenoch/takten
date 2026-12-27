@@ -32,6 +32,7 @@ export {
   type JointPose,
 } from "./api";
 export type * from "./modelData";
+export { ModelPose, type ModelContribution } from "./modelPose";
 export type { ClipRef3D, BoneMaskDoc, MachineLayerDoc } from "./layerSource";
 export { solveModelControls, type ModelControl3D, type ModelControlResult } from "./modelIk";
 export { SocketAttachment3D, type ModelControls } from "./modelPlayback";

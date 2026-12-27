@@ -10,7 +10,7 @@ Even after upgrading shadow cascades, specular AA, tone mapping, Bloom, and GTAO
 # What Changes
 
 - **Screen-space contact shadows**: Add an opt-in short-range screen-space raymarch pass (6–8 IGN-jittered depth taps toward the primary directional light) on `medium`/`high` tiers that eliminates Peter Panning under feet, props, and small crevices without altering shadow-map biases.
-- **Hierarchical-Z (Hi-Z) depth pyramid & roughness-aware Screen-Space Reflections (SSR)**: Build a conservative min-Z (or max-Z under reversed-Z) mip pyramid from the single-pass opaque depth buffer and perform bounded Hi-Z reflection traversal on `high` tier, sampling the roughness-mipmapped opaque scene pyramid with grazing/screen-edge/thickness attenuation and smooth fallback to local `ReflectionProbe3D` or global IBL.
+- **Hierarchical-Z (Hi-Z) depth pyramid and screen-space reflections (SSR)**. Share the opaque surface prepass with contact shadows and GTAO. On opted-in `high` views, trace the nearest-depth hierarchy against the current camera, filter opaque radiance by roughness and smoothly fall back to the existing environment lighting.
 - **Single-frame deterministic post-process edge AA (SMAA 1x & FXAA 3.11)**: Add deterministic single-frame edge anti-aliasing for non-MSAA views — 3-pass **SMAA 1x** (color/luma edge detection, embedded Area/Search LUT blending weights, neighborhood blend) on `medium`/`high` and **FXAA 3.11** on `low` — with zero temporal history buffers, zero ghosting, and identical frame-by-frame determinism across replays.
 - **Physical camera optics (auto-exposure, Bokeh DoF, and 3D LUT color grading)**: Add opt-in presentation-only camera optics inside the linear HDR post-processing pipeline (`unify-linear-spatial-post-processing`): log-luminance histogram auto-exposure with bright/dark adaptation rates, depth-guided near/far-separated Bokeh Depth-of-Field, and `.cube` / `16^3`–`32^3` 3D LUT color grading (`Lut3DNode` on WebGPU, `sampler3D` on WebGL2).
 
@@ -23,8 +23,8 @@ Even after upgrading shadow cascades, specular AA, tone mapping, Bloom, and GTAO
 
 # Impact
 
-- **Affected packages**: `packages/features/graphics3d`, `packages/core/render`, `packages/core/assets`, `packages/tools/media`, `packages/backends/render-pixi`.
-- **Dependencies**: Reuses Three.js `0.188.0` bundled `SMAANode`, `FXAANode`, `Lut3DNode`, and `DepthOfFieldNode` patterns on WebGPU alongside `#version 300 es` GLSL shaders on WebGL2. Zero new runtime dependencies.
+- **Affected packages** include `packages/features/graphics3d`, `packages/render`, `packages/assets`, `packages/tools/media`, `packages/backends/render-pixi` and `packages/tools/build`.
+- **Dependencies** include the existing Pixi fullscreen passes for display AA, matched WGSL and high-precision GLSL ES 3.00 shaders, and the SMAA 1x area and search data. Camera optics can reuse Three.js `0.188.0` bundled `Lut3DNode` and `DepthOfFieldNode` patterns on WebGPU. The change adds no runtime package.
 - **Determinism**: Presentation-only post-processing and screen-space shading; single-frame edge AA guarantees deterministic per-frame outputs without temporal divergence; auto-exposure smoothing is presentation-only and never mutates simulation state.
 
 # Non-Goals

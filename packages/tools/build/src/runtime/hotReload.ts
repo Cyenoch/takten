@@ -182,10 +182,18 @@ const describeInputs = (list: readonly { readonly name: string; readonly byteLen
   list.map((r) => `${r.name}:${r.byteLength}`).join(", ");
 
 function cloneMasterInputs(recording: Recording): Recording {
+  let previous: Uint8Array | undefined;
+  let copy: Uint8Array | undefined;
   return {
     ...recording,
     inputs: recording.inputs.map((input) => ({ ...input })),
-    steps: recording.steps.map((step) => ({ input: step.input.slice(), hash: step.hash })),
+    steps: recording.steps.map(({ input, hash }) => {
+      if (!copy || input !== previous) {
+        previous = input;
+        copy = new Uint8Array(input);
+      }
+      return { input: copy, hash };
+    }),
   };
 }
 
@@ -338,7 +346,7 @@ export function hotReplay(
   }
 
   // Discard any snapshots from the previous layout before stepping or hooking input.
-  checkpoints?.claim("");
+  checkpoints?.clear();
   const release = suspendInputHooks(app, prepared.inputHooks, reference);
   let replayedSteps = 0;
   try {

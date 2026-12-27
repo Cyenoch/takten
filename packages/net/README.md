@@ -114,7 +114,7 @@ const steps = Math.ceil((farthest + secondFarthest + jitter) / (1000 / stepRate)
 const maxPrediction = Math.min(16, Math.max(12, steps));
 ```
 
-Each machine reserves `maxPrediction + 1` local history slots. Prediction windows of up to two steps use full storage. Longer windows share unchanged pages. Override either with the local `netPlugin` option `history: { storage: "pages", maxBytes: 48 * 1024 ** 2 }` or select `"full"` on the same layout. `session.stats.history` reports the [ring storage budget](../ecs/README.md#snapshots-and-determinism). Spectators load self-contained canonical checkpoints. Time is only spent when input arrives late: far apart, one correction runs up to `maxPrediction` steps in one frame. Measured with Box2D on an Apple M5 Pro, median and 99th percentile in milliseconds:
+Each machine reserves `maxPrediction + 1` local history slots. Prediction windows of up to two steps use full storage. Longer windows share unchanged pages. Override either with the local `netPlugin` option `history: { storage: "pages" }` or select `"full"` on the same layout. `session.stats.history` reports [ring memory use](../ecs/README.md#snapshots-and-determinism). Spectators load self-contained canonical checkpoints. Time is only spent when input arrives late: far apart, one correction runs up to `maxPrediction` steps in one frame. Measured with Box2D on an Apple M5 Pro, median and 99th percentile in milliseconds:
 
 | Steps run again         | 8         | 12        | 16        |
 | ----------------------- | --------- | --------- | --------- |
@@ -180,7 +180,7 @@ Restoring the World and running 8 steps again, median and 99th percentile in mil
 | Bouncing bodies (1.1 MB)         | 4.4 / 6.7                  | 4.7 / 5.9    |
 | Bodies in a pile (1.3 MB)        | 4.9 / 7.2                  | 4.9 / 6.8    |
 
-About one second of state copies is kept to compare with the host: 8 of them by default, 62 with `checkpointEvery: 1`. Prediction history has a separate storage budget.
+About one second of state copies is kept to compare with the host: 8 of them by default, 62 with `checkpointEvery: 1`. Prediction history follows the local prediction window.
 
 ## Replication
 
@@ -269,7 +269,13 @@ Set `server.prediction` in `takten.json` to this module's project-relative path.
 
 Call `hostWorld` with the authenticated `resolvePeerAuth`, `maxPlayers: remotePlayers + 1` and `maxSpectators: 0`. Share actors on the host and call `world.bindHost(session, projection)`. The projection consumes one resolved command per seat, supplies the complete private state and returns one visibility priority per public actor. If placement takes several steps, return false from `placed(seat)` until it completes. Use `session.send(message, payload, seat, action)` after applying recipient policy. Set `disposition` on a terminal message to its action-kind field and preserve the original actor, generation and sequence across delayed outcomes.
 
+`priority(id, seat, known)` returns `"hidden"`, `"urgent"`, `"near"` or `"far"`. The host sends removals first, then urgent, near and far changes. Actors at the same priority take turns independently for each recipient. An accepted or queued delta moves its actors to the back. If the transport declines a write or a whole record cannot fit, the actor keeps its turn for the latest visible state. Smaller records can fill the remaining space. Higher priorities and backpressure can exhaust the available budget.
+
+Declare the same sparse component capacities on both roles. The handshake checks these limits. Each recipient can reuse a row in the packet that releases it or in a later packet. When actors exchange rows at the same priority, the host reserves space for the releases needed by the actor that has waited longest. A release alone keeps the holder's other changes in line. If a transfer spans packets, the host can hold one row in each affected component for the waiting actor. Other components and spare rows remain available, including for actors entering view. A component can be absent until installation on its new holder. Prediction uses the reliable lane on transports where datagrams can be lost or reordered.
+
 On the other end, call `world.bindClient(joinWorld(app, options))` once. After `firstTick` is defined, call `submit(command, displayedTick)` once per input step. Read `state()` for local prediction, `checkpoint()` for committed private state and `sampleRemote(id, displayedTick)` for a spatial declaration. A third `true` argument to `submit` suppresses new input. An absent public component yields no motion sample. Release the binding by closing its session or App scope.
+
+Subscribe with `onCheckpoint(frame => …)` to observe every accepted checkpoint in order. The matching public entities are available via `session.entity(id)` during the callback. This lets a game discard a queued effect when its source disappears and returns during one display frame. A multipart baseline triggers one callback after assembly and before its buffered events. Prediction reconciles after draining the packets. Call the returned function to unsubscribe.
 
 The binding drives the client fixed-step accumulator. It drains ordered replica changes and events before sampling, then corrects from the newest private checkpoint, including changes with an unchanged input ACK. The 64-record history retains canonical commands. Up to 16 pending steps replay synchronously. Longer suffixes replay eight per frame with the previous complete pose visible. A gap, 33 pending commands or three stalled frames requests a fresh baseline. Keep model transitions pure and pass an originating input sequence to `emit` for a delayed action.
 
@@ -303,7 +309,7 @@ Use the codecs and replica helpers from `@takten/net/testing` to verify a game's
 
 `Transport` carries bytes between the host and its clients, reliably or not. The package contains no address, key or secret.
 
-`send(peer, bytes, reliable)` returns `accepted` or `queued` when the adapter owns the exact byte range. A queued write waits for drain before the next submission. Report it through `isBackpressured(peer)`. Return `dropped` for a declined write and `closed` for a retired connection. A failed reliable write ends that generation. Replaceable changes stay dirty until accepted. Return `undefined` from `waitingBytes` when the host has no byte counter.
+`send(peer, bytes, reliable)` returns `accepted` or `queued` when the adapter owns the exact byte range. A queued write waits for drain before the next submission. Report it through `isBackpressured(peer)`. Return `dropped` for a declined write and `closed` for a retired connection. A failed required write ends that generation. Replaceable changes stay dirty until accepted, including prediction deltas on a reliable lane. Return `undefined` from `waitingBytes` when the host has no byte counter.
 
 Pass the verified ticket as `expectedRoom` on join, reconnect or live replacement. Welcome establishes identity. Predicted clients receive `activated` after complete baseline installation and control start, or with `control: false` for a result-only view. Check `firstTick` before submitting input. A state gap of 250 ms sets `stats().blocked`. A playing connection with 1.5 seconds of silence emits `lost`.
 
@@ -313,7 +319,7 @@ Pass the verified ticket as `expectedRoom` on join, reconnect or live replacemen
 
 For development there is a relay: `bun packages/tools/relay/src/main.ts` (`--port 4710 --host localhost`). **It is not a production service**: no TLS, no accounts, one process, and limits that stop accidents, not attackers. A real one speaks the frames in `src/relayProtocol.ts`.
 
-To try a game on one computer as if the connection was bad, put `badConnection(transport, { clock: platform.clock, latency: 60, jitter: 20, loss: 0.03 })` in front of any transport. `bandwidth` limits the bytes per second. The conditions apply to what this end sends, so wrap both ends. Reliable messages never overtake each other. `cut()` stops both directions without telling anybody, and `restore()` lets through what was held up.
+To try a game on one computer as if the connection was bad, put `badConnection(transport, { clock: platform.clock, latency: 60, jitter: 20, loss: 0.03 })` in front of any transport. `bandwidth` limits the bytes per second. The conditions apply to what this end sends, so wrap both ends. Reliable messages never overtake each other. The simulator inherits `transport.lossy` by default. Set `lossy: false` to keep all accepted messages in order, including over a lossy transport. `cut()` stops both directions without telling anybody, and `restore()` lets through what was held up.
 
 The relay lets one address join 30 times and try 10 wrong codes per minute, and closes a connection that sends more than 1 MB or 2000 messages per second for a while. Tests and tools that run faster than real time raise the limits in `startRelay`.
 

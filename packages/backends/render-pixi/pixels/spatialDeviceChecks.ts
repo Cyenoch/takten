@@ -1,9 +1,10 @@
-import { PhysicalResourceLedger } from "@takten/render";
+import { PhysicalResourceLedger, type SurfaceProgram } from "@takten/render";
 import { Effect, Exit } from "effect";
 import {
   BufferImageSource,
   Container,
   ExternalSource,
+  ImageSource,
   Rectangle,
   RenderTexture,
   Sprite,
@@ -11,24 +12,126 @@ import {
 } from "pixi.js";
 import {
   DataTexture,
+  DirectionalLight,
   CanvasTexture,
   RepeatWrapping,
   SRGBColorSpace,
   Mesh,
   MeshBasicMaterial,
+  MeshStandardMaterial,
   OrthographicCamera,
   PlaneGeometry,
   Scene,
 } from "three";
 import { openWebGL2, type RendererOptions } from "../src/device";
+import type { SpatialDevice } from "../src/three/device";
+import { gpuCaps } from "../src/gpuCaps";
 import { shareModelTextures } from "../src/three/modelTextures";
 import { measureScene } from "../src/three/measure";
 import { loadWebGPU } from "../src/programs";
-import { check, close } from "./report";
+import { check, close, shots } from "./report";
 import { BACKEND } from "./scene";
 import { checkIdBytes } from "./spatialPickChecks";
+import { checkSpatialFiltering } from "./spatialFiltering";
 
 const neutral = { clearColor: 0, clearAlpha: 0, exposure: 1, filmic: false };
+
+declare const TEST_OPAQUE_COLOR: SurfaceProgram;
+declare const TEST_LENS: SurfaceProgram;
+
+function checkOpaqueSnapshot(
+  device: SpatialDevice,
+  read: (
+    texture: Texture,
+    background?: number,
+    shot?: string,
+  ) => (x: number, y: number) => number[],
+) {
+  const camera = new OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 3;
+  const scene = new Scene();
+  const sun = new DirectionalLight();
+  sun.position.set(0, 0, 4);
+  sun.shadow.mapSize.set(64, 64);
+  sun.castShadow = true;
+  // A receiver requests the shadow map. Pure emission keeps the reference colors fixed.
+  const wall = new Mesh(
+    new PlaneGeometry(2, 2),
+    new MeshStandardMaterial({ color: 0, metalness: 1, emissive: 0x0000ff }),
+  );
+  wall.receiveShadow = true;
+  const slots = [
+    new MeshBasicMaterial({ color: 0xff0000, alphaTest: 0.5 }),
+    new MeshBasicMaterial({ color: 0x00ff00, alphaHash: true }),
+    new MeshBasicMaterial({ color: 0xff0000, transparent: true, opacity: 0.5, depthWrite: false }),
+  ];
+  const panel = new Mesh(new PlaneGeometry(1, 2, 1, 3), slots);
+  for (let i = 0; i < slots.length; i++) panel.geometry.addGroup(i * 6, 6, i);
+  panel.position.set(0.5, 0, 0.5);
+  panel.castShadow = true;
+  const color = device.createProgram(TEST_OPAQUE_COLOR);
+  const both = device.createProgram(TEST_LENS);
+  color.update({ time: 0, uniforms: {} });
+  both.update({ time: 0, uniforms: { shift: [0.5, 0] } });
+  const lens = new Mesh(new PlaneGeometry(1, 2), color.material);
+  lens.position.set(-0.5, 0, 1);
+  const foreground = new Mesh(new PlaneGeometry(0.2, 0.2), new MeshBasicMaterial());
+  foreground.position.set(-0.5, 0, 1.5);
+  scene.add(sun, wall, panel, lens, foreground);
+  const previous = device.renderer.shadowMap.enabled;
+  device.renderer.shadowMap.enabled = true;
+  try {
+    for (const program of [color, both]) {
+      const label = program.shader.spatial.depth ? "color-depth" : "color";
+      let main = 0;
+      let shadow = 0;
+      panel.onAfterRender = (_renderer, _scene, eye) => {
+        if (eye === camera) main++;
+      };
+      panel.onAfterShadow = () => {
+        shadow++;
+      };
+      lens.material = program.material;
+      device.beginFrame(1 / 60, "high");
+      const texture = device.draw(scene, camera, scene, 64, 64, {
+        ...neutral,
+        programs: [program],
+      });
+      const at = read(texture, 0, "spatial-opaque-" + label);
+      const colors = [at(16, 10), at(8, 32), at(16, 54), at(48, 54), at(16, 32)];
+      check(
+        label + " lens sees masked and hashed slots before glass and preserves foreground depth",
+        close(colors, [
+          [255, 0, 0, 255],
+          [0, 255, 0, 255],
+          [0, 0, 255, 255],
+          [188, 0, 188, 255],
+          [255, 255, 255, 255],
+        ]),
+        colors,
+      );
+      check(
+        label + " snapshot draws and casts each mixed-material slot once, including glass",
+        main === 3 && shadow === 3 && device.captures === 1,
+        { main, shadow, captures: device.captures },
+      );
+    }
+  } finally {
+    device.renderer.shadowMap.enabled = previous;
+    device.release(scene);
+    for (const material of [
+      ...slots,
+      wall.material,
+      color.material,
+      both.material,
+      foreground.material,
+    ])
+      material.dispose();
+    for (const mesh of [panel, wall, lens, foreground]) mesh.geometry.dispose();
+    sun.dispose();
+    scene.dispose();
+  }
+}
 
 async function openDevice() {
   const canvas = document.createElement("canvas");
@@ -176,7 +279,7 @@ export async function spatialDeviceChecks() {
     new Sprite({ texture: Texture.WHITE, tint: 0xffff00, width: 4, height: 4 }),
   );
   const target = RenderTexture.create({ width: 64, height: 64 });
-  const read = (texture: Texture, background = 0) => {
+  const read = (texture: Texture, background = 0, shot?: string) => {
     picture.texture = texture;
     renderer.render({
       container: layer,
@@ -185,6 +288,13 @@ export async function spatialDeviceChecks() {
       clearColor: [background, background, background, 1],
     });
     const { pixels } = renderer.extract.pixels({ target });
+    if (shot) {
+      const image = document.createElement("canvas");
+      image.width = image.height = 64;
+      const frame = new ImageData(new Uint8ClampedArray(pixels), 64, 64);
+      image.getContext("2d")!.putImageData(frame, 0, 0);
+      shots[shot] = image.toDataURL();
+    }
     return (x: number, y: number) =>
       Array.from(pixels.subarray((y * 64 + x) * 4, (y * 64 + x) * 4 + 4));
   };
@@ -227,6 +337,47 @@ export async function spatialDeviceChecks() {
     if (device)
       check("mixed WebGPU uses native submission", !!gpu && !opened.frameScope, opened.backend);
     device?.pushErrorScope("validation");
+    const edge: number =
+      device?.limits.maxTextureDimension2D ?? gl!.getParameter(gl!.MAX_TEXTURE_SIZE);
+    const depth: number =
+      device?.limits.maxTextureArrayLayers ?? gl!.getParameter(gl!.MAX_ARRAY_TEXTURE_LAYERS);
+    for (const [width, height, layers] of [
+      [edge + 1, 1, 1],
+      [1, edge + 1, 1],
+      [1, 1, depth + 1],
+    ] as const) {
+      const array = layers > 1;
+      const label = array ? "stone.layers.png" : "weights.srgba.png";
+      const texture = new Texture({
+        source: new BufferImageSource({
+          label,
+          width,
+          height,
+          arrayLayerCount: layers,
+          viewDimension: array ? "2d-array" : "2d",
+          format: array ? "rgba8unorm" : "rgba8unorm-srgb",
+          resource: new Uint8Array(width * height * layers * 4),
+        }),
+      });
+      const created = ledger.snapshot().textures.created;
+      let message = "";
+      try {
+        spatial.sample(texture, array ? "layers" : "color");
+      } catch (error) {
+        message = String(error);
+      } finally {
+        texture.destroy(true);
+      }
+      const size = `${width}x${height}x${layers}`;
+      check(
+        `oversized material ${size} reports the device limit before allocating`,
+        message.includes(label) &&
+          message.includes(size) &&
+          message.includes(String(array ? depth : edge)) &&
+          ledger.snapshot().textures.created === created,
+        { message, edge, depth, created, after: ledger.snapshot().textures.created },
+      );
+    }
     const before = gpu?.info.frame ?? 0;
     spatial.beginFrame(1 / 60);
     await checkIdBytes(spatial);
@@ -425,6 +576,25 @@ export async function spatialDeviceChecks() {
       spatial.draw(scene, camera, key, 64, 64, { ...neutral, clearColor: 0xff88aa }),
     )(32, 32);
     check("zero alpha discards RGB", close([transparent], [[0, 0, 0, 255]]), transparent);
+    // Read the linear scene as a texture before the post chain converts to sRGB.
+    // sRGB 128 is 0.216 in linear space, or 28/255 at half coverage.
+    const linear = [0, 0.5, 1].flatMap((clearAlpha) => {
+      const texture = spatial.draw(scene, camera, key, 64, 64, {
+        ...neutral,
+        linearOutput: true,
+        clearColor: 0x808080,
+        clearAlpha,
+      });
+      return [read(texture)(32, 32), read(texture, 1)(32, 32)];
+    });
+    check(
+      "linear output preserves premultiplied coverage over black and white",
+      close(
+        linear,
+        [0, 255, 28, 155, 55, 55].map((value) => [value, value, value, 255]),
+      ),
+      linear,
+    );
     const clear = spatial.draw(scene, camera, key, 64, 64, {
       ...neutral,
       clearColor: 0x804020,
@@ -494,6 +664,8 @@ export async function spatialDeviceChecks() {
     for (const texture of sharedImages) texture.dispose();
     repeat.dispose();
     image.width = image.height = 1;
+    checkOpaqueSnapshot(spatial, read);
+    checkSpatialFiltering(spatial, read, gpuCaps(renderer, "web").maxAnisotropy);
     far.material.transparent = true;
     far.material.needsUpdate = true;
     for (const [index, tint] of [0x804020, 0x208040, 0x402080, 0x808080].entries()) {
@@ -690,25 +862,126 @@ export async function spatialDeviceChecks() {
     const beforeSky = spatial.targetBytes();
     const sky = RenderTexture.create({ width: 128, height: 64 });
     const secondSky = RenderTexture.create({ width: 128, height: 64 });
-    const observeSky = (texture: RenderTexture) => {
-      renderer.render({ container: pattern, target: texture, clear: true });
-      spatial.refresh(texture);
-      return spatial.sample(texture, "environment");
+    const lighting = new Scene();
+    const metal = new Mesh(
+      new PlaneGeometry(1, 1),
+      new MeshStandardMaterial({ metalness: 1, roughness: 0.1 }),
+    );
+    lighting.add(metal);
+    const skyContent = new Container();
+    const show = (color: number) => {
+      renderer.render({ container: skyContent, target: sky, clear: true, clearColor: color });
+      spatial.refresh(sky);
+      lighting.background = spatial.sample(sky, "sky");
+      lighting.environment = spatial.sample(sky, "environment");
+      const frame = read(spatial.draw(lighting, camera, key, 64, 64, neutral));
+      return [frame(8, 8), frame(32, 32)];
     };
-    const firstSky = observeSky(sky);
+    const events: { kind: string; owner: string; bytes: number }[] = [];
+    const stop = ledger.trace(({ kind, owner, bytes }) => {
+      if (owner.startsWith("spatial.environment") || owner === "spatial.sample")
+        events.push({ kind, owner, bytes });
+    });
+    const warm = show(0xff0000);
+    const firstSky = lighting.environment;
     const one = spatial.targetBytes() - beforeSky;
     const shared = spatial.sample(sky, "environment");
-    const refreshedSky = observeSky(sky);
+    const cool = show(0x00ff00);
+    const refreshedSky = lighting.environment;
     const reused = spatial.targetBytes() - beforeSky;
-    observeSky(secondSky);
+    renderer.render({ container: skyContent, target: secondSky, clear: true });
+    spatial.sample(secondSky, "environment");
+    spatial.sample(secondSky, "sky");
     const two = spatial.targetBytes() - beforeSky;
     sky.destroy(true);
     const remaining = spatial.targetBytes() - beforeSky;
     secondSky.destroy(true);
     const released = spatial.targetBytes() - beforeSky;
+    stop();
+    skyContent.destroy();
+
+    const panoramaCanvas = document.createElement("canvas");
+    panoramaCanvas.width = 256;
+    panoramaCanvas.height = 64;
+    const paintImage = panoramaCanvas.getContext("2d")!;
+    paintImage.fillStyle = "red";
+    paintImage.fillRect(0, 0, 256, 64);
+    const sourceImage = () => new ImageSource({ resource: panoramaCanvas });
+    const panorama = new Texture({ source: sourceImage() });
+    const backdrop = new Texture({ source: sourceImage(), frame: new Rectangle(128, 0, 128, 64) });
+    const idle = new Texture({ source: sourceImage() });
+    const lightMap = spatial.sample(panorama, "environment");
+    const backdropMap = spatial.sample(backdrop, "sky");
+    spatial.sample(idle);
+    const unloaded: string[] = [];
+    // Age the three resident images together, as if the last Pixi render preceded a pause.
+    const { gc } = renderer;
+    gc.now = performance.now() - gc.maxUnusedTime;
+    for (const [name, texture] of Object.entries({ panorama, backdrop, idle })) {
+      gc.addResource(texture.source, "resource");
+      texture.source.on("unload", () => unloaded.push(name));
+    }
+    const showImages = (view: object) => {
+      spatial.beginView();
+      lighting.environment = spatial.sample(panorama, "environment");
+      lighting.background = spatial.sample(backdrop, "sky");
+      const frame = read(spatial.draw(lighting, camera, view, 64, 64, neutral));
+      return [frame(8, 8), frame(32, 32)];
+    };
+    spatial.beginFrame(1 / 60);
+    const mainView = showImages(key);
+    gc.run();
+    const secondView = showImages(other);
+    check(
+      "collection keeps the active environment and cropped sky across views and unloads the idle image",
+      unloaded.length === 1 &&
+        unloaded[0] === "idle" &&
+        lighting.environment === lightMap &&
+        lighting.background === backdropMap &&
+        close(mainView, secondView) &&
+        close(mainView, warm),
+      { unloaded, mainView, secondView },
+    );
+    paintImage.fillStyle = "lime";
+    paintImage.fillRect(0, 0, 256, 64);
+    panorama.source.update();
+    const previousSource = backdrop.source;
+    backdrop.source = sourceImage();
+    previousSource.destroy();
+    const replaced = showImages(key);
+    panorama.source.unload();
+    const remainingEnvironment = spatial.textureCosts?.().environmentBytes;
+    const reloaded = showImages(other);
+    check(
+      "a hot sky replacement and an environment update survive explicit unload and reload",
+      close(replaced, cool) && remainingEnvironment === 0 && close(reloaded, cool),
+      { replaced, remainingEnvironment, reloaded },
+    );
+    spatial.release(other);
+    for (const texture of [panorama, backdrop, idle]) texture.destroy(true);
+    metal.material.dispose();
+    metal.geometry.dispose();
+    lighting.dispose();
+    check(
+      "a refreshed live sky updates the background and metal reflection when the sky reads first",
+      warm.every(([r, g]) => r! > 225 && g! < 3) && cool.every(([r, g]) => g! > 225 && r! < 3),
+      { warm, cool },
+    );
     // Six RGBA16F faces, with levels 256..1 for conversion and 256..8 for lighting.
     const scratch = 4_194_288;
-    const perSky = 128 * 64 * 8 + 4_193_280;
+    const sourceBytes = 43_692; // One sRGB 128×64 chain through 1×1.
+    const cube = 4_193_280;
+    const perSky = sourceBytes + cube;
+    const expected = [sourceBytes, sourceBytes, cube, cube, scratch];
+    const ledgerMatches = (kind: string) => {
+      const bytes = events
+        .filter((entry) => entry.kind === kind)
+        .map((entry) => entry.bytes)
+        .sort((a, b) => a - b);
+      return (
+        bytes.length === expected.length && bytes.every((value, index) => value === expected[index])
+      );
+    };
     check(
       "environment maps share one scratch cube, reuse filtered mips and release both",
       firstSky === shared &&
@@ -717,8 +990,10 @@ export async function spatialDeviceChecks() {
         reused === one &&
         two === one + perSky &&
         remaining === one &&
+        ledgerMatches("create") &&
+        ledgerMatches("release") &&
         released === 0,
-      { one, reused, two, remaining, released },
+      { one, reused, two, remaining, released, events },
     );
     if (gl) {
       const error = gl.getError();

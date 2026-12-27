@@ -1,7 +1,7 @@
 import type { authorityInputs } from "./authorityInput";
 import { ByteWriter, type ByteReader } from "./bytes";
 import type { Peer } from "./replication";
-import type { ProjectedRecord } from "./replicas";
+import { SparseView, type PendingTransfers, type ProjectedRecord } from "./replicas";
 import type { ActionIdentity, HostProjection, SeatInput, SelfFrame } from "./prediction";
 import {
   PredictionLink,
@@ -27,9 +27,9 @@ import { sameBytes } from "./stream";
 import { isCongested } from "./transport";
 
 type Phase<S> =
-  | { kind: "loading" | "ready" | "ended" | "retired" }
+  | { kind: "loading" | "ready" | "starting" | "ended" | "retired" }
   | { kind: "sending"; self: SelfFrame<S>; parts: ProjectedRecord[][]; next: number; since: number }
-  | { kind: "awaiting"; tick: number; death: boolean }
+  | { kind: "awaiting"; tick: number; death: boolean; since: number }
   | { kind: "playing"; firstTick: number };
 
 class Seat<C, S> {
@@ -49,9 +49,10 @@ class Seat<C, S> {
   stagedBytes = 0;
   overflow = false;
   eventBytes = 0;
-  pressure: { since: number; level: "reduced" | "paused" } | undefined;
+  pressure: { since: number; lastAck: number; level: "reduced" | "paused" } | undefined;
   deferredAt: number | undefined;
   readonly link: PredictionLink;
+  readonly sparse?: SparseView;
   constructor(
     context: PredictionContext,
     readonly peer: Peer,
@@ -59,6 +60,8 @@ class Seat<C, S> {
   ) {
     const { snapshotRate, stepRate } = context.profile;
     this.link = new PredictionLink(context, peer, snapshotRate, stepRate);
+    if (context.config.components.some(({ def }) => def.storage === "sparse"))
+      this.sparse = new SparseView(context.config.components);
   }
   depth() {
     let n = 0;
@@ -67,6 +70,7 @@ class Seat<C, S> {
   }
   reset(gen: number) {
     this.phase = { kind: "ready" };
+    this.deferredAt = undefined;
     this.gen = gen;
     this.ack = this.skipped = this.missing = this.deep = 0;
     this.previous = undefined;
@@ -80,6 +84,27 @@ interface StagedEvent {
   readonly to: number;
   readonly action: ActionIdentity;
   readonly terminal?: string;
+}
+
+function selectRecords(
+  records: readonly ProjectedRecord[],
+  size: number,
+  reserve?: ReturnType<SparseView["reserveRows"]>,
+) {
+  const selected: ProjectedRecord[] = [];
+  for (let record of records) {
+    const limit = record.priority <= 1 ? 2048 : 1232;
+    const available = (selected.length ? limit : 2048) - size;
+    if (selected.length === 255 || available <= 0) break;
+    if (reserve) {
+      const reserved = reserve(record, available, limit - size, 255 - selected.length);
+      if (!reserved) continue;
+      record = reserved;
+    } else if (record.bytes.length > available) continue;
+    selected.push(record);
+    size += record.bytes.length;
+  }
+  return selected;
 }
 
 /** Session-local input timelines. No sequence is consumed until the committed step hook. */
@@ -212,12 +237,8 @@ export class PredictionHost<C, S> implements PredictionSession {
           s.phase = { kind: this.lives.get(s.seat) === "retired" ? "retired" : "ended" };
           return;
         }
-        const roundTrip = Math.ceil(((peer.link.rtt ?? 0) * this.ctx.profile.stepRate) / 1000);
-        // Leave room for one 30 Hz display cycle between start receipt and production.
-        const firstTick = this.tick + (roundTrip ? roundTrip + 3 : 2);
-        s.phase = { kind: "playing", firstTick };
-        s.link.control(this.tick, s.gen, { op: "start", firstTick });
-        this.due = true;
+        if (s.link.waitingForDrain) s.phase = { kind: "starting" };
+        else this.start(s);
       } else {
         requireWire(op === "resync" && !!gen, "unexpected host-only control");
         s.link.accept(h);
@@ -263,6 +284,14 @@ export class PredictionHost<C, S> implements PredictionSession {
       this.due = true;
     for (const record of additions) s.records.set(record.frame.inputSeq, record);
     while (s.records.size > 64) s.records.delete(Math.min(...s.records.keys()));
+  }
+  private start(s: Seat<C, S>) {
+    const roundTrip = Math.ceil(((s.peer.link.rtt ?? 0) * this.ctx.profile.stepRate) / 1000);
+    // Schedule from the actual send, allowing one 30 Hz display cycle for input production.
+    const firstTick = this.tick + (roundTrip ? roundTrip + 3 : 2);
+    s.phase = { kind: "playing", firstTick };
+    s.link.control(this.tick, s.gen, { op: "start", firstTick });
+    this.due = true;
   }
   beforeStep() {
     this.candidates.length = 0;
@@ -446,6 +475,7 @@ export class PredictionHost<C, S> implements PredictionSession {
     part: Part,
     records: ProjectedRecord[],
     now: number,
+    waiting?: PendingTransfers,
   ) {
     const bytes = snapshotBytes(
       s.link.header(self.tick),
@@ -455,45 +485,63 @@ export class PredictionHost<C, S> implements PredictionSession {
       records.map((r) => r.bytes),
     );
     if (!s.link.write(bytes, part !== "delta")) return false;
-    this.ctx.replicas.acceptProjection(
-      s.peer.delivery,
-      records,
-      now,
-      part === "first" || part === "only",
-    );
+    const reset = part === "first" || part === "only";
+    this.ctx.replicas.acceptProjection(s.peer.delivery, records, now, reset);
+    s.sparse?.accept(records, reset, waiting);
+    if (reset) s.peerGen = self.controlGen;
+    if (part === "last" || part === "only")
+      s.phase = {
+        kind: "awaiting",
+        since: now,
+        tick: self.tick,
+        death: self.correction === "death",
+      };
     return true;
   }
   private pressure(s: Seat<C, S>, now: number) {
     const transport = this.ctx.transport();
     const queued = transport.isBackpressured?.(s.peer.id);
     const bytes = transport.waitingBytes(s.peer.id);
-    const pending = bytes === undefined ? s.link.unansweredSince : s.deferredAt;
-    const age = pending === undefined ? 0 : now - pending;
-    const paused = queued || (bytes !== undefined && bytes > 16384) || age > 150;
-    if (!s.pressure && (paused || age > 50 || (bytes !== undefined && bytes >= 4096)))
-      s.pressure = { since: pending ?? now, level: "reduced" };
+    // Installation has its own deadline. Only live streams need delivery feedback.
+    const unanswered =
+      bytes === undefined && (s.phase.kind === "playing" || s.phase.kind === "ended")
+        ? s.link.unansweredSince
+        : undefined;
+    const ackAge = unanswered === undefined ? 0 : now - unanswered;
+    // Allow one measured round trip for receipts, never for local queueing.
+    const ackDelay = Math.max(0, ackAge - (s.peer.link.rtt ?? 0));
+    const age = s.deferredAt === undefined ? ackDelay : now - s.deferredAt;
+    if (
+      !s.pressure &&
+      (queued || age > 50 || ackAge >= 1000 || (bytes !== undefined && bytes >= 4096))
+    ) {
+      s.pressure = {
+        since: s.deferredAt ?? (queued ? now : (unanswered ?? now)),
+        lastAck: s.link.acknowledgedPacket,
+        level: "reduced",
+      };
+    }
+
     const pressure = s.pressure;
-    if (!pressure) return "normal";
-    const drained =
-      !queued &&
-      (bytes === undefined
-        ? s.link.lastProgress !== undefined && s.link.lastProgress > pressure.since && age <= 50
-        : bytes <= 2048 && (s.deferredAt === undefined || pressure.level === "paused"));
-    if (drained) {
-      s.pressure = undefined;
-      if (pressure.level === "paused" && s.phase.kind === "playing") {
-        s.deferredAt = undefined;
-        this.reset(s, 6);
+    const progress = !pressure || s.link.acknowledgedPacket > pressure.lastAck;
+    if (pressure) {
+      const drained = bytes === undefined ? progress && ackDelay <= 50 : bytes <= 2048;
+      if (!queued && drained && (age <= 50 || pressure.level === "paused")) {
+        s.pressure = undefined;
+        if (pressure.level === "paused" && s.phase.kind === "playing") this.reset(s, 6);
+        return "normal";
       }
-      return "normal";
+      const elapsed = now - pressure.since;
+      if (elapsed >= 1000) {
+        this.ctx.drop(s.peer, "room write stalled");
+        return "paused";
+      }
+      const blockedMs = queued || bytes !== undefined ? elapsed : age;
+      if ((bytes !== undefined && bytes > 16384) || blockedMs > 150) pressure.level = "paused";
     }
-    const elapsed = now - pressure.since;
-    if (elapsed >= 1000) {
-      this.ctx.drop(s.peer, "room write stalled");
-      return "paused";
-    }
-    if (paused || elapsed > 150) pressure.level = "paused";
-    return pressure.level;
+    // A quiet player or observer has no input packet to carry a receipt.
+    if (bytes === undefined && (ackAge > 50 || !progress)) s.link.ping(this.tick, s.peerGen);
+    return pressure?.level ?? "normal";
   }
 
   frame() {
@@ -512,27 +560,28 @@ export class PredictionHost<C, S> implements PredictionSession {
         this.ctx.drop(s.peer, "baseline send timeout");
         continue;
       }
+      if (s.phase.kind === "awaiting" && now - s.phase.since >= 1000) {
+        this.ctx.drop(s.peer, "baseline acknowledgement timeout");
+        continue;
+      }
       if (
         s.events.length ||
         pressure === "paused" ||
         isCongested(this.ctx.transport(), s.peer.id)
       ) {
+        if (due && (s.phase.kind === "playing" || s.phase.kind === "ended")) s.deferredAt ??= now;
         continue;
       }
       if (s.phase.kind === "loading" || s.phase.kind === "awaiting" || s.phase.kind === "retired")
         continue;
+      if (s.phase.kind === "starting") {
+        this.start(s);
+        continue;
+      }
       if (s.phase.kind === "sending") {
         const phase = s.phase;
         const part = phase.next === phase.parts.length - 1 ? "last" : "middle";
-        if (
-          this.send(s, phase.self, part, phase.parts[phase.next]!, now) &&
-          ++phase.next === phase.parts.length
-        )
-          s.phase = {
-            kind: "awaiting",
-            tick: phase.self.tick,
-            death: phase.self.correction === "death",
-          };
+        if (this.send(s, phase.self, part, phase.parts[phase.next]!, now)) phase.next++;
         continue;
       }
       if (
@@ -552,6 +601,7 @@ export class PredictionHost<C, S> implements PredictionSession {
         continue;
       }
       const baseline = s.phase.kind === "ready";
+      const splits = baseline ? undefined : s.sparse?.resumeTransfers();
       const records = this.results.has(s.seat)
         ? []
         : this.ctx.replicas.project(
@@ -563,28 +613,28 @@ export class PredictionHost<C, S> implements PredictionSession {
               : (eid, seat, known) => this.projection.priority(eid, seat, known),
             baseline,
             now,
+            splits,
           );
       if (baseline) {
         const phase = this.freeze(s, self, records, now);
         const only = phase.parts.length === 1;
-        if (this.send(s, phase.self, only ? "only" : "first", phase.parts[0]!, now)) {
-          s.peerGen = s.gen;
-          phase.next++;
-          if (only)
-            s.phase = { kind: "awaiting", tick: self.tick, death: self.correction === "death" };
-        } else s.phase = { kind: "ready" };
+        if (this.send(s, phase.self, only ? "only" : "first", phase.parts[0]!, now)) phase.next++;
+        else s.phase = { kind: "ready" };
         continue;
       }
-      const selected: ProjectedRecord[] = [];
-      let size = this.ctx.profile.snapshotBytes;
-      for (const record of records) {
-        if ((pressure === "reduced" || s.link.reduced) && record.priority > 2) break;
-        const limit = record.priority <= 1 || !selected.length ? 2048 : 1232;
-        if (size + record.bytes.length > limit || selected.length === 255) break;
-        selected.push(record);
-        size += record.bytes.length;
+      // The packer and the sparse release planner must see the same candidates.
+      if (pressure === "reduced" || (s.phase.kind === "playing" && s.link.reduced)) {
+        const firstFar = records.findIndex((record) => record.priority > 2);
+        if (firstFar >= 0) records.length = firstFar;
       }
-      if (!this.send(s, self, "delta", selected, now)) s.deferredAt ??= now;
+      const size = this.ctx.profile.snapshotBytes;
+      let selected = selectRecords(records, size);
+      let waiting = splits?.visible;
+      if (s.sparse && !s.sparse.fits(selected)) {
+        waiting ??= new Map();
+        selected = selectRecords(records, size, s.sparse.reserveRows(records, waiting));
+      }
+      if (!this.send(s, self, "delta", selected, now, waiting)) s.deferredAt ??= now;
       else {
         s.deferredAt = undefined;
         if (self.correction === "death") s.phase = { kind: "ended" };

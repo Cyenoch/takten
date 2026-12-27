@@ -25,6 +25,8 @@ const REMEMBERED = 64;
 export class Delivery {
   private readonly parts = new Map<number, PartState>();
   private readonly packets = new Map<number, readonly Told[]>();
+  private turns = new WeakMap<object, number>();
+  private lastTurn = 0;
   private nextPacket = 1;
   /** The newest packet that the peer says arrived. */
   private answered = 0;
@@ -47,6 +49,19 @@ export class Delivery {
   /** Whether the peer was ever told about this part. */
   knows(key: number): boolean {
     return this.parts.has(key);
+  }
+
+  /** Waiting for a turn gives no delivery credit. An unsent group can disappear before its first entry. */
+  turn(group: object): number {
+    const turn = this.turns.get(group);
+    if (turn !== undefined) return turn;
+    this.turns.set(group, this.lastTurn);
+    return this.lastTurn;
+  }
+
+  /** Preserve the order within each accepted packet, even when the clock has not advanced. */
+  served(group: object): void {
+    this.turns.set(group, ++this.lastTurn);
   }
 
   /** The peer is the source of this version. */
@@ -83,6 +98,8 @@ export class Delivery {
   resetParts(): void {
     this.parts.clear();
     this.packets.clear();
+    this.turns = new WeakMap();
+    this.lastTurn = 0;
   }
 
   validate({

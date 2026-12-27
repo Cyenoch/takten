@@ -7,7 +7,7 @@ A character behind a roof should be visible and selectable in one seat while ano
 ## What Changes
 
 - Give authors lit surface programs, independent texture transforms, sparse slot overrides and projected decals with receiver filters.
-- Cut marked surfaces around a per-view focus. Apply the same coverage to depth, color and displayed picks, with an explicit shadow policy.
+- Assign disjoint groups of marked surfaces to independent foci in one view. Apply the same coverage to depth, color and displayed picks, with an explicit shadow policy.
 - Share six blend operations and ordered transparent instancing across surfaces, billboards, particles and effects.
 - **BREAKING** Replace `spatial.setMaterial` and `clearMaterial` with component bindings and typed parameter writers.
 

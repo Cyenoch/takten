@@ -10,6 +10,7 @@ import {
   u32,
   isNullEntity,
   shortString,
+  With,
   type EntityId,
   type World,
 } from "@takten/ecs";
@@ -119,6 +120,7 @@ export class ModelPlayback {
   private readonly actors = new Map<EntityId, Actor>();
   private machines = new WeakMap<Machine, ModelBindingData | null>();
   private readonly spatial: boolean;
+  private readonly drivers;
   private restored = -1;
   private epoch = -1;
   private revision = -1;
@@ -133,6 +135,15 @@ export class ModelPlayback {
   ) {
     const components = app.world === world ? app.components : app.presentationComponents;
     this.spatial = components.has(Transform3D.name);
+    this.drivers = this.spatial
+      ? [
+          AnimationPlayer,
+          AnimationStateMachine,
+          AnimationOneShot,
+          ModelHold,
+          SocketAttachment3D,
+        ].map((component) => world.query(With(component)))
+      : [];
     if (components.has(ModelAnimation3D.name))
       world.onAdd(ModelAnimation3D, (_, entity) => {
         if (world.has(entity, ModelHold)) {
@@ -146,6 +157,18 @@ export class ModelPlayback {
         }
       });
     if (this.spatial) world.onAdd(SocketAttachment3D, () => this.install());
+  }
+
+  targets(): ReadonlySet<EntityId> {
+    this.refresh();
+    // A pose may already be evaluated, or need rebuilding from a restored or edited driver.
+    const targets = new Set(this.actors.keys());
+    for (const query of this.drivers) {
+      query.forEachSlot((_, entity) => {
+        targets.add(entity);
+      });
+    }
+    return targets;
   }
 
   private refresh() {
@@ -433,7 +456,8 @@ export class ModelPlayback {
   }
 
   private transform(entity: EntityId, alpha: number | undefined) {
-    return alpha === undefined
+    // Presentation sockets are consumed before globals propagate. Only simulation interpolates.
+    return alpha === undefined || this.world !== this.app.world
       ? currentTransform3D(this.world, entity)
       : sampleTransform3D(this.world, entity, alpha);
   }

@@ -12,12 +12,12 @@ import {
 import { onCleanup, read, signal, type Reactive, type ReadSignal } from "@takten/signals";
 
 import { Box, type BoxProps } from "../box";
-import { wayOut } from "../clearance";
+import { clearOccluded, wayOut, type Bounds } from "../clearance";
 import { useUi } from "../create";
 import type { UiChild } from "../element";
 import { drawnHeight, screenRect, toParent, drawnWidth, toLocal } from "../geometry";
 import { Icon } from "../image";
-import { markPaint, type UiNode } from "../node";
+import { markPaint, setConcealed, type UiNode } from "../node";
 import type { Ui } from "../ui";
 
 /** An entity, or a function that gives a position in the world; undefined hides what follows it. */
@@ -71,12 +71,6 @@ function moveTo(node: UiNode, at: Vec2, origin: Readonly<Vec2>): boolean {
   return true;
 }
 
-function show(node: UiNode, visible: boolean): void {
-  if (node.concealed === !visible) return;
-  node.concealed = !visible;
-  markPaint(node);
-}
-
 export interface Follow2DProps extends FollowBase, Omit<BoxProps, "position" | "sharedId"> {
   readonly space?: "2d";
   /** The point of the box that is there: (0, 0) is its top-left corner. Default (0.5, 0.5). */
@@ -122,31 +116,31 @@ export function Follow(props: FollowProps, children?: UiChild): UiNode {
     const node = Box({ ...box, position: "absolute", left: 0, top: 0 }, children);
     const place = () => {
       if (props.visible !== undefined && !read(props.visible)) {
-        show(node, false);
+        setConcealed(node, true);
         return;
       }
       const through = view();
       if (!through || through.kind !== "3d") {
-        show(node, false);
+        setConcealed(node, true);
         return;
       }
       const worldPos = resolvePoint3D(ui, read(props.at));
       if (!worldPos) {
-        show(node, false);
+        setConcealed(node, true);
         return;
       }
       const proj = projectUnclipped3D(through, worldPos);
       if (proj.kind !== "inside") {
-        show(node, false);
+        setConcealed(node, true);
         return;
       }
       const { scale } = ui.viewport.peek();
       if (!(scale > 0 && Number.isFinite(scale))) {
-        show(node, false);
+        setConcealed(node, true);
         return;
       }
       const placed = moveTo(node, { x: proj.x / scale, y: proj.y / scale }, origin);
-      show(node, placed);
+      setConcealed(node, !placed);
     };
     onCleanup(ui.onPlace(place));
     return node;
@@ -163,7 +157,7 @@ export function Follow(props: FollowProps, children?: UiChild): UiNode {
   const node = Box({ ...box, position: "absolute", left: 0, top: 0 }, children);
   const place = () => {
     const p = screenPoint(ui, props, view?.() ?? requireView2D(ui.services.mainView()));
-    show(node, p !== undefined);
+    setConcealed(node, p === undefined);
     if (p) moveTo(node, p, origin);
   };
   onCleanup(ui.onPlace(place));
@@ -191,86 +185,6 @@ export interface Offscreen3DProps extends Follow3DProps {
 }
 
 export type OffscreenProps = Offscreen2DProps | Offscreen3DProps;
-
-interface Bounds {
-  readonly left: number;
-  readonly top: number;
-  readonly right: number;
-  readonly bottom: number;
-}
-
-function containsPoint(bounds: Bounds, x: number, y: number): boolean {
-  return (
-    x >= bounds.left - 1e-4 &&
-    x <= bounds.right + 1e-4 &&
-    y >= bounds.top - 1e-4 &&
-    y <= bounds.bottom + 1e-4
-  );
-}
-
-/** Shifts `spot` out of `occluded` rectangles while keeping the full marker inside `validBounds`. */
-function clearOccluded(
-  spot: Vec2,
-  validBounds: Bounds,
-  extLeft: number,
-  extTop: number,
-  markerW: number,
-  markerH: number,
-  occluded: readonly Rect[],
-): Vec2 | undefined {
-  const makeRect = (x: number, y: number): Rect => ({
-    x: x - extLeft,
-    y: y - extTop,
-    width: markerW,
-    height: markerH,
-  });
-  if (occluded.length === 0) return containsPoint(validBounds, spot.x, spot.y) ? spot : undefined;
-  let current: Vec2 = { x: spot.x, y: spot.y };
-  for (let pass = 0; pass < 4; pass++) {
-    const own = makeRect(current.x, current.y);
-    const out = wayOut(own, occluded);
-    if (!out) return containsPoint(validBounds, current.x, current.y) ? current : undefined;
-    // Try `wayOut`'s down/left displacements first (smaller displacement first), then up/right as fallback.
-    const candidates: Vec2[] =
-      out.down <= out.left
-        ? [
-            { x: current.x, y: current.y + out.down },
-            { x: current.x - out.left, y: current.y },
-          ]
-        : [
-            { x: current.x - out.left, y: current.y },
-            { x: current.x, y: current.y + out.down },
-          ];
-    // Compute upward/rightward escape distances in case down/left both exit the usable viewport.
-    let up = 0;
-    let right = 0;
-    for (const o of occluded) {
-      const x0 = Math.max(own.x, o.x);
-      const y0 = Math.max(own.y, o.y);
-      const x1 = Math.min(own.x + own.width, o.x + o.width);
-      const y1 = Math.min(own.y + own.height, o.y + o.height);
-      if (x1 - x0 < 0.01 || y1 - y0 < 0.01) continue;
-      up = Math.max(up, own.y + own.height + 6 - o.y);
-      right = Math.max(right, o.x + o.width + 6 - own.x);
-    }
-    if (up > 0) candidates.push({ x: current.x, y: current.y - up });
-    if (right > 0) candidates.push({ x: current.x + right, y: current.y });
-
-    let next: Vec2 | undefined;
-    // Prefer a candidate that is immediately clear and inside bounds; otherwise pick the first in-bounds shift.
-    for (const cand of candidates) {
-      if (!containsPoint(validBounds, cand.x, cand.y)) continue;
-      if (!wayOut(makeRect(cand.x, cand.y), occluded)) return cand;
-      next ??= cand;
-    }
-    if (!next) return undefined;
-    current = next;
-  }
-  return containsPoint(validBounds, current.x, current.y) &&
-    !wayOut(makeRect(current.x, current.y), occluded)
-    ? current
-    : undefined;
-}
 
 /**
  * Stands at the edge of the screen in the direction of something that is out of view. Default content: an arrow in the
@@ -309,10 +223,10 @@ export function Offscreen(
           Icon({ name: "pointer", size: 24, rotate: () => state().angle }),
         ),
     );
-    show(node, false);
+    setConcealed(node, true);
 
     const hide = (): void => {
-      show(node, false);
+      setConcealed(node, true);
     };
 
     const place = () => {
@@ -418,7 +332,7 @@ export function Offscreen(
         hide();
         return;
       }
-      show(node, true);
+      setConcealed(node, false);
 
       const adx = p.x - spot.x;
       const ady = p.y - spot.y;

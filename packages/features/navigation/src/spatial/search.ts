@@ -11,12 +11,15 @@ import {
   NodeType,
   SlicedFindNodePathStatusFlags as Status,
   updateSlicedFindNodePath,
+  type NavMesh,
   type QueryFilter,
   type SearchNode,
   type SlicedNodePathQuery,
   type Vec3,
 } from "navcat";
 import {
+  MAX_CROSSINGS,
+  MAX_GROUND_POLYGONS,
   project,
   routeFilter,
   type Endpoint3D,
@@ -24,6 +27,15 @@ import {
   type Projection3D,
   type Surface3D,
 } from "./map";
+
+// navcat groups tile arrivals by side >> 1. Local edges and crossings use state zero.
+const STATES_PER_NODE = 4;
+export const MAX_FRONTIER = STATES_PER_NODE * (MAX_GROUND_POLYGONS + MAX_CROSSINGS);
+
+export function frontierBytes(surface: Surface3D, frontier: number) {
+  const count = Math.min(frontier, STATES_PER_NODE * surface.mesh.nodes.length);
+  return 8 * (14 + 11 * count);
+}
 
 export interface RouteRequest3D {
   from: Endpoint3D;
@@ -46,17 +58,22 @@ export type Route3D =
 export interface RouteSearch3D {
   query: SlicedNodePathQuery;
   partial: boolean;
+  nodeUpperBound: number;
 }
 
 export function begin(
   surface: Surface3D,
   filter: QueryFilter,
   request: RouteRequest3D,
-): RouteSearch3D | Extract<Route3D, { status: "endpoint" }> {
-  const from = project(surface, request.from, filter);
+  placement?: "foot",
+): RouteSearch3D | Extract<Route3D, { status: "endpoint" | "unreachable" }> {
+  const from = project(surface, request.from, filter, placement);
   if (from.status !== "located") return { status: "endpoint", end: "from", reason: from };
-  const to = project(surface, request.to, filter);
+  const to = project(surface, request.to, filter, placement);
   if (to.status !== "located") return { status: "endpoint", end: "to", reason: to };
+  // Floors are walking components computed before authored crossings are attached.
+  if (!request.partial && !surface.links.length && from.floor !== to.floor)
+    return { status: "unreachable" };
   const query = createSlicedNodePathQuery();
   initSlicedFindNodePath(
     surface.mesh,
@@ -67,7 +84,7 @@ export function begin(
     to.point,
     filter,
   );
-  return { query, partial: request.partial ?? false };
+  return { query, partial: request.partial ?? false, nodeUpperBound: 1 };
 }
 
 export type Corridor3D = {
@@ -76,6 +93,11 @@ export type Corridor3D = {
   target: Vec3;
   cost: number;
 };
+
+/** Snap the coarse portal to the polygon's sampled height and exact horizontal extent. */
+export function surfacePoint(mesh: NavMesh, polygon: number, point: Vec3) {
+  return getClosestPointOnPoly(createGetClosestPointOnPolyResult(), mesh, polygon, point).position;
+}
 
 function finish(
   { mesh }: Surface3D,
@@ -92,9 +114,7 @@ function finish(
   const last = polygons.at(-1)!;
   const complete = last === query.endNodeRef && !(status & Status.PARTIAL_RESULT);
   if (!complete && !partial) return { status: "unreachable" };
-  const target = complete
-    ? endPosition
-    : getClosestPointOnPoly(createGetClosestPointOnPolyResult(), mesh, last, endPosition).position;
+  const target = complete ? endPosition : surfacePoint(mesh, last, endPosition);
   const cost =
     polygons.length === 1
       ? query.filter.getCost(startPosition, target, mesh, undefined, last, undefined)
@@ -106,13 +126,17 @@ function finish(
 }
 
 export function funnel(
-  { mesh }: Surface3D,
+  { mesh, profile }: Surface3D,
   startPosition: Vec3,
   { status, polygons, target, cost }: Corridor3D,
   capacity: number,
 ): Route3D {
   if (polygons.length > capacity) return { status: "capacity", resource: "corridor" };
   const path: Waypoint3D[] = [];
+  // A partial portal rounds to 1/255 of an edge. If that puts a turn outside
+  // its polygon, recover the shared grid corner before sampling the height.
+  const grid = (value: number, origin: number) =>
+    origin + Math.round((value - origin) / profile.cellSize) * profile.cellSize;
   let start = 0,
     point = startPosition;
   // Funnel each walk independently so even a purely vertical crossing keeps both endpoints.
@@ -123,7 +147,15 @@ export function funnel(
     const end = crossing?.start ?? target;
     const leg = findStraightPath(mesh, point, end, polygons.slice(start, i));
     if (!leg.success) return { status: "unreachable" };
-    for (const corner of leg.path.slice(1, -1)) path.push({ point: corner.position });
+    for (const { nodeRef, position } of leg.path.slice(1, -1)) {
+      let turn = nodeRef === null ? position : surfacePoint(mesh, nodeRef, position);
+      if (nodeRef !== null && (turn[0] !== position[0] || turn[2] !== position[2])) {
+        const x = grid(position[0], mesh.origin[0]);
+        const z = grid(position[2], mesh.origin[2]);
+        turn = surfacePoint(mesh, nodeRef, [x, position[1], z]);
+      }
+      path.push({ point: turn });
+    }
     path.push(crossing ? { point: [...end], crossing: crossing.id } : { point: end });
     if (crossing) {
       point = crossing.end;
@@ -135,13 +167,44 @@ export function funnel(
   return { status, polygons, path, cost };
 }
 
-/** A node appears once, followed by indices into that array in heap order. */
-export function packSearch({ query: q, partial }: RouteSearch3D): number[] {
-  const nodes = Object.values(q.nodes)
-    .flat()
-    .sort((a, b) => a.nodeRef - b.nodeRef || a.state - b.state);
-  const index = new Map(nodes.map((node, i) => [node, i]));
-  const values = [
+// Each query owns its temporary search nodes. Remember the index only after the first save.
+type SavedNode = SearchNode & { snapshotSlot?: number };
+
+/** Track just the records that navcat can change during a slice. */
+export function trackSearch(search: RouteSearch3D, records = 0) {
+  const { query } = search;
+  const { filter } = query;
+  const touched = new Set<number>();
+  for (const node of query.openList) touched.add(node.nodeRef);
+  query.filter = {
+    getCost: filter.getCost,
+    passFilter(ref, mesh) {
+      if (!filter.passFilter(ref, mesh)) return false;
+      // A successful visit can create or improve any arrival state at this reference.
+      touched.add(ref);
+      return true;
+    },
+  };
+  return { ...search, records, touched };
+}
+
+export type AgentSearch3D = ReturnType<typeof trackSearch>;
+
+/** Keep stable node slots in the Arena, followed by the current heap in priority order. */
+export function packSearch(search: AgentSearch3D, resize: (bytes: number) => Uint8Array) {
+  const { query: q, partial, touched } = search;
+  const groups: Record<number, SavedNode[]> = q.nodes;
+  const best: SavedNode = q.lastBestNode!;
+  for (const ref of touched) {
+    for (const node of groups[ref]!) {
+      node.snapshotSlot ??= search.records++;
+    }
+  }
+  const count = search.records;
+  const heap = 14 + 10 * count;
+  const target = resize(8 * (heap + q.openList.length));
+  const values = new Float64Array(target.buffer, target.byteOffset, target.byteLength / 8);
+  values.set([
     +partial,
     q.status,
     q.startNodeRef,
@@ -149,26 +212,36 @@ export function packSearch({ query: q, partial }: RouteSearch3D): number[] {
     ...q.startPosition,
     ...q.endPosition,
     q.lastBestNodeCost,
-    index.get(q.lastBestNode!)!,
-    nodes.length,
+    best.snapshotSlot!,
+    count,
     q.openList.length,
-  ];
-  for (const n of nodes)
-    values.push(
-      n.nodeRef,
-      n.state,
-      n.parentNodeRef ?? -1,
-      n.parentState ?? -1,
-      n.flags,
-      n.cost,
-      n.total,
-      ...n.position,
-    );
-  for (const n of q.openList) values.push(index.get(n)!);
-  return values;
+  ]);
+  for (const ref of touched) {
+    for (const n of groups[ref]!) {
+      let offset = 14 + 10 * n.snapshotSlot!;
+      values[offset++] = n.nodeRef;
+      values[offset++] = n.state;
+      values[offset++] = n.parentNodeRef ?? -1;
+      values[offset++] = n.parentState ?? -1;
+      values[offset++] = n.flags;
+      values[offset++] = n.cost;
+      values[offset++] = n.total;
+      values[offset++] = n.position[0];
+      values[offset++] = n.position[1];
+      values[offset++] = n.position[2];
+    }
+  }
+  touched.clear();
+  // An open state may close in the next slice without a new visit from a neighbour.
+  for (let i = 0; i < q.openList.length; i++) {
+    const node: SavedNode = q.openList[i]!;
+    values[heap + i] = node.snapshotSlot!;
+    touched.add(node.nodeRef);
+  }
+  search.nodeUpperBound = count;
 }
 
-export function unpackSearch(values: Float64Array, filter: QueryFilter): RouteSearch3D {
+export function unpackSearch(values: Float64Array, filter: QueryFilter): AgentSearch3D {
   let offset = 0;
   const read = () => values[offset++]!;
   const point = (): Vec3 => [read(), read(), read()];
@@ -199,6 +272,7 @@ export function unpackSearch(values: Float64Array, filter: QueryFilter): RouteSe
       parent = read(),
       parentState = read();
     const node = {
+      snapshotSlot: i,
       nodeRef,
       state,
       parentNodeRef: parent === -1 ? null : parent,
@@ -218,7 +292,7 @@ export function unpackSearch(values: Float64Array, filter: QueryFilter): RouteSe
   }
   q.lastBestNode = nodeAt(best);
   for (let i = 0; i < heap; i++) q.openList.push(nodeAt(read()));
-  return { query: q, partial };
+  return trackSearch({ query: q, partial, nodeUpperBound: count }, count);
 }
 
 function nodeCount(query: SlicedNodePathQuery) {
@@ -235,17 +309,25 @@ export function advanceCorridor(
   frontier: number,
 ) {
   let used = 0;
-  let count = nodeCount(search.query);
+  const { query } = search;
   while (used < budget) {
     // A baked node has at most 32 outgoing edges.
-    const slice = Math.min(budget - used, Math.max(1, Math.floor((frontier - count) / 32)));
-    if (search.query.status === Status.IN_PROGRESS)
-      used += updateSlicedFindNodePath(surface.mesh, search.query, slice);
-    count = nodeCount(search.query);
-    if (count > frontier)
-      return { used, result: { status: "capacity", resource: "frontier" } as const };
-    if (search.query.status !== Status.IN_PROGRESS)
-      return { used, result: finish(surface, search) };
+    const slice = Math.min(
+      budget - used,
+      Math.max(1, Math.floor((frontier - search.nodeUpperBound) / 32)),
+    );
+    const open = query.openList.length;
+    const expanded = updateSlicedFindNodePath(surface.mesh, query, slice);
+    used += expanded;
+    // Each expansion pops one open node. Reopening a closed node only overestimates
+    // the pool size, so count the full pool only before reporting exhaustion.
+    search.nodeUpperBound += expanded + query.openList.length - open;
+    if (search.nodeUpperBound > frontier) {
+      search.nodeUpperBound = nodeCount(query);
+      if (search.nodeUpperBound > frontier)
+        return { used, result: { status: "capacity", resource: "frontier" } as const };
+    }
+    if (query.status !== Status.IN_PROGRESS) return { used, result: finish(surface, search) };
   }
   return { used, result: undefined };
 }
@@ -275,7 +357,12 @@ export function route3D(
   filter = routeFilter(surface, new Set()),
   frontier = 1024,
 ): Route3D {
-  if (![budget, capacity, frontier].every((n) => Number.isSafeInteger(n) && n > 0 && n <= 65535))
+  if (
+    ![budget, capacity].every((n) => Number.isSafeInteger(n) && n > 0 && n <= 65535) ||
+    !Number.isSafeInteger(frontier) ||
+    frontier <= 0 ||
+    frontier > MAX_FRONTIER
+  )
     throw new Error("[navigation3d] invalid inspection budget");
   const search = begin(surface, filter, request);
   if ("status" in search) return search;

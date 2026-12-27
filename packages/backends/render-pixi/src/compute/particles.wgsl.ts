@@ -121,7 +121,7 @@ struct Particle {
   velocity:vec3f, expires:u32,
 }
 struct View {
-  camera:mat4x4f, projection:mat4x4f, diameter:f32, count:u32, nearNdc:f32, origin:vec3f,
+  camera:mat4x4f, projection:mat4x4f, diameter:f32, count:u32, origin:vec3f,
 }
 @group(0) @binding(0) var<storage,read> rows:array<Particle>;
 @group(0) @binding(1) var<uniform> view:View;
@@ -139,7 +139,7 @@ fn cull(@builtin(global_invocation_id) gid:vec3u) {
     let eye = view.camera * vec4f(row.position+view.origin,1);
     let clip = view.projection * eye;
     let halfSize = 0.5 * view.diameter * abs(vec2f(view.projection[0].x,view.projection[1].y));
-    if (clip.z >= view.nearNdc*clip.w && clip.z <= clip.w && all(abs(clip.xy) <= vec2f(clip.w)+halfSize)) {
+    if (clip.z >= 0.0 && clip.z <= clip.w && all(abs(clip.xy) <= vec2f(clip.w)+halfSize)) {
       key = vec4u(bitcast<u32>(-eye.z),row.id,i,1u);
       atomicAdd(&draw[1],1u);
     }

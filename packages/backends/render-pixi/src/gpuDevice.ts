@@ -145,7 +145,7 @@ export async function openWebGPU(
     renderer,
     backend: "webgpu",
     readsAstc,
-    compile: (what) => pipelines.compile(what),
+    compile: (what, current) => pipelines.compile(what, current),
     device,
     ...(spatial ? { spatial } : { frameScope: new FrameSubmit(device) }),
   };

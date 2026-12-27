@@ -1,3 +1,4 @@
+import { materialTextureKind } from "@takten/assets";
 import { withAssetPaths, type CodeSubpackageLoaders } from "@takten/build/runtime";
 import { Platform, PlatformError, type PlatformApi } from "@takten/platform";
 import { webPlatform } from "@takten/platform/web";
@@ -6,6 +7,9 @@ import { Context, Effect, Layer, type Scope } from "effect";
 const toUrl = (path: string) => path.split("/").map(encodeURIComponent).join("/");
 
 export const assetUrl = (path: string) => `/assets/${toUrl(path)}`;
+
+export const assetPreviewUrl = (path: string) =>
+  materialTextureKind(path) ? `${assetUrl(path)}?preview` : assetUrl(path);
 
 export interface EditorPlatformOptions {
   readonly models?: Pick<import("./viewport/editModels").EditModels, "text" | "url">;

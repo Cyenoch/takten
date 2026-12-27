@@ -169,6 +169,9 @@ export interface AssetLoader<T, E = unknown, K extends string = string> {
    * old one.
    */
   fileChanged?(file: string): void;
+  /** Interrupt superseded or released reloads when the loader owns cleanup of partial results.
+   * Otherwise let them finish and unload any stale value. */
+  readonly interruptibleReload?: boolean;
   /** At the frame boundary, before publishing a reload. Throw to retain the current value. */
   validateReplacement?(handle: number, value: T, related?: AssetReplacement<K>["related"]): void;
   /** What values have in common and can only be freed together: the image of several regions. Default: nothing. */
@@ -180,7 +183,7 @@ export interface AssetLoader<T, E = unknown, K extends string = string> {
 export interface LoaderBinding<T> {
   /** The loaded value, or undefined while it loads or after a failure. Counts as use and loads a released one again. */
   get(handle: number): T | undefined;
-  /** Returns a value only when all its transitive dependencies are available too. */
+  /** Counts as use of the complete dependency set. Returns the value once the whole set is ready. */
   getReady(handle: number): T | undefined;
   /**
    * Puts what `make` returns in the place of the asset at this path, loaded or not, with what `make` asks for as what it
@@ -466,7 +469,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
     /** For the start of the next frame: in between, the last one may be drawn again with the old values. */
     let swaps: Swap[] = [];
     /** Of the file that asks for others right now. */
-    let asking: Set<number> | undefined;
+    let asking: { needs: Set<number>; speculative: boolean } | undefined;
     let frame = 0;
     let now = 0;
 
@@ -483,13 +486,6 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
     const touch = (entry: AssetEntry) => {
       entry.usedFrame = frame;
       entry.usedAt = now;
-    };
-
-    const use = (entry: AssetEntry) => {
-      touch(entry);
-      if (entry.status !== RELEASED) return;
-      entry.status = PENDING;
-      starters.get(entry.kind)?.start(entry);
     };
 
     const hasFailed = ({ status }: AssetEntry) => status.state === "failed";
@@ -514,10 +510,17 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
       if (settled) Deferred.doneUnsafe(settled, result);
     };
 
+    const discardRequest = (entry: AssetEntry) => {
+      const needs = entry.loadingNeeds;
+      entry.loadingNeeds = undefined;
+      // Cancellation already visits the whole graph before dropping its edges.
+      if (needs?.size && entry.status !== RELEASED) cancelUnused(needs);
+    };
+
     /** Invalidate the load before interrupting it. Its successor owns any pending waiters. */
     const abandon = (entry: AssetEntry): number => {
       const next = ++entry.load;
-      entry.loadingNeeds = undefined;
+      discardRequest(entry);
       entry.wakePause = undefined;
       const { replacement } = entry;
       entry.replacement = undefined;
@@ -548,15 +551,17 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
       starters.get(entry.kind)?.start(entry);
     };
 
-    const retry = (entry: AssetEntry) => {
-      if (hasFailed(entry)) startAgain(entry);
-      else entry.wakePause?.();
+    const retry = (entry: AssetEntry, speculative = false) => {
+      if (hasFailed(entry)) {
+        entry.speculative = speculative;
+        startAgain(entry);
+      } else entry.wakePause?.();
     };
 
     /** Runs `ask` and adds the handles it asks for to `needs`. */
-    const collect = <R>(needs: Set<number>, ask: () => R): R => {
+    const collect = <R>(needs: Set<number>, ask: () => R, speculative = false): R => {
       const outer = asking;
-      asking = needs;
+      asking = { needs, speculative };
       try {
         return ask();
       } finally {
@@ -573,18 +578,21 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         const needs = new Set<number>();
         if (entry.load === load) entry.loadingNeeds = needs;
         return loader
-          .load(entry.path, (ask) => collect(needs, ask))
+          .load(entry.path, (ask) => collect(needs, ask, entry.speculative))
           .pipe(Effect.map((value) => ({ value, needs })));
       }).pipe(
         Effect.onError(() =>
           Effect.sync(() => {
-            if (entry.load === load) entry.loadingNeeds = undefined;
+            if (entry.load === load) discardRequest(entry);
           }),
         ),
       );
 
     /** These assets and everything they need. */
-    const closure = (handles: Iterable<number>, includeLoading = false): Set<AssetEntry> => {
+    const closure = (
+      handles: Iterable<number>,
+      versions: "installed" | "current" | "all" = "installed",
+    ): Set<AssetEntry> => {
       const found = new Set<AssetEntry>();
       const visit = (handle: number) => {
         const frames = sequences.get(handle)?.frames;
@@ -593,11 +601,46 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         if (!entry) throw new Error(`[assets] unknown handle ${handle}`);
         if (found.has(entry)) return;
         found.add(entry);
-        entry.needs.forEach(visit);
-        if (includeLoading) entry.loadingNeeds?.forEach(visit);
+        // A readiness check follows the displayed value during reload. For a
+        // first transfer it also uses every dependency discovered so far.
+        if (versions === "current" && entry.status !== LOADED) {
+          entry.loadingNeeds?.forEach(visit);
+        } else {
+          entry.needs.forEach(visit);
+          if (versions === "all") entry.loadingNeeds?.forEach(visit);
+        }
       };
       for (const handle of handles) visit(handle);
       return found;
+    };
+
+    /** A request can lose its last owner when a scope closes or a dependency edge disappears. */
+    const cancelUnused = (handles: Iterable<number>) => {
+      let retained: Set<AssetEntry> | undefined;
+      for (const entry of closure(handles, "all")) {
+        if (!entry.speculative || entry.status !== PENDING) continue;
+        retained ??= closure([...holds].flat(), "all");
+        if (!retained.has(entry)) releaseEntry(entry);
+      }
+    };
+
+    // Adopt an in-flight request together with work that its loader already started.
+    // Later calls to needs() inherit the same demand when they run.
+    const adopt = (entry: AssetEntry) => {
+      if (!entry.speculative) return;
+      entry.speculative = false;
+      if (entry.needs.size || entry.loadingNeeds?.size) {
+        for (const dependency of closure([entry.handle], "current")) dependency.speculative = false;
+      }
+    };
+
+    const use = (entry: AssetEntry, speculative = false) => {
+      touch(entry);
+      if (entry.status === RELEASED) {
+        entry.speculative = speculative;
+        entry.status = PENDING;
+        starters.get(entry.kind)?.start(entry);
+      } else if (!speculative) adopt(entry);
     };
 
     /** Assets that can only go together: regions of one image, and the frames of a sequence, which take turns. */
@@ -629,7 +672,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
       among: (entry: AssetEntry) => boolean = () => true,
     ) => {
       // Resolve at eviction time so loads and replacements change what each owner keeps.
-      const retained = closure([...holds].flat(), true);
+      const retained = closure([...holds].flat(), "all");
       for (const [kind, { loader }] of starters) {
         const { inUse } = loader;
         if (!inUse) continue;
@@ -681,6 +724,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
 
     /** A value and what it needs always come together. */
     const install = (entry: AssetEntry, value: unknown, needs: ReadonlySet<number>) => {
+      const previous = entry.needs;
       entry.revision++;
       entry.value = value;
       entry.needs = needs;
@@ -688,6 +732,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
       entry.status = LOADED;
       entry.failure = undefined;
       failing.delete(entry);
+      if (previous.size) cancelUnused(previous);
     };
 
     const declare = (kind: string, path: string): number => {
@@ -699,10 +744,8 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
     const byPath = (kind: string, path: string, deferred = false): number => {
       const handle = declare(kind, path);
       if (deferred) return handle;
-      asking?.add(handle);
-      const entry = entries.get(handle)!;
-      entry.speculative = false;
-      use(entry);
+      asking?.needs.add(handle);
+      use(entries.get(handle)!, asking?.speculative);
       return handle;
     };
 
@@ -727,18 +770,18 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
               // Wake assets that were already released before this call, or newly discovered released dependencies.
               if (firstPass || releasedAtStart.delete(entry)) {
                 releasedAtStart.delete(entry);
-                use(entry);
+                use(entry, speculative);
               }
             } else {
               touch(entry);
-              if (failedBefore.delete(entry)) retry(entry);
+              if (failedBefore.delete(entry)) retry(entry, speculative);
             }
           }
         }
         firstPass = false;
         const pending = all.filter((e) => e.status.state === "pending");
         // An ordinary waiter adopts the transfer even if a speculative reader started it.
-        if (!speculative) for (const entry of pending) entry.speculative = false;
+        if (!speculative) for (const entry of pending) adopt(entry);
         if (pending.length === 0) break;
         const orphans = pending.filter((e) => !e.settled && !starters.has(e.kind));
         if (orphans.length > 0) {
@@ -763,21 +806,12 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
 
     const hold = (handles: Iterable<number>, speculative = false) => {
       const roots = [...handles];
-      const dependencies = closure(roots, true);
+      const dependencies = closure(roots, "all");
       holds.add(roots);
-      for (const entry of dependencies) {
-        if (entry.status === RELEASED || !speculative) entry.speculative = speculative;
-        use(entry);
-      }
+      for (const entry of dependencies) use(entry, speculative);
       return () => {
         if (!holds.delete(roots)) return;
-        const owned = closure(roots, true);
-        if ([...owned].some((e) => e.speculative && e.status === PENDING)) {
-          const retained = closure([...holds].flat(), true);
-          for (const entry of owned)
-            if (entry.speculative && entry.status === PENDING && !retained.has(entry))
-              releaseEntry(entry);
-        }
+        cancelUnused(roots);
         leaving.push({ handles: roots, keep: [], since: frame });
       };
     };
@@ -853,7 +887,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         if (sequences.get(handle)?.name !== name) {
           throw new Error(`[assets] no sequence named "${name}"; call defineSequence first`);
         }
-        asking?.add(handle);
+        asking?.needs.add(handle);
         return handle;
       },
       frames: (handle) => sequences.get(handle)?.frames,
@@ -891,7 +925,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
           }
           const { replacement, status, value: old } = entry;
           entry.replacement = undefined;
-          let accepted: boolean;
+          let accepted = false;
           try {
             loader.validateReplacement?.(entry.handle, value, replacement?.related);
             accepted = entry.load === load && (!replacement || replacement.commit());
@@ -908,7 +942,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
             log.error("{error}", { error });
             continue;
           } finally {
-            if (entry.load === load) entry.loadingNeeds = undefined;
+            if (entry.load === load && !accepted) discardRequest(entry);
           }
           if (!accepted || entry.load !== load) {
             loader.unload(value);
@@ -1087,38 +1121,39 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         const replace = (entry: AssetEntry, replacement?: AssetReplacement) => {
           const load = abandon(entry);
           entry.replacement = replacement;
-          runSwap(
-            request(loader, entry, load).pipe(
-              Effect.matchCauseEffect({
-                onSuccess: ({ value, needs }) =>
-                  Effect.sync(() => {
-                    if (released || entry.load !== load) loader.unload(value);
-                    else stage(entry, load, value, needs);
-                  }),
-                onFailure: (cause) =>
-                  Effect.sync(() => {
-                    if (Cause.hasInterruptsOnly(cause)) return;
-                    if (!released && load === entry.load) {
-                      const error = singleAssetError(entry, Cause.squash(cause));
-                      entry.replacement = undefined;
-                      replacement?.failed(error);
-                      log.error("{error}", { error });
-                    }
-                  }),
-              }),
-            ),
+          const task = request(loader, entry, load).pipe(
+            Effect.matchCauseEffect({
+              onSuccess: ({ value, needs }) =>
+                Effect.sync(() => {
+                  if (released || entry.load !== load) loader.unload(value);
+                  else stage(entry, load, value, needs);
+                }),
+              onFailure: (cause) =>
+                Effect.sync(() => {
+                  if (Cause.hasInterruptsOnly(cause)) return;
+                  if (!released && load === entry.load) {
+                    const error = singleAssetError(entry, Cause.squash(cause));
+                    entry.replacement = undefined;
+                    replacement?.failed(error);
+                    log.error("{error}", { error });
+                  }
+                }),
+            }),
           );
+          if (loader.interruptibleReload) runInMap(entry.handle, task);
+          else runSwap(task);
         };
 
         const binding: LoaderBinding<T> = {
           getReady(handle) {
-            const value = binding.get(handle);
-            if (value === undefined) return;
-            for (const entry of closure([handle])) {
+            const root = entries.get(handle);
+            if (released || root?.kind !== kind) return;
+            let ready = true;
+            for (const entry of closure([handle], "current")) {
               use(entry);
-              if (entry.status !== LOADED) return;
+              if (entry.status !== LOADED) ready = false;
             }
-            return value;
+            return ready ? (root.value as T) : undefined;
           },
           get(handle) {
             const entry = entries.get(handle);
@@ -1130,8 +1165,10 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
             if (released) throw new Error(`[assets] the loader of kind "${kind}" was released`);
             const needs = new Set(dependencies);
             const value = collect(needs, make);
+            // An explicit replacement may reuse a dependency from the load it supersedes.
+            if (dependencies) for (const dependency of closure(needs, "all")) adopt(dependency);
             const handle = claim(assetKey(kind, path));
-            asking?.add(handle);
+            asking?.needs.add(handle);
             const entry = entries.get(handle) ?? addEntry(handle, kind, path);
             const { status, value: old } = entry;
             abandon(entry);
@@ -1158,7 +1195,9 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
               const { value, status } = entry;
               abandon(entry);
               entry.status = status === RELEASED ? RELEASED : PENDING;
+              const previous = entry.needs;
               entry.needs = new Set();
+              if (previous.size) cancelUnused(previous);
               entry.value = undefined;
               entry.failure = undefined;
               failing.delete(entry);

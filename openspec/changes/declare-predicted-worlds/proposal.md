@@ -8,6 +8,9 @@ A room host and a player must agree on the meaning of each byte before play star
 
 - Add `definePredictedWorld` to `@takten/net`. Derive the replication plugin, fixed layouts, registration order, rate plan, byte costs and compatibility fingerprint from one shared declaration.
 - Bind each running host or client to its own state. Give gameplay one input projection and one visibility decision per recipient.
+- Expose each committed client checkpoint with its matching public entities so presentation can retire events when an actor leaves view between rendered frames.
+- Rotate equally prioritized public changes per recipient so a full packet of moving actors cannot permanently exclude the others.
+- Keep sparse component transfers within each recipient's capacity and preserve turns through repeated exchanges. Let unrelated components and spare rows use the remaining packet space. Honor ordered delivery across simulated and underlying connections.
 - Check both roles against the selected project revision before startup and report field-level failures through the existing audit.
 
 ## Capabilities

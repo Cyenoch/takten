@@ -13,6 +13,11 @@ import type { DevServerServices } from "./services";
 import type { DevBuild } from "./devPage";
 
 const NO_STORE = { "Cache-Control": "no-store" };
+const staleRound = () =>
+  Response.json(
+    { error: "stale_round", reason: "Round expired" },
+    { status: 410, headers: NO_STORE },
+  );
 
 async function readBoundedJsonBody(request: Request) {
   const bytes = await readBoundedBodyBytes(request, { maxBytes: 8192 });
@@ -54,8 +59,10 @@ export const registerRoomRoutes = Effect.fn("Dev.roomRoutes")(function* (
       const stream = new ReadableStream<string>({
         start(client) {
           client.enqueue("retry: 250\n\n");
-          unsubscribe = roomDev.subscribe((phase, status) => {
-            client.enqueue("data: " + JSON.stringify({ room: { phase, status } }) + "\n\n");
+          unsubscribe = roomDev.subscribe((phase, status, decision) => {
+            client.enqueue(
+              "data: " + JSON.stringify({ room: { phase, status, decision } }) + "\n\n",
+            );
             if (phase === "ended") client.close();
           });
         },
@@ -100,6 +107,7 @@ export const registerRoomRoutes = Effect.fn("Dev.roomRoutes")(function* (
         if (!server) return new Response(null, { status: 410 });
         const peerHead = pairedPeerFrameHead({
           peer: rest,
+          round: roomDev.round,
           apiPrefix: server.apiPrefix,
           rpcPrefix: server.rpcPrefix,
           generation: roomDev.generation,
@@ -245,6 +253,7 @@ export const registerRoomRoutes = Effect.fn("Dev.roomRoutes")(function* (
           { status: 400, headers: NO_STORE },
         );
       }
+      if (decoded.success.round !== roomDev.round) return staleRound();
       const result = roomDev.disconnectPeer(decoded.success.generation, decoded.success.peer);
       if (!result.ok) {
         const statusCode = result.reason === "stale generation" ? 410 : 409;
@@ -298,6 +307,7 @@ export const registerRoomRoutes = Effect.fn("Dev.roomRoutes")(function* (
         return Response.json(roomDev.status(), { headers: NO_STORE });
       }
       if (action === "disconnect" && peer !== undefined) {
+        if (decoded.success.round !== roomDev.round) return staleRound();
         const result = roomDev.disconnectPeer(roomDev.generation, peer);
         return Response.json(
           { ...result, status: roomDev.status() },

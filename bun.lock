@@ -258,9 +258,11 @@
       "name": "@takten/render-native",
       "version": "0.1.0-alpha.6",
       "dependencies": {
+        "@takten/animation": "workspace:*",
         "@takten/assets": "workspace:*",
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
+        "@takten/graphics3d": "workspace:*",
         "@takten/log": "workspace:*",
         "@takten/math": "workspace:*",
         "@takten/particles": "workspace:*",
@@ -274,6 +276,9 @@
         "@takten/transform": "workspace:*",
         "@takten/ui": "workspace:*",
         "effect": "4.2.0",
+      },
+      "devDependencies": {
+        "@takten/camera": "workspace:*",
       },
     },
     "packages/backends/render-pixi": {
@@ -1048,6 +1053,7 @@
         "@takten/ui": "workspace:*",
         "@takten/voxel": "workspace:*",
         "@types/bun": "1.5.0",
+        "delaunator": "5.1.0",
         "effect": "4.2.0",
         "esbuild": "0.28.2",
         "fflate": "0.8.3",
@@ -1074,6 +1080,7 @@
         "@takten/api-client": "workspace:*",
         "@takten/assets": "workspace:*",
         "@takten/audio-minigame": "workspace:*",
+        "@takten/audio-native": "workspace:*",
         "@takten/audio-silent": "workspace:*",
         "@takten/audio-webaudio": "workspace:*",
         "@takten/build": "workspace:*",
@@ -1094,6 +1101,7 @@
         "@takten/relay": "workspace:*",
         "@takten/release": "workspace:*",
         "@takten/render": "workspace:*",
+        "@takten/render-native": "workspace:*",
         "@takten/render-pixi": "workspace:*",
         "@takten/replay": "workspace:*",
         "@takten/report": "workspace:*",
@@ -1894,6 +1902,8 @@
 
     "debug": ["debug@4.4.3", "", { "dependencies": { "ms": "^2.1.3" }, "peerDependencies": { "supports-color": "*" }, "optionalPeers": ["supports-color"] }, "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA=="],
 
+    "delaunator": ["delaunator@5.1.0", "", { "dependencies": { "robust-predicates": "^3.0.2" } }, "sha512-AGrQ4QSgssa1NGmWmLPqN5NY2KajF5MqxetNEO+o0n3ZwZZeTmt7bBnvzHWrmkZFxGgr4HdyFgelzgi06otLuQ=="],
+
     "depd": ["depd@2.0.0", "", {}, "sha512-g7nH6P6dyDioJogAAGprGpCtVImJhpPk/roCzdb3fIh61/s/nPsfR6onyMwkCAR/OlC3yBC0lESvUoQEAssIrw=="],
 
     "detect-libc": ["detect-libc@2.1.2", "", {}, "sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ=="],
@@ -2097,6 +2107,8 @@
     "require-from-string": ["require-from-string@2.0.2", "", {}, "sha512-Xf0nWe6RseziFMu+Ap9biiUbmplq6S9/p+7w7YXP/JBHhrUDDUhwa+vANyubuqfZWTveU//DYVGsDG7RKL/vEw=="],
 
     "reselect": ["reselect@5.3.0", "", {}, "sha512-XGoLeRAVzUTcJ1qkxPQhDJyIZ5d6zzZD9nT7AEZOaaU9UbWclhycElmhO+VD5bFeLuzhPBaOV2oXC8uG35ZSpg=="],
+
+    "robust-predicates": ["robust-predicates@3.0.3", "", {}, "sha512-NS3levdsRIUOmiJ8FZWCP7LG3QpJyrs/TE0Zpf1yvZu8cAJJ6QMW92H1c7kWpdIHo8RvmLxN/o2JXTKHp74lUA=="],
 
     "router": ["router@2.3.0", "", { "dependencies": { "debug": "^4.4.0", "depd": "^2.0.0", "is-promise": "^4.0.0", "parseurl": "^1.3.3", "path-to-regexp": "^8.0.0" } }, "sha512-bpowRfGjEPe8t9R6fJIzhwmyCGAXwKvxBUsgJm+bJukwdcWmUXbMo7p22w7aYmQBPQTUMNqMV39YX0kMou3z8w=="],
 

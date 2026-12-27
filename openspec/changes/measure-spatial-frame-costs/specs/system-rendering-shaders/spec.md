@@ -25,3 +25,9 @@ A GPU measurement SHALL identify the frame and generation that issued it. Unsupp
 - **WHEN** a later frame's timer completes first, another interval is disjoint and a device reset invalidates a pending read
 - **THEN** the completed time belongs to its issuing frame, unavailable samples have separate reasons and the next generation inherits no prior timing
 - **AND** disabling collection leaves the same displayed pixels and stops diagnostic GPU work
+
+#### Scenario: WebGPU render passes overlap
+
+- **WHEN** a logical pass covers 0–5 ms and 6–8 ms across overlapping native render passes, and another covers 3–5 ms and 7–10 ms
+- **THEN** their measured times are 7 ms and 5 ms, and the frame sample and summary both report 9 ms
+- **AND** encoding order does not affect the result, each overlapping interval contributes once per measurement, and the 5–6 ms gap contributes nothing

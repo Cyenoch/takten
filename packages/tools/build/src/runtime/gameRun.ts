@@ -24,11 +24,8 @@ import {
 import { HeldActions } from "./holdAction";
 import { withLaunch, type RunHashes } from "./runHashes";
 
-/** Steps between the states that `goTo` starts from, and how many are kept besides the first. */
+/** Steps between the regular states that `goTo` starts from. */
 const STATE_EVERY = 300;
-const MAX_STATES = 20;
-/** The same for states that something else than a step made. Steps alone do not lead to them. */
-const MAX_CHANGED = 100;
 
 type Inputs = GameModule["inputs"];
 
@@ -59,19 +56,13 @@ interface PastStep {
   readonly hash: number;
 }
 
-interface PastState {
-  readonly bytes: Uint8Array;
-  /** Something else than the step before it made it. */
-  readonly changed: boolean;
-}
-
 /**
  * States to go back to, each as the next step found it: a test, a menu or the lobby may have changed the World since
  * the step before. And the steps between them.
  */
 class StateHistory {
   /** By the number of steps before it, oldest first. */
-  private readonly states = new Map<number, PastState>();
+  private readonly states = new Map<number, Uint8Array>();
   /** By their index. Those are missing that do not follow from the state before them. */
   private readonly steps: (PastStep | undefined)[] = [];
   /** Of the step that runs. */
@@ -80,7 +71,10 @@ class StateHistory {
   private input: Uint8Array = new Uint8Array(0);
   private hash = -1;
 
-  constructor(private readonly inputs: Inputs) {}
+  constructor(
+    private readonly inputs: Inputs,
+    private readonly recorder: Recorder,
+  ) {}
 
   readonly plugin: Plugin = {
     name: "run.history",
@@ -89,7 +83,8 @@ class StateHistory {
         this.input = readInput(app, this.inputs);
         app.onAfterStep(() => {
           this.input = readInput(app, this.inputs);
-          this.hash = app.world.stateHash();
+          // The recorder observes the same read-only step boundary first.
+          this.hash = this.recorder.lastStepHash ?? app.world.stateHash();
           this.steps[app.stepIndex - 1] = { input: this.stepInput, hash: this.hash };
         });
       });
@@ -102,9 +97,9 @@ class StateHistory {
         const sampled = readInput(app, this.inputs);
         writeInput(app, this.inputs, this.input);
         const { stepIndex, world } = app;
-        this.forgetAfter(stepIndex);
+        if (stepIndex < this.steps.length) this.forgetAfter(stepIndex);
         const changed = world.stateHash() !== this.hash;
-        if (changed || stepIndex % STATE_EVERY === 0) this.keep(app, changed);
+        if (changed || stepIndex % STATE_EVERY === 0) this.states.set(stepIndex, world.snapshot());
         writeInput(app, this.inputs, sampled);
       });
     },
@@ -112,16 +107,24 @@ class StateHistory {
 
   /** Restores the last state that is not after `step`. Returns the steps from there to `step`. */
   restore(app: App, step: number): PastStep[] {
-    const from = Math.max(...[...this.states.keys()].filter((at) => at <= step));
-    const between = Array.from({ length: step - from }, (_, i) => {
-      const past = this.steps[from + i];
-      if (past) return past;
-      throw new Error(
-        `[run] cannot go to step ${step}: something else than a step changed the World at step ${from + i}, and that state is not kept`,
-      );
-    });
+    let from = 0;
+    for (const at of this.states.keys()) {
+      if (at > step) break;
+      from = at;
+    }
+    const state = this.states.get(from);
+    if (!state) throw new Error(`[run] cannot go to step ${step}: no recorded starting state`);
+    const between: PastStep[] = [];
+    for (let at = from; at < step; at++) {
+      const past = this.steps[at];
+      if (!past)
+        throw new Error(
+          `[run] cannot go to step ${step}: something else than a step changed the World at step ${at}, and that state is not kept`,
+        );
+      between.push(past);
+    }
+    app.world.restore(state);
     this.forgetAfter(step);
-    app.world.restore((this.states.get(from) as PastState).bytes);
     this.input = readInput(app, this.inputs);
     this.hash = app.world.stateHash();
     return between;
@@ -130,16 +133,6 @@ class StateHistory {
   private forgetAfter(step: number): void {
     for (const at of this.states.keys()) if (at > step) this.states.delete(at);
     if (this.steps.length > step) this.steps.length = step;
-  }
-
-  private keep({ world, stepIndex }: App, changed: boolean): void {
-    this.states.set(stepIndex, { bytes: world.snapshot(), changed });
-    // The first one stays, so that the run can always start over.
-    const alike = [...this.states].filter(([at, state]) => at > 0 && state.changed === changed);
-    const oldest = alike[0]?.[0];
-    if (oldest === undefined || alike.length <= (changed ? MAX_CHANGED : MAX_STATES)) return;
-    this.states.delete(oldest);
-    if (changed) this.steps[oldest] = undefined;
   }
 }
 
@@ -374,12 +367,8 @@ export const openRun = Effect.fn("Run.open")(function* <P extends SteppedPlatfor
     try: () => resolveGameLaunch(game, start),
     catch: (error) => error,
   });
-  const past = record
-    ? {
-        recorder: createRecorder({ inputs, ...withLaunch(hashes, launch) }),
-        history: new StateHistory(inputs),
-      }
-    : undefined;
+  const recorder = record ? createRecorder({ inputs, ...withLaunch(hashes, launch) }) : undefined;
+  const past = recorder && { recorder, history: new StateHistory(inputs, recorder) };
   const injection: InputInjection = {};
   const plugins: Plugin[] = [
     {

@@ -18,14 +18,16 @@ function findProjectRoot(dir: string): string {
 /**
  * Opens the Takten project containing `dir` inside the caller's `Scope` with `buildTools` loaded
  * and returns `DevServerServices` ready for `PlayedGame.open`, `captureScreenshot`, or `takeScreenshot`.
+ * For a staged copy, pass the original project's root as `bakeRoot` to share its navigation cache.
  */
 export const openPlayHost = Effect.fn("Play.openHost")(function* (
   dir: string,
+  { bakeRoot }: { readonly bakeRoot?: string } = {},
 ): Effect.fn.Return<DevServerServices, unknown, Scope.Scope> {
   const root = yield* Effect.try({
     try: () => findProjectRoot(dir),
     catch: (cause) => cause,
   });
-  const { host } = yield* captureBuildInputs(root);
+  const { host } = yield* captureBuildInputs(root, undefined, { bakeRoot });
   return yield* resolveDevServerServices(host);
 });

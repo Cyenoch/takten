@@ -46,7 +46,9 @@ A freed asset has the status `released`. Its handle stays valid, and it loads ag
 
 Use `assets.declare(kind, path)` to obtain a stable handle without starting I/O. Inside an Effect scope call `yield* assets.prefetch({ id, revision, roots: [{ asset: kind, path }] })`. Concurrent readers share the loader. Closing the final speculative reader interrupts pending work. Ready readers pin installed dependency versions through replacement until their scope closes. Check `lease.inspect()` for terminal invalidation before use. The revision labels the requested group. Runtime validity tracks the installed values.
 
-The Pixi model loader defaults to two simultaneous loads and 128 queued requests. Its source, staging and estimated device limits default to 256, 128 and 384 MiB. Configure them through `residency`. A streamed image or geometry group larger than the per-frame allowance (default 2 MiB) fails mandatory preparation or keeps optional detail on its base.
+The Pixi model loader runs up to `residency.maxLoads` model loads at once (default 2). Additional models wait for a slot before starting I/O or reserving bytes. Requests for the same model share a load. Its source, staging and estimated device limits default to 256, 128 and 384 MiB. Configure them through `residency`. A streamed image or geometry group larger than the per-frame allowance (default 2 MiB) fails mandatory preparation or keeps optional detail on its base.
+
+Before reading the parts, the loader reserves the declared buffer lengths and decoded RGBA8 image bytes against both source and staging limits. After parsing, it checks the device estimate before publishing the model. This covers the shared geometry buffers and every bound texture with its mip chain. Samplers and UV transforms can share pixels. Color and linear data require separate storage, as do different mip policies. A rejected load releases its reservations. A published model releases staging immediately and keeps its source and device reservations through its last reader.
 
 ## When the network is gone
 

@@ -26,6 +26,10 @@
       "types": "./src/plugins/audit.ts",
       "default": "./src/plugins/audit.ts"
     },
+    "./bakes": {
+      "types": "./src/bakes.ts",
+      "default": "./src/bakes.ts"
+    },
     "./content": {
       "types": "./src/content.ts",
       "default": "./src/content.ts"
@@ -120,6 +124,7 @@
     "@takten/ui": "workspace:*",
     "@takten/voxel": "workspace:*",
     "@types/bun": "1.5.0",
+    "delaunator": "5.1.0",
     "effect": "4.2.0",
     "esbuild": "0.28.2",
     "fflate": "0.8.3",

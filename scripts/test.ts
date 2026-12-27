@@ -46,6 +46,8 @@ const partitions: readonly Partition[] = [
     name: "workspace",
     cwd: root,
     args: [
+      // Observe the entry before a user loader can supply its contents.
+      "--preload=./scripts/test-examples.ts",
       `--parallel=${workspaceParallel}`,
       `--max-concurrency=${workspaceMaxConcurrency}`,
       `--path-ignore-patterns=**/${editor}/**`,
@@ -76,6 +78,7 @@ const pathFlags = new Set([
   "-c",
   "--config",
   "--env-file",
+  "--files-from",
 ]);
 
 const valueFlags = new Set([
@@ -218,6 +221,7 @@ function parseArgs(args: readonly string[]): ParsedArgs {
         flag === "-c" ||
         flag === "--config" ||
         flag === "--env-file" ||
+        flag === "--files-from" ||
         value.startsWith(".") ||
         existsSync(path)
       ) {
@@ -425,6 +429,7 @@ function selectPartitions({ flags, targets, partitions: only }: ParsedArgs): Par
     only.length > 0 ? partitions.filter((partition) => only.includes(partition.name)) : partitions;
   const userParallel = hasFlag(flags, "--parallel");
   const userMaxConcurrency = hasFlag(flags, "--max-concurrency");
+  const hasFileList = hasFlag(flags, "--files-from");
   const shardFlag = flags.find((flag) => flag.startsWith("--shard="));
   const parsedShard = shardFlag ? parseShardFlag(shardFlag.slice("--shard=".length)) : null;
   if (shardFlag && parsedShard === null) {
@@ -439,7 +444,9 @@ function selectPartitions({ flags, targets, partitions: only }: ParsedArgs): Par
       if (partition.name === "workspace") return [path];
       return containsPath(path, partition.cwd) ? [partition.cwd] : [];
     });
-    if (selected.length > 0 && matching.length === 0) return [];
+    // Bun resolves list entries from its cwd. Use the root unless a partition was requested.
+    const useFileList = hasFileList && (only.length > 0 || partition.name === "workspace");
+    if ((selected.length > 0 || hasFileList) && matching.length === 0 && !useFileList) return [];
     const defaultArgs = partition.args.filter((arg) => {
       if (userParallel && (arg === "--parallel" || arg.startsWith("--parallel="))) return false;
       if (
@@ -450,27 +457,29 @@ function selectPartitions({ flags, targets, partitions: only }: ParsedArgs): Par
       }
       return true;
     });
-    if (partition.name === "workspace" && matching.length === 0 && parsedShard !== null) {
+    let partitionFlags =
+      hasFileList && !useFileList
+        ? flags.filter((flag) => !flag.startsWith("--files-from="))
+        : flags;
+    if (
+      partition.name === "workspace" &&
+      matching.length === 0 &&
+      !useFileList &&
+      parsedShard !== null
+    ) {
       const shardFiles =
         balanceWorkspaceShards(discoverWorkspaceTestFiles(root), parsedShard.total, root)[
           parsedShard.index - 1
         ] ?? [];
-      const nonShardFlags = flags.filter((flag) => !flag.startsWith("--shard="));
-      return [
-        {
-          ...partition,
-          args: [
-            ...withCiDefaultTimeout([...defaultArgs, ...nonShardFlags], nonShardFlags),
-            ...(shardFiles.length > 0 ? ["--", ...shardFiles] : ["--pass-with-no-tests"]),
-          ],
-        },
-      ];
+      if (shardFiles.length === 0) return [];
+      matching.push(...shardFiles);
+      partitionFlags = flags.filter((flag) => !flag.startsWith("--shard="));
     }
     return [
       {
         ...partition,
         args: [
-          ...withCiDefaultTimeout([...defaultArgs, ...flags], flags),
+          ...withCiDefaultTimeout([...defaultArgs, ...partitionFlags], partitionFlags),
           ...(matching.length > 0 ? ["--", ...matching] : []),
         ],
       },

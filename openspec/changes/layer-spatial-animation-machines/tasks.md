@@ -21,9 +21,12 @@ P0 #08 · C1 · REQ-015, PERF-007. This slice covers controller composition and 
 - [x] 3.2 Migrate Frostline's split operator and duplicate motions to the full-body controller. Update capacity settings, generated declarations, examples and authoring docs. Check real equipment behavior and Foxfire, planar and applicable Eggsplode playback.
 - [x] 3.3 Regenerate affected replay, server, net and editor checkpoint versions. Verify old layouts fail before state replacement and the new baseline matches headless and displayed runs at 30, 60 and 120 Hz.
 - [ ] 3.4 Build Web, WeChat and Douyin. Compare WebGL2 and opt-in browser WebGPU poses, then run `bun run check`, `bun run test` and strict OpenSpec validation.
+- [x] 3.5 Publish the pre-view callback order, migrate the engine, Suncrest and encounter fixture, and verify the first displayed tracer, muzzle flash, shield break, pause, single step and resume through targeted tests. (“First displayed shot”, “Pause and advance a live play”)
 
 ## Verification notes
 
+- Same-frame effects. The Suncrest first-shot, shield, single-step and lethal-trade cases passed together before the separate armor migration. A subsequent shield run stopped at the changed Evo test setup. Engine tests check taps without a simulation step, moving parents, attached items and suspended playback. WebKit passed 15 effect checks and 30 Fox checks on each graphics backend.
+- Encounter replay matched all 720 encounter steps and 280 setup steps with visuals enabled and disabled in the headless test host. Web performance staging still rejects the existing shield source fingerprint in the reviewed plume bake.
 - Animation tests cover repeated TS and document machines on reordered nodes, explicit takes, rejected replacements, slot exhaustion before activation, independent triggers, signed clocks, mute, ordered crossings and synchronous seek delivery.
 - The fixed-step trace compares root requests, socket transforms, event order and hashes against a headless baseline at 30, 60 and 120 Hz, including restores after 0, 1 and 10 speculative steps. The Rapier platform and wall scenario runs with a player and with a layered machine.
 - The Three.js tests check delayed loading, a compatible skin swap, socket and shadow transforms, held picks, reload and restore. The WebKit Fox scenario checks the composed pose against direct playback, two live cameras, a held portrait, palette transfers and hidden-actor costs on WebGL2 and WebGPU.

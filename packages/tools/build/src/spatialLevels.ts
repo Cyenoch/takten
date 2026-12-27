@@ -1,8 +1,11 @@
-import { DataReader, readModelDescriptor3D, validateModelSelection3D } from "@takten/assets";
+import { readFileSync } from "node:fs";
+import { validateModelSelection3D } from "@takten/assets";
 import type { SceneData } from "@takten/scene/runtime";
-import { Box3, InstancedMesh, Matrix4, Mesh, SkinnedMesh, Texture, Triangle, Vector3 } from "three";
-import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { Box3, InstancedMesh, Matrix4, Mesh, SkinnedMesh, Triangle, Vector3 } from "three";
+import { Octree } from "three/addons/math/Octree.js";
 import type { ConvertedAsset } from "./assets";
+import { bakeFingerprint, cachedBake, engineSourceInputs } from "./bakes";
+import { openModelGeometry } from "./modelGeometry";
 
 export function spatialLevels(scenes: Readonly<Record<string, SceneData>>) {
   return Object.values(scenes).flatMap(({ file, entities, presentation }) =>
@@ -35,25 +38,8 @@ export function spatialLevels(scenes: Readonly<Record<string, SceneData>>) {
 
 /** Read the delivered buffers, including their actual index, normalization and instance transforms. */
 async function triangles(path: string, asset: ConvertedAsset, scene: string) {
-  const descriptor = readModelDescriptor3D(path, await asset.file.content.json());
+  const { descriptor, loader } = await openModelGeometry(path, asset.file);
   validateModelSelection3D(path, descriptor, { scene });
-  const data = new DataReader(descriptor.gltf, path);
-  const files = new Map(asset.file.siblings?.map((file) => [file.path, file.bytes]));
-  const loader = new GLTFLoader();
-  loader.register(() => ({
-    name: "TAKTEN_geometry",
-    async loadBufferView(index) {
-      const view = data.at("bufferViews").item(index);
-      const resource = descriptor.resources[view.at("buffer").integer()]!;
-      const buffer = files.get(resource.path);
-      if (!buffer) throw new Error(path + ": missing " + resource.path);
-      const start = view.optional("byteOffset", (field) => field.integer(), 0);
-      return new Uint8Array(buffer.subarray(start, start + view.at("byteLength").integer())).buffer;
-    },
-    async loadTexture() {
-      return new Texture();
-    },
-  }));
   const model = await loader.parseAsync(JSON.stringify(descriptor.gltf), "");
   const selected = model.scenes[descriptor.scenes.indexOf(scene || descriptor.defaultScene)]!;
   selected.updateMatrixWorld(true);
@@ -100,22 +86,30 @@ export function certifyDeviation(
   const nearest = new Vector3();
   let work = 4_000_000;
   function cover(source: readonly Triangle[], other: readonly Triangle[]) {
-    const targets = other.map((face) => ({
-      face,
-      box: new Box3().setFromPoints([face.a, face.b, face.c]).expandByScalar(limit),
-    }));
+    const tree = new Octree();
+    // Large walls and floors can occupy several leaves. Stop at 16 cells per axis.
+    tree.maxLevel = 3;
+    for (const face of other) tree.addTriangle(face);
+    // Octree only pads the minimum. Rounding a child box inward can otherwise
+    // discard an entire wall on the maximum face before the distance check.
+    tree.bounds.expandByScalar(limit);
+    tree.build();
+    const region = new Box3();
+    const targets: Triangle[] = [];
     const pending = [...source];
     while (pending.length) {
       const face = pending.pop()!;
       const { a, b, c } = face;
+      targets.length = 0;
+      region.setFromPoints([a, b, c]).expandByScalar(limit);
+      tree.getBoxTriangles(region, targets);
       let covered = false;
       let corners = 0;
       for (const target of targets) {
         if (--work < 0)
           throw new Error(location + ": deviation verification exceeded the build work limit");
         const close = (v: Vector3) =>
-          target.box.containsPoint(v) &&
-          target.face.closestPointToPoint(v, nearest).distanceToSquared(v) <= limit * limit;
+          target.closestPointToPoint(v, nearest).distanceToSquared(v) <= limit * limit;
         const mask = Number(close(a)) + 2 * Number(close(b)) + 4 * Number(close(c));
         if (mask === 7) {
           covered = true;
@@ -140,31 +134,55 @@ export function certifyDeviation(
   cover(b, a);
 }
 
+let verifier: string | undefined;
+
 export async function verifyLevels(
+  root: string,
   levels: ReturnType<typeof spatialLevels>,
   assets: ReadonlyMap<string, ConvertedAsset>,
 ) {
+  if (!levels.length) return;
+  // The verifier and its decoder are loaded once per build process.
+  verifier ??= bakeFingerprint(
+    ...engineSourceInputs([import.meta.path]).map((path) => readFileSync(path)),
+    readFileSync(Bun.resolveSync("three/package.json", import.meta.dir)),
+  );
+  const fingerprints = new Map<string, string>();
   const cache = new Map<string, Awaited<ReturnType<typeof triangles>>>();
   const checked = new Set<string>();
   for (const { location, exact, base, scene, deviation } of levels) {
     const key = JSON.stringify([exact, base, scene, deviation]);
     if (checked.has(key)) continue;
     checked.add(key);
-    const read = async (path: string) => {
+    const fingerprint = async (path: string) => {
+      const known = fingerprints.get(path);
+      if (known) return known;
       const asset = assets.get(path);
       if (!asset) throw new Error(location + ": missing spatial level " + path);
-      const id = JSON.stringify([path, scene]);
-      if (!cache.has(id)) cache.set(id, await triangles(path, asset, scene));
-      return cache.get(id)!;
+      const hash = bakeFingerprint(
+        await asset.file.content.bytes(),
+        ...(asset.file.siblings ?? []).flatMap(({ path, bytes }) => [path, bytes]),
+      );
+      fingerprints.set(path, hash);
+      return hash;
     };
-    const first = await read(exact),
-      second = await read(base);
-    for (const slot of new Set([...first.keys(), ...second.keys()])) {
-      const a = first.get(slot),
-        b = second.get(slot);
-      if (!a || !b)
-        throw new Error(location + ": incompatible slot or coverage " + slot + " in " + base);
-      certifyDeviation(a, b, deviation, location + " " + exact + " / " + base);
-    }
+    const inputs = [verifier, key, await fingerprint(exact), await fingerprint(base)];
+    await cachedBake(root, { name: "spatial.levels", inputs }, async () => {
+      const read = async (path: string) => {
+        const id = JSON.stringify([path, scene]);
+        if (!cache.has(id)) cache.set(id, await triangles(path, assets.get(path)!, scene));
+        return cache.get(id)!;
+      };
+      const first = await read(exact),
+        second = await read(base);
+      for (const slot of new Set([...first.keys(), ...second.keys()])) {
+        const a = first.get(slot),
+          b = second.get(slot);
+        if (!a || !b)
+          throw new Error(location + ": incompatible slot or coverage " + slot + " in " + base);
+        certifyDeviation(a, b, deviation, location + " " + exact + " / " + base);
+      }
+      return {};
+    });
   }
 }

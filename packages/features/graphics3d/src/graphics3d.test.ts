@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Assets, assetsPlugin, resolveFileAsset } from "@takten/assets";
 import { cameraPlugin } from "@takten/camera";
 import { authoring as camera } from "@takten/camera/authoring";
-import { createApp } from "@takten/core";
+import { createApp, FRAME_ORDER } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { createWorld, type World } from "@takten/ecs";
 import { headlessRender, Render } from "@takten/render";
@@ -186,8 +186,10 @@ test("a transform-only simulation can run without assets or a renderer", () => {
 test("a presentation-only model follows scaled frame time without changing a room snapshot", () => {
   const create = () => createApp({ ...options, presentationEntities: 4, defaultPlugins: base });
   const control = buildTestApp(create().use(headlessRender()));
+  const sampled: (number | undefined)[] = [];
   const app = buildTestApp(
     create()
+      .presentationFrame("socket", () => () => sampled.push(pose()?.seconds), FRAME_ORDER.sockets)
       .use(graphics3D({ storage: "presentation" }))
       .use(headlessRender()),
   );
@@ -203,6 +205,7 @@ test("a presentation-only model follows scaled frame time without changing a roo
   app.frame(0.25);
   freeze.release();
   expect(pose()?.seconds).toBe(0.125);
+  expect(sampled).toEqual([0.125, 0.125]);
   expect(app.world.snapshot()).toEqual(control.world.snapshot());
   expect(app.world.stateHash()).toBe(control.world.stateHash());
   world.remove(actor, ModelAnimation3D);

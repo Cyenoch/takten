@@ -18,6 +18,11 @@ export interface TessellateBudget {
   readonly maxChunkIndices?: number;
 }
 
+interface FillRows {
+  upper: Map<number, number>;
+  lower: Map<number, number>;
+}
+
 class ChunkedMeshBuilder {
   private readonly chunks: MeshData[] = [];
   private readonly maxVertices: number;
@@ -26,6 +31,7 @@ class ChunkedMeshBuilder {
   private idx: number[] = [];
 
   private bytes = 0;
+  private reservedVertices = 0;
   private readonly source: string;
   constructor(budget?: TessellateBudget) {
     this.source = budget?.source ?? "Vector";
@@ -55,6 +61,7 @@ class ChunkedMeshBuilder {
     this.chunks.push({ positions, uvs, colors, indices, color: 0xffffffff });
     this.pos = [];
     this.idx = [];
+    this.reservedVertices = 0;
   }
 
   private ensureRoom(addVertices: number, addIndices: number): void {
@@ -66,14 +73,15 @@ class ChunkedMeshBuilder {
         limit: MAX_MESH_BYTES,
         actual: this.bytes,
       });
-    const curVertices = this.pos.length / 2;
+    // Reserve each primitive before sharing vertices to preserve chunk boundaries and budgets.
     if (
-      curVertices > 0 &&
-      (curVertices + addVertices > this.maxVertices ||
+      this.reservedVertices > 0 &&
+      (this.reservedVertices + addVertices > this.maxVertices ||
         this.idx.length + addIndices > this.maxIndices)
     ) {
       this.flush();
     }
+    this.reservedVertices += addVertices;
   }
 
   addTriangle(ax: number, ay: number, bx: number, by: number, cx: number, cy: number): void {
@@ -92,6 +100,7 @@ class ChunkedMeshBuilder {
     cy: number,
     dx: number,
     dy: number,
+    rows?: FillRows,
   ): void {
     if (this.maxVertices < 4 || this.maxIndices < 6) {
       this.addTriangle(ax, ay, bx, by, cx, cy);
@@ -99,9 +108,33 @@ class ChunkedMeshBuilder {
       return;
     }
     this.ensureRoom(4, 6);
+    if (rows) {
+      const { upper, lower } = rows;
+      if (this.idx.length === 0) {
+        upper.clear();
+        lower.clear();
+      }
+      const a = this.corner(upper, ax, ay);
+      const b = this.corner(upper, bx, by);
+      const c = this.corner(lower, cx, cy);
+      const d = this.corner(lower, dx, dy);
+      this.idx.push(a, b, c, a, c, d);
+      return;
+    }
     const base = this.pos.length / 2;
     this.pos.push(ax, ay, bx, by, cx, cy, dx, dy);
     this.idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  }
+
+  private corner(row: Map<number, number>, x: number, y: number): number {
+    // The final mesh stores Float32 positions, including computed intersections.
+    const key = Math.fround(x);
+    const found = row.get(key);
+    if (found !== undefined) return found;
+    const index = this.pos.length / 2;
+    this.pos.push(key, y);
+    row.set(key, index);
+    return index;
   }
 
   finish(): readonly MeshData[] {
@@ -111,15 +144,56 @@ class ChunkedMeshBuilder {
 }
 
 interface Edge {
+  order: number;
+  atMid: number;
   x: number;
   top: number;
   bottom: number;
+  rank: number;
+  maxBottom: number;
   slope: number;
   winding: number;
 }
 
 function xAt(edge: Edge, y: number) {
   return edge.x + (y - edge.top) * edge.slope;
+}
+
+function compareAtMid(a: Edge, b: Edge): number {
+  return a.atMid - b.atMid || a.order - b.order;
+}
+
+// A Fenwick tree over top-sorted edges. The one-based block ending at i contains
+// i & -i entries and stores the greatest bottom seen so far in that block.
+function addCrossings(byTop: readonly Edge[], edge: Edge, levels: Set<number>): void {
+  // Exclude edges that start at or below the bottom in screen coordinates.
+  let end = 0;
+  let high = byTop.length;
+  while (end < high) {
+    const mid = (end + high) >>> 1;
+    if (byTop[mid]!.top < edge.bottom) end = mid + 1;
+    else high = mid;
+  }
+  // Visit the remaining prefix backwards, skipping blocks entirely above the edge.
+  while (end > 0) {
+    const other = byTop[end - 1]!;
+    if (other.maxBottom <= edge.top) {
+      end -= end & -end;
+      continue;
+    }
+    end--;
+    if (other.order >= edge.order || other.bottom <= edge.top || other.slope === edge.slope)
+      continue;
+    const lo = Math.max(edge.top, other.top);
+    const hi = Math.min(edge.bottom, other.bottom);
+    const cross = lo + (xAt(other, lo) - xAt(edge, lo)) / (edge.slope - other.slope);
+    if (cross > lo && cross < hi) levels.add(cross);
+  }
+  // Publish this edge for subsequent queries in source order.
+  for (let i = edge.rank; i <= byTop.length; i += i & -i) {
+    const block = byTop[i - 1]!;
+    block.maxBottom = Math.max(block.maxBottom, edge.bottom);
+  }
 }
 
 function checkLimit(actual: number, limit: number, source: string, property: string) {
@@ -149,7 +223,6 @@ export function tessellateFilledPath(
   const source = budget?.source ?? "Vector";
   validatePoints(subpaths, source);
   const edges: Edge[] = [];
-  const levels = new Set<number>();
   for (const { points } of subpaths) {
     if (points.length < 6) continue;
     for (let i = 0, j = points.length - 2; i < points.length; j = i, i += 2) {
@@ -158,45 +231,63 @@ export function tessellateFilledPath(
       if (y0 === y1) continue;
       const top = Math.min(y0, y1),
         bottom = Math.max(y0, y1);
-      const edge = {
+      edges.push({
+        order: edges.length,
+        atMid: 0,
         x: points[y0 < y1 ? j : i]!,
         top,
         bottom,
+        rank: 0,
+        maxBottom: -Infinity,
         slope: (points[i]! - points[j]!) / (y1 - y0),
         winding: y0 < y1 ? 1 : -1,
-      };
-      levels.add(top);
-      levels.add(bottom);
-      for (const other of edges) {
-        const lo = Math.max(top, other.top),
-          hi = Math.min(bottom, other.bottom);
-        if (lo >= hi || edge.slope === other.slope) continue;
-        const cross = lo + (xAt(other, lo) - xAt(edge, lo)) / (edge.slope - other.slope);
-        if (cross > lo && cross < hi) levels.add(cross);
-      }
-      checkLimit(levels.size, MAX_OUTPUT_SEGMENTS, source, "bands");
-      edges.push(edge);
+      });
     }
+  }
+  const byTop = edges.slice().sort((a, b) => a.top - b.top);
+  for (let i = 0; i < byTop.length; i++) byTop[i]!.rank = i + 1;
+  const parallel = edges.every((edge) => edge.slope === edges[0]!.slope);
+  const levels = new Set<number>();
+  // Count levels in source order so over-budget paths report the same first failing edge.
+  for (const edge of edges) {
+    levels.add(edge.top);
+    levels.add(edge.bottom);
+    if (!parallel) addCrossings(byTop, edge, levels);
+    checkLimit(levels.size, MAX_OUTPUT_SEGMENTS, source, "bands");
   }
   const ys = [...levels].sort((a, b) => a - b);
   const builder = new ChunkedMeshBuilder(budget);
+  const rows: FillRows = { upper: new Map(), lower: new Map() };
+  const active: Edge[] = [];
+  let next = 0;
   let spans = 0;
   for (let i = 1; i < ys.length; i++) {
+    // Only consecutive bands can share a row of corners.
+    const reuse = rows.upper;
+    rows.upper = rows.lower;
+    rows.lower = reuse;
+    reuse.clear();
     const top = ys[i - 1]!,
       bottom = ys[i]!,
       mid = (top + bottom) / 2;
-    const active = edges
-      .filter((edge) => edge.top <= top && edge.bottom >= bottom)
-      .sort((a, b) => xAt(a, mid) - xAt(b, mid));
+    while (next < byTop.length && byTop[next]!.top === top) active.push(byTop[next++]!);
+    // Between crossings, surviving edges normally stay ordered.
+    let kept = 0;
+    let sorted = true;
+    for (const edge of active) {
+      if (edge.bottom <= top) continue;
+      edge.atMid = xAt(edge, mid);
+      if (kept && compareAtMid(active[kept - 1]!, edge) > 0) sorted = false;
+      active[kept++] = edge;
+    }
+    active.length = kept;
+    if (!sorted) active.sort(compareAtMid);
     let winding = 0;
     for (let j = 0; j + 1 < active.length; j++) {
       const left = active[j]!,
         right = active[j + 1]!;
       winding += left.winding;
-      if (
-        (fillRule === "evenodd" ? winding % 2 === 0 : winding === 0) ||
-        xAt(left, mid) >= xAt(right, mid)
-      )
+      if ((fillRule === "evenodd" ? winding % 2 === 0 : winding === 0) || left.atMid >= right.atMid)
         continue;
       checkLimit(++spans, MAX_OUTPUT_SEGMENTS, source, "spans");
       builder.addQuad(
@@ -208,6 +299,7 @@ export function tessellateFilledPath(
         bottom,
         xAt(left, bottom),
         bottom,
+        rows,
       );
     }
   }

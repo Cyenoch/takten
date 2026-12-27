@@ -218,7 +218,12 @@ const compilePackage = Effect.fn("release.pack.compilePackage")(function* ({
       ...(pkg.name === "@takten/relay"
         ? [join(pkg.dir, "src/testPlayer.ts"), join(pkg.dir, "src/testSocket.ts")]
         : []),
-      join(pkg.dir, "tests/**"),
+      join(pkg.dir, "**/tests/**"),
+      join(pkg.dir, "**/fixtures/**"),
+      join(pkg.dir, "src/*TestHarness.ts"),
+      join(pkg.dir, "src/diagnosticHarness.ts"),
+      join(pkg.dir, "src/testGame.ts"),
+      join(pkg.dir, "src/testReplay.ts"),
       join(pkg.dir, "bench/**"),
       join(pkg.dir, "bench-compare/**"),
       join(pkg.dir, "effect-check/**"),
@@ -317,7 +322,13 @@ function ensureExecutableBins(pkg: PublishablePackage): Record<string, string> |
 }
 
 // Physics rollback images and baked navigation maps depend on these exact implementations.
-const simulationPins = new Set(["@dimforge/rapier3d-deterministic", "navcat", "mathcat"]);
+const simulationPins = new Set([
+  "@dimforge/rapier2d-deterministic",
+  "@dimforge/rapier3d-deterministic",
+  "delaunator",
+  "navcat",
+  "mathcat",
+]);
 
 export function rewriteDeps(
   deps: Readonly<Record<string, string>> | undefined,

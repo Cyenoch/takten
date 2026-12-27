@@ -14,7 +14,7 @@ import {
   writeLinearTransform,
   writeLocalAffine,
 } from "../geometry";
-import { markPaint, type PaintKey, type UiNode } from "../node";
+import { markPaint, setConcealed, type PaintKey, type UiNode, type ViewLifetime } from "../node";
 import { resolveTransition } from "../style";
 import { removeTrack, send, trackOf, velocityOf, type Track } from "./track";
 
@@ -208,7 +208,9 @@ export class SharedElements {
   }
 
   left(node: UiNode, id: string): void {
-    if (this.shown.get(id) === node && node.styled) this.gone.set(id, lookOf(node));
+    if (this.shown.get(id) === node && node.styled && !node.lifetime?.discarded) {
+      this.gone.set(id, lookOf(node));
+    }
     this.cleanupCrossfadeForSource(node, true);
     this.cleanupCrossfadeForTarget(node);
     this.land(node);
@@ -216,6 +218,22 @@ export class SharedElements {
     if (rest.length > 0) this.holders.set(id, rest);
     else this.holders.delete(id);
     this.changed.add(id);
+  }
+
+  /** A child may already have left and supplied an origin for the next frame. */
+  discardView(lifetime: ViewLifetime): void {
+    for (const id of this.changed) {
+      if (this.shown.get(id)?.lifetime !== lifetime) continue;
+      this.gone.delete(id);
+      this.changed.delete(id);
+      const next = this.holders.get(id)?.at(-1);
+      if (next) {
+        this.shown.set(id, next);
+        setConcealed(next, false);
+      } else {
+        this.shown.delete(id);
+      }
+    }
   }
 
   /** Call it when everything has its place. */
@@ -230,7 +248,7 @@ export class SharedElements {
         if (before) {
           this.cleanupCrossfadeForTarget(before);
           this.cleanupCrossfadeForSource(before, true);
-          conceal(before, false);
+          setConcealed(before, false);
           this.land(before);
         }
         this.shown.delete(id);
@@ -249,10 +267,10 @@ export class SharedElements {
         useCrossfade && before && !before.disposed && before.parent !== null,
       );
       if (before) {
-        conceal(before, !canCrossfade);
+        setConcealed(before, !canCrossfade);
         this.land(before);
       }
-      conceal(now, false);
+      setConcealed(now, false);
       this.shown.set(id, now);
       if (from) {
         const flew = this.fly(now, from, canCrossfade);
@@ -268,11 +286,11 @@ export class SharedElements {
             this.crossfades.set(now, { source: before, id, sourceTargetOpacity, fadeTrack });
             this.crossfadeTargets.set(before, now);
           } else {
-            conceal(before, true);
+            setConcealed(before, true);
           }
         }
       } else if (canCrossfade && before) {
-        conceal(before, true);
+        setConcealed(before, true);
       }
     }
     this.changed.clear();
@@ -353,7 +371,7 @@ export class SharedElements {
         source.paint.opacity = sourceTargetOpacity;
         markPaint(source);
       }
-      if (this.shown.get(id) !== source) conceal(source, true);
+      if (this.shown.get(id) !== source) setConcealed(source, true);
     }
   }
 
@@ -584,10 +602,4 @@ export class SharedElements {
     markPaint(parent);
     return true;
   }
-}
-
-function conceal(node: UiNode, concealed: boolean): void {
-  if (node.concealed === concealed) return;
-  node.concealed = concealed;
-  markPaint(node);
 }

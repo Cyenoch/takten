@@ -260,39 +260,48 @@ function listenInput(
   emit: (event: RawInputEvent) => void,
   signal: AbortSignal,
   hidden: () => boolean,
+  enabled: () => boolean,
 ) {
   const heldKeys = new Set<string>();
   const { keyboard } = navigator as {
     readonly keyboard?: { lock?(keys: string[]): Promise<void>; unlock?(): void };
   };
   if (keyboard?.lock) {
-    const unlock = () => keyboard.unlock?.();
-    document.addEventListener(
-      "fullscreenchange",
+    let requested = false;
+    const unlock = () => {
+      if (!requested) return;
+      requested = false;
+      keyboard.unlock?.();
+    };
+    const syncLock = () => {
+      if (!document.fullscreenElement || !enabled()) return unlock();
+      if (requested) return;
+      requested = true;
+      // A denied keyboard lock leaves ordinary keydown handling in place.
+      void keyboard
+        .lock?.([
+          "KeyW",
+          "KeyA",
+          "KeyS",
+          "KeyD",
+          "KeyR",
+          "KeyT",
+          "KeyN",
+          "KeyC",
+          "ControlLeft",
+          "ControlRight",
+          "Tab",
+          "Escape",
+        ])
+        .catch(() => {});
+    };
+    signal.addEventListener("abort", unlock, { once: true });
+    document.addEventListener("fullscreenchange", syncLock, { signal });
+    window.addEventListener("focus", syncLock, { signal });
+    window.addEventListener(
+      "blur",
       () => {
-        if (!document.fullscreenElement) {
-          signal.removeEventListener("abort", unlock);
-          unlock();
-          return;
-        }
-        signal.addEventListener("abort", unlock, { once: true });
-        // A denied keyboard lock leaves ordinary keydown handling in place.
-        void keyboard
-          .lock?.([
-            "KeyW",
-            "KeyA",
-            "KeyS",
-            "KeyD",
-            "KeyR",
-            "KeyT",
-            "KeyN",
-            "KeyC",
-            "ControlLeft",
-            "ControlRight",
-            "Tab",
-            "Escape",
-          ])
-          .catch(() => {});
+        if (!enabled()) unlock();
       },
       { signal },
     );
@@ -301,7 +310,7 @@ function listenInput(
   window.addEventListener(
     "keydown",
     (e) => {
-      if (hidden() || isEditable(e.target)) return;
+      if (hidden() || !enabled() || isEditable(e.target)) return;
       if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && CTRL_SHORTCUT.test(e.code)) {
         e.preventDefault();
       }
@@ -628,7 +637,9 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
         connectedGamepads: connectedFromSnapshots(initialPads),
       });
       const emit = (event: RawInputEvent) => {
-        if ((hiddenRef.value || !enabled()) && event.type !== "blur") return;
+        // The key listener admits presses and pairs their releases across focus changes.
+        const key = event.type === "keydown" || event.type === "keyup";
+        if (!key && event.type !== "blur" && (hiddenRef.value || !enabled())) return;
         capabilities.observeEvent(event);
         events.emit(event);
       };
@@ -645,7 +656,7 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
         event.preventDefault();
         event.returnValue = "";
       };
-      const input = listenInput(emit, signal, isHidden);
+      const input = listenInput(emit, signal, isHidden, enabled);
       input.listenTo(canvas);
       const getCanvas = () => canvas;
       const pointerCapture = createPointerCapture(getCanvas, emit, signal);

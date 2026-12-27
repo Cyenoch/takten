@@ -1,5 +1,6 @@
 import { CurrentApp, Time, type Plugin } from "@takten/core";
-import { Render } from "@takten/render";
+import { mat2d, type Mat2d } from "@takten/math";
+import { BlendMode, Render, TextureWrap, type ShaderDef } from "@takten/render";
 import { nineSliceMesh } from "@takten/sprite";
 import { Text, type TextApi } from "@takten/text";
 import {
@@ -9,18 +10,22 @@ import {
   drawnScaleY,
   drawnWidth,
   originInParent,
+  resolveCanvasGroup,
   textLayoutOf,
   UiApi,
   writeNodeRadii,
   type IconShape,
   type ImageContent,
+  type Rgba,
   type UiNode,
+  type VectorContent,
 } from "@takten/ui";
 import { Effect, Layer } from "effect";
 
 import type { NativeContributor, NativeRender } from "./backend";
 import { BUILTIN_SHADER_BATCH, WHITE_TEX_ID, type NativeBatchBuffer } from "./batch";
 import { drawNativeTextLayout } from "./text";
+import { UI_SDF_ARC } from "./uiSdf.wgsl";
 
 export interface NativeUiOptions {
   /** Screen layer name to draw UI on. Default `"ui"`. */
@@ -38,8 +43,143 @@ interface ScissorRect {
 
 const radiiScratch: [number, number, number, number] = [0, 0, 0, 0];
 
-function intersectScissor(a: ScissorRect | undefined, b: ScissorRect): ScissorRect {
-  if (!a) return b;
+// Evaluate the mask in the clip owner's coordinates, independent of descendant transforms.
+const clipShader: ShaderDef = {
+  name: "native-ui-clip",
+  uniforms: {
+    clipX: "vec4",
+    clipY: "vec4",
+    corners: "vec4",
+    windowRect: "vec4",
+    fadeEdges: "vec4",
+  },
+  fragment: `precision highp float;
+float cornerDistance(vec2 toEdge, float radius) {
+  vec2 q = vec2(radius) - toEdge;
+  return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - radius;
+}
+vec4 effect(vec2 uv) {
+  vec3 point = vec3(uv * uSize, 1.0);
+  vec2 p = vec2(dot(clipX.xyz, point), dot(clipY.xyz, point));
+  vec2 other = vec2(clipX.w, clipY.w) - p;
+  vec2 dx = dFdx(p);
+  vec2 dy = dFdy(p);
+  float aa = max(sqrt(0.5 * (dot(dx, dx) + dot(dy, dy))), 1e-4);
+  float d = max(
+    max(cornerDistance(p, corners.x), cornerDistance(vec2(other.x, p.y), corners.y)),
+    max(cornerDistance(other, corners.z), cornerDistance(vec2(p.x, other.y), corners.w))
+  );
+  vec2 cut = max(windowRect.xy - p, p - windowRect.zw);
+  float coverage = clamp(0.5 - max(d, max(cut.x, cut.y)) / aa, 0.0, 1.0);
+  vec4 edges = vec4(p.y, other.x, other.y, p.x);
+  vec4 fade = max(clamp(edges / max(fadeEdges, vec4(1e-6)), 0.0, 1.0), step(fadeEdges, vec4(1e-6)));
+  return source(uv) * (coverage * fade.x * fade.y * fade.z * fade.w);
+}`,
+};
+
+interface UiLayer {
+  readonly texId: number;
+  readonly params?: Float32Array;
+  readonly shaderId: number;
+  width: number;
+  height: number;
+  rect: ScissorRect;
+  frame: number;
+}
+
+function applyScissor(
+  batch: NativeBatchBuffer,
+  rect: ScissorRect | undefined,
+  target: UiLayer | undefined,
+): void {
+  if (!rect) batch.clearScissor();
+  else
+    batch.pushScissor(
+      rect.x - (target?.rect.x ?? 0),
+      rect.y - (target?.rect.y ?? 0),
+      rect.w,
+      rect.h,
+    );
+}
+
+function beginLayer(batch: NativeBatchBuffer, layer: UiLayer, pixelRatio: number): void {
+  const { rect } = layer;
+  batch.setRenderTarget(layer.texId);
+  batch.setGlobals(
+    batch.pushGlobals(layer.width / pixelRatio, layer.height / pixelRatio, {
+      a: 1,
+      b: 0,
+      c: 0,
+      d: 1,
+      tx: -rect.x / pixelRatio,
+      ty: -rect.y / pixelRatio,
+    }),
+  );
+}
+
+function compositeLayer(
+  batch: NativeBatchBuffer,
+  render: NativeRender,
+  layer: UiLayer,
+  opacity: number,
+  target: UiLayer | undefined,
+  scissor: ScissorRect | undefined,
+  globals: number,
+  pixelRatio: number,
+): void {
+  batch.setRenderTarget(target?.texId ?? 0, 0, false);
+  batch.setGlobals(globals);
+  if (scissor) applyScissor(batch, scissor, target);
+  const { rect } = layer;
+  const left = rect.x / pixelRatio;
+  const top = rect.y / pixelRatio;
+  const right = (rect.x + rect.w) / pixelRatio;
+  const bottom = (rect.y + rect.h) / pixelRatio;
+  const u = rect.w / layer.width;
+  const v = rect.h / layer.height;
+  if (layer.params) {
+    // A target is a full, untrimmed page. Its device ID can overlap an asset handle.
+    render.bindCustomMaterial(
+      batch,
+      undefined,
+      undefined,
+      TextureWrap.Clamp,
+      TextureWrap.Clamp,
+      0,
+      layer.width / pixelRatio,
+      layer.height / pixelRatio,
+      0,
+      layer.params,
+      layer.params.length,
+    );
+  }
+  batch.pushQuad(
+    left,
+    top,
+    right,
+    top,
+    right,
+    bottom,
+    left,
+    bottom,
+    0,
+    0,
+    u,
+    0,
+    u,
+    v,
+    0,
+    v,
+    1,
+    1,
+    1,
+    opacity,
+    layer.shaderId,
+    layer.texId,
+  );
+}
+
+function intersectScissor(a: ScissorRect, b: ScissorRect): ScissorRect {
   const x0 = Math.max(a.x, b.x);
   const y0 = Math.max(a.y, b.y);
   const x1 = Math.min(a.x + a.w, b.x + b.w);
@@ -47,36 +187,54 @@ function intersectScissor(a: ScissorRect | undefined, b: ScissorRect): ScissorRe
   return { x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0) };
 }
 
+function writeTransform(out: Mat2d, parent: Mat2d, node: UiNode): void {
+  const origin = originInParent(node);
+  const sx = drawnScaleX(node);
+  const sy = drawnScaleY(node);
+  const rot = drawnRotation(node);
+  const skew = node.paint.skewX;
+  if (sx === 1 && sy === 1 && rot === 0 && skew === 0) {
+    out.a = parent.a;
+    out.b = parent.b;
+    out.c = parent.c;
+    out.d = parent.d;
+    out.tx = parent.a * origin.x + parent.c * origin.y + parent.tx;
+    out.ty = parent.b * origin.x + parent.d * origin.y + parent.ty;
+    return;
+  }
+  const cx = drawnWidth(node) * 0.5;
+  const cy = drawnHeight(node) * 0.5;
+  const cos = rot === 0 ? 1 : Math.cos(rot);
+  const sin = rot === 0 ? 0 : Math.sin(rot);
+  out.a = sx * cos;
+  out.b = sx * sin;
+  out.c = -sy * (skew === 0 ? sin : Math.sin(rot - skew));
+  out.d = sy * (skew === 0 ? cos : Math.cos(rot - skew));
+  out.tx = origin.x + cx - (out.a * cx + out.c * cy);
+  out.ty = origin.y + cy - (out.b * cx + out.d * cy);
+  mat2d.multiply(out, parent, out);
+}
+
 function transformedBounds(
-  mA: number,
-  mB: number,
-  mC: number,
-  mD: number,
-  mTx: number,
-  mTy: number,
+  transform: Mat2d,
+  x: number,
+  y: number,
   w: number,
   h: number,
   pixelRatio: number,
 ): ScissorRect {
-  const x0 = mTx;
-  const y0 = mTy;
-  const x1 = mA * w + mTx;
-  const y1 = mB * w + mTy;
-  const x2 = mA * w + mC * h + mTx;
-  const y2 = mB * w + mD * h + mTy;
-  const x3 = mC * h + mTx;
-  const y3 = mD * h + mTy;
-  const minX = Math.min(x0, x1, x2, x3) * pixelRatio;
-  const minY = Math.min(y0, y1, y2, y3) * pixelRatio;
-  const maxX = Math.max(x0, x1, x2, x3) * pixelRatio;
-  const maxY = Math.max(y0, y1, y2, y3) * pixelRatio;
-  const rx = Math.floor(minX);
-  const ry = Math.floor(minY);
+  const { a, b, c, d, tx, ty } = transform;
+  const x0 = a * x + c * y + tx;
+  const y0 = b * x + d * y + ty;
+  const minX = Math.floor((x0 + Math.min(0, a * w) + Math.min(0, c * h)) * pixelRatio);
+  const minY = Math.floor((y0 + Math.min(0, b * w) + Math.min(0, d * h)) * pixelRatio);
+  const maxX = Math.ceil((x0 + Math.max(0, a * w) + Math.max(0, c * h)) * pixelRatio);
+  const maxY = Math.ceil((y0 + Math.max(0, b * w) + Math.max(0, d * h)) * pixelRatio);
   return {
-    x: rx,
-    y: ry,
-    w: Math.max(0, Math.ceil(maxX) - rx),
-    h: Math.max(0, Math.ceil(maxY) - ry),
+    x: minX,
+    y: minY,
+    w: maxX - minX,
+    h: maxY - minY,
   };
 }
 
@@ -337,7 +495,7 @@ function emitSdfRect(
   gradCos: number,
   gradSin: number,
   shadowBlur: number,
-  gradEnabled: number,
+  mode: number,
 ): void {
   const ex = halfW + padX;
   const ey = halfH + padY;
@@ -388,11 +546,100 @@ function emitSdfRect(
     gradCos,
     gradSin,
     shadowBlur,
-    gradEnabled,
+    mode,
   );
 }
 
-/** Draws `@takten/ui` retained layout trees on `@takten/render-native` with analytical SDF boxes and Rust `cosmic-text`. */
+function colorChannel(value: number, channel: 0 | 1 | 2, wash: Rgba | undefined): number {
+  return (wash ? value + (wash[channel] - value) * wash[3] : value) / 255;
+}
+
+function drawUiVector(
+  batch: NativeBatchBuffer,
+  vector: VectorContent,
+  transform: Mat2d,
+  opacity: number,
+  pixelRatio: number,
+  wash: Rgba | undefined,
+): void {
+  const { a: mA, b: mB, c: mC, d: mD, tx: mTx, ty: mTy } = transform;
+  const red = colorChannel((vector.rgb >>> 16) & 0xff, 0, wash);
+  const green = colorChannel((vector.rgb >>> 8) & 0xff, 1, wash);
+  const blue = colorChannel(vector.rgb & 0xff, 2, wash);
+  const alpha = vector.alpha * opacity;
+  if (vector.kind === "path" || vector.kind === "polyline") {
+    for (const mesh of vector.chunks) {
+      batch.pushMesh(
+        mesh.positions,
+        mesh.uvs,
+        mesh.indices,
+        mA,
+        mB,
+        mC,
+        mD,
+        mTx,
+        mTy,
+        red,
+        green,
+        blue,
+        alpha,
+        BUILTIN_SHADER_BATCH,
+        WHITE_TEX_ID,
+      );
+    }
+    return;
+  }
+
+  const { cx, cy, inner, outer, start, sweep, strokeWidth, dash, dashOffset } = vector;
+  if (Math.abs(sweep) <= 1e-6) return;
+  const mid = (inner + outer) * 0.5;
+  const rIn = strokeWidth > 0 ? Math.max(0, mid - strokeWidth * 0.5) : inner;
+  const rOut = strokeWidth > 0 ? mid + strokeWidth * 0.5 : outer;
+  // The shader measures a physical pixel in local units using both inverse transform axes.
+  const determinant = Math.abs(mA * mD - mB * mC);
+  const pad = Math.sqrt(0.5 * (mA * mA + mB * mB + mC * mC + mD * mD)) / (determinant * pixelRatio);
+  emitSdfRect(
+    batch,
+    mA,
+    mB,
+    mC,
+    mD,
+    mTx,
+    mTy,
+    cx,
+    cy,
+    rOut,
+    rOut,
+    pad,
+    pad,
+    rIn,
+    rOut,
+    start,
+    sweep,
+    dash?.[0] ?? 0,
+    dash?.[1] ?? 0,
+    dashOffset,
+    0,
+    red,
+    green,
+    blue,
+    alpha,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    UI_SDF_ARC,
+  );
+}
+
+/** Draws retained UI trees with mesh paths, analytic boxes and arcs, and Rust `cosmic-text`. */
 export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | UiApi> {
   const layerName = options.layer ?? "ui";
   const rootZIndex = options.zIndex ?? 0x40000000;
@@ -414,71 +661,230 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
             const resolvedLayer =
               layerIdx >= 0 ? layerIdx : Math.max(0, render.layers.defs.length - 1);
 
+            // Surface readback replays only surface draws, so sibling masks need distinct pages.
+            const masks = new Map<UiNode, UiLayer>();
+            const groups = new Map<UiNode, UiLayer>();
+            const transforms = [mat2d.identity()];
+            const inverse = mat2d.identity();
+            const viewport = { x: 0, y: 0, w: 0, h: 0 };
+            let frame = 0;
+
+            function layerFor(node: UiNode, rect: ScissorRect, kind: "mask" | "group"): UiLayer {
+              const cache = kind === "mask" ? masks : groups;
+              let layer = cache.get(node);
+              if (!layer) {
+                const shaderId =
+                  kind === "mask"
+                    ? render.compileCustomShader(clipShader, BlendMode.Normal)
+                    : BUILTIN_SHADER_BATCH;
+                if (!shaderId) throw new Error("[render-native] failed to compile native-ui-clip");
+                layer = {
+                  texId: render.createRenderTarget(rect.w, rect.h),
+                  params: kind === "mask" ? new Float32Array(20) : undefined,
+                  shaderId,
+                  width: rect.w,
+                  height: rect.h,
+                  rect,
+                  frame,
+                };
+                cache.set(node, layer);
+              } else if (rect.w > layer.width || rect.h > layer.height) {
+                const width = Math.max(rect.w, layer.width);
+                const height = Math.max(rect.h, layer.height);
+                render.ensureRenderTarget(layer.texId, width, height);
+                layer.width = width;
+                layer.height = height;
+              }
+              layer.rect = rect;
+              layer.frame = frame;
+              return layer;
+            }
+
+            function releaseLayers(cache: Map<UiNode, UiLayer>, all = false): void {
+              for (const [owner, layer] of cache) {
+                if (!all && layer.frame === frame) continue;
+                render.destroyTexture(layer.texId);
+                cache.delete(owner);
+              }
+            }
+
+            function transformAt(node: UiNode, depth: number): Mat2d {
+              const out = (transforms[depth] ??= mat2d.identity());
+              writeTransform(out, transforms[depth - 1]!, node);
+              return out;
+            }
+
+            // Only a fading group with several parts needs an extra pass. Include retained ink
+            // outside the layout rectangle; looking at the box alone loses zero-size overlays.
+            function groupBounds(node: UiNode, depth: number, pixelRatio: number): ScissorRect {
+              const paint = node.paint;
+              const ink = node.vector?.bounds ?? node.drawing?.bounds;
+              const w = drawnWidth(node);
+              const h = drawnHeight(node);
+              const text = node.text ? textLayoutOf(node) : undefined;
+              const left = Math.min(0, ink?.[0] ?? 0);
+              const top = Math.min(0, ink?.[1] ?? 0);
+              const right = Math.max(w, ink?.[2] ?? 0, text?.width ?? 0);
+              const bottom = Math.max(h, ink?.[3] ?? 0, text?.height ?? 0);
+              let pad = Math.max(0, paint.outlineWidth + paint.outlineOffset);
+              if (node.shadows) {
+                for (const shadow of node.shadows) {
+                  pad = Math.max(
+                    pad,
+                    shadow.blur * 1.5 +
+                      shadow.spread +
+                      Math.max(Math.abs(shadow.x), Math.abs(shadow.y)),
+                  );
+                }
+              }
+              const box = transformedBounds(
+                transforms[depth]!,
+                left - pad,
+                top - pad,
+                right - left + 2 * pad,
+                bottom - top + 2 * pad,
+                pixelRatio,
+              );
+              if (node.clip || paint.reveal < 1) return box;
+              if (node.labels) return viewport;
+              let minX = box.x - 1;
+              let minY = box.y - 1;
+              let maxX = box.x + box.w + 1;
+              let maxY = box.y + box.h + 1;
+              for (const child of node.painted) {
+                if (child.concealed || child.layout.display === "none" || child.paint.opacity <= 0)
+                  continue;
+                transformAt(child, depth + 1);
+                const childBox = groupBounds(child, depth + 1, pixelRatio);
+                minX = Math.min(minX, childBox.x);
+                minY = Math.min(minY, childBox.y);
+                maxX = Math.max(maxX, childBox.x + childBox.w);
+                maxY = Math.max(maxY, childBox.y + childBox.h);
+              }
+              return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+            }
+
+            function prepareMask(
+              node: UiNode,
+              rect: ScissorRect,
+              transform: Mat2d,
+              pixelRatio: number,
+              w: number,
+              h: number,
+              rx: number,
+              ry: number,
+              rw: number,
+              rh: number,
+            ): UiLayer {
+              const mask = layerFor(node, rect, "mask");
+              const inv = mat2d.invert(inverse, transform);
+              inv.tx += (rect.x * inv.a + rect.y * inv.c) / pixelRatio;
+              inv.ty += (rect.x * inv.b + rect.y * inv.d) / pixelRatio;
+              const out = mask.params!;
+              out[0] = inv.a;
+              out[1] = inv.c;
+              out[2] = inv.tx;
+              out[3] = w;
+              out[4] = inv.b;
+              out[5] = inv.d;
+              out[6] = inv.ty;
+              out[7] = h;
+              if (node.clip) out.set(radiiScratch, 8);
+              else out.fill(0, 8, 12);
+              out[12] = rx;
+              out[13] = ry;
+              out[14] = rx + rw;
+              out[15] = ry + rh;
+              // Scroll's soft edges are defined only for upright windows.
+              const fade = transform.b === 0 && transform.c === 0 ? node.clipFade : undefined;
+              out[16] = fade?.top ?? 0;
+              out[17] = fade?.right ?? 0;
+              out[18] = fade?.bottom ?? 0;
+              out[19] = fade?.left ?? 0;
+              return mask;
+            }
+
             const drawNode = (
               batch: NativeBatchBuffer,
               node: UiNode,
-              pA: number,
-              pB: number,
-              pC: number,
-              pD: number,
-              pTx: number,
-              pTy: number,
+              depth: number,
               parentAlpha: number,
+              inheritedWash: Rgba | undefined,
               activeScissor: ScissorRect | undefined,
+              target: UiLayer | undefined,
               pixelRatio: number,
               now: number,
             ): void => {
               node.paintDirty = false;
               node.childPaintDirty = false;
-              if (node.concealed) return;
-              const alpha = parentAlpha * node.paint.opacity;
-              if (alpha <= 0.001) return;
+              const paint = node.paint;
+              const opacity = parentAlpha * Math.min(1, paint.opacity);
+              if (
+                node.concealed ||
+                node.layout.display === "none" ||
+                opacity <= 0 ||
+                paint.reveal <= 0
+              )
+                return;
 
               const w = drawnWidth(node);
               const h = drawnHeight(node);
-              const o = originInParent(node);
-              const sx = drawnScaleX(node);
-              const sy = drawnScaleY(node);
-              const rot = drawnRotation(node);
-              const skew = node.paint.skewX;
+              if ((node.clip || paint.reveal < 1) && (w <= 0 || h <= 0)) return;
+              const transform = transformAt(node, depth);
+              if (mat2d.isFlat(transform)) return;
+              const { a: mA, b: mB, c: mC, d: mD, tx: mTx, ty: mTy } = transform;
 
-              let lA = sx;
-              let lB = 0;
-              let lC = 0;
-              let lD = sy;
-              let lTx = o.x;
-              let lTy = o.y;
-              if (sx !== 1 || sy !== 1 || rot !== 0 || skew !== 0) {
-                const cx = w * 0.5;
-                const cy = h * 0.5;
-                const cos = rot === 0 ? 1 : Math.cos(rot);
-                const sin = rot === 0 ? 0 : Math.sin(rot);
-                const cCos = skew === 0 ? cos : Math.cos(rot - skew);
-                const cSin = skew === 0 ? sin : Math.sin(rot - skew);
-                lA = sx * cos;
-                lB = sx * sin;
-                lC = -sy * cSin;
-                lD = sy * cCos;
-                lTx = o.x + cx - (lA * cx + lC * cy);
-                lTy = o.y + cy - (lB * cx + lD * cy);
+              let group: UiLayer | undefined;
+              if (paint.opacity < 1 && resolveCanvasGroup(node)) {
+                const bounds = intersectScissor(
+                  activeScissor ?? viewport,
+                  groupBounds(node, depth, pixelRatio),
+                );
+                if (!bounds.w || !bounds.h) return;
+                group = layerFor(node, bounds, "group");
               }
-
-              const mA = pA * lA + pC * lB;
-              const mB = pB * lA + pD * lB;
-              const mC = pA * lC + pC * lD;
-              const mD = pB * lC + pD * lD;
-              const mTx = pA * lTx + pC * lTy + pTx;
-              const mTy = pB * lTx + pD * lTy + pTy;
-
+              const alpha = group ? 1 : opacity;
+              const wash = paint.flash[3] > 0 ? paint.flash : inheritedWash;
+              const contentTarget = group ?? target;
+              const outerClip = group?.rect ?? activeScissor;
               writeNodeRadii(node, w, h, radiiScratch);
               const rTL = radiiScratch[0]!;
               const rTR = radiiScratch[1]!;
               const rBR = radiiScratch[2]!;
               const rBL = radiiScratch[3]!;
 
-              const paint = node.paint;
               const halfW = w * 0.5;
               const halfH = h * 0.5;
+
+              // A reveal masks the entire box. Overflow starts after its own decorations.
+              let nextScissor = outerClip;
+              let mask: UiLayer | undefined;
+              if (node.clip || paint.reveal < 1) {
+                const from = node.revealFrom;
+                const share = Math.min(1, paint.reveal);
+                const rw = from === "left" || from === "right" ? w * share : w;
+                const rh = from === "top" || from === "bottom" ? h * share : h;
+                const x = from === "right" ? w - rw : 0;
+                const y = from === "bottom" ? h - rh : 0;
+                const bounds = transformedBounds(transform, x, y, rw, rh, pixelRatio);
+                nextScissor = intersectScissor(outerClip ?? viewport, bounds);
+                if (nextScissor.w === 0 || nextScissor.h === 0) return;
+                const rounded = node.clip && (rTL > 0 || rTR > 0 || rBR > 0 || rBL > 0);
+                const fade = node.clipFade;
+                const fading =
+                  fade && (fade.top > 0 || fade.right > 0 || fade.bottom > 0 || fade.left > 0);
+                if (rounded || fading || mB !== 0 || mC !== 0) {
+                  mask = prepareMask(node, nextScissor, transform, pixelRatio, w, h, x, y, rw, rh);
+                }
+              }
+
+              const parentGlobals = batch.globalsOffset;
+              if (group) beginLayer(batch, group, pixelRatio);
+              const globals = batch.globalsOffset;
+              if (paint.reveal < 1) {
+                if (mask) beginLayer(batch, mask, pixelRatio);
+                else applyScissor(batch, nextScissor, contentTarget);
+              }
 
               // 1. Drop shadows (drawn behind the box)
               if (w > 0 && h > 0 && node.shadows && node.shadows.length > 0) {
@@ -543,33 +949,8 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
               const hasBorder = (bT > 0 || bR > 0 || bB > 0 || bL > 0) && paint.borderColor[3] > 0;
 
               if (w > 0 && h > 0 && (bg[3] > 0 || hasGrad || hasBorder)) {
-                let fillR = bg[0] / 255;
-                let fillG = bg[1] / 255;
-                let fillB = bg[2] / 255;
-                let fillA = bg[3] * alpha;
-                let fill2R = fillR;
-                let fill2G = fillG;
-                let fill2B = fillB;
-                let fill2A = fillA;
-                let gradCos = 0;
-                let gradSin = 1;
-                let gradEnabled = 0;
-                if (hasGrad && grad) {
-                  const s0 = grad.stops[0]!.color;
-                  const s1 = grad.stops[grad.stops.length - 1]!.color;
-                  fillR = s0[0] / 255;
-                  fillG = s0[1] / 255;
-                  fillB = s0[2] / 255;
-                  fillA = s0[3] * alpha;
-                  fill2R = s1[0] / 255;
-                  fill2G = s1[1] / 255;
-                  fill2B = s1[2] / 255;
-                  fill2A = s1[3] * alpha;
-                  // CSS gradient angle: 0 = up, PI/2 = right, PI = down -> dir = (sin(a), -cos(a))
-                  gradCos = Math.sin(grad.angle);
-                  gradSin = -Math.cos(grad.angle);
-                  gradEnabled = 1;
-                }
+                const start = hasGrad ? grad.stops[0]!.color : bg;
+                const end = hasGrad ? grad.stops[grad.stops.length - 1]!.color : bg;
                 emitSdfRect(
                   batch,
                   mA,
@@ -592,22 +973,23 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
                   bR,
                   bB,
                   bL,
-                  fillR,
-                  fillG,
-                  fillB,
-                  fillA,
-                  fill2R,
-                  fill2G,
-                  fill2B,
-                  fill2A,
-                  paint.borderColor[0] / 255,
-                  paint.borderColor[1] / 255,
-                  paint.borderColor[2] / 255,
+                  colorChannel(start[0], 0, wash),
+                  colorChannel(start[1], 1, wash),
+                  colorChannel(start[2], 2, wash),
+                  start[3] * alpha,
+                  colorChannel(end[0], 0, wash),
+                  colorChannel(end[1], 1, wash),
+                  colorChannel(end[2], 2, wash),
+                  end[3] * alpha,
+                  colorChannel(paint.borderColor[0], 0, wash),
+                  colorChannel(paint.borderColor[1], 1, wash),
+                  colorChannel(paint.borderColor[2], 2, wash),
                   paint.borderColor[3] * alpha,
-                  gradCos,
-                  gradSin,
+                  // CSS gradient angle: 0 is up and PI/2 is right.
+                  hasGrad ? Math.sin(grad.angle) : 0,
+                  hasGrad ? -Math.cos(grad.angle) : 1,
                   0,
-                  gradEnabled,
+                  hasGrad ? 1 : 0,
                 );
               }
 
@@ -645,9 +1027,9 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
                   0,
                   0,
                   0,
-                  paint.outlineColor[0] / 255,
-                  paint.outlineColor[1] / 255,
-                  paint.outlineColor[2] / 255,
+                  colorChannel(paint.outlineColor[0], 0, wash),
+                  colorChannel(paint.outlineColor[1], 1, wash),
+                  colorChannel(paint.outlineColor[2], 2, wash),
                   paint.outlineColor[3] * alpha,
                   0,
                   0,
@@ -657,13 +1039,9 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
               }
 
               // 4. Optional scissor clipping for content & children
-              let nextScissor = activeScissor;
-              let pushedScissor = false;
-              if (node.clip && w > 0 && h > 0) {
-                const localScissor = transformedBounds(mA, mB, mC, mD, mTx, mTy, w, h, pixelRatio);
-                nextScissor = intersectScissor(activeScissor, localScissor);
-                batch.pushScissor(nextScissor.x, nextScissor.y, nextScissor.w, nextScissor.h);
-                pushedScissor = true;
+              if (node.clip && paint.reveal >= 1 && nextScissor) {
+                if (mask) beginLayer(batch, mask, pixelRatio);
+                else applyScissor(batch, nextScissor, contentTarget);
               }
 
               // 5. Image content
@@ -736,6 +1114,9 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
                   mesh.colors,
                 );
               }
+
+              // Overlay vectors use local path coordinates even when their layout box is empty.
+              if (node.vector) drawUiVector(batch, node.vector, transform, alpha, pixelRatio, wash);
 
               // 8. Text content
               if (node.text) {
@@ -832,27 +1213,13 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
                 }
               }
 
-              // 10. Children (in exact painted z-order)
-              const kids = node.painted;
-              for (let i = 0; i < kids.length; i++) {
-                drawNode(
-                  batch,
-                  kids[i]!,
-                  mA,
-                  mB,
-                  mC,
-                  mD,
-                  mTx,
-                  mTy,
-                  alpha,
-                  nextScissor,
-                  pixelRatio,
-                  now,
-                );
-              }
-
-              // 11. Flash tint overlay
-              if (w > 0 && h > 0 && paint.flash[3] > 0) {
+              // Apply the existing content overlay before children inherit their own wash.
+              if (
+                wash &&
+                w > 0 &&
+                h > 0 &&
+                (node.image || node.icon || node.drawing || node.text || node.labels)
+              ) {
                 emitSdfRect(
                   batch,
                   mA,
@@ -875,10 +1242,10 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
                   0,
                   0,
                   0,
-                  paint.flash[0] / 255,
-                  paint.flash[1] / 255,
-                  paint.flash[2] / 255,
-                  paint.flash[3] * alpha,
+                  wash[0] / 255,
+                  wash[1] / 255,
+                  wash[2] / 255,
+                  wash[3] * alpha,
                   0,
                   0,
                   0,
@@ -894,18 +1261,46 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
                 );
               }
 
-              if (pushedScissor) {
-                if (activeScissor) {
-                  batch.pushScissor(
-                    activeScissor.x,
-                    activeScissor.y,
-                    activeScissor.w,
-                    activeScissor.h,
-                  );
-                } else {
-                  batch.clearScissor();
-                }
+              // 10. Children in painted z-order.
+              for (const child of node.painted) {
+                drawNode(
+                  batch,
+                  child,
+                  depth + 1,
+                  alpha,
+                  wash,
+                  nextScissor,
+                  mask ?? contentTarget,
+                  pixelRatio,
+                  now,
+                );
               }
+
+              if (mask) {
+                compositeLayer(
+                  batch,
+                  render,
+                  mask,
+                  1,
+                  contentTarget,
+                  outerClip,
+                  globals,
+                  pixelRatio,
+                );
+              } else if (nextScissor !== outerClip) {
+                applyScissor(batch, outerClip, contentTarget);
+              }
+              if (group)
+                compositeLayer(
+                  batch,
+                  render,
+                  group,
+                  opacity,
+                  target,
+                  activeScissor,
+                  parentGlobals,
+                  pixelRatio,
+                );
             };
 
             const contributor: NativeContributor = {
@@ -917,28 +1312,37 @@ export function nativeUi(options: NativeUiOptions = {}): Plugin<never, Render | 
                   ySort: 0,
                   tie: 0x700000,
                   emit: (batch) => {
-                    const s = ui.viewport().scale;
+                    frame++;
+                    const { width, height, pixelRatio } = render.size;
+                    viewport.w = Math.round(width * pixelRatio);
+                    viewport.h = Math.round(height * pixelRatio);
+                    transforms[0]!.a = transforms[0]!.d = ui.viewport().scale;
                     drawNode(
                       batch,
                       ui.root,
-                      s,
-                      0,
-                      0,
-                      s,
-                      0,
-                      0,
+                      1,
                       1,
                       undefined,
-                      render.size.pixelRatio,
+                      undefined,
+                      undefined,
+                      pixelRatio,
                       now,
                     );
+                    releaseLayers(masks);
+                    releaseLayers(groups);
                   },
                 });
               },
             };
 
             const dispose = render.addContributor(contributor);
-            yield* Effect.addFinalizer(() => Effect.sync(dispose));
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                dispose();
+                releaseLayers(masks, true);
+                releaseLayers(groups, true);
+              }),
+            );
           }),
         ),
       );

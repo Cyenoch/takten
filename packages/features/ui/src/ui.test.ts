@@ -34,6 +34,7 @@ import {
   inspect,
   nodeAt,
   onCleanup,
+  Overlay,
   pollStore,
   lightTheme,
   Provide,
@@ -59,6 +60,7 @@ import {
 } from "./index";
 import { attachNodeShortcuts } from "./compose";
 import { screenScale, toLocal } from "./geometry";
+import { createHotUiRegistry } from "./hmr";
 
 const actions = defineActions({
   jump: button({ keys: ["Space", uiKey("jump")], gamepadButtons: [0] }),
@@ -151,6 +153,275 @@ const pad = (...pressed: number[]): GamepadSnapshot => ({
     pressed: pressed.includes(i),
     value: Number(pressed.includes(i)),
   })),
+});
+
+describe("view disposal", () => {
+  test.each([
+    ["mouse", "unmount"],
+    ["touch", "replace"],
+  ] as const)("%s long press stops when onPressEnd calls %s", (pointerType, action) => {
+    const { ui, frames, platform } = setup();
+    const registry = createHotUiRegistry();
+    const events: string[] = [];
+    const view = () =>
+      Box({
+        width: 100,
+        height: 60,
+        onPressStart: () => events.push("start"),
+        onPressEnd() {
+          if (action === "unmount") dispose();
+          else registry.hotSwap("panel", () => Text("Replacement"));
+          events.push("retired");
+        },
+        onLongPress: () => events.push("long"),
+        onPress: () => events.push("tap"),
+      });
+    const dispose =
+      action === "unmount" ? ui.mount(view, { exit: false }) : registry.mountHot(ui, "panel", view);
+    frames();
+    const point = { pointerType, id: 1, x: 20, y: 20 };
+    platform.input.emit({ ...point, type: "pointerdown", buttons: 1 });
+    frames(35);
+    platform.input.emit({ ...point, type: "pointerup", buttons: 0 });
+    expect(events).toEqual(["start", "retired"]);
+    dispose();
+  });
+
+  test("capture stops notifying the press path if onPressEnd unmounts it", () => {
+    const { ui, frames, pointer } = setup();
+    const events: string[] = [];
+    const dispose = ui.mount(
+      () =>
+        Box(
+          { onPointerMove: (event) => event.capture() },
+          Box({
+            width: 100,
+            height: 60,
+            onPress: () => events.push("tap"),
+            onPressEnd() {
+              dispose();
+              events.push("retired");
+            },
+            onPointerCancel: () => events.push("cancel"),
+          }),
+        ),
+      { exit: false },
+    );
+    frames();
+    pointer("down", 20, 20);
+    pointer("move", 40, 20);
+    pointer("up", 40, 20);
+    expect(events).toEqual(["retired"]);
+  });
+
+  test.each(["pointer", "keyboard"] as const)(
+    "%s press stops when canPress unmounts the button",
+    (source) => {
+      const { ui, frames, click, key } = setup();
+      let button!: UiNode;
+      const events: string[] = [];
+      const dispose = ui.mount(
+        () =>
+          (button = Box({
+            width: 100,
+            height: 60,
+            focusable: true,
+            canPress() {
+              events.push("guard");
+              dispose();
+              return true;
+            },
+            onPressStart: () => events.push("start"),
+            onPress: () => events.push("tap"),
+          })),
+        { exit: false },
+      );
+      frames();
+      ui.focus.set(button);
+      if (source === "pointer") click(button);
+      else key("Enter");
+      expect(events).toEqual(["guard"]);
+      expect(button.pressed).toBe(false);
+      expect(ui.focus.focused).toBeUndefined();
+    },
+  );
+
+  test("clearing mouse hover on touch can retire the target before the press starts", () => {
+    const { ui, frames, platform } = setup();
+    const events: string[] = [];
+    const dispose = ui.mount(
+      () =>
+        Box({
+          width: 100,
+          height: 60,
+          onHoverChange(hover) {
+            if (!hover) {
+              dispose();
+              events.push("retired");
+            }
+          },
+          onPressStart: () => events.push("start"),
+        }),
+      { exit: false },
+    );
+    frames();
+    const mouse = { pointerType: "mouse", id: 1, x: 20, y: 20 } as const;
+    const touch = { pointerType: "touch", id: 2, x: 20, y: 20 } as const;
+    platform.input.emit({ ...mouse, type: "pointermove", buttons: 0 });
+    platform.input.emit({ ...touch, type: "pointerdown", buttons: 1 });
+    platform.input.emit({ ...touch, type: "pointerup", buttons: 0 });
+    frames();
+    expect(events).toEqual(["retired"]);
+  });
+
+  test.each(["same", "other"] as const)(
+    "ending a keyboard hold during a focus move to the %s view",
+    (destination) => {
+      const { ui, frames, platform } = setup();
+      let first!: UiNode;
+      let second!: UiNode;
+      const next = () => (second = Box({ focusable: true }));
+      const dispose = ui.mount(
+        () => [
+          (first = Box({ focusable: true, onPressEnd: () => dispose() })),
+          destination === "same" ? next() : null,
+        ],
+        { exit: false },
+      );
+      if (destination === "other") ui.mount(next);
+      frames();
+      ui.focus.set(first);
+      platform.input.emit({ type: "keydown", code: "Enter" });
+      expect(first.pressed).toBe(true);
+      ui.focus.set(second);
+      expect(second.focused).toBe(destination === "other");
+      expect(ui.focus.focused).toBe(destination === "other" ? second : undefined);
+      platform.input.emit({ type: "keyup", code: "Enter" });
+    },
+  );
+
+  test("immediate unmount releases a held press, focus and motion without advancing time", async () => {
+    const { ui, frames, pointer } = setup();
+    let button!: UiNode;
+    let presses = 0;
+    const dispose = ui.mount(
+      () => (button = Box({ width: 100, height: 60, onPress: () => presses++, exit: { x: 100 } })),
+      { exit: false },
+    );
+    frames();
+    ui.focus.set(button);
+    pointer("down", 30, 30);
+    frames();
+    expect(ui.hitTest(30, 30)).toBe(button);
+    expect(button.pressed).toBe(true);
+    expect(ui.focus.focused).toBe(button);
+    const movement = button.animate({ x: 200 }, { duration: 1, ease: "linear" });
+    movement.pause();
+    ui.timeScale.set(0);
+    dispose();
+    expect(ui.root.children[0]!.painted).toHaveLength(0);
+    expect(ui.hitTest(30, 30)).toBeUndefined();
+    expect(button.pressed).toBe(false);
+    expect(ui.focus.focused).toBeUndefined();
+    expect(ui.motionPool.activeCount).toBe(0);
+    expect(await movement.finished).toBe(false);
+    let replacement!: UiNode;
+    ui.mount(() => (replacement = Box({ width: 100, height: 60, onPress: () => presses++ })));
+    frames(2);
+    expect(replacement.hovered).toBe(true);
+    pointer("up", 30, 30);
+    frames();
+    expect(presses).toBe(0);
+  });
+
+  test("disposing inside pointer-up prevents activation and leaves an independent inner mount live", () => {
+    const { ui, frames, click } = setup();
+    let inner!: UiNode;
+    let outer!: UiNode;
+    const presses: string[] = [];
+    const dispose = ui.mount(
+      () => {
+        ui.mount(
+          () => (inner = Box({ width: 50, height: 50, onPress: () => presses.push("inner") })),
+        );
+        return (outer = Box({
+          width: 50,
+          height: 50,
+          onPointerUp: () => dispose(),
+          onPress: () => presses.push("outer"),
+        }));
+      },
+      { exit: false },
+    );
+    frames();
+    click(outer);
+    frames();
+    expect(ui.hitTest(25, 25)).toBe(inner);
+    click(inner);
+    frames();
+    expect(presses).toEqual(["inner"]);
+  });
+
+  test("disposal stops nested exits and both closing and open overlays, only for their view", () => {
+    const { ui, frames, click } = setup();
+    const open = signal(true);
+    const showPanel = signal(true);
+    const exit = { opacity: 0, transition: { duration: 2 } };
+    let host!: UiNode;
+    let panel!: UiNode;
+    let sibling!: UiNode;
+    let presses = 0;
+    ui.mount(() =>
+      Overlay(true, () => (sibling = Box({ width: 50, height: 50, onPress: () => presses++ }))),
+    );
+    const fade = ui.mount(() => Box({ exit: false }));
+    const panelView = () =>
+      (panel = Box(
+        { exit },
+        Show(open, () => Box({ exit })),
+      ));
+    const dispose = ui.mount(
+      () => [
+        (host = Box({}, Show(showPanel, panelView))),
+        Overlay(open, () => Box({ exit })),
+        Overlay(true, () => Box({ exit })),
+      ],
+      { exit: false },
+    );
+    frames(30);
+    const content = ui.root.children[0]!;
+    const overlays = ui.overlays.parent;
+    fade();
+    open.set(false);
+    frames(2);
+    expect(panel.children).toHaveLength(0);
+    expect(panel.painted).toHaveLength(1);
+    expect(overlays.children).toHaveLength(2);
+    expect(overlays.painted).toHaveLength(3);
+    expect(content.painted).toHaveLength(3);
+    const fading = content.painted[1]!;
+    expect(fading.paint.opacity).toBeGreaterThan(0);
+    expect(fading.paint.opacity).toBeLessThan(1);
+    showPanel.set(false);
+    expect(host.children).toHaveLength(0);
+    expect(host.painted).toHaveLength(1);
+
+    ui.timeScale.set(0);
+    dispose();
+    expect(host.painted).toHaveLength(0);
+    expect(panel.painted).toHaveLength(0);
+    expect(overlays.painted).toEqual([sibling]);
+    expect(content.painted).toHaveLength(2);
+    expect(content.painted[1]).toBe(fading);
+    expect(ui.motionPool.activeCount).toBe(1);
+    click(sibling);
+    frames();
+    expect(presses).toBe(1);
+    ui.timeScale.set(1);
+    frames(30);
+    expect(content.painted).toHaveLength(1);
+    expect(ui.motionPool.activeCount).toBe(0);
+  });
 });
 
 describe("simulation", () => {

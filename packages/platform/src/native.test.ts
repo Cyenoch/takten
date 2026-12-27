@@ -56,10 +56,11 @@ function makeFakeBindings(overrides: Partial<NativeHostBindings> = {}) {
       const count = Math.min(maxEvents, Math.floor(queuedEvents.length / 4));
       if (count > 0) outI32.set(queuedEvents.subarray(0, count * 4));
       if (queuedText.byteLength > 0) textBuf.set(queuedText.subarray(0, textBuf.byteLength));
-      queuedEvents = new Int32Array(0);
+      queuedEvents = queuedEvents.subarray(count * 4);
       queuedText = new Uint8Array(0);
       return count;
     },
+    setRelativeMouseMode: () => true,
     setTextInput(_host, active, x, y, w, h) {
       calls.push(`setTextInput:${active}:${x},${y},${w},${h}`);
     },
@@ -90,6 +91,7 @@ function makeFakeBindings(overrides: Partial<NativeHostBindings> = {}) {
     audioSeekVoice() {},
     audioVoicePos: () => 0,
     audioSetBusGain() {},
+    audioSetBusEffects: () => 0,
     audioSetSuspended() {},
     ...overrides,
   };
@@ -170,20 +172,20 @@ describe("decodeNativeEvents", () => {
       0, // (125.5, 240.25)
       NATIVE_EVENT.MouseButton,
       1,
-      1,
-      1, // primary down -> mask 1
+      12550,
+      24025, // primary down -> mask 1
       NATIVE_EVENT.MouseMotion,
       13050,
       25025,
       0, // dx=5, dy=10, buttons=1
       NATIVE_EVENT.MouseButton,
       3,
-      1,
-      1, // secondary down -> mask 3
+      13050,
+      25025, // secondary down -> mask 3
       NATIVE_EVENT.MouseButton,
-      1,
-      0,
-      1, // primary up -> mask 2
+      -1,
+      13050,
+      25025, // primary up -> mask 2
       NATIVE_EVENT.MouseWheel,
       -150,
       325,
@@ -232,8 +234,26 @@ describe("decodeNativeEvents", () => {
         dx: 5,
         dy: 10,
       },
-      { type: "pointerdown", id: 0, pointerType: "mouse", x: 130.5, y: 250.25, buttons: 3 },
-      { type: "pointerup", id: 0, pointerType: "mouse", x: 130.5, y: 250.25, buttons: 2 },
+      {
+        type: "pointermove",
+        id: 0,
+        pointerType: "mouse",
+        x: 130.5,
+        y: 250.25,
+        buttons: 3,
+        dx: 0,
+        dy: 0,
+      },
+      {
+        type: "pointermove",
+        id: 0,
+        pointerType: "mouse",
+        x: 130.5,
+        y: 250.25,
+        buttons: 2,
+        dx: 0,
+        dy: 0,
+      },
       { type: "wheel", x: 130.5, y: 250.25, dx: -1.5, dy: 3.25 },
     ]);
     expect(resizes).toEqual([[1920, 1080]]);
@@ -316,6 +336,119 @@ describe("decodeNativeEvents", () => {
 });
 
 describe("nativePlatform", () => {
+  test("instantiates the embedded WASM module afresh for each load, without disk access", async () => {
+    const bytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    const module = new WebAssembly.Module(bytes);
+    const path = "wasm/engine.wasm";
+    const host = nativePlatform({
+      bindings: makeFakeBindings().bindings,
+      wasm: new Map([[path, { module, file: "/$bunfs/root/engine.wasm" }]]),
+    });
+    const instances = await Effect.runPromise(
+      Effect.gen(function* () {
+        const platform = yield* Platform;
+        return [yield* platform.loadWasm(path), yield* platform.loadWasm(path)];
+      }).pipe(Effect.provide(host)),
+    );
+    expect(instances[0]).toBeInstanceOf(WebAssembly.Instance);
+    expect(instances[0]).not.toBe(instances[1]);
+  });
+
+  test("keeps captured clicks in place and releases relative motion on Esc, blur and disposal", async () => {
+    let relative = false;
+    const fake = makeFakeBindings({
+      setRelativeMouseMode(_host, enabled) {
+        relative = enabled;
+        return true;
+      },
+    });
+    const received: RawInputEvent[] = [];
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { input } = yield* Platform;
+        const host = yield* NativeHost;
+        input.onEvent((event) => received.push(event));
+        fake.queueEvents([NATIVE_EVENT.MouseButton, 1, 5100, 8200]);
+        host.pollEvents();
+        expect(yield* input.capturePointer()).toBe("granted");
+        expect(yield* input.capturePointer()).toBe("granted");
+        expect(relative).toBe(true);
+        fake.queueEvents([
+          NATIVE_EVENT.MouseMotion,
+          525,
+          -150,
+          1,
+          NATIVE_EVENT.MouseButton,
+          -1,
+          0,
+          0,
+          NATIVE_EVENT.KeyDown,
+          41,
+          0,
+          0,
+        ]);
+        host.pollEvents();
+        const mouse = { id: 0, pointerType: "mouse", x: 51, y: 82 } as const;
+        expect(received).toEqual([
+          { ...mouse, type: "pointerdown", buttons: 1 },
+          { type: "capture", captured: true },
+          { ...mouse, type: "pointermove", buttons: 1, dx: 5.25, dy: -1.5 },
+          { ...mouse, type: "pointerup", buttons: 0 },
+          { type: "capture", captured: false },
+          { type: "keydown", code: "Escape" },
+        ]);
+        expect(relative).toBe(false);
+        yield* input.capturePointer();
+        fake.queueEvents([NATIVE_EVENT.Focus, 0, 0, 0]);
+        host.pollEvents();
+        expect(received.slice(-2)).toEqual([
+          { type: "capture", captured: false },
+          { type: "blur" },
+        ]);
+        expect(yield* input.capturePointer()).toBe("denied");
+        expect(relative).toBe(false);
+        fake.queueEvents([NATIVE_EVENT.Focus, 1, 0, 0]);
+        host.pollEvents();
+        expect(yield* input.capturePointer()).toBe("granted");
+      }).pipe(Effect.provide(nativePlatform({ bindings: fake.bindings }))),
+    );
+    expect(relative).toBe(false);
+  });
+
+  test("reports denied capture when SDL rejects relative mode", async () => {
+    const fake = makeFakeBindings({ setRelativeMouseMode: () => false });
+    const access = await Effect.runPromise(
+      Effect.gen(function* () {
+        const { input } = yield* Platform;
+        return yield* input.capturePointer();
+      }).pipe(Effect.provide(nativePlatform({ bindings: fake.bindings }))),
+    );
+    expect(access).toBe("denied");
+  });
+
+  test("retains a key release behind a burst of mouse motion in one frame", async () => {
+    const fake = makeFakeBindings();
+    const keys: RawInputEvent[] = [];
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { input } = yield* Platform;
+        const host = yield* NativeHost;
+        input.onEvent((event) => {
+          if (event.type === "keydown" || event.type === "keyup") keys.push(event);
+        });
+        const words = [NATIVE_EVENT.KeyDown, 26, 0, 0];
+        for (let i = 0; i < 512; i++) words.push(NATIVE_EVENT.MouseMotion, i, i, 0);
+        words.push(NATIVE_EVENT.KeyUp, 26, 0, 0);
+        fake.queueEvents(words);
+        host.pollEvents();
+      }).pipe(Effect.provide(nativePlatform({ bindings: fake.bindings }))),
+    );
+    expect(keys).toEqual([
+      { type: "keydown", code: "KeyW" },
+      { type: "keyup", code: "KeyW" },
+    ]);
+  });
+
   test("fails explicitly with host diagnostic when tn_init returns null", async () => {
     const fake = makeFakeBindings({
       init(_w, _h, _t, _pm, errBuf) {
@@ -465,8 +598,24 @@ describe("bun:ffi <-> libtakten_native contract", () => {
       // (zero GUI window needed; confirms exact symbol presence & FFIType compatibility).
       const errBuf = new Uint8Array(64);
       expect(bindings.lastError(0, errBuf)).toBe(0);
+      expect(bindings.setRelativeMouseMode(0, true)).toBe(false);
       expect(bindings.registerShader(0, 1, new Uint8Array([65]), 0)).toBe(-1);
+      expect(bindings.prepareSpatial!(0, 1, new Uint8Array([65]), 1)).toBe(-1);
+      expect(
+        bindings.uploadSpatialMesh!(0, 1, new Uint8Array(3 * 36), new Uint32Array([0, 1, 2]), 0),
+      ).toBe(-1);
+      expect(bindings.destroySpatialMesh!(0, 1)).toBeUndefined();
+      expect(bindings.disposeSpatial!(0)).toBeUndefined();
       expect(bindings.uploadTexture(0, 2, new Uint8Array(4), 1, 1, true)).toBe(-1);
+      expect(
+        bindings.uploadTexture(0, 2, new Uint8Array(8), 1, 1, true, { kind: "layers", layers: 2 }),
+      ).toBe(-1);
+      expect(
+        bindings.uploadTexture(0, 2, new Uint8Array(20), 2, 2, true, {
+          kind: "model",
+          mipLevels: 2,
+        }),
+      ).toBe(-1);
       expect(
         bindings.uploadImageBytes!(
           0,
@@ -501,18 +650,18 @@ describe("bun:ffi <-> libtakten_native contract", () => {
       expect(bindings.audioLoadBytes(0, 1, new Uint8Array([1, 2]))).toBe(-1);
       expect(bindings.audioSoundDuration!(0, 1)).toBe(-1);
       expect(bindings.audioDrainFinishedVoices!(0, new Uint32Array(8))).toBe(0);
+      expect(bindings.audioSetBusEffects(0, 1, new Float32Array([1, 940, -3, 0, 0]), 0.1)).toBe(-1);
+      expect(bindings.audioSetBusEffects(0, 1, new Float32Array(), 0)).toBe(-1);
       expect(bindings.audioPlay(0, 1, 1, 0, 1, 0, 1, false, 0, 0, 0, -1)).toBe(-1);
       expect(bindings.audioVoicePos(0, 1)).toBe(0);
+      expect(bindings.fontLoad!(0, "alias", new Uint8Array([1, 2]), errBuf)).toBe(-1);
+      expect(bindings.textAtlasGeneration!(0)).toBe(0);
+      const text = new TextEncoder().encode("hi");
       expect(
-        bindings.textMeasure!(
-          0,
-          "sans-serif",
-          400,
-          false,
-          16,
-          new TextEncoder().encode("hi"),
-          new Float32Array(3),
-        ),
+        bindings.textMeasure!(0, "sans-serif", 400, false, 16, text, new Float32Array(3)),
+      ).toBe(-1);
+      expect(
+        bindings.glyphRaster!(0, "sans-serif", 400, false, 16, 1, text, new Float32Array(8)),
       ).toBe(-1);
     },
   );

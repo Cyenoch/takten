@@ -18,7 +18,7 @@ Projected decals SHALL apply within a bounded local negative-Z box using the vis
 
 ### Requirement: Per-view cutaway coverage
 
-Each view SHALL cut only marked groups between its focus and camera within the requested screen radius. Hard clipping, stable dithering and stencil coverage SHALL agree across depth, color and displayed picking. Shadows SHALL follow the declared keep or match policy. Loss of a valid focus SHALL restore intact coverage.
+Each view SHALL accept one set of independent foci and cut only marked groups between their assigned focus and the camera within the requested screen radius. Each focus SHALL have a nonzero 32-bit group mask. Each group SHALL belong to at most one focus. Hard clipping, stable dithering and stencil coverage SHALL agree across depth, color and displayed picking. Shadows SHALL follow the declared keep or match policy. Loss of a valid focus SHALL restore intact coverage.
 
 #### Scenario: Look through different parts of one roof
 
@@ -30,6 +30,22 @@ Each view SHALL cut only marked groups between its focus and camera within the r
 
 - **WHEN** a focus moves behind the eye or disappears during a fade, then the camera has no marked occluder
 - **THEN** the surface returns to full coverage and a clear view adds neither another camera nor a color capture
+
+#### Scenario: Independent openings in one view
+
+- **WHEN** a view submits roof, foliage and foreground groups with different positions, radii and fade durations, then reorders them and loses one focus
+- **THEN** surviving groups keep their own coverage and fade progress, the missing group closes, and clearing the set restores every surface
+
+#### Scenario: Ambiguous group assignment
+
+- **WHEN** two foci request a common group or one surface spans two focus masks
+- **THEN** the renderer identifies the view and conflicting groups before drawing, even if a focus cannot be projected
+
+#### Scenario: Reject an invalid focus set
+
+- **WHEN** a submission includes a zero, fractional, nonfinite or out-of-range mask
+- **THEN** the renderer reports the view and invalid value and preserves the previous set and its fade progress
+- **AND** signed and unsigned representations of the same 32 bits select the same groups
 
 #### Scenario: Require stencil
 

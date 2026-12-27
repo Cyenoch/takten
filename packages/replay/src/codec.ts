@@ -1,8 +1,8 @@
 import { decodeUtf8 } from "@takten/ecs";
 
+import { ReplayError } from "./encoding";
 import {
   FORMAT_VERSION,
-  ReplayError,
   bytesEqual,
   inputByteLength,
   type RecordedResource,
@@ -38,8 +38,7 @@ function readHeader(raw: unknown): Header {
     throw bad(`"stepRate" must be positive`);
   if (!isUint(firstStep)) throw bad(`"firstStep" must be a number of steps`);
   if (!isUint(initialHash)) throw bad(`"initialHash" must be a 32-bit number`);
-  if (!Array.isArray(inputs) || inputs.length > 1024)
-    throw bad(`"inputs" must be a list of at most 1024 resources`);
+  if (!Array.isArray(inputs)) throw bad(`"inputs" must be a list`);
   return {
     formatVersion: FORMAT_VERSION,
     contentHash: text("contentHash"),
@@ -86,8 +85,10 @@ function checkStart({ firstStep }: Header, state: RecordedState | null): void {
 
 /** Readable form. A step without `input` had the same input as the step before. */
 export function recordingToJson(recording: Recording): string {
+  const byteLength = checkSteps(recording, recording.steps.length);
   let previous: Uint8Array | null = null;
-  const steps = recording.steps.map(({ input, hash }) => {
+  const steps = recording.steps.map(({ input, hash }, i) => {
+    checkInput(input, byteLength, i);
     const repeated = input === previous;
     previous = input;
     return repeated ? { hash } : { hash, input: toHex(input) };
@@ -109,18 +110,24 @@ export function recordingFromJson(text: string): Recording {
   return recordingFromParsedJson(raw);
 }
 
-/** Decoded input history, including repeated frames and sparse deltas, is bounded independently of file size. */
 function checkSteps(header: Header, count: number): number {
-  if (header.inputs.length > 1024) throw bad("too many input resources");
+  if (!isUint(header.firstStep) || !isUint(header.firstStep + count))
+    throw bad("step count exceeds the 32-bit timeline");
+  for (const [i, input] of header.inputs.entries()) {
+    if (!isUint(input.byteLength)) throw bad(`"inputs[${i}]" must have a 32-bit byteLength`);
+  }
   const size = inputByteLength(header.inputs);
-  if (header.firstStep + count > 0xffffffff || count > 1_000_000)
-    throw bad("step count exceeds the recording limit");
-  if (size > 1024 * 1024 || size * count > 128 * 1024 * 1024)
-    throw bad("decoded inputs exceed the recording limit");
+  if (!Number.isSafeInteger(size)) throw bad("input byte length is not representable");
   return size;
 }
 
-function recordingFromParsedJson(raw: unknown): Recording {
+function checkInput(input: Uint8Array, byteLength: number, index: number): void {
+  if (input.length !== byteLength)
+    throw bad(`step ${index}: expected ${byteLength} input bytes, got ${input.length}`);
+}
+
+/** Validate a recording when a host has already parsed the JSON to identify its format. */
+export function recordingFromParsedJson(raw: unknown): Recording {
   const header = readHeader(raw);
   const { steps: list, state: rawState } = raw as Record<string, unknown>;
   if (!Array.isArray(list)) throw bad(`"steps" must be a list`);
@@ -148,66 +155,6 @@ const MAGIC = 0x50524745; // "EGRP", little-endian
 const STEP_SAME = 0;
 const STEP_FULL = 1;
 const STEP_DELTA = 2;
-
-const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const B64_LOOKUP = (() => {
-  const table = new Int16Array(128).fill(-1);
-  for (let i = 0; i < B64_ALPHABET.length; i++) table[B64_ALPHABET.charCodeAt(i)] = i;
-  return table;
-})();
-
-/** Pure ES2022 base64 encoder (safe for mini-games without Buffer/btoa). */
-export function bytesToBase64(bytes: Uint8Array): string {
-  let out = "";
-  for (let i = 0; i < bytes.length; i += 3) {
-    const b0 = bytes[i]!;
-    const has1 = i + 1 < bytes.length;
-    const has2 = i + 2 < bytes.length;
-    const b1 = has1 ? bytes[i + 1]! : 0;
-    const b2 = has2 ? bytes[i + 2]! : 0;
-    const n = (b0 << 16) | (b1 << 8) | b2;
-    out +=
-      B64_ALPHABET[(n >>> 18) & 63]! +
-      B64_ALPHABET[(n >>> 12) & 63]! +
-      (has1 ? B64_ALPHABET[(n >>> 6) & 63]! : "=") +
-      (has2 ? B64_ALPHABET[n & 63]! : "=");
-  }
-  return out;
-}
-
-/** Pure ES2022 base64 decoder. */
-export function base64ToBytes(encoded: string): Uint8Array {
-  const clean = encoded.replace(/\s+/g, "");
-  if (clean.length % 4 !== 0) throw bad("invalid base64 length");
-  if (clean.length === 0) return new Uint8Array(0);
-  const firstPad = clean.indexOf("=");
-  if (
-    firstPad !== -1 &&
-    (firstPad < clean.length - 2 ||
-      (firstPad === clean.length - 2 && clean.charCodeAt(clean.length - 1) !== 61))
-  ) {
-    throw bad("invalid base64 padding");
-  }
-  const padding = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
-  const out = new Uint8Array((clean.length / 4) * 3 - padding);
-  let at = 0;
-  for (let i = 0; i < clean.length; i += 4) {
-    const c0 = clean.charCodeAt(i);
-    const c1 = clean.charCodeAt(i + 1);
-    const c2 = clean.charCodeAt(i + 2);
-    const c3 = clean.charCodeAt(i + 3);
-    const v0 = c0 < 128 ? B64_LOOKUP[c0]! : -1;
-    const v1 = c1 < 128 ? B64_LOOKUP[c1]! : -1;
-    const v2 = c2 === 61 ? 0 : c2 < 128 ? B64_LOOKUP[c2]! : -1;
-    const v3 = c3 === 61 ? 0 : c3 < 128 ? B64_LOOKUP[c3]! : -1;
-    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) throw bad("invalid base64 character");
-    const n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
-    out[at++] = (n >>> 16) & 0xff;
-    if (c2 !== 61) out[at++] = (n >>> 8) & 0xff;
-    if (c3 !== 61) out[at++] = n & 0xff;
-  }
-  return out;
-}
 
 interface SparseDeltaRun {
   readonly offset: number;
@@ -255,10 +202,10 @@ export function recordingToBytes(recording: Recording): Uint8Array {
     /[^\x20-\x7e]/g,
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
-  const byteLength = inputByteLength(recording.inputs);
+  const byteLength = checkSteps(recording, recording.steps.length);
   const state = recording.state ?? { byteLength: 0, packed: new Uint8Array(0) };
-
-  checkSteps(recording, recording.steps.length);
+  if (!isUint(header.length) || !isUint(state.byteLength) || !isUint(state.packed.length))
+    throw bad("header and state lengths must fit in 32 bits");
   const encodedSteps: (
     | { readonly flag: typeof STEP_SAME; readonly hash: number; readonly input: Uint8Array }
     | { readonly flag: typeof STEP_FULL; readonly hash: number; readonly input: Uint8Array }
@@ -272,12 +219,9 @@ export function recordingToBytes(recording: Recording): Uint8Array {
   let payloadBytes = 0;
   let prev: Uint8Array | undefined;
   for (const step of recording.steps) {
-    if (step.input.length !== byteLength)
-      throw bad(
-        `step ${encodedSteps.length}: expected ${byteLength} input bytes, got ${step.input.length}`,
-      );
+    checkInput(step.input, byteLength, encodedSteps.length);
     const hash = step.hash >>> 0;
-    if (prev !== undefined && bytesEqual(step.input, prev)) {
+    if (step.input === prev || (prev !== undefined && bytesEqual(step.input, prev))) {
       encodedSteps.push({ flag: STEP_SAME, hash, input: step.input });
     } else if (prev !== undefined) {
       const runs = computeSparseRuns(prev, step.input);
@@ -369,14 +313,10 @@ function binaryRecordingFromBytes(bytes: Uint8Array, view: DataView): Recording 
     return start;
   };
   const headerLength = view.getUint32(take(4), true);
-  if (headerLength > 1024 * 1024) throw bad("recording header exceeds 1 MiB");
   const headerStart = take(headerLength);
-  let text = "";
-  for (let i = 0; i < headerLength; i++)
-    text += String.fromCharCode(view.getUint8(headerStart + i));
   let raw: unknown;
   try {
-    raw = JSON.parse(text);
+    raw = JSON.parse(decodeUtf8(bytes.subarray(headerStart, headerStart + headerLength)));
   } catch (error) {
     throw bad(`the header is not valid JSON: ${String(error)}`);
   }
@@ -390,37 +330,46 @@ function binaryRecordingFromBytes(bytes: Uint8Array, view: DataView): Recording 
   checkStart(header, state);
   const count = view.getUint32(take(4), true);
   const byteLength = checkSteps(header, count);
-  if (count * 5 > bytes.length - at) throw bad("step data is cut off");
-  const steps: RecordedStep[] = [];
-  let input: Uint8Array | null = null;
-  for (let i = 0; i < count; i++) {
-    const hash = view.getUint32(take(4), true);
-    const flag = view.getUint8(take(1));
-    if (flag === STEP_FULL) {
-      const start = take(byteLength);
-      input = bytes.slice(start, start + byteLength);
-    } else if (flag === STEP_DELTA) {
-      if (!input) throw bad(`step ${i}: delta step requires a prior input`);
-      const next: Uint8Array = new Uint8Array(input);
-      const runCount = view.getUint16(take(2), true);
-      for (let r = 0; r < runCount; r++) {
-        const offset = view.getUint16(take(2), true);
-        const len = view.getUint16(take(2), true);
-        if (offset + len > byteLength) {
-          throw bad(
-            `step ${i}: delta run exceeds input byteLength (${offset + len} > ${byteLength})`,
-          );
+  if (count * 5 > bytes.length - at) throw bad("step data is cut off for the declared step count");
+  const first = at;
+  // Verify the complete stream before expanding sparse changes into independent input arrays.
+  function readSteps(steps?: RecordedStep[]): void {
+    let input: Uint8Array | undefined;
+    for (let i = 0; i < count; i++) {
+      const hash = view.getUint32(take(4), true);
+      const flag = view.getUint8(take(1));
+      if (i === 0 && flag !== STEP_FULL) throw bad("step 0: the first step needs an input");
+      if (flag === STEP_FULL) {
+        const start = take(byteLength);
+        if (steps) input = bytes.slice(start, start + byteLength);
+      } else if (flag === STEP_DELTA) {
+        const runCount = view.getUint16(take(2), true);
+        let next: Uint8Array | undefined;
+        for (let r = 0; r < runCount; r++) {
+          const offset = view.getUint16(take(2), true);
+          const len = view.getUint16(take(2), true);
+          if (offset + len > byteLength)
+            throw bad(
+              `step ${i}: delta run exceeds input byteLength (${offset + len} > ${byteLength})`,
+            );
+          const dataStart = take(len);
+          if (!input || !len) continue;
+          const run = bytes.subarray(dataStart, dataStart + len);
+          if (!next && bytesEqual(run, input.subarray(offset, offset + len))) continue;
+          next ??= new Uint8Array(input);
+          next.set(run, offset);
         }
-        const dataStart = take(len);
-        next.set(bytes.subarray(dataStart, dataStart + len), offset);
+        input = next ?? input;
+      } else if (flag !== STEP_SAME) {
+        throw bad(`step ${i}: unknown step encoding flag ${flag}`);
       }
-      input = next;
-    } else if (flag !== STEP_SAME) {
-      throw bad(`step ${i}: unknown step encoding flag ${flag}`);
+      if (input) steps!.push({ input, hash });
     }
-    if (!input) throw bad(`step ${i}: the first step needs an input`);
-    steps.push({ input, hash });
+    if (at !== bytes.length) throw bad(`${bytes.length - at} unexpected bytes after the last step`);
   }
-  if (at !== bytes.length) throw bad(`${bytes.length - at} unexpected bytes after the last step`);
+  readSteps();
+  at = first;
+  const steps: RecordedStep[] = [];
+  readSteps(steps);
   return { ...header, state, steps };
 }

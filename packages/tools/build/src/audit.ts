@@ -14,6 +14,7 @@ import {
   ScopedRegistry,
   temporaryFolderScoped,
   type DuplicateRegistrationError,
+  type PlatformTarget,
   type Problem,
   type Project,
 } from "@takten/tools-host";
@@ -43,7 +44,17 @@ import {
   type TargetBudgetReport,
 } from "./targetAudit";
 
-export type SelectableAuditTarget = "web" | "wechat" | "douyin";
+export type SelectableAuditTarget = PlatformTarget;
+
+/** Stage each selected client once. Web is implicit alongside the configured platforms. */
+export function auditTargets(
+  project: Project,
+  targets?: readonly PlatformTarget[],
+): PlatformTarget[] {
+  return targets?.length
+    ? [...new Set(targets)]
+    : PLATFORM_TARGETS.filter((target) => target === "web" || project.config.targets[target]);
+}
 
 export interface UnusedAssetRule {
   readonly ignoreUnusedAssets?: readonly string[];
@@ -61,7 +72,7 @@ export interface AuditRunOptions {
 export interface AuditInput {
   readonly project: Project;
   readonly assets: readonly Asset[];
-  /** Fresh builds, in a temporary folder, of the web and every mini game in `takten.json`. */
+  /** Fresh builds of the selected clients in a temporary directory. */
   readonly builds: readonly BuildOutput[];
   readonly unusedAssetRule?: UnusedAssetRule;
 }
@@ -210,15 +221,7 @@ export const auditServicePlugin = definePlugin({
                 findings.push(
                   ...problems.filter((p) => !findings.some((f) => Bun.deepEquals(f, p))),
                 );
-              const requestedTargets: readonly (typeof PLATFORM_TARGETS)[number][] =
-                options?.targets && options.targets.length > 0
-                  ? [...new Set(options.targets)]
-                  : PLATFORM_TARGETS.filter(
-                      (target) => target === "web" || Boolean(project.config.targets[target]),
-                    );
-              const reportedTargets: SelectableAuditTarget[] = requestedTargets.filter(
-                (t): t is SelectableAuditTarget => t === "web" || t === "wechat" || t === "douyin",
-              );
+              const requestedTargets = auditTargets(project, options?.targets);
 
               for (const target of requestedTargets) {
                 const dir = join(tempDir, target);
@@ -337,7 +340,7 @@ export const auditServicePlugin = definePlugin({
               }
               return {
                 revision,
-                targets: reportedTargets,
+                targets: requestedTargets,
                 reports,
                 incomplete,
                 featurePlans,

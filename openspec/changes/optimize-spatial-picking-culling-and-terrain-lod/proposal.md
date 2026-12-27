@@ -12,7 +12,7 @@ Three runtime hot paths in Takten's 3D scene and terrain presentation carry avoi
 
 - Re-architect `SpatialPicker` to use pooled, reusable typed-array snapshots on pick-free frames (near-zero per-frame heap allocation), render instanced picks in a single instanced draw call using a per-instance encoded ID attribute (`tkPickId`) and shared ID material, and honor custom `@spatial` masked/discard coverage during displayed picking.
 - Allow proven opaque textured walls (`alphaMode === "opaque"`, valid facing, non-cutaway, opaque surface shader) to participate in interior occlusion culling in `visibility.ts`, and replace per-frame matrix/box/vector allocations in `interiors()` and `select()` with reusable scratch buffers.
-- Emit analytic orthonormal `tangent` (`vec4`) vertex attributes from `heightfieldMesh` and add continuous distance-dependent vertex morphing for `Terrain3D` stride transitions so interior vertices smoothly blend toward their coarser-level height and normal across a configurable morph band while keeping tile perimeters crack-free and collision heightfields exact.
+- Emit analytic orthonormal `tangent` (`vec4`) vertex attributes from `heightfieldMesh` and add continuous distance-dependent vertex morphing for `Terrain3D` stride transitions so interior vertices smoothly blend toward their coarser triangle's height and normal across a configurable projected-error band while keeping tile perimeters crack-free and collision heightfields exact.
 
 ## Capabilities
 
@@ -23,7 +23,7 @@ Three runtime hot paths in Takten's 3D scene and terrain presentation carry avoi
 
 ## Impact
 
-Updates `@takten/math` (`heightfieldMesh` analytic tangent and coarse-delta vertex data), `@takten/graphics3d` (`Terrain3D` morph band authoring controls with migration), and `@takten/render-pixi` (`three/pick.ts`, `three/visibility.ts`, `three/scene.ts`, `three/deviceGL.ts`, `three/deviceGPU.ts` and tests/benchmarks). Preserves exact deterministic heightfield collision geometry and simulation hashes; excludes 3D code from 2D-only builds.
+Updates `@takten/math` (`heightfieldMesh` analytic tangents and optional nested terrain levels), `@takten/graphics3d` (`Terrain3D` morph band authoring controls with migration), and `@takten/render-pixi` (`three/pick.ts`, `three/visibility.ts`, `three/scene.ts`, `three/deviceGL.ts`, `three/deviceGPU.ts` and tests/benchmarks). Preserves exact deterministic heightfield collision geometry and simulation hashes; excludes 3D code from 2D-only builds.
 
 ## Non-Goals
 

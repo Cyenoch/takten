@@ -550,6 +550,50 @@ describe("Effects", () => {
 
   const settle = Effect.promise(() => new Promise((resolve) => setTimeout(resolve)));
 
+  test("a queued voice that cannot start leaves its siblings and sound preparation independent", () =>
+    runTest(
+      Effect.gen(function* () {
+        const { assets, effects, ctx, start, ended } = yield* setupEffects(400);
+        const errors = spyOn(console, "error").mockImplementation(() => {});
+        yield* Effect.addFinalizer(() => Effect.sync(() => errors.mockRestore()));
+        const rejected = ctx.createBufferSource();
+        rejected.start = () => {
+          throw new Error("host rejected playback");
+        };
+        spyOn(ctx, "createBufferSource")
+          .mockReturnValueOnce(rejected)
+          .mockImplementationOnce(() => {
+            throw new Error("host refused a source");
+          });
+        const handle = assets.asset("sound", "shared");
+        start(1, "shared", true);
+        start(2, "shared", true);
+        start(3, "shared");
+        effects.stopVoice(voice(3), 0);
+        start(4, "shared");
+
+        const scope = yield* Scope.fork(yield* Effect.scope);
+        const lease = yield* effects
+          .prepareSounds([handle], "web", () => true)
+          .pipe(Scope.provide(scope));
+        expect(lease.inspect().kind).toBe("ready");
+        expect(errors.mock.calls[0]?.[0]).toContain("shared");
+        expect(ended).toEqual([voice(1), voice(2)]);
+        expect(rejected.connected).toBe(false);
+        expect(ctx.sources).toHaveLength(2);
+        expect(ctx.sources[1]?.startAt).toBe(0);
+        ctx.sources[1]?.onended?.();
+        expect(ended).toEqual([voice(1), voice(2), voice(4)]);
+        yield* Scope.close(scope, Exit.void);
+        const next = yield* effects.prepareSounds(
+          [assets.asset("sound", "other")],
+          "web",
+          () => true,
+        );
+        expect(next.inspect().kind).toBe("ready");
+      }),
+    ));
+
   test("prepared buffers survive pressure and a context replacement revokes both leases", () =>
     runTest(
       Effect.gen(function* () {

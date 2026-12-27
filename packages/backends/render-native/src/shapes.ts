@@ -107,6 +107,7 @@ function createWorldShapesContributor(
     },
   ) => {
     const resolved = texHandle === 0 ? undefined : render.resolveTexture(texHandle);
+    if (texHandle !== 0 && !resolved) return;
     const texId = resolved ? resolved.texId : WHITE_TEX_ID;
 
     // Multiply MeshData.color (0xRRGGBBAA) with component tint & alpha.
@@ -117,11 +118,10 @@ function createWorldShapesContributor(
     const ca = alpha * ((mc & 0xff) / 255);
 
     if (custom) {
-      const mapTex = custom.mapHandle !== 0 ? render.resolveTexture(custom.mapHandle) : undefined;
       render.bindCustomMaterial(
         batch,
         resolved,
-        mapTex,
+        render.resolveTexture(custom.mapHandle, "Material.map"),
         TextureWrap.Clamp,
         TextureWrap.Clamp,
         0,

@@ -8,6 +8,7 @@ A designer should be able to place a collider, a model and a light in one prefab
 
 - Resolve one authored hierarchy into a simulation plan and an optional presentation plan with stable part identities and separate revisions.
 - Bind static placements and explicitly opted-in dynamic prefabs to their displayed parts. Reconstruct bindings after restore and preserve ownership through scene transitions.
+- Make the initial display available to spatial renderer preparation after the start scene's files load. Reuse it on the first frame. Keep materials that receive their inputs in a frame callback eligible for the first draw. Let scenes configure the initial view and static materials once the loaded parts can be resolved.
 - **BREAKING** For mixed documents, type runtime identity maps by World. Generate layout-specific entity accessors and offer the same domain-aware edits and diagnostics in the editor, CLI and MCP.
 
 ## Capabilities

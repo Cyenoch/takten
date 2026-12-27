@@ -9,10 +9,12 @@ import {
   FloatType,
   Matrix4,
   RGBAFormat,
+  Vector2,
   Vector3,
   type Material,
   type Texture,
 } from "three";
+import { spatialDepthGLSL } from "./depth";
 
 export interface Projection {
   entity: EntityId;
@@ -26,6 +28,18 @@ export interface DecalRun {
   count: number;
   color: Texture;
   normal?: Texture;
+  requiredBy?: EntityId;
+}
+
+export interface DecalInputs {
+  table: DataTexture;
+  runs: DecalRun[];
+  inverse: Matrix4;
+  size: Vector3;
+}
+
+function adjacent(left: DecalRun, right: DecalRun) {
+  return left.color === right.color && left.start + left.count === right.start;
 }
 
 /** One row per projector. The receiver fragment supplies visible depth before lighting. */
@@ -102,6 +116,71 @@ export class Decals {
     this.texture.needsUpdate = true;
   }
 
+  /** Merge contiguous rows after resolving the receiver's actual texture inputs. */
+  runs(
+    indices: readonly number[],
+    lit: boolean,
+    budget: number,
+    sample: (handle: number, data: boolean) => Texture | undefined,
+  ) {
+    const runs: DecalRun[] = [];
+    let samplers = 0;
+    for (const i of indices) {
+      const { entity, data } = this.rows[i]!;
+      const color = sample(data.texture, false);
+      if (!color) continue;
+      const normal = lit && data.normalMap ? sample(data.normalMap, true) : undefined;
+      if (data.normalMap && !normal && data.fallback !== "color") {
+        const missing = lit ? "normalMap" : "receiver normal support";
+        throw new Error("Decal3D entity " + entity + " requires " + missing);
+      }
+      const requiredBy = normal && data.fallback !== "color" ? entity : undefined;
+      const last = runs.at(-1);
+      if (last && last.color === color && last.normal === normal && last.start + last.count === i) {
+        last.requiredBy ??= requiredBy;
+        last.count++;
+        continue;
+      }
+      samplers += normal ? 2 : 1;
+      runs.push({ start: i, count: 1, color, normal, requiredBy });
+    }
+    if (samplers <= budget) return runs;
+
+    // Reserve mandatory normals and the color runs that would remain if every
+    // optional normal fell back. One required row protects the whole binding.
+    let used = 0;
+    for (const [i, run] of runs.entries()) {
+      const previous = runs[i - 1];
+      if (run.requiredBy !== undefined) used += 2;
+      else if (!previous || previous.requiredBy !== undefined || !adjacent(previous, run)) used++;
+      if (used <= budget) continue;
+      const entity = run.requiredBy ?? this.rows[run.start]!.entity;
+      const input = run.requiredBy !== undefined ? "normalMap" : "texture";
+      throw new Error(
+        `Decal3D entity ${entity} ${input} exceeds receiver sampler budget (${budget}), at least ${used} slots required`,
+      );
+    }
+
+    // Grant spare slots in projection order. Keeping a normal can also split
+    // the color run on either side. Compact the chosen runs in place.
+    let count = 0;
+    for (const [i, run] of runs.entries()) {
+      const previous = runs[count - 1];
+      const joinsLeft = previous && !previous.normal && adjacent(previous, run);
+      if (run.normal && run.requiredBy === undefined) {
+        const next = runs[i + 1];
+        const joinsRight = next && next.requiredBy === undefined && adjacent(run, next);
+        const cost = 1 + Number(!!joinsLeft) + Number(!!joinsRight);
+        if (used + cost <= budget) used += cost;
+        else run.normal = undefined;
+      }
+      if (!run.normal && joinsLeft) previous.count += run.count;
+      else runs[count++] = run;
+    }
+    runs.length = count;
+    return runs;
+  }
+
   dispose() {
     this.texture?.dispose();
     this.texture = undefined;
@@ -109,45 +188,60 @@ export class Decals {
   }
 }
 
-export function installDecals(
-  material: Material,
-  table: DataTexture,
-  runs: DecalRun[],
-  inverse: Matrix4,
-  size: Vector3,
-  lit: boolean,
-) {
+export function decalLayout(runs: readonly DecalRun[]) {
+  return runs.map((run) => Number(!!run.normal)).join("");
+}
+
+export function installDecals(material: Material, inputs: DecalInputs, lit: boolean) {
   const compile = material.onBeforeCompile;
-  const base = material.customProgramCacheKey();
-  material.customProgramCacheKey = () =>
-    base + "/decals/" + runs.map((run) => Number(!!run.normal)).join("");
+  const key = material.customProgramCacheKey() + "/decals/" + decalLayout(inputs.runs);
+  material.customProgramCacheKey = () => key;
   material.onBeforeCompile = function (shader, renderer) {
     compile.call(this, shader, renderer);
     Object.assign(shader.uniforms, {
-      tkDecals: { value: table },
-      tkUnproject: { value: inverse },
-      tkSize: { value: size },
+      tkDecals: {
+        get value() {
+          return inputs.table;
+        },
+      },
+      tkUnproject: { value: inputs.inverse },
+      tkSize: { value: inputs.size },
     });
     let declarations = `precision highp float;
+${spatialDepthGLSL}
 uniform highp sampler2D tkDecals;
 uniform mat4 tkUnproject;
 uniform vec3 tkSize;
 vec4 tkRow(int i, int col) {return texelFetch(tkDecals,ivec2(col,i),0);}
 `;
     let code = `
-    vec4 tkH=tkUnproject*vec4(gl_FragCoord.xy/tkSize.xy*2.0-1.0,gl_FragCoord.z*2.0-1.0,1.0);
+    vec4 tkH=tkUnproject*vec4(gl_FragCoord.xy/tkSize.xy*2.0-1.0,tkDepthNdc(gl_FragCoord.z),1.0);
     vec3 tkP=tkH.xyz/tkH.w;
     // Screen derivatives already orient the normal toward the visible side.
     vec3 tkFace=normalize(cross(dFdx(tkP),dFdy(tkP)));
     vec3 tkDx=dFdx(tkP),tkDy=dFdy(tkP);
 `;
-    runs.forEach((run, n) => {
+    inputs.runs.forEach((run, n) => {
       const prefix = "tkDecal" + n;
-      shader.uniforms[prefix] = { value: run.color };
-      shader.uniforms[prefix + "Range"] = { value: [run.start, run.start + run.count] };
+      const limits = new Vector2();
+      shader.uniforms[prefix] = {
+        get value() {
+          return inputs.runs[n]!.color;
+        },
+      };
+      shader.uniforms[prefix + "Range"] = {
+        get value() {
+          const { start, count } = inputs.runs[n]!;
+          return limits.set(start, start + count);
+        },
+      };
       declarations += "uniform sampler2D " + prefix + "; uniform ivec2 " + prefix + "Range;\n";
       if (run.normal) {
-        shader.uniforms[prefix + "Normal"] = { value: run.normal };
+        shader.uniforms[prefix + "Normal"] = {
+          get value() {
+            return inputs.runs[n]!.normal;
+          },
+        };
         declarations += "uniform sampler2D " + prefix + "Normal;\n";
       }
       code += `

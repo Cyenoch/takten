@@ -7,8 +7,8 @@ A high viewpoint can expose an entire environment while a second camera needs de
 ## What Changes
 
 - Compile stable spatial chunks, instance groups, interior zones and openings from resolved presentation parts. Preserve exact sources and support authored geometric levels of detail (LODs) and continuous terrain edges.
-- Select detail by projected error and distance with hysteresis. Combine prefetch requests across views, bound memory and pending work, and replace complete representations atomically.
-- Cull interiors conservatively per view. Select and fade shadow casters independently. Coordinate the camera's far plane, bounded rays, shadow reach, sky and atmospheric fog in one displayed sample.
+- Select detail by projected error and distance with hysteresis. Combine prefetch requests across views, bound memory and active loads, and replace complete representations atomically. **BREAKING** Remove `ResidencyPolicy.maxQueuedGroups` so a burst of model requests can wait for `maxLoads` permits.
+- Cull interiors conservatively per view. Select and fade shadow casters independently. Coordinate the camera's far plane, bounded rays, shadow reach, sky and atmospheric fog in one displayed sample. Expose the active horizon fade to spatial shaders that composite their own color.
 - Let projects prepare a declared set of model, material, particle and sound variants before use. Return scoped evidence for the selected devices and revisions. Expose cancellation, invalidation and failures through public interfaces.
 - Qualify the result in a neutral multi-view environment against uncapped draws, with delayed data, rollback, first use and device replacement.
 

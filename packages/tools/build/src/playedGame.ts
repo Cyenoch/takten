@@ -256,7 +256,9 @@ export class PlayedGame {
   }
 
   async frames(input: PlayInput, frames: number): Promise<PlayState> {
-    return this.withLog(await this.call<PlayState>("frames", [encodePlayInput(input), frames]));
+    return this.withLog(
+      await this.call<PlayState>("frames", [encodePlayInput(input), frames, this.size]),
+    );
   }
 
   /** Back to an earlier step, with what the simulation was then. Menus and effects stay as they are. */
@@ -428,18 +430,30 @@ export class PlayedGame {
   /** Capture the pixels and their provenance together, before any file or network I/O. */
   async capture() {
     const requested = this.latestState;
-    const { png, ...frame } = await this.call<Awaited<ReturnType<PlayCalls["show"]>>>("show", []);
+    const { canvas, ...frame } = await this.call<Awaited<ReturnType<PlayCalls["show"]>>>("show", [
+      this.size,
+    ]);
     if (requested.step !== frame.step || requested.hash !== frame.hash) {
       throw new Error(
         `[run] picture unavailable: state changed during capture at step ${requested.step}`,
       );
     }
-    const image =
-      png === undefined
-        ? await (await this.view.screenshot()).bytes()
-        : Buffer.from(png.slice("data:image/png;base64,".length), "base64");
-    // Displays with more pixels per CSS pixel give a bigger one.
-    const bytes = await sharp(image).resize(this.size.width, this.size.height).png().toBuffer();
+    // A renderer PNG contains only the canvas. The WebView screenshot already includes the bars.
+    const image = canvas
+      ? Buffer.from(canvas.png.slice("data:image/png;base64,".length), "base64")
+      : await (await this.view.screenshot()).bytes();
+    const { width, height } = canvas?.rect ?? this.size;
+    const output = sharp(image).resize(width, height, { fit: "fill" });
+    if (canvas) {
+      const { x, y } = canvas.rect;
+      output.extend({
+        left: x,
+        top: y,
+        right: this.size.width - x - width,
+        bottom: this.size.height - y - height,
+      });
+    }
+    const bytes = await output.png().toBuffer();
     return { ...frame, bytes };
   }
 

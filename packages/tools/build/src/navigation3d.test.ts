@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
+import { deflateSync } from "node:zlib";
 import { Effect } from "effect";
 import { assetsPlugin } from "@takten/assets";
 import { aiPlugin, SquadMember } from "@takten/ai";
@@ -18,6 +19,7 @@ import {
 import { rapierPhysics3d } from "@takten/physics3d-rapier";
 import { headlessPlatform } from "@takten/platform/headless";
 import { runTest } from "@takten/core/testing";
+import { detCos, detSin } from "@takten/math";
 import { buildApp, createApp, type App } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import {
@@ -35,12 +37,14 @@ import {
   NavAgent3D,
   navigation3DPlugin,
   Navigation3D,
+  route3D,
   setDestination3D,
   stopAgent3D,
   type Endpoint3D,
   type MapRecipe3D,
+  type NavigationAsset3D,
 } from "@takten/navigation/spatial";
-import { openSurface, routeFilter, project } from "@takten/navigation/spatial/map";
+import { mapPage, openSurface, routeFilter, project } from "@takten/navigation/spatial/map";
 import { bakeNavigation3D } from "./navigation3d";
 import { documentsModule, NO_PREFABS } from "./projectTypes";
 import { getMiniGameUtf8Prelude } from "./miniGame";
@@ -60,10 +64,10 @@ const deck = (y: number) => ({
   RigidBody3D: { type: "fixed" },
   Collider3D: { hx: 5, hy: 0.25, hz: 5 },
 });
-function occurrences(entities: Record<string, unknown>) {
-  const registry = new ComponentRegistry({ names: { physics3d: ["world"] } }).use(
+function occurrences(entities: Record<string, unknown>, geometry = geometryCatalog3D()) {
+  const registry = new ComponentRegistry({ names: { physics3d: ["world", "actor", "shelf"] } }).use(
     transforms,
-    physics3dAuthoring(),
+    physics3dAuthoring(geometry),
   );
   const source = parseDocument(JSON.stringify({ entities }), scene, registry);
   return fixedOccurrences3D(
@@ -71,6 +75,684 @@ function occurrences(entities: Record<string, unknown>) {
     registry,
   );
 }
+
+const terrain = {
+  Transform3D: {},
+  RigidBody3D: { type: "fixed" },
+  Collider3D: { shape: "heightfield", geometry: "slope" },
+};
+const outdoor = {
+  radius: 0.25,
+  height: 1.64,
+  climb: 0.54,
+  slope: 35,
+  cellSize: 0.5,
+  cellHeight: 0.18,
+};
+
+test("a stricter ledge at a tile seam preserves the top and ordinary steps", () => {
+  const step = (x: number, membership: string) => ({
+    RigidBody3D: { type: "fixed" },
+    Transform3D: { x, y: 0.125 },
+    Collider3D: { membership, hx: 5, hz: 5, hy: 0.125 },
+  });
+  const fixed = occurrences({
+    ground: {
+      RigidBody3D: { type: "fixed" },
+      Transform3D: { y: -0.25 },
+      Collider3D: { hx: 32, hz: 12, hy: 0.25 },
+    },
+    raised: step(5, "shelf world"),
+    ordinary: step(-16, "world"),
+    excluded: step(45, "shelf"),
+  });
+  const recipe = { scene, profile: { ...profile, cellSize: 0.25, climb: 0.4 }, layers: 1 };
+  const ledge = { layers: 4, climb: 0.1 };
+  const from = endpoint(-4, 0, 0);
+  const to = endpoint(3, 0.25, 0);
+  const regular = openSurface(bakeNavigation3D(recipe, fixed));
+  expect(route3D(regular, { from, to }).status).toBe("complete");
+  const limited = bakeNavigation3D({ ...recipe, ledge }, fixed);
+  expect(bakeNavigation3D({ ...recipe, ledge }, [...fixed].reverse())).toEqual(limited);
+  const surface = openSurface(limited);
+  expect(route3D(surface, { from, to }).status).toBe("unreachable");
+  expect(route3D(surface, { from: to, to: endpoint(7, 0.25, 0) }).status).toBe("complete");
+  expect(route3D(surface, { from, to: endpoint(-16, 0.25, 0) }).status).toBe("complete");
+  expect(project(surface, endpoint(45, 0.25, 0), routeFilter(surface, new Set())).status).toBe(
+    "outside",
+  );
+  for (const invalid of [
+    { layers: 0, climb: 0.1 },
+    { layers: 1.5, climb: 0.1 },
+    { layers: 65536, climb: 0.1 },
+    { layers: 1, climb: 0.5 },
+    { layers: 1, climb: -1 },
+    { layers: 1, climb: Number.NaN },
+  ]) {
+    expect(() => bakeNavigation3D({ ...recipe, ledge: invalid }, fixed)).toThrow(/ledge/);
+  }
+});
+
+test("a marked lower deck limits the drop from an adjoining ordinary deck", () => {
+  const low = deck(0);
+  const fixed = occurrences({
+    lower: {
+      ...low,
+      Transform3D: { ...low.Transform3D, x: -5 },
+      Collider3D: { ...low.Collider3D, membership: "shelf world" },
+    },
+    higher: deck(0.25),
+  });
+  const trip = { from: endpoint(3, 0.25, 5), to: endpoint(-4, 0, 5) };
+  const regular = openSurface(bakeNavigation3D({ scene, profile }, fixed));
+  expect(route3D(regular, trip).status).toBe("complete");
+  const ledge = { layers: 4, climb: 0.1 };
+  const limited = openSurface(bakeNavigation3D({ scene, profile, ledge }, fixed));
+  expect(route3D(limited, trip).status).toBe("unreachable");
+});
+
+function quarterGrade() {
+  const land = geometryCatalog3D([
+    {
+      name: "slope",
+      kind: "heightfield",
+      columns: 64,
+      rows: 16,
+      width: 128,
+      depth: 32,
+      heights: Float32Array.from({ length: 65 * 17 }, (_, i) => Math.floor(i / 17) * 0.5 - 16),
+    },
+  ]);
+  return bakeNavigation3D({ scene, profile: outdoor }, occurrences({ terrain }, land));
+}
+
+test("a quarter-grade slope projects within the interaction height tolerance across tile boundaries", () => {
+  const surface = openSurface(quarterGrade());
+  const filter = routeFilter(surface, new Set());
+  for (let x = -62; x <= 62; x += 0.5) {
+    const hit = project(surface, { point: [x, x / 4, -1], horizontal: 0, vertical: 0.45 }, filter);
+    expect(hit.status).toBe("located");
+  }
+});
+
+test("a flat path at the foot of an oblique slope keeps its sampled height", () => {
+  const land = geometryCatalog3D([
+    {
+      name: "slope",
+      kind: "heightfield",
+      columns: 8,
+      rows: 8,
+      width: 32,
+      depth: 32,
+      heights: Float32Array.from({ length: 81 }, (_, i) => {
+        const x = 4 * (Math.floor(i / 9) - 4);
+        const z = 4 * ((i % 9) - 4);
+        return Math.min(0, Math.max(-4, (x + z / 2) * 0.55));
+      }),
+    },
+  ]);
+  const asset = bakeNavigation3D({ scene, profile: outdoor }, occurrences({ terrain }, land));
+  const surface = openSurface(asset);
+  const filter = routeFilter(surface, new Set());
+  for (let z = -7; z <= -1; z += 0.5) {
+    const hit = project(surface, { point: [-8, -4, z], horizontal: 0, vertical: 0.45 }, filter);
+    expect(hit.status).toBe("located");
+  }
+});
+
+function walkWithoutRetries(
+  asset: NavigationAsset3D,
+  [startX, startZ]: [number, number],
+  [goalX, goalZ]: [number, number],
+  height: (x: number) => number,
+  corridor = 4,
+  displace?: (x: number, z: number) => [number, number] | undefined,
+) {
+  const { app, world, nav } = game(asset, 1, 1, { corridor, suffix: 64, retries: 0 });
+  const id = world.spawn();
+  addTransform3D(world, id, { x: startX, y: height(startX), z: startZ });
+  const stopDistance = 0.025;
+  world.add(id, NavAgent3D, {
+    speed: 6.4,
+    acceleration: 0,
+    turnRate: 0,
+    stopDistance,
+    continuation: true,
+  });
+  setDestination3D(world, id, [goalX, height(goalX), goalZ]);
+  let retained = 0;
+  for (let step = 0; step < 1600; step++) {
+    app.step();
+    const state = nav.inspect(id);
+    if (state.status === "pending") continue;
+    if (state.status !== "walking") break;
+    retained = Math.max(retained, state.suffixCount);
+    expect(state.vx ** 2 + state.vz ** 2).toBeLessThanOrEqual(6.4 ** 2 + 1e-6);
+    const pose = world.get(id, Transform3D);
+    let x = pose.x + state.vx / 60;
+    let z = pose.z + state.vz / 60;
+    const solved = displace?.(x, z);
+    if (solved) {
+      [x, z] = solved;
+      displace = undefined;
+    }
+    world.set(id, Transform3D, { x, y: height(x), z });
+  }
+  expect(displace).toBeUndefined();
+  expect(nav.inspect(id).status).toBe("arrived");
+  const { x, z } = world.get(id, Transform3D);
+  expect((x - goalX) ** 2 + (z - goalZ) ** 2).toBeLessThanOrEqual(stopDistance ** 2);
+  return retained;
+}
+
+test("overlapping floors joined by stairs retain their own support heights", () => {
+  const slab = (x: number, top: number, z: number, hx: number, hz: number) => ({
+    RigidBody3D: { type: "fixed" },
+    Transform3D: { x, y: top - 0.125, z },
+    Collider3D: { hx, hy: 0.125, hz },
+  });
+  // The stair runs beside the gallery, which returns directly above the lower hall.
+  const fixed = occurrences({
+    hall: slab(4, 0, 0.75, 7, 3.25),
+    gallery: slab(2.5, 2.4, -1.25, 5.5, 1.25),
+    landing: slab(9.5, 2.4, 0.75, 1.5, 3.25),
+    ...Object.fromEntries(
+      Array.from({ length: 8 }, (_, i) => ["step-" + i, slab(i + 0.5, (i + 1) * 0.3, 2, 0.5, 2)]),
+    ),
+  });
+  const surface = openSurface(bakeNavigation3D({ scene, profile: outdoor }, fixed));
+  const at = (y: number) => ({ ...endpoint(-1.75, y, -1.25), horizontal: 0, vertical: 0.45 });
+  expect(route3D(surface, { from: at(0), to: at(2.4) }).status).toBe("complete");
+});
+
+test("walking around a ledge leaves room for the body at the lower corner", () => {
+  const floor = {
+    Transform3D: { y: -0.25 },
+    RigidBody3D: { type: "fixed" },
+    Collider3D: { hx: 12, hy: 0.25, hz: 12 },
+  };
+  const shelf = {
+    Transform3D: { y: 0.75 },
+    RigidBody3D: { type: "fixed" },
+    Collider3D: { membership: "world shelf", hx: 2.5, hy: 0.75, hz: 3 },
+  };
+  const recipe = { scene, profile: outdoor, ledge: { layers: 4, climb: 0.36 } };
+  const corner = { ...endpoint(-2.5, 0, -3), horizontal: outdoor.radius };
+  const roof = {
+    ...floor,
+    Transform3D: { y: 2.75 },
+    Collider3D: { ...floor.Collider3D, hy: 0.15 },
+  };
+  const platform = {
+    ...floor,
+    Collider3D: { ...floor.Collider3D, membership: "world shelf" },
+  };
+  for (const entities of [
+    { floor, shelf },
+    { floor, shelf, roof },
+    { platform, shelf },
+  ]) {
+    const asset = bakeNavigation3D(recipe, occurrences(entities));
+    const surface = openSurface(asset);
+    expect(project(surface, corner, routeFilter(surface, new Set())).status).toBe("outside");
+    walkWithoutRetries(asset, [-8, -2], [8, -4], () => 0, 32);
+  }
+
+  const overhang = { ...shelf, Transform3D: { y: 3 } };
+  const under = openSurface(bakeNavigation3D(recipe, occurrences({ floor, overhang })));
+  expect(project(under, corner, routeFilter(under, new Set())).status).toBe("located");
+});
+
+test("walking preserves a sloped goal near an edge, including after a sliced search and refills", () => {
+  const asset = quarterGrade();
+  const height = (x: number) => x / 4;
+  walkWithoutRetries(asset, [21, -1], [23.6, -1], height);
+  expect(walkWithoutRetries(asset, [-61.7, -1], [23.6, -1], height)).toBeGreaterThan(0);
+});
+
+function diagonalLanding(cells: number, grade: number, offset = 0) {
+  const land = geometryCatalog3D([
+    {
+      name: "slope",
+      kind: "heightfield",
+      columns: cells,
+      rows: cells,
+      width: 4 * cells,
+      depth: 4 * cells,
+      heights: Float32Array.from({ length: (cells + 1) ** 2 }, (_, i) => {
+        const x = 4 * (Math.floor(i / (cells + 1)) - cells / 2);
+        const z = 4 * ((i % (cells + 1)) - cells / 2);
+        return Math.max(0, (x + z - offset) * grade);
+      }),
+    },
+  ]);
+  const asset = bakeNavigation3D({ scene, profile: outdoor }, occurrences({ terrain }, land));
+  const surface = openSurface(asset);
+  const filter = routeFilter(surface, new Set());
+  const vertical = outdoor.climb + 2 * outdoor.cellHeight;
+  const extent = 2 * cells - 2;
+  const start = Math.max(-extent, offset - extent);
+  const end = Math.min(extent, offset + extent);
+  for (let x = start; x <= end; x += 0.25) {
+    const hit = project(surface, { point: [x, 0, offset - x], horizontal: 0, vertical }, filter);
+    expect(hit.status).toBe("located");
+  }
+  walkWithoutRetries(asset, [start, offset - start], [end, offset - end], () => 0, 32);
+}
+
+test("a solved foot follows the diagonal where a walkable slope meets a flat surface", () => {
+  diagonalLanding(12, 0.45);
+});
+
+test("the landing stays level after interior samples change its triangulation", () => {
+  diagonalLanding(6, 0.465, 4);
+  diagonalLanding(14, -0.45);
+});
+
+test("an offset landing crosses a polygon edge within the walking tolerance", () => {
+  diagonalLanding(10, -0.475, -4);
+});
+
+const angle = { qy: detSin(0.25), qw: detCos(0.25) };
+const angledObstacle = {
+  field: {
+    ...deck(0),
+    Transform3D: { y: -0.25, z: 2 },
+    Collider3D: { hx: 64, hy: 0.25, hz: 32 },
+  },
+  stack: {
+    ...deck(0),
+    Transform3D: { x: 5, y: 1, z: 0.8, ...angle },
+    Collider3D: { hx: 2, hy: 1, hz: 3 },
+  },
+};
+
+test("a turn at a partial tile portal stays on the route past angled obstacles", () => {
+  const shapes = occurrences({
+    ...angledObstacle,
+    fence: {
+      ...deck(0),
+      Transform3D: { x: 5.2, y: 1, z: -14, ...angle },
+      Collider3D: { hx: 0.2, hy: 1, hz: 3.4 },
+    },
+  });
+  const asset = bakeNavigation3D({ scene, profile: outdoor }, shapes);
+  walkWithoutRetries(asset, [-0.1, -6], [5, 15], () => 0);
+});
+
+test("a foot just short of a shared vertex turns toward the next leg immediately", () => {
+  const asset = bakeNavigation3D({ scene, profile: outdoor }, occurrences(angledObstacle));
+  const { app, world, nav } = game(asset, 1, 512, { retries: 0 });
+  const id = world.spawn();
+  // The controller stopped within a tenth of a millimetre of the corner at (5.5, -3.5).
+  addTransform3D(world, id, { x: 5.49995, z: -3.50001 });
+  world.add(id, NavAgent3D, { speed: 6.4, acceleration: 0, turnRate: 0 });
+  setDestination3D(world, id, [12, 0, 0]);
+  app.step();
+  const state = nav.inspect(id);
+  expect(state.status).toBe("walking");
+  expect(state.vx).toBeGreaterThan(0);
+  expect(state.vz).toBeGreaterThan(0);
+});
+
+test("a solved step past a bend follows the next visible waypoint and respects the wall", () => {
+  const asset = bakeNavigation3D({ scene, profile: outdoor }, occurrences(angledObstacle));
+  const { app, world, nav } = game(asset, 1, 512, { retries: 0 });
+  const id = world.spawn();
+  addTransform3D(world, id, { x: 5.4, z: -3.55 });
+  world.add(id, NavAgent3D, { speed: 6.4, acceleration: 0, turnRate: 0 });
+  setDestination3D(world, id, [12, 0, 0]);
+  app.step();
+  // Approach the turn at (5.5, -3.5), then drift to the obstructed side.
+  world.set(id, Transform3D, { x: 5.49, z: -3.51 });
+  app.step();
+  world.set(id, Transform3D, { x: 5.45, z: -3.45 });
+  app.step();
+  expect(nav.inspect(id).vz).toBeLessThan(0);
+  // The solved foot is now past the bend and can go straight on.
+  world.set(id, Transform3D, { x: 5.6, z: -3.45 });
+  app.step();
+  const state = nav.inspect(id);
+  expect(state.status).toBe("walking");
+  expect(state.vx).toBeGreaterThan(0);
+  expect(state.vz).toBeGreaterThan(0);
+});
+
+test("a foot on an oblique edge can slide to the tile opening without a retry", () => {
+  const shapes = occurrences({
+    field: {
+      ...deck(0),
+      Transform3D: { x: -358, y: -0.25, z: -488 },
+      Collider3D: { hx: 64, hy: 0.25, hz: 64 },
+    },
+    stack: {
+      ...angledObstacle.stack,
+      Transform3D: { x: -386, y: 1, z: -492.375, qy: detSin(-0.125), qw: detCos(0.125) },
+    },
+  });
+  const asset = bakeNavigation3D({ scene, profile: outdoor }, shapes);
+  walkWithoutRetries(
+    asset,
+    [-380, -488],
+    [-390, -488],
+    () => 0,
+    32,
+    (x, z) => (x < -382 ? [x, z - 0.025] : undefined),
+  );
+});
+
+test("a side step into an adjacent walkable polygon keeps the turn and the route", () => {
+  const asset = bakeNavigation3D({ scene, profile: outdoor }, occurrences(angledObstacle));
+  walkWithoutRetries(
+    asset,
+    [-0.1, -6],
+    [5, 15],
+    () => 0,
+    32,
+    (x, z) => (z >= -1.12 ? [x + 0.03, z] : undefined),
+  );
+});
+
+test("a solved foot just outside a bend can regain the corner without a fresh route", () => {
+  const asset = bakeNavigation3D({ scene, profile: outdoor }, occurrences(angledObstacle));
+  walkWithoutRetries(
+    asset,
+    [-10, 0],
+    [12, 0],
+    () => 0,
+    32,
+    (x) => (x > 5.5 ? [5.47, -3.47] : undefined),
+  );
+});
+
+test("the solved foot can stop on a projected point along an angled wall", () => {
+  const asset = bakeNavigation3D({ scene, profile: outdoor }, occurrences(angledObstacle));
+  const surface = openSurface(asset);
+  const goal = project(
+    surface,
+    { point: [5, 0, -3], horizontal: 2, vertical: 0.65 },
+    routeFilter(surface, new Set()),
+  );
+  if (goal.status !== "located") throw new Error("missing projected endpoint");
+  walkWithoutRetries(asset, [0, 0], [goal.point[0], goal.point[2]], () => 0);
+});
+
+test("large sloping terrain preserves distant floors, clipped queries and a directed crossing", () => {
+  const columns = 256,
+    rows = 200;
+  const land = geometryCatalog3D([
+    {
+      name: "slope",
+      kind: "heightfield",
+      columns,
+      rows,
+      width: 1024,
+      depth: 128,
+      heights: Float32Array.from(
+        { length: (columns + 1) * (rows + 1) },
+        (_, i) => Math.floor(i / (rows + 1)) / 8,
+      ),
+    },
+  ]);
+  const shapes = occurrences(
+    {
+      terrain,
+      island: { ...deck(32), Transform3D: { x: 1495, y: 31.75, z: 0 } },
+    },
+    land,
+  );
+  const west = endpoint(-508, 0.125, 0),
+    east = endpoint(508, 31.875, 0),
+    island = endpoint(1495, 32, 0);
+  const recipe = {
+    scene,
+    profile: { ...profile, cellSize: 0.5 },
+    links: [{ name: "ferry", action: "board", start: east, end: island }],
+  };
+  const asset = bakeNavigation3D(recipe, shapes);
+  expect(bakeNavigation3D(recipe, [...shapes].reverse()).data === asset.data).toBe(true);
+  const surface = openSurface(asset, recipe.profile);
+  const filter = routeFilter(surface, new Set());
+  const a = project(surface, west, filter),
+    b = project(surface, east, filter);
+  if (a.status !== "located" || b.status !== "located") throw new Error("missing terrain");
+  expect(b.floor).toBe(a.floor);
+  expect(project(surface, endpoint(1100, 32, 0), filter).status).toBe("outside");
+  expect(project(surface, { ...west, horizontal: Number.MAX_VALUE }, filter)).toEqual(a);
+  const toIsland = route3D(surface, { from: west, to: island }, 4096, 1024, filter, 4096);
+  if (toIsland.status !== "complete") throw new Error(toIsland.status);
+  expect(toIsland.path.some((waypoint) => waypoint.crossing === 0)).toBe(true);
+  expect(route3D(surface, { from: island, to: west }, 4096, 1024, filter, 4096).status).toBe(
+    "unreachable",
+  );
+  const page = mapPage(surface);
+  expect(mapPage(surface, undefined, page.total - 2, 2)).toEqual({
+    rows: page.rows.slice(-2),
+    total: page.total,
+  });
+  expect(mapPage(surface, a.floor).rows.at(-1)).toMatchObject({ kind: "link", name: "ferry" });
+});
+
+test("a rotated sampled field larger than the expanded mesh budget preserves the authored slope", () => {
+  const cells = 840;
+  const land = geometryCatalog3D([
+    {
+      name: "slope",
+      kind: "heightfield",
+      columns: cells,
+      rows: cells,
+      width: 2 * cells,
+      depth: 2 * cells,
+      heights: Float32Array.from(
+        { length: (cells + 1) ** 2 },
+        (_, i) => (Math.floor(i / (cells + 1)) - cells / 2) * 0.25,
+      ),
+    },
+  ]);
+  const fixed = occurrences(
+    { terrain: { ...terrain, Transform3D: { qy: Math.SQRT1_2, qw: Math.SQRT1_2, y: 3 } } },
+    land,
+  );
+  const recipe: MapRecipe3D = {
+    scene,
+    profile: outdoor,
+    bounds: { min: [-8, -68], max: [8, 68] },
+  };
+  const surface = openSurface(bakeNavigation3D(recipe, fixed));
+  const from = endpoint(0, 11, -64);
+  const to = endpoint(0, -5, 64);
+  expect(route3D(surface, { from, to }, 512, 128).status).toBe("complete");
+  expect(() =>
+    bakeNavigation3D(
+      recipe,
+      Array.from({ length: 12 }, (_, i) => ({ ...fixed[0]!, id: "surface-" + i })),
+    ),
+  ).toThrow(/harbor\.scene.*collision source/);
+});
+
+test("terrain and solids share the padded tile triangle budget", () => {
+  const land = geometryCatalog3D([
+    {
+      name: "slope",
+      kind: "heightfield",
+      columns: 224,
+      rows: 223,
+      width: 32,
+      depth: 32,
+      heights: new Float32Array(225 * 224),
+    },
+  ]);
+  const solids = Object.fromEntries(Array.from({ length: 9 }, (_, i) => ["wall-" + i, deck(3)]));
+  const recipe = { scene, profile: outdoor };
+  expect(() => bakeNavigation3D(recipe, occurrences({ terrain, ...solids }, land))).toThrow(
+    /harbor\.scene.*tile.*triangle budget/,
+  );
+});
+
+test("a doorway on a tile seam preserves step height, headroom and body clearance", () => {
+  const recipe: MapRecipe3D = {
+    scene,
+    profile: outdoor,
+    bounds: { min: [-64, -10], max: [64, 10] },
+  };
+  function box(x: number, y: number, z: number, hx: number, hy: number, hz: number) {
+    return {
+      Transform3D: { x, y, z },
+      RigidBody3D: { type: "fixed" },
+      Collider3D: { hx, hy, hz },
+    };
+  }
+  function passage(rise: number, width: number, headroom: number) {
+    const half = (22 - width) / 4;
+    const shapes = occurrences({
+      west: box(-34, -0.25, 0, 34, 0.25, 11),
+      east: box(34, rise - 0.25, 0, 34, 0.25, 11),
+      near: box(0, 1.5, -half - width / 2, 0.25, 1.5, half),
+      far: box(0, 1.5, half + width / 2, 0.25, 1.5, half),
+      lintel: box(0, rise + headroom + 0.3, 0, 0.25, 0.3, width / 2),
+    });
+    const surface = openSurface(bakeNavigation3D(recipe, shapes));
+    const west = endpoint(-58, 0, 0),
+      east = endpoint(58, rise, 0);
+    return [
+      route3D(surface, { from: west, to: east }, 1024, 128).status,
+      route3D(surface, { from: east, to: west }, 1024, 128).status,
+    ];
+  }
+  expect(passage(0.54, 2.4, 2.4)).toEqual(["complete", "complete"]);
+  for (const result of [passage(0.72, 2.4, 2.4), passage(0, 0.45, 2.4), passage(0, 2.4, 1.2)])
+    expect(result).toEqual(["unreachable", "unreachable"]);
+});
+
+test("a walking agent follows a sloped valley around a wall through multiple corridor refills", () => {
+  const elevation = (z: number) => (Math.abs(z) - 28) / 8;
+  const land = geometryCatalog3D([
+    {
+      name: "slope",
+      kind: "heightfield",
+      columns: 32,
+      rows: 32,
+      width: 128,
+      depth: 128,
+      heights: Float32Array.from({ length: 33 * 33 }, (_, i) => elevation((i % 33) * 4 - 64)),
+    },
+  ]);
+  const shapes = occurrences(
+    {
+      terrain,
+      wall: {
+        ...deck(0),
+        Transform3D: { y: elevation(0) + 1 },
+        Collider3D: { hx: 3, hy: 3, hz: 4 },
+      },
+    },
+    land,
+  );
+  const asset = bakeNavigation3D({ scene, profile: outdoor }, shapes);
+  for (const { x: startX, corridor, ...motion } of [
+    { x: 0, corridor: 6, speed: 6.4, turnRate: 0, acceleration: 0, stopDistance: 0.025 },
+    { x: -1, corridor: 16, speed: 3, turnRate: 8, acceleration: 15, stopDistance: 0.08 },
+  ]) {
+    const { app, world, nav } = game(asset, 16, 256, { corridor, suffix: 64, retries: 0 });
+    const id = world.spawn();
+    addTransform3D(world, id, { x: startX, z: -58, y: elevation(-58) });
+    world.add(id, NavAgent3D, { ...motion, continuation: true });
+    setDestination3D(world, id, [0, elevation(58), 58]);
+    app.step();
+    expect(nav.inspect(id).suffixCount).toBeGreaterThan(0);
+    let minVz = Infinity,
+      maxSpeedSquared = 0,
+      clearance = Infinity;
+    for (let i = 0; i < 3200; i++) {
+      const state = nav.inspect(id);
+      if (state.status !== "walking") break;
+      const at = world.get(id, Transform3D);
+      const x = at.x + state.vx / 60,
+        z = at.z + state.vz / 60;
+      maxSpeedSquared = Math.max(maxSpeedSquared, state.vx ** 2 + state.vz ** 2);
+      minVz = Math.min(minVz, state.vz);
+      if (Math.abs(z) < 4.25) clearance = Math.min(clearance, Math.abs(x));
+      world.set(id, Transform3D, { x, y: elevation(z), z });
+      app.step();
+    }
+    expect(nav.inspect(id)).toMatchObject({ status: "arrived", retries: 0, suffixCount: 0 });
+    expect(maxSpeedSquared).toBeLessThanOrEqual(motion.speed ** 2 + 1e-8);
+    // The walk around this rectangular wall always advances along the valley.
+    expect(minVz).toBeGreaterThanOrEqual(-1e-6);
+    expect(clearance).toBeGreaterThanOrEqual(3.25);
+    expect(Math.abs(58 - world.getField(id, Transform3D, "z"))).toBeLessThanOrEqual(
+      motion.stopDistance,
+    );
+    expect(nav.stats.suffixAvailable).toBe(64);
+  }
+});
+
+test("playable bounds exclude physical padding, even on a partial final tile", () => {
+  const floor = occurrences({
+    pad: {
+      ...deck(0),
+      Transform3D: { y: -0.25 },
+      Collider3D: { hx: 55, hy: 0.25, hz: 30 },
+    },
+  });
+  const recipe: MapRecipe3D = {
+    scene,
+    profile: { ...profile, cellSize: 0.5 },
+    bounds: { min: [-41, -18], max: [42.25, 19.25] },
+  };
+  const surface = openSurface(bakeNavigation3D(recipe, floor));
+  const filter = routeFilter(surface, new Set());
+  const start = endpoint(-39, 0, -16),
+    finish = endpoint(40, 0, 17);
+  expect(route3D(surface, { from: start, to: finish }, 256, 256).status).toBe("complete");
+  for (const edge of [
+    [-50, 0],
+    [50, 0],
+    [0, -21],
+    [0, 22],
+  ]) {
+    expect(project(surface, endpoint(edge[0]!, 0, edge[1]!), filter).status).toBe("outside");
+  }
+  const { rows } = mapPage(surface);
+  for (const row of rows) {
+    if (row.kind === "polygon")
+      expect(
+        row.vertices.every(([x, , z]) => x! >= -41 && x! <= 42.25 && z! >= -18 && z! <= 19.25),
+      ).toBe(true);
+  }
+  const aligned = openSurface(
+    bakeNavigation3D({ ...recipe, bounds: { min: [-32, -16], max: [32, 16] } }, floor),
+  );
+  const exact = (x: number) =>
+    project(aligned, { ...endpoint(x, 0, 16), horizontal: 0 }, routeFilter(aligned, new Set()));
+  expect(exact(32).status).toBe("located");
+  expect(exact(32.001).status).toBe("outside");
+  expect(() =>
+    bakeNavigation3D({ ...recipe, bounds: { min: [1, 0], max: [1, 3] } }, floor),
+  ).toThrow(/harbor\.scene.*bounds/);
+});
+
+test("dense overlapping floors exhaust the local raster budget with a scene diagnostic", () => {
+  const decks = Object.fromEntries(
+    Array.from({ length: 20 }, (_, i) => [
+      String(i),
+      {
+        ...deck(0),
+        Collider3D: { hx: 15, hy: 0.25, hz: 15 },
+      },
+    ]),
+  );
+  expect(() => bakeNavigation3D({ scene, profile }, occurrences(decks))).toThrow(
+    /harbor\.scene.*tile.*raster span/,
+  );
+});
+
+test("a surface exceeding raster elevation precision fails before heights are clipped", () => {
+  expect(() =>
+    bakeNavigation3D({ scene, profile }, occurrences({ low: deck(0), high: deck(900) })),
+  ).toThrow(/harbor\.scene.*raster/);
+});
+
 const fixed = occurrences({ lower: deck(0), upper: deck(4) });
 function bake(options: Partial<MapRecipe3D> = {}) {
   return bakeNavigation3D({ scene, profile, links: [link], ...options }, fixed);
@@ -79,7 +761,7 @@ function game(
   asset = bake(),
   capacity = 64,
   expansions = 1,
-  options: { frontier?: number; corridor?: number; retries?: number } = {},
+  options: { frontier?: number; corridor?: number; suffix?: number; retries?: number } = {},
 ) {
   const app = buildTestApp(
     createApp({ rollback: true, deterministic: true, maxEntities: 1024 })
@@ -98,7 +780,47 @@ function game(
   return { app, nav, world, request };
 }
 
-test("mini games deliver large scenes and navigable maps losslessly on a bare host", async () => {
+async function loadDocumentExports(source: string, prelude = "") {
+  const entry = `${import.meta.dir}/loadMaps.ts`;
+  const result = await Bun.build({
+    entrypoints: [entry],
+    files: {
+      [entry]: `import { documents, navigation3D } from "./documents.ts";
+        globalThis.snapshot = JSON.stringify({ documents, navigation3D });`,
+      [`${import.meta.dir}/documents.ts`]: source,
+      [`${import.meta.dir}/prefabs`]: NO_PREFABS,
+    },
+    target: "browser",
+    format: "iife",
+    minify: true,
+    define: { "process.env.NODE_ENV": '"production"' },
+  });
+  const bundle = result.outputs[0]!;
+  const context = { TextDecoder: undefined, Buffer: undefined, snapshot: "" };
+  runInNewContext(`${prelude}\n${await bundle.text()}`, context);
+  return { snapshot: context.snapshot, bytes: bundle.size };
+}
+
+test("generated document modules preserve empty scenes, escaped paths and literal field values", async () => {
+  const file = 'scenes/港口 "A" 🚡.scene';
+  const harbor: SceneData = {
+    file,
+    formatVersion: SCENE_DATA_VERSION,
+    fields: { Sign: { label: "string" } },
+    entities: [
+      { id: "pier", parent: -1, components: { Sign: { label: '水位\n"\\t" ` ${height} \u2028' } } },
+    ],
+  };
+  const navigation3D = {};
+  const cases: Record<string, SceneData>[] = [{}, { [file]: harbor }];
+  for (const documents of cases) {
+    const source = documentsModule(documents, { navigation3D, names: {}, playedByCode: [] });
+    const { snapshot } = await loadDocumentExports(source);
+    expect(snapshot).toBe(JSON.stringify({ documents, navigation3D }));
+  }
+});
+
+test("large scenes and navigable maps load identically from plain and packed modules", async () => {
   const asset = bake({ links: [{ ...link, name: "升降梯 🚡" }] });
   const navigation3D = Object.fromEntries(
     Array.from({ length: 24 }, (_, i) => [`雪谷 ${i}`, asset]),
@@ -114,36 +836,33 @@ test("mini games deliver large scenes and navigable maps losslessly on a bare ho
     })),
   };
   const documents = { [scene]: harbor };
+  const original = JSON.stringify({ documents, navigation3D });
+  const inputs = { navigation3D, names: {}, playedByCode: [] };
+  const plain = await loadDocumentExports(documentsModule(documents, inputs, "web"));
+  expect(plain.snapshot).toBe(original);
+  const payload = deflateSync(original, { level: 9 }).toString("base64");
   for (const target of ["wechat", "douyin"] as const) {
-    const source = documentsModule(
-      documents,
-      { navigation3D, names: {}, playedByCode: [] },
-      target,
-    );
-    const entry = `${import.meta.dir}/loadMaps.ts`;
-    const result = await Bun.build({
-      entrypoints: [entry],
-      files: {
-        [entry]: `import { documents, navigation3D } from "./documents.ts";
-          globalThis.snapshot = JSON.stringify({ documents, navigation3D });`,
-        [`${import.meta.dir}/documents.ts`]: source,
-        [`${import.meta.dir}/prefabs`]: NO_PREFABS,
-      },
-      target: "browser",
-      format: "iife",
-      minify: true,
-      define: { "process.env.NODE_ENV": '"production"' },
-    });
-    const bundle = result.outputs[0]!;
-    const original = JSON.stringify({ documents, navigation3D });
-    expect(bundle.size).toBeLessThan(Buffer.byteLength(original) / 2);
-    const context = { TextDecoder: undefined, Buffer: undefined, snapshot: "" };
-    runInNewContext(`${await getMiniGameUtf8Prelude()}\n${await bundle.text()}`, context);
-    expect(context.snapshot).toBe(original);
-    const restored = JSON.parse(context.snapshot).navigation3D["雪谷 0"];
+    const source = documentsModule(documents, inputs, target);
+    const { snapshot, bytes } = await loadDocumentExports(source, await getMiniGameUtf8Prelude());
+    expect(bytes).toBeLessThan(Buffer.byteLength(original) / 2);
+    expect(bytes - payload.length).toBeLessThan(12 * 1024);
+    expect(snapshot).toBe(original);
+    const restored = JSON.parse(snapshot).navigation3D["雪谷 0"];
     expect(openSurface(restored, profile).links[0]!.name).toBe("升降梯 🚡");
     expect(game(restored).nav.route({ from, to }, 256).status).toBe("complete");
   }
+});
+
+test("an isolated goal cannot exhaust the starting floor's search budget", () => {
+  const asset = bake({ links: [] });
+  const { app, nav, request } = game(asset, 2, 1, { frontier: 1 });
+  const id = request();
+  app.step();
+  expect(nav.inspect(id).status).toBe("unreachable");
+  expect(nav.stats).toMatchObject({ expanded: 0, exhausted: 0, frontierBytes: 0 });
+  expect(nav.route({ from, to }).status).toBe("unreachable");
+  expect(nav.route({ from: to, to: from }).status).toBe("unreachable");
+  expect(game(asset).nav.route({ from, to, partial: true }, 256).status).toBe("partial");
 });
 
 test("stacked decks preserve both directions, explicit partial progress and a bounded floor hint", () => {
@@ -167,6 +886,41 @@ test("stacked decks preserve both directions, explicit partial progress and a bo
   expect(world.stateHash()).toBe(before);
   nav.setLink("lift", false);
   expect(nav.route({ from, to }, 256).status).toBe("unreachable");
+});
+
+test("live map pages isolate polygon data and reflect a crossing on both floors across restore", () => {
+  const { nav, app, world, request } = game();
+  request();
+  app.step();
+  expect(nav.stats.frontierBytes).toBeGreaterThan(0);
+  const snapshot = world.snapshot();
+  const before = world.stateHash();
+  const stats = nav.stats;
+  expect(() => nav.mapPage(undefined, -1, 1)).toThrow(/map page/);
+  expect(() => nav.mapPage(0, 0, 0.5)).toThrow(/map page/);
+  const { total, rows } = nav.mapPage(undefined, 0, 1);
+  const first = rows[0]!;
+  if (first.kind !== "polygon") throw new Error("missing ground");
+  first.vertices[0]![0] = 100;
+  const last = () => nav.mapPage(undefined, total - 1, 1).rows[0]!;
+  const crossing = last();
+  if (crossing.kind !== "link") throw new Error("missing lift");
+  expect(crossing.open).toBe(true);
+  crossing.start.point[0] = 100;
+  expect(nav.mapPage(undefined, 0, 1).rows[0]).not.toEqual(first);
+  expect(last()).not.toEqual(crossing);
+  expect(world.stateHash()).toBe(before);
+  expect(nav.stats).toEqual(stats);
+  nav.setLink("lift", false);
+  for (const floor of [crossing.start.floor, crossing.end.floor]) {
+    const count = nav.mapPage(floor, 0, 1).total;
+    expect(nav.mapPage(floor, count - 1, 1).rows).toMatchObject([
+      { kind: "link", name: "lift", open: false },
+    ]);
+  }
+  world.restore(snapshot);
+  expect(last()).toMatchObject({ kind: "link", open: true });
+  expect(world.stateHash()).toBe(before);
 });
 
 test("baking checks physical inputs, clearance, link attachment, area conflicts and map identity", () => {

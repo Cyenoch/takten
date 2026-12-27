@@ -15,6 +15,9 @@
 - [x] 2.3 Guard async completions by visit, full identity, revision and epoch. Replace a pending appearance, fail its successor, then recover. Verify error paths, late release and display at the current pose.
 - [x] 2.4 Sample each anchor once before views. Compare nested nonuniform scale, shear, teleport, pause and restore with the full affine reference and verify an unrelated same-numbered visual persists.
 - [x] 2.5 Compare caller-owned ordinary, prepared and explicitly bound spawns with equivalent incremental commands. Verify membership, source rows, listener order, IDs and hashes. Spawn a nested branch in rendered, art-stripped and headless builds and compare its recorded identity after restore.
+- [x] 2.6 Bind the loaded start scene and propagate presentation transforms before spatial renderer preparation. Check initial world poses, first-frame identity, cancellation, idle input and unchanged simulation state through the player entry point.
+- [x] 2.7 Defer uncommitted surface inputs only during automatic startup. Verify a first-frame pose input writer through the player on WebGL2 and WebGPU and retain diagnostics on explicit preparation and drawing.
+- [x] 2.8 Run scene-owned presentation setup on published parts before the initial transform pass. Check lifetime and failure handling, compare direct-entry camera poses and visibility ranges with the first frame, and verify material preparation on the Web player.
 
 ## 3. Authoring and migration (PAIN-009)
 

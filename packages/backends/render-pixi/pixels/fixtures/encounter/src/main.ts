@@ -164,7 +164,8 @@ export const configure = Effect.fn("Duel.configure")(function* (
     });
     return input.sample;
   });
-  builder.presentationFrame("duel.pose", () => () => pose?.(), FRAME_ORDER.views - 3);
-  builder.presentationFrame("duel.draw", () => () => draw?.(), FRAME_ORDER.views - 1);
+  builder.presentationFrame("duel.pose", () => () => pose?.(), FRAME_ORDER.poseInput);
+  // The shield material consumes the effect sample published for this display.
+  builder.presentationFrame("duel.draw", () => () => draw?.());
   return builder;
 });

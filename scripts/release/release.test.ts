@@ -157,7 +157,9 @@ test("rewriteDeps resolves workspace versions and preserves prerelease and simul
       {
         "@takten/ecs": "workspace:*",
         "@takten/core": "workspace:*",
+        "@dimforge/rapier2d-deterministic": "0.21.0",
         "@dimforge/rapier3d-deterministic": "0.21.0",
+        delaunator: "5.1.0",
         navcat: "0.4.1",
         mathcat: "0.0.12",
         effect: "4.2.0",
@@ -168,7 +170,9 @@ test("rewriteDeps resolves workspace versions and preserves prerelease and simul
   ).toEqual({
     "@takten/ecs": "^0.2.0-alpha.4",
     "@takten/core": "^0.1.5",
+    "@dimforge/rapier2d-deterministic": "0.21.0",
     "@dimforge/rapier3d-deterministic": "0.21.0",
+    delaunator: "5.1.0",
     navcat: "0.4.1",
     mathcat: "0.0.12",
     effect: "^4.2.0",

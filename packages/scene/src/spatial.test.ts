@@ -152,7 +152,7 @@ test("a presentation prefab picks up writes on both sides of the camera callback
           () => {
             presentation.set(root, Transform3D, { x: 4 });
           },
-        FRAME_ORDER.views - 2,
+        FRAME_ORDER.poseInput,
       )
       .presentationFrame(
         "camera",

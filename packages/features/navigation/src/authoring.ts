@@ -99,7 +99,7 @@ export const spatialAuthoring = defineBuiltinAuthoring({
           remaining: {
             ...state,
             unit: "m",
-            title: { "zh-CN": "到拐点的距离", en: "Distance to corner" },
+            title: { "zh-CN": "上次推进时到拐点的距离", en: "Distance at last progress" },
           },
           vx: { ...state, unit: "m/s", title: { "zh-CN": "期望速度 X", en: "Desired velocity X" } },
           vz: { ...state, unit: "m/s", title: { "zh-CN": "期望速度 Z", en: "Desired velocity Z" } },

@@ -19,6 +19,7 @@ import {
   Scene,
   Skeleton,
   SkinnedMesh,
+  Vector4,
   WebGLRenderer,
   WebGLRenderTarget,
   type Material,
@@ -26,10 +27,12 @@ import {
   type OrthographicCamera,
   type PerspectiveCamera,
   type Texture,
+  type TypedArray,
 } from "three";
 
 import { installCut, cutSample, type CoverageSample } from "./cutaway";
 import type { SpatialDevice } from "./device";
+import { cloneSpatialCamera, spatialDepthTexture } from "./depth";
 
 type Camera = OrthographicCamera | PerspectiveCamera;
 interface Source {
@@ -85,8 +88,7 @@ interface Draw {
   renderOrder: number;
   material: Coverage | Coverage[];
   matrix: Matrix4;
-  instances?: Float32Array;
-  coverage?: Float32Array;
+  instances?: { offset: number; count: number; coverage?: number };
   morph?: number[];
   skin?: {
     joints: Matrix4[];
@@ -96,8 +98,42 @@ interface Draw {
   };
 }
 
+// Only numeric data survives a picture. Leave resource ownership with the picture itself.
+class PickStorage {
+  readonly matrices: Matrix4[] = [];
+  readonly joints: Matrix4[][] = [];
+  readonly masks: CoverageSample[] = [];
+  readonly entities: EntityId[][] = [];
+  readonly morphs: number[][] = [];
+  instances = new Float32Array(0);
+}
+
+function copyNumbers<T extends number>(source: T[], target: T[]) {
+  target.length = source.length;
+  for (let i = 0; i < source.length; i++) target[i] = source[i]!;
+  return target;
+}
+
 /** Keep sampled data only. The one-pixel scene and all ID resources are demand driven. */
-function sample(device: SpatialDevice, scene: Scene, camera: Camera) {
+function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = new PickStorage()) {
+  let matrices = 0,
+    skeletons = 0,
+    masks = 0,
+    batches = 0,
+    morphs = 0,
+    used = 0;
+  const matrix = (source: Matrix4) => (storage.matrices[matrices++] ??= new Matrix4()).copy(source);
+  function copyInstances(source: TypedArray, length: number) {
+    const start = used;
+    used += length;
+    if (used > storage.instances.length) {
+      const expanded = new Float32Array(Math.max(used, storage.instances.length * 2));
+      expanded.set(storage.instances);
+      storage.instances = expanded;
+    }
+    storage.instances.set(source.length === length ? source : source.subarray(0, length), start);
+    return start;
+  }
   const draws: Draw[] = [];
   const sources = new Set<Source>();
   const releases: (() => void)[] = [];
@@ -124,14 +160,22 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera) {
     const alphaMap = masked ? (material.alphaMap ?? null) : null;
     if (map) textures.add(map);
     if (alphaMap) textures.add(alphaMap);
-    const cut = cutSample.get(material);
+    const source = cutSample.get(material);
+    let cut: CoverageSample | undefined;
+    if (source) {
+      cut = storage.masks[masks++] ??= {
+        projection: new Matrix4(),
+        circle: new Vector4(),
+        raster: new Vector4(),
+        edge: new Vector4(),
+      };
+      cut.projection.copy(source.projection);
+      cut.circle.copy(source.circle);
+      cut.raster.copy(source.raster);
+      cut.edge.copy(source.edge);
+    }
     const result = {
-      cut: cut && {
-        projection: cut.projection.clone(),
-        circle: cut.circle.clone(),
-        raster: cut.raster.clone(),
-        edge: cut.edge.clone(),
-      },
+      cut,
       side,
       vertexColors,
       opacity,
@@ -161,40 +205,49 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera) {
       if (mesh.frustumCulled && !frustum.intersectsObject(mesh)) return;
       if (owner.modelInstance) sources.add(owner.modelInstance);
       const draw: Draw = {
-        owner: owner.entities ? { ...owner, entities: owner.entities.slice() } : { ...owner },
+        owner: { world: owner.world, entity: owner.entity },
         id: mesh.id,
         geometry: owner.entities ? mesh.userData.sourceGeometry : mesh.geometry,
         renderOrder: mesh.renderOrder,
         material: Array.isArray(mesh.material)
           ? mesh.material.map(coverage)
           : coverage(mesh.material),
-        matrix: mesh.matrixWorld.clone(),
+        matrix: matrix(mesh.matrixWorld),
       };
-      if (mesh.morphTargetInfluences) draw.morph = mesh.morphTargetInfluences.slice();
+      if (owner.entities)
+        draw.owner.entities = copyNumbers(owner.entities, (storage.entities[batches++] ??= []));
+      if (mesh.morphTargetInfluences)
+        draw.morph = copyNumbers(mesh.morphTargetInfluences, (storage.morphs[morphs++] ??= []));
       if (mesh instanceof SkinnedMesh) {
+        const joints = (storage.joints[skeletons++] ??= []);
+        joints.length = mesh.skeleton.bones.length;
+        for (let i = 0; i < joints.length; i++)
+          joints[i] = matrix(mesh.skeleton.bones[i]!.matrixWorld);
         draw.skin = {
-          joints: mesh.skeleton.bones.map((bone) => bone.matrixWorld.clone()),
+          joints,
           inverses: mesh.skeleton.boneInverses,
           bindMode: mesh.bindMode,
-          bindMatrix: mesh.bindMatrix.clone(),
+          bindMatrix: matrix(mesh.bindMatrix),
         };
       }
       if (mesh instanceof InstancedMesh) {
         const attribute = mesh.geometry.getAttribute("tkCoverage");
-        if (attribute)
-          draw.coverage = new Float32Array(attribute.array.subarray(0, 2 * mesh.count));
-        draw.instances = new Float32Array(mesh.instanceMatrix.array.subarray(0, 16 * mesh.count));
+        draw.instances = {
+          offset: copyInstances(mesh.instanceMatrix.array, 16 * mesh.count),
+          count: mesh.count,
+          coverage: attribute && copyInstances(attribute.array, 2 * mesh.count),
+        };
       }
       draws.push(draw);
     });
   }
-  const sampledCamera = camera.clone();
+  const sampledCamera = cloneSpatialCamera(camera);
   for (const source of sources) releases.push(source.retain());
   for (const texture of textures) {
     const release = device.retainCoverage(texture);
     if (release) releases.push(release);
   }
-  return { draws, sources, camera: sampledCamera, references: 1, releases };
+  return { draws, sources, camera: sampledCamera, references: 1, releases, storage };
 }
 
 interface Picture extends ReturnType<typeof sample> {
@@ -208,6 +261,7 @@ function release(picture: ReturnType<typeof sample>) {
   if (--picture.references) return;
   picture.camera.dispose();
   for (const unpin of picture.releases) unpin();
+  return picture.storage;
 }
 
 function buildSelection(picture: ReturnType<typeof sample>, game: World, device: SpatialDevice) {
@@ -215,6 +269,7 @@ function buildSelection(picture: ReturnType<typeof sample>, game: World, device:
   const identities = new Map<number, Owner>();
   const materials: Material[] = [];
   const skeletons: Skeleton[] = [];
+  const values = picture.storage.instances;
   // The renderer breaks equal transparent depths by object ID. Create proxies in that same order.
   const ordered = picture.draws.slice().sort((a, b) => a.id - b.id);
   for (const {
@@ -224,19 +279,23 @@ function buildSelection(picture: ReturnType<typeof sample>, game: World, device:
     material,
     matrix,
     instances,
-    coverage: perInstance,
     morph,
     skin: binding,
   } of ordered) {
-    const count = instances ? instances.length / 16 : 1;
+    const count = instances?.count ?? 1;
     for (let i = 0; i < count; i++) {
       const entity = owner.entities?.[i] ?? owner.entity;
       const id = ((owner.world === game ? 1 : 2) << 16) | entitySlot(entity);
       identities.set(id, { world: owner.world, entity });
       const variant = (original: Coverage) => {
+        const offset = instances?.coverage;
         const result = idMaterial(
-          perInstance
-            ? { ...original, opacity: perInstance[2 * i]!, alphaTest: perInstance[2 * i + 1]! }
+          offset !== undefined
+            ? {
+                ...original,
+                opacity: values[offset + 2 * i]!,
+                alphaTest: values[offset + 2 * i + 1]!,
+              }
             : original,
           id,
         );
@@ -273,7 +332,8 @@ function buildSelection(picture: ReturnType<typeof sample>, game: World, device:
       proxy.renderOrder = renderOrder;
       proxy.matrixAutoUpdate = false;
       proxy.matrix.copy(matrix);
-      if (instances) proxy.matrix.multiply(new Matrix4().fromArray(instances, i * 16));
+      if (instances)
+        proxy.matrix.multiply(new Matrix4().fromArray(values, instances.offset + i * 16));
       proxy.frustumCulled = false;
       scene.add(proxy);
     }
@@ -312,7 +372,9 @@ export function prepareIds(
 ) {
   const picture = sample(device, scene, camera);
   const selection = buildSelection(picture, game, device);
-  const target = new WebGLRenderTarget(1, 1);
+  const target = new WebGLRenderTarget(1, 1, {
+    depthTexture: spatialDepthTexture(1, 1, picture.camera.reversedDepth),
+  });
   let retained = false;
   try {
     device.enter();
@@ -352,6 +414,7 @@ export function readId(
 
 interface Display {
   picture: Picture;
+  spare?: PickStorage;
   intent: number;
   reading: boolean;
   queued?: (proceed: boolean) => void;
@@ -382,6 +445,14 @@ export class SpatialPicker {
     );
   }
 
+  private displayFor(view: View3D, destination?: number) {
+    for (const display of this.displays) {
+      if (display.picture.destination === destination && this.matches(display, view))
+        return display;
+    }
+    return undefined;
+  }
+
   retain(views: readonly View[], targets: readonly TargetView[]) {
     for (const display of this.displays) {
       const { destination } = display.picture;
@@ -406,12 +477,15 @@ export class SpatialPicker {
     height: number,
     destination?: number,
   ) {
+    const display = this.displayFor(view, destination);
+    const storage = display?.spare;
+    if (display) display.spare = undefined;
     this.pending.push({
       view,
       width,
       height,
       destination,
-      ...sample(this.device, scene, camera),
+      ...sample(this.device, scene, camera, storage),
     });
   }
 
@@ -422,19 +496,24 @@ export class SpatialPicker {
   }
 
   discard() {
-    for (const picture of this.pending) release(picture);
+    for (const picture of this.pending) {
+      const storage = release(picture);
+      const display = this.displayFor(picture.view, picture.destination);
+      if (display) display.spare = storage;
+    }
     this.pending.length = 0;
   }
 
   private publish(picture: Picture) {
     const { view, destination, width, height } = picture;
-    for (const display of this.displays) {
-      if (!this.matches(display, view) || display.picture.destination !== destination) continue;
+    const display = this.displayFor(view, destination);
+    if (display) {
       const prior = display.picture;
       if (destination !== undefined || prior.width !== width || prior.height !== height)
         supersede(display);
       display.picture = picture;
-      release(prior);
+      // A pending or queued read keeps the old storage until its own final release.
+      display.spare = release(prior);
       return;
     }
     this.displays.add({ picture, intent: 0, reading: false });
@@ -483,7 +562,7 @@ export class SpatialPicker {
         if (!acquired || !valid()) return { kind: "stale" };
       }
       display.reading = true;
-      const camera = picture.camera.clone();
+      const camera = cloneSpatialCamera(picture.camera);
       camera.setViewOffset(width, height, px, py, 1, 1);
       // setViewOffset resets perspective aspect to the rounded raster dimensions.
       if ("aspect" in camera && "aspect" in picture.camera) {
@@ -491,7 +570,9 @@ export class SpatialPicker {
         camera.updateProjectionMatrix();
       }
       const selection = buildSelection(picture, this.app.world, this.device);
-      const target = new WebGLRenderTarget(1, 1);
+      const target = new WebGLRenderTarget(1, 1, {
+        depthTexture: spatialDepthTexture(1, 1, picture.camera.reversedDepth),
+      });
       let bytes;
       try {
         bytes = await readId(this.device, selection.scene, camera, target);

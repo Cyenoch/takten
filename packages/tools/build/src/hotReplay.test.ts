@@ -374,6 +374,8 @@ describe("R-15 hotReplay allowLayoutChange", () => {
 
     // Full masterInputs (including future steps 5..11 after cursor) are preserved without truncation or corruption.
     expect(result.masterInputs.steps).toHaveLength(12);
+    expect(result.masterInputs.steps[1]!.input).toBe(result.masterInputs.steps[0]!.input);
+    expect(result.masterInputs.steps[7]!.input).toBe(result.masterInputs.steps[6]!.input);
     for (let i = 0; i < 12; i++) {
       expect(result.masterInputs.steps[i]!.input).toEqual(originalStepsSnapshot[i]!.input);
     }
@@ -416,6 +418,11 @@ describe("R-15 hotReplay allowLayoutChange", () => {
       {
         steps: 20,
         createCheckpoints: () => new ReplayCheckpoints({ now: () => 0 }),
+        expectArchived: false,
+      },
+      {
+        steps: 20,
+        createCheckpoints: () => new ReplayCheckpoints({ now: () => 0, sameBeginning: true }),
         expectArchived: false,
       },
       {

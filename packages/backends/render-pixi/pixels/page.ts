@@ -16,11 +16,20 @@ import { PIXEL_CAMERA_SUITES, pixelCameraCost } from "./pixelCameraChecks";
 import { PROCGEN_SUITES } from "./procgenChecks";
 import { RELEASE_SUITES } from "./releaseChecks";
 import { check, results, shots } from "./report";
-import { spatialBlends, spatialLenses, spatialMaterialError } from "./spatialLenses";
+import {
+  spatialBlends,
+  spatialLayers,
+  spatialLenses,
+  spatialMaterialError,
+  spatialSrgba,
+} from "./spatialLenses";
+import { spatialAA } from "./spatialAA";
+import { spatialContact } from "./spatialContact";
 import { programMaterials, spatialParticles } from "./spatialParticles";
 import { SPATIAL_SCENE_SUITES } from "./spatialSceneChecks";
 import { SPATIAL_PICK_SUITES } from "./spatialPickChecks";
 import { SPATIAL_MODEL_PICK_SUITES } from "./spatialModelPickChecks";
+import { spatialDepth } from "./spatialDepth";
 import { SPATIAL_COMPOSITION_SUITES } from "./spatialCompositionChecks";
 import { STATS_SUITES } from "./statsChecks";
 import { UI_SUITES } from "./uiChecks";
@@ -74,10 +83,17 @@ const ALL_SUITES: Record<string, () => Promise<unknown>> = {
   ...STATS_SUITES,
   ...DEVICE_SUITES,
   ...SPATIAL_SCENE_SUITES,
+  "spatial-aa": spatialAA,
+  "spatial-contact": spatialContact,
+  "spatial-hiz": async () => (await import("./spatialHiz")).spatialHiz(),
+  "spatial-reflections": async () => (await import("./spatialReflections")).spatialReflections(),
   "spatial-lenses": spatialLenses,
+  "spatial-layers": spatialLayers,
+  "spatial-srgba": spatialSrgba,
   "spatial-blends": spatialBlends,
   "spatial-material-error": spatialMaterialError,
   "spatial-particles": spatialParticles,
+  "spatial-depth": spatialDepth,
   "program-materials": programMaterials,
   ...SPATIAL_PICK_SUITES,
   ...SPATIAL_MODEL_PICK_SUITES,

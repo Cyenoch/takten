@@ -5,6 +5,15 @@ import { project3D, view3D } from "@takten/render";
 import { Box3, Matrix4, OrthographicCamera, PerspectiveCamera, Vector3 } from "three";
 import { selectDetail, worldError, type DetailHistory } from "./visibility";
 
+test("error bounds include nonuniform scale and shear along combined axes", () => {
+  const scale = new Matrix4().makeScale(-2, 4, 0.25);
+  expect(worldError(scale, 0.125)).toBe(0.5);
+  const shear = new Matrix4().makeShear(1, 0, 0, 0, 0, 0);
+  const diagonal = new Vector3(1, 1, 0).normalize().applyMatrix4(shear);
+  expect(worldError(shear, 1)).toBeGreaterThanOrEqual(diagonal.length());
+  expect(worldError(shear, 1)).toBeCloseTo(Math.sqrt(3), 12);
+});
+
 test("hard distance and error thresholds override residence while coarsening requires both margins", () => {
   const view = view3D({
     pose: affine3D.identity(),
@@ -53,8 +62,6 @@ test("hard distance and error thresholds override residence while coarsening req
     advance(7, 130),
     advance(7, 120),
   ]).toEqual([false, true, true, true, false, true, true, true, false]);
-  const shear = new Matrix4().makeShear(1, 0, 0, 0, 0, 0);
-  expect(worldError(shear, 1)).toBeGreaterThanOrEqual(Math.sqrt(2));
   const box = new Box3(new Vector3(-1, -1, -12), new Vector3(1, 1, -10));
   const ortho = new OrthographicCamera();
   previous = undefined;

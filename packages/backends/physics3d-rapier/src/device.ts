@@ -108,7 +108,7 @@ export class Device implements Physics3DDevice {
     const max = world.maxEntities;
     this.scratchCapacity = Math.min(scratchCapacity, Math.max(max, 1));
     this.motorsEnabled = app.components.has(CharacterMotor3D.name);
-    this.assembly = new Assembly(world, catalog, this.scratchCapacity);
+    this.assembly = new Assembly(world, catalog, this.scratchCapacity, this.predictions);
     const tables = this.assembly.tables;
     assertBinding();
     const detachRequests = world.prepareRawRestore(requests, (bytes) =>
@@ -130,6 +130,8 @@ export class Device implements Physics3DDevice {
           queries = new Queries(
             saved.native,
             tables.colliders,
+            catalog,
+            tables.heightfields,
             "committed",
             this.queryWork,
             this.scratchCapacity,
@@ -242,6 +244,8 @@ export class Device implements Physics3DDevice {
       this.queries = new Queries(
         native,
         tables.colliders,
+        catalog,
+        tables.heightfields,
         "committed",
         this.queryWork,
         this.scratchCapacity,
@@ -257,16 +261,17 @@ export class Device implements Physics3DDevice {
     this.status = "disposed";
     this.detach();
     this.previewScene?.native.free();
+    this.assembly.tables.heightfields.clear();
     this.clearPredictions();
     this.native.free();
   }
   private clearPredictions() {
     this.assembly.staticControllers.clear();
-    for (const { scene } of this.predictions.values()) scene.native.free();
+    for (const { scene } of this.predictions.values()) scene.dispose();
     this.predictions.clear();
   }
   private invalidate(id: EntityId) {
-    this.predictions.get(id)?.scene.native.free();
+    this.predictions.get(id)?.scene.dispose();
     this.predictions.delete(id);
   }
   private authoredQueries(colliders: Definitions<typeof Collider3D.schema>) {
@@ -286,7 +291,15 @@ export class Device implements Physics3DDevice {
       withBinding(() => {
         for (const row of rows.values()) createCollider(native, row, catalog, "world");
       });
-      queries = new Queries(native, colliders, "preview", this.queryWork, this.scratchCapacity);
+      queries = new Queries(
+        native,
+        colliders,
+        catalog,
+        this.assembly.tables.heightfields,
+        "preview",
+        this.queryWork,
+        this.scratchCapacity,
+      );
     } catch (error) {
       native.free();
       throw error;
@@ -425,6 +438,7 @@ export class Device implements Physics3DDevice {
           capsule,
           profile,
           this.scratchCapacity,
+          this.predictions.values(),
         ),
     );
     const current = () => {

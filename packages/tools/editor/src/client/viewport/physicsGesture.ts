@@ -82,7 +82,8 @@ export function physicsHandle(
     return mode === "scale" && world.has(entity, RigidBody3D) ? null : undefined;
   if (mode !== "scale" && !editShape && world.has(entity, Transform3D)) return;
   const shape = world.get(entity, Collider3D);
-  if (mode === "scale" && ["hull", "trimesh", "heightfield"].includes(shape.shape)) return null;
+  if (mode === "scale" && ["hull", "trimesh", "heightfield", "compound"].includes(shape.shape))
+    return null;
   return {
     def: Collider3D,
     frame: colliderFrame(world, entity),

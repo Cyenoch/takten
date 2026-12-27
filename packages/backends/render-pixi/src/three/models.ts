@@ -7,6 +7,7 @@ import {
   type ModelDescriptor3D,
 } from "@takten/assets";
 import type { App } from "@takten/core";
+import type { GpuBackend } from "@takten/render";
 import { Read, type EntityId, type World } from "@takten/ecs";
 import {
   defaultResidency,
@@ -29,7 +30,7 @@ import {
   type AnimationAction,
 } from "three";
 
-import { Effect, Semaphore } from "effect";
+import { Semaphore } from "effect";
 import {
   ModelBudget,
   loadModel,
@@ -194,7 +195,8 @@ export function registerModels(
   files: ModelFiles,
   app: App,
   policy: ResidencyPolicy = defaultResidency,
-): LoaderBinding<ModelSource> {
+  backend: GpuBackend | "pending" = "webgl2",
+) {
   const simulation = app.components.has(Model3D.name)
     ? checkConsumers(
         app.world,
@@ -215,28 +217,14 @@ export function registerModels(
         )
       : undefined;
   const loads = Semaphore.makeUnsafe(policy.maxLoads);
-  const budget = new ModelBudget(policy);
-  let requests = 0;
+  const budget = new ModelBudget(policy, backend);
   const binding = assets.setLoader("model3d", {
-    load: (path) =>
-      Effect.suspend(() => {
-        if (requests >= policy.maxLoads + policy.maxQueuedGroups)
-          return Effect.fail(
-            new Error(path + ": model queue capacity " + policy.maxQueuedGroups + " exceeded"),
-          );
-        requests++;
-        return loads.withPermit(loadModel(files, path, budget)).pipe(
-          Effect.ensuring(
-            Effect.sync(() => {
-              requests--;
-            }),
-          ),
-        );
-      }),
+    load: (path) => loads.withPermit(loadModel(files, path, budget)),
     unload: release,
     inUse: (source) => source.references > 1,
     byteSize: (source) => source.bytes,
     fileChanged() {},
+    interruptibleReload: true,
     validateReplacement(handle, source, related) {
       if (!related?.clips.size && !related?.machines?.size) {
         simulation?.(handle, source);
@@ -267,7 +255,7 @@ export function registerModels(
     },
   });
   models.set(assets, binding);
-  return binding;
+  return { ...binding, budget };
 }
 
 export function modelDescriptor(assets: AssetsApi, handle: number): ModelDescriptor3D | undefined {
@@ -276,6 +264,7 @@ export function modelDescriptor(assets: AssetsApi, handle: number): ModelDescrip
 
 export interface ModelInstance {
   readonly resources: ModelSource["resources"];
+  readonly geometryBytes: ModelSource["geometryBytes"];
   readonly path: string;
   readonly root: Object3D;
   slot(material: Material): string | undefined;
@@ -384,6 +373,7 @@ export function modelInstance(
     root,
     path,
     resources: source.resources,
+    geometryBytes: source.geometryBytes,
     slot: (material) => source.slots.get(material),
     current: () => binding?.get(handle) === source,
     retain: () => retain(source),

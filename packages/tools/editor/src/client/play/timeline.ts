@@ -447,6 +447,7 @@ export class Timeline {
         this.derivedCheckpoints.record(
           app,
           this.derivedCheckpoints.nowMs() - this.liveStepStartedAt,
+          this.first,
         );
       }
     });
@@ -454,6 +455,9 @@ export class Timeline {
 
   dispose(): void {
     this.releaseReplay();
+    this.derivedCheckpoints.clear();
+    this.original = null;
+    this.liveTail = null;
     this.stopTrackingSteps?.();
     this.stopTrackingSteps = null;
     this.unregisterTracker?.();
@@ -824,19 +828,9 @@ export class Timeline {
     return this.original !== null;
   }
 
-  get canRetainOriginal(): boolean {
-    return (
-      this.inAttempt ||
-      this.app.world.snapshotByteLength + (this.liveTail?.world.byteLength ?? 0) <=
-        this.derivedCheckpoints.maxBytes
-    );
-  }
-
   /** Retain one immutable source, sharing input bytes and copy-on-write sandbox snapshots. */
   beginAttempt(): void {
     if (this.original) return;
-    if (!this.canRetainOriginal)
-      throw new RangeError("[editor] insufficient memory to retain the original recording");
     const cursor = {
       step: this.step,
       world: this.app.world.snapshot(),
@@ -844,9 +838,7 @@ export class Timeline {
     };
     if (!this.replay) this.keepWritesBetweenSteps(cursor.sandbox);
     const checkpoints = this.derivedCheckpoints;
-    this.derivedCheckpoints = checkpoints.fork(
-      cursor.world.byteLength + (this.liveTail?.world.byteLength ?? 0),
-    );
+    this.derivedCheckpoints = checkpoints.fork();
     this.original = {
       inputSpans: this.spans,
       imported: this.imported,
@@ -1334,13 +1326,7 @@ export class Timeline {
 
   /** What was replayed so far does not hold any more. */
   private dropDerived(): void {
-    this.derivedCheckpoints = this.original
-      ? new ReplayCheckpoints({
-          ...this.options.checkpoints,
-          sameBeginning: true,
-          maxBytes: this.derivedCheckpoints.maxBytes,
-        })
-      : this.newCheckpoints();
+    this.derivedCheckpoints = this.newCheckpoints();
     this.liveTail = null;
   }
 

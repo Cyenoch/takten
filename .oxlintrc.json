@@ -531,6 +531,7 @@
         "packages/ecs/bench-compare/**",
         "packages/ecs/effect-check/**",
         "packages/tools/build/src/runtime/start/**",
+        "packages/tools/build/src/bakes.ts",
         "packages/tools/build/src/configureRunner.ts",
         "packages/tools/desktop/src/shell/app.ts",
         "packages/tools/editor/src/client/runtime.ts",

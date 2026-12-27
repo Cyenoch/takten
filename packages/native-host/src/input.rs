@@ -98,7 +98,12 @@ pub fn gamepad_button_to_w3c(button: Button) -> Option<i32> {
 
 #[inline]
 pub fn encode_gamepad_axis(which: i32, axis: Axis, value: i16) -> EncodedEvent {
-    EncodedEvent::new(EV_GAMEPAD_AXIS, which, gamepad_axis_code(axis), value as i32)
+    EncodedEvent::new(
+        EV_GAMEPAD_AXIS,
+        which,
+        gamepad_axis_code(axis),
+        value as i32,
+    )
 }
 
 #[inline]
@@ -183,8 +188,7 @@ impl GamepadTracker {
     }
 }
 
-/// Encodes a single `sdl3::event::Event` into an `EncodedEvent`, updating `quit_requested`,
-/// `resized`, and `gamepads` even if the caller's output buffer is full.
+/// Encodes a single SDL event and tracks window and gamepad lifecycle changes.
 pub fn encode_sdl_event(
     ev: Event,
     window: &Window,
@@ -210,32 +214,40 @@ pub fn encode_sdl_event(
             keymod,
             ..
         } => Some(encode_key_up(sc, keymod.bits() as i32)),
-        Event::MouseMotion { x, y, .. } => Some(EncodedEvent::new(
-            EV_MOUSE_MOTION,
-            scale_x100(x),
-            scale_x100(y),
-            0,
-        )),
+        Event::MouseMotion {
+            x, y, xrel, yrel, ..
+        } => {
+            let relative =
+                unsafe { sdl3::sys::mouse::SDL_GetWindowRelativeMouseMode(window.raw()) };
+            let (dx, dy) = if relative { (xrel, yrel) } else { (x, y) };
+            Some(EncodedEvent::new(
+                EV_MOUSE_MOTION,
+                scale_x100(dx),
+                scale_x100(dy),
+                i32::from(relative),
+            ))
+        }
         Event::MouseButtonDown {
-            mouse_btn, clicks, ..
+            mouse_btn, x, y, ..
         } => Some(EncodedEvent::new(
             EV_MOUSE_BUTTON,
             mouse_button_code(mouse_btn),
-            1,
-            clicks as i32,
+            scale_x100(x),
+            scale_x100(y),
         )),
         Event::MouseButtonUp {
-            mouse_btn, clicks, ..
+            mouse_btn, x, y, ..
         } => Some(EncodedEvent::new(
             EV_MOUSE_BUTTON,
-            mouse_button_code(mouse_btn),
-            0,
-            clicks as i32,
-        )),
-        Event::MouseWheel { x, y, .. } => Some(EncodedEvent::new(
-            EV_MOUSE_WHEEL,
+            -mouse_button_code(mouse_btn),
             scale_x100(x),
             scale_x100(y),
+        )),
+        // SDL wheel steps are positive up. WheelNotches consumes 100 CSS px per step, positive down.
+        Event::MouseWheel { x, y, .. } => Some(EncodedEvent::new(
+            EV_MOUSE_WHEEL,
+            scale_x100(x * 100.0),
+            scale_x100(y * -100.0),
             0,
         )),
         Event::Window { win_event, .. } => match win_event {
@@ -293,8 +305,7 @@ pub fn encode_key_up(scancode: Scancode, mods: i32) -> EncodedEvent {
     EncodedEvent::new(EV_KEY_UP, scancode as i32, 0, mods)
 }
 
-/// Drains all pending SDL events into `out` (4 `i32`s per event) and `text_buf`.
-/// Continues draining even if `out` fills up so quit/resize/gamepad lifecycle state is preserved.
+/// Leave overflow in SDL's queue for the next batch so a burst of motion cannot lose a key release.
 pub fn poll_events(
     event_pump: &mut EventPump,
     window: &Window,
@@ -308,28 +319,35 @@ pub fn poll_events(
     let cap = max_events.min((out.len() / 4) as u32);
     let mut count: u32 = 0;
     let mut text_cursor: usize = 0;
-    while let Some(ev) = event_pump.poll_event() {
-        let mut temp_text_cursor = text_cursor;
+    while count < cap {
+        let Some(ev) = event_pump.poll_event() else {
+            break;
+        };
         if let Some(encoded) = encode_sdl_event(
             ev,
             window,
             gamepads,
             text_buf,
-            &mut temp_text_cursor,
+            &mut text_cursor,
             quit_requested,
             resized,
         ) {
-            if count < cap {
-                text_cursor = temp_text_cursor;
-                encoded.write_into(out, count as usize);
-                count += 1;
-            }
+            encoded.write_into(out, count as usize);
+            count += 1;
         }
     }
     count
 }
 
-pub fn set_text_input(video: &VideoSubsystem, window: &Window, active: bool, x: i32, y: i32, w: i32, h: i32) {
+pub fn set_text_input(
+    video: &VideoSubsystem,
+    window: &Window,
+    active: bool,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
     let text_input = video.text_input();
     if active {
         if w > 0 && h > 0 {

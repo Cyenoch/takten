@@ -49,6 +49,7 @@ export {
 } from "./assets";
 export {
   auditChecks,
+  auditTargets,
   AuditServiceKey,
   auditServicePlugin,
   type AuditCheck,

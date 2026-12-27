@@ -1,6 +1,9 @@
 import { ExternalSource, Texture, type WebGLRenderer as PixiRenderer } from "pixi.js";
 import {
   ClampToEdgeWrapping,
+  LessEqualDepth,
+  RedFormat,
+  UnsignedByteType,
   MirroredRepeatWrapping,
   RepeatWrapping,
   LinearFilter,
@@ -24,9 +27,15 @@ import {
 } from "three";
 import { FullScreenQuad } from "three/addons/postprocessing/Pass.js";
 import { WebGLContextLost, type RendererOptions } from "../device";
-import { gpuCaps } from "../gpuCaps";
+import { gpuCaps, webGLReversedDepth } from "../gpuCaps";
+import { spatialDepthGLSL, spatialDepthTexture } from "./depth";
+import { edgeShadowGL } from "./edgeShadow";
 import { surfaceSettings, type DeviceProgram } from "./programs";
-import { spatialDevice, type SpatialDevice } from "./device";
+import { captureBeforeTransparency, spatialDevice, type SpatialDevice } from "./device";
+import { surfaceGL } from "./visibilityGL";
+import { reflectionsGL } from "./reflectionsGL";
+
+declare const ENGINE_SPATIAL_SSR: boolean | undefined;
 
 function attachment(gl: WebGL2RenderingContext): WebGLTexture {
   const texture: WebGLTexture | null = gl.getFramebufferAttachmentParameter(
@@ -42,18 +51,18 @@ function attachment(gl: WebGL2RenderingContext): WebGLTexture {
   return texture;
 }
 
-export function createModelSampler(
+export function createSpatialSampler(
   gl: { isContextLost(): boolean; createSampler(): WebGLSampler | null },
   storage: WebGLTexture | undefined,
 ) {
   const sampler = storage && gl.createSampler();
   if (storage && sampler) return { storage, sampler };
   if (gl.isContextLost())
-    throw new WebGLContextLost("WebGL2 context lost during model sampler setup");
+    throw new WebGLContextLost("WebGL2 context lost during spatial sampler setup");
   throw new Error(
     storage
-      ? "[render-pixi] cannot create WebGL2 model sampler"
-      : "[render-pixi] missing WebGL2 model texture after upload",
+      ? "[render-pixi] cannot create WebGL2 spatial sampler"
+      : "[render-pixi] missing WebGL2 spatial texture after upload",
   );
 }
 
@@ -107,6 +116,18 @@ export function openSpatialGL(
   const canvas = platform.getCanvas();
   const samplers = new Map<WebGLTexture, { storage: WebGLTexture; sampler: WebGLSampler }>();
   const bound = new Map<number, WebGLSampler>();
+  const parameters: Record<number, number> = {
+    [ClampToEdgeWrapping]: context.CLAMP_TO_EDGE,
+    [RepeatWrapping]: context.REPEAT,
+    [MirroredRepeatWrapping]: context.MIRRORED_REPEAT,
+    [LinearFilter]: context.LINEAR,
+    [NearestFilter]: context.NEAREST,
+    [LinearMipmapLinearFilter]: context.LINEAR_MIPMAP_LINEAR,
+    [LinearMipmapNearestFilter]: context.LINEAR_MIPMAP_NEAREST,
+    [NearestMipmapLinearFilter]: context.NEAREST_MIPMAP_LINEAR,
+    [NearestMipmapNearestFilter]: context.NEAREST_MIPMAP_NEAREST,
+  };
+  let anisotropy: EXT_texture_filter_anisotropic | null;
   let detachSamplers: (() => void) | undefined;
   // Three r188 binds ExternalTexture.sourceTexture through WebGLState. Resolve
   // each binding to its storage and GL sampler before Three caches the handle.
@@ -132,7 +153,14 @@ export function openSpatialGL(
   }
   function open() {
     resetUnpack(context);
-    const renderer = new WebGLRenderer({ canvas, context, antialias, premultipliedAlpha: true });
+    anisotropy = context.getExtension("EXT_texture_filter_anisotropic");
+    const renderer = new WebGLRenderer({
+      canvas,
+      context,
+      antialias,
+      premultipliedAlpha: true,
+      reversedDepthBuffer: webGLReversedDepth(context, antialias),
+    });
     // Three r188 removed PCFSoftShadowMap; PCFShadowMap uses 5-tap Vogel-disk + IGN filtering scaled by shadow.radius.
     renderer.shadowMap.type = PCFShadowMap;
     renderer.debug.onShaderError = (gl, program, vertex, fragment) => {
@@ -167,6 +195,8 @@ export function openSpatialGL(
     filmic: { value: false },
     linearOut: { value: false },
     toneMappingExposure: { value: 1 },
+    tkEdges: { value: null as ThreeTexture | null },
+    tkEdgeDepth: { value: null as ThreeTexture | null },
   };
   const material = new ShaderMaterial({
     uniforms,
@@ -189,8 +219,15 @@ uniform bool dataMap;
 uniform bool associate;
 uniform bool filmic;
 uniform bool linearOut;
+#ifdef TK_EDGE_SHADOW
+${spatialDepthGLSL}
+${edgeShadowGL}
+#endif
 void main() {
   vec4 c = texture2D(source, vUV);
+#ifdef TK_EDGE_SHADOW
+  c.rgb *= tkShadowFactor(vUV);
+#endif
   if (c.a <= 0.0) {
     gl_FragColor = vec4(0.0);
     return;
@@ -210,6 +247,7 @@ void main() {
 }`,
   });
   const quad = new FullScreenQuad(material);
+  let edgeMaterial: ShaderMaterial | undefined;
   const lossListeners = new Set<() => void>();
   // r188's in-place restore leaves old GL disposal listeners on live geometries.
   // Retire that generation before the context becomes usable again.
@@ -237,17 +275,41 @@ void main() {
       return () => lossListeners.delete(release);
     },
     Target: WebGLRenderTarget,
+    createSurface: () => surfaceGL(renderer()),
     createProgram: createSurfaceGL,
     createFilter: () => new PMREMGenerator(renderer()),
-    caps: () => gpuCaps(pixi, platform.name),
+    caps() {
+      const maxTextureArrayLayers = context.getParameter(context.MAX_ARRAY_TEXTURE_LAYERS);
+      if (maxTextureArrayLayers === null && context.isContextLost())
+        throw new WebGLContextLost("WebGL2 context lost while querying texture limits");
+      return {
+        ...gpuCaps(pixi, platform.name, renderer().capabilities.reversedDepthBuffer),
+        limits: {
+          maxTextureDimension2D: renderer().capabilities.maxTextureSize,
+          maxTextureArrayLayers,
+        },
+      };
+    },
     samples: antialias ? 4 : 0,
     beginFrame() {},
     enter() {
-      renderer().resetState();
+      const current = renderer();
+      current.resetState();
+      // r188 resetState turns off clip control and forgets the logical clear value.
+      if (current.capabilities.reversedDepthBuffer) {
+        const { depth } = current.state.buffers;
+        depth.setReversed(true);
+        depth.setClear(1);
+      }
     },
     leave() {
       if (!current) return;
       current.setRenderTarget(null);
+      if (current.capabilities.reversedDepthBuffer) {
+        const { depth } = current.state.buffers;
+        depth.setReversed(false);
+        depth.setFunc(LessEqualDepth);
+      }
       for (const unit of bound.keys()) context.bindSampler(unit, null);
       bound.clear();
       // Pixi's render-target reset assumes that the context already clears to transparent black.
@@ -256,40 +318,86 @@ void main() {
       pixi.resetState();
     },
     bind: (target) => renderer().setRenderTarget(target),
+    ...((typeof ENGINE_SPATIAL_SSR === "undefined" || ENGINE_SPATIAL_SSR) && {
+      createReflections: () => reflectionsGL(renderer()),
+    }),
+    createSnapshot(linear, color, depth, mipmaps) {
+      const { width, height } = linear;
+      // WebGLRenderer r188 requires a color attachment even for depth-only targets.
+      // Keep that attachment R8 and omit it from the blit.
+      const target = new WebGLRenderTarget(width, height, {
+        ...(color ? { type: linear.texture.type } : { type: UnsignedByteType, format: RedFormat }),
+        ...(mipmaps && { minFilter: LinearMipmapLinearFilter }),
+        depthBuffer: depth,
+        depthTexture: depth
+          ? spatialDepthTexture(width, height, renderer().capabilities.reversedDepthBuffer)
+          : null,
+      });
+      const current = renderer();
+      const { state } = current;
+      const gl = context;
+      try {
+        current.setRenderTarget(target);
+        const destination = state.getBoundFramebuffer(gl.DRAW_FRAMEBUFFER);
+        if (!destination) {
+          if (gl.isContextLost())
+            throw new WebGLContextLost("WebGL2 context lost during opaque capture");
+          throw new Error("[render-pixi] missing WebGL2 opaque framebuffer");
+        }
+        // r188 builds empty mips during target setup. Enable them only after
+        // allocation so the first blit below produces the first color pyramid.
+        target.texture.generateMipmaps = mipmaps;
+        const pyramid = mipmaps ? attachment(gl) : undefined;
+        const mask = (color ? gl.COLOR_BUFFER_BIT : 0) | (depth ? gl.DEPTH_BUFFER_BIT : 0);
+        return captureBeforeTransparency(current, linear, target, color, () => {
+          const source = state.getBoundFramebuffer(gl.DRAW_FRAMEBUFFER);
+          const read = state.getBoundFramebuffer(gl.READ_FRAMEBUFFER);
+          state.bindFramebuffer(gl.READ_FRAMEBUFFER, source);
+          state.bindFramebuffer(gl.DRAW_FRAMEBUFFER, destination);
+          try {
+            gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, mask, gl.NEAREST);
+          } finally {
+            state.bindFramebuffer(gl.DRAW_FRAMEBUFFER, source);
+            state.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+          }
+          if (pyramid) {
+            state.bindTexture(gl.TEXTURE_2D, pyramid);
+            gl.generateMipmap(gl.TEXTURE_2D);
+            state.unbindTexture();
+          }
+        });
+      } catch (error) {
+        target.dispose();
+        throw error;
+      }
+    },
     bindSampler(texture, owner) {
       const gl = context;
       const current = renderer();
       const { __webglTexture } = current.properties.get(owner) as {
         __webglTexture?: WebGLTexture;
       };
-      const binding = createModelSampler(gl, __webglTexture);
+      const binding = createSpatialSampler(gl, __webglTexture);
       const { sampler } = binding;
-      const parameters: Record<number, number> = {
-        [ClampToEdgeWrapping]: gl.CLAMP_TO_EDGE,
-        [RepeatWrapping]: gl.REPEAT,
-        [MirroredRepeatWrapping]: gl.MIRRORED_REPEAT,
-        [LinearFilter]: gl.LINEAR,
-        [NearestFilter]: gl.NEAREST,
-        [LinearMipmapLinearFilter]: gl.LINEAR_MIPMAP_LINEAR,
-        [LinearMipmapNearestFilter]: gl.LINEAR_MIPMAP_NEAREST,
-        [NearestMipmapLinearFilter]: gl.NEAREST_MIPMAP_LINEAR,
-        [NearestMipmapNearestFilter]: gl.NEAREST_MIPMAP_NEAREST,
-      };
       gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_S, parameters[texture.wrapS]!);
       gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_T, parameters[texture.wrapT]!);
       gl.samplerParameteri(sampler, gl.TEXTURE_MIN_FILTER, parameters[texture.minFilter]!);
       gl.samplerParameteri(sampler, gl.TEXTURE_MAG_FILTER, parameters[texture.magFilter]!);
+      if (anisotropy && texture.anisotropy > 1)
+        gl.samplerParameterf(sampler, anisotropy.TEXTURE_MAX_ANISOTROPY_EXT, texture.anisotropy);
       detachSamplers ??= installSamplers(current);
       // Only Three's state adapter sees this identity. GL always receives storage.
       texture.sourceTexture = binding;
       samplers.set(binding, binding);
-      return () => {
-        samplers.delete(binding);
-        gl.deleteSampler(sampler);
-        if (!samplers.size) {
-          detachSamplers?.();
-          detachSamplers = undefined;
-        }
+      return {
+        dispose() {
+          samplers.delete(binding);
+          gl.deleteSampler(sampler);
+          if (!samplers.size) {
+            detachSamplers?.();
+            detachSamplers = undefined;
+          }
+        },
       };
     },
     publish({ width, height }) {
@@ -314,13 +422,29 @@ void main() {
       return handle;
     },
     decode(source, role) {
+      quad.material = material;
       uniforms.source.value = source;
       uniforms.decode.value = true;
       uniforms.dataMap.value = role === "data";
       uniforms.associate.value = role === "premultiplied";
       quad.render(renderer());
     },
-    encode(source, options) {
+    encode(source, options, edges) {
+      if (edges && !edgeMaterial) {
+        edgeMaterial = new ShaderMaterial({
+          uniforms,
+          defines: { TK_EDGE_SHADOW: 1 },
+          vertexShader: material.vertexShader,
+          fragmentShader: material.fragmentShader,
+          blending: NoBlending,
+          depthTest: false,
+          depthWrite: false,
+          toneMapped: false,
+        });
+      }
+      uniforms.tkEdges.value = edges?.textures[1] ?? null;
+      uniforms.tkEdgeDepth.value = edges?.depthTexture ?? null;
+      quad.material = edges ? edgeMaterial! : material;
       uniforms.source.value = source;
       uniforms.decode.value = false;
       uniforms.filmic.value = options.filmic;
@@ -333,6 +457,7 @@ void main() {
       canvas.removeEventListener("webglcontextlost", lost);
       canvas.removeEventListener("webglcontextrestored", restored);
       quad.dispose();
+      edgeMaterial?.dispose();
       material.dispose();
       current?.dispose();
       current = undefined;
@@ -364,6 +489,13 @@ export function createSurfaceGL(
     tkMap: { value: null },
     tkInverseProjection: { value: null },
   };
+  if (shader.spatial.detail) uniforms.tkDetail = { value: null };
+  if (shader.spatial.layers) uniforms.tkLayers = { value: null };
+  const horizon = shader.spatial.horizon ? new Vector2() : undefined;
+  if (horizon) uniforms.tkHorizonRange = { value: horizon };
+  const fragment = shader.spatial.depth
+    ? `precision highp float;\n${spatialDepthGLSL}${shader.fragment}`
+    : shader.fragment;
   const names = Object.keys(shader.uniforms);
   for (const name of names) uniforms[name] = { value: null };
   const material =
@@ -401,7 +533,7 @@ void main() {
   gl_Position = projectionMatrix * p;
 }`,
           fragmentShader:
-            shader.fragment +
+            fragment +
             `
 uniform float tkCutoff;
 uniform bool tkOpaque;
@@ -446,6 +578,14 @@ void main() {
       const normal = channels.includes("tangentNormal")
         ? `
         vec3 tkN=normalize(tangentNormal(tkUv));
+        #ifdef USE_TANGENT
+          mat3 tkFrame=mat3(normalize(vTangent),normalize(vBitangent),normal);
+          #ifdef DOUBLE_SIDED
+            tkFrame[0]*=faceDirection;
+            tkFrame[1]*=faceDirection;
+          #endif
+          normal=normalize(tkFrame*tkN);
+        #else
         vec3 tkViewDx=dFdx(tkView),tkViewDy=dFdy(tkView);
         vec2 tkDu=dFdx(tkUv),tkDv=dFdy(tkUv);
         vec3 tkT=cross(tkViewDy,normal)*tkDu.x+cross(normal,tkViewDx)*tkDv.x;
@@ -454,10 +594,12 @@ void main() {
         if(tkLen>1e-12){
           float tkInv=inversesqrt(tkLen);
           normal=normalize(mat3(tkT*tkInv,tkB*tkInv,normal)*tkN);
-        }`
+        }
+        #endif
+        `
         : "";
       stage.fragmentShader =
-        shader.fragment +
+        fragment +
         "\nuniform float tkEmissionScale;\n" +
         stage.fragmentShader
           .replace(
@@ -487,7 +629,8 @@ void main() {
     shader,
     material,
     tint,
-    update(values, map, sampling) {
+    horizon,
+    update(values, map, detail, layers, sampling) {
       uniforms.tkUvTransform!.value.set(
         sampling?.uvScaleX ?? 1,
         sampling?.uvScaleY ?? 1,
@@ -500,6 +643,8 @@ void main() {
       uniforms.tkOpaque!.value = !material.transparent;
       uniforms.uTime!.value = values.time;
       uniforms.tkMap!.value = map;
+      if (uniforms.tkDetail) uniforms.tkDetail.value = detail;
+      if (uniforms.tkLayers) uniforms.tkLayers.value = layers;
       for (const name of names) uniforms[name]!.value = values.uniforms[name];
     },
     bind(camera, width, height, capture) {

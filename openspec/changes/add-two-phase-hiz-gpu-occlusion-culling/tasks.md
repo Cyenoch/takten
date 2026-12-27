@@ -7,5 +7,5 @@
 ## 2. WebGL2 Zero-Stall Conservative Occlusion & Shadow-Caster Culling
 
 - [ ] 2.1 Implement the zero-GC `128x72` coarse software Hi-Z occluder rasterizer for tagged large occluders and terrain tiles on WebGL2 (with camera-cut safety and zero GL stalls).
-- [ ] 2.2 Implement receiver-extruded light-space shadow-caster culling in `packages/backends/render-pixi/src/three/scene.ts` so off-screen casters unable to project onto visible receivers are skipped while overhead/behind-camera casters that do project into the view are preserved.
+- [x] 2.2 Cull shadow casters against the light-space receiver volume in `three/casters.ts` at WebGL2 and WebGPU shadow submission. Verify off-screen casters that project onto visible receivers and rejection of unreachable casters with the shadow pixel checks.
 - [ ] 2.3 Add cross-backend unit and visual parity tests confirming zero false occlusion of partially visible, near-plane, displaced, or skinned meshes; run `bun run check` and `bun run test`.

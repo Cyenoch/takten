@@ -86,12 +86,13 @@ process.on("message",msg=>{
   process.send({...msg,type:"takten:dev-origin-ack"});
 });
 let pending=0;
-const srv=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req){
+const srv=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req,server){
   const path=new URL(req.url).pathname;
+  if(path===wsPrefix+"/invalid/ws"&&server.upgrade(req,{headers:{"Sec-WebSocket-Protocol":"unrequested"}}))return;
   if(path===apiPrefix+"/info")return Response.json({pending,version:VERSION,generation,devPublicOrigin,hasPeerHeader:req.headers.has("x-takten-dev-peer"),hasControllerHeader:req.headers.has("x-takten-room-controller")});
   if(path===apiPrefix+"/slow"||path===wsPrefix+"/slow-handshake/ws"){pending++;return new Promise(()=>{});}
   return new Response(null,{status:404});
-}});
+},websocket:{message(){}}});
 process.send?.({type:"takten:server-ready",url:srv.url.href});
 `;
 }
@@ -341,7 +342,7 @@ ${makeRouteServer({ pidFile }).replace('const VERSION = "v1";', "const VERSION =
       expect(roomDev.generation).toBe(gen1);
       const http = fetch(origin + "/api/slow", { signal: AbortSignal.timeout(10000) });
       const slowUpgradePromise = fetch(
-        `${origin}${ROOM_DEV_ROUTE_BASE}/ws/${encodeURIComponent(gen1)}/B/${crypto.randomUUID()}/rooms/slow-handshake/ws`,
+        `${origin}${ROOM_DEV_ROUTE_BASE}/ws/${encodeURIComponent(gen1)}/1/B/${crypto.randomUUID()}/rooms/slow-handshake/ws`,
         {
           headers: {
             origin,
@@ -399,6 +400,7 @@ ${makeRouteServer({ pidFile }).replace('const VERSION = "v1";', "const VERSION =
             },
             body: JSON.stringify({
               generation: gen1,
+              round: 1,
               peer: "A",
               phase: "playing",
               seat: 0,
@@ -422,6 +424,7 @@ ${makeRouteServer({ pidFile }).replace('const VERSION = "v1";', "const VERSION =
             },
             body: JSON.stringify({
               generation: gen1,
+              round: 1,
               peer: "A",
               phase: "ready",
               seat: 0,
@@ -436,7 +439,7 @@ ${makeRouteServer({ pidFile }).replace('const VERSION = "v1";', "const VERSION =
 
       // Stale WS path rejected with 410 before touching backend.
       const staleWsRes = await fetch(
-        `${origin}${ROOM_DEV_ROUTE_BASE}/ws/${encodeURIComponent(gen1)}/A/${crypto.randomUUID()}/rooms/duel-room-1/ws`,
+        `${origin}${ROOM_DEV_ROUTE_BASE}/ws/${encodeURIComponent(gen1)}/1/A/${crypto.randomUUID()}/rooms/duel-room-1/ws`,
         {
           headers: {
             origin,
@@ -461,6 +464,7 @@ ${makeRouteServer({ pidFile }).replace('const VERSION = "v1";', "const VERSION =
       expect(
         roomDev.reportPeerStatus({
           generation: roomDev.generation,
+          round: roomDev.round,
           peer: "A",
           phase: "playing",
           seat: 0,
@@ -604,6 +608,18 @@ ${makeRouteServer({ pidFile }).replace('const VERSION = "v1";', "const VERSION =
         authorization: "Bearer " + session,
         [ROOM_DEV_CONTROLLER_HEADER]: roomDev.controllerToken,
       };
+      const staleRound = { generation: roomDev.generation, round: roomDev.round + 1, peer: "B" };
+      for (const [path, body] of [
+        ["/reconnect", staleRound],
+        ["/action", { ...staleRound, action: "disconnect" }],
+      ] as const) {
+        const response = await fetch(origin + ROOM_DEV_ROUTE_BASE + path, {
+          method: "POST",
+          headers: controlHeaders,
+          body: JSON.stringify(body),
+        });
+        expect(response.status).toBe(410);
+      }
       const statusRoute = origin + ROOM_DEV_ROUTE_BASE + "/status";
       expect(
         (
@@ -644,6 +660,7 @@ ${makeRouteServer({ pidFile }).replace('const VERSION = "v1";', "const VERSION =
       expect(
         roomDev.reportPeerStatus({
           generation: roomDev.generation,
+          round: roomDev.round,
           peer: "A",
           phase: "playing",
           startMapped: true,
@@ -801,6 +818,44 @@ setInterval(() => {}, 1000);
   });
 });
 
+test("both views survive cancellation before open but an invalid negotiated protocol fails the pair", async () => {
+  const root = await createRoomProject("handshake", { "src/server/main.ts": makeRouteServer() });
+  const handle = await openPairedDev(root);
+  const room = handle.dev.roomDev!;
+  try {
+    await using view = await openWebView({ width: 1100, height: 640 });
+    await view.navigate(handle.dev.url);
+    const canvases = () =>
+      view.evaluate(`Array.from(document.querySelectorAll("iframe"))
+      .filter(frame => frame.contentWindow.engineHot && frame.contentDocument.querySelector("canvas")).length`);
+    await expect.poll(canvases, { timeout: 20000 }).toBe(2);
+    await view.evaluate(`(() => {
+      const win = document.getElementById("frame-A").contentWindow;
+      const room = win.__taktenRoomView;
+      window.connect = name => {
+        const attempt = room.open(location.origin.replace("http:", "ws:") + "/rooms/" + name + "/ws");
+        const socket = new win.WebSocket(attempt.url, "takten.v1");
+        socket.onclose = () => {
+          attempt.event({ type: "close" });
+          if (name === "refused") room.request("cancelled", name, answer => window.cancelled = answer);
+        };
+      };
+      connect("refused");
+    })()`);
+    await expect.poll(() => view.evaluate("window.cancelled"), { timeout: 3000 }).toBe("ready");
+    expect(room.status().peers.A.phase).toBe("authenticated");
+    expect(await canvases()).toBe(2);
+    await view.evaluate('connect("invalid")');
+    await expect.poll(() => room.lifecycle, { timeout: 3000 }).toBe("failed");
+    expect(room.status().peers.A).toMatchObject({
+      phase: "failed",
+      reason: expect.stringContaining("protocol"),
+    });
+  } finally {
+    await handle.close();
+  }
+});
+
 test("the original owner page detaches during a slow replacement and unloads both canvases on scope close", async () => {
   const root = await createRoomProject("room-view", {
     "src/server/main.ts": makeRouteServer(),
@@ -837,6 +892,18 @@ test("the original owner page detaches during a slow replacement and unloads bot
     })()`);
     expect(focus).toEqual(["A", "B"]);
     await expect.poll(() => view.evaluate("window.events"), { timeout: 3000 }).toEqual(["KeyD"]);
+    const lobbyKeys = await view.evaluate(`(() => {
+      const win = document.getElementById("frame-B").contentWindow;
+      const pending = win.__taktenRoomView.open(location.origin.replace("http:", "ws:") + "/rooms/pending/ws");
+      const keys = [];
+      win.addEventListener("keydown", event => keys.push(event.code));
+      pending.event({ type: "open", protocol: "takten.v1" });
+      win.dispatchEvent(new win.KeyboardEvent("keydown", { code: "Escape" }));
+      pending.event({ type: "close" });
+      win.dispatchEvent(new win.KeyboardEvent("keydown", { code: "Enter" }));
+      return keys;
+    })()`);
+    expect(lobbyKeys).toEqual(["Escape", "Enter"]);
     const old = room.generation;
     await Bun.write(
       join(root, "src/server/main.ts"),
@@ -894,6 +961,7 @@ test("the original owner page detaches during a slow replacement and unloads bot
 test("inline game view configuration cannot terminate the script element", () => {
   const head = pairedPeerFrameHead({
     peer: "A",
+    round: 1,
     apiPrefix: "/api",
     rpcPrefix: "/rpc",
     generation: "</script>",

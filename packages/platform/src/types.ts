@@ -473,6 +473,16 @@ export type DeviceTier = "low" | "mid" | "high" | "unknown";
 export interface PlatformApi {
   /** Public loopback listener supplied only by the Web development host. */
   readonly developmentOrigin?: string;
+  /** Available to the two game views in a paired Web playtest. */
+  readonly roomPlaytest?: {
+    /** After the server releases a pending reservation, close its session and await this before requeuing. */
+    cancelled(roomIncarnation: string): Effect.Effect<void, PlatformError>;
+    /** Confirm this player's authoritative result, even if the room socket has already closed. */
+    settled(roomIncarnation: string): void;
+    /** Pass a pool key (1–256 characters). Different keys return mismatch to both views.
+     * Matching keys wait for both old sockets to close. Interrupt to withdraw. */
+    nextRound(pool: string): Effect.Effect<"ready" | "mismatch", PlatformError>;
+  };
   readonly name: string;
   readonly clock: FrameClock;
   readonly input: PlatformInput;

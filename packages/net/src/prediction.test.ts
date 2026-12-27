@@ -48,6 +48,7 @@ import {
   controlBytes,
   readControl,
   readPrefix,
+  readSnapshot,
   commandRecord,
   inputBytes,
   type RoomControl,
@@ -137,15 +138,19 @@ const appFor = (world = profile, scope?: Scope.Scope) =>
 const intent = { axis: 2, pulse: true };
 const empty = { actorId: 0, controlGen: 0, inputSeq: 0 };
 
-function room(extra = 0, world = profile, placed = () => true) {
-  const net = new MemoryNetwork({ lossy: false });
+function room(
+  extra = 0,
+  world = profile,
+  placed = () => true,
+  net = new MemoryNetwork({ lossy: false }),
+) {
   const clock = { now: () => net.now };
   const hostApp = appFor(world);
   const outgoing: Uint8Array[] = [];
   const server = net.host();
   let decline = false;
   const transport: Transport = {
-    lossy: false,
+    lossy: net.lossy,
     onEvent: (fn) => server.onEvent(fn),
     close: (reason) => server.close(reason),
     disconnect: (peer, reason) => server.disconnect(peer, reason),
@@ -179,7 +184,7 @@ function room(extra = 0, world = profile, placed = () => true) {
   const others = Array.from({ length: extra }, () => spawn(1));
   const trace: { seat: number; tick: number; input: SeatInput<Command> }[] = [];
   const invalidated: number[][] = [];
-  let far: EntityId | undefined;
+  const priorities = new Map<EntityId, "urgent" | "far">();
   let hidden: EntityId | undefined;
   let ended = false;
   const unbind = world.bindHost(host, {
@@ -204,8 +209,8 @@ function room(extra = 0, world = profile, placed = () => true) {
       }
     },
     priority(eid, seat) {
-      if (eid === far) return "far";
-      return eid === hidden || (seat === 2 && eid === a.eid) ? "hidden" : "near";
+      if (eid === hidden || (seat === 2 && eid === a.eid)) return "hidden";
+      return priorities.get(eid) ?? "near";
     },
     invalidated(...args) {
       invalidated.push(args);
@@ -216,7 +221,7 @@ function room(extra = 0, world = profile, placed = () => true) {
     const end = net.join();
     const sent: Uint8Array[] = [];
     const transport: Transport = {
-      lossy: false,
+      lossy: net.lossy,
       onEvent: (fn) => end.onEvent(fn),
       close: (r) => end.close(r),
       disconnect: (p, r) => end.disconnect(p, r),
@@ -246,6 +251,16 @@ function room(extra = 0, world = profile, placed = () => true) {
   const load = () => {
     for (let i = 0; i < 20 && !one.view.firstTick; i++) pump();
   };
+  function nextSnapshot(x?: number) {
+    if (x !== undefined) for (const { eid } of others) hostApp.world.setField(eid, Marker, "x", x);
+    for (const client of [one, two]) {
+      client.view.submit(layout.substitute());
+      client.view.submit(layout.substitute());
+    }
+    pump(2);
+  }
+  const positions = ({ app, session }: ReturnType<typeof join>) =>
+    others.map(({ actorId }) => app.world.getField(session.entity(actorId)!, Marker, "x"));
   return {
     net,
     hostApp,
@@ -258,6 +273,8 @@ function room(extra = 0, world = profile, placed = () => true) {
     transport,
     pump,
     load,
+    nextSnapshot,
+    positions,
     spawn,
     a,
     b,
@@ -265,9 +282,7 @@ function room(extra = 0, world = profile, placed = () => true) {
     trace,
     invalidated,
     unbind,
-    distant: (id: EntityId) => {
-      far = id;
-    },
+    priorities,
     hide: (id?: EntityId) => {
       hidden = id;
     },
@@ -665,15 +680,24 @@ test("a declined update stays due, a removal costs five bytes and returning befo
 
 test("a frozen multipart baseline, interleaved event and subsequent delta publish at complete boundaries", () => {
   const r = room(170);
+  const boundaries: number[] = [];
+  const stop = r.one.view.onCheckpoint(() => {
+    expect(r.one.session.entity(2)).toBeDefined();
+    boundaries.push(r.one.events.length);
+  });
   r.pump();
+  expect(boundaries).toEqual([]);
   expect(r.one.session.entity(2)).toBeUndefined();
   expect(r.one.view.state()).toBeUndefined();
   r.hostApp.world.setField(r.b.eid, Marker, "x", 4);
   r.host.send(Change, { amount: 22 }, 1, empty);
   r.pump();
+  expect(boundaries).toEqual([0]);
+  stop();
   expect(r.one.view.sampleRemote(2, 0)?.center.x).toBe(-1.13);
   expect(r.one.events.length).toBe(1);
   r.pump();
+  expect(boundaries).toEqual([0]);
   expect(r.one.view.sampleRemote(2, 0)?.center.x).toBe(4);
   expect(
     r.outgoing
@@ -688,6 +712,64 @@ test("a frozen multipart baseline, interleaved event and subsequent delta publis
   expect(r.one.view.firstTick).toBeUndefined();
   expect(r.one.view.sampleRemote(2, 0)?.center.x).toBe(4);
 });
+
+test("checkpoint subscribers see an actor leave and return within one frame", () => {
+  const r = room();
+  r.load();
+  const visible: [number, boolean][] = [];
+  r.one.view.onCheckpoint((frame) => {
+    expect(r.one.view.checkpoint()).toBe(frame);
+    visible.push([frame.state.private, !!r.one.session.entity(r.b.actorId)]);
+  });
+  for (const player of [r.one, r.two]) {
+    for (let i = 0; i < 4; i++) player.view.submit(layout.substitute());
+    player.app.frame(0);
+  }
+  r.net.advance(0);
+  r.hide(r.b.eid);
+  r.a.state.private = 12;
+  r.hostApp.frame(2 / 60);
+  r.hide();
+  r.a.state.private = 34;
+  r.hostApp.frame(2 / 60);
+  r.net.advance(0);
+  r.one.app.frame(0);
+  expect(visible).toEqual([
+    [12, false],
+    [34, true],
+  ]);
+});
+
+test.each(["close", "resync"])(
+  "a checkpoint listener can %s during baseline installation",
+  (action) => {
+    const r = room();
+    const generations: number[] = [];
+    r.one.view.onCheckpoint((frame) => {
+      if (frame.correction !== "baseline") return;
+      generations.push(frame.controlGen);
+      if (generations.length !== 1) return;
+      if (action === "close") r.one.session.close();
+      else r.one.view.resync(1);
+    });
+    for (let i = 0; i < 8; i++) r.pump();
+    const acknowledged = r.one.sent.flatMap((bytes) => {
+      if (bytes[0] !== 7) return [];
+      const reader = new ByteReader(bytes.subarray(1));
+      readPrefix(reader);
+      const { op, gen } = readControl(reader);
+      return op === "baselineApplied" ? [gen] : [];
+    });
+    expect(acknowledged).toEqual(action === "close" ? [] : [2]);
+    if (action === "close") {
+      expect(generations).toEqual([1]);
+      expect(r.one.view.firstTick).toBeUndefined();
+    } else {
+      expect(generations).toEqual([1, 2]);
+      expect(r.one.view.firstTick).toBeDefined();
+    }
+  },
+);
 
 test("a delayed baseline tail after assembly timeout leaves the previous view until recovery", () => {
   const r = room(170);
@@ -1132,6 +1214,836 @@ test("ordinary snapshots fit the target, prioritize removals and resume deferred
   expect(r.one.view.sampleRemote(102, 8)?.center.x).toBe(2);
 });
 
+test("each recipient rotates continuously moving peers even when one write is declined", () => {
+  // After the 55-byte checkpoint, 36 of 54 changing poses fit. Keep the network clock fixed.
+  const r = room(54);
+  r.load();
+  const send = r.transport.send;
+  let rejected: Uint8Array | undefined;
+  r.transport.send = (peer, bytes, reliable) => {
+    if (peer === 1 && !reliable && !rejected) {
+      rejected = bytes.slice();
+      return "dropped";
+    }
+    return send(peer, bytes, reliable);
+  };
+  const counts = [r.one, r.two].map(() => r.others.map(() => 0));
+  for (let x = 2; x <= 7; x++) {
+    r.nextSnapshot(x);
+    if (x === 2) {
+      expect(r.positions(r.one).every((value) => value === 1)).toBe(true);
+      expect(r.positions(r.two).filter((value) => value === x)).toHaveLength(36);
+      r.pump();
+      expect(r.outgoing.at(-1)).toEqual(rejected);
+    }
+    expect(r.outgoing.at(-1)!.length).toBeLessThanOrEqual(1232);
+    for (const [index, client] of [r.one, r.two].entries()) {
+      const received = r.positions(client);
+      expect(received.filter((value) => value === x)).toHaveLength(36);
+      expect(Math.min(...received)).toBeGreaterThanOrEqual(x - 1);
+      received.forEach((value, actor) => {
+        if (value === x) counts[index]![actor]!++;
+      });
+    }
+  }
+  for (const updates of counts) expect(new Set(updates)).toEqual(new Set([4]));
+});
+
+test("a full-size entry keeps its turn while smaller records fill gaps and visibility changes", () => {
+  const Cargo = defineComponent("Cargo", { revision: u8(), data: fixedArray(u8(), 1955) });
+  const cargo = replicate(Cargo, {
+    fields: [
+      ["revision", u8()],
+      ["data", fixedArray(u8(), 1955)],
+    ],
+  });
+  const r = room(1, definePredictedWorld({ ...options, components: [pose, phase, cargo] }));
+  r.load();
+  const first = r.others[0]!;
+  const large = r.spawn(10);
+  const small = r.spawn(20);
+  const { world } = r.hostApp;
+  world.add(large.eid, Cargo, { revision: 1 });
+  const remote = () => r.one.session.entity(large.actorId);
+  const revision = () => r.one.app.world.getField(remote()!, Cargo, "revision");
+  r.nextSnapshot(2);
+  expect(remote()).toBeUndefined();
+  expect(r.one.session.entity(small.actorId)).toBeDefined();
+  world.setField(large.eid, Cargo, "revision", 2);
+  r.nextSnapshot(3);
+  expect(r.outgoing.at(-1)!.length).toBe(2048);
+  expect(revision()).toBe(2);
+
+  r.priorities.set(first.eid, "urgent");
+  for (let x = 4; x <= 6; x++) {
+    world.setField(large.eid, Cargo, "revision", x);
+    world.setField(small.eid, Marker, "x", x);
+    r.nextSnapshot(x);
+    expect(r.positions(r.one)).toEqual([x]);
+    expect(r.one.app.world.getField(r.one.session.entity(small.actorId)!, Marker, "x")).toBe(x);
+    expect(revision()).toBe(2);
+  }
+  r.nextSnapshot();
+  expect(revision()).toBe(6);
+  r.hide(large.eid);
+  world.setField(large.eid, Cargo, "revision", 7);
+  r.nextSnapshot();
+  expect(remote()).toBeUndefined();
+  r.hide();
+  r.nextSnapshot();
+  expect(r.outgoing.at(-1)!.length).toBe(2048);
+  expect(revision()).toBe(7);
+});
+
+test("far changes rotate in residual capacity and respect each recipient's backpressure", () => {
+  const r = room(53);
+  const far = r.others.slice(0, 51);
+  for (const { eid } of far) r.priorities.set(eid, "far");
+  r.priorities.set(r.others.at(-1)!.eid, "urgent");
+  r.load();
+  let backlog = 4096;
+  r.transport.waitingBytes = (peer) => (peer === 1 ? backlog : 0);
+  const counts = [r.one, r.two].map(() => far.map(() => 0));
+  for (let x = 2; x <= 7; x++) {
+    if (x === 5) backlog = 0;
+    r.nextSnapshot(x);
+    for (const [index, client] of [r.one, r.two].entries()) {
+      const positions = r.positions(client);
+      expect(positions.slice(-2)).toEqual([x, x]);
+      const distant = positions.slice(0, far.length);
+      expect(distant.filter((value) => value === x)).toHaveLength(index === 0 && backlog ? 0 : 34);
+      distant.forEach((value, actor) => {
+        if (value === x) counts[index]![actor]!++;
+      });
+    }
+  }
+  expect(new Set(counts[0])).toEqual(new Set([2]));
+  expect(new Set(counts[1])).toEqual(new Set([4]));
+});
+
+const Flag = defineComponent("Flag", { value: u8() }, { storage: "sparse", capacity: 1 });
+const flag = replicate(Flag, { fields: [["value", u8()]] });
+const flags = definePredictedWorld({ ...options, components: [pose, phase, flag] });
+
+for (const scenario of ["rotation", "gap filling"]) {
+  test("a full sparse store transfers its row during " + scenario, () => {
+    // 36 poses fit the target, leaving 25 bytes for a smaller record.
+    const r = room(38, flags);
+    const world = r.hostApp.world;
+    const rotation = scenario === "rotation";
+    const from = r.others[rotation ? 0 : 36]!;
+    const to = r.others[rotation ? 1 : 37]!;
+    world.add(from.eid, Flag, { value: 1 });
+    r.load();
+    if (rotation) {
+      world.setField(from.eid, Marker, "x", 2);
+      r.nextSnapshot();
+    }
+    world.remove(from.eid, Flag);
+    world.add(to.eid, Flag, { value: 2 });
+    for (const { eid } of r.others) {
+      if (rotation || eid !== to.eid) world.setField(eid, Marker, "x", 3);
+    }
+    // The new holder rotates ahead of the release or fits a gap too small for it.
+    r.nextSnapshot();
+    for (const p of [r.one, r.two]) expect(p.session.status).toBe("playing");
+    world.setField(to.eid, Flag, "value", 3);
+    r.nextSnapshot();
+    for (const p of [r.one, r.two]) {
+      expect(p.session.status).toBe("playing");
+      expect(p.app.world.has(p.session.entity(from.actorId)!, Flag)).toBe(false);
+      expect(p.app.world.getField(p.session.entity(to.actorId)!, Flag, "value")).toBe(3);
+    }
+  });
+}
+
+test("sparse swaps fit atomically or release rows across packets without losing jumps or turns", () => {
+  const Key = defineComponent("Key", { value: u8() }, { storage: "sparse", capacity: 1 });
+  const Cargo = defineComponent("Cargo", { data: fixedArray(u8(), 1320) });
+  const key = replicate(Key, { fields: [["value", u8()]] });
+  const cargo = replicate(Cargo, { fields: [["data", fixedArray(u8(), 1320)]] });
+  const r = room(
+    2,
+    definePredictedWorld({ ...options, components: [pose, phase, flag, key, cargo] }),
+  );
+  const world = r.hostApp.world;
+  const a = r.others[0]!;
+  const b = r.others[1]!;
+  world.add(a.eid, Flag);
+  world.add(b.eid, Key);
+  r.load();
+  world.remove(a.eid, Flag);
+  world.remove(b.eid, Key);
+  world.add(b.eid, Flag);
+  world.add(a.eid, Key);
+  r.nextSnapshot();
+  for (const p of [r.one, r.two]) {
+    expect(p.app.world.has(p.session.entity(a.actorId)!, Key)).toBe(true);
+    expect(p.app.world.has(p.session.entity(b.actorId)!, Flag)).toBe(true);
+  }
+
+  world.remove(a.eid, Key);
+  world.remove(b.eid, Flag);
+  world.add(a.eid, Flag, { value: 7 });
+  world.add(b.eid, Key, { value: 8 });
+  for (const { eid } of r.others) {
+    world.add(eid, Cargo);
+    r.host.jump(eid);
+  }
+  for (let x = 2; x <= 5; x++) {
+    r.nextSnapshot(x);
+    expect(r.outgoing.at(-1)!.length).toBeLessThanOrEqual(2048);
+    for (const p of [r.one, r.two]) expect(p.session.status).toBe("playing");
+  }
+  for (const p of [r.one, r.two]) {
+    expect(p.app.world.getField(p.session.entity(a.actorId)!, Flag, "value")).toBe(7);
+    expect(p.app.world.getField(p.session.entity(b.actorId)!, Key, "value")).toBe(8);
+    for (const { actorId } of r.others) {
+      expect(p.app.world.has(p.session.entity(actorId)!, Cargo)).toBe(true);
+      expect(p.view.sampleRemote(actorId, world.tick)).toMatchObject({ jump: 1, center: { x: 5 } });
+    }
+  }
+});
+
+for (const [count, width] of [
+  [2, 600],
+  [3, 600],
+  [2, 1320],
+] as const) {
+  test(`${count} moving sparse holders rotate ${width}-byte updates`, () => {
+    const tokens = Array.from({ length: count }, (_, i) =>
+      defineComponent("Token" + i, { value: u8() }, { storage: "sparse", capacity: 1 }),
+    );
+    const data = fixedArray(u8(), width);
+    const Cargo = defineComponent("Cargo", { revision: u8(), data });
+    const cargo = replicate(Cargo, {
+      fields: [
+        ["revision", u8()],
+        ["data", data],
+      ],
+    });
+    const components = [
+      pose,
+      phase,
+      cargo,
+      ...tokens.map((t) => replicate(t, { fields: [["value", u8()]] })),
+    ];
+    const r = room(count, definePredictedWorld({ ...options, components }));
+    const world = r.hostApp.world;
+    for (const [i, actor] of r.others.entries()) {
+      world.add(actor.eid, tokens[i]!);
+      world.add(actor.eid, Cargo);
+    }
+    r.load();
+    // Large changes travel alone, with the required release in the preceding packet.
+    const interval = width === 1320 ? 2 : 1;
+    for (let tick = 1; tick <= 12; tick++) {
+      for (const [i, actor] of r.others.entries())
+        world.remove(actor.eid, tokens[(i + tick - 1) % count]!);
+      for (const [i, actor] of r.others.entries()) {
+        world.add(actor.eid, tokens[(i + tick) % count]!, { value: tick });
+        world.setField(actor.eid, Cargo, "revision", tick);
+      }
+      r.decline(tick === 1);
+      r.nextSnapshot(tick + 1);
+      if (tick === 1) {
+        const rejected = r.outgoing.at(-1)!;
+        expect(r.positions(r.one)).toEqual(r.others.map(() => 1));
+        r.decline(false);
+        r.pump();
+        expect(r.outgoing.at(-1)).toEqual(rejected);
+      }
+      const releaseOnly = tick % interval !== 0;
+      const limit = interval === 1 || releaseOnly ? 1232 : 2048;
+      expect(r.outgoing.at(-1)!.length).toBeLessThanOrEqual(limit);
+      for (const p of [r.one, r.two]) {
+        expect(p.session.status).toBe("playing");
+        if (releaseOnly) {
+          expect(r.positions(p)).not.toContain(tick + 1);
+          continue;
+        }
+        const turn = (tick / interval - 1) % count;
+        expect(r.positions(p).indexOf(tick + 1)).toBe(turn);
+        const id = p.session.entity(r.others[turn]!.actorId)!;
+        expect(p.app.world.getField(id, tokens[(turn + tick) % count]!, "value")).toBe(tick);
+        expect(p.app.world.getField(id, Cargo, "revision")).toBe(tick);
+      }
+    }
+  });
+}
+
+test("a large update progresses while two different holders keep swapping its next row", () => {
+  const Key = defineComponent("Key", { n: u8() }, { storage: "sparse", capacity: 1 });
+  const data = fixedArray(u8(), 1320);
+  const Cargo = defineComponent("Cargo", { revision: u8(), data });
+  const components = [
+    pose,
+    phase,
+    flag,
+    replicate(Key, { fields: [["n", u8()]] }),
+    replicate(Cargo, {
+      fields: [
+        ["revision", u8()],
+        ["data", data],
+      ],
+    }),
+  ];
+  const r = room(3, definePredictedWorld({ ...options, components }));
+  const world = r.hostApp.world;
+  const large = r.others[0]!,
+    left = r.others[1]!,
+    right = r.others[2]!;
+  world.add(large.eid, Cargo);
+  world.add(large.eid, Flag);
+  world.add(left.eid, Key);
+  r.load();
+  const counts = r.others.map(() => 0);
+  for (let tick = 1; tick <= 12; tick++) {
+    const odd = tick % 2 === 1;
+    world.remove(odd ? large.eid : right.eid, Flag);
+    world.remove(odd ? left.eid : large.eid, Key);
+    world.add(odd ? right.eid : large.eid, Flag);
+    world.add(odd ? large.eid : left.eid, Key);
+    world.setField(large.eid, Cargo, "revision", tick);
+    r.nextSnapshot(tick + 1);
+    const positions = r.positions(r.one);
+    expect(r.positions(r.two)).toEqual(positions);
+    for (const [i, x] of positions.entries()) if (x === tick + 1) counts[i]!++;
+    if (tick % 6 === 0) {
+      for (const count of counts) expect(count).toBeGreaterThan(0);
+      counts.fill(0);
+    }
+  }
+  for (const p of [r.one, r.two]) expect(p.session.status).toBe("playing");
+});
+
+test("near actors keep their turns when a far holder releases a different row", () => {
+  const Key = defineComponent("Key", { value: u8() }, { storage: "sparse", capacity: 1 });
+  const Tag = defineComponent("Tag", { value: u8() }, { storage: "sparse", capacity: 2 });
+  const data = fixedArray(u8(), 1320);
+  const Cargo = defineComponent("Cargo", { revision: u8(), data });
+  const components = [
+    pose,
+    phase,
+    flag,
+    replicate(Key, { fields: [["value", u8()]] }),
+    replicate(Tag, { fields: [["value", u8()]] }),
+    replicate(Cargo, {
+      fields: [
+        ["revision", u8()],
+        ["data", data],
+      ],
+    }),
+  ];
+  const r = room(3, definePredictedWorld({ ...options, components }));
+  const world = r.hostApp.world;
+  const a = r.others[0]!.eid;
+  const b = r.others[1]!.eid;
+  const far = r.others[2]!.eid;
+  r.priorities.set(far, "far");
+  world.add(a, Cargo);
+  world.add(b, Cargo);
+  world.add(a, Tag);
+  world.add(b, Flag);
+  world.add(far, Tag);
+  world.add(far, Key);
+  r.load();
+  // Only one full near update fits. Both alternate which store they need.
+  for (let tick = 1; tick <= 18; tick++) {
+    const odd = tick % 2 === 1;
+    world.remove(odd ? a : b, Tag);
+    world.remove(odd ? b : far, Flag);
+    world.remove(odd ? far : a, Key);
+    world.add(odd ? b : a, Tag);
+    world.add(odd ? far : b, Flag);
+    world.add(odd ? a : far, Key);
+    for (const id of [a, b]) world.setField(id, Cargo, "revision", tick);
+    r.nextSnapshot(tick + 1);
+    if (tick % 6 === 0) {
+      for (const client of [r.one, r.two]) {
+        expect(client.session.status).toBe("playing");
+        for (const x of r.positions(client).slice(0, 2)) expect(x).toBeGreaterThan(tick - 5);
+      }
+    }
+  }
+});
+
+for (const reduced of [false, true]) {
+  test(`a near actor can use a freed row while another transfer waits on a far holder (reduced: ${reduced})`, () => {
+    const Key = defineComponent("Key", { value: u8() }, { storage: "sparse", capacity: 1 });
+    const data = fixedArray(u8(), 1320);
+    const Cargo = defineComponent("Cargo", { data });
+    const components = [
+      pose,
+      phase,
+      flag,
+      replicate(Key, { fields: [["value", u8()]] }),
+      replicate(Cargo, { fields: [["data", data]] }),
+    ];
+    const r = room(4, definePredictedWorld({ ...options, components }));
+    const world = r.hostApp.world;
+    const waiting = r.others[0]!;
+    const entrant = r.others[1]!;
+    const first = r.others[2]!;
+    const second = r.others[3]!;
+    if (!reduced) r.priorities.set(first.eid, "far");
+    r.priorities.set(second.eid, "far");
+    world.add(first.eid, Flag);
+    world.add(second.eid, Key);
+    r.load();
+    // The large actor needs a packet of its own, so the release goes first.
+    world.remove(first.eid, Flag);
+    world.add(waiting.eid, Cargo);
+    world.add(waiting.eid, Flag);
+    r.nextSnapshot(2);
+    for (const p of [r.one, r.two]) expect(p.app.world.componentCount(Flag)).toBe(0);
+
+    if (reduced) r.transport.waitingBytes = () => 4096;
+    world.remove(waiting.eid, Flag);
+    world.remove(second.eid, Key);
+    world.add(waiting.eid, Key);
+    world.add(entrant.eid, Flag, { value: 9 });
+    r.nextSnapshot(3);
+    for (const p of [r.one, r.two]) {
+      expect(p.session.status).toBe("playing");
+      expect(p.app.world.getField(p.session.entity(entrant.actorId)!, Flag, "value")).toBe(9);
+      expect(p.app.world.has(p.session.entity(second.actorId)!, Key)).toBe(reduced);
+    }
+  });
+}
+
+test("a large entrant makes progress when its requested row rotates through three stores", () => {
+  const data = fixedArray(u8(), 1320);
+  const Cargo = defineComponent("Cargo", { data });
+  const tokens = [
+    Flag,
+    ...["Key", "Tag"].map((name) =>
+      defineComponent(name, { value: u8() }, { storage: "sparse", capacity: 1 }),
+    ),
+  ];
+  const components = [
+    pose,
+    phase,
+    replicate(Cargo, { fields: [["data", data]] }),
+    ...tokens.map((token) => replicate(token, { fields: [["value", u8()]] })),
+  ];
+  const r = room(4, definePredictedWorld({ ...options, components }));
+  const world = r.hostApp.world;
+  const entrant = r.others[0]!;
+  const holders = r.others.slice(1);
+  r.hide(entrant.eid);
+  world.add(entrant.eid, Cargo);
+  for (const [i, holder] of holders.entries()) {
+    r.priorities.set(holder.eid, "far");
+    world.add(holder.eid, tokens[i]!);
+  }
+  r.load();
+  r.hide();
+  for (const [i, token] of tokens.entries()) {
+    world.remove(holders[i]!.eid, token);
+    world.add(entrant.eid, token);
+    r.nextSnapshot(i + 2);
+    world.remove(entrant.eid, token);
+    world.add(holders[i]!.eid, token);
+  }
+  world.remove(holders[0]!.eid, Flag);
+  world.add(entrant.eid, Flag, { value: 9 });
+  r.nextSnapshot(5);
+  for (const client of [r.one, r.two]) {
+    const replica = client.session.entity(entrant.actorId)!;
+    expect(client.app.world.getField(replica, Flag, "value")).toBe(9);
+    expect(client.app.world.has(replica, Cargo)).toBe(true);
+  }
+});
+
+for (const scenario of ["pressure", "crowded", "drop", "mixed-near", "mixed-far"]) {
+  test(`an abandoned sparse row remains available after a ${scenario} transfer`, () => {
+    const Key = defineComponent("Key", { value: u8() }, { storage: "sparse", capacity: 1 });
+    const Tag = defineComponent("Tag", { value: u8() }, { storage: "sparse", capacity: 1 });
+    const data = fixedArray(u8(), 1128);
+    const Cargo = defineComponent("Cargo", { revision: u8(), data });
+    const components = [
+      pose,
+      phase,
+      flag,
+      replicate(Key, { fields: [["value", u8()]] }),
+      replicate(Tag, { fields: [["value", u8()]] }),
+      replicate(Cargo, {
+        fields: [
+          ["revision", u8()],
+          ["data", data],
+        ],
+      }),
+    ];
+    const r = room(7, definePredictedWorld({ ...options, components }));
+    const world = r.hostApp.world;
+    const waiting = r.others[0]!;
+    const first = r.others[1]!;
+    const entrant = r.others[2]!;
+    const big = r.others[3]!;
+    const small = r.others[4]!;
+    const far = r.others[5]!;
+    const last = r.others[6]!;
+    const mixed = scenario.startsWith("mixed");
+    const crowded = scenario === "crowded" || scenario === "drop";
+    r.priorities.set(far.eid, "far");
+    r.priorities.set(last.eid, "far");
+    if (crowded) r.priorities.set(first.eid, "urgent");
+    world.add(mixed ? first.eid : waiting.eid, Flag);
+    if (mixed) world.add(far.eid, Tag);
+    world.add(last.eid, Key);
+    r.load();
+
+    // Only 16 bytes remain after a moving actor with Cargo. Trigger a split
+    // either before the large change can be tried or while it needs a release.
+    world.remove(mixed ? first.eid : waiting.eid, Flag);
+    world.add(waiting.eid, Cargo);
+    if (mixed) {
+      world.remove(far.eid, Tag);
+      world.add(waiting.eid, Flag);
+      world.add(waiting.eid, Tag);
+      world.setField(far.eid, Marker, "x", 2);
+    } else {
+      world.remove(last.eid, Key);
+      world.add(scenario === "drop" ? entrant.eid : waiting.eid, Key);
+      world.setField(last.eid, Marker, "x", 2);
+    }
+    if (crowded) world.add(first.eid, Cargo);
+    if (scenario === "crowded") world.add(entrant.eid, Flag);
+    if (scenario === "pressure") r.transport.waitingBytes = () => 4096;
+    for (const id of [waiting.eid, first.eid]) world.setField(id, Marker, "x", 2);
+    world.setField(entrant.eid, Phase, "flags", 6);
+    r.nextSnapshot();
+    for (const client of [r.one, r.two]) {
+      expect(client.app.world.componentCount(Flag)).toBe(0);
+      expect(client.app.world.componentCount(Tag)).toBe(0);
+      expect(client.app.world.componentCount(Key)).toBe(1);
+    }
+
+    r.transport.waitingBytes = () => 0;
+    if (mixed) {
+      world.remove(waiting.eid, Flag);
+      world.remove(waiting.eid, Tag);
+      world.remove(last.eid, Key);
+      world.add(waiting.eid, Key);
+    }
+    if (scenario === "drop") {
+      world.remove(entrant.eid, Key);
+      world.add(waiting.eid, Key);
+    }
+    const free = scenario === "mixed-far" ? Tag : Flag;
+    if (scenario !== "crowded") world.add(entrant.eid, free);
+    // Keep the far release behind continuous near traffic. Both near records
+    // fit while the old claimant waits for a completely different store.
+    world.add(big.eid, Cargo);
+    for (let tick = 3; tick <= 14; tick++) {
+      for (const id of [entrant.eid, small.eid]) world.setField(id, Phase, "flags", tick);
+      for (const id of [waiting.eid, big.eid, last.eid]) world.setField(id, Marker, "x", tick);
+      for (const id of [waiting.eid, big.eid]) world.setField(id, Cargo, "revision", tick);
+      r.nextSnapshot();
+    }
+    for (const client of [r.one, r.two]) {
+      expect(client.session.status).toBe("playing");
+      const replica = client.session.entity(entrant.actorId)!;
+      expect(client.app.world.has(replica, free)).toBe(true);
+      expect(client.app.world.getField(replica, Phase, "flags")).toBeGreaterThan(10);
+    }
+  });
+}
+
+test("a split transfer leaves a spare row and an independent first appearance eligible", () => {
+  const Key = defineComponent("Key", { n: u8() }, { storage: "sparse", capacity: 2 });
+  const Badge = defineComponent("Badge", { n: u8() }, { storage: "sparse", capacity: 3 });
+  const data = fixedArray(u8(), 1320);
+  const Cargo = defineComponent("Cargo", { revision: u8(), data });
+  const components = [
+    pose,
+    phase,
+    flag,
+    replicate(Key, { fields: [["n", u8()]] }),
+    replicate(Badge, { fields: [["n", u8()]] }),
+    replicate(Cargo, {
+      fields: [
+        ["revision", u8()],
+        ["data", data],
+      ],
+    }),
+  ];
+  const r = room(5, definePredictedWorld({ ...options, components }));
+  const world = r.hostApp.world;
+  const a = r.others[0]!,
+    b = r.others[1]!,
+    old = r.others[2]!,
+    next = r.others[3]!,
+    far = r.others[4]!;
+  for (const actor of [a, b]) {
+    world.add(actor.eid, Cargo);
+    world.add(actor.eid, Badge);
+  }
+  world.add(a.eid, Flag);
+  world.add(b.eid, Key);
+  world.add(old.eid, Key);
+  r.hide(far.eid);
+  r.load();
+  world.remove(old.eid, Key);
+  world.add(next.eid, Key, { n: 7 });
+  world.add(far.eid, Badge, { n: 9 });
+  r.priorities.set(far.eid, "far");
+  r.hide();
+  r.transport.waitingBytes = (peer) => (peer === 1 ? 4096 : 0);
+  for (let tick = 1; tick <= 6; tick++) {
+    const left = tick % 2 ? a : b;
+    const right = tick % 2 ? b : a;
+    world.remove(left.eid, Flag);
+    world.remove(right.eid, Key);
+    world.add(left.eid, Key);
+    world.add(right.eid, Flag);
+    for (const actor of [a, b]) {
+      world.setField(actor.eid, Cargo, "revision", tick);
+      // Changing a value on a row the actor already holds needs no new row.
+      world.setField(actor.eid, Badge, "n", tick);
+    }
+    r.decline(tick === 1);
+    r.nextSnapshot(tick + 1);
+    if (tick === 1) {
+      const refused = r.outgoing.at(-1)!;
+      expect(r.one.app.world.has(r.one.session.entity(old.actorId)!, Key)).toBe(true);
+      expect(r.two.session.entity(far.actorId)).toBeUndefined();
+      r.decline(false);
+      r.pump();
+      expect(r.outgoing.at(-1)).toEqual(refused);
+      r.transport.waitingBytes = () => 0;
+    }
+    for (const p of [r.one, r.two]) {
+      expect(p.session.status).toBe("playing");
+      const newHolder = p.session.entity(next.actorId)!;
+      expect(p.app.world.has(newHolder, Key)).toBe(true);
+      expect(p.app.world.getField(newHolder, Key, "n")).toBe(7);
+      const id = p.session.entity(far.actorId);
+      if (p === r.one && tick < 3) expect(id).toBeUndefined();
+      else {
+        expect(id).toBeDefined();
+        expect(p.app.world.getField(id!, Badge, "n")).toBe(9);
+      }
+    }
+  }
+});
+
+for (const interruption of ["declined", "hidden"]) {
+  test(`a ${interruption} first appearance leaves its previous sparse row available`, () => {
+    const Key = defineComponent("Key", { n: u8() }, { storage: "sparse", capacity: 1 });
+    const data = fixedArray(u8(), 1320);
+    const Cargo = defineComponent("Cargo", { data });
+    const components = [
+      pose,
+      phase,
+      flag,
+      replicate(Key, { fields: [["n", u8()]] }),
+      replicate(Cargo, { fields: [["data", data]] }),
+    ];
+    const r = room(4, definePredictedWorld({ ...options, components }));
+    const world = r.hostApp.world;
+    const entrant = r.others[0]!,
+      first = r.others[1]!,
+      second = r.others[2]!,
+      next = r.others[3]!;
+    world.add(entrant.eid, Cargo);
+    world.add(first.eid, Key);
+    world.add(second.eid, Flag);
+    r.priorities.set(entrant.eid, "urgent");
+    r.hide(entrant.eid);
+    r.load();
+    r.hide();
+    world.remove(first.eid, Key);
+    world.add(entrant.eid, Key);
+    r.decline(interruption === "declined");
+    r.nextSnapshot();
+    expect(r.one.session.entity(entrant.actorId)).toBeUndefined();
+    r.decline(false);
+    if (interruption === "hidden") {
+      r.hide(entrant.eid);
+      r.nextSnapshot();
+      r.hide();
+    }
+    // The entrant now needs only Flag. Key can move in the release packet.
+    world.remove(entrant.eid, Key);
+    world.remove(second.eid, Flag);
+    world.add(entrant.eid, Flag);
+    world.add(next.eid, Key);
+    r.nextSnapshot();
+    for (const p of [r.one, r.two])
+      expect(p.app.world.has(p.session.entity(next.actorId)!, Key)).toBe(true);
+    r.nextSnapshot();
+    for (const p of [r.one, r.two]) {
+      expect(p.session.status).toBe("playing");
+      expect(p.app.world.has(p.session.entity(entrant.actorId)!, Flag)).toBe(true);
+    }
+  });
+}
+
+test("ten remaining bytes release both sparse rows the oldest actor needs", () => {
+  const Key = defineComponent("Key", { n: u8() }, { storage: "sparse", capacity: 2 });
+  const data = fixedArray(u8(), 1133);
+  const Cargo = defineComponent("Cargo", { data });
+  const components = [
+    pose,
+    phase,
+    flag,
+    replicate(Key, { fields: [["n", u8()]] }),
+    replicate(Cargo, { fields: [["data", data]] }),
+  ];
+  const r = room(3, definePredictedWorld({ ...options, components }));
+  const world = r.hostApp.world;
+  const first = r.others[0]!,
+    partial = r.others[1]!,
+    holder = r.others[2]!;
+  world.add(holder.eid, Flag);
+  world.add(holder.eid, Key);
+  world.add(partial.eid, Key);
+  r.load();
+  world.remove(partial.eid, Key);
+  world.remove(holder.eid, Key);
+  world.remove(holder.eid, Flag);
+  world.add(first.eid, Cargo);
+  world.add(first.eid, Flag, { value: 7 });
+  world.add(first.eid, Key, { n: 8 });
+  r.nextSnapshot(2);
+  const bytes = r.outgoing.at(-1)!;
+  expect(bytes.length).toBe(1232);
+  const reader = new ByteReader(bytes.subarray(1));
+  const frame = readSnapshot(reader, readPrefix(reader), self, components, false);
+  expect(frame.records.map(({ id }) => id)).toEqual([first.actorId, holder.actorId]);
+  for (const p of [r.one, r.two]) {
+    expect(r.positions(p)).toEqual([2, 1, 1]);
+    const id = p.session.entity(first.actorId)!;
+    expect(p.app.world.getField(id, Flag, "value")).toBe(7);
+    expect(p.app.world.getField(id, Key, "n")).toBe(8);
+    expect(p.app.world.has(p.session.entity(partial.actorId)!, Key)).toBe(true);
+  }
+  r.nextSnapshot();
+  expect(r.positions(r.one)).toEqual([2, 2, 2]);
+});
+
+test("each recipient reserves sparse rows across priorities, a declined removal and re-entry", () => {
+  const r = room(1, flags);
+  const world = r.hostApp.world;
+  const next = r.others[0]!;
+  world.add(r.b.eid, Flag, { value: 1 });
+  r.load();
+  r.priorities.set(r.b.eid, "far");
+  r.priorities.set(next.eid, "urgent");
+  r.transport.waitingBytes = () => 4096;
+  world.remove(r.b.eid, Flag);
+  world.add(next.eid, Flag, { value: 2 });
+  r.nextSnapshot();
+  const first = r.one.session.entity(next.actorId)!;
+  expect(r.one.session.status).toBe("playing");
+  expect(r.one.app.world.has(first, Flag)).toBe(false);
+  // The second player never received a public copy of their own Flag.
+  expect(r.two.app.world.has(r.two.session.entity(next.actorId)!, Flag)).toBe(true);
+  r.hide(r.b.eid);
+  r.decline(true);
+  r.nextSnapshot();
+  expect(r.one.app.world.has(r.one.session.entity(r.b.actorId)!, Flag)).toBe(true);
+  r.decline(false);
+  // The old holder is visible again while the receiver still defers far changes.
+  r.hide();
+  r.pump();
+  expect(r.one.session.status).toBe("playing");
+  expect(r.one.app.world.has(first, Flag)).toBe(false);
+  r.hide(r.b.eid);
+  world.setField(next.eid, Flag, "value", 3);
+  r.nextSnapshot();
+  expect(r.one.session.entity(r.b.actorId)).toBeUndefined();
+  expect(r.one.app.world.getField(first, Flag, "value")).toBe(3);
+  r.transport.waitingBytes = () => 0;
+  r.hide();
+  world.remove(next.eid, Flag);
+  world.add(r.b.eid, Flag, { value: 4 });
+  r.nextSnapshot();
+  expect(r.one.app.world.getField(r.one.session.entity(r.b.actorId)!, Flag, "value")).toBe(4);
+  expect(r.two.app.world.componentCount(Flag)).toBe(0);
+});
+
+test("a large far update releases a sparse row while near actors keep moving", () => {
+  const Cargo = defineComponent("Cargo", { data: fixedArray(u8(), 1320) });
+  const cargo = replicate(Cargo, { fields: [["data", fixedArray(u8(), 1320)]] });
+  const r = room(3, definePredictedWorld({ ...options, components: [pose, phase, flag, cargo] }));
+  const from = r.others[0]!;
+  const to = r.others[1]!;
+  const world = r.hostApp.world;
+  world.add(from.eid, Flag);
+  r.load();
+  r.priorities.set(from.eid, "far");
+  r.priorities.set(to.eid, "urgent");
+  world.remove(from.eid, Flag);
+  world.add(from.eid, Cargo);
+  world.add(to.eid, Flag, { value: 9 });
+  r.nextSnapshot(2);
+  r.nextSnapshot(3);
+  for (const p of [r.one, r.two]) {
+    expect(p.app.world.has(p.session.entity(from.actorId)!, Flag)).toBe(false);
+    expect(p.app.world.getField(p.session.entity(to.actorId)!, Flag, "value")).toBe(9);
+    expect(p.app.world.has(p.session.entity(from.actorId)!, Cargo)).toBe(false);
+    expect(r.positions(p)[2]).toBe(3);
+  }
+  r.nextSnapshot();
+  for (const p of [r.one, r.two])
+    expect(p.app.world.has(p.session.entity(from.actorId)!, Cargo)).toBe(true);
+});
+
+test("a lost datagram cannot let a sparse addition overtake a release", () => {
+  const r = room(2, flags, undefined, new MemoryNetwork({ lossy: true }));
+  const from = r.others[0]!;
+  const to = r.others[1]!;
+  r.hostApp.world.add(from.eid, Flag);
+  r.load();
+  r.net.conditions = { ...r.net.conditions, loss: 1 };
+  r.hostApp.world.remove(from.eid, Flag);
+  r.nextSnapshot();
+  r.net.conditions = { ...r.net.conditions, loss: 0 };
+  r.hostApp.world.add(to.eid, Flag, { value: 2 });
+  r.nextSnapshot();
+  for (const p of [r.one, r.two]) {
+    expect(p.session.status).toBe("playing");
+    expect(p.app.world.getField(p.session.entity(to.actorId)!, Flag, "value")).toBe(2);
+  }
+});
+
+test("a different sparse capacity fails the predicted handshake", () => {
+  const larger = defineComponent("Flag", { value: u8() }, { storage: "sparse", capacity: 2 });
+  const other = replicate(larger, { fields: [["value", u8()]] });
+  const r = room(0, flags);
+  r.load();
+  const mismatch = r.join(definePredictedWorld({ ...options, components: [pose, phase, other] }));
+  r.net.advance(0);
+  expect(mismatch.session.reason).toContain("version");
+  expect(r.one.session.status).toBe("playing");
+});
+
+test("a frozen baseline retains its sparse holder through a transfer before the tail", () => {
+  const r = room(170, flags);
+  const first = r.others[0]!;
+  const last = r.others.at(-1)!;
+  r.hostApp.world.add(last.eid, Flag, { value: 1 });
+  r.pump();
+  r.hostApp.world.remove(last.eid, Flag);
+  r.hostApp.world.add(first.eid, Flag, { value: 2 });
+  for (const { eid } of r.others) r.hostApp.world.setField(eid, Marker, "x", 2);
+  r.pump();
+  for (const p of [r.one, r.two]) {
+    expect(p.app.world.getField(p.session.entity(last.actorId)!, Flag, "value")).toBe(1);
+  }
+  r.load();
+  for (let x = 2; x <= 7; x++) r.nextSnapshot(x);
+  for (const p of [r.one, r.two]) {
+    expect(p.session.status).toBe("playing");
+    expect(p.app.world.getField(p.session.entity(first.actorId)!, Flag, "value")).toBe(2);
+    expect(p.app.world.has(p.session.entity(last.actorId)!, Flag)).toBe(false);
+    expect(Math.min(...r.positions(p))).toBeGreaterThan(1);
+  }
+});
+
 test("equal input acknowledgment publishes changed private state and late results keep their original action key", () => {
   const r = room();
   r.load();
@@ -1510,6 +2422,49 @@ test("the first eligible fixed sample consumes a previewed tap after two older s
   expect(view.stats().offsetMs).toBeUndefined();
 });
 
+test("prediction overrun discards the whole frame and resumes on the next fixed step", () => {
+  const r = room();
+  r.load();
+  const { app, view } = r.one;
+  const gen = view.checkpoint()!.controlGen;
+  app.registerStepHook("sample", () => {
+    if (view.firstTick !== undefined) view.submit(layout.substitute());
+  });
+  // Keep consuming commands on the host while the client receives no checkpoints.
+  r.decline(true);
+  for (let i = 0; i < 32; i++) {
+    app.frame(app.stepDt);
+    r.two.view.submit(layout.substitute());
+    r.pump(1);
+  }
+  r.decline(false);
+  const before = app.stepIndex;
+  const frame = app.frame(0.084);
+  expect(view.stats().recoveryCause).toBe("overrun");
+  expect(frame.steps).toBe(0);
+  expect(app.stepIndex).toBe(before);
+  expect(app.frame(0).steps).toBe(0);
+  r.load();
+  expect(view.checkpoint()!.controlGen).toBeGreaterThan(gen);
+  expect(view.firstTick).toBeDefined();
+  expect(app.frame(app.stepDt).steps).toBe(1);
+  expect(app.stepIndex).toBe(before + 1);
+});
+
+test("a reset during catch-up retires the rest of the old frame", () => {
+  const r = room();
+  r.load();
+  const { app, view } = r.one;
+  app.registerStepHook("resync", () => {
+    if (app.stepIndex === 0) view.resync(5);
+  });
+  expect(app.frame(4 / 60).steps).toBe(1);
+  expect(app.frame(0).steps).toBe(0);
+  r.load();
+  expect(view.firstTick).toBeDefined();
+  expect(app.frame(app.stepDt).steps).toBe(1);
+});
+
 test("a seek and an unacknowledged 33rd step recover outside the simulation", () => {
   for (const seek of [false, true]) {
     const r = room();
@@ -1582,6 +2537,140 @@ test("two input rates maintain ordered playback across jitter and reliable packe
   }
 });
 
+test("unknown backlog permits a full baseline before the first receipt", () => {
+  const r = room(800);
+  r.transport.waitingBytes = (peer) => (peer === 1 ? undefined : 0);
+  for (let i = 0; i < 12; i++) {
+    r.net.advance(34);
+    r.pump();
+  }
+  expect(r.two.view.firstTick).toBeDefined();
+  expect(r.one.view.firstTick).toBeDefined();
+  expect(r.positions(r.one)).toEqual(Array(800).fill(1));
+  expect(r.one.view.checkpoint()?.controlGen).toBe(1);
+});
+
+function holdNextSnapshot(r: ReturnType<typeof room>) {
+  const { transport } = r;
+  const send = transport.send;
+  let queued = false;
+  transport.isBackpressured = (peer) => peer === 1 && queued;
+  transport.send = (peer, bytes, reliable) => {
+    if (peer === 1 && queued) return "dropped";
+    if (peer === 1 && bytes[0] === 6) queued = true;
+    return send(peer, bytes, reliable);
+  };
+  return () => {
+    expect(queued).toBe(true);
+    queued = false;
+    transport.send = send;
+  };
+}
+
+test("a queued delta drains without a generation change and resumes the latest state", () => {
+  const r = room();
+  r.load();
+  const initial = r.one.view.checkpoint()!;
+  const drain = holdNextSnapshot(r);
+  r.nextSnapshot();
+  r.a.state.private = 77;
+  r.net.advance(34);
+  r.nextSnapshot();
+  expect(r.one.view.checkpoint()?.state.private).toBe(initial.state.private);
+  drain();
+  r.net.advance(16);
+  r.pump();
+  expect(r.one.view.checkpoint()?.controlGen).toBe(initial.controlGen);
+  expect(r.one.view.checkpoint()?.state.private).toBe(77);
+  expect(r.one.view.firstTick).toBeDefined();
+});
+
+test("a queued baseline starts control only after drain", () => {
+  const r = room();
+  const drain = holdNextSnapshot(r);
+  for (let i = 0; i < 6; i++) r.pump();
+  expect(r.one.session.status).toBe("playing");
+  expect(r.one.view.firstTick).toBeUndefined();
+  expect(r.two.view.firstTick).toBeDefined();
+  drain();
+  r.pump();
+  expect(r.one.view.firstTick).toBeDefined();
+  expect(r.one.view.checkpoint()?.controlGen).toBe(1);
+});
+
+test("a resync behind a queued write reaches the client before its replacement baseline", () => {
+  const r = room();
+  r.load();
+  const drain = holdNextSnapshot(r);
+  r.nextSnapshot();
+  r.one.view.resync(8);
+  r.pump();
+  r.a.state.private = 91;
+  drain();
+  r.load();
+  expect(r.one.session.status).toBe("playing");
+  expect(r.one.view.firstTick).toBeDefined();
+  expect(r.one.view.checkpoint()).toMatchObject({ controlGen: 2, state: { private: 91 } });
+});
+
+test("unknown backlog allows the measured round trip for the first input", () => {
+  const r = room(0, profile, () => true, new MemoryNetwork({ lossy: false, latency: 100 }));
+  r.transport.waitingBytes = () => undefined;
+  for (let frame = 0; frame < 180; frame++) {
+    r.net.advance(1000 / 60);
+    r.pump(1);
+    for (const peer of [r.one, r.two]) {
+      if (peer.view.firstTick !== undefined) peer.view.submit(layout.substitute());
+    }
+  }
+  expect(r.one.view.checkpoint()?.controlGen).toBe(1);
+  expect(r.one.view.checkpoint()!.ackInputSeq).toBeGreaterThan(100);
+});
+
+test("unknown backlog distinguishes a quiet player from a missing acknowledgement", () => {
+  const r = room();
+  r.transport.waitingBytes = () => undefined;
+  r.load();
+  const started = r.one.view.firstTick;
+  expect(started).toBeDefined();
+  // One peer stops returning receipts. Neither player has input to send.
+  r.two.end.send = () => "accepted";
+  for (let i = 0; i < 35; i++) {
+    r.net.advance(34);
+    r.pump();
+  }
+  expect(r.one.session.reason).toBeUndefined();
+  expect(r.one.view.firstTick).toBe(started);
+  expect(r.one.view.checkpoint()?.controlGen).toBe(1);
+  expect(r.two.session.reason).toBe("room write stalled");
+});
+
+test("transport receipts cannot replace a missing baseline installation acknowledgement", () => {
+  const r = room();
+  const send = r.one.end.send.bind(r.one.end);
+  r.one.end.send = (peer, bytes, reliable) => {
+    if (bytes[0] === 7) {
+      const reader = new ByteReader(bytes.subarray(1));
+      readPrefix(reader);
+      if (readControl(reader).op === "baselineApplied") return "accepted";
+    }
+    return send(peer, bytes, reliable);
+  };
+  r.load();
+  expect(r.one.view.firstTick).toBeUndefined();
+  expect(r.one.view.checkpoint()).toBeDefined();
+  r.net.advance(999);
+  r.pump();
+  expect(r.one.session.status).toBe("playing");
+  r.net.advance(1);
+  // The client's ordinary ping acknowledges the packet but cannot authorize start.
+  r.one.app.frame(0);
+  r.pump();
+  expect(r.one.session.status).toBe("lost");
+  expect(r.one.session.reason).toBe("baseline acknowledgement timeout");
+  expect(r.two.session.status).toBe("playing");
+});
+
 test("pressure coalesces one seat, prioritizes outcomes, and requires a fresh baseline after drain", () => {
   const r = room();
   r.load();
@@ -1643,7 +2732,7 @@ test("the oldest declined write limits far work after 50 ms and pauses deltas af
   const r = room(1);
   r.load();
   const extra = r.others[0]!;
-  r.distant(extra.eid);
+  r.priorities.set(extra.eid, "far");
   r.hostApp.world.setField(extra.eid, Marker, "x", 12);
   r.decline(true);
   r.pump(2);
@@ -1703,10 +2792,12 @@ test("one-way and two-way ordered stalls block feedback and admit no stale contr
 test("a cut during baseline assembly discards the incomplete generation and all queued outcomes", () => {
   const r = room(170);
   r.load();
+  r.nextSnapshot(2);
   const old = r.one.view.checkpoint();
   r.a.state.private = 56;
   r.one.view.resync(5);
   r.pump();
+  for (const { eid } of r.others) r.hostApp.world.setField(eid, Marker, "x", 3);
   r.host.send(Change, { amount: 17 }, 1, empty);
   r.one.end.close();
   r.pump();
@@ -1717,6 +2808,16 @@ test("a cut during baseline assembly discards the incomplete generation and all 
   r.load();
   expect(r.one.view.checkpoint()?.state.private).toBe(56);
   expect(r.one.events).toHaveLength(0);
+  expect(new Set(r.positions(r.one))).toEqual(new Set([3]));
+  r.nextSnapshot(4);
+  expect(
+    r
+      .positions(r.one)
+      .slice(0, 36)
+      .every((x) => x === 4),
+  ).toBe(true);
+  for (let x = 5; x <= 8; x++) r.nextSnapshot(x);
+  expect(Math.min(...r.positions(r.one))).toBeGreaterThanOrEqual(4);
 });
 
 test("reliable outcome capacity is exact at 16 KiB independent of item count", () => {

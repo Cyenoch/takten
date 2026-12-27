@@ -46,7 +46,7 @@ export function replayWeb(
     });
     const renderer = yield* Effect.tryPromise({
       try: (signal) =>
-        devRenderer(project, assetsService, code.files, code.modules, signal, documents),
+        devRenderer(project, assetsService, code.files, code.modules, { signal, documents }),
       catch: (cause) => cause,
     });
     const hashes = {

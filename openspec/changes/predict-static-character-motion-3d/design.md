@@ -54,6 +54,12 @@ Use `physics3dPlugin` with motors selected and existing backend capability regis
 3. In the provider reuse `planCharacter` and `finishCharacter` logic for the eligible subset. Build an isolated fixed collider index and one resettable scratch capsule from the selected scene. Before each advance restore its transform, preceding support facts and query index from the supplied state. Preserve filter order, self exclusion, skin, step width and height, slope, slide, ground probe, snap and final pose rounding. Refit the scratch pose before the final support check. Disable pushes and event delivery. Neither live structures nor the edit preview serve as mutable scratch.
 4. Reuse temporary storage, release native wrappers on all exits and bound retained storage to the prepared view and character. Invalidate on scene, geometry, character or placement lifetime change, restore and disposal. The full host continues its ordinary integration, image capture and contacts. This path never advances a second game World or restores a full Arena per command.
 
+### Share fixed geometry and reuse exact sweeps
+
+A device may share the immutable fixed collision index for the same interaction groups. Each predictor owns its unindexed capsule and step scratch. Detaching one capsule releases its own handles. The last binding releases the index. A different App, group mask or committed fixed revision has an independent lifetime.
+
+A predicted sweep is transferable once, with the same collider definition, origin, rotation, movement settings, previous support, height, velocities, displacement, jump input and time step. Divergent inputs take the regular solver path. Restore, teleport and a new physical boundary discard candidate sweeps. The authoritative step still applies the move and resolves live contacts, floor support and the saved state.
+
 ### Qualify the public path
 
 Use an independent committed character as the reference. Frostline's initial test uses radius 0.44 m, half-height 0.38 m, skin 0.016 m, snap 0.12 m, gravity −18 m/s² and 60 Hz. Take the values from the authored profile at runtime. Compare 10,000 steps with seeded 1–16 step suffixes, alternating distant origins and reversing at cover. Require matching discrete decisions, no sustained directional drift, p99 position error at most 1 cm and a warmed 12-step cost of p95 ≤1 ms and p99 ≤2 ms on the documented mid-tier target. Record per-host setup, native bytes, peak temporary use, timings and live counts. These are qualification targets.

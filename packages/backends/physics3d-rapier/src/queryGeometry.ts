@@ -1,7 +1,10 @@
-import type { RawShapeCastHit, RawVector } from "@dimforge/rapier3d-deterministic/rapier_wasm3d";
+import type {
+  RawShapeCastHit,
+  RawRayIntersection,
+} from "@dimforge/rapier3d-deterministic/rapier_wasm3d";
 import type { Vec3 } from "@takten/math";
 import type { Native } from "./native";
-import type { QueryWorkCounters } from "./queryScratch";
+import type { QueryScratch, QueryWorkCounters } from "./queryScratch";
 
 const EDGE_NEAR_TIE_EPS = 1e-5;
 const SPHERE_BOUNDARY_EPS = 2e-5;
@@ -295,9 +298,8 @@ export function analyticSphereOverlap(
 }
 
 /**
- * Zero-wrapper sphere-vs-Ball linear sweep (no skin, non-penetrating) for strictly interior hits
- * and strictly separated misses. Defers non-Ball colliders and float32 boundary/tangent/endpoint
- * cases to native coCastShape by returning -2.
+ * Sphere sweep against a committed ball. Zero denotes an initial overlap.
+ * Defer ambiguous starts and tangencies to Rapier with -2.
  */
 export function analyticSphereSweepBall(
   native: Native,
@@ -314,17 +316,21 @@ export function analyticSphereSweepBall(
   outPoint: Vec3,
   outNormal: Vec3,
 ): number {
-  const { colliders, raw } = native;
-  if (colliders.coShapeType(handle) !== raw.RawShapeType.Ball) return -2;
+  const { colliders } = native;
   colliders.coTranslation(handle, buf);
   const cx = buf[0]!;
   const cy = buf[1]!;
   const cz = buf[2]!;
   const cr = colliders.coRadius(handle)!;
-  const sumR = radius + cr;
-  const rx = ox - cx;
-  const ry = oy - cy;
-  const rz = oz - cz;
+  // Rapier receives float32 inputs and forms its relative pose in float32.
+  // Rounding only the final travel can still move a ball one ULP ahead of a capsule.
+  const sumR = Math.fround(Math.fround(radius) + cr);
+  const rx = Math.fround(Math.fround(ox) - cx);
+  const ry = Math.fround(Math.fround(oy) - cy);
+  const rz = Math.fround(Math.fround(oz) - cz);
+  const dx = Math.fround(ux);
+  const dy = Math.fround(uy);
+  const dz = Math.fround(uz);
   const scale = Math.max(
     1,
     Math.abs(ox),
@@ -334,30 +340,36 @@ export function analyticSphereSweepBall(
     Math.abs(cy),
     Math.abs(cz),
     sumR,
-    maxT,
   );
   const eps = SPHERE_BOUNDARY_EPS * scale;
   const bandSq = eps * sumR * 2;
-  const b = rx * ux + ry * uy + rz * uz;
+  // A float32 unit vector can have a squared length other than one. Keep the
+  // quadratic in double precision so distant contacts retain their normals.
+  const a = dx * dx + dy * dy + dz * dz;
+  const b = rx * dx + ry * dy + rz * dz;
   const c = rx * rx + ry * ry + rz * rz - sumR * sumR;
-  if (Math.abs(c) <= bandSq) return -2;
-  const disc = b * b - c;
+  if (c < -bandSq) return 0;
+  if (c <= bandSq) return -2;
+  const disc = b * b - a * c;
   if (disc < -bandSq) return -1;
-  if (disc <= bandSq) return -2;
-  const travel = -b - Math.sqrt(disc);
-  if (travel < -eps || travel > maxT + eps) return -1;
-  if (travel <= eps || travel >= maxT - eps) return -2;
+  if (disc <= bandSq || !Number.isFinite(disc)) return -2;
+  const travel = (-b - Math.sqrt(disc)) / a;
+  if (travel < -eps) return -1;
+  if (travel <= eps) return -2;
+  // Clipping a query at a previous hit must not switch the intersection test.
+  const distance = Math.fround(travel);
+  if (distance > Math.fround(maxT)) return -1;
   const invR = 1 / sumR;
-  const nx = (rx + ux * travel) * invR;
-  const ny = (ry + uy * travel) * invR;
-  const nz = (rz + uz * travel) * invR;
+  const nx = (rx + dx * travel) * invR;
+  const ny = (ry + dy * travel) * invR;
+  const nz = (rz + dz * travel) * invR;
   outNormal.x = nx;
   outNormal.y = ny;
   outNormal.z = nz;
   outPoint.x = cx + nx * cr;
   outPoint.y = cy + ny * cr;
   outPoint.z = cz + nz * cr;
-  return travel;
+  return distance;
 }
 
 /** Extract travel distance and world hit point/normal from a RawShapeCastHit and free it safely. */
@@ -399,32 +411,21 @@ export function readShapeCast(
   return travel;
 }
 
-/** Fallback native ray normal query for non-analytic shapes or near-tied cuboid edges. */
-export function readRayNormal(
-  native: Native,
-  buf: Float32Array,
-  work: QueryWorkCounters,
-  handle: number,
-  start: RawVector,
-  velocity: RawVector,
-  metres: number,
-  out: Vec3,
-): void {
-  const cast = native.colliders.coCastRayAndGetNormal(handle, start, velocity, metres, true);
-  if (!cast) {
-    out.x = 0;
-    out.y = 0;
-    out.z = 0;
-    return;
+/** Write the normal into the query buffer and release the native result. */
+export function readRayHit(
+  { work, buffer }: QueryScratch,
+  cast: RawRayIntersection | undefined,
+  charge = true,
+) {
+  if (!cast) return -1;
+  if (charge) {
+    work.resultWrappers++;
+    work.wasmAllocs++;
+    work.jsAllocs++;
   }
-  work.resultWrappers++;
-  work.wasmAllocs++;
-  work.jsAllocs++;
   try {
-    cast.normal(buf);
-    out.x = buf[0]!;
-    out.y = buf[1]!;
-    out.z = buf[2]!;
+    cast.normal(buffer);
+    return cast.time_of_impact();
   } finally {
     cast.free();
   }

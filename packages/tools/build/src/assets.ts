@@ -8,7 +8,7 @@ import {
   type OpaqueBounds,
   type OpaqueBoundsManifest,
 } from "@takten/atlas/plugin";
-import { validateTextureRegion, type TextureRegion } from "@takten/assets";
+import { materialTextureKind, validateTextureRegion, type TextureRegion } from "@takten/assets";
 import type { SceneData } from "@takten/scene";
 import {
   configFile,
@@ -403,6 +403,8 @@ export function toUrl(path: string): string {
   return path.split("/").map(encodeURIComponent).join("/");
 }
 
+type AssetReadMode = "runtime" | "preview";
+
 export interface AssetsServiceShape {
   /** The converters of several importers for one file type run in the order they were added. */
   readonly importer: (
@@ -443,8 +445,12 @@ export interface AssetsServiceShape {
     project: Project,
     onUnreadable?: (problems: readonly Problem[]) => void,
   ) => Map<string, string[]>;
-  /** One asset as the dev server and `takten run` see it, or undefined if there is none with that path. */
-  readonly read: (project: Project, path: string) => Promise<Blob | undefined>;
+  /** Read a development asset. Image previews need the source PNG of a packed material texture. */
+  readonly read: (
+    project: Project,
+    path: string,
+    mode?: AssetReadMode,
+  ) => Promise<Blob | undefined>;
   /** Freeze a descriptor and all its resources from a single development conversion. */
   readonly readImport: (project: Project, path: string) => Promise<ImportedFile | undefined>;
   /**
@@ -492,7 +498,12 @@ function createAssetsService(): AssetsServiceShape {
     for (const [by, { kind, extensions, convert: runConvert }] of importers.entries()) {
       if (!runConvert || !extensions.includes(extensionOf(file.name))) continue;
       if (voxel && kind !== "model3d") continue;
-      const next = await runConvert({ path: file.name, content: file.content }, context);
+      const next = await runConvert(
+        { path: file.name, content: file.content },
+        kind === "model3d" && context.target === "native"
+          ? { ...context, readModelAnimation: true }
+          : context,
+      );
       if (!next) continue;
       const { name, compressed } = next;
       const siblingBytes =
@@ -614,7 +625,11 @@ function createAssetsService(): AssetsServiceShape {
     );
   };
 
-  const readImport: AssetsServiceShape["readImport"] = async (project, path) => {
+  const readImport = async (
+    project: Project,
+    path: string,
+    mode: AssetReadMode = "runtime",
+  ): Promise<ImportedFile | undefined> => {
     const model = prepared?.assets.get(path);
     if (model) return model.file;
     if (prepared?.frozenExtensions?.has(extensionOf(path))) return undefined;
@@ -644,6 +659,7 @@ function createAssetsService(): AssetsServiceShape {
       return undefined;
     }
     const content = contentOf(path, file);
+    if (mode === "preview" && materialTextureKind(path)) return { name: path, content };
     let motion: MotionDocument | undefined;
     if (!prepared && hasModelTools(project) && /\.(voxel|glb)$/i.test(path)) {
       const files = new Map(scanAssets(project).map(({ path, file }) => [path, file]));
@@ -684,7 +700,7 @@ function createAssetsService(): AssetsServiceShape {
       }
       return { assets: models, animations: linked.animations, frozenExtensions };
     },
-    async read(project, path) {
+    async read(project, path, mode) {
       const source = siblingSource(path);
       if (source) {
         const imported = await readImport(project, source);
@@ -693,7 +709,7 @@ function createAssetsService(): AssetsServiceShape {
           return part && new Blob([new Uint8Array(part.bytes)], { type: Bun.file(path).type });
         }
       }
-      return (await readImport(project, path))?.content;
+      return (await readImport(project, path, mode))?.content;
     },
     async publish(
       project,
@@ -714,7 +730,10 @@ function createAssetsService(): AssetsServiceShape {
     ) {
       signal?.throwIfAborted();
       const compiledPayloads = batchCompiled ?? compiled;
-      const generation = batchCompiled ? models : (models ?? prepared);
+      // A previous preview can omit curves and use a different set of target overrides.
+      const native =
+        target === "native" && graphics3D !== false ? await import("./nativeModel") : undefined;
+      const generation = batchCompiled || native ? models : (models ?? prepared);
       const files: Record<string, string> = {};
       const regions: Record<string, PublishedAssets["regions"][string]> = {};
       const opaqueBoundsEntries: Record<string, OpaqueBounds> = {};
@@ -849,6 +868,11 @@ function createAssetsService(): AssetsServiceShape {
           samplePixels: [...page.frames.values()].reduce((sum, n) => sum + n, 0),
         });
       }
+      if (native) {
+        const primitives = native.nativePrimitives();
+        await write(primitives.name, primitives, { path: primitives.name, subpackage: null });
+      }
+      const nativeExtensions = native && modelExtensions();
       for (const asset of pending) {
         signal?.throwIfAborted();
         const { path, name, content } = asset;
@@ -856,6 +880,7 @@ function createAssetsService(): AssetsServiceShape {
         const context: AssetContext = {
           project,
           target,
+          ...(signal && { signal }),
           ...(motion && { motion }),
           ...(scenes !== undefined && { scenes }),
           ...(i18n !== undefined && { i18n }),
@@ -863,8 +888,22 @@ function createAssetsService(): AssetsServiceShape {
         const converted = generation?.assets.get(name) ?? (await convert(name, content, context));
         const layers = modelUsers?.get(name);
         if (layers) await checkEffectModel(name, converted, layers);
-        const { file, changes: own } = converted;
-        changes.push(...own);
+        changes.push(...converted.changes);
+        const file = converted.file;
+        if (native && nativeExtensions?.has(extensionOf(name))) {
+          const packed = await native.compileNativeModel(project.root, name, file, signal);
+          changes.push({
+            by: "native.model",
+            from: [name],
+            to: packed.name,
+            bytesBefore:
+              file.content.size +
+              (file.siblings ?? []).reduce((n, part) => n + part.bytes.length, 0),
+            bytesAfter: packed.content.size,
+          });
+          await write(path, packed, asset);
+          continue;
+        }
         for (const part of file.siblings ?? []) {
           await write(
             part.path,
@@ -873,6 +912,7 @@ function createAssetsService(): AssetsServiceShape {
           );
         }
         await write(path, file, asset);
+        if (materialTextureKind(path)) compressed.push(path);
         if (!file.compressed) continue;
         // An ending that every host takes on upload.
         const compressedName = `${compressedPath(file.name)}.bin`;

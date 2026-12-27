@@ -17,9 +17,9 @@ Static intent SHALL permit optimization while preserving the same current and in
 - **THEN** the last edit reaches that draw, the previous pose advances even on the first stationary step and the first restored picture shows the exact restored state
 - **AND** 30, 60 and 120 Hz displays agree at corresponding sample times without changing simulation hashes
 
-### Requirement: Compact exact snapshots and bounded history
+### Requirement: Compact exact snapshots and tick-based history
 
-A full snapshot SHALL remain independently restorable. Local history SHALL offer full and shared storage with exact reconstruction of the newest capture at a requested tick. A failed capture SHALL identify required and available bytes and preserve all valid history. The budget SHALL include indices, pooled storage, staged versions and scratch.
+A full snapshot SHALL remain independently restorable. Local history SHALL offer full and shared storage with exact reconstruction of the newest capture at a requested tick. The requested number of captures SHALL determine retention. Storage SHALL grow with the actual images and release abandoned captures. A failed capture SHALL preserve all valid history. Measurements SHALL include indices, staged versions and scratch.
 
 #### Scenario: Replace, wrap and branch
 
@@ -32,10 +32,11 @@ A full snapshot SHALL remain independently restorable. Local history SHALL offer
 - **THEN** later reads still reproduce the exact snapshot and the short copy reports the required size before writing
 - **AND** full storage retains writable slot views, and a missing tick returns absence in both modes
 
-#### Scenario: Run out of staging space
+#### Scenario: Grow across a previous byte ceiling
 
-- **WHEN** a capture needs one byte beyond the configured budget while every slot is occupied
-- **THEN** it fails without dropping the oldest tick, publishing the candidate or changing the previous count, contents or timeline position
+- **WHEN** variable-length images grow while the requested tick window fills and wraps
+- **THEN** each successful capture retains the whole requested window up to the available history, regardless of the aggregate byte count
+- **AND** rewind releases discarded future storage in both modes and clear releases all image storage and scratch
 
 ### Requirement: Account for simulation storage by owner
 

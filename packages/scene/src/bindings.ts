@@ -2,9 +2,21 @@ import { Assets } from "@takten/assets";
 import { type App, type FrameInfo } from "@takten/core";
 import { NULL_ENTITY, Read, type EntityId, type World } from "@takten/ecs";
 import { logger } from "@takten/log";
-import { sampleTransform3D, setPresentationBasis3D, Transform3D } from "@takten/transform";
+import {
+  propagatePresentation3D,
+  sampleTransform3D,
+  setPresentationBasis3D,
+  Transform3D,
+} from "@takten/transform";
 import { prefabSources } from "./dynamic";
-import { Library, hashOf, findCompiledLayout, findSceneData } from "./library";
+import {
+  Library,
+  defineSceneResource,
+  hashOf,
+  findCompiledLayout,
+  findSceneData,
+  type SceneContext,
+} from "./library";
 import {
   entityAssetHandlesOf,
   loadPresentation,
@@ -349,7 +361,7 @@ class DisplaySet {
     this.refreshIncoming(display);
   }
 
-  reconcile({ alpha }: FrameInfo) {
+  reconcile(alpha: number) {
     if (!this.current()) {
       this.clear();
       this.epoch = this.app.timelineEpoch;
@@ -440,7 +452,28 @@ export function createBindings(app: App) {
     set.clear();
     displays.delete(app);
   });
-  return (frame: FrameInfo) => set.reconcile(frame);
+  return (frame: FrameInfo) => set.reconcile(frame.alpha);
+}
+
+const initialPresentation = /* @__PURE__ */ defineSceneResource("scene.initialPresentation", {
+  create: (): Array<() => void> | null => [],
+});
+
+/** Register during scene entry to configure loaded parts once before startup propagates transforms. */
+export function onInitialPresentation(context: SceneContext, setup: () => void) {
+  context.get(initialPresentation)?.push(setup);
+}
+
+/** Publish loaded visuals at the committed pose before the renderer warms its first view. */
+export function prepareScenePresentation(app: App) {
+  if (!app.hasPresentation) return;
+  const set = displays.get(app);
+  set?.reconcile(1);
+  const context = set?.library.active?.context;
+  const callbacks = context?.tryGet(initialPresentation);
+  context?.set(initialPresentation, null);
+  if (callbacks) for (const setup of callbacks) setup();
+  propagatePresentation3D(app.presentation);
 }
 
 export function registerPresentation(

@@ -1,6 +1,7 @@
 import { logLayer } from "@takten/log/effect";
 import { Platform, type PlatformApi } from "@takten/platform";
 import { ReplayError } from "@takten/replay";
+import { readReplaySource } from "@takten/report";
 import type { ComponentRegistry } from "@takten/scene";
 import { Context, Effect, Exit, Layer, Scope } from "effect";
 
@@ -48,7 +49,7 @@ export async function runWebReplay(
     const replay = headlessGame(game, start, hashes, undefined, subpackages, registry);
     const outcome = await Effect.runPromise(
       replay
-        .replay({ bytes, ...(inspection && { inspection }) })
+        .replay({ parsed: readReplaySource(bytes), ...(inspection && { inspection }) })
         .pipe(Scope.provide(scope), Effect.provide(context)),
     );
     await reportResult({ ok: true, ...outcome });

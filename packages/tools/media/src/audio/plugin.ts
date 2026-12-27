@@ -232,7 +232,7 @@ export const sounds: Readonly<Record<string, SoundInfo>> = ${JSON.stringify(info
           "audio",
           {
             extensions: DECODED_TYPES,
-            async convert({ path, content }, { project, target }) {
+            async convert({ path, content }, { project, target, signal: abort }) {
               if (target === "dev" || matchesAny(config.keep, path)) return undefined;
               return about(path, async () => {
                 const bytes = await content.bytes();
@@ -249,8 +249,13 @@ export const sounds: Readonly<Record<string, SoundInfo>> = ${JSON.stringify(info
                   channels: signal.channels.length,
                   quality: isMusic ? targetAudio.quality.music : targetAudio.quality.effects,
                 };
-                const mp3 = await cached(project, "mp3", bytes, options, () =>
-                  toMp3(signal, options.quality),
+                const mp3 = await cached(
+                  project,
+                  "mp3",
+                  bytes,
+                  options,
+                  () => toMp3(signal, options.quality),
+                  abort,
                 );
                 checkLoop(path, await decode("result.mp3", mp3), signal, config);
                 return {

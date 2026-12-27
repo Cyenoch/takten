@@ -211,6 +211,7 @@ export function compileSceneData(
 
 /** Runs in a bundle together with the project's `src/authoring.ts`, so both use one copy of the engine. */
 export async function compileDocuments(
+  bakeRoot: string,
   {
     registry,
     dataKinds = [],
@@ -279,7 +280,7 @@ export async function compileDocuments(
       .sort(([a], [b]) => (a < b ? -1 : 1))
       .map(([path, data]) => [path, JSON.stringify(data)]),
   );
-  const navigation3D = await compileNavigation3D(recipes, fixed);
+  const navigation3D = await compileNavigation3D(bakeRoot, recipes, fixed);
   const catalog = registry.geometry3D;
   return {
     ...sceneData,
@@ -315,11 +316,12 @@ export async function compileDocuments(
   };
 }
 
-async function compileNavigation3D(
+export async function compileNavigation3D(
+  root: string,
   recipes: NonNullable<Authoring["navigation3D"]>,
   fixed: ReadonlyMap<string, readonly FixedOccurrence3D[]>,
 ) {
   if (!recipes.length) return;
-  const { bakeMaps3D } = await import("./navigation3d");
-  return bakeMaps3D(recipes, fixed);
+  const { cachedMaps3D } = await import("./bakes");
+  return cachedMaps3D(root, recipes, fixed);
 }

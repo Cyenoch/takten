@@ -3,6 +3,8 @@
 //! Field drop order in `GpuState` ensures `surface` drops before the owning SDL3 `Window`
 //! in `Host`.
 
+mod spatial;
+
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
@@ -19,8 +21,7 @@ use wgpu::{
     PrimitiveTopology, Queue, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
     RenderPipelineDescriptor, RequestAdapterOptions, Sampler, SamplerBindingType,
     SamplerDescriptor, ShaderModule, ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp,
-    Surface,
-    SurfaceCapabilities, SurfaceConfiguration, SurfaceColorSpace, TexelCopyBufferInfo,
+    Surface, SurfaceCapabilities, SurfaceColorSpace, SurfaceConfiguration, TexelCopyBufferInfo,
     TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor,
     TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureViewDescriptor,
     TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexFormat, VertexState,
@@ -46,6 +47,9 @@ pub const CMD_SET_GLOBALS: u32 = 3;
 pub const CMD_SET_VIEWPORT: u32 = 4;
 pub const CMD_SET_CUSTOM: u32 = 5;
 pub const CMD_SET_RENDER_TARGET: u32 = 6;
+pub const CMD_BEGIN_SPATIAL: u32 = 7;
+pub const CMD_DRAW_SPATIAL: u32 = 8;
+pub const CMD_END_SPATIAL: u32 = 9;
 
 const VERTEX_STRIDE_STD: u64 = 48;
 const VERTEX_STRIDE_UI_SDF: u64 = 120;
@@ -118,6 +122,21 @@ pub enum DrawCmd {
         byte_offset: u32,
         map_tex_id: u32,
     },
+    BeginSpatial {
+        byte_offset: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    },
+    DrawSpatial {
+        mesh: u32,
+        first: u32,
+        count: u32,
+        material_offset: u32,
+        flags: u32,
+    },
+    EndSpatial,
     SetRenderTarget {
         tex_id: u32,
         clear_rgba: u32,
@@ -159,6 +178,21 @@ pub fn decode_cmd(words: [u32; 6]) -> Result<DrawCmd, String> {
             clear_rgba: words[2],
             should_clear: words[3] != 0,
         }),
+        CMD_BEGIN_SPATIAL => Ok(DrawCmd::BeginSpatial {
+            byte_offset: words[1],
+            x: words[2],
+            y: words[3],
+            w: words[4],
+            h: words[5],
+        }),
+        CMD_DRAW_SPATIAL => Ok(DrawCmd::DrawSpatial {
+            mesh: words[1],
+            first: words[2],
+            count: words[3],
+            material_offset: words[4],
+            flags: words[5],
+        }),
+        CMD_END_SPATIAL => Ok(DrawCmd::EndSpatial),
         other => Err(format!("unknown frame command kind: {other}")),
     }
 }
@@ -227,9 +261,9 @@ pub fn validate_draw_bounds(
     let total_indices = idx_len / 4;
     let first = first_index as u64;
     let count = index_count as u64;
-    let end = first
-        .checked_add(count)
-        .ok_or_else(|| format!("draw_indexed index range overflow: {first_index} + {index_count}"))?;
+    let end = first.checked_add(count).ok_or_else(|| {
+        format!("draw_indexed index range overflow: {first_index} + {index_count}")
+    })?;
     if end > total_indices {
         return Err(format!(
             "draw_indexed range {first_index}..{end} exceeds index buffer length ({total_indices} indices)"
@@ -237,7 +271,9 @@ pub fn validate_draw_bounds(
     }
     if is_sdf {
         if vertex_offset < 0 {
-            return Err(format!("SDF draw_indexed has negative byte offset {vertex_offset}"));
+            return Err(format!(
+                "SDF draw_indexed has negative byte offset {vertex_offset}"
+            ));
         }
         let byte_off = vertex_offset as u64;
         if byte_off + VERTEX_STRIDE_UI_SDF > vtx_len {
@@ -262,9 +298,22 @@ pub struct PassSpec {
     pub clear: Option<Color>,
     pub cmd_start: usize,
     pub cmd_end: usize,
+    // Indices of 2D commands that remain active after a nested spatial view.
+    viewport: Option<usize>,
+    scissor: Option<usize>,
 }
 
-/// Partitions a flat command stream into sequential render passes split at `SetRenderTarget`.
+impl PassSpec {
+    fn commands<'a>(&self, cmds: &'a [DrawCmd]) -> impl Iterator<Item = &'a DrawCmd> {
+        self.viewport
+            .into_iter()
+            .chain(self.scissor)
+            .map(|i| &cmds[i])
+            .chain(&cmds[self.cmd_start..self.cmd_end])
+    }
+}
+
+/// Split at target switches and spatial views. Each view owns its depth and restores the 2D target.
 ///
 /// If the stream does not begin with `SetRenderTarget`, an initial pass targeting the main
 /// surface (`0`) cleared with `default_clear` is opened. If no pass in the stream targets
@@ -277,6 +326,8 @@ pub fn plan_render_passes(cmds: &[DrawCmd], default_clear: Color) -> Vec<PassSpe
             clear: Some(default_clear),
             cmd_start: 0,
             cmd_end: 0,
+            viewport: None,
+            scissor: None,
         }];
     }
 
@@ -288,10 +339,36 @@ pub fn plan_render_passes(cmds: &[DrawCmd], default_clear: Color) -> Vec<PassSpe
             clear: Some(default_clear),
             cmd_start: 0,
             cmd_end: 0,
+            viewport: None,
+            scissor: None,
         }),
     };
 
+    let mut viewport = None;
+    let mut scissor = None;
     for (i, cmd) in cmds.iter().enumerate() {
+        if let Some(pass) = &mut current {
+            match cmd {
+                DrawCmd::SetViewport { w, h, .. } if *w > 0 && *h > 0 => viewport = Some(i),
+                DrawCmd::Scissor { .. } => scissor = Some(i),
+                DrawCmd::ClearScissor => scissor = None,
+                DrawCmd::BeginSpatial { .. } if pass.cmd_start < i => {
+                    pass.cmd_end = i;
+                    passes.push(*pass);
+                    pass.cmd_start = i;
+                    pass.clear = None;
+                }
+                DrawCmd::EndSpatial => {
+                    pass.cmd_end = i + 1;
+                    passes.push(*pass);
+                    pass.cmd_start = i + 1;
+                    pass.clear = None;
+                    pass.viewport = viewport;
+                    pass.scissor = scissor;
+                }
+                _ => {}
+            }
+        }
         if let DrawCmd::SetRenderTarget {
             tex_id,
             clear_rgba,
@@ -302,11 +379,15 @@ pub fn plan_render_passes(cmds: &[DrawCmd], default_clear: Color) -> Vec<PassSpe
                 prev.cmd_end = i;
                 passes.push(prev);
             }
+            viewport = None;
+            scissor = None;
             current = Some(PassSpec {
                 target_tex_id: tex_id,
                 clear: should_clear.then(|| color_from_rgba_u32(clear_rgba)),
                 cmd_start: i + 1,
                 cmd_end: cmds.len(),
+                viewport: None,
+                scissor: None,
             });
         }
     }
@@ -322,6 +403,8 @@ pub fn plan_render_passes(cmds: &[DrawCmd], default_clear: Color) -> Vec<PassSpe
             clear: Some(default_clear),
             cmd_start: cmds.len(),
             cmd_end: cmds.len(),
+            viewport: None,
+            scissor: None,
         });
     }
 
@@ -367,6 +450,14 @@ impl HasDisplayHandle for OwnedDisplay {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextureSource {
+    Pixels,
+    Layers,
+    Image { premultiplied: bool },
+    RenderTarget,
+}
+
 struct TextureEntry {
     texture: Texture,
     view: wgpu::TextureView,
@@ -374,7 +465,7 @@ struct TextureEntry {
     width: u32,
     height: u32,
     linear: bool,
-    is_render_target: bool,
+    source: TextureSource,
 }
 
 fn select_present_mode(caps: &SurfaceCapabilities, requested: u32) -> PresentMode {
@@ -394,6 +485,7 @@ struct PipelineEntry {
 
 pub struct GpuState {
     textures: HashMap<u32, TextureEntry>,
+    spatial: Option<spatial::Spatial>,
     pipelines: HashMap<u32, PipelineEntry>,
     linear_sampler: Sampler,
     nearest_sampler: Sampler,
@@ -458,7 +550,12 @@ impl GpuState {
             label: Some("takten_native_device"),
             ..Default::default()
         }))
-        .map_err(|e| format!("failed to request GPU device from adapter '{}': {e}", adapter.get_info().name))?;
+        .map_err(|e| {
+            format!(
+                "failed to request GPU device from adapter '{}': {e}",
+                adapter.get_info().name
+            )
+        })?;
         device.on_uncaptured_error(std::sync::Arc::new(|err| {
             eprintln!("[takten_native] wgpu uncaptured error: {err}");
         }));
@@ -496,7 +593,10 @@ impl GpuState {
         let globals_buf = device.create_buffer(&BufferDescriptor {
             label: Some("takten_globals"),
             size: init_globals_cap,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            usage: BufferUsages::UNIFORM
+                | BufferUsages::STORAGE
+                | BufferUsages::INDEX
+                | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let globals_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -606,6 +706,7 @@ impl GpuState {
 
         let mut state = Self {
             textures: HashMap::new(),
+            spatial: None,
             pipelines: HashMap::new(),
             linear_sampler,
             nearest_sampler,
@@ -633,7 +734,14 @@ impl GpuState {
             queue,
         };
         // Reserved tex_id = 0: 1x1 opaque white for solid shapes, lines, and untextured quads.
-        state.upload_texture(WHITE_TEX_ID, &[255, 255, 255, 255], 1, 1, false)?;
+        state.upload_texture(
+            WHITE_TEX_ID,
+            &[255, 255, 255, 255],
+            Extent3d::default(),
+            false,
+            1,
+            TextureSource::Pixels,
+        )?;
         // Reserved tex_id = 1: 2048x2048 dynamic glyph atlas (premultiplied RGBA8).
         state.init_glyph_atlas()?;
         Ok(state)
@@ -679,7 +787,7 @@ impl GpuState {
                 width: GLYPH_ATLAS_SIZE,
                 height: GLYPH_ATLAS_SIZE,
                 linear: true,
-                is_render_target: false,
+                source: TextureSource::Pixels,
             },
         );
         self.clear_glyph_atlas()
@@ -735,11 +843,17 @@ impl GpuState {
         if required <= self.globals_cap_bytes {
             return;
         }
-        let next = required.next_power_of_two().max(4096);
+        let next = required
+            .next_power_of_two()
+            .max(4096)
+            .min(self.device.limits().max_storage_buffer_binding_size);
         self.globals_buf = self.device.create_buffer(&BufferDescriptor {
             label: Some("takten_globals"),
             size: next,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            usage: BufferUsages::UNIFORM
+                | BufferUsages::STORAGE
+                | BufferUsages::INDEX
+                | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         self.globals_bg = self.device.create_bind_group(&BindGroupDescriptor {
@@ -866,15 +980,51 @@ impl GpuState {
             },
         ];
         let sdf_attrs: [VertexAttribute; 9] = [
-            VertexAttribute { format: VertexFormat::Float32x2, offset: 0, shader_location: 0 },
-            VertexAttribute { format: VertexFormat::Float32x2, offset: 8, shader_location: 1 },
-            VertexAttribute { format: VertexFormat::Float32x2, offset: 16, shader_location: 2 },
-            VertexAttribute { format: VertexFormat::Float32x4, offset: 24, shader_location: 3 },
-            VertexAttribute { format: VertexFormat::Float32x4, offset: 40, shader_location: 4 },
-            VertexAttribute { format: VertexFormat::Float32x4, offset: 56, shader_location: 5 },
-            VertexAttribute { format: VertexFormat::Float32x4, offset: 72, shader_location: 6 },
-            VertexAttribute { format: VertexFormat::Float32x4, offset: 88, shader_location: 7 },
-            VertexAttribute { format: VertexFormat::Float32x4, offset: 104, shader_location: 8 },
+            VertexAttribute {
+                format: VertexFormat::Float32x2,
+                offset: 0,
+                shader_location: 0,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x2,
+                offset: 8,
+                shader_location: 1,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x2,
+                offset: 16,
+                shader_location: 2,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 24,
+                shader_location: 3,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 40,
+                shader_location: 4,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 56,
+                shader_location: 5,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 72,
+                shader_location: 6,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 88,
+                shader_location: 7,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 104,
+                shader_location: 8,
+            },
         ];
         let (stride, attributes): (u64, &[VertexAttribute]) = if is_sdf {
             (VERTEX_STRIDE_UI_SDF, &sdf_attrs)
@@ -1000,18 +1150,51 @@ impl GpuState {
         Ok(())
     }
 
-    pub fn upload_texture(
+    pub(crate) fn upload_texture(
         &mut self,
         tex_id: u32,
         rgba: &[u8],
-        width: u32,
-        height: u32,
+        size: Extent3d,
         linear: bool,
+        mip_levels: u32,
+        source: TextureSource,
     ) -> Result<(), String> {
-        let expected = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|p| p.checked_mul(4))
-            .ok_or_else(|| format!("texture {tex_id} dimensions overflow: {width}x{height}"))?;
+        let Extent3d {
+            width,
+            height,
+            depth_or_array_layers: depth,
+        } = size;
+        let limits = self.device.limits();
+        if width.max(height) > limits.max_texture_dimension_2d
+            || depth > limits.max_texture_array_layers
+        {
+            return Err(format!(
+                "texture {tex_id} exceeds device limits: {width}x{height}x{depth}"
+            ));
+        }
+        let max_mips = size.max_mips(TextureDimension::D2);
+        if mip_levels > max_mips || max_mips == 0 {
+            return Err(format!(
+                "texture {tex_id}: invalid mip count {mip_levels} for {width}x{height}"
+            ));
+        }
+        let generate = mip_levels == 0 && max_mips > 1;
+        let levels = if generate {
+            max_mips
+        } else {
+            mip_levels.max(1)
+        };
+        if generate && self.spatial.is_none() {
+            return Err(format!(
+                "texture {tex_id} requests unprepared mip pipelines"
+            ));
+        }
+        let uploads = (0..mip_levels.max(1)).map(|mip| {
+            let extent = size.mip_level_size(mip, TextureDimension::D2);
+            let len = extent.width as usize * extent.height as usize * depth as usize * 4;
+            (mip, extent, len)
+        });
+        let expected: usize = uploads.clone().map(|(_, _, bytes)| bytes).sum();
         if width == 0 || height == 0 || rgba.len() < expected {
             return Err(format!(
                 "texture {tex_id} invalid upload: {width}x{height}, {} bytes (need {expected})",
@@ -1019,30 +1202,49 @@ impl GpuState {
             ));
         }
 
-        let reuse = self
-            .textures
-            .get(&tex_id)
-            .is_some_and(|e| {
-                !e.is_render_target && e.width == width && e.height == height && e.linear == linear
-            });
+        let reuse = self.textures.get(&tex_id).is_some_and(|e| {
+            e.source == source
+                && e.width == width
+                && e.height == height
+                && e.linear == linear
+                && e.texture.depth_or_array_layers() == depth
+                && e.texture.mip_level_count() == levels
+                && e.texture.usage().contains(TextureUsages::RENDER_ATTACHMENT) == generate
+        });
 
+        if let Some(spatial) = &mut self.spatial
+            && (!reuse || matches!(source, TextureSource::Image { .. }))
+            && self.textures.contains_key(&tex_id)
+        {
+            // A decoded image can have a resident, bottom-up material view.
+            // Even an in-place update replaces the pixels behind that view.
+            spatial.forget_texture(tex_id);
+        }
         if !reuse {
             let texture = self.device.create_texture(&TextureDescriptor {
                 label: Some("takten_tex"),
-                size: Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
+                size,
+                mip_level_count: levels,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
                 format: TextureFormat::Rgba8Unorm,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
+                usage: TextureUsages::TEXTURE_BINDING
+                    | TextureUsages::COPY_DST
+                    | if generate {
+                        TextureUsages::RENDER_ATTACHMENT
+                    } else {
+                        TextureUsages::empty()
+                    },
+                view_formats: &[TextureFormat::Rgba8UnormSrgb],
                 texture_binding_view_dimension: None,
             });
-            let view = texture.create_view(&TextureViewDescriptor::default());
+            let view = texture.create_view(&TextureViewDescriptor {
+                dimension: Some(TextureViewDimension::D2),
+                // A 2D sprite samples the authored page, including atlas borders.
+                mip_level_count: Some(1),
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
             let sampler = if linear {
                 &self.linear_sampler
             } else {
@@ -1071,31 +1273,40 @@ impl GpuState {
                     width,
                     height,
                     linear,
-                    is_render_target: false,
+                    source,
                 },
             );
         }
 
         let entry = self.textures.get(&tex_id).expect("texture entry inserted");
-        self.queue.write_texture(
-            TexelCopyTextureInfo {
-                texture: &entry.texture,
-                mip_level: 0,
-                origin: Origin3d::ZERO,
-                aspect: TextureAspect::All,
-            },
-            &rgba[..expected],
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        let mut offset = 0;
+        for (mip_level, extent, len) in uploads {
+            self.queue.write_texture(
+                TexelCopyTextureInfo {
+                    texture: &entry.texture,
+                    mip_level,
+                    origin: Origin3d::ZERO,
+                    aspect: TextureAspect::All,
+                },
+                &rgba[offset..offset + len],
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(extent.width * 4),
+                    rows_per_image: Some(extent.height),
+                },
+                extent,
+            );
+            offset += len;
+        }
+        if generate {
+            let spatial = self.spatial.as_ref().expect("checked mip pipelines");
+            spatial.generate_mips(
+                &self.device,
+                &self.queue,
+                &entry.texture,
+                source == TextureSource::Layers,
+            );
+        }
         Ok(())
     }
 
@@ -1112,10 +1323,25 @@ impl GpuState {
             .textures
             .get(&tex_id)
             .ok_or_else(|| format!("texture {tex_id} not found for region update"))?;
-        if width == 0 || height == 0 || x + width > entry.width || y + height > entry.height {
+        if width == 0
+            || height == 0
+            || width > entry.width.saturating_sub(x)
+            || height > entry.height.saturating_sub(y)
+        {
             return Err(format!(
                 "region ({x},{y},{width},{height}) out of bounds for texture {tex_id} ({}x{})",
                 entry.width, entry.height
+            ));
+        }
+        if entry.texture.mip_level_count() > 1
+            && (!entry
+                .texture
+                .usage()
+                .contains(TextureUsages::RENDER_ATTACHMENT)
+                || self.spatial.is_none())
+        {
+            return Err(format!(
+                "texture {tex_id} requires a complete mip chain upload"
             ));
         }
         let expected = (width as usize) * (height as usize) * 4;
@@ -1144,6 +1370,19 @@ impl GpuState {
                 depth_or_array_layers: 1,
             },
         );
+        if let Some(spatial) = &mut self.spatial {
+            if entry.texture.mip_level_count() > 1 {
+                spatial.generate_mips(
+                    &self.device,
+                    &self.queue,
+                    &entry.texture,
+                    entry.source == TextureSource::Layers,
+                );
+            }
+            if matches!(entry.source, TextureSource::Image { .. }) {
+                spatial.forget_texture(tex_id);
+            }
+        }
         Ok(())
     }
 
@@ -1156,7 +1395,22 @@ impl GpuState {
         crop: Option<CropRect>,
     ) -> Result<(u32, u32), String> {
         let (rgba, w, h) = decode_image_rgba(bytes, crop, premultiply)?;
-        self.upload_texture(tex_id, &rgba, w, h, linear)?;
+        let size = Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let generate = linear && self.spatial.is_some() && crop.is_none();
+        self.upload_texture(
+            tex_id,
+            &rgba,
+            size,
+            linear,
+            u32::from(!generate),
+            TextureSource::Image {
+                premultiplied: premultiply,
+            },
+        )?;
         Ok((w, h))
     }
 
@@ -1179,10 +1433,9 @@ impl GpuState {
                 "render target {tex_id} dimensions must be > 0 (got {width}x{height})"
             ));
         }
-        let reuse = self
-            .textures
-            .get(&tex_id)
-            .is_some_and(|e| e.is_render_target && e.width == width && e.height == height);
+        let reuse = self.textures.get(&tex_id).is_some_and(|e| {
+            e.source == TextureSource::RenderTarget && e.width == width && e.height == height
+        });
         if reuse {
             return Ok(());
         }
@@ -1226,6 +1479,11 @@ impl GpuState {
             ));
         }
 
+        if let Some(spatial) = &mut self.spatial
+            && self.textures.contains_key(&tex_id)
+        {
+            spatial.forget_texture(tex_id);
+        }
         self.textures.insert(
             tex_id,
             TextureEntry {
@@ -1235,7 +1493,7 @@ impl GpuState {
                 width,
                 height,
                 linear: true,
-                is_render_target: true,
+                source: TextureSource::RenderTarget,
             },
         );
         Ok(())
@@ -1244,6 +1502,9 @@ impl GpuState {
     pub fn destroy_texture(&mut self, tex_id: u32) {
         if tex_id == WHITE_TEX_ID || tex_id == GLYPH_ATLAS_TEX_ID {
             return;
+        }
+        if let Some(spatial) = &mut self.spatial {
+            spatial.forget_texture(tex_id);
         }
         self.textures.remove(&tex_id);
     }
@@ -1265,37 +1526,44 @@ impl GpuState {
         let mut custom_offset: u32 = 0;
         let mut custom_map_tex: u32 = WHITE_TEX_ID;
 
-        let track_skipped_state =
-            |pass_cmds: &[DrawCmd], globals_offset: &mut u32, custom_offset: &mut u32, custom_map_tex: &mut u32| {
-                for cmd in pass_cmds {
-                    match *cmd {
-                        DrawCmd::SetGlobals { byte_offset } => {
-                            if byte_offset as u64 + DEFAULT_GLOBALS_BYTES <= self.globals_cap_bytes
-                                && byte_offset % GLOBALS_ALIGN_BYTES == 0
-                            {
-                                *globals_offset = byte_offset;
-                            }
+        let track_skipped_state = |pass_cmds: &[DrawCmd],
+                                   globals_offset: &mut u32,
+                                   custom_offset: &mut u32,
+                                   custom_map_tex: &mut u32| {
+            for cmd in pass_cmds {
+                match *cmd {
+                    DrawCmd::SetGlobals { byte_offset } => {
+                        if byte_offset as u64 + DEFAULT_GLOBALS_BYTES <= self.globals_cap_bytes
+                            && byte_offset % GLOBALS_ALIGN_BYTES == 0
+                        {
+                            *globals_offset = byte_offset;
                         }
-                        DrawCmd::SetCustom {
-                            byte_offset,
-                            map_tex_id,
-                        } => {
-                            if byte_offset as u64 + CUSTOM_UBO_BYTES <= self.globals_cap_bytes
-                                && byte_offset % GLOBALS_ALIGN_BYTES == 0
-                            {
-                                *custom_offset = byte_offset;
-                            }
-                            *custom_map_tex = map_tex_id;
-                        }
-                        _ => {}
                     }
+                    DrawCmd::SetCustom {
+                        byte_offset,
+                        map_tex_id,
+                    } => {
+                        if byte_offset as u64 + CUSTOM_UBO_BYTES <= self.globals_cap_bytes
+                            && byte_offset % GLOBALS_ALIGN_BYTES == 0
+                        {
+                            *custom_offset = byte_offset;
+                        }
+                        *custom_map_tex = map_tex_id;
+                    }
+                    _ => {}
                 }
-            };
+            }
+        };
 
         for spec in passes {
             let pass_cmds = &cmds[spec.cmd_start..spec.cmd_end];
             if !filter.includes(spec.target_tex_id) {
-                track_skipped_state(pass_cmds, &mut globals_offset, &mut custom_offset, &mut custom_map_tex);
+                track_skipped_state(
+                    pass_cmds,
+                    &mut globals_offset,
+                    &mut custom_offset,
+                    &mut custom_map_tex,
+                );
                 continue;
             }
             let (pass_view, current_target_w, current_target_h) = if spec.target_tex_id == 0 {
@@ -1311,7 +1579,7 @@ impl GpuState {
                 (sv, surface_w, surface_h)
             } else {
                 match self.textures.get(&spec.target_tex_id) {
-                    Some(entry) if entry.is_render_target => {
+                    Some(entry) if entry.source == TextureSource::RenderTarget => {
                         (&entry.view, entry.width, entry.height)
                     }
                     _ => {
@@ -1330,6 +1598,24 @@ impl GpuState {
                 Some(color) => LoadOp::Clear(color),
                 None => LoadOp::Load,
             };
+
+            if matches!(pass_cmds.first(), Some(DrawCmd::BeginSpatial { .. })) {
+                let spatial = self
+                    .spatial
+                    .as_ref()
+                    .ok_or("spatial renderer is not prepared")?;
+                spatial.encode(
+                    encoder,
+                    pass_view,
+                    load,
+                    (current_target_w, current_target_h),
+                    spec.cmd_start,
+                )?;
+                continue;
+            }
+            if pass_cmds.is_empty() && spec.clear.is_none() {
+                continue;
+            }
 
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some(if spec.target_tex_id == 0 {
@@ -1366,9 +1652,14 @@ impl GpuState {
                 pass.set_index_buffer(self.idx_buf.slice(0..idx_len), IndexFormat::Uint32);
             }
 
-            for cmd in pass_cmds {
+            for cmd in spec.commands(cmds) {
                 match *cmd {
                     DrawCmd::SetRenderTarget { .. } => {}
+                    DrawCmd::BeginSpatial { .. }
+                    | DrawCmd::DrawSpatial { .. }
+                    | DrawCmd::EndSpatial => {
+                        return Err("spatial command outside a spatial view".into());
+                    }
                     DrawCmd::ClearScissor => {
                         empty_scissor = false;
                         pass.set_scissor_rect(0, 0, current_target_w, current_target_h);
@@ -1555,27 +1846,41 @@ impl GpuState {
         pixel_w: u32,
         pixel_h: u32,
     ) -> Result<(), String> {
-        let mut cmds = Vec::with_capacity(cmd_count as usize);
-        for i in 0..cmd_count as usize {
-            let base = i * 6;
-            if base + 6 > raw_cmds.len() {
-                return Err(format!("command buffer truncated at cmd {i}"));
-            }
-            let cmd = decode_cmd([
-                raw_cmds[base],
-                raw_cmds[base + 1],
-                raw_cmds[base + 2],
-                raw_cmds[base + 3],
-                raw_cmds[base + 4],
-                raw_cmds[base + 5],
-            ])?;
-            cmds.push(cmd);
+        let words = (cmd_count as usize) * 6;
+        if raw_cmds.len() < words {
+            return Err(format!(
+                "command buffer truncated at cmd {}",
+                raw_cmds.len() / 6
+            ));
         }
-
+        if ubo.len() as u64 > self.device.limits().max_storage_buffer_binding_size {
+            return Err(format!(
+                "frame storage exceeds device limit: {} bytes",
+                ubo.len()
+            ));
+        }
+        // Reuse the replay buffer. Only a successfully submitted frame can be captured.
+        self.has_last_frame = false;
+        self.last_cmds.clear();
+        self.last_cmds.reserve(cmd_count as usize);
+        for &command in raw_cmds[..words].as_chunks::<6>().0 {
+            self.last_cmds.push(decode_cmd(command)?);
+        }
         let error_scope = self.device.push_error_scope(ErrorFilter::Validation);
-
         if !ubo.is_empty() {
             self.ensure_globals_cap(ubo.len() as u64);
+        }
+        if let Some(spatial) = &mut self.spatial {
+            spatial.prepare_frame(
+                &self.device,
+                &self.queue,
+                &self.globals_buf,
+                &self.textures,
+                &self.last_cmds,
+                ubo,
+            )?;
+        }
+        if !ubo.is_empty() {
             self.queue.write_buffer(&self.globals_buf, 0, ubo);
         }
         if !vtx.is_empty() {
@@ -1590,8 +1895,6 @@ impl GpuState {
         self.last_clear = clear;
         self.last_vtx_len = vtx.len() as u64;
         self.last_idx_len = idx.len() as u64;
-        self.last_cmds = cmds;
-        self.has_last_frame = true;
 
         let maybe_frame = match self.acquire_surface_with_retry(pixel_w, pixel_h) {
             Ok(f) => f,
@@ -1633,6 +1936,7 @@ impl GpuState {
                 return Err(format!("frame validation failed: {err}"));
             }
             self.queue.present(frame);
+            self.has_last_frame = true;
             return Ok(());
         }
 
@@ -1670,6 +1974,7 @@ impl GpuState {
         if let Some(err) = pollster::block_on(error_scope.pop()) {
             return Err(format!("offscreen frame validation failed: {err}"));
         }
+        self.has_last_frame = true;
         Ok(())
     }
 
@@ -1784,7 +2089,8 @@ impl GpuState {
             TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb
         );
         for row in 0..h as usize {
-            let src = &mapped[row * padded_bpr as usize..row * padded_bpr as usize + unpadded_bpr as usize];
+            let src = &mapped
+                [row * padded_bpr as usize..row * padded_bpr as usize + unpadded_bpr as usize];
             let dst = &mut out[row * unpadded_bpr as usize..(row + 1) * unpadded_bpr as usize];
             if is_bgra {
                 for px in 0..w as usize {
@@ -1869,7 +2175,10 @@ mod tests {
 
     #[test]
     fn clamps_scissor_and_viewport_to_target_bounds() {
-        assert_eq!(clamp_scissor(10, 20, 500, 500, 400, 300), Some((10, 20, 390, 280)));
+        assert_eq!(
+            clamp_scissor(10, 20, 500, 500, 400, 300),
+            Some((10, 20, 390, 280))
+        );
         assert_eq!(clamp_scissor(400, 0, 10, 10, 400, 300), None);
         assert_eq!(clamp_scissor(0, 0, 0, 10, 400, 300), None);
 
@@ -1910,6 +2219,8 @@ mod tests {
                 clear: Some(default_clear),
                 cmd_start: 0,
                 cmd_end: 0,
+                viewport: None,
+                scissor: None,
             }]
         );
 
@@ -1962,6 +2273,63 @@ mod tests {
     }
 
     #[test]
+    fn spatial_views_preserve_2d_clipping_until_a_target_switch() {
+        let viewport = DrawCmd::SetViewport {
+            x: 4,
+            y: 8,
+            w: 96,
+            h: 32,
+        };
+        let clip = DrawCmd::Scissor {
+            x: 4,
+            y: 8,
+            w: 24,
+            h: 16,
+        };
+        let begin = DrawCmd::BeginSpatial {
+            byte_offset: 256,
+            x: 8,
+            y: 8,
+            w: 16,
+            h: 16,
+        };
+        let hud = DrawCmd::DrawIndexed {
+            shader_id: 1,
+            tex_id: 0,
+            first_index: 0,
+            index_count: 6,
+            vertex_offset: 0,
+        };
+        let cmds = [
+            viewport,
+            clip,
+            begin,
+            DrawCmd::EndSpatial,
+            begin,
+            DrawCmd::EndSpatial,
+            hud,
+            DrawCmd::ClearScissor,
+            begin,
+            DrawCmd::EndSpatial,
+            hud,
+            DrawCmd::SetRenderTarget {
+                tex_id: 5,
+                clear_rgba: 0,
+                should_clear: true,
+            },
+            hud,
+        ];
+        let passes = plan_render_passes(&cmds, Color::BLACK);
+        let hud_commands = |pass: &PassSpec| pass.commands(&cmds).copied().collect::<Vec<_>>();
+        assert_eq!(
+            hud_commands(&passes[3]),
+            [viewport, clip, hud, DrawCmd::ClearScissor]
+        );
+        assert_eq!(hud_commands(&passes[5]), [viewport, hud]);
+        assert_eq!(hud_commands(&passes[6]), [hud]);
+    }
+
+    #[test]
     fn pass_filter_separates_offscreen_and_surface_passes() {
         assert!(PassFilter::All.includes(0));
         assert!(PassFilter::All.includes(12));
@@ -1981,8 +2349,15 @@ mod tests {
         assert!(validate_draw_bounds(0, 6, 0, true, VERTEX_STRIDE_UI_SDF, 6 * 4).is_ok());
         assert!(validate_draw_bounds(0, 6, -4, true, VERTEX_STRIDE_UI_SDF * 2, 6 * 4).is_err());
         assert!(
-            validate_draw_bounds(0, 6, VERTEX_STRIDE_UI_SDF as i32, true, VERTEX_STRIDE_UI_SDF, 6 * 4)
-                .is_err()
+            validate_draw_bounds(
+                0,
+                6,
+                VERTEX_STRIDE_UI_SDF as i32,
+                true,
+                VERTEX_STRIDE_UI_SDF,
+                6 * 4
+            )
+            .is_err()
         );
     }
 

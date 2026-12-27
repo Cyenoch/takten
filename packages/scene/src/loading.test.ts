@@ -252,6 +252,10 @@ test("entering a scene again loads what was freed, also what code spawns there",
 
 test("a switch without a file that steps read throws and leaves the old scene whole", async () => {
   const { app, world, ask } = await start();
+  const assets = app.get(Assets);
+  const map = assets.declare("map", "mine.map");
+  expect(missingInSteps(app, MINE).map((asset) => asset.path)).toEqual(["mine.map"]);
+  expect(assets.status(map).state).toBe("released");
   const entities = world.aliveCount;
   ask(2);
   app.step();
@@ -260,6 +264,7 @@ test("a switch without a file that steps read throws and leaves the old scene wh
   );
   expect(currentScene(world).file).toBe(HALL);
   expect(world.aliveCount).toBe(entities);
+  expect(assets.status(map).state).toBe("released");
 
   const prepared = await start();
   await runTest(prepareScene(prepared.app, MINE));

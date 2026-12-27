@@ -14,8 +14,10 @@ import {
 } from "@takten/tools-host";
 import { Result } from "effect";
 
+import { rotationQuery, TOUCH_ONLY } from "./bundle";
 import type { StartConfig } from "./runtime/start/start";
 import { TAKTEN_FAVICON_DATA_URI } from "./runtime/start/taktenBrand";
+import type { ViewportRequirements } from "./runtime/start/webViewport";
 import { resolveBuildSibling } from "./sibling";
 
 const RUNTIME = join(import.meta.dir, "runtime/start");
@@ -327,10 +329,28 @@ const config = ${JSON.stringify(startConfig(project, target))};`;
  * The script in the page itself, which runs before that of the game has arrived. With `dev`, a page that the tools play
  * in has no start screen: they get its errors, and their pictures show the game.
  */
-export const webStart = (project: Project, dev = false): string => `
-${opening(project, "web", "webScreen.ts", "web.ts")}
-${dev ? `if (!new URLSearchParams(location.search).has("play")) ` : ""}open(startScreen, config);
+export function webStart(project: Project, dev = false): string {
+  const screen = opening(project, "web", "webScreen.ts", "web.ts");
+  const play = `new URLSearchParams(location.search).has("play")`;
+  const start = `${dev ? `if (!${play}) ` : ""}open(startScreen, config);`;
+  const web = project.config.targets.web;
+  if (!web?.minimumViewport) return `\n${screen}\n${start}\n`;
+  const viewport = resolveBuildSibling(RUNTIME, "webViewport.ts");
+  const { width, height } = project.config.viewSize;
+  const requirements: ViewportRequirements = {
+    ...web.minimumViewport,
+    aspect: web.fit === "contain" ? width / height : null,
+    touchQuery: TOUCH_ONLY,
+    rotationQuery: rotationQuery(project),
+  };
+  return `
+${screen}
+import { waitForViewport, loadGame } from ${JSON.stringify(viewport)};
+${dev ? `if (!${play} && !globalThis.__taktenRoomView) ` : ""}await waitForViewport(config, ${JSON.stringify(requirements)});
+${start}
+loadGame();
 `;
+}
 
 /** Keep the platform layer and game imports out of the startup screen. */
 export const miniGameStart = (project: Project, target: MiniGameTarget): string => `

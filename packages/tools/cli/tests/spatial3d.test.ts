@@ -16,6 +16,7 @@ beforeAll(async () => {
   project = await newProject("gallery");
   await configure(project, {
     viewSize: { width: 320, height: 180 },
+    targets: { web: { fit: "contain" } },
     plugins: [{ use: "@takten/media/models" }],
   });
   await Bun.write(
@@ -252,7 +253,7 @@ test("live spatial queries and pictures identify the selected mixed frame", asyn
       "screenshot",
       project,
       "--size",
-      "320x180",
+      "480x180",
       "--step",
       "2",
       "--seed",
@@ -265,12 +266,18 @@ test("live spatial queries and pictures identify the selected mixed frame", asyn
     const { result } = JSON.parse(cli.stdout);
     expect(picture.structuredContent).toMatchObject({ cameras: result.cameras });
     expect(result.hash).toBe(state.hash);
-    const rgb = await sharp(out).removeAlpha().raw().toBuffer();
+    const { data: rgb, info } = await sharp(out)
+      .removeAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    expect(info).toMatchObject({ width: 480, height: 180 });
     const pixel = (x: number, y: number) => [
-      ...rgb.subarray((y * 320 + x) * 3, (y * 320 + x + 1) * 3),
+      ...rgb.subarray((y * info.width + x) * 3, (y * info.width + x + 1) * 3),
     ];
-    expect(pixel(11, 90)[0]).toBeGreaterThan(200);
-    expect(pixel(110, 70)).not.toEqual(pixel(110, 6));
+    // The game surface starts at x=80. The left bar stays black and the picked crate stays visible.
+    expect(pixel(11, 90)).toEqual([0, 0, 0]);
+    expect(pixel(91, 90)[0]).toBeGreaterThan(200);
+    expect(pixel(190, 70)).not.toEqual(pixel(190, 6));
     await client.callTool({ name: "run_close", arguments: { run } });
   } finally {
     await client.close();

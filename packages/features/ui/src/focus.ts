@@ -431,12 +431,7 @@ export class FocusController {
 
   /** Detaches an existing scope entry for `node` without restoring prior focus state. */
   removeScope(node: UiNode): FocusScopeEntry | undefined {
-    if (this.focused && isInside(this.focused, node)) {
-      const prev = this.focused;
-      this.endConfirm();
-      this.focused = undefined;
-      this.apply(prev, false);
-    }
+    if (this.focused && isInside(this.focused, node)) this.blur();
     if (this.pending && isInside(this.pending, node)) this.pending = undefined;
     if (this.origin && isInside(this.origin, node)) this.origin = undefined;
     this.lost = undefined;
@@ -473,11 +468,13 @@ export class FocusController {
     const before = this.focused;
     if (before === node) return;
     this.endConfirm();
+    // onPressEnd can remove either view or move focus itself.
+    if (node?.disposed || (this.focused && this.focused !== before)) return;
     this.focused = node;
     if (node) this.origin = node;
     if (node !== this.pressed) this.pressed = undefined;
     if (before) this.apply(before, false);
-    if (node) {
+    if (node && this.focused === node) {
       this.apply(node, true);
       if (reveal) this.reveal(node);
     }
@@ -702,6 +699,7 @@ export class FocusController {
   }
 
   private apply(node: UiNode, focused: boolean): void {
+    if (node.focused === focused) return;
     node.focused = focused;
     node.interaction?.focused.set(focused && this.visible);
     markStyle(node);
@@ -854,6 +852,7 @@ export class FocusController {
     // Something else may hold it down already.
     if (!focused || focused.disabled || focused.pressed) return false;
     const mayActivate = focused.on.canPress?.() !== false;
+    if (this.focused !== focused) return true;
     this.confirming = focused;
     focused.pressed = true;
     focused.interaction?.pressed.set(true);

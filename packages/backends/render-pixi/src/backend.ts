@@ -32,6 +32,7 @@ import {
   type DrawnPart,
   type Layers,
   type QualityTier,
+  type View3D,
   type RenderProof,
   type VariantRequest,
   type ShaderDef,
@@ -50,6 +51,7 @@ import {
   Rectangle,
   RenderTexture,
   Sprite,
+  SystemRunner,
   Texture,
   type Renderer,
   TextureSource,
@@ -92,7 +94,7 @@ import { ShadedSprite } from "./shadedSprites";
 import type { CompiledPrefab, PrefabShape } from "@takten/scene/runtime";
 import { forgetDrawCalls, SplitDividerOverlay } from "./splitDivider";
 import { createSpriteSync } from "./sprites";
-import { attachmentBytes } from "./pool";
+import { graphAttachmentBytes } from "./pool";
 import { observeFramebuffers, GlFrameCounter, type FrameCounter } from "./stats";
 import { checkTargetOrder } from "./targetOrder";
 import { createTextureLoader, type TextureFilter } from "./textures";
@@ -101,6 +103,8 @@ import { alignLogicalViewport } from "./viewport";
 import type { SpatialFrame, SpatialOverlay } from "./three/frame";
 
 declare const ENGINE_GRAPHICS3D: boolean | undefined;
+declare const ENGINE_WEBGPU: boolean | undefined;
+declare const ENGINE_SPATIAL_AA: boolean | undefined;
 
 export type PixiPlatform = Pick<
   Platform,
@@ -121,8 +125,32 @@ export type PixiPlatform = Pick<
   | "createCanvas"
 >;
 
+/** Single-frame antialiasing of the display color of a spatial view, before screen UI. */
+export type SpatialAA = "off" | "auto" | "fxaa" | "smaa";
+
+/** Trace toward the highest-priority shadow-casting directional light. */
+export interface ContactShadows {
+  /** Positive maximum ray length in metres. */
+  readonly maxDistance: number;
+  /** Positive view-space thickness of a visible occluder in metres. */
+  readonly thickness: number;
+}
+
+/** Screen-space reflections of opaque geometry on glossy surfaces. */
+export interface SpatialSSR {
+  /** Perceptual roughness at which the reflection fully fades to the environment. Default 0.65. */
+  readonly maxRoughness?: number;
+  /** Upper bound for both receiver view depth and ray length in metres. Default 24. */
+  readonly maxDistance?: number;
+  /** View-space hit tolerance in metres. Default 0.15. */
+  readonly thickness?: number;
+}
+
 interface CommonOptions {
   readonly residency?: Partial<import("@takten/graphics3d").ResidencyPolicy>;
+  /** Keep 3D views pickable from their first display. Set false to skip pick snapshots
+   * and automatic selection warmup. Spatial picks then report unavailable. Default true. */
+  readonly spatialPicking?: boolean;
   /** Preserve premultiplied alpha when capturing a full-canvas view. */
   readonly transparent?: boolean;
   /** Default: `DEFAULT_LAYERS`. */
@@ -133,6 +161,17 @@ interface CommonOptions {
   readonly maxPixelRatio?: number;
   /** 4x MSAA on the canvas. Default off, which phones need. */
   readonly antialias?: boolean;
+  /** Default off. Auto skips hardware MSAA and uses FXAA on low, SMAA otherwise.
+   * A selector receives the current camera and, for named targets, the output texture handle.
+   * It must return the same choice for preparation, drawing and capture of the same view. */
+  readonly aa?: SpatialAA | ((view: View3D, destination?: number) => SpatialAA);
+  /** Optional opaque contact shadows on medium and high. A selector must agree across
+   * preparation, rendering and capture for a view. Return false to skip a view. */
+  readonly contactShadows?:
+    ContactShadows | ((view: View3D, destination?: number) => ContactShadows | false);
+  /** Optional high-tier HDR reflections. Return false to skip a camera or destination.
+   * Preparation and drawing use the selector. Captures reuse the displayed settings. */
+  readonly ssr?: SpatialSSR | ((view: View3D, destination?: number) => SpatialSSR | false);
   /** Multi-view split-screen GPU budget clamping policy. Default `"auto"`. */
   readonly multiViewBudget?: MultiViewBudgetMode;
 }
@@ -244,6 +283,32 @@ function mapReader(node: Container, source: TextureSource): string | undefined {
   return undefined;
 }
 
+/** A clear or named target can finish a Pixi render before a later camera reads its images. */
+function spatialCollectionScope(renderer: Renderer): FrameScope {
+  const collect = new SystemRunner("postrender").add(renderer.gc);
+  let depth = 0;
+  let pending = false;
+  // Pixi still schedules collection and checks whether it is due. Only group its postrender hook.
+  renderer.runners.postrender.remove(renderer.gc).add({
+    postrender() {
+      if (depth) pending = true;
+      else collect.emit();
+    },
+  });
+  renderer.runners.destroy.add(collect);
+  return {
+    begin() {
+      depth++;
+    },
+    end() {
+      depth--;
+      if (depth || !pending) return;
+      pending = false;
+      collect.emit();
+    },
+  };
+}
+
 /** Renderers on this page that are not destroyed: the editor has several. */
 let alive = 0;
 
@@ -344,7 +409,7 @@ export class PixiRender extends RenderBase {
             platform,
             render.syncContext.textureOf,
             (entity, of) => render.isEntityVisible(entity, of),
-            options.residency,
+            options,
           );
         }
       }
@@ -355,6 +420,7 @@ export class PixiRender extends RenderBase {
         filter,
         () => render.readsAstc,
         options.backend === "webgpu",
+        render.spatialFrame?.validateMaterialTexture,
       );
       render.bindLoaders(assets, textureLoader);
       render.addSync(createSpriteSync, { presentation: true });
@@ -394,7 +460,7 @@ export class PixiRender extends RenderBase {
             if (!this.spatialFrame) throw new Error("[render-pixi] spatial renderer unavailable");
             return this.spatialFrame.materials.bind(owner, shader);
           },
-          setCutaway: (view, focus) => this.spatialFrame?.cutaways.set(view, focus),
+          setCutaway: (...args) => this.spatialFrame?.cutaways.set(...args),
           pick: (view, x, y) =>
             this.spatialFrame?.pick(view, x, y) ??
             Promise.resolve({ kind: "unavailable", reason: "renderer closed" }),
@@ -626,11 +692,15 @@ export class PixiRender extends RenderBase {
         );
       }
       // The drawing buffer is only readable in the same task that drew it.
+      const scope = this.spatialFrame && this.frameScope;
+      scope?.begin();
       try {
         this.draw(true);
         if (!this.contextLost) return Effect.succeed(canvas.toDataURL("image/png"));
       } catch (cause) {
         if (!(cause instanceof WebGLContextLost)) throw cause;
+      } finally {
+        scope?.end();
       }
       this.spatialFrame?.invalidate();
       return Effect.fail(
@@ -771,7 +841,8 @@ export class PixiRender extends RenderBase {
   }
 
   protected override prepareCurrent(
-    onProgress?: (fraction: number) => void,
+    onProgress: ((fraction: number) => void) | undefined,
+    phase: "startup" | "current",
   ): Effect.Effect<void, PlatformError> {
     return Effect.suspend(() => {
       const { compositor, compile } = this;
@@ -779,18 +850,23 @@ export class PixiRender extends RenderBase {
       if (!compositor || !compile || this.contextLost) return Effect.void;
       this.syncGlobalUbo();
       // The app can be disposed and the device lost between two of them.
-      const compileIfUsed = (what: Drawable): Effect.Effect<void> =>
-        this.compositor === compositor && !this.disposed && !this.contextLost
-          ? Effect.promise(() => compile(what))
-          : Effect.void;
+      const current = () => this.compositor === compositor && !this.disposed && !this.contextLost;
+      const compileIfUsed = (what: Drawable, signal: AbortSignal) => {
+        const active = () => current() && !signal.aborted;
+        return active() ? compile(what, active) : Promise.resolve();
+      };
+      const prepare = (what: Drawable) => {
+        if ((typeof ENGINE_WEBGPU === "undefined" || ENGINE_WEBGPU) && this.device)
+          return Effect.promise((signal) => compileIfUsed(what, signal));
+        return current() ? Effect.promise(() => compile(what, current)) : Effect.void;
+      };
       const frame = this.spatialFrame;
-      if (!frame)
-        return compositor.prepare(compileIfUsed, this.loadedShaders, this.quality, onProgress);
+      if (!frame) return compositor.prepare(prepare, this.loadedShaders, this.quality, onProgress);
       return Effect.gen({ self: this }, function* () {
-        yield* compositor.prepare(compileIfUsed, this.loadedShaders, this.quality, (n) =>
+        yield* compositor.prepare(prepare, this.loadedShaders, this.quality, (n) =>
           onProgress?.(n / 2),
         );
-        if (this.compositor !== compositor || this.contextLost) return;
+        if (!current()) return;
         yield* Effect.tryPromise({
           try: (signal) =>
             frame.prepare(
@@ -799,6 +875,20 @@ export class PixiRender extends RenderBase {
               signal,
               (n) => onProgress?.((1 + n) / 2),
               this.device,
+              phase,
+              (typeof ENGINE_SPATIAL_AA === "undefined" || ENGINE_SPATIAL_AA) && compositor.filter
+                ? (view, destination, samples) =>
+                    compositor.filter!.prepare(
+                      view,
+                      destination,
+                      this.quality,
+                      samples,
+                      this.syncs.some((sync) => !!sync.needsBackdropTarget) ||
+                        this.visualSyncs.some((sync) => !!sync.needsBackdropTarget),
+                      signal,
+                      compileIfUsed,
+                    )
+                : undefined,
             ),
           catch: (cause) =>
             new PlatformError({
@@ -1308,7 +1398,10 @@ export class PixiRender extends RenderBase {
       spatial.volumes.bindings = this.fluidVolumes;
     } else this.releaseVolumes();
     this.backend = backend;
-    this.frameScope = frameScope;
+    this.frameScope =
+      typeof ENGINE_GRAPHICS3D === "undefined" || ENGINE_GRAPHICS3D
+        ? (frameScope ?? (spatial && spatialCollectionScope(renderer)))
+        : frameScope;
     this.compile = compile;
     this.readsAstc = readsAstc;
     this.pixiCanvases.invalidateForRenderer();
@@ -1337,6 +1430,10 @@ export class PixiRender extends RenderBase {
     this.compositor = new Compositor(renderer, {
       ...(this.spatialFrame && {
         drawSpatial: this.spatialFrame.draw,
+        ...((typeof ENGINE_SPATIAL_AA === "undefined" || ENGINE_SPATIAL_AA) && {
+          withSamples: this.spatialFrame.draw,
+          aa: this.wanted.aa,
+        }),
         postInputs: (world, entity) => this.spatialFrame?.materials.postInputs(world, entity),
       }),
       app: this.app,
@@ -1390,7 +1487,7 @@ export class PixiRender extends RenderBase {
       this.backdropSlotTarget?.destroy();
       this.backdropSlotTarget = undefined;
       this.slots.length = 0;
-      this.targetSamples.clear();
+      this.clearSamples();
       const closing = this.spatialFrame?.disconnect();
       this.pixiCanvases.invalidateForRenderer();
       this.canvasTextures.invalidateAllUploads();
@@ -1416,6 +1513,7 @@ export class PixiRender extends RenderBase {
           Effect.sync(() => {
             if (this.disposed) return;
             this.backend = "none";
+            this.spatialFrame?.failRecovery(error);
             this.restoreParticles?.();
             this.restoreParticles = undefined;
             this.releaseVolumes();
@@ -1602,7 +1700,7 @@ export class PixiRender extends RenderBase {
         view,
         out.destination,
         this.counter,
-        () => this.compositor?.draw(view, out),
+        () => graphAttachmentBytes(this.compositor?.draw(view, out).compiled),
         out.pixelRatio,
         out.viewport,
       );
@@ -1621,18 +1719,7 @@ export class PixiRender extends RenderBase {
     const graph = plan?.compiled;
     const viewport = out?.viewport ?? view.viewport;
     const ratio = out?.pixelRatio ?? 1;
-    let intermediateBytes = 0;
-    const slots = new Set<number>();
     const picture = graph?.textures.find((texture) => texture.handle === plan?.colorTarget);
-    for (const { aliasSlot, desc } of graph?.textures ?? []) {
-      if (slots.has(aliasSlot)) continue;
-      slots.add(aliasSlot);
-      intermediateBytes += attachmentBytes(
-        Math.round(desc.width * desc.resolution),
-        Math.round(desc.height * desc.resolution),
-        desc,
-      );
-    }
     const samples = (picture?.desc.antialias ?? out?.target.source.antialias) ? 4 : 1;
     const vertices = counter.vertexCount - beforeVertices;
     this.planarCosts.push({
@@ -1652,7 +1739,7 @@ export class PixiRender extends RenderBase {
       ...(vertices > 0 && { triangles: Math.floor(vertices / 3) }),
       resolves: samples > 1 ? 1 : 0,
       opaqueCopies: 0,
-      intermediateBytes,
+      intermediateBytes: graphAttachmentBytes(graph),
       reasons: [],
     });
   }

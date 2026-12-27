@@ -1,7 +1,7 @@
 import type { PointerInputEvent } from "@takten/platform";
 
 import { contains, hitTest, reacts, toLocal } from "./geometry";
-import { markStyle, type UiNode, type UiPointerEvent } from "./node";
+import { markStyle, type UiNode, type UiPointerEvent, type ViewLifetime } from "./node";
 import { batch } from "@takten/signals";
 import type { Ui } from "./ui";
 
@@ -211,9 +211,19 @@ export class PointerController {
       if (press.captured ? press.captured !== node : !press.path.includes(node)) continue;
       press.captured = undefined;
       // Disabled while a finger was on it.
-      if (!node.disposed) this.cancel(press, node);
+      this.cancel(press, node);
     }
     setPressed(node, false);
+  }
+
+  /** Drop the old press path but keep its eventual release out of the next scene. */
+  discardView(lifetime: ViewLifetime): void {
+    for (const press of this.presses.values()) {
+      if (press.target.lifetime !== lifetime) continue;
+      this.cancelLongPress(press);
+      this.presses.delete(press.id);
+      this.spent.add(press.id);
+    }
   }
 
   private aborted(epoch: number): boolean {
@@ -243,10 +253,14 @@ export class PointerController {
       this.spent.add(e.id);
       return true;
     }
-    if (!target || target.disposed) return false;
+    if (!target) return false;
     if (e.pointerType === "touch") {
       this.leaveHover();
       if (this.aborted(epoch)) return false;
+    }
+    if (target.disposed) {
+      this.spent.add(e.id);
+      return true;
     }
     const path: UiNode[] = [];
     fillPath(target, path);
@@ -285,14 +299,18 @@ export class PointerController {
     if (holdable) {
       const held = holdable;
       const stop = ui.after(LONG_PRESS_SECONDS, () => {
-        press.longPress = undefined;
+        // onPressEnd can cancel the hold, including by unmounting its view.
         this.letGo(press);
+        if (!press.longPress) return;
+        press.longPress = undefined;
         held.on.onLongPress?.(press.x, press.y);
       });
       press.longPress = { node: held, stop };
     }
     if (press.pressable) {
       press.mayActivate = press.pressable.on.canPress?.() !== false;
+      if (this.aborted(epoch)) return false;
+      if (!press.pressable) return true;
       const pressChannel = multi?.channelForNode(press.pressable);
       (pressChannel?.focus ?? ui.focus).remember(press.pressable);
       setPressed(press.pressable, true, press.mayActivate);
@@ -420,6 +438,7 @@ export class PointerController {
   }
 
   private cancel(press: Press, current: UiNode): void {
+    if (current.disposed) return;
     current.on.onPointerCancel?.({
       type: "cancel",
       id: press.id,

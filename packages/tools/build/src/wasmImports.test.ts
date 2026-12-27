@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,7 +8,7 @@ import { brotliDecompressSync } from "node:zlib";
 import { Platform } from "@takten/platform";
 import { Workers, workersPlatform } from "@takten/platform/workers";
 import { headlessPlatform } from "@takten/platform/headless";
-import { createHostEffect } from "@takten/tools-host";
+import { createHostEffect, ENGINE_ROOT } from "@takten/tools-host";
 import { Context, Effect, Exit, Layer, Scope } from "effect";
 
 import {
@@ -16,13 +16,16 @@ import {
   hashCode,
   BuildServiceKey,
   buildTools,
+  NATIVE_HOST_LIB_ENV,
+  nativeHostLibraryName,
   replayHeadless,
   runHeadless,
   startDevServer,
 } from "./index";
 import { openReplay } from "./headless";
 import { buildDevPage } from "./devPage";
-import { bundleLoose, bundleServer, gameEntry } from "./bundle";
+import { buildIdOf, bundleLoose, bundleServer, gameEntry, NO_BUILD_ID } from "./bundle";
+import { documentsModule } from "./projectTypes";
 import { bundleCloudflareWorker } from "./cloudflare";
 import { createTestGame } from "./testing";
 import { withAssetPaths } from "./runtime/assetPaths";
@@ -440,6 +443,100 @@ test("a frozen build and replay use the identified module after a same-name repl
   expect(next.buildId).not.toBe(first.buildId);
   expect(await Bun.file(join(next.outDir, "subpackages/physics", key)).bytes()).toEqual(changed);
 });
+
+test("native release ID uses frozen imports and the final effect preload list", async () => {
+  const { host, build } = await newProject("native-preloads", USES);
+  const project = await Effect.runPromise(host.project.current);
+  const documents = await Effect.runPromise(build.generate(undefined, "native"));
+  const modules = new Map(documents.modules);
+  const source = gameEntry(project, "native", { files: {}, regions: {} });
+  const discovery = await bundleCode(project, "native", source, {
+    modules,
+    keepRead: true,
+    buildId: NO_BUILD_ID,
+  });
+  const inputs = { files: discovery.read, imports: discovery.imports };
+  const id = () => buildIdOf(project, "native", [source], inputs, modules);
+  const initial = await id();
+  const changed = WASM.slice();
+  changed[changed.length - 2] = 13;
+  await Bun.write(join(project.root, "node_modules/physics/physics.wasm"), changed);
+  expect(await id()).toBe(initial);
+  expect(await buildIdOf(project, "native", [source], {}, modules)).not.toBe(initial);
+  modules.set(
+    "documents",
+    documentsModule(
+      documents.data,
+      {
+        ...documents,
+        playedByCode: [{ kind: "vfx", path: "spark.vfx.json" }],
+      },
+      "native",
+    ),
+  );
+  expect(await id()).not.toBe(initial);
+});
+
+test.skipIf(
+  !existsSync(
+    process.env[NATIVE_HOST_LIB_ENV] ??
+      join(ENGINE_ROOT, "native-host/target/release", nativeHostLibraryName()),
+  ),
+)(
+  "native release ID follows published scenes, assets, dynamic code and embedded WASM across directories",
+  async () => {
+    const setup = async (dir: string) => {
+      const scene = "scenes/later.scene";
+      const { build, host } = await newProject(
+        dir,
+        `import file from "./solver.wasm";
+export const configure = (options: import("@takten/core").AppOptions) => Effect.succeed(createApp(options));
+export async function read() {
+  if (import.meta.env.BUILD_ID === "dev") return;
+  return [import.meta.env.BUILD_ID, file, (await import("./later")).value];
+}
+void read();`,
+        [],
+        { name: "NativeId", subpackages: { later: { assets: [], scenes: [scene] } } },
+      );
+      const { root } = await Effect.runPromise(host.project.current);
+      const write = (path: string, data: string | Uint8Array) => Bun.write(join(root, path), data);
+      await write("tsconfig.json", '{"extends":"./.takten/tsconfig.json"}');
+      await write("src/later.ts", 'export const value = "web";');
+      await write("src/later.native.ts", 'export const value = "first";');
+      await write("src/solver.wasm", WASM);
+      await write(scene, '{"entities":{"one":{}}}');
+      await write("assets/story.txt", "chapter 1");
+      await Effect.runPromise(build.ensureTypes());
+      const release = async () => {
+        const { outDir, buildId, files } = await Effect.runPromise(build.run("native"));
+        const manifest = await Bun.file(join(outDir, "native.json")).json();
+        expect(manifest.buildId).toBe(buildId);
+        expect(files.some((file) => file.path.endsWith(".wasm"))).toBe(false);
+        const bytes = await Bun.file(join(outDir, manifest.executable)).bytes();
+        expect(Buffer.from(bytes).includes(buildId)).toBe(true);
+        return buildId;
+      };
+      return { write, release, scene };
+    };
+    const { write, release, scene } = await setup("native-one");
+    const first = await release();
+    expect(await (await setup("another/place")).release()).toBe(first);
+    await write("assets/story.txt", "chapter 2");
+    const media = await release();
+    expect(media).not.toBe(first);
+    await write(scene, '{"entities":{"two":{}}}');
+    const data = await release();
+    expect(data).not.toBe(media);
+    await write("src/later.native.ts", 'export const value = "second";');
+    const code = await release();
+    expect(code).not.toBe(data);
+    const changed = WASM.slice();
+    changed[changed.length - 2] = 13;
+    await write("src/solver.wasm", changed);
+    expect(await release()).not.toBe(code);
+  },
+);
 
 test("server AOT and precompiled Workers bind the published binary to the release ID", async () => {
   const entry = "src/server/main.ts";

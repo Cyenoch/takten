@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { defineBinaryResource, f64, u32 } from "@takten/ecs";
-import { createApp, type Plugin } from "@takten/core";
+import { createApp, FRAME_ORDER, type Plugin } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import type { PointerInputEvent } from "@takten/platform";
 import { headlessForTests } from "@takten/platform/testing";
@@ -64,6 +64,25 @@ function setup() {
 }
 
 describe("buttons", () => {
+  test("pose inputs see a tap on its display frame even when no simulation step is due", () => {
+    const platform = headlessForTests();
+    const taps: boolean[] = [];
+    const app = buildTestApp(
+      createApp()
+        .presentationFrame(
+          "pose",
+          (app) => () => taps.push(app.get(LiveInput).justPressed("jump")),
+          FRAME_ORDER.poseInput,
+        )
+        .use(inputPlugin(actions, platform.input)),
+    );
+    platform.input.emit({ type: "keydown", code: "Space" });
+    platform.input.emit({ type: "keyup", code: "Space" });
+    app.frame(0);
+    app.frame(0);
+    expect(taps).toEqual([true, false]);
+  });
+
   test("a key tapped between two steps is justPressed on the next step only", () => {
     const { app, input, key } = setup();
     app.step();

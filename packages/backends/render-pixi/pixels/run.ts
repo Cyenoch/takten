@@ -17,6 +17,7 @@ import {
   totalBytes,
 } from "@takten/build";
 import { createHostEffect, loadProject, openWebView, temporaryFolder } from "@takten/tools-host";
+import { affine3D } from "@takten/math";
 import { Effect } from "effect";
 import sharp from "sharp";
 
@@ -58,6 +59,51 @@ async function publishAtlas(root: string, out: string, astc: boolean) {
   ];
   await Bun.write(join(root, "takten.json"), JSON.stringify({ name: "pixels", plugins }));
   await Bun.write(join(root, "src/main.ts"), "");
+  if (!astc && "spatial-indoor".includes(positionals[0] ?? "")) {
+    const { bakeDirectionalShadow } = await import("@takten/media/model-bake");
+    const roof = {
+      world: affine3D.identity(),
+      positions: new Float32Array([-4, 2, -2, 0, 2, -2, 0, 2, 2, -4, 2, 2]),
+      indices: new Uint16Array([0, 1, 2, 2, 3, 0]),
+    };
+    const field = await bakeDirectionalShadow([roof], { x: 0, y: 1, z: 0 }, { side: 32 });
+    await Bun.write(join(root, "assets/roof.layers.png"), field);
+  }
+  if (
+    !astc &&
+    ["spatial-layers", "spatial-srgba"].some((suite) => suite.includes(positionals[0] ?? ""))
+  ) {
+    const data = new Uint8Array(4 * 16 * 4);
+    for (let pixel = 0; pixel < 16; pixel++) {
+      data.set(pixel < 8 ? [73, 124, 143, 0] : [227, 43, 112, 8], 4 * pixel);
+      data.set(pixel < 8 ? [38, 60, 135, 128] : [64, 99, 176, 32], 64 + 4 * pixel);
+      data.set([pixel % 2 ? 255 : 0, 0, 128, 0], 128 + 4 * pixel);
+      data.set([27, 201, 65, 0], 192 + 4 * pixel);
+    }
+    const png = sharp(data, { raw: { width: 4, height: 16, channels: 4 } }).png();
+    await Bun.write(join(root, "assets/ground.layers.png"), await png.toBuffer());
+    const next = sharp({ create: { width: 4, height: 16, channels: 4, background: "lime" } });
+    await Bun.write(join(root, "assets/next.layers.png"), await next.png().toBuffer());
+    const weights = new Uint8Array([
+      // The first three texels differ only in alpha. The last marks the clamped edge.
+      73, 124, 143, 0, 73, 124, 143, 9, 73, 124, 143, 255, 227, 43, 112, 0,
+      // Opaque black and transparent white distinguish linear-light filtering from premultiplication.
+      0,
+      0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0,
+    ]);
+    const map = sharp(weights, { raw: { width: 4, height: 2, channels: 4 } });
+    await Bun.write(join(root, "assets/weights.srgba.png"), await map.png().toBuffer());
+    const updated = sharp({ create: { width: 4, height: 2, channels: 4, background: "lime" } });
+    await Bun.write(join(root, "assets/next.srgba.png"), await updated.png().toBuffer());
+    // One narrow PNG exceeds the test devices' layer count or image height, depending on import.
+    const tall = await sharp({
+      create: { width: 1, height: 65536, channels: 4, background: "red" },
+    })
+      .png()
+      .toBuffer();
+    await Bun.write(join(root, "assets/tall.layers.png"), tall);
+    await Bun.write(join(root, "assets/tall.srgba.png"), tall);
+  }
   if (vfx) {
     const source = join(import.meta.dir, "fixtures/vfx");
     for (const file of [
@@ -131,12 +177,231 @@ const release = encounter || options.compare || positionals[0]?.startsWith("spat
 async function spatialFixtures(): Promise<Record<string, string>> {
   const selected = (name: string) => !options.compare && name.includes(positionals[0] ?? "");
   const fixtures: Record<string, string> = {};
+  if (selected("spatial-decals-terrain") || selected("spatial-terrain-morph")) {
+    const terrain = `// @spatial pbr
+fn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(1.0); }
+fn tangentNormal(uv: vec2<f32>) -> vec3<f32> {
+  return vec3<f32>(-0.6, 0.0, 0.8);
+}`;
+    fixtures.TEST_DECAL_TERRAIN = JSON.stringify(
+      compileSpatialShaderSource(terrain, "scratch/decal-terrain.shader.wgsl"),
+    );
+  }
+  if (selected("spatial-srgba")) {
+    const srgba = `// @spatial pbr
+fn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+fn emission(uv: vec2<f32>) -> vec3<f32> {
+  let center = vec2<f32>(0.125, 0.75);
+  let fine = vec2<f32>(0.0);
+  let zero = map(center);
+  let low = map(vec2<f32>(0.375, 0.75));
+  let full = map(vec2<f32>(0.625, 0.75));
+  let outside = vec2<f32>(1.125, 1.25);
+  let repeated = detail(vec2<f32>(1.125, -0.25));
+  if (uv.y > 0.75) {
+    let edge = mapGrad(vec2<f32>(1.375, 0.25), fine, fine);
+    return vec3<f32>(edge.x, repeated.y, layerGrad(0, center, fine, fine).x);
+  }
+  if (uv.x < 0.125) { return zero.rgb; }
+  if (uv.x < 0.25) { return low.rgb; }
+  if (uv.x < 0.375) { return full.rgb; }
+  if (uv.x < 0.5) { return vec3<f32>(zero.a, low.a, full.a); }
+  if (uv.x < 0.625) { return mapGrad(vec2<f32>(0.24, 0.25), fine, fine).rgb; }
+  if (uv.x < 0.75) { return mapGrad(outside, fine, fine).rgb; }
+  if (uv.x < 0.875) { return repeated.rgb; }
+  return mapGrad(center, vec2<f32>(2.0, 0.0), vec2<f32>(0.0, 2.0)).rgb;
+}`;
+    fixtures.TEST_SRGBA = JSON.stringify(
+      compileSpatialShaderSource(srgba, "scratch/srgba.shader.wgsl"),
+    );
+  }
+  if (selected("spatial-layers")) {
+    const layers = `// @spatial pbr
+fn seam(i: i32) -> vec4<f32> {
+  return layerGrad(i, vec2<f32>(1.0, -1.0), vec2<f32>(0.0), vec2<f32>(0.0));
+}
+fn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+fn emission(uv: vec2<f32>) -> vec3<f32> {
+  let p = vec2<f32>(-0.875, 1.875);
+  let fine = vec2<f32>(0.0);
+  let mask = map(uv).rgb * detail(uv).rgb;
+  if (uv.y > 0.75) { return vec3<f32>(seam(2).x, seam(0).x, seam(0).y); }
+  if (uv.x < 0.125) { return layerGrad(0, p, fine, fine).xyz * mask; }
+  if (uv.x < 0.25) { return layerGrad(0, vec2<f32>(1.125, -0.875), fine, fine).xyz; }
+  if (uv.x < 0.375) {
+    let t = layerGrad(1, p, fine, fine);
+    return vec3<f32>(t.x, t.y, t.w);
+  }
+  if (uv.x < 0.5) { return layerGrad(2, p, fine, fine).xyz; }
+  if (uv.x < 0.75) {
+    let layer = select(2i, 3i, uv.x >= 0.625);
+    return layerGrad(layer, p, vec2<f32>(2.0, 0.0), vec2<f32>(0.0, 2.0)).xyz;
+  }
+  if (uv.x < 0.875) {
+    return layerGrad(2, p, vec2<f32>(0.35355339, 0.0), vec2<f32>(0.0, 0.35355339)).xyz;
+  }
+  let t = layerGrad(0, vec2<f32>(1.125, -0.875), fine, fine);
+  return vec3<f32>(t.x, t.y, t.w);
+}`;
+    fixtures.TEST_LAYERS = JSON.stringify(
+      compileSpatialShaderSource(layers, "scratch/layers.shader.wgsl"),
+    );
+  }
+  if (
+    selected("spatial-device") ||
+    selected("spatial-lenses") ||
+    selected("spatial-particles") ||
+    selected("spatial-reflections")
+  ) {
+    const lens = `// @spatial opaque
+// @uniform shift: vec2<f32>
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  let c = source(screenUv + shift);
+  return c * smoothstep(0.0, 1.0, depthGap);
+}`;
+    fixtures.TEST_LENS = JSON.stringify(
+      compileSpatialShaderSource(lens, "scratch/lens.shader.wgsl"),
+    );
+  }
+  if (selected("spatial-device") || selected("spatial-lenses")) {
+    const detail = `// @spatial pbr
+fn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+fn emission(uv: vec2<f32>) -> vec3<f32> {
+  let p = vec2<f32>(1.0 + 16.5 / 64.0, 1.0 + 44.5 / 64.0);
+  let base = map(p);
+  let fine = detail(p);
+  let tile = uv * vec2<f32>(1.0, 2.0);
+  let dx = dpdx(tile);
+  let dy = dpdy(tile);
+  var coarse = 0.0;
+  if (uv.x > 0.5) { coarse = detailGrad(p, dx, dy).r; }
+  return vec3<f32>(base.r, fine.r, coarse);
+}`;
+    fixtures.TEST_DETAIL = JSON.stringify(
+      compileSpatialShaderSource(detail, "scratch/detail.shader.wgsl"),
+    );
+  }
+  if (
+    selected("spatial-shadows-local") ||
+    selected("spatial-shadows-cascades") ||
+    selected("spatial-contact") ||
+    selected("spatial-blends") ||
+    selected("spatial-startup") ||
+    selected("spatial-scene-atmosphere")
+  ) {
+    const receiver = `// @spatial pbr
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  return vec4<f32>(0.8, 0.8, 0.8, 1.0);
+}`;
+    fixtures.TEST_SHADOW_RECEIVER = JSON.stringify(
+      compileSpatialShaderSource(receiver, "scratch/shadow-receiver.shader.wgsl"),
+    );
+  }
+  if (selected("spatial-device")) {
+    fixtures.TEST_OPAQUE_COLOR = JSON.stringify(
+      compileSpatialShaderSource(
+        `// @spatial opaque
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  return source(screenUv + vec2<f32>(0.5, 0.0));
+}`,
+        "scratch/opaque-color.shader.wgsl",
+      ),
+    );
+    const taps = `// @spatial opaque
+fn tap(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+  return textureSampleGrad(uMap, uMapSampler, p, dx, dy);
+}
+fn levelAt(p: vec2<f32>) -> f32 {
+  if (p.y < 0.05 && p.x < 0.125) { discard; }
+  return 0.0;
+}
+fn gradientAt(p: vec2<f32>, dx: vec2<f32>) -> vec2<f32> {
+  if (p.y < 0.05 && p.x > 0.875) { discard; }
+  return dx;
+}
+fn indexAt(p: vec2<f32>) -> i32 {
+  if (p.x < 0.125) { discard; }
+  return 1i;
+}
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  let pos = vec2<f32>(16.5 / 64.0);
+  let dx = dFdx(uv * 4.0);
+  let dy = dFdy(uv * 4.0);
+  let sx = dpdx(screenUv);
+  let sy = dpdy(screenUv);
+  let level = select(map(uv), textureSampleLevel(uMap, uMapSampler, uv, levelAt(uv)), uv.x > 0.5);
+  let grad = select(mapGrad(uv, gradientAt(uv, dx), dy), level, uv.x > 0.5);
+  if (uv.y < 0.05) { return (level + grad) * 0.5; }
+  if (uv.y < 0.125) {
+    let right = uv.x > 0.5;
+    let mask = uv > vec2<f32>(0.5);
+    let unit = select(1i, indexAt(uv), right);
+    let ids = select(vec2<u32>(16777217u), vec2<u32>(0u), mask);
+    let red = select(0u, 1u, ids.x == 16777217u);
+    let green = select(vec2<i32>(0), vec2<i32>(unit), mask).x;
+    let flags = select(vec2<bool>(false), vec2<bool>(true), !mask);
+    let blue = select(flags.x, false, right);
+    let rb = select(vec2<f32>(0.0), vec2<f32>(1.0), vec2<bool>(red == 1u, blue));
+    return vec4<f32>(rb.x, f32(green), rb.y, 1.0);
+  }
+  if (uv.x < 0.25) { return textureSampleLevel(uMap, uMapSampler, pos, 0.0); }
+  if (uv.x < 0.5) { return textureSampleLevel(uMap, uMapSampler, pos, 2.0); }
+  if (uv.x < 0.75) {
+    let wrapped = fract((uv - vec2<f32>(41.0 / 64.0, 0.0)) * 4.0);
+    var result = mapGrad(wrapped, dx, dy);
+    for (var i: i32 = 0; i < 2; i++) {
+      result = result + tap(wrapped + vec2<f32>(f32(i) / 64.0, 0.0), dx, dy);
+    }
+    return result / 3.0;
+  }
+  return textureSampleGrad(uTexture, uTextureSampler, screenUv + vec2<f32>(0.0, 0.25), sx, sy);
+}`;
+    const footprint = `// @spatial opaque
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  let size = mapSize(0);
+  let p = uv * 65536.0 / size;
+  let dx = dpdx(p);
+  let dy = dpdy(p);
+  if (screenUv.x < 0.25) {
+    let err = abs(size - vec2<f32>(3075.0, 2053.0))
+      + abs(mapSize(1) - vec2<f32>(1537.0, 1026.0))
+      + abs(mapSize(2) - vec2<f32>(768.0, 513.0))
+      + abs(mapSize(20) - vec2<f32>(1.0));
+    return vec4<f32>(err, 1.0, 1.0);
+  }
+  if (screenUv.x > 0.75) {
+    return vec4<f32>(uvFootprint(vec2<f32>(0.0), vec2<f32>(0.0), size, 1.0), 1.0);
+  }
+  if (screenUv.x < 0.375) {
+    // diag(2048, 256) times a rotation. The two columns are no longer orthogonal.
+    let a = vec2<f32>(1228.8, 204.8) / size;
+    let b = vec2<f32>(-1638.4, 153.6) / size;
+    let axes = uvFootprint(a, b, size, 8.0);
+    return vec4<f32>(axes / vec3<f32>(4096.0, 512.0, 512.0), 1.0);
+  }
+  if (screenUv.x > 0.625) {
+    let a = vec2<f32>(1536.0, 0.0) / size;
+    let b = vec2<f32>(2048.0, 0.0) / size;
+    let axes = uvFootprint(a, b, size, 1.0);
+    return vec4<f32>(axes / 5120.0, 1.0);
+  }
+  let axes = uvFootprint(dx, dy, size, 8.0);
+  let reduced = uvFootprint(dx, dy, size, 4.0);
+  return vec4<f32>(axes.xy / vec2<f32>(4096.0, 512.0), reduced.z / 1024.0, 1.0);
+}`;
+    fixtures.TEST_TAPS = JSON.stringify(
+      compileSpatialShaderSource(taps, "scratch/taps.shader.wgsl"),
+    );
+    fixtures.TEST_FOOTPRINT = JSON.stringify(
+      compileSpatialShaderSource(footprint, "scratch/footprint.shader.wgsl"),
+    );
+  }
   if (selected("spatial-blends")) {
     fixtures.TEST_BLEND = JSON.stringify(
       compileSpatialShaderSource(
         `// @spatial opaque
 // @uniform ink: vec4<f32>
-fn effect(uv: vec2<f32>) -> vec4<f32> { return ink; }`,
+fn effect(uv: vec2<f32>) -> vec4<f32> { return ink * horizonVisibility; }`,
         "scratch/blend.shader.wgsl",
       ),
     );
@@ -160,6 +425,7 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
   if (
     selected("spatial-pick-model-fox") ||
     selected("spatial-pick-model-parts") ||
+    selected("spatial-pick-model-multipart") ||
     selected("spatial-material-error") ||
     selected("spatial-lenses")
   ) {
@@ -183,18 +449,11 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
   const module = join(temp, "shaders.gen.ts");
   await Bun.write(module, compiled.code);
   const { SHIELD_SHADER, ENERGY_SHADER, ENERGY_SPATIAL_SHADER } = await import(module);
-  const lens = `// @spatial opaque
-// @uniform shift: vec2<f32>
-fn effect(uv: vec2<f32>) -> vec4<f32> {
-  let c = source(screenUv + shift);
-  return c * smoothstep(0.0, 1.0, depthGap);
-}`;
   return {
     ...fixtures,
     TEST_SHIELD: JSON.stringify(SHIELD_SHADER),
     TEST_SHARED_PLANAR: JSON.stringify(ENERGY_SHADER),
     TEST_SHARED_SPATIAL: JSON.stringify(ENERGY_SPATIAL_SHADER),
-    TEST_LENS: JSON.stringify(compileSpatialShaderSource(lens, "scratch/lens.shader.wgsl")),
   };
 }
 const fixture = encounter

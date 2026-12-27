@@ -308,6 +308,89 @@ test("invalid sources fail at the indexed binding before publishing", async () =
   }, /animations\/0.*morph/i);
 });
 
+test("integer colors and float positions upload separately in a core glTF model", async () => {
+  const colors = [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255];
+  const bytes = fixture((json, data) => {
+    data[9]!.set(colors);
+    json.meshes![0]!.primitives[0]!.attributes.COLOR_0 = json.accessors!.length;
+    json.accessors!.push({
+      bufferView: 9,
+      componentType: 5121,
+      normalized: true,
+      type: "VEC4",
+      count: 3,
+    });
+  });
+  const { assets, project: opened } = await project("colors", plugin, { [source]: bytes });
+  const file = (await assets.readImport(opened, path))!;
+  const model = readModelDescriptor3D(path, await file.content.json());
+  const json = model.gltf as unknown as GLTF.IGLTF;
+  const attributes = json.meshes![0]!.primitives[0]!.attributes;
+  const color = json.accessors![attributes.COLOR_0!]!;
+  const position = json.accessors![attributes.POSITION!]!;
+  expect(color).toMatchObject({ componentType: 5121, normalized: true });
+  expect(position.componentType).toBe(5126);
+  expect(color.bufferView).not.toBe(position.bufferView);
+  const view = json.bufferViews![color.bufferView!]!;
+  const offset = (view.byteOffset ?? 0) + (color.byteOffset ?? 0);
+  const binary = file.siblings![view.buffer]!.bytes;
+  expect(Array.from(binary.slice(offset, offset + view.byteLength))).toEqual(colors);
+});
+
+test("quantized positions and normals retain their signed values and node scale", async () => {
+  const bytes = fixture((json, data) => {
+    json.extensionsUsed!.push("KHR_mesh_quantization");
+    json.extensionsRequired!.push("KHR_mesh_quantization");
+    json.nodes![0]!.scale = [2, 2, 2];
+    json.bufferViews![0]!.byteStride = 8;
+    json.accessors![0] = {
+      bufferView: 0,
+      componentType: 5122,
+      normalized: true,
+      type: "VEC3",
+      count: 3,
+      min: [-32767, 0, 0],
+      max: [32767, 32767, 0],
+    };
+    data[0]!.set(
+      Buffer.from(new Int16Array([-32767, 0, 0, 0, 32767, 0, 0, 0, 0, 32767, 0, 0]).buffer),
+    );
+    json.bufferViews![9]!.byteStride = 4;
+    data[9]!.set([0, 0, 127, 0, 0, 0, 127, 0, 0, 0, 127, 0]);
+    json.meshes![0]!.primitives[0]!.attributes.NORMAL = json.accessors!.length;
+    json.accessors!.push({
+      bufferView: 9,
+      componentType: 5120,
+      normalized: true,
+      type: "VEC3",
+      count: 3,
+    });
+  });
+  const { assets, project: opened } = await project("quantized", plugin, { [source]: bytes });
+  const file = (await assets.readImport(opened, path))!;
+  const model = readModelDescriptor3D(path, await file.content.json());
+  const json = model.gltf as unknown as GLTF.IGLTF;
+  expect(json.extensionsRequired).toContain("KHR_mesh_quantization");
+  const attributes = json.meshes![0]!.primitives[0]!.attributes;
+  expect(json.accessors![attributes.NORMAL!]!.bufferView).not.toBe(
+    json.accessors![attributes.POSITION!]!.bufferView,
+  );
+  const resources = Object.fromEntries(
+    model.resources.map(({ uri }, i) => [uri, file.siblings![i]!.bytes.slice()]),
+  );
+  const io = new NodeIO().registerExtensions(ALL_EXTENSIONS);
+  const document = await io.readJSON({ json, resources });
+  const node = document.getRoot().listNodes()[0]!;
+  const primitive = node.getMesh()!.listPrimitives()[0]!;
+  const position = primitive.getAttribute("POSITION")!;
+  const normal = primitive.getAttribute("NORMAL")!;
+  expect(node.getScale()).toEqual([2, 2, 2]);
+  expect(position.getArray()).toBeInstanceOf(Int16Array);
+  expect(position.getElement<number[]>(0, [])).toEqual([-1, 0, 0]);
+  expect(normal.getArray()).toBeInstanceOf(Int8Array);
+  expect(normal.getElement<number[]>(2, [])).toEqual([0, 0, 1]);
+});
+
 test("a self-contained data URI and normalized integer rotations retain their meanings", async () => {
   const bytes = fixture((json, data) => {
     json.images![0] = { uri: "data:image/png;base64," + png.toString("base64") };

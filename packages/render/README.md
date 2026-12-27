@@ -193,20 +193,58 @@ if (spatial.kind === "rendered") {
 }
 ```
 
-Each impact contains a unit direction in the shell’s local frame and its own elapsed seconds. A negative age disables it. The layer weights control the rim, distortion, caustics and trailing light in that order. Commit all uniforms at once or call `inputs.set(name, value)` for individual changes followed by `inputs.commit()`. The first commit needs every required input. Map and time can change with each commit. Release the writer and set `Surface3D.shader` to zero to return to the component material. Rebind after shader, slot, model, device or timeline replacement. The same writer API accepts a camera's `ShaderDef` for `PostShader`, which supplies its own map and clock.
+Each impact contains a unit direction in the shell’s local frame and its own elapsed seconds. A negative age disables it. The layer weights control the rim, distortion, caustics and trailing light in that order. Commit all uniforms at once or call `inputs.set(name, value)` for individual changes followed by `inputs.commit()`. The first commit needs every required input. Later commits retain omitted textures and time. Release the writer and set `Surface3D.shader` to zero to return to the component material. Check `inputs.isCurrent()` before updating a retained writer. Rebind after shader, slot, model, device or timeline replacement. The same writer API accepts a camera's `ShaderDef` for `PostShader`, which supplies its own map and clock.
 
-| Input                                          | Meaning                                                                                                                                |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `localPosition`, `viewNormal`, `viewDirection` | Mesh position before the model transform, normalized view-space surface normal and direction toward the camera                         |
-| `normalMatrix`                                 | Inverse transpose of the model-view linear transform, for converting local normals to view space                                       |
-| `uTime`, `uSize`, `screenUv`                   | Supplied seconds, physical dimensions of this view and top-left normalized coordinates within the view                                 |
-| `source(p)`                                    | Completed opaque color in premultiplied linear light, clamped to this view                                                             |
-| `depthGap`                                     | Nonnegative view-axis separation from the opaque surface behind this fragment in world units                                           |
-| `map(p)`                                       | Local coordinates with the selected axis wraps on the texture handle supplied as `map` beside `time`, sampled as straight linear color |
+| Input                                          | Meaning                                                                                                                                        |
+| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `localPosition`, `viewNormal`, `viewDirection` | Mesh position before the model transform, normalized view-space surface normal and direction toward the camera                                 |
+| `normalMatrix`                                 | Inverse transpose of the model-view linear transform, for converting local normals to view space                                               |
+| `uTime`, `uSize`, `screenUv`                   | Supplied seconds, physical dimensions of this view and top-left normalized coordinates within the view                                         |
+| `source(p)`                                    | Completed opaque color in premultiplied linear light, clamped to this view                                                                     |
+| `depthGap`                                     | Nonnegative view-axis separation from the opaque surface behind this fragment in world units                                                   |
+| `horizonVisibility`                            | Forward-depth visibility from 1 to 0 across this view's horizon interval, or 1 with no range. Multiply premultiplied color and alpha together. |
+| `map(p)`                                       | Local coordinates with the selected axis wraps on the texture handle supplied as `map` beside `time`, sampled as straight linear color         |
+| `detail(p)`                                    | Straight linear color from a second image, repeated on both axes at the coordinates supplied by the shader                                     |
+| `layerGrad(layer, p, dx, dy)`                  | Four linear data channels from one repeating array layer. Supply an `i32` index and three `vec2<f32>` arguments.                               |
+
+Bind a clamped weight map, a repeating detail tile and a material array together. The compiler only adds samplers for reachable reads. Map and detail use their own mip chains and filter settings, with the same `Surface3D.anisotropy` ceiling. All required textures must be ready for the draw.
+
+```ts
+const ground = spatial.bindUniforms({ world: "presentation", entity }, GROUND_SHADER);
+ground.commit({ time, map: weights, detail: tile, layers: assets.texture("ground.layers.png") });
+ground.commit({ detail: wetTile });
+```
+
+Compute derivatives before branching, looping or wrapping a coordinate. Pass them to `mapGrad`, `detailGrad` or `layerGrad` for stable mip selection across a tile seam.
+
+Use a truecolor, 8-bit RGBA PNG without a palette or premultiplication for these material inputs. The importer preserves all four channels, including RGB under zero alpha, and skips atlas packing and lossy compression.
+
+- A `*.srgba.png` is a rectangular `map` or `detail` texture. The GPU decodes sRGB to linear light for filtering and samples alpha as an independent linear channel. Sampler views with different axis wraps share the same pixels and mip chain.
+- A `*.layers.png` stacks equal square images vertically. All four channels are linear data. The top square is layer zero. Each layer repeats with the same upward V axis as `detail` and has its own trilinear mip chain. The entire array uses one texture binding.
+
+```wgsl
+// @spatial pbr
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  let weight = map(uv).r;
+  let p = localPosition.xz * 0.25;
+  let dx = dpdx(p);
+  let dy = dpdy(p);
+  var rgb = vec3<f32>(0.2);
+  if (weight > 0.0) {
+    let brightness = layerGrad(0, p, dx, dy).b;
+    rgb = mix(rgb, detailGrad(p, dx, dy).rgb * brightness, weight);
+  }
+  return vec4<f32>(rgb, 1.0);
+}
+```
+
+`mapGrad(p, dx, dy)` and `textureSampleGrad(uMap, uMapSampler, p, dx, dy)` sample the primary map with explicit gradients. Use `textureSampleLevel(uMap, uMapSampler, p, lod)` for an explicit level. Both `textureSample` variants also accept `uTexture, uTextureSampler` for captured opaque color in a transparent surface. Screen coordinates and their gradients use a top-left origin on both backends. Implicit `map` and `detail` samples and derivative operations require uniform control flow.
+
+`mapSize(level: i32)` returns this region's integer mip dimensions as `vec2<f32>`, halving each axis with floor division down to one. `uvFootprint(dx, dy, mapSize(0), limit)` takes two normalized UV gradients, base dimensions and an anisotropy limit as `f32`. Its `vec3<f32>` holds the major and minor footprint axes in texels and the estimated mip scale `max(minor, major / max(1, limit))`. For the corresponding LOD use `log2(max(1.0, footprint.z))`.
 
 Set `sourceAlpha` to match the returned linear RGBA. For built-in surfaces, billboards and particle outputs, the encoding applies to the tint after sRGB decoding. A premultiplied tint already includes its opacity. The renderer applies the texture's own coverage once, independently of tint opacity. A managed program receives straight color from `map` and chooses the encoding of its return value. Its tint and opacity modulate that result.
 
-Blended surfaces, billboard images, particle outputs and spatial effect sources share `normal`, `add`, `multiply`, `screen`, `erase` and `subtract`. Multiply and subtract take a fresh single-sample copy for each individual draw. Use a single visible face or a single-pass plane for these modes. Resident compute outputs require the CPU variant for destination reads. The renderer depth-tests the surface against solids, blends without writing depth and applies the camera output transform once. Visible surfaces reading color or depth share one single-sample opaque pass per refreshed view. The HUD follows the camera post pass. Inspect `diagnostic.spatial.views[i].captures` for the count. A named target read by `map` must be written by an earlier view.
+Blended surfaces, billboard images, particle outputs and spatial effect sources share `normal`, `add`, `multiply`, `screen`, `erase` and `subtract`. Multiply and subtract take a fresh single-sample copy for each individual draw. Use a single visible face or a single-pass plane for these modes. Resident compute outputs require the CPU variant for destination reads. The renderer depth-tests the surface against solids, blends without writing depth and applies the camera output transform once. Visible surfaces reading color or depth share one single-sample opaque pass per refreshed view. The HUD follows the camera post pass. Inspect `diagnostic.spatial.views[i].captures` for the count. A named target read by `map` or `detail` must be written by an earlier view.
 
 For an in-memory edit, compile with `compileSpatialShaderSource(text, file)` from `@takten/build` in tooling and use the returned program with `surfaceHandle` and `bindUniforms`. Keep the previous binding until compilation succeeds. The build owns the shader parser, line maps and both emitters. The backend uses Three’s ShaderMaterial on WebGL2 and its native WGSL function bindings on WebGPU.
 

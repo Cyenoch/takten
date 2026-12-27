@@ -3,7 +3,7 @@ import {
   base64ToBytes,
   FORMAT_VERSION,
   recordingFromBytes,
-  recordingFromJson,
+  recordingFromParsedJson,
   ReplayError,
   type Recording,
 } from "@takten/replay";
@@ -349,25 +349,23 @@ export function decodeTaktenReproRecording(bundle: TaktenRepro): Recording {
   const recording =
     dataBase64 !== undefined
       ? recordingFromBytes(base64ToBytes(dataBase64))
-      : recordingFromJson(
-          JSON.stringify({
-            formatVersion: FORMAT_VERSION,
-            contentHash,
-            codeHash,
-            layoutHash,
-            seed,
-            stepRate,
-            firstStep,
-            initialHash,
-            inputs,
-            state: null,
-            steps: masterInputs.steps?.map(({ step, hash, inputHex }, i) => {
-              if (step !== firstStep + i)
-                throw bad(`masterInputs.steps[${i}] has step ${step}, expected ${firstStep + i}`);
-              return { hash, input: inputHex };
-            }),
+      : recordingFromParsedJson({
+          formatVersion: FORMAT_VERSION,
+          contentHash,
+          codeHash,
+          layoutHash,
+          seed,
+          stepRate,
+          firstStep,
+          initialHash,
+          inputs,
+          state: null,
+          steps: masterInputs.steps?.map(({ step, hash, inputHex }, i) => {
+            if (step !== firstStep + i)
+              throw bad(`masterInputs.steps[${i}] has step ${step}, expected ${firstStep + i}`);
+            return { hash, input: inputHex };
           }),
-        );
+        });
   for (const key of [
     "contentHash",
     "codeHash",
@@ -425,6 +423,7 @@ export function decodeTaktenReproRecording(bundle: TaktenRepro): Recording {
 }
 
 function decodeBundle(raw: unknown): Extract<ReplaySource, { kind: "repro" }> {
+  checkBundleStructure(raw);
   if (!Schema.is(Schema.Struct({ formatVersion: Schema.Literals([1, 2]) }))(raw)) {
     const version = Schema.is(Schema.Struct({ formatVersion: Schema.Int }))(raw)
       ? raw.formatVersion
@@ -436,10 +435,15 @@ function decodeBundle(raw: unknown): Extract<ReplaySource, { kind: "repro" }> {
   return { kind: "repro", recording, bundle };
 }
 
-function parseJson(text: string): unknown {
-  if (text.length > MAX_REPRO_BYTES || utf8ByteLength(text) > MAX_REPRO_BYTES)
+function checkBundleSize(input: Uint8Array | string): void {
+  if (
+    input.length > MAX_REPRO_BYTES ||
+    (typeof input === "string" && utf8ByteLength(input) > MAX_REPRO_BYTES)
+  )
     throw bad("JSON exceeds 16 MiB");
-  const raw: unknown = JSON.parse(text);
+}
+
+function checkBundleStructure(raw: unknown): void {
   let nodes = 0;
   function check(value: unknown, depth: number): void {
     if (++nodes > 1_500_000 || depth > 32) throw bad("JSON structure exceeds decoding limit");
@@ -452,11 +456,11 @@ function parseJson(text: string): unknown {
     }
   }
   check(raw, 0);
-  return raw;
 }
 
 export function parseTaktenRepro(text: string): TaktenRepro {
-  return decodeBundle(parseJson(text)).bundle;
+  checkBundleSize(text);
+  return decodeBundle(JSON.parse(text)).bundle;
 }
 
 export function serializeTaktenRepro(bundle: TaktenRepro): string {
@@ -470,10 +474,12 @@ export function readReplaySource(bytes: Uint8Array): ReplaySource {
   }
   const first = bytes.find((byte) => byte !== 32 && byte !== 9 && byte !== 10 && byte !== 13);
   if (first === 123) {
-    if (bytes.byteLength > MAX_REPRO_BYTES) throw bad("JSON exceeds 16 MiB");
-    const raw = parseJson(decodeUtf8(bytes));
-    if (Schema.is(Schema.Struct({ kind: Schema.Literal("takten-repro") }))(raw))
+    const raw: unknown = JSON.parse(decodeUtf8(bytes));
+    if (Schema.is(Schema.Struct({ kind: Schema.Literal("takten-repro") }))(raw)) {
+      checkBundleSize(bytes);
       return decodeBundle(raw);
+    }
+    return { kind: "recording", recording: recordingFromParsedJson(raw) };
   }
   return { kind: "recording", recording: recordingFromBytes(bytes) };
 }

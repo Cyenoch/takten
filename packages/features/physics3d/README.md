@@ -48,7 +48,7 @@ Give a new body an optional `Velocity3D` for its initial motion. Physics publish
 
 Move kinematics with `target` or their local pose before physics. Use `teleport(body, pose, "clear")` or `"keep"` to snap the branch and choose whether to preserve velocity. Supply a unit quaternion as `qx, qy, qz, qw`. The default orientation is identity. Dynamic poses belong to physics after placement.
 
-Give a compound body one collider per child. Sensors have zero mass. Both 16-bit membership masks must intersect the other collider's filter. A dynamic assembly needs positive solid mass. Use small convex shapes for moving props and reserve indexed surfaces and heightfields for fixed structures.
+Give each independently interactive child its own collider. Sensors have zero mass. Both 16-bit membership masks must intersect the other collider's filter. A dynamic assembly needs positive solid mass. Use small convex shapes for moving props and reserve indexed surfaces and heightfields for fixed structures.
 
 ## Events and queries
 
@@ -168,14 +168,24 @@ export const geometry = geometryCatalog3D([
     vertices: [0, 0, 0, 2, 1, 0, 0, 0, 2, 2, 1, 2],
     indices: [0, 2, 1, 1, 2, 3],
   },
+  {
+    name: "walkway",
+    kind: "compound",
+    parts: [
+      { shape: "box", x: 0, y: 2, z: 0, hx: 4, hy: 0.2, hz: 1 },
+      { shape: "cylinder", x: 3, y: 0.9, z: 0, radius: 0.25, halfHeight: 0.9 },
+    ],
+  },
 ]);
 ```
 
 Use metres and local XYZ triples. A hull needs at least four noncoplanar points and may move. A triangle surface needs zero-based index triples with nonzero area. Triangle surfaces and heightfields require a fixed body.
 
+Place a group of fixed solids with `Collider3D: { shape: "compound", geometry: "walkway" }`. Each `CompoundPart3D` uses a local centre and positive half-extents or radius and half-height. Optional `qx`, `qy`, `qz` and `qw` default to 0, 0, 0 and 1 and must form a unit quaternion. Each rotation acts about the part's centre. Place and rotate the entire group with its collider or parent. All parts share one collider ID, material, surface, sensor setting and layer masks. Group nearby fixed objects with the same lifetime. Use separate colliders for independently interactive objects.
+
 A heightfield is centred in X and Z. Set `columns` to the number of X cells across `width` and `rows` to the number of Z cells across `depth`. Supply `(columns + 1) * (rows + 1)` Y heights in column-major order. Read sample `(x, z)` at `x * (rows + 1) + z`. In the example, sample `(1, 0)` is 1 metre high.
 
-The catalog copies number arrays or typed arrays into float32 coordinates and uint32 indices. Reading a shape's typed array returns a private copy. Names are unique and sorted by unsigned UTF-8 bytes. In the example, the ECS indices are `handle = 0`, `ramp = 1` and `shore = 2`. Use names in documents. Changing a shape's vertex order, samples or spans changes its fingerprint. Each build target using physics checks its catalog against the authoring catalog before publication.
+The catalog copies number arrays or typed arrays into float32 coordinates and uint32 indices. Reading a shape's typed array returns a private copy. Names are unique and sorted by unsigned UTF-8 bytes. In the example, the ECS indices are `handle = 0`, `ramp = 1`, `shore = 2` and `walkway = 3`. Use names in documents. Changing a shape's part order, poses, dimensions, vertex order, samples or spans changes its fingerprint. Each build target using physics checks its catalog against the authoring catalog before publication.
 
 ## Scene and prefab authoring
 

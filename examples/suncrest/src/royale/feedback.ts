@@ -240,7 +240,36 @@ export function combatEffects(
     return undefined;
   }
 
-  return (canSee: CanSee, dtOverride?: number) => {
+  function first(key: string) {
+    if (shown.has(key)) return false;
+    shown.set(key, world.tick);
+    return true;
+  }
+
+  function poseInput(canSee: CanSee) {
+    if (!hits.length && !results.length && !explosions.length) return;
+    ids.clear();
+    actors.each((id, member) => ids.set(member.actor, id));
+    for (const [key, step] of shown) if (world.tick - step >= ROLLBACK_WINDOW) shown.delete(key);
+
+    // Start recoil before animation and keep the same accepted shots for the solved sockets.
+    let kept = 0;
+    for (const e of results) {
+      if (e.kind === "shot") {
+        const shooter = currentLife(e.actor, e.life);
+        if (!shooter || !world.has(shooter, Transform3D)) continue;
+        const visible = team.visible(shooter);
+        if (!visible && !world.read(shooter, Transform3D, ({ x, y, z }) => canSee(x, z, y + 1.2)))
+          continue;
+        if (!first("shot/" + actionKey(e))) continue;
+        if (visible) team.recoil(shooter);
+      }
+      results[kept++] = e;
+    }
+    results.length = kept;
+  }
+
+  function sockets(canSee: CanSee, dtOverride?: number) {
     if (!epoch()) {
       releaseTracers();
       clearArraysAndActors();
@@ -267,14 +296,6 @@ export function combatEffects(
 
     for (const play of live.keys()) if (play.state === "retired") live.delete(play);
     if (hits.length || results.length || explosions.length) {
-      ids.clear();
-      actors.each((id, member) => ids.set(member.actor, id));
-      for (const [key, step] of shown) if (world.tick - step >= ROLLBACK_WINDOW) shown.delete(key);
-      const first = (key: string) => {
-        if (shown.has(key)) return false;
-        shown.set(key, world.tick);
-        return true;
-      };
       // Keep every movement batch available during a dense firefight.
       let room = effectLimits.low.drawables - movementBatches;
       for (const cost of live.values()) room -= cost;
@@ -293,13 +314,8 @@ export function combatEffects(
 
       for (const e of results) {
         if (e.kind === "shot") {
-          const shooter = currentLife(e.actor, e.life);
-          if (!shooter || !world.has(shooter, Transform3D)) continue;
+          const shooter = ids.get(e.actor)!;
           const shooterPos = world.get(shooter, Transform3D);
-          const shooterVisible = team.visible(shooter);
-          if (!shooterVisible && !canSee(shooterPos.x, shooterPos.z, shooterPos.y + 1.2)) continue;
-          if (!first("shot/" + actionKey(e))) continue;
-          if (shooterVisible) team.recoil(shooter);
 
           const muzzleMatrix = team.socket(shooter, "muzzle");
           const yaw = world.has(shooter, Motion) ? world.getField(shooter, Motion, "yaw") : 0;
@@ -456,5 +472,7 @@ export function combatEffects(
     }
 
     particleRig.advance(dt);
-  };
+  }
+
+  return { poseInput, sockets };
 }

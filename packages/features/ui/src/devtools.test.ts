@@ -531,6 +531,7 @@ describe("Deliverable 3: Stateful UI HMR runtime", () => {
           }),
         ]);
       },
+      undefined,
       { safeArea: false },
     );
     frames();
@@ -625,6 +626,7 @@ describe("Deliverable 3: Stateful UI HMR runtime", () => {
         const val = hotSignal(7, { name: "val" });
         return Text(() => `Alive:${val()}`);
       },
+      undefined,
       { safeArea: false },
     );
     frames();
@@ -675,6 +677,7 @@ describe("Deliverable 3: Stateful UI HMR runtime", () => {
         const snapshot = n();
         return Text(() => `${snapshot}:${n()}`);
       },
+      undefined,
       { safeArea: false },
     );
     frames();
@@ -717,6 +720,7 @@ describe("Deliverable 3: Stateful UI HMR runtime", () => {
         liveVal = hotSignal(7, { key: "val" });
         return Text(() => `alive:${liveVal()}`);
       },
+      undefined,
       { safeArea: false },
     );
     frames();
@@ -773,12 +777,24 @@ describe("Deliverable 3: Stateful UI HMR runtime", () => {
         ),
       );
 
-    registry.mountHot(ui, "m1", () => mountView(open1, (n) => (m1ModalScroll = n), "Mount1"), {
-      safeArea: false,
-    });
-    registry.mountHot(ui, "m2", () => mountView(open2, (n) => (m2ModalScroll = n), "Mount2"), {
-      safeArea: false,
-    });
+    registry.mountHot(
+      ui,
+      "m1",
+      () => mountView(open1, (n) => (m1ModalScroll = n), "Mount1"),
+      undefined,
+      {
+        safeArea: false,
+      },
+    );
+    registry.mountHot(
+      ui,
+      "m2",
+      () => mountView(open2, (n) => (m2ModalScroll = n), "Mount2"),
+      undefined,
+      {
+        safeArea: false,
+      },
+    );
     frames();
 
     m1ModalScroll.scroll.scrollTo({ x: 15, y: 45 }, false);
@@ -1086,6 +1102,7 @@ describe("Deliverable 3: Stateful UI HMR runtime", () => {
         originalHandle = hotSignal(7, { key: "count" });
         return Text(() => `v:${originalHandle()}`);
       },
+      undefined,
       { safeArea: false },
     );
     frames();
@@ -1127,7 +1144,7 @@ describe("Deliverable 3: Stateful UI HMR runtime", () => {
         ),
       );
 
-    registry.mountHot(ui, "feedMount", () => makeList((n) => (initialScroll = n), "A"), {
+    registry.mountHot(ui, "feedMount", () => makeList((n) => (initialScroll = n), "A"), undefined, {
       safeArea: false,
     });
     frames();
@@ -1182,6 +1199,7 @@ describe("Deliverable 3: Stateful UI HMR runtime", () => {
         liveSig = hotSignal(7, { key: "val" });
         return Text(() => `nz:${liveSig()}`);
       },
+      undefined,
       { safeArea: false },
     );
     frames();
@@ -1222,6 +1240,7 @@ describe("Deliverable 3: Stateful UI HMR runtime", () => {
         liveSig = hotSignal(7, { key: "val", equals: pairEqual });
         return Text(() => `eq:${liveSig()}`);
       },
+      undefined,
       { safeArea: false },
     );
     frames();
@@ -1261,7 +1280,7 @@ describe("Deliverable 3: Stateful UI HMR runtime", () => {
       return Text(() => `${source()}:${derived()}`);
     };
 
-    registry.mountHot(ui, "coupled", factory, { safeArea: false });
+    registry.mountHot(ui, "coupled", factory, undefined, { safeArea: false });
     frames();
     expect(JSON.stringify(inspect(ui.root))).toContain("7:14");
 
@@ -1294,6 +1313,7 @@ describe("Deliverable 3: Stateful UI HMR runtime", () => {
         const state = hotSignal<Payload>({ label: "init", bytes: new Uint8Array() }, { key: "p" });
         return Text(() => state().label);
       },
+      undefined,
       { safeArea: false },
     );
     frames();

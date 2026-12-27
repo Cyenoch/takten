@@ -425,6 +425,16 @@ export function createRoomManager(
     // Single process-level O(1) monotonic u64 epoch scalar (zero per-room epoch map!)
     let nextBundledRoomEpoch = 0n;
     const isDraining = () => Deferred.isDoneUnsafe(drainStarted);
+    const creationBlock = () => {
+      const sample = nowNs();
+      for (const room of activeRooms.values()) {
+        if (room.mode === "replication" && room.ticks.debt(sample) >= 6n)
+          return "host is catching up overdue room ticks";
+      }
+      const count = activeRooms.size + creatingRooms.size;
+      if (count >= maxRooms) return `server room capacity reached (${count}/${maxRooms})`;
+      return undefined;
+    };
 
     const recordClosedState = (
       roomId: string,
@@ -752,27 +762,8 @@ export function createRoomManager(
                   }),
                 };
               }
-              const sample = nowNs();
-              for (const active of activeRooms.values()) {
-                if (active.mode === "replication" && active.ticks.debt(sample) >= 6n) {
-                  return {
-                    ok: false,
-                    error: new RoomCapacityError({
-                      roomId,
-                      reason: "host is catching up overdue room ticks",
-                    }),
-                  };
-                }
-              }
-              if (activeRooms.size + creatingRooms.size >= maxRooms) {
-                return {
-                  ok: false,
-                  error: new RoomCapacityError({
-                    roomId,
-                    reason: `server room capacity reached (${activeRooms.size + creatingRooms.size}/${maxRooms})`,
-                  }),
-                };
-              }
+              const reason = creationBlock();
+              if (reason) return { ok: false, error: new RoomCapacityError({ roomId, reason }) };
 
               const seedBytes = randomBytes(4);
               const randomSeed = new DataView(
@@ -945,7 +936,7 @@ export function createRoomManager(
             }
             yield* Effect.acquireRelease(
               Effect.sync(() =>
-                admission.bindTransportEvents(internal.transport, internal.host, {
+                admission.bindLifecycle({
                   onStart: () => {
                     if (internal.mode === "replication") internal.ticks.start();
                   },
@@ -1082,7 +1073,8 @@ export function createRoomManager(
         else yield* canAcceptSpectatorJoin(room.admission.state, input.playerId);
         const seat = room.admission.ticketSeat(input.playerId, role, input.requestId);
         if (seat instanceof RoomCapacityError) return yield* seat;
-        const deadline = room.admission.ticketDeadline(input.playerId);
+        // Tickets carry whole milliseconds. Never round past a fractional seat deadline.
+        const deadline = Math.floor(room.admission.ticketDeadline(input.playerId));
         if (deadline <= clock.currentTimeMillisUnsafe())
           return yield* new RoomCapacityError({
             roomId: room.roomId,
@@ -1280,7 +1272,7 @@ export function createRoomManager(
           waiting ||= admission.hasVacancy(allocation);
         }
         if (waiting) return "waiting";
-        return activeRooms.size + creatingRooms.size < maxRooms ? "create" : "full";
+        return creationBlock() ? "full" : "create";
       },
       reserveGroup,
       cancelGroup,

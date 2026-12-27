@@ -22,7 +22,7 @@ export const PeerConnectingStatusSchema = Schema.Struct({
 });
 
 export const PeerActiveStatusSchema = Schema.Struct({
-  phase: Schema.Literals(["loading", "ready", "playing", "reconnecting"]),
+  phase: Schema.Literals(["loading", "ready", "playing", "reconnecting", "settled", "waiting"]),
   seat: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   roomId: Schema.NonEmptyString.check(Schema.isMaxLength(256)),
   protocol: Schema.Literal("takten.v1"),
@@ -39,12 +39,14 @@ export const PeerStatusSchema = Schema.Union([
   PeerTerminalStatusSchema,
 ]);
 export type PeerStatus = (typeof PeerStatusSchema)["Type"];
+const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
 
 export const RoomDevStatusSchema = Schema.Struct({
   run: Schema.NonEmptyString,
   source: Schema.Literals(["disk", "session"]),
   revision: Schema.NonEmptyString,
   generation: Schema.NonEmptyString,
+  round: PositiveInt,
   peers: Schema.Struct({
     A: PeerStatusSchema,
     B: PeerStatusSchema,
@@ -54,6 +56,7 @@ export type RoomDevStatus = (typeof RoomDevStatusSchema)["Type"];
 
 export const RoomDevPeerReportSchema = Schema.Struct({
   generation: Schema.NonEmptyString.check(Schema.isMaxLength(128)),
+  round: PositiveInt,
   peer: PeerLabelSchema,
   phase: Schema.Literals([
     "authenticated",
@@ -62,6 +65,10 @@ export const RoomDevPeerReportSchema = Schema.Struct({
     "ready",
     "playing",
     "reconnecting",
+    "cancelled",
+    "settled",
+    "waiting",
+    "withdrawn",
     "ended",
     "failed",
   ]),
@@ -72,6 +79,8 @@ export const RoomDevPeerReportSchema = Schema.Struct({
   reason: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(512))),
   baselineInstalled: Schema.optionalKey(Schema.Boolean),
   startMapped: Schema.optionalKey(Schema.Boolean),
+  requestId: Schema.optionalKey(PositiveInt),
+  pool: Schema.optionalKey(Schema.NonEmptyString.check(Schema.isMaxLength(256))),
   subjectId: Schema.optionalKey(Schema.NonEmptyString.check(Schema.isMaxLength(256))),
   connectionId: Schema.optionalKey(Schema.NonEmptyString.check(Schema.isMaxLength(128))),
 });
@@ -79,6 +88,7 @@ export type RoomDevPeerReport = (typeof RoomDevPeerReportSchema)["Type"];
 
 export const RoomDevReconnectRequestSchema = Schema.Struct({
   generation: Schema.NonEmptyString.check(Schema.isMaxLength(128)),
+  round: PositiveInt,
   peer: PeerLabelSchema,
 });
 
@@ -88,6 +98,7 @@ export type RoomDevAction =
 
 export const RoomDevActionRequestSchema = Schema.Struct({
   generation: Schema.NonEmptyString.check(Schema.isMaxLength(128)),
+  round: Schema.optionalKey(PositiveInt),
   action: Schema.Literals([
     "read",
     "takeover",
@@ -229,22 +240,65 @@ export const RoomAdmissionSchema = Schema.Struct({
   seat: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
 });
 type Admission = typeof RoomAdmissionSchema.Type;
+
+function conflictsWithAdmission(report: RoomDevPeerReport, admission: Admission) {
+  return (
+    (report.seat !== undefined && report.seat !== admission.seat) ||
+    (report.roomId !== undefined && report.roomId !== admission.roomId) ||
+    (report.subjectId !== undefined && report.subjectId !== admission.subjectId) ||
+    (report.roomIncarnation !== undefined &&
+      report.roomIncarnation !== admission.roomIncarnation) ||
+    (report.protocol !== undefined && report.protocol !== "takten.v1")
+  );
+}
+
 type Connection = {
   readonly bridge: WsUpstreamBridge;
   readonly admission: Admission;
-  phase: "admitted" | "loading" | "ready" | "playing";
-};
+} & (
+  | { phase: "awaiting-release"; readonly resolve: (accepted: boolean) => void }
+  | { phase: "admitted" | "loading" | "ready" | "playing" }
+);
 interface Peer {
   status: PeerStatus;
+  readonly cancelled: Set<string>;
+  subjectId?: string;
+  vote?: { readonly requestId: number; readonly pool: string };
   identity?: Admission;
   connection?: Connection;
   lastId?: string;
 }
+const settled = (peer: Peer) => peer.status.phase === "settled" || peer.status.phase === "waiting";
+
+function detachConnection(peer: Peer) {
+  const connection = peer.connection;
+  delete peer.connection;
+  if (connection?.phase === "awaiting-release") connection.resolve(false);
+  return connection?.bridge;
+}
+
+function admit(peer: Peer, bridge: WsUpstreamBridge, admission: Admission) {
+  peer.identity = admission;
+  peer.connection = { bridge, admission, phase: "admitted" };
+}
+
+function rejectHandoff(peer: Peer) {
+  if (peer.connection?.phase === "awaiting-release")
+    detachConnection(peer)?.closeFromDisconnect("previous reservation retained");
+}
+
 const freshPeers = (): Record<PeerLabel, Peer> => ({
-  A: { status: { phase: "connecting" } },
-  B: { status: { phase: "connecting" } },
+  A: { status: { phase: "connecting" }, cancelled: new Set() },
+  B: { status: { phase: "connecting" }, cancelled: new Set() },
 });
 export type RoomLifecycle = "restarting" | "ready" | "failed" | "ended";
+interface RoundDecision {
+  readonly round: number;
+  readonly A: number;
+  readonly B: number;
+  readonly result: "ready" | "mismatch";
+}
+type RoomListener = (phase: RoomLifecycle, status: RoomDevStatus, decision?: RoundDecision) => void;
 const credential = () => randomBytes(32).toString("hex");
 
 export class RoomDevController {
@@ -253,9 +307,12 @@ export class RoomDevController {
   private currentGeneration: string = randomUUID();
   private phase: RoomLifecycle = "restarting";
   private peers = freshPeers();
+  private roster: "pending" | "locked" = "pending";
+  private decision: RoundDecision | undefined;
+  private readonly retiredIncarnations = new Set<string>();
   private admissions = new AbortController();
   private readonly meta: RoomDevMeta;
-  private readonly listeners = new Set<(phase: RoomLifecycle, status: RoomDevStatus) => void>();
+  private readonly listeners = new Set<RoomListener>();
   private publicOrigin?: string;
   private launchCode = credential();
   private ownerSession = "";
@@ -272,6 +329,10 @@ export class RoomDevController {
 
   get generation() {
     return this.currentGeneration;
+  }
+
+  get round() {
+    return this.retiredIncarnations.size + 1;
   }
 
   get origin() {
@@ -302,18 +363,21 @@ export class RoomDevController {
     this.publicOrigin = origin;
   }
 
-  isAdmissionReady() {
-    return this.phase === "ready" && this.origin !== undefined;
+  isAdmissionReady(label?: PeerLabel, connectionId?: string) {
+    if (this.phase !== "ready" || !this.origin) return false;
+    if (!label) return true;
+    const peer = this.peers[label];
+    return !settled(peer) && !(connectionId && peer.cancelled.has(connectionId));
   }
 
-  subscribe(listener: (phase: RoomLifecycle, status: RoomDevStatus) => void) {
+  subscribe(listener: RoomListener) {
     this.listeners.add(listener);
-    listener(this.phase, this.status());
+    listener(this.phase, this.status(), this.decision);
     return () => this.listeners.delete(listener);
   }
 
   private publish() {
-    for (const listener of this.listeners) listener(this.phase, this.status());
+    for (const listener of this.listeners) listener(this.phase, this.status(), this.decision);
   }
 
   /** Only the original launch can acquire a session. A session can renew across backend replacements. */
@@ -377,6 +441,8 @@ export class RoomDevController {
     if (this.isDisposed) return this.generation;
     this.phase = "restarting";
     this.currentGeneration = nextGeneration;
+    this.roster = "pending";
+    this.retiredIncarnations.clear();
     this.currentControllerToken = credential();
     this.release();
     this.admissions = new AbortController();
@@ -401,10 +467,11 @@ export class RoomDevController {
   private release(status?: PeerStatus) {
     const previous = this.peers;
     this.peers = freshPeers();
+    this.decision = undefined;
     this.admissions.abort();
     for (const label of PEER_LABELS) {
       if (status) this.peers[label].status = status;
-      previous[label].connection?.bridge.closeFromDisconnect("room generation ended");
+      detachConnection(previous[label])?.closeFromDisconnect("room generation ended");
     }
   }
 
@@ -417,9 +484,11 @@ export class RoomDevController {
   }
 
   activeBridgeCount(label?: PeerLabel): number {
-    return label === undefined
-      ? PEER_LABELS.filter((peer) => this.peers[peer].connection).length
-      : Number(!!this.peers[label].connection);
+    const active = (peer: PeerLabel) => {
+      const connection = this.peers[peer].connection;
+      return connection !== undefined && connection.phase !== "awaiting-release";
+    };
+    return label === undefined ? PEER_LABELS.filter(active).length : Number(active(label));
   }
 
   registerPeerBridge(
@@ -428,39 +497,51 @@ export class RoomDevController {
     bridge: WsUpstreamBridge,
     id: string,
     admission: Admission,
-  ): boolean {
-    if (!this.isAdmissionReady() || generation !== this.generation) {
-      bridge.closeFromDisconnect("room generation ended");
+  ): boolean | Promise<boolean> {
+    if (!this.isAdmissionReady(label, id) || generation !== this.generation) {
+      bridge.closeFromDisconnect("room admission ended");
       return false;
     }
     const peer = this.peers[label];
-    if (peer.connection || peer.lastId === id) {
+    if (peer.connection || (peer.identity && peer.lastId === id)) {
       this.failGeneration(generation, "Peer " + label + ": conflicting room connections");
       bridge.closeFromDisconnect("conflicting room connections");
       return false;
     }
-    const other = this.peers[label === "A" ? "B" : "A"].identity;
+    const partner = this.peers[label === "A" ? "B" : "A"];
+    const other = partner.identity;
     const own = peer.identity;
     if (
+      this.retiredIncarnations.has(admission.roomIncarnation) ||
+      (peer.subjectId !== undefined && peer.subjectId !== admission.subjectId) ||
+      partner.subjectId === admission.subjectId ||
       (own &&
-        (own.subjectId !== admission.subjectId ||
-          own.seat !== admission.seat ||
+        (own.seat !== admission.seat ||
           own.roomId !== admission.roomId ||
           own.roomIncarnation !== admission.roomIncarnation)) ||
       (other &&
-        (other.subjectId === admission.subjectId ||
-          other.seat === admission.seat ||
-          other.roomId !== admission.roomId ||
-          other.roomIncarnation !== admission.roomIncarnation))
+        (other.roomId !== admission.roomId ||
+          other.roomIncarnation !== admission.roomIncarnation ||
+          (other.seat === admission.seat &&
+            (own || partner.connection || this.roster === "locked"))))
     ) {
       this.failGeneration(generation, "Peer " + label + ": authenticated room or seat mismatch");
       bridge.closeFromDisconnect("authenticated room or seat mismatch");
       return false;
     }
-    peer.identity = admission;
+    peer.subjectId = admission.subjectId;
     peer.lastId = id;
-    peer.connection = { bridge, admission, phase: "admitted" };
     if (peer.status.phase !== "reconnecting") peer.status = { phase: "admitting" };
+    // The upstream 101 and the previous holder's cancellation travel over different channels.
+    // Keep the disconnected reservation authoritative until its exact attempt is released.
+    if (other?.seat === admission.seat) {
+      const { promise, resolve } = Promise.withResolvers<boolean>();
+      peer.connection = { phase: "awaiting-release", bridge, admission, resolve };
+      this.publish();
+      return promise;
+    }
+    rejectHandoff(partner);
+    admit(peer, bridge, admission);
     this.publish();
     return true;
   }
@@ -468,10 +549,45 @@ export class RoomDevController {
   unregisterPeerBridge(label: PeerLabel, bridge: WsUpstreamBridge) {
     const peer = this.peers[label];
     if (peer.connection?.bridge !== bridge) return;
-    delete peer.connection;
-    if ("seat" in peer.status) peer.status = { ...peer.status, phase: "reconnecting" };
-    else peer.status = { phase: "connecting" };
+    detachConnection(peer);
+    if (!settled(peer)) {
+      peer.status =
+        "seat" in peer.status ? { ...peer.status, phase: "reconnecting" } : { phase: "connecting" };
+    }
+    this.decideRound();
     this.publish();
+  }
+
+  /** Either the last vote or the last bridge closing can release both waiters. */
+  private decideRound() {
+    const { A, B } = this.peers;
+    if (
+      A.status.phase !== "waiting" ||
+      B.status.phase !== "waiting" ||
+      !A.identity ||
+      !B.identity ||
+      !A.vote ||
+      !B.vote
+    )
+      return;
+    const samePool = A.vote.pool === B.vote.pool;
+    if (samePool && (A.connection || B.connection)) return;
+    this.decision = {
+      round: this.round,
+      A: A.vote.requestId,
+      B: B.vote.requestId,
+      result: samePool ? "ready" : "mismatch",
+    };
+    if (!samePool) {
+      A.status = { ...A.status, phase: "settled" };
+      B.status = { ...B.status, phase: "settled" };
+      return;
+    }
+    this.retiredIncarnations.add(A.identity.roomIncarnation);
+    this.roster = "pending";
+    this.peers = freshPeers();
+    this.peers.A.subjectId = A.identity.subjectId;
+    this.peers.B.subjectId = B.identity.subjectId;
   }
 
   disconnectPeer(generation: string, label: PeerLabel): RoomDevDisconnectResult {
@@ -496,47 +612,106 @@ export class RoomDevController {
       status: this.status(),
     });
     if (!this.isAdmissionReady()) return invalid("generation inactive");
+    if (report.round !== this.round) return invalid("stale round");
     const peer = this.peers[report.peer];
+    const partner = this.peers[report.peer === "A" ? "B" : "A"];
     const conn = peer.connection;
+    const attempt = peer.identity ?? conn?.admission;
     const fail = (reason: string): RoomDevReportResult => {
       this.failGeneration(report.generation, "Peer " + report.peer + ": " + reason);
       return { ok: false, code: "mismatch", reason, status: this.status() };
     };
-    if (!peer.lastId && (report.phase === "authenticated" || report.phase === "admitting")) {
-      if (peer.status.phase !== "connecting" && peer.status.phase !== "authenticated")
-        return invalid("admission already in progress");
+    if (report.phase === "admitting") {
+      if (!report.connectionId || peer.cancelled.has(report.connectionId))
+        return invalid("invalid connection attempt");
+      // An upgrade can complete before its view's ordered POST reaches the controller.
+      if (attempt)
+        return peer.lastId === report.connectionId
+          ? { ok: true, status: this.status() }
+          : invalid("admission already in progress");
+      peer.lastId = report.connectionId;
+      peer.status = { phase: "admitting" };
+      this.publish();
+      return { ok: true, status: this.status() };
+    }
+    if (report.phase === "authenticated" && !report.connectionId && !peer.lastId) {
       peer.status = { phase: report.phase };
       this.publish();
       return { ok: true, status: this.status() };
     }
-    // Recovery requests run after the old socket has closed. A failure belongs to the
-    // recovery attempt only while no replacement has been admitted.
-    if (
-      report.phase === "failed" &&
-      !conn &&
-      report.connectionId === undefined &&
-      peer.status.phase === "reconnecting"
-    )
-      return fail("room recovery failed");
     if (report.connectionId !== peer.lastId) return invalid("stale connection");
-    if (peer.lastId && !conn) return invalid("connection closed");
+    if (report.phase === "cancelled") {
+      if (this.roster === "locked") return invalid("room roster already active");
+      if (
+        !report.connectionId ||
+        !report.roomIncarnation ||
+        (attempt && conflictsWithAdmission(report, attempt))
+      )
+        return invalid("unconfirmed room admission");
+      // A cancelled upgrade may still be in flight, even if the view never observed open.
+      peer.cancelled.add(report.connectionId);
+      delete peer.lastId;
+      delete peer.identity;
+      peer.status = { phase: "authenticated" };
+      detachConnection(peer)?.closeFromDisconnect("reservation cancelled");
+      const pending = partner.connection;
+      if (pending?.phase === "awaiting-release") {
+        admit(partner, pending.bridge, pending.admission);
+        pending.resolve(true);
+      }
+      this.publish();
+      return { ok: true, status: this.status() };
+    }
+    if (report.phase === "settled" || report.phase === "waiting" || report.phase === "withdrawn") {
+      const admission = peer.identity;
+      if (
+        !admission ||
+        (report.phase === "settled" && report.roomIncarnation === undefined) ||
+        conflictsWithAdmission(report, admission)
+      )
+        return invalid("unconfirmed room admission");
+      if (report.phase !== "settled" && !settled(peer)) return invalid("player has not settled");
+      if (report.phase === "settled" && settled(peer)) return { ok: true, status: this.status() };
+      if (report.phase === "waiting") {
+        const { requestId, pool } = report;
+        if (!requestId || !pool) return invalid("missing rematch request or pool");
+        if (peer.status.phase === "waiting" || (peer.vote && requestId <= peer.vote.requestId))
+          return invalid("stale rematch request");
+        peer.vote = { requestId, pool };
+      } else if (
+        report.phase === "withdrawn" &&
+        (peer.status.phase !== "waiting" || report.requestId !== peer.vote?.requestId)
+      ) {
+        return invalid("stale withdrawal");
+      }
+      this.roster = "locked";
+      rejectHandoff(partner);
+      peer.status = {
+        phase: report.phase === "waiting" ? "waiting" : "settled",
+        seat: admission.seat,
+        roomId: admission.roomId,
+        protocol: "takten.v1",
+      };
+      this.decideRound();
+      this.publish();
+      return { ok: true, status: this.status() };
+    }
+    if (settled(peer)) return invalid("player already settled");
+    if (peer.identity && !conn) return invalid("connection closed");
     if (report.phase === "reconnecting") return invalid("the proxy still has an open connection");
     if (report.phase === "failed" || report.phase === "ended") {
       const reason = report.reason;
       return fail(
-        reason && /^(?:login|match|resume) failed \([0-9]{1,3}\)$/.test(reason)
+        reason && /^(?:login|match) failed \([0-9]{1,3}\)$/.test(reason)
           ? reason
           : "Game startup or admission ended",
       );
     }
     if (!conn?.bridge.isOpen) return invalid("missing active room connection");
-    const { seat, roomId, roomIncarnation, subjectId } = conn.admission;
     if (
-      report.seat !== seat ||
-      (report.roomId !== undefined && report.roomId !== roomId) ||
-      (report.subjectId !== undefined && report.subjectId !== subjectId) ||
-      (report.roomIncarnation !== undefined && report.roomIncarnation !== roomIncarnation) ||
-      report.protocol !== "takten.v1"
+      report.seat === undefined ||
+      report.protocol === undefined ||
+      conflictsWithAdmission(report, conn.admission)
     )
       return fail("session evidence mismatch");
     switch (report.phase) {
@@ -546,6 +721,7 @@ export class RoomDevController {
       case "ready":
         if (conn.phase !== "loading" || !report.baselineInstalled)
           return invalid("missing baseline");
+        this.roster = "locked";
         break;
       case "playing":
         if (conn.phase !== "ready" || !report.startMapped || !report.baselineInstalled)
@@ -555,6 +731,7 @@ export class RoomDevController {
         return invalid("unexpected phase");
     }
     conn.phase = report.phase;
+    const { seat, roomId } = conn.admission;
     peer.status = { phase: report.phase, seat, roomId, protocol: "takten.v1" };
     this.publish();
     return { ok: true, status: this.status() };
@@ -564,6 +741,7 @@ export class RoomDevController {
     return {
       ...this.meta,
       generation: this.generation,
+      round: this.round,
       peers: { A: { ...this.peers.A.status }, B: { ...this.peers.B.status } },
     };
   }

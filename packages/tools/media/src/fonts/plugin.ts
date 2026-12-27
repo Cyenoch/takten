@@ -233,8 +233,13 @@ export const characters = ${JSON.stringify(characters, null, 2)} as const;
                 dropTables: VERTICAL_TABLES,
                 ...(found.axes && { variationAxes: found.axes }),
               };
-              const subset = await cached(project, "font", bytes, { characters, options }, () =>
-                subsetFont(Buffer.from(bytes), characters, options),
+              const subset = await cached(
+                project,
+                "font",
+                bytes,
+                { characters, options },
+                () => subsetFont(Buffer.from(bytes), characters, options),
+                context.signal,
               );
               return {
                 // With both extensions, so that `body.ttf` and `body.woff2` do not become one file.

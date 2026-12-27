@@ -172,6 +172,7 @@ test("MSDF/MTSDF textures enforce alphaMode: no-premultiply-alpha across texture
         const fakeImage = { width: 128, height: 128 } as HTMLImageElement;
         const loader = yield* createTextureLoader(
           {
+            fetchBytes: Effect.die,
             loadImage: () => Effect.succeed({ width: 128, height: 128, source: fakeImage }),
             texturePath: (p) => p,
           },
@@ -564,6 +565,7 @@ test("end-to-end parsed .fnt mtsdf BMFont flows into render-pixi GPU MTSDF shade
           const assets = app.get(Assets);
           const texLoader = yield* createTextureLoader(
             {
+              fetchBytes: Effect.die,
               loadImage: (path) =>
                 path === "fonts/ui_0.png"
                   ? Effect.succeed({ width: 128, height: 128, source: pageImage })

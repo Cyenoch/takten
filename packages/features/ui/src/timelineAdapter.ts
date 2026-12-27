@@ -1,6 +1,6 @@
 import { v2 } from "@takten/math";
 
-import { isInside, markPaint, type UiNode } from "./node";
+import { isInside, markPaint, setConcealed, type UiNode } from "./node";
 import type { Ui } from "./ui";
 
 export const UI_TIMELINE_PROPERTIES = [
@@ -192,11 +192,7 @@ export function createUiNodeTimelineAdapter(options: UiNodeTimelineAdapterOption
           `[ui] UiNodeTimelineAdapter(${timeline}): target "${targetId}".visible expects boolean, got ${typeof value}`,
         );
       }
-      const concealed = !value;
-      if (node.concealed !== concealed) {
-        node.concealed = concealed;
-        markPaint(node);
-      }
+      setConcealed(node, !value);
       return;
     }
 

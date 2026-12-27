@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 
-import { badConnection, type BadConnectionOptions, type TransportEvent } from "./index";
+import {
+  badConnection,
+  MemoryNetwork,
+  type BadConnectionOptions,
+  type TransportEvent,
+} from "./index";
 import type { Transport } from "./transport";
 
 /** A transport that only notes what reaches it, and what it was told to do. */
@@ -61,6 +66,28 @@ test("messages get lost and overtake each other, but never the reliable ones", (
   expect(unreliable.length).toBeGreaterThan(25);
   expect(unreliable.length).toBeLessThan(48);
   expect(unreliable).not.toEqual(unreliable.toSorted((a, b) => a - b));
+});
+
+test("an ordered simulator keeps ordinary messages in order over a lossy transport", () => {
+  const net = new MemoryNetwork({ lossy: true });
+  const host = badConnection(net.host(), { clock: performance, lossy: false });
+  const client = net.join();
+  const received: number[] = [];
+  client.onEvent((event) => {
+    if (event.type === "message") received.push(event.bytes[0]!);
+  });
+  net.advance(0);
+  net.conditions = { ...net.conditions, latency: 20, loss: 1 };
+  expect(host.send(client.id, Uint8Array.of(1), false)).toBe("accepted");
+  vi.runAllTimers();
+  net.conditions = { ...net.conditions, latency: 0, loss: 0, duplicate: 1 };
+  host.send(client.id, Uint8Array.of(2), false);
+  host.send(client.id, Uint8Array.of(3), true);
+  vi.runAllTimers();
+  net.advance(59);
+  expect(received).toEqual([]);
+  net.advance(1);
+  expect(received).toEqual([1, 2, 3]);
 });
 
 test("nothing passes a cut connection, and afterwards the reliable messages arrive in order", () => {

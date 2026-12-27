@@ -1,6 +1,8 @@
 /** What a shipped game needs of `@takten/scene`: no registry, parser, migrations or editor hints. */
 export {
   presentationRevision,
+  onInitialPresentation,
+  prepareScenePresentation,
   refreshScenePresentation,
   presentationOf,
   sourceOfPresentation,

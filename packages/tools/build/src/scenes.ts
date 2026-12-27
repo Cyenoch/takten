@@ -17,6 +17,7 @@ import type { GeneratedDocuments } from "./projectTypes";
 import {
   collisionPlacements,
   compileDocuments,
+  compileNavigation3D,
   compileSceneData,
   type ExtraRunContent,
   type TextFiles,
@@ -37,9 +38,7 @@ export async function compileServerDocuments(
   const { registry, navigation3D: recipes = [] } = await loadAuthoring(project, modules);
   const { documents } = await loadDocuments(filesIn(project, project.root, paths), registry, paths);
   const fixedOccurrences3D = collisionPlacements(documents, registry);
-  const navigation3D = recipes.length
-    ? (await import("./navigation3d")).bakeMaps3D(recipes, fixedOccurrences3D)
-    : undefined;
+  const navigation3D = await compileNavigation3D(project.root, recipes, fixedOccurrences3D);
   return {
     ...compileSceneData(documents, registry),
     fixedOccurrences3D,
@@ -98,6 +97,7 @@ export async function compileScenes(
       ? (sources.get(path.slice(assetFiles.folder.length)) ?? join(project.root, path))
       : join(project.root, path);
   const documents = await compileDocuments(
+    project.root,
     authoring,
     { ...projectFiles, readText: (path) => readText(logicalFile(path)) },
     { ...assetFiles, readText: (path) => readText(sources.get(path)!) },
@@ -216,7 +216,7 @@ export async function compileScenes(
         if (layers) await checkEffectModel(path, result, layers);
         models.set(path, result);
       }
-      await verifyLevels(levels, models);
+      await verifyLevels(project.root, levels, models);
       for (const variant of variants) {
         const asset = models.get(variant.path);
         if (!asset)

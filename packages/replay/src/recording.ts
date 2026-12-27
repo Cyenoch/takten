@@ -47,23 +47,6 @@ export interface Recording {
 
 export const FORMAT_VERSION = 3;
 
-export type ReplayErrorCode =
-  | "BAD_FORMAT"
-  | "LAYOUT_MISMATCH"
-  | "SETUP_MISMATCH"
-  /** The App cannot go back in time: a backend keeps state that snapshots do not cover. */
-  | "CANNOT_RESTORE";
-
-export class ReplayError extends Error {
-  readonly code: ReplayErrorCode;
-
-  constructor(code: ReplayErrorCode, message: string) {
-    super(`[replay:${code}] ${message}`);
-    this.name = "ReplayError";
-    this.code = code;
-  }
-}
-
 export function hex(hash: number): string {
   return hash.toString(16).padStart(8, "0");
 }

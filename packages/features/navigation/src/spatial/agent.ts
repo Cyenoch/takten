@@ -48,7 +48,7 @@ export const NavAgent3D = defineComponent(
     continuation: bool(),
     suffixHead: u16(),
     suffixCount: u16(),
-    suffixRequired: u16(),
+    suffixRequired: u32(),
     suffixAvailable: u16(),
     refill: bool(),
     goalX: f64(),

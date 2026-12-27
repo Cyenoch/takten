@@ -16,7 +16,7 @@ async function measure(target?: BuildTarget) {
   try {
     const { app } = game;
     const { world } = app;
-    const history = new SnapshotRing(world, 60, { storage: "pages", maxBytes: 64 * 1024 ** 2 });
+    const history = new SnapshotRing(world, 60, { storage: "pages" });
     const full = new SnapshotBuffer();
     let largest = 0;
     const events: unknown[] = [];
