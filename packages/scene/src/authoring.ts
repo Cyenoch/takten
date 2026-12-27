@@ -1,5 +1,6 @@
 import type { AnyComponentDef, ExclusiveRelationDef } from "@takten/ecs";
 
+import type { EntityDomain } from "./document";
 import type { JsonValue } from "./json";
 import type { SpatialSpawnValidator } from "./load";
 import { KeepOnSceneSwitch } from "./members";
@@ -95,11 +96,13 @@ type AuthoringEntries<TDefs extends readonly AnyComponentDef[]> = {
 /** Whether a component was registered by an engine built-in package or by the user project. */
 export type ComponentSource = "builtin" | "project";
 
+/** Specify the domain when both Worlds can own the same component on a mixed anchor. */
 export type ReportResolvedIssue = (
   entity: string,
   component: string,
   field: string,
   message: string,
+  domain?: EntityDomain,
 ) => void;
 
 /** The physics authoring package also supplies the shapes for viewport inspection. */

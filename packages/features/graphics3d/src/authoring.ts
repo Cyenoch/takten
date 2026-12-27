@@ -1,7 +1,13 @@
 import { materialTextureKind } from "@takten/assets";
 import { blendModes } from "@takten/render";
 import { Camera3D } from "@takten/camera";
-import { componentFieldValue, defineBuiltinAuthoring, definePreset } from "@takten/scene";
+import {
+  componentFieldValue,
+  defineBuiltinAuthoring,
+  definePreset,
+  type EntityDomain,
+  type JsonObject,
+} from "@takten/scene";
 import { Transform3D } from "@takten/transform";
 
 import {
@@ -88,31 +94,35 @@ export const authoring = defineBuiltinAuthoring({
       const entity = entities.get(id);
       return entity?.presentation ?? entity?.components;
     };
-    for (const [id, entity] of entities) {
-      const components = entity.presentation ?? entity.components;
-      const light = components.Light3D;
-      if (light?.bakedShadow) {
+    function checkLight(id: string, light: JsonObject, domain: EntityDomain) {
+      const invalid = (field: string, message: string) =>
+        report(id, "Light3D", field, message, domain);
+      if (light.bakedShadow) {
         if (light.kind !== "directional")
-          report(id, "Light3D", "bakedShadow", "a baked shadow needs a directional light");
+          invalid("bakedShadow", "a baked shadow needs a directional light");
         if (materialTextureKind(String(light.bakedShadow)) !== "layers")
-          report(id, "Light3D", "bakedShadow", "expected a .layers.png depth field");
+          invalid("bakedShadow", "expected a .layers.png depth field");
       }
-      if (light?.castShadow) {
-        const distance = (key: string) =>
-          Math.fround(Number(componentFieldValue(lightType, light, key)));
-        const near = distance("shadowNear");
-        if (light.kind === "directional") {
-          if (!(near > 0)) report(id, "Light3D", "shadowNear", "shadowNear must be positive");
-          if (!(distance("shadowFar") > near))
-            report(id, "Light3D", "shadowFar", "shadowFar must exceed shadowNear");
-          if (!(distance("shadowSize") > 0))
-            report(id, "Light3D", "shadowSize", "shadowSize must be positive");
-        } else if (light.kind === "point" || light.kind === "spot") {
-          const range = distance("range");
-          if (range > 0 && !(near > 0 && near < range))
-            report(id, "Light3D", "shadowNear", "shadowNear must be positive and below range");
-        }
+      if (!light.castShadow) return;
+      const distance = (key: string) =>
+        Math.fround(Number(componentFieldValue(lightType, light, key)));
+      const near = distance("shadowNear");
+      if (light.kind === "directional") {
+        if (!(near > 0)) invalid("shadowNear", "shadowNear must be positive");
+        if (!(distance("shadowFar") > near))
+          invalid("shadowFar", "shadowFar must exceed shadowNear");
+        if (!(distance("shadowSize") > 0)) invalid("shadowSize", "shadowSize must be positive");
+      } else if (light.kind === "point" || light.kind === "spot") {
+        const range = distance("range");
+        if (range > 0 && !(near > 0 && near < range))
+          invalid("shadowNear", "shadowNear must be positive and below range");
       }
+    }
+    for (const [id, entity] of entities) {
+      if (entity.components.Light3D)
+        checkLight(id, entity.components.Light3D, entity.domain ?? "game");
+      if (entity.presentation?.Light3D) checkLight(id, entity.presentation.Light3D, "presentation");
+      const components = entity.presentation ?? entity.components;
       const range = components.VisibilityRange3D;
       if (range) {
         if (range.far && Number(range.far) <= Number(range.near ?? 0))

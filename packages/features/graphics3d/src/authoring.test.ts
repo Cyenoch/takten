@@ -6,6 +6,7 @@ import {
   ComponentRegistry,
   fieldApplies,
   parseDocument,
+  resolveDocument,
   serializeDocument,
 } from "@takten/scene";
 import { authoring as transform } from "@takten/transform/authoring";
@@ -103,6 +104,30 @@ test("shadow volumes validate active planes with their effective component defau
   expect(() => build({ kind: "point", range: 2, shadowFar: 0 })).not.toThrow();
   expect(() => build({ kind: "spot", range: 0, shadowNear: 0 })).not.toThrow();
   expect(() => build({ castShadow: false, shadowNear: 0 })).not.toThrow();
+});
+
+test("mixed anchors report invalid shadows on the light that owns each field", () => {
+  const sun = { kind: "directional", castShadow: true, shadowNear: 0 };
+  const visual = { kind: "spot", bakedShadow: "sun.layers.png" };
+  const entities = {
+    beacon: {
+      Transform3D: {},
+      Light3D: sun,
+      presentation: { components: { Light3D: visual } },
+    },
+    lamp: {
+      Transform3D: {},
+      Light3D: sun,
+      presentation: { components: { Interior3D: {} } },
+    },
+  };
+  const document = parseDocument(JSON.stringify({ entities }), file, registry);
+  const result = resolveDocument(new Map([[file, document]]), registry, file);
+  expect(result.diagnostics.map((issue) => issue.path)).toEqual([
+    "/entities/beacon/Light3D/shadowNear",
+    "/entities/beacon/presentation/components/Light3D/bakedShadow",
+    "/entities/lamp/Light3D/shadowNear",
+  ]);
 });
 
 function open() {

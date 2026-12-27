@@ -913,8 +913,9 @@ function finish(
         code: "invalid-field",
       });
   });
-  memo.registry.validateResolved(entities, (id, component, field, message) => {
-    const mixed = !!entities.get(id)?.presentation?.[component];
+  memo.registry.validateResolved(entities, (id, component, field, message, domain) => {
+    const entity = entities.get(id);
+    const mixed = domain !== "game" && !!entity?.presentation?.[component];
     const { file: origin, path: source } = location(id, component, field, mixed);
     const path = jsonPointer([
       ...source,
@@ -924,7 +925,7 @@ function finish(
     ]);
     // The source check already identified an unresolved catalog name at this field.
     const type = memo.registry.get(component)?.fields.get(field);
-    const value = entities.get(id)?.components[component]?.[field];
+    const value = (mixed ? entity.presentation : entity?.components)?.[component]?.[field];
     if (
       type?.kind === "enum" &&
       type.deferred &&
