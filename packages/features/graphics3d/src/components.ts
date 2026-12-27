@@ -183,11 +183,11 @@ export const Light3D = defineComponent("Light3D", {
   shadowCascadeBlend: f32(0.1),
   /** World units to include toward the sun beyond each view slice. */
   shadowCasterMargin: f32(40),
-  /** Side length of a single directional shadow volume. */
+  /** Side length of a single directional shadow volume. Must be positive when casting shadows. */
   shadowSize: f32(10),
-  /** Positive near distance. A local light uses range as its far distance. */
+  /** Shadow maps require a value above zero and below shadowFar for a sun or range for a local light. */
   shadowNear: f32(0.1),
-  /** Far plane of a single map, or maximum view depth for cascades. */
+  /** Far plane of a single map or maximum cascade depth. Must exceed shadowNear when casting shadows. */
   shadowFar: f32(100),
 });
 
@@ -201,7 +201,7 @@ export const Environment3D = defineComponent("Environment3D", {
   shadows: bool(true),
   /** Screen-space occlusion of indirect diffuse and specular light, from 0 (off) to 1. */
   aoStrength: f32(0),
-  /** Positive world-space search radius for indirect occlusion, in metres. */
+  /** World-space search radius for indirect occlusion. */
   aoRadius: f32(0.75),
 });
 

@@ -212,3 +212,222 @@ A new standalone 3D example SHALL expose six repeatable effects in one playable 
 
 - **WHEN** a player selects any of the six actions independently and runs the same recorded command from the same setup on another supported profile
 - **THEN** the example restores the required actors, executes the action through its normal rules, reproduces gameplay outcomes and identifies the selected live or baked visual layers
+
+### Requirement: Cascaded directional shadows with stabilization and blending
+
+Shadow-casting directional lights SHALL support quality-tiered Cascaded Shadow Maps (1 to 4 practical-split cascades) with per-cascade world-texel snapping, near-plane caster margin extrusion, per-cascade texel-scaled normal-offset bias, smooth cascade-border transition blending and distance shadow fade across WebGL2 and WebGPU.
+
+#### Scenario: Wide sunlit valley from feet to horizon
+
+- **WHEN** a perspective camera pans and orbits across a 120-metre terrain with near foreground props, tall occluders behind the camera's near cascade slice, and distant structures under a high-quality directional shadow light
+- **THEN** close shadows retain sharp texel density without sub-pixel edge crawling during sub-texel camera motion, tall casters outside the camera's near slice still cast complete shadows, cascade transitions blend without hard seam lines, and shadows fade smoothly at the configured shadow reach
+
+### Requirement: Bounded local spot and point light shadows
+
+`Light3D.castShadow` SHALL be supported for `SpotLight` (and opt-in `PointLight` on high quality) under a quality-tiered active caster budget prioritized by `Light3D.priority`, frustum visibility and screen-space contribution. Exceeding the active caster cap SHALL disable shadows on lower-priority lights without dropping their direct illumination or corrupting other views.
+
+#### Scenario: Prioritized interior spotlights under a caster budget
+
+- **WHEN** six shadow-casting spotlights illuminate a scene on a quality tier allowing two local shadow casters, with two high-priority spotlights in front of the camera and one higher-intensity spotlight behind the camera
+- **THEN** the two visible high-priority spotlights cast aligned shadows into the view, the remaining lights still contribute direct illumination without shadows, and shadow memory metrics charge only the admitted local maps
+
+### Requirement: Frustum-culled local light admission
+
+Before enforcing the per-view local light limit (`4 / 8 / 16` by quality tier), the renderer SHALL cull bounded `PointLight` spheres and `SpotLight` cones against the view frustum so lights outside the camera view cannot evict visible lights from the active light list.
+
+#### Scenario: Off-screen high-intensity lights behind the camera
+
+- **WHEN** twenty bright bounded point lights sit behind the camera while four dimmer bounded point lights illuminate props directly in front of the camera on a quality tier capped at four local lights
+- **THEN** all four visible lights illuminate the foreground props and the diagnostic report attributes omitted counts without letting behind-camera lights displace visible ones
+
+### Requirement: Single-pass opaque rendering with demand-driven snapshot copy
+
+When a spatial view contains translucent shaders, soft intersections or volumetrics that read opaque color or depth, the renderer SHALL draw opaque, masked and hashed geometry once into the primary linear target and populate the opaque snapshot via a GPU copy or resolve before drawing translucent consumers, incurring zero duplicate opaque shading passes.
+
+#### Scenario: Opaque scene with soft particles and refraction lenses
+
+- **WHEN** a 3D view containing 100 opaque props, ten overlapping refraction lenses and a depth-fading plume renders on WebGL2 and WebGPU
+- **THEN** draw-call diagnostics record exactly one opaque pass per frame (matching an effect-free baseline for opaque draws), all lenses and plumes read the completed opaque color and depth, and output pixels match the reference within tolerance
+
+#### Scenario: Transparent casters and foreground occlusion under MSAA
+
+- **WHEN** a shadow-casting mesh has masked, hashed and transparent slots, ordinary glass precedes a refracting surface, and opaque geometry covers part of that surface
+- **THEN** each eligible slot draws once per required shadow map and main color pass, the refracted color includes the masked and hashed slots and excludes the glass, and the foreground keeps its original depth coverage
+
+#### Scenario: Per-view snapshot demand and screenshot reuse
+
+- **WHEN** consumers request only color, only depth or both, and a viewport with helpers is captured twice at the same displayed step
+- **THEN** the renderer transfers only requested inputs on the GPU, shares one budget charge between the view's consumers, refreshes helper-free inputs for the first screenshot and reuses them for the second
+- **AND** a view with no eligible readers releases its snapshot and spends no capture budget
+
+### Requirement: Cross-backend atmosphere and decal normal parity
+
+WebGPU spatial views SHALL execute the same analytical exponential height fog, distance start, additive attenuation, horizon blending with the visible panorama or view clear color and directional shadow distance fade as WebGL2. Managed unlit programs SHALL retain ownership of their final color. Projected `Decal3D` normal maps SHALL perturb receiver normals on both WebGL2 and WebGPU without dropping normals or throwing missing-support errors on lit receivers.
+
+#### Scenario: Height fog, horizon blend and normal-mapped decals across backends
+
+- **WHEN** the same 3D valley scene with combined height-and-distance fog, a rotated equirectangular sky, shadow distance fade, an additive beam and a normal-mapped ground decal renders on WebGL2 and WebGPU
+- **THEN** both captures match within declared pixel tolerances for fog density, horizon sky transition, additive attenuation, shadow fade and lit decal surface normals
+
+### Requirement: Zero-recompile dynamic decal range updates
+
+Spawning, moving or expiring projected `Decal3D` instances on a receiver SHALL update uniform range parameters without cloning receiver materials or triggering GLSL/WGSL shader recompilation once the receiver's active texture-slot layout is cached.
+
+#### Scenario: Spawning and expiring footprints on terrain
+
+- **WHEN** twenty sequential decals spawn and expire across a lit terrain receiver over sixty frames
+- **THEN** shader compilation and material clone counters remain flat after the initial texture-slot layout warms up, and every active decal renders in authored order
+
+### Requirement: Capability-gated reversed-Z depth precision
+
+The spatial renderer SHALL enable reversed-Z depth (`near -> 1`, `far -> 0`, `GreaterEqualDepth`) on WebGPU and on WebGL2 devices supporting `EXT_clip_control` and 32-bit float depth attachments, while retaining standard depth transparently on unextended WebGL2 devices without changing visible scene geometry or depth-based effects.
+
+#### Scenario: Distant coplanar surfaces and depth reconstruction across depth modes
+
+- **WHEN** a perspective camera with `near = 0.1` and `far = 2000` views distant closely spaced roof and road surfaces, decals, cutaways and depth-fading plumes on a reversed-Z host and a standard-depth WebGL2 host
+- **THEN** the reversed-Z host displays the nearer of two overlapping surfaces 1 cm apart at 1500 m in either submission order and picks that same surface
+- **AND** both conventions reconstruct decal coverage, focus cutaways and depth gaps within the precision of their respective attachments
+
+#### Scenario: First frame, held views and device replacement
+
+- **WHEN** perspective and orthographic cameras render on low and high quality, a texture view holds its image, and the active graphics context is lost and restored
+- **THEN** projection, culling, transparent ordering, directional shadow cascades and one-pixel picking use the active depth convention from the first frame, including after shader preparation or graphics recovery
+- **AND** picks use the held projection until refresh, lost pictures expire, and a restored WebGL2 context without clip control or float depth renders with standard depth
+- **AND** alternating spatial views and planar UI restores WebGL's default clip range and depth clear value for planar work
+
+### Requirement: Reuse lighting pipelines when moving between local lights
+
+For a fixed view, material, pass, shadow configuration and device, WebGPU SHALL reuse warmed lighting pipelines as the identities and counts of ordinary unshadowed point and spot lights change within the view budget, once each participating light type has rendered. Each view SHALL receive the contribution of its currently admitted lights. A local light budget SHALL apply only to local lights.
+
+#### Scenario: Cross a lit area and return
+
+- **WHEN** a receiver first renders under a point and a spot light, then under another point, a full set of local lights, zero lights and the original pair
+- **THEN** the pixels follow the active lights, the dark view carries no residual light and the changes after the first frame create zero additional WebGPU render pipelines
+
+#### Scenario: Mix local lighting with sky and sun lights
+
+- **WHEN** a scene also uses more than four hemisphere lights or eight directional lights
+- **THEN** the contribution of each visible hemisphere and directional light is preserved independently of the local light budget
+
+#### Scenario: Resume cascaded shadows
+
+- **WHEN** the camera temporarily disables a directional light's cascaded shadows and returns to the same shadow and material configuration
+- **THEN** the depth maps can be released while disabled and the restored surface uses the original shading program with current shadow data
+
+### Requirement: Local sky visibility on lit surfaces
+
+A transformed `Interior3D` SHALL retain a fraction `skyVisibility` in [0, 1] of linear ambient, hemisphere and environment illumination at each lit fragment, including diffuse, specular and clearcoat response. The default of 1 SHALL preserve the outdoor result. Direct lights, emission, unlit color, coverage, depth and exposure SHALL remain independent of the fraction.
+
+#### Scenario: Looking through a doorway
+
+- **WHEN** a camera outside a rotated room sees one floor continuing into the room, a glossy prop and a moving character
+- **THEN** the covered portions receive the room's indirect light, the uncovered portions receive outdoor light, and the transition follows the displayed surfaces even for batched copies without room membership
+
+#### Scenario: Interior fixtures
+
+- **WHEN** the retained fraction drops to zero in a room containing a point light, a spotlight, directly sunlit geometry and a glowing unlit sign
+- **THEN** the direct light, its shadows, the sign and the emitted radiance retain their contributions while external reflections disappear
+
+### Requirement: Exterior openings and bounded room selection
+
+Each exterior `Opening3D` SHALL admit sky at its rectangle with smooth falloff to the room value over `skyReach` metres (default 2.5). A reach of zero or a destination room SHALL admit no exterior light. Overlapping openings SHALL use the strongest transmission in their room and overlapping rooms SHALL use the lowest resulting visibility. Each view SHALL have a finite, quality-dependent budget for nearby rooms and openings.
+
+#### Scenario: A window above a sill
+
+- **WHEN** a lit surface passes an open window, a solid wall and a passage to a second room
+- **THEN** the brightest transition follows the window, fades with distance in metres and disappears when the window's reach becomes zero
+
+#### Scenario: Independent views after preparation and recovery
+
+- **WHEN** two cameras face different groups among hundreds of rooms, exchange order, lower quality, then recover the rendering device
+- **THEN** each view uses its own nearby rooms within the active budget, the first restored frame reflects current poses and settings, and sky visibility introduces zero depth or fullscreen passes
+
+#### Scenario: Walking towards a doorway in a crowded perspective view
+
+- **GIVEN** a stationary lit surface visible through an exterior opening and more rooms or openings than the current tier can admit
+- **WHEN** a camera translation exchanges the last two candidates or a turn brings another room across a frustum edge
+- **THEN** the surface's sky response SHALL transition continuously through the corresponding budget boundary
+- **AND** a camera inside a single room SHALL retain its authored sky visibility and eligible nearby openings, independently of the previous view
+
+#### Scenario: Panoramic sky and atmospheric fog
+
+- **WHEN** two perspective views use panorama backgrounds, height fog and the same environment texture for reflections
+- **THEN** each background keeps its own intensity while local sky visibility affects the diffuse, metallic and clearcoat surfaces in that view
+
+#### Scenario: Entering from beyond the view
+
+- **WHEN** a view prepares a visible receiver with a room outside the frustum and the receiver then travels into and out of the room
+- **THEN** its existing lit program handles the room changes, including a fully open room, with no pipeline compilation on crossing
+
+#### Scenario: Preparing the first interior after a frame is displayed
+
+- **WHEN** a view has already drawn a lit surface and a subsequent scene preparation includes the first interior
+- **THEN** picking continues to use the displayed view until publication and the next draw uses the prepared lighting pipeline without compiling it again
+
+#### Scenario: Invalid values in a document
+
+- **WHEN** an edit supplies a sky fraction outside [0, 1] or a negative reach
+- **THEN** validation identifies the affected entity, component and field before publishing the edit
+
+#### Scenario: Relighting a previously illuminated view
+
+- **GIVEN** a displayed room lit by a hemisphere and a local fixture that has since left the visible set
+- **WHEN** an update introduces a new indoor lighting layout and is prepared before display
+- **THEN** the renderer SHALL preserve the active lighting layout during preparation so the first updated draw reuses its prepared physical pipelines
+- **AND** absent fixtures SHALL contribute no energy
+
+### Requirement: Preserve the visible spatial submission across passes
+
+The renderer SHALL preserve the selected root order, visible descendants,
+off-screen shadow casters and last successfully displayed pick sample when
+skipping hidden roots. Preparing or drawing a view SHALL preserve the
+complete scene for subsequent views and editor callbacks.
+
+#### Scenario: Alternate views and recover from a skipped draw
+
+- **WHEN** two cameras show disjoint content and one draw is culled or interrupted
+- **THEN** the next camera draws its own complete selection and a pick observes the last successful display
+
+#### Scenario: Draw with helpers
+
+- **WHEN** an editor inspector attaches visible helpers
+- **THEN** they appear in the displayed color pass and stay out of the prepass, screenshots and pick sample
+
+### Requirement: Reuse WebGL2 programs across ordinary local light changes
+
+With fixed materials, geometry, render passes, device and shadow layout, the
+WebGL2 renderer SHALL reuse warmed physical lighting programs as admitted
+unshadowed point and spot lights change count, identity, position or color.
+It SHALL obey the same layer, intensity, range, cone and priority rules as
+the other spatial views.
+
+#### Scenario: Move through a field of local lights
+
+- **WHEN** a view renders a pair, one light, the tier limit, zero lights and the pair again
+- **THEN** every view reflects its admitted lights and the transitions after the first draw link zero extra programs
+
+#### Scenario: Use shadowed and unshadowed lights together
+
+- **WHEN** a local light starts casting a shadow or loses its shadow slot
+- **THEN** each admitted light contributes once and only real shadow maps consume shadow samplers
+
+### Requirement: Persistent directional occlusion from a baked depth field
+
+A directional light MAY declare a baked shadow texture for fixed geometry. A visible receiving surface SHALL use the field outside the live shadow budget. The transition SHALL blend the two visibility estimates without applying the same blocker twice. Other lights and emission SHALL keep their own intensities.
+
+#### Scenario: A roof remains visible across the shadow range
+
+- **WHEN** a camera approaches a room shaded by a roof and lit through a real opening
+- **THEN** the roof blocks its sun beyond the real-time range and a clear opening admits light
+- **AND** moving through the fade retains occlusion and allows nearby moving shadows
+
+#### Scenario: Independent views and targets
+
+- **WHEN** one view disables shadows or a surface opts out of receiving them
+- **THEN** its direct light stays unoccluded and other views retain their own shadow settings
+- **AND** a project without a field spends no additional texture unit in its Web materials
+
+#### Scenario: Sparse pages
+
+- **WHEN** the projected sample lies outside the field or on an empty page
+- **THEN** its baked visibility is one and subsequent frames reuse the resident array

@@ -624,3 +624,41 @@ Preview, conditional commit, bake and export SHALL bind the reviewed request to 
 
 - **WHEN** a client retries the same successful export with the same operation key and then uses that key with a different frame rate within the deduplication window
 - **THEN** the identical retry returns the original receipt, the altered request conflicts and exactly one output set and one accepted publication exist
+
+### Requirement: Domain-aware scene commands and generated references
+
+CLI and MCP SHALL share the editor's domain, instance, stable part, component and field addressing for inspection, preflight and edits. Generated references SHALL distinguish simulation layouts and presentation parts. Runtime lookup SHALL distinguish missing, wrong-layout, expired-visit and destroyed sources from live identities.
+
+#### Scenario: Edit the same field through different clients
+
+- **WHEN** a client previews a nested visual override and the other applies it, reverts it, extracts a prefab and undoes the extraction on the same revision sequence
+- **THEN** both clients resolve the same source and consequences, canonical bytes return on undo and a forbidden cross-domain edit creates no history entry
+
+#### Scenario: Look up a typed part after re-entry
+
+- **WHEN** generated code requests a visual-only ID as a game part or uses a saved layout lookup against another layout, an expired visit or a destroyed part
+- **THEN** type checking rejects the wrong domain, optional runtime lookup returns absence and required lookup identifies the layout, instance and part
+
+### Requirement: Allocating component reads in hot paths
+
+Developer checks SHALL locate allocating `World.get` snapshot reads on simulation system, frame callback and repeated loop paths, including reads reached through helpers. CLI and MCP SHALL report the same source location and a suitable nonallocating alternative. Intentional snapshots retained by inspection tools SHALL remain valid.
+
+#### Scenario: Compare a hot read with a retained inspection snapshot
+
+- **WHEN** a project check encounters a system reading a field through a helper that calls `World.get`, a frame loop using the same pattern and a tool retaining a snapshot for later comparison
+- **THEN** both clients identify the hot reads and suggest field or cursor access, and the inspection snapshot receives no hot-path diagnostic
+- **AND** replacing the hot reads with `getField` removes those diagnostics
+
+### Requirement: Read local recordings according to their format
+
+Local verification and inspection SHALL accept complete raw recordings according to their encoding. Project-scoped inspection SHALL enforce its advertised access and input limits. Each inspection query SHALL respect the work and result limits of its host.
+
+#### Scenario: Check and inspect a long local recording
+
+- **WHEN** a valid raw JSON recording larger than 16 MiB is present in the project's recordings directory
+- **THEN** local `check` and `replay` verify its full history and `replay-inspect` reports its retained range
+
+#### Scenario: Open the same file through project-scoped inspection
+
+- **WHEN** an MCP client requests a project recording that exceeds the advertised input size
+- **THEN** the tool rejects the read before loading the recording or returning a replay handle

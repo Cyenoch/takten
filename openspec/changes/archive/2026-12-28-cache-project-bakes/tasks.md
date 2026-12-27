@@ -16,7 +16,7 @@
 - [x] 3.1 Measure cold and warm builds in separate processes, compare hashes and validate the spec deltas with strict OpenSpec validation.
 - [x] 3.2 Compare large generated scene exports, public types and payloads across build paths. Verify that the packed decoder fits its existing size budget.
 - [x] 3.3 Verify that Play reports failed renderer probes at the call site.
-- [ ] 3.4 Verify binary field imports through capture, replay and normal game and server builds.
+- [x] 3.4 Verify binary field imports through capture, replay and normal game and server builds.
 
 ## Workflow follow-up
 

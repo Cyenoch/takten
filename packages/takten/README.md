@@ -27,6 +27,13 @@ bunx takten --help
 
 The starter project uses 2D. To add 3D views, register `cameraPlugin` from `@takten/camera`, then [`graphics3D()`](https://github.com/Cyenoch/takten/tree/main/packages/features/graphics3d) before the renderer. Use `bunx takten@alpha editor .` to place models and preview animations. The [Suncrest example](https://github.com/Cyenoch/takten/tree/main/examples/suncrest) demonstrates voxel models, skeletal animation, 3D physics, navigation and a replayable game.
 
+For a native desktop game, configure the native renderer and audio provider in the client entry. Follow the [native host and SDL3 setup](https://github.com/Cyenoch/takten/tree/main/packages/tools/build#spatial-builds-and-model-files) for the matching CLI version. From the game directory, check both client targets and build the executable on the target platform.
+
+```sh
+bunx takten@alpha check --target web,native
+bunx takten@alpha build --target native
+```
+
 ## Game administration
 
 From a game project, scaffold the editable React console and run its local SQLite demo.

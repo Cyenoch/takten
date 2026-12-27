@@ -1,7 +1,7 @@
 import { materialTextureKind } from "@takten/assets";
 import { blendModes } from "@takten/render";
 import { Camera3D } from "@takten/camera";
-import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
+import { componentFieldValue, defineBuiltinAuthoring, definePreset } from "@takten/scene";
 import { Transform3D } from "@takten/transform";
 
 import {
@@ -82,7 +82,8 @@ const faces = {
 
 export const authoring = defineBuiltinAuthoring({
   internal: ["ModelClock3D"],
-  validateResolved(entities, _registry, report) {
+  validateResolved(entities, registry, report) {
+    const lightType = registry.get("Light3D")!;
     const visual = (id: string) => {
       const entity = entities.get(id);
       return entity?.presentation ?? entity?.components;
@@ -95,6 +96,22 @@ export const authoring = defineBuiltinAuthoring({
           report(id, "Light3D", "bakedShadow", "a baked shadow needs a directional light");
         if (materialTextureKind(String(light.bakedShadow)) !== "layers")
           report(id, "Light3D", "bakedShadow", "expected a .layers.png depth field");
+      }
+      if (light?.castShadow) {
+        const distance = (key: string) =>
+          Math.fround(Number(componentFieldValue(lightType, light, key)));
+        const near = distance("shadowNear");
+        if (light.kind === "directional") {
+          if (!(near > 0)) report(id, "Light3D", "shadowNear", "shadowNear must be positive");
+          if (!(distance("shadowFar") > near))
+            report(id, "Light3D", "shadowFar", "shadowFar must exceed shadowNear");
+          if (!(distance("shadowSize") > 0))
+            report(id, "Light3D", "shadowSize", "shadowSize must be positive");
+        } else if (light.kind === "point" || light.kind === "spot") {
+          const range = distance("range");
+          if (range > 0 && !(near > 0 && near < range))
+            report(id, "Light3D", "shadowNear", "shadowNear must be positive and below range");
+        }
       }
       const range = components.VisibilityRange3D;
       if (range) {
@@ -557,7 +574,7 @@ export const authoring = defineBuiltinAuthoring({
           intensity,
           exposure: { min: 0, title: { "zh-CN": "曝光" } },
           aoStrength: { min: 0, max: 1, title: { "zh-CN": "环境遮蔽强度" } },
-          aoRadius: { min: 0.001, title: { "zh-CN": "环境遮蔽半径（米）" } },
+          aoRadius: { min: 0.001, unit: "m", title: { "zh-CN": "环境遮蔽半径" } },
           toneMapping: {
             title: { "zh-CN": "色调映射" },
             enumTitles: {

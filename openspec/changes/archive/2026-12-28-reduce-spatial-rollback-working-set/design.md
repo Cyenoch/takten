@@ -6,7 +6,7 @@ A2 addresses PERF-002 and PAIN-004. `packages/features/transform/src/transform3D
 
 ## Goals / Non-Goals
 
-Use [change 01](../measure-spatial-frame-costs/design.md) to reduce live bytes and transform work before optimizing local history. Preserve exact self-contained save and network images. Restrict page sharing to one local timeline.
+Use [change 01](../../measure-spatial-frame-costs/design.md) to reduce live bytes and transform work before optimizing local history. Preserve exact self-contained save and network images. Restrict page sharing to one local timeline.
 
 ## Decisions
 
@@ -49,6 +49,8 @@ At `first` advance previously moving rows to seed history and clear snap flags. 
 ### Make each tick independently readable
 
 Use the existing snapshot writer. Both `SnapshotRing` modes capture raw local bytes with `canonicalNaN = false`. Export full checkpoints using the default `world.snapshot()` policy (`canonicalNaN = true`) so NaN payloads agree with `stateHash()` across hosts. For page storage compare each 4096-byte logical page including its valid length byte-for-byte with the prior local image at that position. Share immutable equal pages and copy changed ones. Store a page table and tail length per capture. Reconstruct with one linear copy. A chain of deltas would couple restore latency and eviction to earlier ticks.
+
+The following v5 layout describes the initial measurements. The subsequent `streamline-physics3d-image-capture` change replaces it with v6, which right-aligns the payload and reverses complete 32-bit words.
 
 Physics3D v5 places Rapier's complete `serializeAll` output after the handle tables and before variable pair and character records. In the expanded Suncrest trace, comparing pages from the start of the native blob still missed the stable collider data near its end. Keep the first quarter rounded down to 64 KiB blocks in order and reverse the rest in place. This keeps both ends at stable offsets while the middle grows within a size band. The split depends only on the stored byte length. Undo the reversal in the isolated restore candidate before `deserializeAll`. The operation preserves every byte and the existing image size, and requires one linear pass over the tail. The resource name and binary marker share the format version so older layouts fail before publication.
 

@@ -316,3 +316,102 @@ The simulation layout SHALL distinguish incompatible physics image formats, solv
 
 - **WHEN** a game attempts to load a World captured with a different solver image version, geometry definition or image limit
 - **THEN** the conflicting layout is rejected before replacing the live World and the existing game can continue from its original state
+
+### Requirement: Simulation identity independent of presentation plans
+
+Visual-only additions, edits or removal SHALL preserve simulation allocation order, asset handles, source records, compatibility fingerprint and deterministic history. Dynamic source identity and declared appearance selection SHALL be reconstructible from simulation state. A headless host SHALL validate the same plans without acquiring graphics resources.
+
+#### Scenario: Remove a forest from one build
+
+- **WHEN** a rendered game with visual trees, the same game without the trees and a headless run replay the same 900 steps including dynamic spawns
+- **THEN** each step has identical simulation IDs, input bytes, snapshots and hashes, and captures distinguish the changed presentation revision
+
+### Requirement: Optional dynamic source storage
+
+The simulation SHALL reserve dynamic source storage exactly when its simulation prefab set contains an explicit dynamic binding declaration. The same declarations SHALL determine layout and compatibility in rendered, art-stripped and headless builds, including prefabs loaded later. Projects without declarations SHALL preserve their prior layout and history.
+
+#### Scenario: Run without dynamic bindings
+
+- **WHEN** an existing planar game, a presentation-only viewer or a spatial game without declared dynamic sources loads an existing recording and spawns ordinary prefabs
+- **THEN** each keeps its original layout, entity allocation, saved snapshot bytes and step hashes with zero added simulation storage
+
+#### Scenario: Delay the first bound prefab
+
+- **WHEN** the only opted-in prefab arrives from a deferred package after the first checkpoint on one host and is already available on another
+- **THEN** both hosts have the same simulation layout and fingerprint from startup and the same source records after identical committed spawns
+- **AND** changing the declared source set invalidates incompatible checkpoints before replacement
+
+### Requirement: One sampled spatial anchor per source
+
+A displayed anchor SHALL consume its source's full interpolated world pose once. Only local visual descendants SHALL inherit that basis. The binding SHALL keep each World's hierarchy independent and rebuild the affected display on restore without changing independent presentation entities.
+
+#### Scenario: Nested moving sources under nonuniform scale
+
+- **WHEN** a rotated game child under a scaled game parent carries its own model and a visual light, then teleports, pauses and rewinds
+- **THEN** the model basis matches the child's sampled affine basis including shear, the light offset applies once and the first restored frame snaps to the selected step
+- **AND** a separate presentation entity with the same numeric ID retains its own pose
+
+### Requirement: Integer step quotas in a managed App frame
+
+A managed replication App SHALL use a single step owner to execute an explicit whole-step quota per frame. Elapsed frame time SHALL neither add nor remove scheduled steps. Each successful step SHALL expose a completed boundary before the next step. Quota execution SHALL respect lifecycle changes between steps and preserve the ordinary local and synchronized session clocks.
+
+#### Scenario: Replay the same quota under different frame times
+
+- **WHEN** two Apps receive identical seeds, inputs and quotas of zero, one, three and two steps with different frame durations and pause requests from local presentation
+- **THEN** both report frame counts of zero, one, three and two steps, produce six equal simulation projections in order and run frame consumers once per frame
+
+#### Scenario: Stop inside the quota
+
+- **WHEN** the first of three scheduled steps reaches a terminal match condition or a later step fails before commit
+- **THEN** the terminal step is the last published boundary in the first case, and only the successful prefix is published in the failure case
+- **AND** a later wake cannot consume a stale quota
+
+#### Scenario: Keep other step owners exclusive
+
+- **WHEN** a synchronized rollback session waits for input and an ordinary local game resumes after a long pause
+- **THEN** the session follows its own input and replay timing, the local game follows its configured accumulation limit and neither executes a managed quota
+
+### Requirement: Spatial work follows actual changes
+
+Static intent SHALL permit optimization while preserving the same current and interpolated affine poses as full propagation for all supported writes. Recomposition SHALL include changed descendants in parent-first order. Diagnostics SHALL distinguish tested, recomposed, inherited and reset work.
+
+#### Scenario: Edit a tagged parent through a raw column
+
+- **WHEN** a static parent's rotation changes by column write, a transform is added to and removed from an intermediate ancestor and a grandchild is reparented
+- **THEN** all affected descendants agree with full propagation at each boundary, including shear and discontinuity resets, and unchanged static branches perform zero matrix recompositions
+
+#### Scenario: Interpolate after movement stops
+
+- **WHEN** a body moves, sleeps and wakes, a presentation callback edits a child after view preparation and playback restores during motion
+- **THEN** the last edit reaches that draw, the previous pose advances even on the first stationary step and the first restored picture shows the exact restored state
+- **AND** 30, 60 and 120 Hz displays agree at corresponding sample times without changing simulation hashes
+
+### Requirement: Compact exact snapshots and tick-based history
+
+A full snapshot SHALL remain independently restorable. Local history SHALL offer full and shared storage with exact reconstruction of the newest capture at a requested tick. The requested number of captures SHALL determine retention. Storage SHALL grow with the actual images and release abandoned captures. A failed capture SHALL preserve all valid history. Measurements SHALL include indices, staged versions and scratch.
+
+#### Scenario: Replace, wrap and branch
+
+- **WHEN** captures include duplicate ticks, changing lengths and partially filled final pages, wrap capacity, restore an older tick and continue along another branch
+- **THEN** each retained tick reproduces its newest complete byte sequence, the abandoned future is unreachable before restore observers run and clearing history releases its references
+
+#### Scenario: Read a retained image safely
+
+- **WHEN** a caller edits the bytes returned from shared storage or requests a copy into an undersized destination
+- **THEN** later reads still reproduce the exact snapshot and the short copy reports the required size before writing
+- **AND** full storage retains writable slot views, and a missing tick returns absence in both modes
+
+#### Scenario: Grow across a previous byte ceiling
+
+- **WHEN** variable-length images grow while the requested tick window fills and wraps
+- **THEN** each successful capture retains the whole requested window up to the available history, regardless of the aggregate byte count
+- **AND** rewind releases discarded future storage in both modes and clear releases all image storage and scratch
+
+### Requirement: Account for simulation storage by owner
+
+Snapshot inspection SHALL reconcile fixed and table bytes with the complete image, including live rows, capacity and per-row cost. Sparse storage SHALL preserve component access, iteration order, entity generations and valid future allocation. Incompatible layouts SHALL fail before publication.
+
+#### Scenario: Rare components churn
+
+- **WHEN** a rare controller is added, removed and added to a recycled slot, the run restores, and an earlier layout is offered for import
+- **THEN** only the current generation resolves, future allocation and events reproduce, the table cost follows occupied rows and the incompatible import identifies the version and regeneration required

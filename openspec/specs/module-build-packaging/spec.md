@@ -739,5 +739,289 @@ The project SHALL be able to set `targets.web.fit` to `contain` to center the la
 
 #### Scenario: Touch device rotates away from the authored orientation
 
-- **WHEN** a contained non-square game on a touch-primary Web device faces the wrong orientation
+- **WHEN** a running contained non-square game on a touch-primary Web device faces the wrong orientation and its rotation lock applies
 - **THEN** the player sees a rotation hint, inputs release and the host suspends the game until both the orientation matches and the page is visible, without accumulating play time while suspended
+- **AND** for a game with a minimum viewport, this rotation lock applies only to a coarse primary pointer without hover and without any fine or hovering pointer
+
+#### Scenario: A contained touch game opens in the wrong orientation
+
+- **WHEN** a game with a minimum viewport opens with its rotation lock active and turning the device would make the game playable
+- **THEN** the page asks the visitor to rotate before requesting the game, even if the hidden frame meets both minimum dimensions
+
+### Requirement: Cross-target prediction compatibility evidence
+
+The project check and build SHALL compare the declared host and client protocol on one revision. Compatibility SHALL include the mode, rules, shared physical inputs, rates, ordered layouts, quantization, event direction and reliability. Each target SHALL report its own artifact identity separately.
+
+#### Scenario: Compare independently built participants
+
+- **WHEN** one revision builds a headless host and Web, WeChat and Douyin clients, then replaces only a visual texture
+- **THEN** matching participants agree on one wire fingerprint across both builds, while the changed output has its own artifact identity
+- **AND** replacing the selected collision surface or solver bytes on only one side fails compatibility before publication
+
+#### Scenario: Inspect the complete profile without devices
+
+- **WHEN** an author checks a shared declaration with 60 steps and 30 snapshots per second on a machine without game devices
+- **THEN** both roles report the same command, private state, component and event byte costs without opening a socket, starting a game or initializing a device
+
+### Requirement: Located predicted world configuration failures
+
+Project checks SHALL reject missing or conflicting roles, incompatible simulation capabilities, invalid rates, duplicate slots, excess limits, ambiguous projections and server-only imports in shared or device code. Diagnostics SHALL identify the selected revision, target, role, declaration path, offending field and expected constraint.
+
+#### Scenario: Reject conflicts before room creation
+
+- **WHEN** a predicted build enables rollback, deterministic replication or another synchronization plugin, omits one role or sets a host rate different from the declaration
+- **THEN** CLI and MCP checks identify the incompatible role and setting and the last complete build remains available
+
+#### Scenario: Find an oversized or ambiguous field table
+
+- **WHEN** a declaration repeats a slot, adds a fifteenth component or a 256th event, exceeds a frame budget or exceeds 255 UTF-16 units in a handshake field
+- **THEN** the check identifies the offending registration or field and reports its actual and allowed size before a connection opens
+
+#### Scenario: Select a dedicated host for 32 players
+
+- **WHEN** an author selects 32 remote players for dedicated replication and then requests that count for input synchronization
+- **THEN** the first check accounts for the reserved host slot, the second identifies the 16-seat limit and a dedicated request for 64 remote players identifies its 63-player limit
+- **AND** a transitive server import from a shared command definition fails at its importing file on both mini-game targets
+
+### Requirement: Frozen simulation inputs for room startup
+
+A scene-backed room SHALL resolve its launch, names, prefabs, collision data, navigation and required files and solver modules from one selected build. Server preparation SHALL load simulation dependencies before admission, independently of display hardware, client package activation and the project working directory.
+
+#### Scenario: Start from an isolated server artifact
+
+- **WHEN** the same room starts in development and from the packaged server in a clean directory with its layout assigned to a client subpackage
+- **THEN** both resolve the same scene, spawn identities, navigation probes and physical revision and yield identical simulation projections for the same seed and commands
+- **AND** the server uses only declared simulation inputs and opens no display, client subpackage or audio device
+
+#### Scenario: Warm a module and replace the project files
+
+- **WHEN** a host warms the required module and the project changes the file at the same path before two rooms open
+- **THEN** both rooms use the selected build's original module with isolated mutable state and a later build identifies the changed bytes
+
+#### Scenario: Reject a missing simulation dependency
+
+- **WHEN** a cold launch lacks a required map, file or matching solver module
+- **THEN** startup identifies the logical dependency and build before exposing a playable room, and a server entry with no such dependency can still start
+
+### Requirement: Automatic mini-game startup package
+
+WeChat and Douyin builds SHALL emit a root bootstrap that installs host prerequisites, opens the configured screen and loads a local runtime package. The runtime SHALL own the game entry and its shared chunks. Each emitted script SHALL have an accurate private source map.
+
+#### Scenario: Cold launch with lazy code
+
+- **WHEN** the host loads the root script and completes the runtime download
+- **THEN** the screen opens before the request and the game starts once after success
+- **AND** later code packages reuse shared modules and errors map to the original source lines
+
+#### Scenario: Startup download fails
+
+- **WHEN** the host rejects the runtime load
+- **THEN** the screen reports the package and failure reason and the game stays stopped
+
+#### Scenario: Authored package occupies the default name
+
+- **WHEN** an authored package uses the runtime name
+- **THEN** the build selects a distinct local root, preserves authored loading and preload rules and charges every file exactly once in build and check reports
+
+### Requirement: Minimum usable Web game surface at startup
+
+A project MAY set `targets.web.minimumViewport` to a positive integer width and height in CSS pixels. Web development, Web release and Cloudflare pages SHALL wait for both dimensions, excluding black bars and unsafe insets, before showing the loading screen, requesting game code or assets, starting game services or joining a room. The page SHALL choose one localized prompt based on usable space and input capabilities.
+
+#### Scenario: A small touch screen cannot fit the game in either orientation
+
+- **WHEN** a visitor has a coarse primary pointer without hover, no fine or hovering pointer, and insufficient space in both orientations
+- **THEN** the page offers to continue on a computer in English or Chinese according to the browser's languages
+- **AND** the copy action offers only the origin and path of the game page, with a selectable link if clipboard access fails
+
+#### Scenario: Rotating a touch screen makes the game fit
+
+- **WHEN** the current game surface is too small and rotation would provide enough usable space on a touch-only screen
+- **THEN** the page asks the visitor to rotate the device and waits for enough space
+
+#### Scenario: Enlarge a desktop window
+
+- **WHEN** a window with a fine or hovering pointer is too small, including on a touch laptop
+- **THEN** the page asks the visitor to enlarge the window
+- **AND** reaching both minimum dimensions starts the game once with its original URL and normal loading and error recovery
+- **AND** a touch laptop with a fine or hovering pointer can play in a tall window without a rotation prompt
+- **AND** subsequent window changes preserve the running session
+
+#### Scenario: Games and tools with independent viewport sizing
+
+- **WHEN** a project omits the minimum or the development tools launch a capture or paired playtest
+- **THEN** the page supports the existing startup behavior at the chosen size
+
+### Requirement: Reusable build outputs
+
+A project script SHALL be able to reuse a complete set of named binary outputs across processes by declaring the stage, files and parameters that determine their bytes. The cache SHALL verify both input identity and output integrity before returning a hit.
+
+#### Scenario: Repeat a bake after a file is touched
+
+- **WHEN** two processes run the same stage in one project with identical file contents and parameters at different times
+- **THEN** the second receives all the same bytes without running its generator, even if the source files have new timestamps
+
+#### Scenario: Edit one stage
+
+- **WHEN** the bytes or relative name of a declared file, an input parameter or a declared generator dependency changes
+- **THEN** the affected stage regenerates and stages with unchanged inputs remain reusable
+
+#### Scenario: Concurrent or interrupted work
+
+- **WHEN** two callers request the same missing entry concurrently
+- **THEN** one successful generator supplies both callers and a failed or interrupted generator leaves the entry available for a fresh attempt
+
+#### Scenario: Damaged or misplaced cache data
+
+- **WHEN** a cached output is truncated, modified or replaced by a valid entry for another input
+- **THEN** the next bake regenerates the complete set and subsequent requests can reuse it
+
+#### Scenario: Import a published field from a frozen build
+
+- **WHEN** a project imports a generated binary field with `type: "bytes"` and the builder captures or reuses that module
+- **THEN** authoring, browser and headless bundles receive the same bytes as a direct import, including embedded zeroes and bytes outside UTF-8
+- **AND** replacing the source after capture cannot change the field in a build using those captured inputs
+
+### Requirement: Shared spatial navigation bakes
+
+The build SHALL reuse spatial navigation per map across project scripts, generated types, tests and client and server builds. Reuse SHALL depend on the resolved walkable input, map recipe, compiler implementation and dependencies. Cache state MUST stay outside game packages and replay identity.
+
+#### Scenario: Validate a previously baked map
+
+- **WHEN** a generated map is requested again under another key or after a visual or collision material edit
+- **THEN** the same surface and digest are reused and invalid scene references or duplicate map keys still fail
+
+#### Scenario: Change selected collision or map rules
+
+- **WHEN** selected geometry changes under a stable catalog index, a prefab moves, the agent profile, bounds, links or areas change, or the compiler changes
+- **THEN** each affected map is baked from the new inputs and its bytes match a clean build
+
+#### Scenario: Inspect a portable build
+
+- **WHEN** the project runs a browser preview or builds for a game host
+- **THEN** browser-side editing can bake from in-memory documents and the game receives only its selected runtime map data and query code
+
+#### Scenario: Capture a staged project
+
+- **WHEN** a tool opens a temporary project with an explicit owning project for its bakes
+- **THEN** Play uses the staged inputs and publishes reusable intermediates under that owner, while generated modules stay in the private snapshot
+- **AND** only the calling tool can select the cache owner, which must be an existing project root
+
+### Requirement: Large scene module generation
+
+Generated scene modules SHALL expose the compiled data and exact scene keys without requiring TypeScript to infer every entity literal. A failed Web renderer configuration probe SHALL be reported before Play emits a bundle.
+
+#### Scenario: Reopen a large scene
+
+- **WHEN** a project generates the TypeScript bindings for a scene with thousands of entities and a navigation map
+- **THEN** type checking sees the documented file keys and scene type, and loading the module recovers the original entity order, fields and navigation data
+
+#### Scenario: Failed renderer probe
+
+- **WHEN** configuration fails before renderer selection completes
+- **THEN** Play identifies the failing configuration and its source location instead of emitting a renderer configuration based on an incomplete probe
+
+### Requirement: Published native spatial assets
+
+The native game build SHALL select spatial compilation from the configured client and publish renderer-ready model data with the project's validated scenes, materials, skinning, animation and logical asset identity. It SHALL keep the native graph free of browser backends and exclude spatial renderer code and assets from 2D-only clients.
+
+#### Scenario: Launch a packaged spatial game away from the checkout
+
+- **WHEN** the CLI builds a spatial game for native AOT and the resulting signed app is launched from another directory
+- **THEN** the executable resolves its host library and compiled asset manifests from the product and can display the game without reading the source project
+
+#### Scenario: Distinguish an invalid dependency from supported spatial content
+
+- **WHEN** a native entry transitively selects a browser-only renderer or audio backend
+- **THEN** the build identifies the originating module and stops before publishing the product
+- **AND** the same game configured with the native providers can package its spatial content
+
+### Requirement: Bake large fixed surfaces at authored resolution
+
+A build SHALL support a two-kilometre square with a 500 by 500 cell fixed heightfield and distributed collision geometry at half-metre navigation resolution. It SHALL bound local raster work and overall input and output costs, retain the authored clearance and return a scene-qualified issue for unsupported inputs. The generated map SHALL preserve geometry identity, polygon references, costs and crossing attachments when opened on each participating target.
+
+#### Scenario: Hillside settlement
+
+- **WHEN** a large terrain includes walkable slopes, static tree trunks and open buildings across the map
+- **THEN** a bake retains the requested cell sizes and a rebuild with the same resolved occurrences in a different enumeration order delivers identical bytes and identity
+
+#### Scenario: More than 131,072 polygons spread across small tiles
+
+- **WHEN** authored settlements raise the aggregate count above 131,072 and every tile remains within its local capacity
+- **THEN** a graph of up to 262,144 ground polygons that meets the source, raster and 16 MiB delivery limits can be baked and reopened with every default and custom polygon area and flag preserved
+
+#### Scenario: Transition between a slope and level ground
+
+- **WHEN** a heightfield flattens beside a sloping path and the detail sampler has accepted the height error on its boundary triangles
+- **THEN** the compiled surface retains those sampled heights along the path and a foot on the level segment projects within the requested interaction tolerance
+
+#### Scenario: Walk over a change in grade inside a polygon
+
+- **WHEN** a half-metre navigation grid covers a continuous walkable slope that becomes level along the diagonal of a four-metre terrain cell
+- **THEN** the solved ground position through the change in grade remains locatable with the normal walking tolerance and the route can cross the bend at the authored speed without restarting
+- **AND** additional height samples belong to the same walkable surface and cannot connect isolated decks, create a new portal or lower the required clearance
+
+#### Scenario: An interior sample changes the diagonal across a landing
+
+- **WHEN** the height sampler adds a point on a walkable incline that changes which vertices span an adjacent flat path
+- **THEN** a character on that path remains locatable within the walking tolerance across the new diagonal
+- **AND** the extra samples respect the local vertex budget and preserve existing contours, floors and clearance
+
+#### Scenario: Walking along a change of grade at a polygon edge
+
+- **WHEN** a walkable slope ends on a diagonal offset from the centre of the heightfield, crossing the outline of a generated polygon
+- **THEN** a walker on the level side can project its solved position through the corner and reach the opposite end at the normal walking tolerance
+- **AND** the detail samples stay within the per-tile polygon and encoded map limits
+
+#### Scenario: Overlapping levels joined by stairs
+
+- **WHEN** two floors over the same ground are connected by stairs elsewhere in the building and share a region
+- **THEN** the compiled heights under each walkable floor match its own support and a local projection with the normal vertical tolerance finds both levels independently
+
+#### Scenario: Stricter ledges on selected solid surfaces
+
+- **WHEN** a selected collider also belongs to a recipe's ledge mask
+- **THEN** its walkable spans and the directly traversable neighbours along their edges must satisfy the normal clearance checks and the tighter ledge test at the authored grid resolution, including across tile boundaries
+- **AND** a sufficiently broad upper surface remains locatable and walkable while stairs on ordinary layers keep the profile's step allowance
+
+#### Scenario: Walking around an exposed corner on a raised obstacle
+
+- **WHEN** a selected ledge has a non-traversable side with a one-cell change of direction on the navigation grid
+- **THEN** a route along the lower approach keeps enough clearance to walk the corner with the intended controller
+- **AND** ordinary layers, separate floors below the ledge and a broad landing on top retain their own clearance
+
+#### Scenario: A low approach under a roof or on another marked platform
+
+- **WHEN** an impassable marked wall stands beside a walkable lower surface and the character has headroom on that surface
+- **THEN** the lower approach retains its clearance even if the wall has a roof above it or both surfaces use the ledge mask
+- **AND** a deck high enough to walk under still admits the lower walk
+
+#### Scenario: Effective membership changes in a cached bake
+
+- **WHEN** a selected collider enters or leaves the ledge mask, or the rule changes or is removed
+- **THEN** the next compiled map matches a clean bake with the new inputs and invalid masks or climb limits produce scene-qualified diagnostics even with a warm cache
+- **AND** the ledge mask cannot select a collider excluded by the map's ordinary layer mask
+
+#### Scenario: Physical padding
+
+- **WHEN** a recipe selects a two-kilometre rectangle within a wider 2,048-metre collision heightfield
+- **THEN** the build samples neighbouring geometry for clearance, preserves paths inside the rectangle and publishes no polygons outside the selected rectangle
+
+#### Scenario: Compact terrain with dense fixed geometry
+
+- **WHEN** the selected collision fits the source budget as sampled heightfields and explicit geometry but exceeds it as one expanded triangle mesh
+- **THEN** the build preserves transformed terrain, shared edges and full sampling density and charges terrain and other triangles to the same local limits
+
+#### Scenario: Excessive local density
+
+- **WHEN** overlapping geometry exhausts a local work budget or the raster cannot represent the vertical range
+- **THEN** the build reports the scene and limiting resource before publishing an incomplete map
+
+#### Scenario: Reopen a delivered map
+
+- **WHEN** a packaged scene with named costs and a one-way crossing opens in headless play or a browser build
+- **THEN** the projected floors, ordered inspection rows, crossings and route costs agree with the bake and an incompatible map identity fails before use
+
+#### Scenario: Repeated elevations across a dense valley
+
+- **WHEN** terrain, buildings and rock formations produce many contour and detail vertices at shared elevations
+- **THEN** a map reopened from the compact asset recovers each original coordinate and triangle at the authored sampling density

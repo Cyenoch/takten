@@ -7,12 +7,12 @@
 
 ## 2. Practical-split Cascaded Shadow Maps (CSM)
 
-- [ ] 2.1 Add versioned cascade controls (`shadowCascades`, `shadowSplitLambda`, `shadowCascadeBlend`, `shadowCasterMargin`) to `Light3D` in `@takten/graphics3d` with schema migration and authoring hints, regenerate docs via `bun run docs`, and verify authoring and command preset tests pass.
+- [x] 2.1 Add versioned cascade controls (`shadowCascades`, `shadowSplitLambda`, `shadowCascadeBlend`, `shadowCasterMargin`) to `Light3D` in `@takten/graphics3d` with schema migration and authoring hints, regenerate docs via `bun run docs`, and verify authoring and command preset tests pass.
 - [x] 2.2 Implement Practical Split Scheme cascade computation, bounding-sphere world-texel snapping, pancake near-plane caster margin, texel-scaled normal-offset bias and smooth split blending in `three/lights.ts` and `three/scene.ts`, using isolated per-material WebGL2 injection (zero global `ShaderChunk` mutation) and WebGPU `CSMShadowNode` / depth-array lookup parity alongside `Atmosphere` shadow distance fade and `@spatial pbr` surfaces (“Wide sunlit valley from feet to horizon”, “Two views with different cascade counts and atmosphere fade”).
 
 ## 3. End-to-end qualification
 
-- [ ] 3.1 Run `bun run check`, `bun run test`, WebGL2 and WebGPU shadow comparison pixel checks (covering sub-texel camera panning, tall behind-near casters, cascade border blend, multi-view isolation and device restore), and `openspec validate --all --strict --no-interactive`.
+- [x] 3.1 Run `bun run check`, `bun run test`, WebGL2 and WebGPU shadow comparison pixel checks (covering sub-texel camera panning, tall behind-near casters, cascade border blend, multi-view isolation and device restore), and `openspec validate --all --strict --no-interactive`.
 
 ## Workflow follow-up
 

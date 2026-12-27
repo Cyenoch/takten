@@ -29,9 +29,9 @@ A light on one render layer. Directional and spot lights point along local −Z.
 - `shadowSplitLambda` (Logarithmic split weight): number from 0 to 1. Default: `0.75`. Only has an effect if `kind` is `"directional"`. Interpolate from uniform to logarithmic view-depth splits.
 - `shadowCascadeBlend` (Cascade blend fraction): number from 0 to 1. Default: `0.1`. Only has an effect if `kind` is `"directional"`. Fraction of each slice that blends into the next one.
 - `shadowCasterMargin` (Caster margin): number of at least 0 in m. Default: `40`. Only has an effect if `kind` is `"directional"`. World units to include toward the sun beyond each view slice.
-- `shadowSize`: number of at least 0 in m. Default: `10`. Only has an effect if `kind` is `"directional"`. Side length of a single directional shadow volume.
-- `shadowNear`: number of at least 0 in m. Default: `0.1`. Only has an effect if `castShadow` is `true`. Positive near distance. A local light uses range as its far distance.
-- `shadowFar`: number of at least 0 in m. Default: `100`. Only has an effect if `kind` is `"directional"`. Far plane of a single map, or maximum view depth for cascades.
+- `shadowSize`: number of at least 0 in m. Default: `10`. Only has an effect if `kind` is `"directional"`. Side length of a single directional shadow volume. Must be positive when casting shadows.
+- `shadowNear`: number of at least 0 in m. Default: `0.1`. Only has an effect if `castShadow` is `true`. Shadow maps require a value above zero and below shadowFar for a sun or range for a local light.
+- `shadowFar`: number of at least 0 in m. Default: `100`. Only has an effect if `kind` is `"directional"`. Far plane of a single map or maximum cascade depth. Must exceed shadowNear when casting shadows.
 
 ## Example
 

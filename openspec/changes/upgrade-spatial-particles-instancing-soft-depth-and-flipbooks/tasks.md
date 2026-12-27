@@ -8,9 +8,9 @@
 
 ## 2. Soft Depth Fade, Flipbook/Flow-Map Blending & Lit Smoke Shaders
 
-- [ ] 2.1 Implement soft-particle depth fade (`precision highp float;`, standard-Z and reversed-Z linear depth parity, premultiplied + additive RGB attenuation, budget-skip sentinel) across WebGL2 and WebGPU particle materials, wiring `softDepthRange > 0` into `device.ts` single-pass opaque depth demand.
-  - Standard-Z fade, budget fallback and per-view capture lifetime pass on both backends. The same pixel checks pass with reversed depth forced in an isolated renderer. The production single-pass opaque and reversed-Z pipeline change is pending.
+- [x] 2.1 Implement soft-particle depth fade (`precision highp float;`, standard-Z and reversed-Z linear depth parity, premultiplied + additive RGB attenuation, budget-skip sentinel) across WebGL2 and WebGPU particle materials, wiring `softDepthRange > 0` into `device.ts` single-pass opaque depth demand.
+  - The production renderers share a per-view opaque snapshot. WebGL2 and WebGPU pixel checks cover soft intersections, budget fallback, camera changes and device replacement. WebGL2 retains standard depth on devices without reversed depth.
 - [ ] 2.2 Implement dual-frame sub-UV flipbook cross-fading (with half-texel tile insets and optional flow-map warping) and translucent wrap + Henyey-Greenstein forward-scattering shading for `lit` particles across WebGL2 and WebGPU.
   - Fractional and discrete sampling pass on both backends, including lit materials. Flow and wrap lighting remain open.
-- [ ] 2.3 Add unit and pixel regression tests verifying single-draw instancing for 200 blended billboards, smooth soft-particle floor intersection fade, head-on velocity-stretch stability, flipbook frame interpolation without tile bleed, and `bun run check` + `bun run test` passing.
-  - The particle regression group passes on WebKit WebGL2, WebKit WebGPU and Chrome WebGL2, including camera changes, shader preparation, helper-free screenshots, multi-emitter uploads, shared geometry and device replacement. Repository-wide checks remain open.
+- [x] 2.3 Add unit and pixel regression tests verifying single-draw instancing for 200 blended billboards, smooth soft-particle floor intersection fade, head-on velocity-stretch stability, flipbook frame interpolation without tile bleed, and `bun run check` + `bun run test` passing.
+  - The particle regression group passes on WebKit WebGL2, WebKit WebGPU and Chrome WebGL2, including camera changes, shader preparation, helper-free screenshots, multi-emitter uploads, shared geometry and device replacement. The workspace checks and test suite passed.

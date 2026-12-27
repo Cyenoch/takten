@@ -450,3 +450,56 @@ A single set of particle attributes SHALL drive multiple compatible visual outpu
 
 - **WHEN** a device lacks timing queries or a batch contains draws from several layers
 - **THEN** the report distinguishes unavailable GPU time and shared batch cost from measured layer time, labels estimated screen coverage and reconciles draw counts with recorded backend submissions
+
+### Requirement: Isolated per-material cascade shadow shading
+
+Cascaded directional shadow lookup, texel-scaled normal-offset bias and cascade-border blending SHALL bind per material and per view without mutating shared global shader chunks, preserving full compatibility with `Atmosphere` shadow distance fade, `@spatial pbr` surface programs, multi-view rendering and device restoration on both WebGL2 and WebGPU.
+
+#### Scenario: Two views with different cascade counts and atmosphere fade
+
+- **WHEN** a main camera with three cascades and atmospheric shadow fade renders alongside a secondary overview camera with one cascade in the same frame on WebGL2 and WebGPU
+- **THEN** each view evaluates its own cascade splits, texel-scaled normal bias and shadow fade cleanly, custom `@spatial pbr` surfaces receive matching cascaded shadows, and restoring a lost graphics device leaves no corrupted global shader templates
+
+### Requirement: Clip-convention-agnostic depth reconstruction and decal uniforms
+
+Spatial shaders reconstructing view or world positions from depth (`Decal3D`, `Cutaway3D`, `depthGap` and volumetric raymarching) SHALL map fragment and texture depth values according to the active backend's clip-space convention (`[-1, 1]` vs `[0, 1]`, standard vs reversed-Z). Receiver decal shader keys SHALL depend only on slot count and normal presence, never on dynamic projector index offsets.
+
+#### Scenario: Reversed-Z and standard-depth shader parity
+
+- **WHEN** decals, focus cutaways, soft particles and volumetrics execute under standard WebGL2 depth, reversed-Z WebGL2 (`EXT_clip_control`), and reversed-Z WebGPU
+- **THEN** reconstructed world positions, decal boxes, cutaway depth tests and `depthGap` fade distances agree across all three paths with zero `NaN` or clipping inversions
+
+#### Scenario: Independent focus depths and sampleable opaque depth
+
+- **WHEN** a view projects multiple disjoint focus masks, including a surface behind one focus, and resolves opaque depth for transparent readers or a volume with and without multisampling
+- **THEN** only fragments between their own focus and the camera open, including in a held pick and matching shadow
+- **AND** the resolved depth preserves the device depth of a real sample, the cleared far plane and the direction of the camera ray from the near plane to the opaque surface
+
+#### Scenario: Rebuilding a project with cached spatial shaders
+
+- **WHEN** an unchanged shader using `depthGap` was cached by a compiler that assumed standard WebGL depth
+- **THEN** the next build regenerates that shader using the active clip convention and a subsequent build can reuse the regenerated shader
+
+### Requirement: Spatial reads count toward texture source activity
+
+A spatial read of a cached texture, atlas region, sky or filtered environment SHALL count as use of the shared image for idle collection. Images without readers SHALL remain eligible for normal idle collection.
+
+#### Scenario: Two views reuse cached images across collection
+
+- **WHEN** either view samples a resident image before collection, including on the first frame after a pause
+- **THEN** both views reuse the current pixels and lighting without another conversion or environment filter pass, and collection can release an idle image
+
+#### Scenario: Capture a displayed view after a pause
+
+- **WHEN** a screenshot replays a displayed view after the idle interval and collection runs before the next frame
+- **THEN** the capture matches the displayed image and the next frame reuses the sky and filtered environment
+
+#### Scenario: Collection is due before a later camera reads the environment
+
+- **WHEN** a spatial frame or screenshot resumes after the idle interval and begins with a clear or a named target
+- **THEN** scheduled collection waits until all views finish, keeps sources sampled by later cameras and releases idle sources during the same presentation
+
+#### Scenario: Replace or unload an active image
+
+- **WHEN** a source changes, its owner unloads it, or the device is restored
+- **THEN** subsequent reads use the current image on the active device and superseded allocations retire after their final reader releases them

@@ -313,7 +313,7 @@ async function localLightHelpers(s: Scene) {
   const standard = new MeshStandardMaterial();
   const native = new MeshLambertMaterial();
   native.onBeforeCompile = (stage) => {
-    stage.fragmentShader = "#define EDITOR_PREVIEW\\n" + stage.fragmentShader;
+    stage.fragmentShader = "#define EDITOR_PREVIEW\n" + stage.fragmentShader;
   };
   const helper = new Mesh<PlaneGeometry, MeshStandardMaterial | MeshLambertMaterial>(
     new PlaneGeometry(0.375, 0.5),

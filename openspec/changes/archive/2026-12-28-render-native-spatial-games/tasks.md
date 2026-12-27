@@ -11,6 +11,6 @@
 - [x] 2.3 Integrate cameras, terrain, models, animation, LOD, spatial effects and HUD with the renderer. Verify resizing, scene replacement and resource lifetime.
 - [x] 2.4 Exercise sound preparation, actual playback and handle identity, pointer control, keyboard input and loss of focus.
 - [x] 2.5 Run the standalone macOS arm64 game. Verify the lobby, selection, all 32 seats, departure, landing, moving, looting and combat with real rendered output and timing.
-- [ ] 2.6 Verify cross-target tests, documentation, strict specifications and independent review.
+- [x] 2.6 Verify cross-target tests, documentation, strict specifications and independent review.
 - [x] 2.7 Render the lobby symbols, map and combat vectors in the native UI and verify animated arcs, retained paths, transforms, clipping and zero-size overlays.
 - [x] 2.8 Verify attachment reuse during held frames and release after a resize or target replacement.

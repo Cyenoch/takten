@@ -5,7 +5,7 @@
 
 ## 2. Jump Flood Algorithm (`Outline3D`) & Depth-Normal Edge Ink
 
-- [ ] 2.3 Render a two-pixel visible silhouette shadow from opaque surface coverage. Compare overlapping parts, opaque obstruction, cutouts, instances, rendering cost and actual Suncrest actors on both browser renderers.
+- [x] 2.3 Render a two-pixel visible silhouette shadow from opaque surface coverage. Compare overlapping parts, opaque obstruction, cutouts, instances, rendering cost and actual Suncrest actors on both browser renderers.
 - [ ] 2.1 Define `Outline3D` in `packages/features/graphics3d/src/components.ts` and implement the float-coordinate JFA seed, `O(log2(width))` jump-flood, and antialiased resolve passes in `packages/backends/render-pixi/src/three/` across WebGL2 and WebGPU.
 - [ ] 2.2 Implement opt-in grazing-angle-compensated depth-normal Sobel/Roberts-Cross stylized ink edge detection sharing the unified depth-normal prepass.
 

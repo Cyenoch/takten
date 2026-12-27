@@ -62,20 +62,21 @@ test("saved directional lights keep their fitted volume while new lights follow 
     expect(() => load({ ...light, ...invalid }, current)).toThrow(/shadow/);
 });
 
+function buildLight(fields: object) {
+  const source = { entities: { sun: { Transform3D: {}, Light3D: fields } } };
+  const doc = parseDocument(JSON.stringify(source), file, registry);
+  return buildScene(file, { registry, documents: new Map([[file, doc]]) });
+}
+
 test("a baked sun resolves its linear depth field independently of live shadow allocation", () => {
-  const build = (fields: object) => {
-    const source = { entities: { sun: { Transform3D: {}, Light3D: fields } } };
-    const doc = parseDocument(JSON.stringify(source), file, registry);
-    return buildScene(file, { registry, documents: new Map([[file, doc]]) });
-  };
   const light = { kind: "directional", bakedShadow: "sun.layers.png", bakedTexelSize: 0.25 };
-  expect(build(light).entities[0]!.components["Light3D"]).toMatchObject({
+  expect(buildLight(light).entities[0]!.components["Light3D"]).toMatchObject({
     bakedShadow: { asset: "texture", path: "sun.layers.png" },
     bakedTexelSize: 0.25,
   });
-  expect(() => build({ ...light, kind: "spot" })).toThrow(/bakedShadow/);
-  expect(() => build({ ...light, bakedShadow: "color.png" })).toThrow(/bakedShadow/);
-  expect(() => build({ ...light, bakedHeightUnit: 0 })).toThrow(/bakedHeightUnit/);
+  expect(() => buildLight({ ...light, kind: "spot" })).toThrow(/bakedShadow/);
+  expect(() => buildLight({ ...light, bakedShadow: "color.png" })).toThrow(/bakedShadow/);
+  expect(() => buildLight({ ...light, bakedHeightUnit: 0 })).toThrow(/bakedHeightUnit/);
 });
 
 test("local shadow controls are available on spots and points without directional sizing", () => {
@@ -88,6 +89,20 @@ test("local shadow controls are available on spots and points without directiona
     expect(fieldApplies(type, "lowShadow", { kind })).toBe(false);
   }
   expect(fieldApplies(type, "castShadow", { kind: "hemisphere" })).toBe(false);
+});
+
+test("shadow volumes validate active planes with their effective component defaults", () => {
+  const build = (fields: object) =>
+    buildLight({ castShadow: true, kind: "directional", ...fields });
+  expect(() => build({ shadowNear: 0 })).toThrow(/shadowNear/);
+  expect(() => build({ shadowFar: 0.1 })).toThrow(/shadowFar/);
+  expect(() => build({ shadowSize: 0 })).toThrow(/shadowSize/);
+  expect(() => build({ kind: "spot", range: 2, shadowNear: 2 })).toThrow(/shadowNear/);
+  expect(() => build({ kind: "point", range: 0.1 })).toThrow(/shadowNear/);
+  expect(() => build({ kind: "point", range: 0.100000001 })).toThrow(/shadowNear/);
+  expect(() => build({ kind: "point", range: 2, shadowFar: 0 })).not.toThrow();
+  expect(() => build({ kind: "spot", range: 0, shadowNear: 0 })).not.toThrow();
+  expect(() => build({ castShadow: false, shadowNear: 0 })).not.toThrow();
 });
 
 function open() {

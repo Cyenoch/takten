@@ -6,8 +6,8 @@
 
 ## 2. WebGPU atmosphere and decal normal parity with zero-churn uniforms
 
-- [ ] 2.1 Replace `FogExp2` with a TSL atmosphere node for analytical exponential height fog, distance start, additive attenuation and horizon blending with the visible panorama or view clear color. Verify the existing directional shadow fade and compare WebGL2 and WebGPU pixels on valley views, rotated skies and additive beams (“Height fog, horizon blend and normal-mapped decals across backends”).
-- [ ] 2.2 Implement `Decal3D` normal-map perturbation (`normalNode`) in `three/deviceGPU.ts#installDecalsGPU` and allow lit WebGPU receivers in `three/viewMaterials.ts`. Remove `(start, count)` decal range indices from `ViewMaterials` cache keys and update decal range uniforms in place. Verify WebGL2/WebGPU normal-mapped decal parity and zero mid-frame material clones/recompiles across 20 spawning and expiring decals (“Spawning and expiring footprints on terrain”).
+- [x] 2.1 Replace `FogExp2` with a TSL atmosphere node for analytical exponential height fog, distance start, additive attenuation and horizon blending with the visible panorama or view clear color. Verify the existing directional shadow fade and compare WebGL2 and WebGPU pixels on valley views, rotated skies and additive beams (“Height fog, horizon blend and normal-mapped decals across backends”).
+- [x] 2.2 Implement `Decal3D` normal-map perturbation (`normalNode`) in `three/deviceGPU.ts#installDecalsGPU` and allow lit WebGPU receivers in `three/viewMaterials.ts`. Remove `(start, count)` decal range indices from `ViewMaterials` cache keys and update decal range uniforms in place. Verify WebGL2/WebGPU normal-mapped decal parity and zero mid-frame material clones/recompiles across 20 spawning and expiring decals (“Spawning and expiring footprints on terrain”).
 
 ## 3. Capability-gated reversed-Z depth precision
 
@@ -15,7 +15,7 @@
 
 ## 4. End-to-end qualification
 
-- [ ] 4.1 Run `bun run check`, `bun run test`, WebGL2-vs-WebGPU `--compare` pixel suites (`bun packages/backends/render-pixi/pixels/run.ts --compare`), and `openspec validate --all --strict --no-interactive`.
+- [x] 4.1 Run `bun run check`, `bun run test`, WebGL2-vs-WebGPU `--compare` pixel suites (`bun packages/backends/render-pixi/pixels/run.ts --compare`), and `openspec validate --all --strict --no-interactive`.
 
 ## Workflow follow-up
 
