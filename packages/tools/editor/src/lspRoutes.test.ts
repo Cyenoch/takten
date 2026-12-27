@@ -126,6 +126,7 @@ function writeLampLspFixture(project: string): void {
   write(
     "src/main.ts",
     [
+      'import { assetsPlugin } from "@takten/assets";',
       'import { createApp } from "@takten/core";',
       'import { Platform } from "@takten/platform";',
       'import { headlessRender } from "@takten/render";',
@@ -139,6 +140,7 @@ function writeLampLspFixture(project: string): void {
       'export const configure = Effect.fn("LspFixture.configure")(function* () {',
       "  const platform = yield* Platform;",
       "  return createApp()",
+      "    .use(assetsPlugin)",
       "    .use(scenesPlugin)",
       "    .use(transformPlugin)",
       '    .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender());',

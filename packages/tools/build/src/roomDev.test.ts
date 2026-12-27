@@ -888,6 +888,55 @@ test("both views survive cancellation before open but an invalid negotiated prot
   }
 });
 
+test("a live socket reports admission once across resyncs and still forwards conflicting seats", async () => {
+  const root = await createRoomProject("resync", { "src/server/main.ts": makeRouteServer() });
+  const handle = await openPairedDev(root);
+  const room = handle.dev.roomDev!;
+  try {
+    await using view = await openWebView({ width: 1100, height: 640 });
+    await view.navigate(handle.dev.url);
+    await expect
+      .poll(
+        () => view.evaluate('!!document.getElementById("frame-A")?.contentWindow.__taktenRoomView'),
+        { timeout: 20000 },
+      )
+      .toBe(true);
+    await view.evaluate(`(() => {
+      const win = document.getElementById("frame-A").contentWindow;
+      window.reports = [];
+      window.addEventListener("message", ({ data }) => {
+        if (data?.type === "takten:room-dev-peer-status" && data.seat !== undefined)
+          window.reports.push([data.phase, data.seat]);
+      });
+      const attempt = win.__taktenRoomView.open(location.origin.replace("http:", "ws:") + "/rooms/held/ws");
+      const socket = new win.WebSocket(attempt.url, "takten.v1");
+      socket.onopen = () => {
+        attempt.event({ type: "open", protocol: socket.protocol });
+        attempt.phase("loading", 0);
+        for (let i = 0; i < 4; i++) {
+          attempt.phase("ready", 0);
+          attempt.phase("playing", 0);
+        }
+        attempt.phase("ready", 1);
+      };
+    })()`);
+    await expect
+      .poll(() => room.status().peers.A, { timeout: 5000 })
+      .toMatchObject({
+        phase: "failed",
+        reason: expect.stringContaining("session evidence mismatch"),
+      });
+    expect(await view.evaluate("window.reports")).toEqual([
+      ["loading", 0],
+      ["ready", 0],
+      ["playing", 0],
+      ["ready", 1],
+    ]);
+  } finally {
+    await handle.close();
+  }
+});
+
 test("the original owner page detaches during a slow replacement and unloads both canvases on scope close", async () => {
   const root = await createRoomProject("room-view", {
     "src/server/main.ts": makeRouteServer(),

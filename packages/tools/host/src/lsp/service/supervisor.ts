@@ -58,6 +58,7 @@ import {
   LSP_USER_PREFERENCES,
   MAX_RESTART_DELAY_MS,
   parseDiagnosticsItems,
+  WATCH_CHANGE_TYPE,
   type ActiveServer,
   type DiagnosticsAnswer,
   type LspPathHelpers,
@@ -258,6 +259,24 @@ export const createLspSupervisor = Effect.fnUntraced(function* (
         Effect.result,
       );
 
+  // A diagnostics sweep can see a new file before its watcher batch. Asking TS 7 for diagnostics
+  // first puts it in an inferred project, where even a later creation event can miss its symbols.
+  const syncProjectSources = Effect.fnUntraced(function* (server: ActiveServer) {
+    const files = discoverProjectSourceFiles(projectRoot);
+    const added = files.filter((file) => !server.projectSources.has(file));
+    if (added.length > 0) {
+      yield* server.transport.notify("workspace/didChangeWatchedFiles", {
+        changes: added.map((file) => ({
+          uri: paths.uriOfFile(file),
+          type: WATCH_CHANGE_TYPE.created,
+        })),
+      });
+    }
+    server.projectSources.clear();
+    for (const file of files) server.projectSources.add(file);
+    return files;
+  });
+
   /**
    * Asks tsc for the diagnostics of every source file and publishes together what it answered within the
    * response deadline, however the pull ends, then fails if a file got no answer. tsc goes on with such a
@@ -266,7 +285,7 @@ export const createLspSupervisor = Effect.fnUntraced(function* (
   const pullDiagnosticsWith = Effect.fn("ProjectLsp.pullDiagnostics")(function* (
     server: ActiveServer,
   ): Effect.fn.Return<readonly CodeDiagnostic[], LspError> {
-    const tsFiles = discoverProjectSourceFiles(projectRoot);
+    const tsFiles = yield* syncProjectSources(server);
     // Ensure any newly created project folder (e.g., plugins/ or scripts/) has an open anchor.
     for (const anchor of discoverProjectAnchors(projectRoot, tsFiles)) {
       const currentState = docTable.get(anchor);
@@ -374,7 +393,7 @@ export const createLspSupervisor = Effect.fnUntraced(function* (
               const currentServer = (yield* Ref.get(activeRef)) ?? server;
               if (isServerClosed(currentServer)) return;
               yield* Effect.forEach(
-                discoverProjectSourceFiles(projectRoot),
+                yield* syncProjectSources(currentServer),
                 (tsFile) => scheduleSingleFileDiagnostics(currentServer, tsFile),
                 { discard: true },
               );
@@ -613,15 +632,16 @@ export const createLspSupervisor = Effect.fnUntraced(function* (
         timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
       });
 
+    const files = discoverProjectSourceFiles(projectRoot);
     const server: ActiveServer = {
       transport,
+      projectSources: new Set(files),
       mapperEnabled,
       diagnosticRequests: yield* FiberMap.make<string, DiagnosticsAnswer>(),
       apiSessions,
       lookups,
     };
     yield* docCore.replayDocuments(transport, isLspSyncedFile);
-    const files = discoverProjectSourceFiles(projectRoot);
     for (const anchor of discoverProjectAnchors(projectRoot, files)) {
       yield* docCore.withDocumentLock(
         anchor,

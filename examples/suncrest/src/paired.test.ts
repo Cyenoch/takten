@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { buildTools, startDevServer } from "@takten/build";
+import { buildTools, startDevServer, type RoomDevStatus } from "@takten/build";
 import { createHostEffect, openWebView } from "@takten/tools-host";
-import { Effect, Scope, Exit, Latch } from "effect";
+import { Deferred, Effect, Scope, Exit } from "effect";
 import { resolve } from "node:path";
 
 const startDevelopment = Effect.fnUntraced(function* (roomPeers?: 2) {
@@ -45,27 +45,36 @@ test("paired development interrupts a load and starts a new generation with two 
   await using page = await openWebView({ width: 1280, height: 720 });
   async function launch(interrupt: boolean) {
     const scope = Scope.makeUnsafe();
+    let navigation: Promise<void> | undefined;
     try {
       const dev = await Effect.runPromise(Scope.provide(scope)(startDevelopment(2)));
       const room = dev.roomDev!;
-      await page.navigate(dev.url);
       const phase = interrupt ? "loading" : "playing";
-      // Both clients can finish loading between two polls. Interrupt on the transition.
-      const reached = Latch.makeUnsafe();
-      const unsubscribe = room.subscribe((_, { peers }) => {
-        if (peers.A.phase === phase && peers.B.phase === phase) reached.openUnsafe();
+      // Subscribe before navigation: both clients can mount and pass `loading` before `navigate` settles.
+      const reached = Deferred.makeUnsafe<RoomDevStatus["peers"], unknown>();
+      const unsubscribe = room.subscribe((lifecycle, { peers }) => {
+        if (lifecycle === "failed" || lifecycle === "ended") {
+          const error = new Error(`Paired room ${lifecycle}: ${JSON.stringify(peers)}`);
+          Deferred.doneUnsafe(reached, Effect.fail(error));
+        } else if (peers.A.phase === phase && peers.B.phase === phase) {
+          Deferred.doneUnsafe(reached, Effect.succeed(peers));
+        }
       });
+      let snapshot: RoomDevStatus["peers"];
       try {
-        await Effect.runPromise(reached.await.pipe(Effect.timeout(45000)));
+        navigation = page.navigate(dev.url);
+        void navigation.catch((error: unknown) => Deferred.doneUnsafe(reached, Effect.fail(error)));
+        snapshot = await Effect.runPromise(Deferred.await(reached).pipe(Effect.timeout(45000)));
       } finally {
         unsubscribe();
       }
-      const { A, B } = room.status().peers;
+      const { A, B } = snapshot;
       expect({ A, B }).toMatchObject({ A: { phase }, B: { phase } });
       if (!("seat" in A && "seat" in B)) throw new Error("Missing player identities");
       expect(A.seat).not.toBe(B.seat);
       expect(A.roomId).toBe(B.roomId);
       if (!interrupt) {
+        await navigation;
         const guarded = () =>
           page.evaluate(`(() => {
             const peer = document.getElementById("frame-B").contentWindow;
@@ -108,6 +117,7 @@ test("paired development interrupts a load and starts a new generation with two 
       return room.generation;
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
+      await navigation;
     }
   }
   const first = await launch(true);

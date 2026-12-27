@@ -431,6 +431,34 @@ test("reports live type errors within 2s, clears them on fix, and finds symbols 
   expect(outcome.afterFix).toEqual([]);
 });
 
+test("diagnostics can discover a new project file before the watcher reports its creation", async () => {
+  const project = join(tempDir, "early-diagnostics");
+  cpSync(LAMPWRIGHT, project, { recursive: true });
+  const file = "src/newCheck.ts";
+  const result = await runWithLsp(
+    project,
+    Effect.gen(function* () {
+      const lsp = yield* ProjectLsp;
+      yield* lsp.refreshDiagnostics();
+      yield* Effect.promise(() =>
+        Bun.write(
+          join(project, file),
+          'import { Vital } from "./components";\nexport const NewHealth = Vital;\n',
+        ),
+      );
+      const diagnostics = yield* lsp.refreshDiagnostics();
+      const before = yield* lsp.workspaceSymbols("NewHealth");
+      yield* lsp.notifyFilesChanged([{ file, kind: "created" }]);
+      const after = yield* lsp.workspaceSymbols("NewHealth");
+      return { diagnostics, before, after };
+    }),
+  );
+  expect(result.diagnostics).toEqual([]);
+  for (const symbols of [result.before, result.after]) {
+    expect(symbols.some((s) => s.name === "NewHealth" && s.file === file)).toBe(true);
+  }
+});
+
 test("restarts the language server automatically after an unexpected crash", async () => {
   const result = await runWithLsp(
     LAMPWRIGHT,

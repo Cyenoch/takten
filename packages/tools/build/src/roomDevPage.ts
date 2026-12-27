@@ -275,6 +275,7 @@ export function pairedPeerFrameHead(options: {
       parsed.pathname =
         ${scriptJson(ROOM_DEV_ROUTE_BASE + "/ws/")} + GENERATION + "/" + round + "/" + PEER + "/" + connectionId + parsed.pathname;
       let protocol;
+      let admission;
       return {
         url: parsed.href,
         event(event) {
@@ -295,6 +296,16 @@ export function pairedPeerFrameHead(options: {
           if (phase === "playing" && input !== "settled") {
             if (input === "lobby") releaseAllInput();
             input = "playing";
+          }
+          // A resync installs another baseline on this socket. The controller tracks admission
+          // once per connection, so forwarding every new ready/play pair backs up reconnects.
+          if (admission?.phase === "playing" && seat === admission.seat && (phase === "ready" || phase === "playing")) return;
+          if (
+            (!admission && phase === "loading") ||
+            (admission?.phase === "loading" && phase === "ready" && seat === admission.seat) ||
+            (admission?.phase === "ready" && phase === "playing" && seat === admission.seat)
+          ) {
+            admission = { phase, seat };
           }
           report({
             connectionId,

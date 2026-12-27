@@ -73,13 +73,7 @@ jobs:
             packages/native-host/target/
           key: native-host-${{ matrix.id }}-${{ hashFiles('packages/native-host/Cargo.lock', 'packages/native-host/Cargo.toml') }}
 
-      - name: Install SDL3 (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install sdl3 pkgconf
-          pkg-config --modversion sdl3
-
-      - name: Install SDL3 (Linux)
+      - name: Install SDL3 build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -88,18 +82,27 @@ jobs:
             libasound2-dev libwayland-dev libxkbcommon-dev \
             libx11-dev libxext-dev libxcursor-dev libxfixes-dev libxi-dev libxrandr-dev libxss-dev libxtst-dev \
             libvulkan-dev mesa-vulkan-drivers
-          if ! pkg-config --exists sdl3; then
-            curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz" -o /tmp/sdl3.tar.gz
-            tar -xzf /tmp/sdl3.tar.gz -C /tmp
-            cmake -S "/tmp/SDL3-${SDL3_VERSION}" -B /tmp/sdl3-build -G Ninja \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX=/usr/local \
-              -DSDL_TEST_LIBRARY=OFF \
-              -DSDL_TESTS=OFF
-            cmake --build /tmp/sdl3-build
-            sudo cmake --install /tmp/sdl3-build
-            sudo ldconfig
-          fi
+
+      # Both macOS runners have CMake, Ninja and pkgconf. Homebrew otherwise builds CMake
+      # from source on Intel, using most of the job budget before SDL even starts.
+      - name: Build SDL3 (macOS and Linux)
+        if: runner.os != 'Windows'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz" -o sdl3.tar.gz
+          echo "60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427  sdl3.tar.gz" | shasum -a 256 -c -
+          tar -xzf sdl3.tar.gz
+          cmake -S "SDL3-${SDL3_VERSION}" -B sdl3-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl3" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DSDL_TEST_LIBRARY=OFF \
+            -DSDL_TESTS=OFF
+          cmake --build sdl3-build
+          cmake --install sdl3-build
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/sdl3/lib/pkgconfig"
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          pkg-config --exact-version="$SDL3_VERSION" sdl3
           pkg-config --modversion sdl3
 
       - name: Install SDL3 (Windows)

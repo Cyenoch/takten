@@ -112,6 +112,8 @@ export type DiagnosticsAnswer = Result.Result<void, LspProtocolError | LspClosed
 
 export interface ActiveServer {
   readonly transport: LspTransport;
+  /** Project sources known to this tsc at startup or through watched-file notifications. */
+  readonly projectSources: Set<string>;
   /** Whether this `tsc --lsp` instance was launched with controlled Content Mapper (`runExternalCode: true` + `customConfigFileName`). */
   readonly mapperEnabled: boolean;
   /** By file, the request for its diagnostics that tsc has not answered yet: the one asked last. */

@@ -488,6 +488,43 @@ test("Replace an observed subject: exit on destroy, slot reuse, silent restore, 
   expect(log).toHaveLength(0);
 });
 
+test("visibility separates a rotated box at a frustum corner and follows a relocated sparse row", () => {
+  const app = buildTestApp(
+    createApp({ maxEntities: 32 })
+      .use(transformPlugin)
+      .use(transform3D())
+      .use(headlessRender({ size: { width: 400, height: 400, pixelRatio: 1 } }))
+      .use(cameraPlugin)
+      .use(camera3D()),
+  );
+  const { world } = app;
+  const visibility = app.get(Visibility);
+  const camera = world.spawn();
+  addTransform3D(world, camera, { z: 5 });
+  world.add(camera, Camera3D, { projection: "orthographic", height: 10, near: 1, far: 20 });
+
+  // A 45-degree diamond reaches past both planes but misses their common corner.
+  const corner = world.spawn();
+  addTransform3D(world, corner, { x: 5.8, y: 5.8, qz: 0.3826834323650898, qw: 0.9238795325112867 });
+  world.add(corner, VisibilityNotifier3D, { hx: Math.SQRT1_2, hy: Math.SQRT1_2 });
+  const edge = world.spawn();
+  addTransform3D(world, edge, { x: 5.4 });
+  world.add(edge, VisibilityNotifier3D, { hx: 0.5 });
+  const subject = { world: "game", entity: edge } as const;
+  app.step();
+  app.frame(0);
+  expect(visibility.visible3D({ world: "game", entity: corner })).toBe(false);
+  expect(visibility.visible3D(subject)).toBe(true);
+
+  world.remove(corner, VisibilityNotifier3D);
+  world.setField(edge, VisibilityNotifier3D, "hx", 0.2);
+  app.frame(0);
+  expect(visibility.visible3D(subject)).toBe(false);
+  world.setField(edge, VisibilityNotifier3D, "hx", 0.6);
+  app.frame(0);
+  expect(visibility.visible3D(subject)).toBe(true);
+});
+
 test("Performance: 200 static VisibilityNotifier3D entities across two spatial views stays well within budget", () => {
   const app = buildTestApp(
     createApp({ maxEntities: 512 })

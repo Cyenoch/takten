@@ -732,17 +732,22 @@ test("paired Web views can withdraw consent, play another room and recover witho
     // Block delivery of B's grant while A receives it and starts matchmaking.
     await view.evaluate(`(() => {
       const win = games[1].defaultView;
+      const send = win.postMessage;
       const delayed = [];
-      const hold = event => {
-        if (event.data?.type === "takten:room-dev-progress" && event.data.decision?.result === "ready") {
-          delayed.push(event.data);
-          event.stopImmediatePropagation();
+      win.postMessage = (...args) => {
+        const [message] = args;
+        if (
+          message?.type === "takten:room-dev-progress" &&
+          message.decision?.result === "ready"
+        ) {
+          delayed.push(args);
+          return;
         }
+        return Reflect.apply(send, win, args);
       };
-      win.addEventListener("message", hold, true);
       window.deliverGrant = () => {
-        win.removeEventListener("message", hold, true);
-        for (const message of delayed) win.postMessage(message, location.origin);
+        win.postMessage = send;
+        for (const args of delayed) win.postMessage(...args);
       };
     })()`);
     await key("B", "Enter");

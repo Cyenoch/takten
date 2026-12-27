@@ -889,6 +889,10 @@ export const createDocSessions = Effect.fnUntraced(function* (
               type: WATCH_CHANGE_TYPE[kind],
             })),
           });
+          for (const { file, kind } of resolvedChanges) {
+            if (kind === "created") server.projectSources.add(file);
+            if (kind === "deleted") server.projectSources.delete(file);
+          }
           yield* supervisor.pullDiagnosticsWith(server);
         }),
       );

@@ -144,6 +144,7 @@ function transformScratch(world: World) {
     matrices: [] as Affine3D[],
     current: world.readColumns(Transform3D),
     prior: world.readColumns(PrevTransform3D),
+    snap: world.field(PrevTransform3D, "snap"),
     global: world.readColumns(GlobalTransform3D),
   };
 }
@@ -220,10 +221,14 @@ export function sampleTransform3D(
   alpha: number,
   out = affine3D.identity(),
 ): Affine3D {
-  if (!world.has(entity, Transform3D)) invalid(entity, "missing Transform3D");
+  const slot = world.indexOf(entity, Transform3D);
+  if (slot < 0) invalid(entity, "missing Transform3D");
   const state = worlds.get(world);
   // A branch can acquire its ChildOf edges after creation and before its first fixed step.
-  if (!state?.presentation && world.getField(entity, PrevTransform3D, "snap")) {
+  if (
+    !state?.presentation &&
+    (state ? state.scratch.snap.get(entity) : world.getField(entity, PrevTransform3D, "snap"))
+  ) {
     return compose(world, entity, 1, undefined, out);
   }
   if (
@@ -233,11 +238,21 @@ export function sampleTransform3D(
         state.app.executionPhase !== "playing" ||
         state.epoch !== state.app.timelineEpoch ||
         state.restored !== world.restoreCount ||
-        !state.moving[entitySlot(entity)]))
+        !state.moving[slot]))
   ) {
     const global = state?.scratch.global ?? world.readColumns(GlobalTransform3D);
-    const slot = world.slotOf(entity);
-    for (const key of matrixFields) out[key] = global[key][slot]!;
+    out.m00 = global.m00[slot]!;
+    out.m01 = global.m01[slot]!;
+    out.m02 = global.m02[slot]!;
+    out.m03 = global.m03[slot]!;
+    out.m10 = global.m10[slot]!;
+    out.m11 = global.m11[slot]!;
+    out.m12 = global.m12[slot]!;
+    out.m13 = global.m13[slot]!;
+    out.m20 = global.m20[slot]!;
+    out.m21 = global.m21[slot]!;
+    out.m22 = global.m22[slot]!;
+    out.m23 = global.m23[slot]!;
     return out;
   }
   if (state && state.alpha !== alpha) {

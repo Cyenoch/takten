@@ -1,8 +1,9 @@
-import { defineComponent, f32, f64, Read, u32, type EntityId, type World } from "@takten/ecs";
+import { defineComponent, f32, f64, Read, With, u32, type EntityId, type World } from "@takten/ecs";
 import type { App, FrameInfo, WorldRef, WorldTag } from "@takten/core";
 import { affine3D, detCos, detSin, mat2d } from "@takten/math";
 import { Render, worldOfCamera, type View, type View3D, type ViewRef } from "@takten/render";
 import {
+  ChildOf,
   DrawnTransforms,
   GlobalTransform2D,
   GlobalTransform3D,
@@ -280,8 +281,13 @@ export class VisibilityTracker implements VisibilityApi {
 
 /** Reusable precomputed view-space frustum geometry (zero per-frame heap allocations). */
 interface FrustumScratch {
-  /** 6 inward planes: [nx, ny, nz, d] * 6 */
-  readonly planes: Float64Array;
+  near: number;
+  far: number;
+  /** At depth z, half width and height are offset + z * slope. */
+  slopeX: number;
+  slopeY: number;
+  offsetX: number;
+  offsetY: number;
   /** 8 frustum vertices in view space: [x, y, z] * 8 */
   readonly corners: Float64Array;
   /** Up to 6 unique frustum edge directions in view space: [x, y, z] * 6 */
@@ -291,7 +297,12 @@ interface FrustumScratch {
 
 function createFrustumScratch(): FrustumScratch {
   return {
-    planes: new Float64Array(24),
+    near: 0,
+    far: 0,
+    slopeX: 0,
+    slopeY: 0,
+    offsetX: 0,
+    offsetY: 0,
     corners: new Float64Array(24),
     edges: new Float64Array(18),
     edgeCount: 0,
@@ -303,20 +314,10 @@ function fillFrustum(scratch: FrustumScratch, view: View3D): void {
   const aspect = viewport.width / viewport.height;
   const near = projection.near;
   const far = projection.far;
-  const p = scratch.planes;
   const c = scratch.corners;
   const e = scratch.edges;
-
-  // Plane 0: Near (-z - near >= 0)
-  p[0] = 0;
-  p[1] = 0;
-  p[2] = -1;
-  p[3] = -near;
-  // Plane 1: Far (z + far >= 0)
-  p[4] = 0;
-  p[5] = 0;
-  p[6] = 1;
-  p[7] = far;
+  scratch.near = near;
+  scratch.far = far;
 
   let nw: number, nh: number, fw: number, fh: number;
   if (projection.kind === "orthographic") {
@@ -324,23 +325,10 @@ function fillFrustum(scratch: FrustumScratch, view: View3D): void {
     nw = nh * aspect;
     fh = nh;
     fw = nw;
-    // Left, Right, Bottom, Top
-    p[8] = 1;
-    p[9] = 0;
-    p[10] = 0;
-    p[11] = nw;
-    p[12] = -1;
-    p[13] = 0;
-    p[14] = 0;
-    p[15] = nw;
-    p[16] = 0;
-    p[17] = 1;
-    p[18] = 0;
-    p[19] = nh;
-    p[20] = 0;
-    p[21] = -1;
-    p[22] = 0;
-    p[23] = nh;
+    scratch.slopeX = 0;
+    scratch.slopeY = 0;
+    scratch.offsetX = nw;
+    scratch.offsetY = nh;
 
     e[0] = 1;
     e[1] = 0;
@@ -360,26 +348,10 @@ function fillFrustum(scratch: FrustumScratch, view: View3D): void {
     nw = near * tanX;
     fh = far * tanY;
     fw = far * tanX;
-    // Left: x - z * tanX >= 0
-    p[8] = 1;
-    p[9] = 0;
-    p[10] = -tanX;
-    p[11] = 0;
-    // Right: -x - z * tanX >= 0
-    p[12] = -1;
-    p[13] = 0;
-    p[14] = -tanX;
-    p[15] = 0;
-    // Bottom: y - z * tanY >= 0
-    p[16] = 0;
-    p[17] = 1;
-    p[18] = -tanY;
-    p[19] = 0;
-    // Top: -y - z * tanY >= 0
-    p[20] = 0;
-    p[21] = -1;
-    p[22] = -tanY;
-    p[23] = 0;
+    scratch.slopeX = tanX;
+    scratch.slopeY = tanY;
+    scratch.offsetX = 0;
+    scratch.offsetY = 0;
 
     e[0] = 1;
     e[1] = 0;
@@ -479,22 +451,40 @@ function obbIntersectsFrustum(
   a2y: number,
   a2z: number,
 ): boolean {
-  const p = scratch.planes;
-  let allInside = true;
-  for (let i = 0; i < 24; i += 4) {
-    const nx = p[i]!,
-      ny = p[i + 1]!,
-      nz = p[i + 2]!,
-      d = p[i + 3]!;
-    const s = nx * cx + ny * cy + nz * cz + d;
-    const r =
-      Math.abs(nx * a0x + ny * a0y + nz * a0z) +
-      Math.abs(nx * a1x + ny * a1y + nz * a1z) +
-      Math.abs(nx * a2x + ny * a2y + nz * a2z);
-    if (s + r < 0) return false;
-    if (s - r < 0) allInside = false;
-  }
-  if (allInside) return true;
+  const { near, far, slopeX, slopeY, offsetX, offsetY } = scratch;
+  const depth = -cz;
+  const halfWidth = offsetX + depth * slopeX;
+  const halfHeight = offsetY + depth * slopeY;
+  if (depth >= near && depth <= far && Math.abs(cx) <= halfWidth && Math.abs(cy) <= halfHeight)
+    return true;
+
+  const rz = Math.abs(a0z) + Math.abs(a1z) + Math.abs(a2z);
+  const front = depth - near;
+  const back = far - depth;
+  if (front + rz < 0 || back + rz < 0) return false;
+  let crossings = Number(front < rz) + Number(back < rz);
+
+  const left = halfWidth + cx;
+  const right = halfWidth - cx;
+  const rLeft =
+    Math.abs(a0x - a0z * slopeX) + Math.abs(a1x - a1z * slopeX) + Math.abs(a2x - a2z * slopeX);
+  if (left + rLeft < 0) return false;
+  const rRight =
+    Math.abs(a0x + a0z * slopeX) + Math.abs(a1x + a1z * slopeX) + Math.abs(a2x + a2z * slopeX);
+  if (right + rRight < 0) return false;
+  crossings += Number(left < rLeft) + Number(right < rRight);
+
+  const bottom = halfHeight + cy;
+  const top = halfHeight - cy;
+  const rBottom =
+    Math.abs(a0y - a0z * slopeY) + Math.abs(a1y - a1z * slopeY) + Math.abs(a2y - a2z * slopeY);
+  if (bottom + rBottom < 0) return false;
+  const rTop =
+    Math.abs(a0y + a0z * slopeY) + Math.abs(a1y + a1z * slopeY) + Math.abs(a2y + a2z * slopeY);
+  if (top + rTop < 0) return false;
+  crossings += Number(bottom < rBottom) + Number(top < rTop);
+  // If just one plane cuts the box, its inward support point satisfies the other five too.
+  if (crossings <= 1) return true;
 
   const corners = scratch.corners;
   // 3 OBB face normals: cross(A1, A2), cross(A2, A0), cross(A0, A1)
@@ -635,15 +625,36 @@ function createSpatialNotifiers(app: App, world: World, tag: WorldTag, tracker: 
   ) {
     return undefined;
   }
-  const query = world.query(Read(VisibilityNotifier3D), Read(Transform3D), Read(GlobalTransform3D));
-  const [box] = query.cursors;
+  const watch = [VisibilityNotifier3D, Transform3D, GlobalTransform3D] as const;
+  const query = world.query(...watch.map((def) => With(def)));
+  const columns = world.readColumns(VisibilityNotifier3D);
+  // Cache the sparse row mapping only. Local bounds and sampled transforms can change
+  // between any two view publications, including inside a visibility callback.
+  const rows = new Uint16Array(VisibilityNotifier3D.capacity);
+  const members: EntityId[] = [];
+  let revision = -1;
+  function refreshMembers() {
+    const next = world.hierarchyRevision(ChildOf, watch);
+    if (next !== revision) {
+      members.length = query.count();
+      for (let i = 0; i < members.length; i++) {
+        const entity = query.seek(i);
+        members[i] = entity;
+        rows[i] = world.indexOf(entity, VisibilityNotifier3D);
+      }
+      revision = next;
+    }
+    return members.length;
+  }
   world.onRemove(VisibilityNotifier3D, (_, entity) => {
     tracker.removeSubject3D(tag, entity, app.executionPhase === "scrub_resim");
   });
   return {
     world,
-    query,
-    box,
+    columns,
+    refreshMembers,
+    members,
+    rows,
     matrix: affine3D.identity(),
   };
 }
@@ -657,8 +668,8 @@ function evaluateWorldNotifiers(
   alpha: number,
   out: Set<EntityId>,
 ): void {
-  const { world, query, box, matrix } = source;
-  const count = query.count();
+  const { world, columns, members, rows, matrix } = source;
+  const count = source.refreshMembers();
   if (count === 0) return;
   const layerMask = view.layerMask;
   const vm = view.pose;
@@ -675,14 +686,15 @@ function evaluateWorldNotifiers(
     ey = vm.m13,
     ez = vm.m23;
   for (let i = 0; i < count; i++) {
-    const entity = query.seek(i);
-    if ((layerMask & box.mask) >>> 0 === 0) continue;
-    const ox = box.x,
-      oy = box.y,
-      oz = box.z;
-    const hx = box.hx,
-      hy = box.hy,
-      hz = box.hz;
+    const entity = members[i]!;
+    const row = rows[i]!;
+    if ((layerMask & columns.mask[row]!) >>> 0 === 0) continue;
+    const ox = columns.x[row]!,
+      oy = columns.y[row]!,
+      oz = columns.z[row]!;
+    const hx = columns.hx[row]!,
+      hy = columns.hy[row]!,
+      hz = columns.hz[row]!;
     if (
       !Number.isFinite(ox) ||
       !Number.isFinite(oy) ||
