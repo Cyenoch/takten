@@ -224,6 +224,8 @@ const compilePackage = Effect.fn("release.pack.compilePackage")(function* ({
       join(pkg.dir, "src/diagnosticHarness.ts"),
       join(pkg.dir, "src/testGame.ts"),
       join(pkg.dir, "src/testReplay.ts"),
+      join(pkg.dir, "src/ui/testBundle.ts"),
+      join(pkg.dir, "src/ui/testDomHarness.ts"),
       join(pkg.dir, "bench/**"),
       join(pkg.dir, "bench-compare/**"),
       join(pkg.dir, "effect-check/**"),

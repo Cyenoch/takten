@@ -257,4 +257,4 @@ Read `nav.inspect(worker).outcome` for route progress. `pending` covers a search
 
 For a large outdoor map, measure full-distance paths and the maximum concurrent suffix demand. On a 2 km square with 220 buildings and 10,000 tree trunks, one diagonal search retained 20,886 search states and used 341 suffix slots beyond a 32-entry window. Retaining 32 such routes used 10,912 slots with `{ frontier: 32768, expansions: 512, suffix: 16384 }`. The room shares one search frontier. Raising `expansions` spends more work per step. Raising `frontier` or `suffix` increases the reserved snapshot capacity.
 
-The scheduler uses navcat's `pathCorridor.mergeStartMoved` and `corridorIsValid` against the baked mesh. Takten owns work order, revisions, motor claims and stored suffixes so a restored room resumes the same pending work.
+The scheduler locates the solved foot on the current walking segment and checks the remaining corridor with navcat's `pathCorridor.corridorIsValid`. Takten owns work order, revisions, motor claims and stored suffixes so a restored room resumes the same pending work.

@@ -88,6 +88,10 @@ process.on("message",msg=>{
 let pending=0;
 const srv=Bun.serve({hostname:"127.0.0.1",port:0,fetch(req,server){
   const path=new URL(req.url).pathname;
+  if(path===wsPrefix+"/held/ws"&&server.upgrade(req,{headers:{
+    "Sec-WebSocket-Protocol":"takten.v1",
+    "x-takten-room-admission":encodeURIComponent(JSON.stringify({subjectId:"alice",roomId:"match",roomIncarnation:"held",seat:0}))
+  }}))return;
   if(path===wsPrefix+"/invalid/ws"&&server.upgrade(req,{headers:{"Sec-WebSocket-Protocol":"unrequested"}}))return;
   if(path===apiPrefix+"/info")return Response.json({pending,version:VERSION,generation,devPublicOrigin,hasPeerHeader:req.headers.has("x-takten-dev-peer"),hasControllerHeader:req.headers.has("x-takten-room-controller")});
   if(path===apiPrefix+"/slow"||path===wsPrefix+"/slow-handshake/ws"){pending++;return new Promise(()=>{});}
@@ -609,6 +613,13 @@ ${makeRouteServer({ pidFile }).replace('const VERSION = "v1";', "const VERSION =
         [ROOM_DEV_CONTROLLER_HEADER]: roomDev.controllerToken,
       };
       const staleRound = { generation: roomDev.generation, round: roomDev.round + 1, peer: "B" };
+      const missingRound = await fetch(origin + ROOM_DEV_ROUTE_BASE + "/action", {
+        method: "POST",
+        headers: controlHeaders,
+        body: JSON.stringify({ generation: roomDev.generation, action: "disconnect", peer: "B" }),
+      });
+      expect(missingRound.status).toBe(400);
+      expect(await missingRound.json()).toEqual({ error: "invalid_action_request" });
       for (const [path, body] of [
         ["/reconnect", staleRound],
         ["/action", { ...staleRound, action: "disconnect" }],
@@ -830,24 +841,45 @@ test("both views survive cancellation before open but an invalid negotiated prot
       .filter(frame => frame.contentWindow.engineHot && frame.contentDocument.querySelector("canvas")).length`);
     await expect.poll(canvases, { timeout: 20000 }).toBe(2);
     await view.evaluate(`(() => {
-      const win = document.getElementById("frame-A").contentWindow;
-      const room = win.__taktenRoomView;
-      window.connect = name => {
+      window.connect = (name, action) => {
+        const win = document.getElementById(name === "invalid" ? "frame-B" : "frame-A").contentWindow;
+        const room = win.__taktenRoomView;
         const attempt = room.open(location.origin.replace("http:", "ws:") + "/rooms/" + name + "/ws");
         const socket = new win.WebSocket(attempt.url, "takten.v1");
+        socket.onopen = () => {
+          if (action === "settle") return socket.close();
+          attempt.event({ type: "open", protocol: socket.protocol });
+          attempt.phase("loading", 0);
+          window.disconnect = () => socket.close();
+        };
         socket.onclose = () => {
           attempt.event({ type: "close" });
-          if (name === "refused") room.request("cancelled", name, answer => window.cancelled = answer);
+          if (action === "settle") room.settled("held");
+          if (action === "cancel") room.request("cancelled", "held", answer => window.cancelled = answer);
         };
       };
-      connect("refused");
+      connect("refused", "cancel");
     })()`);
     await expect.poll(() => view.evaluate("window.cancelled"), { timeout: 3000 }).toBe("ready");
     expect(room.status().peers.A.phase).toBe("authenticated");
+    const disconnect = async () => {
+      await view.evaluate('connect("held")');
+      await expect.poll(() => room.status().peers.A.phase).toBe("loading");
+      await view.evaluate("disconnect()");
+      await expect.poll(() => room.status().peers.A.phase).toBe("reconnecting");
+    };
+    await view.evaluate("window.cancelled = null");
+    await disconnect();
+    await view.evaluate('connect("refused", "cancel")');
+    await expect.poll(() => view.evaluate("window.cancelled"), { timeout: 3000 }).toBe("ready");
+    expect(room.status().peers.A.phase).toBe("authenticated");
+    await disconnect();
+    await view.evaluate('connect("held", "settle")');
+    await expect.poll(() => room.status().peers.A.phase).toBe("settled");
     expect(await canvases()).toBe(2);
     await view.evaluate('connect("invalid")');
     await expect.poll(() => room.lifecycle, { timeout: 3000 }).toBe("failed");
-    expect(room.status().peers.A).toMatchObject({
+    expect(room.status().peers.B).toMatchObject({
       phase: "failed",
       reason: expect.stringContaining("protocol"),
     });

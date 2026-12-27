@@ -8,6 +8,7 @@ import {
 } from "./surface";
 import { createSky, type SkyShader } from "./sky";
 import { Atmosphere, type CreateAtmosphereGPU } from "./atmosphere";
+import { LocalLightBuffers } from "./localLightsGL";
 import { bindDestination, destinationReaders } from "./blend";
 import type { Sampling } from "./materials";
 import { TargetPool } from "../pool";
@@ -485,6 +486,7 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
   let capabilities: SpatialCaps | undefined;
   let quality: QualityTier | undefined;
   let ledger: PhysicalResourceLedger | undefined;
+  let lightBuffers: LocalLightBuffers | undefined;
   let nextReaderId = 1;
 
   function linearDepthBytes(linear: T) {
@@ -807,6 +809,8 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
   }
 
   function restore() {
+    lightBuffers?.dispose();
+    lightBuffers = undefined;
     capabilities = undefined;
     quality = undefined;
     for (const source of materials.keys()) releaseMaterial(source);
@@ -1136,6 +1140,7 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     },
     backfillResources() {
       scratch.backfill();
+      lightBuffers?.backfill(ledger);
       for (const target of converted) trackTexture(target);
       for (const picture of pictures.values()) trackPicture(picture);
       for (const sample of versions.values()) {
@@ -1303,7 +1308,7 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
     sampling,
     compile(scene, camera, key, size, tier, linearOutput) {
       const { renderer } = transfer;
-      const local = Atmosphere.localLights(scene);
+      const local = Atmosphere.prepare(scene);
       enter();
       try {
         local?.bind(camera);
@@ -1339,10 +1344,14 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
         profile.linearHdr,
         options.linearOutput,
       );
-      const local = Atmosphere.localLights(scene);
+      const local = Atmosphere.localLights(scene, !!options.roots);
       enter();
       let detachSky;
       try {
+        if (!webGPU && !lightBuffers) {
+          lightBuffers = LocalLightBuffers.for(transfer.renderer as WebGLRenderer);
+          lightBuffers.backfill(ledger);
+        }
         local?.bind(camera);
         transfer.renderer.setClearColor(options.clearColor, options.clearAlpha);
         let reflection =
@@ -1457,7 +1466,14 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
           if (!screenshot || picture.surfaceFrame !== options.frame) {
             geometry ??= new SurfaceGeometry(transfer.createSurface());
             transfer.bind(surface.target);
-            geometry.render(transfer.renderer, scene, camera, options.roots, edges);
+            // An editor override belongs to the color pass, just like its helper roots.
+            const override = scene.overrideMaterial;
+            scene.overrideMaterial = null;
+            try {
+              geometry.render(transfer.renderer, scene, camera, options.roots, edges);
+            } finally {
+              scene.overrideMaterial = override;
+            }
             if (lighting) geometry.shade(surface, camera, lighting);
             picture.surfaceFrame = options.frame;
           }

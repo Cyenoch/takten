@@ -13,6 +13,8 @@ import type { DevServerServices } from "./services";
 import type { DevBuild } from "./devPage";
 
 const NO_STORE = { "Cache-Control": "no-store" };
+const invalidAction = () =>
+  Response.json({ error: "invalid_action_request" }, { status: 400, headers: NO_STORE });
 const staleRound = () =>
   Response.json(
     { error: "stale_round", reason: "Round expired" },
@@ -283,12 +285,7 @@ export const registerRoomRoutes = Effect.fn("Dev.roomRoutes")(function* (
       const decoded = Schema.decodeUnknownResult(RoomDevActionRequestSchema)(parsed.body, {
         onExcessProperty: "error",
       });
-      if (Result.isFailure(decoded)) {
-        return Response.json(
-          { error: "invalid_action_request" },
-          { status: 400, headers: NO_STORE },
-        );
-      }
+      if (Result.isFailure(decoded)) return invalidAction();
       const { generation, action, peer } = decoded.success;
       if (generation !== roomDev.generation) {
         return Response.json(
@@ -306,7 +303,8 @@ export const registerRoomRoutes = Effect.fn("Dev.roomRoutes")(function* (
       if (action === "read") {
         return Response.json(roomDev.status(), { headers: NO_STORE });
       }
-      if (action === "disconnect" && peer !== undefined) {
+      if (action === "disconnect") {
+        if (peer === undefined || decoded.success.round === undefined) return invalidAction();
         if (decoded.success.round !== roomDev.round) return staleRound();
         const result = roomDev.disconnectPeer(roomDev.generation, peer);
         return Response.json(

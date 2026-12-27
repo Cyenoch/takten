@@ -149,7 +149,6 @@ export function pairedPeerFrameHead(options: {
   }
 
   let attempt;
-  let lastConnection;
   let pending;
   let submitted;
   let requestNumber = 0;
@@ -191,7 +190,7 @@ export function pairedPeerFrameHead(options: {
       if (msg.round > round) {
         grantedPool = matches ? submitted.key : undefined;
         round = msg.round;
-        lastConnection = attempt = undefined;
+        attempt = undefined;
         input = "lobby";
       } else if (msg.phase === "settled" || msg.phase === "waiting") {
         if (input === "playing") releaseAllInput();
@@ -201,7 +200,7 @@ export function pairedPeerFrameHead(options: {
     } else if (msg.type === "takten:room-dev-reply") {
       if (!submitted || submitted.id !== msg.requestId) return;
       if (!msg.reason && submitted.phase === "cancelled" && attempt === submitted.connectionId)
-        lastConnection = attempt = undefined;
+        attempt = undefined;
       finishRequest(msg.reason ? { reason: msg.reason } : "ready");
     } else if (msg.type === "takten:room-dev-focus") {
       const next = Boolean(msg.focused);
@@ -245,7 +244,7 @@ export function pairedPeerFrameHead(options: {
       };
     },
     settled(roomIncarnation) {
-      if (lastConnection) report({ phase: "settled", connectionId: lastConnection, roomIncarnation });
+      if (attempt) report({ phase: "settled", connectionId: attempt, roomIncarnation });
     },
     request(phase, key, done) {
       if (pending) {
@@ -253,7 +252,7 @@ export function pairedPeerFrameHead(options: {
         return;
       }
       const id = ++requestNumber;
-      const connectionId = phase === "cancelled" ? attempt : lastConnection;
+      const connectionId = attempt;
       pending = { id, phase, key, round, connectionId, done };
       submitRequest();
       return () => {
@@ -272,7 +271,7 @@ export function pairedPeerFrameHead(options: {
         return;
       const connectionId = crypto.randomUUID();
       attempt = connectionId;
-      if (!lastConnection) report({ phase: "admitting", connectionId });
+      report({ phase: "admitting", connectionId });
       parsed.pathname =
         ${scriptJson(ROOM_DEV_ROUTE_BASE + "/ws/")} + GENERATION + "/" + round + "/" + PEER + "/" + connectionId + parsed.pathname;
       let protocol;
@@ -283,7 +282,6 @@ export function pairedPeerFrameHead(options: {
           if (event.type === "open") {
             protocol = event.protocol;
             grantedPool = undefined;
-            lastConnection = connectionId;
           } else if (event.type === "close") {
             protocol = undefined;
             if (input === "playing") {
@@ -314,7 +312,7 @@ export function pairedPeerFrameHead(options: {
   const fail = () =>
     report({
       phase: "failed",
-      connectionId: lastConnection ?? attempt,
+      connectionId: attempt,
       reason: "Game startup or admission failed",
     });
   addEventListener("error", fail);

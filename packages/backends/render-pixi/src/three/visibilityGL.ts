@@ -25,6 +25,8 @@ function geometry(source: Material, caster: boolean, edge?: boolean) {
   const key = source.customProgramCacheKey() + "/surface/" + caster + "/" + edge;
   material.customProgramCacheKey = () => key;
   material.onBeforeRender = source.onBeforeRender;
+  // The geometry pass cuts off before direct lighting and needs no light block.
+  material.defines = { ...material.defines, TK_SURFACE_PASS: 1 };
   if (material instanceof ShaderMaterial && source instanceof ShaderMaterial)
     material.uniforms = source.uniforms;
   material.onBeforeCompile = function (shader, renderer) {
@@ -38,7 +40,11 @@ function geometry(source: Material, caster: boolean, edge?: boolean) {
       // The managed unlit path has already run the material's coverage test.
       fragment = fragment.slice(0, fragment.lastIndexOf("}"));
     } else {
-      const end = lit ? "#include <lights_physical_fragment>" : "#include <specularmap_fragment>";
+      const end = lit
+        ? "#include <lights_physical_fragment>"
+        : fragment.includes("#include <specularmap_fragment>")
+          ? "#include <specularmap_fragment>"
+          : "#include <normal_fragment_begin>";
       fragment = fragment.slice(0, fragment.indexOf(end));
       if (!lit) {
         shader.vertexShader =

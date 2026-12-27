@@ -64,6 +64,7 @@ import { Cause, Deferred, Effect, Exit, Fiber, Scope } from "effect";
 import {
   type BufferAttribute,
   ClampToEdgeWrapping,
+  DataTexture,
   Frustum,
   InstancedMesh,
   Mesh,
@@ -76,6 +77,7 @@ import {
   RepeatWrapping,
   SkinnedMesh,
   SRGBColorSpace,
+  type Camera,
   type Scene,
   Vector3,
   WebGLCoordinateSystem,
@@ -87,6 +89,7 @@ import { SpatialFrame } from "./frame";
 import { SpatialPicker } from "./pick";
 import type { SpatialDevice } from "./device";
 import { SpatialScene } from "./scene";
+import { createSky } from "./sky";
 import { PixiRender } from "../backend";
 import {
   createMockOpenWebGPU,
@@ -1835,6 +1838,14 @@ test.each(["startup", "current"] as const)(
           let uploads = 0,
             compiles = 0,
             draws = 0;
+          const sky = createSky();
+          const panorama = new DataTexture(new Uint8Array(4), 1, 1);
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              sky.dispose();
+              panorama.dispose();
+            }),
+          );
           const loss = new Set<() => void>();
           const device = {
             backend: "webgl2",
@@ -1847,14 +1858,22 @@ test.each(["startup", "current"] as const)(
             beginView() {},
             enter() {},
             leave() {},
-            bindSky() {},
+            bindSky(scene: Scene, camera: Camera) {
+              return sky.attach(scene, camera, panorama, 128, 64);
+            },
             release() {},
             dispose() {},
             uploadModelTexture() {
               uploads++;
             },
-            async compile() {
+            async compile(scene: Scene) {
               compiles++;
+              const triangle = scene.children.find((root) => root.renderOrder === -Infinity);
+              expect(triangle).toBeDefined();
+              await Promise.resolve();
+              // The next frame can use the same scene before the driver reports readiness.
+              expect(triangle?.parent === null).toBe(true);
+              expect(scene.background).toBe(panorama);
             },
             draw() {
               draws++;

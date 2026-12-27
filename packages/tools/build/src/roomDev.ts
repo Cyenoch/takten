@@ -261,7 +261,7 @@ type Connection = {
 );
 interface Peer {
   status: PeerStatus;
-  readonly cancelled: Set<string>;
+  readonly retired: Set<string>;
   subjectId?: string;
   vote?: { readonly requestId: number; readonly pool: string };
   identity?: Admission;
@@ -270,8 +270,18 @@ interface Peer {
 }
 const settled = (peer: Peer) => peer.status.phase === "settled" || peer.status.phase === "waiting";
 
+// The ordered view report and the upstream upgrade can arrive in either order.
+// Keep the reservation across attempts, even if an upgrade never completes.
+function beginAttempt(peer: Peer, id: string) {
+  if (peer.lastId === id) return;
+  if (peer.lastId) peer.retired.add(peer.lastId);
+  peer.lastId = id;
+  if (!peer.identity) peer.status = { phase: "admitting" };
+}
+
 function detachConnection(peer: Peer) {
   const connection = peer.connection;
+  if (connection && peer.lastId) peer.retired.add(peer.lastId);
   delete peer.connection;
   if (connection?.phase === "awaiting-release") connection.resolve(false);
   return connection?.bridge;
@@ -288,8 +298,8 @@ function rejectHandoff(peer: Peer) {
 }
 
 const freshPeers = (): Record<PeerLabel, Peer> => ({
-  A: { status: { phase: "connecting" }, cancelled: new Set() },
-  B: { status: { phase: "connecting" }, cancelled: new Set() },
+  A: { status: { phase: "connecting" }, retired: new Set() },
+  B: { status: { phase: "connecting" }, retired: new Set() },
 });
 export type RoomLifecycle = "restarting" | "ready" | "failed" | "ended";
 interface RoundDecision {
@@ -367,7 +377,7 @@ export class RoomDevController {
     if (this.phase !== "ready" || !this.origin) return false;
     if (!label) return true;
     const peer = this.peers[label];
-    return !settled(peer) && !(connectionId && peer.cancelled.has(connectionId));
+    return !settled(peer) && !(connectionId && peer.retired.has(connectionId));
   }
 
   subscribe(listener: RoomListener) {
@@ -503,7 +513,7 @@ export class RoomDevController {
       return false;
     }
     const peer = this.peers[label];
-    if (peer.connection || (peer.identity && peer.lastId === id)) {
+    if (peer.connection) {
       this.failGeneration(generation, "Peer " + label + ": conflicting room connections");
       bridge.closeFromDisconnect("conflicting room connections");
       return false;
@@ -530,8 +540,7 @@ export class RoomDevController {
       return false;
     }
     peer.subjectId = admission.subjectId;
-    peer.lastId = id;
-    if (peer.status.phase !== "reconnecting") peer.status = { phase: "admitting" };
+    beginAttempt(peer, id);
     // The upstream 101 and the previous holder's cancellation travel over different channels.
     // Keep the disconnected reservation authoritative until its exact attempt is released.
     if (other?.seat === admission.seat) {
@@ -622,15 +631,11 @@ export class RoomDevController {
       return { ok: false, code: "mismatch", reason, status: this.status() };
     };
     if (report.phase === "admitting") {
-      if (!report.connectionId || peer.cancelled.has(report.connectionId))
+      if (!report.connectionId || !this.isAdmissionReady(report.peer, report.connectionId))
         return invalid("invalid connection attempt");
-      // An upgrade can complete before its view's ordered POST reaches the controller.
-      if (attempt)
-        return peer.lastId === report.connectionId
-          ? { ok: true, status: this.status() }
-          : invalid("admission already in progress");
-      peer.lastId = report.connectionId;
-      peer.status = { phase: "admitting" };
+      if (peer.lastId === report.connectionId) return { ok: true, status: this.status() };
+      if (conn) return invalid("admission already in progress");
+      beginAttempt(peer, report.connectionId);
       this.publish();
       return { ok: true, status: this.status() };
     }
@@ -649,7 +654,7 @@ export class RoomDevController {
       )
         return invalid("unconfirmed room admission");
       // A cancelled upgrade may still be in flight, even if the view never observed open.
-      peer.cancelled.add(report.connectionId);
+      peer.retired.add(report.connectionId);
       delete peer.lastId;
       delete peer.identity;
       peer.status = { phase: "authenticated" };

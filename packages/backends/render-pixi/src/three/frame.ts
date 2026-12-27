@@ -613,6 +613,20 @@ export class SpatialFrame {
         if (!current()) return;
         const key = { view, destination };
         let pass = "world3D";
+        // Both initialized r188 backends collect the render list synchronously.
+        // Give the live frame its roots back before awaiting the driver's work.
+        const submitView = (
+          submit: (draw: ReturnType<SpatialScene["prepareView"]>) => void | Promise<unknown>,
+        ) =>
+          validatePass(gpu, () => {
+            const draw = scene.prepareView(view, destination);
+            scene.useVisibleRoots();
+            try {
+              return submit(draw);
+            } finally {
+              scene.restoreRoots();
+            }
+          });
         try {
           if (gpu) {
             await validatePass(gpu, () => {
@@ -629,8 +643,7 @@ export class SpatialFrame {
           const linearOutput = () =>
             quality === "high" &&
             postChain(worldOfCamera(view, this.app.world), view.camera, quality).length > 0;
-          await validatePass(gpu, async () => {
-            const prepared = scene.prepareView(view, destination);
+          await submitView((prepared) => {
             const detach = device.bindSky(
               prepared.scene,
               prepared.camera,
@@ -638,7 +651,7 @@ export class SpatialFrame {
               view.viewport.height,
             );
             try {
-              await device.compile(
+              return device.compile(
                 prepared.scene,
                 prepared.camera,
                 key,
@@ -654,8 +667,7 @@ export class SpatialFrame {
           progress(++completed / (views.length * 2));
           if (!current()) return;
           pass = "world3D resolve";
-          await validatePass(gpu, () => {
-            const draw = scene.prepareView(view, destination);
+          await submitView((draw) => {
             device.draw(draw.scene, draw.camera, key, warmupSize, warmupSize, {
               clearColor: view.clearColor,
               clearAlpha: 0,
@@ -667,7 +679,7 @@ export class SpatialFrame {
               surface: draw.surface,
               edgeShadows: draw.edgeShadows,
               quality,
-              reflections: this.reflections(view, destination),
+              reflections: this.reflections(view, destination, quality),
             });
           });
           if (!current()) return;
@@ -679,8 +691,7 @@ export class SpatialFrame {
           }
           if (generation.picker) {
             pass = "selection";
-            await validatePass(gpu, () => {
-              const draw = scene.prepareView(view, destination);
+            await submitView((draw) => {
               prepareIds(device, draw.scene, draw.camera, this.app.world);
             });
             if (!current()) return;
@@ -713,11 +724,15 @@ export class SpatialFrame {
     }
   }
 
-  private reflections(view: View3D, destination?: number) {
+  private reflections(
+    view: View3D,
+    destination: number | undefined,
+    quality = this.app.get(Render).quality,
+  ) {
     if (
       (typeof ENGINE_SPATIAL_SSR === "undefined" || ENGINE_SPATIAL_SSR) &&
       this.options.ssr &&
-      this.app.get(Render).quality === "high"
+      quality === "high"
     )
       return reflectionSettings(this.options.ssr, view, destination);
     return undefined;

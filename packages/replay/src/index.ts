@@ -33,6 +33,7 @@ export { createRecorder, type Recorder, type RecorderOptions } from "./recorder"
 export { layoutHash, replayPlugin } from "./layout";
 export {
   FORMAT_VERSION,
+  readInputs,
   resolveInputs,
   writeInputs,
   type RecordedResource,

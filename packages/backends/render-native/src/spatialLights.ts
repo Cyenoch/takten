@@ -97,7 +97,7 @@ export function viewLighting(
   projection: Visibility,
   lamps: readonly Lamp[],
   tier: QualityTier,
-  texture: (handle: number) => number,
+  texture: (handle: number, input?: string) => number,
 ) {
   const { view } = projection;
   const camera = view.camera;
@@ -164,7 +164,7 @@ export function viewLighting(
       // Keep the sorted index even when another directional light owns the live map.
       bakedShadow = {
         index: lights.length,
-        image: texture(light.bakedShadow),
+        image: texture(light.bakedShadow, "Light3D.bakedShadow"),
         texelSize: light.bakedTexelSize!,
         heightUnit: light.bakedHeightUnit!,
       };

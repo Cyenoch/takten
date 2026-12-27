@@ -196,6 +196,21 @@ export const value: Value = "old";`,
   },
 );
 
+test("an unfinished type import keeps the declaration editable and tracks its valid imports", async () => {
+  await Bun.write(join(root, "src/main.ts"), 'export type { Value } from "../../shared/types";');
+  const partial = join(temp, "shared/types.d.ts");
+  const valid = join(temp, "shared/valid.d.ts");
+  await Bun.write(
+    partial,
+    'export type X = import(pkg); export type Value = import("./valid").Value;',
+  );
+  await Bun.write(valid, "export type Value = string;");
+  const saved = savedBuildInputs(await loadProject(root));
+  saved.verify();
+  await Bun.write(valid, "export type Value = number;");
+  expect(saved.verify).toThrow(/stale.*valid.d.ts/);
+});
+
 test("a shared declaration follows only leading triple-slash path references", async () => {
   await Bun.write(
     join(root, "src/main.ts"),

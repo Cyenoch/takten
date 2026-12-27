@@ -299,9 +299,9 @@ export class NativeSpatialScene {
       projection,
       this.lamps,
       this.render.quality,
-      (handle) => {
+      (handle, input) => {
         const texture = this.render.spatialTexture(handle);
-        return output && !output.canSample(texture) ? 0 : texture;
+        return output && !output.canSample(texture, input) ? 0 : texture;
       },
     );
     this.gpu.beginView(batch, view, lighting, x, y, width, height, output?.target.clearAlpha);

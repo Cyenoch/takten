@@ -147,11 +147,20 @@ async function preparation() {
     world.remove(s.camera, Camera2D);
     const camera = world.spawn();
     addTransform3D(world, camera, { z: 3 });
-    world.add(camera, Camera3D, { projection: "orthographic", height: 2, clearColor: 0x112233 });
+    world.add(camera, Camera3D, {
+      projection: "orthographic",
+      height: 2,
+      layerMask: 1,
+      clearColor: 0x112233,
+    });
     const actor = world.spawn();
     addTransform3D(world, actor, {});
     world.add(actor, Primitive3D, { kind: "box" });
     world.add(actor, Surface3D, { kind: "basic", color: 0x3399cc });
+    const masked = world.spawn();
+    addTransform3D(world, masked);
+    world.add(masked, Primitive3D, { kind: "plane", layer: 1 });
+    world.add(masked, Surface3D, { kind: "basic", alphaMode: "mask", alphaCutoff: 0.5 });
     const progress: number[] = [];
     const prepare = () => Effect.runPromise(render.prepare((n) => progress.push(n)));
     if (BACKEND === "webgl2") {
@@ -178,7 +187,7 @@ async function preparation() {
       try {
         await prepare();
         check(
-          "preparation compiles and uses one offscreen program for the box",
+          "preparation links only the visible box and skips the other layer's masked program",
           linked.size === 1 && used.size === 1,
           { linked: linked.size, used: used.size },
         );

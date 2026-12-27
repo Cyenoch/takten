@@ -818,6 +818,22 @@ test("rejected writers leave the pipeline cache cold and valid samples reach the
     }),
   ));
 
+test("a baked sun cannot sample its camera's writing attachment", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { render, assets, world, sun, draw, fake } = yield* setup();
+      const texture = targetTexture(assets, "shadow");
+      yield* assets.whenLoaded([texture]);
+      const light = sun();
+      world.set(light, Transform3D, { qx: -Math.SQRT1_2, qw: Math.SQRT1_2 });
+      world.set(light, Light3D, { bakedShadow: texture, layer: 1 });
+      render.setViews([main], [{ view: main, texture, everyFrames: 1, clearAlpha: 1 }]);
+      expect(draw).toThrow(/Light3D.bakedShadow cannot read writing attachment/);
+      expect(fake.submits).toHaveLength(0);
+      expect(render.displayedTarget(texture)).toBeUndefined();
+    }),
+  ));
+
 test("a surface program cannot sample the target it is drawing into", () =>
   runTest(
     Effect.gen(function* () {

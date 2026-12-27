@@ -267,33 +267,35 @@ function listenInput(
     readonly keyboard?: { lock?(keys: string[]): Promise<void>; unlock?(): void };
   };
   if (keyboard?.lock) {
-    let requested = false;
+    const lock = keyboard.lock.bind(keyboard);
+    let requested: Promise<void> | undefined;
     const unlock = () => {
       if (!requested) return;
-      requested = false;
+      requested = undefined;
       keyboard.unlock?.();
     };
     const syncLock = () => {
       if (!document.fullscreenElement || !enabled()) return unlock();
       if (requested) return;
-      requested = true;
-      // A denied keyboard lock leaves ordinary keydown handling in place.
-      void keyboard
-        .lock?.([
-          "KeyW",
-          "KeyA",
-          "KeyS",
-          "KeyD",
-          "KeyR",
-          "KeyT",
-          "KeyN",
-          "KeyC",
-          "ControlLeft",
-          "ControlRight",
-          "Tab",
-          "Escape",
-        ])
-        .catch(() => {});
+      const request = lock([
+        "KeyW",
+        "KeyA",
+        "KeyS",
+        "KeyD",
+        "KeyR",
+        "KeyT",
+        "KeyN",
+        "KeyC",
+        "ControlLeft",
+        "ControlRight",
+        "Tab",
+        "Escape",
+      ]);
+      requested = request;
+      // A rejected request must not invalidate the lock from a later fullscreen session.
+      void request.catch(() => {
+        if (requested === request) requested = undefined;
+      });
     };
     signal.addEventListener("abort", unlock, { once: true });
     document.addEventListener("fullscreenchange", syncLock, { signal });

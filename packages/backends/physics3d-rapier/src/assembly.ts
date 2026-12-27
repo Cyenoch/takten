@@ -477,8 +477,14 @@ export class Assembly {
         this.keepsContact(support, solid.data);
       const platformTarget = supported ? this.motions.get(support.a)?.to : undefined;
       const motor = placed ? undefined : motors?.resolve(entity, supported, dt);
-      const halfHeight = motor ? motor.halfHeight || solid.data.halfHeight : undefined;
-      if (halfHeight !== undefined) checkHeight(collider, halfHeight, solid.data.halfHeight);
+      const maximum = solid.data.halfHeight;
+      // A frozen or detached motor leaves its reduced stance on the controller.
+      // A rebuilt collider starts at the authored maximum and needs that stance too.
+      let halfHeight: number | undefined;
+      if (motor) halfHeight = motor.halfHeight || maximum;
+      else if (!placed && last.halfHeight < prior.data.halfHeight)
+        halfHeight = Math.min(last.halfHeight, maximum);
+      if (halfHeight !== undefined) checkHeight(collider, halfHeight, maximum);
       const input: CharacterInput = {
         halfHeight,
         previousCenter: motion.from,

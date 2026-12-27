@@ -418,7 +418,9 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
         this.stateAt = peer.receivedAt;
         this.watchdog = true;
         this.phase = { kind: "playing", firstTick: value };
-        const rtt = peer.link.rtt ?? 0;
+        // A delayed baseline can dominate the average even after the start
+        // exchange has measured a shorter trip. Do not pad that delay twice.
+        const rtt = Math.min(peer.link.rtt ?? 0, peer.link.measurement?.rtt ?? Infinity);
         // Credit the ticks already granted by the host. Extra input only fills the
         // remainder of the round trip plus a two-step post-consumption queue.
         const age = this.ctx.now() - peer.receivedAt;

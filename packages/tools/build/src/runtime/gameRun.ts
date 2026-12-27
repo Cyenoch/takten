@@ -8,8 +8,11 @@ import type { HeadlessPlatform } from "@takten/platform/headless";
 import {
   base64ToBytes,
   createRecorder,
+  readInputs,
   recordingToBytes,
   suspendInputHooks,
+  writeInputs,
+  type RecordedStep,
   type Recorder,
 } from "@takten/replay";
 import type { SceneLaunch } from "@takten/scene/runtime";
@@ -29,33 +32,6 @@ const STATE_EVERY = 300;
 
 type Inputs = GameModule["inputs"];
 
-/** As in a recording: one resource after the other. */
-function readInput({ world }: App, inputs: Inputs): Uint8Array {
-  const all = inputs.map((def) => world.readRawResource(def));
-  const bytes = new Uint8Array(all.reduce((sum, { length }) => sum + length, 0));
-  let at = 0;
-  for (const part of all) {
-    bytes.set(part, at);
-    at += part.length;
-  }
-  return bytes;
-}
-
-export function writeInput({ world }: App, inputs: Inputs, bytes: Uint8Array): void {
-  let at = 0;
-  for (const def of inputs) {
-    world.rawResource(def).set(bytes.subarray(at, at + def.byteLength));
-    at += def.byteLength;
-  }
-}
-
-interface PastStep {
-  /** As its systems found it. */
-  readonly input: Uint8Array;
-  /** Of the World after it. */
-  readonly hash: number;
-}
-
 /**
  * States to go back to, each as the next step found it: a test, a menu or the lobby may have changed the World since
  * the step before. And the steps between them.
@@ -64,9 +40,7 @@ class StateHistory {
   /** By the number of steps before it, oldest first. */
   private readonly states = new Map<number, Uint8Array>();
   /** By their index. Those are missing that do not follow from the state before them. */
-  private readonly steps: (PastStep | undefined)[] = [];
-  /** Of the step that runs. */
-  private stepInput: Uint8Array = new Uint8Array(0);
+  private readonly steps: (RecordedStep | undefined)[] = [];
   /** Of the World after the last step. */
   private input: Uint8Array = new Uint8Array(0);
   private hash = -1;
@@ -79,34 +53,34 @@ class StateHistory {
   readonly plugin: Plugin = {
     name: "run.history",
     build: (b) => {
+      let sampled: Uint8Array;
       b.startup((app) => {
-        this.input = readInput(app, this.inputs);
+        this.input = readInputs(app.world, this.inputs);
+        sampled = new Uint8Array(this.input.length);
         app.onAfterStep(() => {
-          this.input = readInput(app, this.inputs);
-          // The recorder observes the same read-only step boundary first.
-          this.hash = this.recorder.lastStepHash ?? app.world.stateHash();
-          this.steps[app.stepIndex - 1] = { input: this.stepInput, hash: this.hash };
+          readInputs(app.world, this.inputs, this.input);
+          // The recorder runs first and shares immutable input bytes between equal steps.
+          const { lastStepInput: input, lastStepHash: hash } = this.recorder;
+          if (!input || hash === undefined) throw new Error("[run] missing recorded step");
+          this.hash = hash;
+          this.steps[app.stepIndex - 1] = { input, hash };
         });
       });
-      // Systems may consume input, so it is read before them and after every step hook.
-      b.system("first", "run.captureInput", (app) => () => {
-        this.stepInput = readInput(app, this.inputs);
-      });
       b.beforeStep("run.history", () => (app) => {
-        // The input of this step may have been sampled already. It is not part of the state before it.
-        const sampled = readInput(app, this.inputs);
-        writeInput(app, this.inputs, this.input);
         const { stepIndex, world } = app;
+        // The input of this step may have been sampled already. It is not part of the state before it.
+        readInputs(world, this.inputs, sampled);
+        writeInputs(world, this.inputs, this.input);
         if (stepIndex < this.steps.length) this.forgetAfter(stepIndex);
         const changed = world.stateHash() !== this.hash;
         if (changed || stepIndex % STATE_EVERY === 0) this.states.set(stepIndex, world.snapshot());
-        writeInput(app, this.inputs, sampled);
+        writeInputs(world, this.inputs, sampled);
       });
     },
   };
 
   /** Restores the last state that is not after `step`. Returns the steps from there to `step`. */
-  restore(app: App, step: number): PastStep[] {
+  restore(app: App, step: number): RecordedStep[] {
     let from = 0;
     for (const at of this.states.keys()) {
       if (at > step) break;
@@ -114,7 +88,7 @@ class StateHistory {
     }
     const state = this.states.get(from);
     if (!state) throw new Error(`[run] cannot go to step ${step}: no recorded starting state`);
-    const between: PastStep[] = [];
+    const between: RecordedStep[] = [];
     for (let at = from; at < step; at++) {
       const past = this.steps[at];
       if (!past)
@@ -125,7 +99,7 @@ class StateHistory {
     }
     app.world.restore(state);
     this.forgetAfter(step);
-    this.input = readInput(app, this.inputs);
+    readInputs(app.world, this.inputs, this.input);
     this.hash = app.world.stateHash();
     return between;
   }
@@ -319,7 +293,7 @@ export class GameRun<P extends SteppedPlatform = HeadlessPlatform> {
     const resume = suspendInputHooks(app);
     try {
       for (const { input, hash } of steps) {
-        writeInput(app, inputs, input);
+        writeInputs(world, inputs, input);
         app.step();
         if (world.stateHash() === hash) continue;
         throw new Error(

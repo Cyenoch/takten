@@ -33,6 +33,7 @@ import { edgeShadowGL } from "./edgeShadow";
 import { surfaceSettings, type DeviceProgram } from "./programs";
 import { captureBeforeTransparency, spatialDevice, type SpatialDevice } from "./device";
 import { surfaceGL } from "./visibilityGL";
+import { surfaceProgramsGL } from "./localLightsGL";
 import { reflectionsGL } from "./reflectionsGL";
 
 declare const ENGINE_SPATIAL_SSR: boolean | undefined;
@@ -553,6 +554,7 @@ void main() {
 }`,
         });
   if (material instanceof MeshStandardMaterial) {
+    surfaceProgramsGL.add(material);
     material.customProgramCacheKey = () => shader.sourceHash;
     material.onBeforeCompile = (stage) => {
       Object.assign(stage.uniforms, uniforms);

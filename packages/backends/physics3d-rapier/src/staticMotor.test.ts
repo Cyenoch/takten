@@ -936,6 +936,22 @@ test("rebuilding a crouched character keeps its feet planted and respects headro
       const ceiling = body(app, { ...origin, y: 1.3 }, { hx: 2, hy: 0.1, hz: 2 });
       expect(driveHeight(0.1)).toBeCloseTo(0.1);
       const y = world.getField(player, Transform3D, "y");
+      const crouched = world.snapshot();
+      for (const motor of ["frozen", "removed"]) {
+        if (motor === "frozen") world.setField(player, CharacterMotor3D, "frozen", true);
+        else world.remove(player, CharacterMotor3D);
+        world.setField(player, RigidBody3D, "canSleep", false);
+        app.step();
+        expect(physics.character(player)!.halfHeight).toBeCloseTo(0.1);
+        expect(world.getField(player, Transform3D, "y")).toBeCloseTo(y, 4);
+        world.setField(player, Collider3D, "radius", 0.43);
+        app.step();
+        expect(physics.character(player)!.halfHeight).toBeCloseTo(0.1);
+        world.setField(player, Collider3D, "halfHeight", 0.08);
+        app.step();
+        expect(physics.character(player)!.halfHeight).toBeCloseTo(0.08);
+        world.restore(crouched);
+      }
       world.setField(player, RigidBody3D, "canSleep", false);
       expect(driveHeight(0.1)).toBeCloseTo(0.1);
       expect(world.getField(player, Transform3D, "y")).toBeCloseTo(y, 4);

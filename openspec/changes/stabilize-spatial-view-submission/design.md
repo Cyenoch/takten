@@ -2,12 +2,14 @@
 
 ## Scene ownership
 
-Keep the complete scene for editing, preparation and ownership. During an
-ordinary synchronous draw borrow a reusable, ordered list of visible roots.
+Keep the complete scene for editing and ownership. During a synchronous
+submission, including preparation, borrow a reusable, ordered list of visible roots.
 Three can then walk that list for every pass. Visibility already includes
 off-camera casters. Preserve the existing helper and inspector path, where
 callbacks may add or remove roots. Restore ownership even on a skipped draw,
-renderer error or device retirement.
+renderer error or device retirement. Both initialized Three r188 backends
+gather the scene synchronously with the installed drawing pipeline. Detach
+the temporary sky and restore all roots before waiting for shader completion.
 
 ## Light data
 

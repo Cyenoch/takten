@@ -42,7 +42,7 @@ const FORBIDDEN_TARBALL_PATTERNS = [
   /\.spec\.[cm]?[jt]sx?$/,
   /\.bench\.[cm]?[jt]sx?$/,
   /\/(tests|fixtures)\//,
-  /\/(?:[^/]+TestHarness|diagnosticHarness|testGame|testReplay)\.(?:js|d\.ts)$/,
+  /\/(?:[^/]+TestHarness|diagnosticHarness|testGame|testReplay|testBundle|testDomHarness)\.(?:js|d\.ts)$/,
   /^package\/bench\//,
   /^package\/bench-compare\//,
   /^package\/effect-check\//,

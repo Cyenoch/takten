@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { drainMicrotasks } from "bun:jsc";
 import { Context, Effect, Exit, Layer, Scope } from "effect";
 
 import { Platform, type InputCapabilities } from "./types";
@@ -325,6 +326,41 @@ describe("web platform input capabilities", () => {
       expect(releases).toBe(2);
       fullscreen(document.body);
       expect(locks).toHaveLength(2);
+    });
+  });
+
+  test("a denied keyboard lock can be requested on focus without retiring a later lock", () => {
+    withMockBrowserDom({}, ({ windowTarget }) => {
+      const scope = Scope.makeUnsafe();
+      const reject: Array<() => void> = [];
+      let releases = 0;
+      Object.assign(navigator, {
+        keyboard: {
+          lock: () => new Promise<void>((_, fail) => reject.push(fail)),
+          unlock: () => releases++,
+        },
+      });
+      const fullscreen = (element: Element | null) => {
+        Object.assign(document, { fullscreenElement: element });
+        document.dispatchEvent(new Event("fullscreenchange"));
+      };
+      try {
+        openWebPlatform(scope);
+        fullscreen(document.body);
+        reject[0]!();
+        drainMicrotasks();
+        windowTarget.dispatchEvent(new Event("focus"));
+        expect(reject).toHaveLength(2);
+        fullscreen(null);
+        fullscreen(document.body);
+        reject[1]!();
+        drainMicrotasks();
+        windowTarget.dispatchEvent(new Event("focus"));
+        expect(reject).toHaveLength(3);
+      } finally {
+        Effect.runSync(Scope.close(scope, Exit.void));
+      }
+      expect(releases).toBe(2);
     });
   });
 

@@ -5,8 +5,12 @@ import {
   Color,
   Matrix3,
   Matrix4,
-  Mesh,
   MeshBasicMaterial,
+  MeshLambertMaterial,
+  MeshPhongMaterial,
+  MeshToonMaterial,
+  ShadowMaterial,
+  ShaderMaterial,
   MeshStandardMaterial,
   PointLight,
   ShaderChunk,
@@ -14,26 +18,36 @@ import {
   Texture,
   Vector2,
   Vector4,
-  type Material,
+  Material,
   type Object3D,
   type Scene,
 } from "three";
 import type { CascadedShadow } from "./cascades";
-import { isAdditive } from "./blend";
-import { LocalLightsGL, localLightingGL } from "./localLightsGL";
+import { destinationInputs, isAdditive } from "./blend";
+import { bindLocalBlock, LocalLightsGL, localLightingGL, surfaceProgramsGL } from "./localLightsGL";
 import { skyGLSL, skyRotation } from "./sky";
 
 // Built-in materials shade in the linear target, before the display transfer.
 const declarations = `precision highp float;
 varying vec3 tkViewPoint;
+uniform sampler2D tkSky;
+#ifdef TK_LOCAL_BLOCK
+#define tkFog tkLocalView[0]
+#define tkRange tkLocalView[1]
+#define tkFogColor tkLocalView[2].xyz
+#define tkClearColor tkLocalView[3].xyz
+#define tkSkyRotation mat3(tkLocalView[4].x, 0.0, tkLocalView[4].y, 0.0, 1.0, 0.0, -tkLocalView[4].y, 0.0, tkLocalView[4].x)
+#define tkSkyMip tkLocalView[4].z
+#define tkSkyScale tkLocalView[4].w
+#else
 uniform vec4 tkFog;
 uniform vec4 tkRange;
 uniform vec3 tkFogColor;
 uniform vec3 tkClearColor;
-uniform sampler2D tkSky;
 uniform mat3 tkSkyRotation;
 uniform float tkSkyScale;
 uniform float tkSkyMip;
+#endif
 ${skyGLSL}
 float tkShadowWeight() {
   if (tkRange.w <= tkRange.z) return 1.0;
@@ -150,23 +164,45 @@ interface GLView {
   cascades: ReadonlyMap<Matrix4, CascadedShadow>;
   slots: (typeof single)[];
   atmosphere: boolean;
-  local?: LocalLightsGL;
 }
 
 // Display and preparation scenes can share one glTF material. Its shader hooks
 // live with the material, while the scene that is drawing supplies the values.
-const bindings = new WeakMap<
-  Material,
-  { cascaded: boolean; atmosphere: boolean; local: boolean; view: GLView }
->();
-const views = new WeakMap<Scene, GLView & { visit: (object: Object3D) => void }>();
-const emptyLights = new LocalLightsGL();
+interface Binding {
+  cascaded: boolean;
+  atmosphere: boolean;
+  local: boolean;
+  view: GLView;
+}
+const bindings = new WeakMap<Material["onBeforeRender"], Binding>();
+interface SceneInputs extends GLView {
+  readonly table: LocalLightsGL;
+  hasLocal: boolean;
+  helpers: boolean;
+  scene?: Scene;
+  visit(object: Object3D): void;
+}
+const views = new WeakMap<Scene, SceneInputs>();
+
+function collect(scene: Scene, inputs: SceneInputs, helpers = false) {
+  inputs.table.entries.length = 0;
+  inputs.table.nativeLayers = 0;
+  inputs.helpers = helpers || !!scene.overrideMaterial;
+  inputs.scene = scene;
+  try {
+    scene.traverseVisible(inputs.visit);
+  } finally {
+    inputs.scene = undefined;
+  }
+}
+
 const neutral: GLView = {
   uniforms: atmosphereUniforms(),
   cascades: new Map(),
   slots: [],
   atmosphere: false,
 };
+const skyField = ["tkSky"] as const;
 const fields = Object.keys(neutral.uniforms) as (keyof GLView["uniforms"])[];
 
 export class Atmosphere {
@@ -175,17 +211,35 @@ export class Atmosphere {
 
   // The panorama binding survives subsequent views with neutral fog values.
   static samplesPanorama(scene: Scene, material: Material) {
-    return !!scene.fogNode || !!bindings.get(material)?.atmosphere;
+    return !!scene.fogNode || !!bindings.get(material.onBeforeRender)?.atmosphere;
   }
 
-  static localLights(scene: Scene) {
-    return views.get(scene)?.local;
+  static localLights(scene: Scene, helpers = false) {
+    const inputs = views.get(scene);
+    if (!inputs?.hasLocal) return;
+    // Helpers and inspectors can change materials after the view was prepared.
+    if (helpers || scene.overrideMaterial || inputs.helpers) collect(scene, inputs, helpers);
+    return inputs.table;
+  }
+
+  // r188 compiles all mesh materials, but gathers lights only from visible
+  // objects. Install the same shader layout on the hidden subtrees too.
+  static prepare(scene: Scene) {
+    const inputs = views.get(scene);
+    if (!inputs) return;
+    scene.traverse((object) => {
+      const material = (object as { material?: Material | Material[] }).material;
+      if (Array.isArray(material)) {
+        for (const slot of material) Atmosphere.install(slot, inputs);
+      } else if (material) Atmosphere.install(material, inputs);
+    });
+    return Atmosphere.localLights(scene);
   }
 
   inheritLightLayout(displayed: Scene, staging: Scene) {
     // The last light can disappear before a reload. Warm the same shader
     // layout as the displayed scene, with independent, initially empty data.
-    if (views.get(displayed)?.local) this.registerGL(staging).local = new LocalLightsGL();
+    if (views.get(displayed)?.hasLocal) this.registerGL(staging).hasLocal = true;
   }
 
   constructor(
@@ -193,15 +247,38 @@ export class Atmosphere {
     private readonly createGPU?: CreateAtmosphereGPU,
   ) {}
 
-  private static install(material: Material, view: GLView) {
-    if (!(material instanceof MeshBasicMaterial || material instanceof MeshStandardMaterial))
-      return;
-    const lit = material instanceof MeshStandardMaterial;
-    const cascaded = view.cascades.size > 0 && lit;
-    const local = !!view.local && lit;
-    const { atmosphere } = view;
+  private static install(material: Material, view: SceneInputs): "native" | void {
+    const physical = material instanceof MeshStandardMaterial;
+    const basic = material instanceof MeshBasicMaterial;
+    const previous = bindings.get(material.onBeforeRender);
+    if (!physical && !basic) {
+      if (!view.hasLocal) return;
+      // Stock lit shaders share Three's RE_Direct interface. A custom shader
+      // can read its own light arrays and needs the native roster intact.
+      if (
+        material instanceof ShadowMaterial ||
+        (material instanceof ShaderMaterial && material.lights)
+      )
+        return "native";
+      if (!(
+        material instanceof MeshLambertMaterial ||
+        material instanceof MeshPhongMaterial ||
+        material instanceof MeshToonMaterial
+      ))
+        return;
+    }
+    if (
+      !basic &&
+      !previous &&
+      material.onBeforeCompile !== Material.prototype.onBeforeCompile &&
+      !surfaceProgramsGL.has(material) &&
+      !destinationInputs.has(material)
+    )
+      return "native";
+    const cascaded = view.cascades.size > 0 && physical;
+    const local = view.hasLocal && !basic;
+    const atmosphere = view.atmosphere && (physical || basic);
     if (!atmosphere && !local) return;
-    const previous = bindings.get(material);
     if (previous) {
       // Upgrade a shared material once per feature, even across camera switches.
       if (
@@ -216,16 +293,18 @@ export class Atmosphere {
       }
       return;
     }
-    const binding = { cascaded, atmosphere, local, view };
-    bindings.set(material, binding);
+    const binding: Binding = { cascaded, atmosphere, local, view };
     const render = material.onBeforeRender;
     const compile = material.onBeforeCompile;
     const base = material.customProgramCacheKey();
     const associated = material.userData.tkAssociatedColor;
     material.onBeforeRender = function (renderer, scene, camera, geometry, object, group) {
       render.call(this, renderer, scene, camera, geometry, object, group);
-      binding.view = views.get(scene) ?? neutral;
+      const inputs = views.get(scene);
+      binding.view = inputs ?? neutral;
+      if (binding.local) bindLocalBlock(renderer, this, inputs?.table);
     };
+    bindings.set(material.onBeforeRender, binding);
     material.onBeforeCompile = (shader, renderer) => {
       compile.call(material, shader, renderer);
       const lights = binding.cascaded
@@ -237,55 +316,44 @@ export class Atmosphere {
         "#include <lights_fragment_begin>",
         lights,
       );
-      if (binding.local) {
-        shader.uniforms.tkLocalData = {
-          get value() {
-            return (binding.view.local ?? emptyLights).data;
-          },
-        };
-        shader.uniforms.tkLocalCounts = {
-          get value() {
-            return (binding.view.local ?? emptyLights).counts;
-          },
-        };
-        shader.fragmentShader = localLightingGL(shader.fragmentShader);
+      if (binding.atmosphere) {
+        for (const field of binding.local ? skyField : fields)
+          shader.uniforms[field] = {
+            get value() {
+              return binding.view.uniforms[field].value;
+            },
+          };
+        // Three binds the actual shadow matrices after onBeforeCompile. Resolve by
+        // identity so other lights, render layers and sorting cannot shift the slots.
+        const matrices = shader.uniforms.directionalShadowMatrix;
+        if (binding.cascaded && matrices)
+          shader.uniforms.tkCascades = {
+            get value() {
+              const { slots, cascades } = binding.view;
+              const bound: Matrix4[] = matrices.value;
+              slots.length = bound.length;
+              for (let i = 0; i < bound.length; i++) slots[i] = cascades.get(bound[i]!) ?? single;
+              return slots;
+            },
+          };
+        shader.vertexShader =
+          "varying vec3 tkViewPoint;\n" +
+          shader.vertexShader.replace(
+            "#include <project_vertex>",
+            "#include <project_vertex>\ntkViewPoint = mvPosition.xyz;",
+          );
+        shader.fragmentShader =
+          declarations +
+          (isAdditive(material) ? "#define TK_ADDITIVE\n" : "") +
+          (associated ? "#define TK_ASSOCIATED\n" : "") +
+          shader.fragmentShader
+            .replace(
+              "#include <shadowmap_pars_fragment>",
+              binding.cascaded ? directionalShadows : "#include <shadowmap_pars_fragment>",
+            )
+            .replace("#include <opaque_fragment>", attenuation);
       }
-      if (!binding.atmosphere) return;
-      for (const field of fields)
-        shader.uniforms[field] = {
-          get value() {
-            return binding.view.uniforms[field].value;
-          },
-        };
-      // Three binds the actual shadow matrices after onBeforeCompile. Resolve by
-      // identity so other lights, render layers and sorting cannot shift the slots.
-      const matrices = shader.uniforms.directionalShadowMatrix;
-      if (binding.cascaded && matrices)
-        shader.uniforms.tkCascades = {
-          get value() {
-            const { slots, cascades } = binding.view;
-            const bound: Matrix4[] = matrices.value;
-            slots.length = bound.length;
-            for (let i = 0; i < bound.length; i++) slots[i] = cascades.get(bound[i]!) ?? single;
-            return slots;
-          },
-        };
-      shader.vertexShader =
-        "varying vec3 tkViewPoint;\n" +
-        shader.vertexShader.replace(
-          "#include <project_vertex>",
-          "#include <project_vertex>\ntkViewPoint = mvPosition.xyz;",
-        );
-      shader.fragmentShader =
-        declarations +
-        (isAdditive(material) ? "#define TK_ADDITIVE\n" : "") +
-        (associated ? "#define TK_ASSOCIATED\n" : "") +
-        shader.fragmentShader
-          .replace(
-            "#include <shadowmap_pars_fragment>",
-            binding.cascaded ? directionalShadows : "#include <shadowmap_pars_fragment>",
-          )
-          .replace("#include <opaque_fragment>", attenuation);
+      if (binding.local) shader.fragmentShader = localLightingGL(shader.fragmentShader);
     };
     material.customProgramCacheKey = () =>
       base +
@@ -298,23 +366,30 @@ export class Atmosphere {
   }
 
   private registerGL(scene: Scene) {
-    const inputs: GLView & { visit: (object: Object3D) => void } = {
+    function receiver(object: Object3D, source: Material) {
+      const material = source.allowOverride ? (inputs.scene?.overrideMaterial ?? source) : source;
+      if (Atmosphere.install(material, inputs) === "native" && source.visible)
+        inputs.table.nativeLayers |= object.layers.mask;
+    }
+    const inputs: SceneInputs = {
+      table: new LocalLightsGL(),
+      hasLocal: false,
+      helpers: false,
       uniforms: this.uniforms,
       cascades: this.cascades,
       slots: [],
       atmosphere: false,
       visit(object: Object3D) {
         if (
-          inputs.local &&
-          object.parent === scene &&
+          inputs.hasLocal &&
+          object.parent === inputs.scene &&
           (object instanceof PointLight || object instanceof SpotLight) &&
           !object.castShadow
         )
-          inputs.local.entries.push(object);
-        if (!(object instanceof Mesh)) return;
-        if (Array.isArray(object.material))
-          for (const material of object.material) Atmosphere.install(material, inputs);
-        else Atmosphere.install(object.material, inputs);
+          inputs.table.entries.push(object);
+        const material = (object as { material?: Material | Material[] }).material;
+        if (Array.isArray(material)) for (const slot of material) receiver(object, slot);
+        else if (material) receiver(object, material);
       },
     };
     views.set(scene, inputs);
@@ -361,10 +436,18 @@ export class Atmosphere {
     if (!atmosphere && !hasLocal && !views.has(scene)) return;
     const inputs = views.get(scene) ?? this.registerGL(scene);
     inputs.atmosphere = atmosphere;
-    if (hasLocal) inputs.local ??= new LocalLightsGL();
-    if (inputs.local) inputs.local.entries.length = 0;
-    if (!atmosphere && !inputs.local) return;
-    scene.traverseVisible(inputs.visit);
+    // A shared material can retain its local layout in a staging view with no lights.
+    inputs.hasLocal ||= hasLocal;
+    inputs.table.setView(
+      tkFog.value,
+      tkRange.value,
+      tkFogColor.value,
+      tkClearColor.value,
+      tkSkyRotation.value,
+      skyMip,
+      tkSkyScale.value,
+    );
+    if (atmosphere || inputs.hasLocal) collect(scene, inputs);
   }
 
   clear(scene: Scene) {
@@ -372,7 +455,8 @@ export class Atmosphere {
     const inputs = views.get(scene);
     if (inputs) {
       inputs.uniforms = neutral.uniforms;
-      inputs.local = undefined;
+      inputs.table.group.dispose();
+      inputs.table.entries.length = 0;
       inputs.slots.length = 0;
       inputs.cascades = neutral.cascades;
       views.delete(scene);

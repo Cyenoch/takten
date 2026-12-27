@@ -32,6 +32,8 @@ import { addTransform, addTransform3D, Transform3D } from "@takten/transform";
 import { authoring as transform } from "@takten/transform/authoring";
 import { Effect } from "effect";
 import { GCSystem, Ticker } from "pixi.js";
+import { Mesh, MeshLambertMaterial, MeshStandardMaterial, PlaneGeometry } from "three";
+import type { PixiRender } from "../src/index";
 
 import { check, close, shots } from "./report";
 import { BACKEND, makeApp, type Scene } from "./scene";
@@ -255,12 +257,132 @@ async function surfaces() {
   }
 }
 
+function checkLocalBlock(gl: WebGL2RenderingContext, program: WebGLProgram) {
+  const index = gl.getUniformBlockIndex(program, "TkLocalLights");
+  if (index === gl.INVALID_INDEX) {
+    check("a lit receiver uses a WebGL2 local light block", false, index);
+    return;
+  }
+  const bytes = gl.getActiveUniformBlockParameter(program, index, gl.UNIFORM_BLOCK_DATA_SIZE);
+  const fields: Uint32Array = gl.getActiveUniformBlockParameter(
+    program,
+    index,
+    gl.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES,
+  );
+  const offsets = gl.getActiveUniforms(program, fields, gl.UNIFORM_OFFSET);
+  const strides = gl.getActiveUniforms(program, fields, gl.UNIFORM_ARRAY_STRIDE);
+  const layout = Array.from(fields, (field, i) => {
+    const { name, size, type } = gl.getActiveUniform(program, field)!;
+    return { name, size, type, offset: offsets[i], stride: strides[i] };
+  });
+  check(
+    "the std140 block holds counts, 16 local lights and the active view outside the default block",
+    bytes === 1120 &&
+      layout.length === 3 &&
+      layout.some(
+        (f) => f.offset === 1040 && f.stride === 16 && f.type === gl.FLOAT_VEC4 && f.size === 5,
+      ) &&
+      layout.some((f) => f.offset === 0 && f.type === gl.FLOAT_VEC4 && f.size === 1) &&
+      layout.some(
+        (f) => f.offset === 16 && f.stride === 16 && f.type === gl.FLOAT_VEC4 && f.size === 64,
+      ) &&
+      gl.getUniformLocation(program, "tkLocalCounts") === null &&
+      gl.getUniformLocation(program, "tkLocalData[0]") === null &&
+      gl.getUniformLocation(program, "tkLocalView[0]") === null,
+    { bytes, layout },
+  );
+}
+
+async function localLightHelpers(s: Scene) {
+  const gl = s.canvas.getContext("webgl2")!;
+  const render = s.render as PixiRender;
+  // Capture the actual display before yielding. A screenshot intentionally omits editor draws.
+  function display() {
+    s.frame();
+    const previous = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    const row = new Uint8Array(17 * 4);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+    try {
+      gl.readPixels(24, 32, 17, 1, gl.RGBA, gl.UNSIGNED_BYTE, row);
+    } finally {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, previous);
+    }
+    return [Array.from(row.subarray(0, 3)), Array.from(row.subarray(64, 67))];
+  }
+  const bare = display();
+  const standard = new MeshStandardMaterial();
+  const native = new MeshLambertMaterial();
+  native.onBeforeCompile = (stage) => {
+    stage.fragmentShader = "#define EDITOR_PREVIEW\\n" + stage.fragmentShader;
+  };
+  const helper = new Mesh<PlaneGeometry, MeshStandardMaterial | MeshLambertMaterial>(
+    new PlaneGeometry(0.375, 0.5),
+    standard,
+  );
+  helper.position.set(0.25, 0, 0.5);
+  const lit = (color: number[]) => color[0]! > 100 && color[1]! > 100 && color[2] === 0;
+  let detach: (() => void) | undefined;
+  try {
+    render.setSpatialOverlay((scene) => {
+      scene.add(helper);
+      return () => scene.remove(helper);
+    });
+    const overlay = display();
+    const capture = await s.pixels();
+    const shot = [capture.at(24, 32), capture.at(40, 32)];
+    render.setSpatialOverlay(undefined);
+    helper.material = native;
+    detach = render.addSpatialOverlay((scene) => {
+      scene.add(helper);
+      return () => scene.remove(helper);
+    });
+    const inspector = display();
+    detach();
+    detach = undefined;
+    const overrides = [standard, native].map((material) => {
+      render.setSpatialOverlay((scene) => {
+        const was = scene.overrideMaterial;
+        scene.overrideMaterial = material;
+        return () => {
+          scene.overrideMaterial = was;
+        };
+      });
+      return display();
+    });
+    render.setSpatialOverlay(undefined);
+    const restored = display();
+    const error = gl.getError();
+    check(
+      "local lights reach late helpers, native inspectors and material overrides once, and captures exclude helpers",
+      !helper.parent &&
+        error === gl.NO_ERROR &&
+        bare.every(lit) &&
+        overlay.every(lit) &&
+        inspector.every(lit) &&
+        !close(overlay, bare) &&
+        !close(inspector, bare) &&
+        overrides.every((row) => row.every(lit)) &&
+        close([overlay[0]!, inspector[0]!], [bare[0]!, bare[0]!]) &&
+        close(restored, bare) &&
+        close(shot, bare),
+      { bare, overlay, inspector, overrides, restored, shot, error },
+    );
+  } finally {
+    detach?.();
+    render.setSpatialOverlay(undefined);
+    helper.geometry.dispose();
+    standard.dispose();
+    native.dispose();
+  }
+}
+
 async function localLightChanges() {
-  const s = await makeApp(64, 64, { graphics3D: true });
-  const { world, render } = s;
+  const s = await makeApp(64, 64, { graphics3D: "presentation", presentationEntities: 64 });
+  const { render } = s;
+  const world = s.app.presentation;
   const counter = new GpuWorkCounter();
   try {
-    world.remove(s.camera, Camera2D);
+    s.world.remove(s.camera, Camera2D);
     render.setQuality("high");
     const camera = world.spawn();
     addTransform3D(world, camera, { z: 4 });
@@ -315,6 +437,7 @@ async function localLightChanges() {
       [one, full, dark, back].every((sample) => sample.pipelines === 0),
       { first, one, full, dark, back },
     );
+    if (BACKEND === "webgl2") await localLightHelpers(s);
     for (let i = 0; i < 9; i++) add(4, "directional", 0xff0000, i === 8 ? 1 : 0);
     for (let i = 0; i < 5; i++) add(4, "hemisphere", 0x0000ff, i === 4 ? 1 : 0);
     const sky = await sample(4);
@@ -335,6 +458,16 @@ async function localLightChanges() {
       { lit, blue, unlit, again },
     );
     if (BACKEND === "webgl2") {
+      // Activate the complete atmosphere layout before inspecting native std140 offsets.
+      world.add(camera, Fog3D, { mode: "distance", density: 12, color: 0x0000ff });
+      const fog = await sample(1);
+      world.set(camera, Fog3D, { density: 0 });
+      const clear = await sample(1);
+      check(
+        "the light block applies and clears view fog while preserving direct light",
+        close([fog.rgb, clear.rgb], [[0, 0, 255], first.rgb]) && clear.pipelines === 0,
+        { fog, clear, first },
+      );
       // The directional and hemisphere layout has already been used with a different receiver.
       world.set(wall, Surface3D, { kind: "physical" });
       await sample(4);
@@ -368,10 +501,37 @@ async function localLightChanges() {
             close([changed.rgb, stable.rgb], [sky.rgb, sky.rgb]),
           { submitted, links: linked.size, changed, stable },
         );
+        for (const program of linked) checkLocalBlock(gl, program);
       } finally {
         gl.linkProgram = link;
         gl.getProgramParameter = parameters;
       }
+      const write = gl.bufferSubData;
+      let uploads = 0;
+      gl.bufferSubData = function (target, _offset, data) {
+        if (target === gl.UNIFORM_BUFFER && data.byteLength === 1120) uploads++;
+        Reflect.apply(write, gl, arguments);
+      };
+      try {
+        s.frame();
+      } finally {
+        gl.bufferSubData = write;
+      }
+      const error = gl.getError();
+      check(
+        "the solid and masked receivers share one local-light upload across the geometry and color passes",
+        uploads === 1 && error === gl.NO_ERROR,
+        { uploads, error },
+      );
+      await s.loseGpu();
+      const redGreen = await sample(1);
+      const recoveredBlue = await sample(2);
+      check(
+        "a restored WebGL context recreates the table and follows the active view",
+        close([redGreen.rgb, recoveredBlue.rgb], [first.rgb, one.rgb]) &&
+          recoveredBlue.pipelines === 0,
+        { redGreen, recoveredBlue },
+      );
     }
   } finally {
     counter.stop();

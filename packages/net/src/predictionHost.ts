@@ -39,6 +39,7 @@ class Seat<C, S> {
   peerGen = 0;
   ack = 0;
   skipped = 0;
+  welcomeRoundTrip?: number;
   missing = 0;
   deep = 0;
   previous?: C;
@@ -225,6 +226,10 @@ export class PredictionHost<C, S> implements PredictionSession {
         );
         s.link.accept(h);
         requireWire(this.ctx.admission?.ready(peer.id) !== false, "ready refused");
+        // Ready answers Welcome. A retransmitted baseline can inflate the only
+        // timing echo available before the first input on this connection.
+        const elapsed = peer.receivedAt - peer.lastSentAt;
+        if (elapsed > 0) s.welcomeRoundTrip = elapsed;
         this.reset(s, 0);
         this.projection.ready?.(s.seat);
       } else if (op === "baselineApplied") {
@@ -286,7 +291,9 @@ export class PredictionHost<C, S> implements PredictionSession {
     while (s.records.size > 64) s.records.delete(Math.min(...s.records.keys()));
   }
   private start(s: Seat<C, S>) {
-    const roundTrip = Math.ceil(((s.peer.link.rtt ?? 0) * this.ctx.profile.stepRate) / 1000);
+    const rtt = Math.min(s.peer.link.rtt ?? 0, s.welcomeRoundTrip ?? Infinity);
+    s.welcomeRoundTrip = undefined;
+    const roundTrip = Math.ceil((rtt * this.ctx.profile.stepRate) / 1000);
     // Schedule from the actual send, allowing one 30 Hz display cycle for input production.
     const firstTick = this.tick + (roundTrip ? roundTrip + 3 : 2);
     s.phase = { kind: "playing", firstTick };

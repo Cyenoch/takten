@@ -1404,6 +1404,45 @@ test.each(["whenLoaded", "whenLoaded all", "retain", "byPath", "get", "getReady"
     ),
 );
 
+test("reloading a prefetched asset adopts a dependency shared with the old revision", () =>
+  runTest(
+    Effect.gen(function* () {
+      const assets = yield* createAssets;
+      const { loader, finish } = manualLoader();
+      const load = spyOn(loader, "load");
+      const images = assets.setLoader("image", { ...loader, inUse: () => false });
+      const maps = assets.setLoader("map", {
+        load: (_, needs) => Effect.sync(() => needs(() => assets.asset("image", "clouds"))),
+        fileChanged() {},
+        unload() {},
+      });
+      const map = assets.declare("map", "ridge");
+      const image = assets.declare("image", "clouds");
+      finish("clouds");
+      yield* Effect.scoped(
+        assets.prefetch({ id: "ridge", revision: "1", roots: [{ asset: "map", path: "ridge" }] }),
+      );
+      assets.advance(1);
+      assets.advance(1);
+      expect(assets.status(map).state).toBe("loaded");
+      expect(assets.status(image).state).toBe("released");
+      const ready = yield* Deferred.make<void>();
+      assets.reload("map", "ridge", {
+        ready: () => Deferred.doneUnsafe(ready, Effect.void),
+        commit: () => true,
+        failed: (error) => Deferred.doneUnsafe(ready, Effect.die(error)),
+      });
+      yield* Deferred.await(ready);
+      assets.advance(0);
+      expect(assets.status(image).state).toBe("pending");
+      finish("clouds");
+      yield* assets.whenLoaded([map]);
+      expect(maps.getReady(map)).toBe(image);
+      expect(images.get(image)).toBe("image of clouds");
+      expect(load).toHaveBeenCalledTimes(2);
+    }),
+  ));
+
 test("getReady adopts every pending dependency even when the first one is missing", () =>
   runTest(
     Effect.gen(function* () {

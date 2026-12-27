@@ -34,6 +34,7 @@ type AgentQuery = Query<readonly [typeof NavAgent3D, ReadTerm<typeof Transform3D
 interface Occupant extends AgentBody {
   location: Location3D;
   foot: number;
+  index: number;
   next: number;
 }
 
@@ -241,18 +242,13 @@ export function createSteering3D(
         replan(world, a);
       a.floor = location.floor;
       if (!a.layers && !a.mask && !a.speed) continue;
-      let next = -1;
-      for (let i = 0; i + 1 < a.length; i++) {
-        if (a.polygons.get(i) === location.polygon) {
-          next = a.polygons.get(i + 1);
-          break;
-        }
-      }
+      const index = legIndex(a, location.polygon);
       occupants.set(id, {
         entity: id,
         location,
         foot,
-        next,
+        index,
+        next: index >= 0 && index + 1 < a.length ? a.polygons.get(index + 1) : -1,
         x: pose.x,
         y: pose.z,
         vx: a.motor ? world.getField(id, CharacterMotor3D, "relativeVx") : a.vx,
@@ -281,9 +277,8 @@ export function createSteering3D(
           world.getField(id, CharacterMotor3D, "phase") !== "placement" &&
           world.getField(id, CharacterMotor3D, "teleport") === "none");
       const { polygon, point } = self.location;
-      let index = -1;
+      const { index } = self;
       if (a.yieldTo === NULL_ENTITY) {
-        index = legIndex(a, polygon);
         if (index < 0) {
           retry();
           continue;

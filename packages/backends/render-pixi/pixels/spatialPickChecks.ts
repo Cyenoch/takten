@@ -28,6 +28,7 @@ import {
   WebGLRenderTarget,
 } from "three";
 import type { SpatialDevice } from "../src/three/device";
+import { gpuCaps } from "../src/gpuCaps";
 import { idMaterial, readId } from "../src/three/pick";
 
 import { check } from "./report";
@@ -293,12 +294,14 @@ async function frozenModelMask() {
         });
       }
     }
+    const filtered = gpuCaps(s.pixi.renderer()!, "web").maxAnisotropy > 1;
     check(
       "glTF keeps the distinct green and blue channels of a decoded image",
-      samples.every(({ blue }) => blue === 0),
+      samples.every(({ blue }) => blue === 0) &&
+        (!filtered || samples.some(({ override, green }) => !override && green > 127)),
       samples,
     );
-    const initial = samples[0]!.visible;
+    const initial = filtered ? actor : "miss";
     check(
       "a frozen glTF mask keeps its displayed coverage through live quality changes",
       samples.every(

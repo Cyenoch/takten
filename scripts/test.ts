@@ -472,7 +472,8 @@ function selectPartitions({ flags, targets, partitions: only }: ParsedArgs): Par
           parsedShard.index - 1
         ] ?? [];
       if (shardFiles.length === 0) return [];
-      matching.push(...shardFiles);
+      // Bun treats bare paths as substring filters, including matches through directory symlinks.
+      matching.push(...shardFiles.map((file) => "./" + file));
       partitionFlags = flags.filter((flag) => !flag.startsWith("--shard="));
     }
     return [

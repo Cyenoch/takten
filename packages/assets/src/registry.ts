@@ -994,8 +994,11 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         starter.loader.fileChanged(file);
         if (replacement && own[0]!.status === RELEASED) return false;
         for (const entry of own) {
-          if (entry.status === LOADED) starter.replace(entry, replacement);
-          else if (entry.status !== RELEASED) startAgain(entry, replacement);
+          if (entry.status === LOADED) {
+            // The replacement owns the dependencies it requests, even after prefetch ended.
+            entry.speculative = false;
+            starter.replace(entry, replacement);
+          } else if (entry.status !== RELEASED) startAgain(entry, replacement);
         }
         return true;
       },

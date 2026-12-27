@@ -306,6 +306,52 @@ function openPairedRoom() {
   return room;
 }
 
+test("a refused reconnect can release its provisional seat without reviving the old socket", async () => {
+  const room = openPairedRoom();
+  const player = { subjectId: "alice", seat: 0 };
+  const first = await connectPeer(room, "A", player);
+  expect(
+    room.reportPeerStatus({ ...first.report, phase: "loading", seat: 0, protocol: "takten.v1" }).ok,
+  ).toBe(true);
+  first.bridge.closeFromDisconnect();
+  const next = await connectPeer(room, "B", { subjectId: "bob", seat: 0 });
+  const retry = { ...first.report, connectionId: crypto.randomUUID() };
+  expect(room.reportPeerStatus({ ...retry, phase: "admitting" }).ok).toBe(true);
+  expect(room.status().peers.A).toMatchObject({ phase: "reconnecting", seat: 0 });
+  expect(room.reportPeerStatus({ ...first.report, phase: "admitting" }).ok).toBe(false);
+  expect(room.reportPeerStatus({ ...first.report, phase: "cancelled" }).ok).toBe(false);
+  expect(room.reportPeerStatus({ ...retry, phase: "cancelled" }).ok).toBe(true);
+  expect(await next.accepted).toBe(true);
+  expect((await connectPeer(room, "A", player, retry.connectionId)).accepted).toBe(false);
+  expect(room.activeBridgeCount("B")).toBe(1);
+});
+
+test("a reconnected bridge can close before the view observes open, in either registration order", async () => {
+  for (const reportFirst of [true, false]) {
+    const room = openPairedRoom();
+    const player = { subjectId: "alice", seat: 0 };
+    const first = await connectPeer(room, "A", player);
+    first.bridge.closeFromDisconnect();
+    const retry = {
+      ...first.report,
+      connectionId: crypto.randomUUID(),
+      phase: "admitting",
+    } as const;
+    if (reportFirst) expect(room.reportPeerStatus(retry).ok).toBe(true);
+    const second = await connectPeer(room, "A", player, retry.connectionId);
+    expect(second.accepted).toBe(true);
+    if (!reportFirst) expect(room.reportPeerStatus(retry).ok).toBe(true);
+    expect(room.reportPeerStatus({ ...retry, connectionId: crypto.randomUUID() }).ok).toBe(false);
+    second.bridge.closeFromDisconnect();
+    expect(room.reportPeerStatus({ ...first.report, phase: "settled" }).ok).toBe(false);
+    expect(room.reportPeerStatus({ ...retry, phase: "settled" }).ok).toBe(true);
+    expect(
+      room.reportPeerStatus({ ...retry, phase: "waiting", requestId: 1, pool: "duel" }).ok,
+    ).toBe(true);
+    expect(room.status().peers.A).toMatchObject({ phase: "waiting", seat: 0 });
+  }
+});
+
 test("a reassigned seat waits for the previous reservation's exact cancellation", async () => {
   const room = openPairedRoom();
   const a = await connectPeer(room, "A", { subjectId: "alice", seat: 1 });

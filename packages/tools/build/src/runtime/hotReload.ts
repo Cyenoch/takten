@@ -14,6 +14,7 @@ import {
   ReplayPlayer,
   suspendInputHooks,
   validateRecordingInputs,
+  writeInputs,
   type Divergence,
   type Recorder,
   type Recording,
@@ -23,7 +24,6 @@ import {
 import { Effect, type Scope } from "effect";
 
 import type { GameModule } from "./createGameApp";
-import { writeInput } from "./gameRun";
 import { launchKey, type RunHashes } from "./runHashes";
 
 const log = logger("dev");
@@ -352,7 +352,7 @@ export function hotReplay(
   try {
     app.withExecutionPhase("scrub_resim", () => {
       for (let stepIndex = 0; stepIndex < prepared.targetStep; stepIndex++) {
-        writeInput(app, inputs, masterInputs.steps[stepIndex]!.input);
+        writeInputs(app.world, inputs, masterInputs.steps[stepIndex]!.input);
         app.step();
         replayedSteps++;
       }
@@ -449,7 +449,7 @@ export const goOnWith = Effect.fn("Dev.goOnWith")(function* (
   } else {
     for (let stepIndex = 0; stepIndex < prepared.targetStep; stepIndex++) {
       app.withExecutionPhase("scrub_resim", () => {
-        writeInput(app, inputs, masterInputs.steps[stepIndex]!.input);
+        writeInputs(app.world, inputs, masterInputs.steps[stepIndex]!.input);
         app.step();
       });
       replayedSteps++;

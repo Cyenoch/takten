@@ -116,6 +116,13 @@ At start prefill neutral input to target `ceil(uplinkMs / stepMs) + 1` to `+ 2` 
 
 For the first linear remote sampler, estimate display time from current server tick minus downlink and interpolation buffer in ticks. Start downlink at RTT/2 and refine using tick age. When extrapolating from arrival time, deduct only the buffer. Base the buffer on 1.5–2 actual snapshot intervals plus p95 positive arrival jitter over two seconds, capping added jitter at 35 ms and the total at 120 ms. Slew continuously within 0.95–1.05 without reversing time. Publish only successfully drawn times to the input owner. Failures and cutover follow the recovery state machine.
 
+At the first start on a connection, use the time from Welcome to Ready as
+an upper bound on the measured round trip. A retransmission of the initial
+view can otherwise put the first consumption tick beyond the eight-command
+window. Limit neutral prefill by the matched start echo as well as the
+smoothed round trip. Keep normal timing and pressure estimates independent
+of these one-time bounds.
+
 ### Resolve cues and sample one displayed pose
 
 Use `(roomIncarnation, actorNetId, controlGen, inputSeq, actionKind)` as the action key. Bind the preview token at sampling. Each actual automatic shot gets its triggering sequence. Pellet IDs identify traces, with one sound, recoil and haptic per shot. Buffered actions and delayed releases retain the initiating sequence. Bind accepted projectiles to their provisional visual. Preserve already launched objects across control loss. On rejection, cancellation or expiry remove reversible previews. An accepted action with no earlier cue plays once while fresh. Suppress flashes older than 150 ms. Keep at most 256 unresolved visual keys per seat for at most three seconds. Expire evicted previews explicitly and retain the contiguous consumed event watermark independently to suppress duplicates. Only a complete baseline may absorb prior events. Keep pooled ECS event objects inside their callback and retain only owned values.

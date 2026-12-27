@@ -9,6 +9,7 @@ import {
   packShaderParams,
   type ShaderDef,
   surfaceHandle,
+  uniformSlots,
   type Uniforms,
   type UniformWriter,
   type SpatialMaterialValues,
@@ -71,7 +72,7 @@ export class SpatialMaterials {
       values: this.postInputs(world, entity),
     };
     entries.set(entity, binding);
-    let accepted: Record<string, number | ArrayLike<number>> = {};
+    const slots = uniformSlots(shader.uniforms, shader.name);
     let pending: Record<string, number | ArrayLike<number>> = {};
     const isCurrent = () =>
       generation === this.generation && entries.get(entity) === binding && valid();
@@ -93,9 +94,22 @@ export class SpatialMaterials {
             throw new Error(shader.name + ": material layers require a spatial material");
           if (sample.map !== undefined || sample.time !== undefined)
             throw new Error(shader.name + ": use the camera clock and PostShader.map");
-          const values = sample.uniforms ?? { ...accepted, ...pending };
-          binding.values = packShaderParams(shader, values as SpatialMaterialValues<U>["uniforms"]);
-          accepted = values;
+          // Patch the last published floats, never the caller's mutable source arrays.
+          const previous = binding.values;
+          if (previous && !sample.uniforms) {
+            if (!Object.keys(pending).length) return;
+            for (const slot of slots) {
+              if (Object.hasOwn(pending, slot.name)) continue;
+              pending[slot.name] =
+                slot.isArray || slot.size > 1
+                  ? previous.subarray(slot.offset, slot.offset + slot.size)
+                  : previous[slot.offset]!;
+            }
+          }
+          binding.values = packShaderParams(
+            shader,
+            sample.uniforms ?? (pending as SpatialMaterialValues<U>["uniforms"]),
+          );
         } finally {
           pending = {};
         }
@@ -119,13 +133,15 @@ export class SpatialMaterials {
       throw new Error(label + " PBR variant reads the writing attachment");
     if (!world.has(entity, Surface3D) || world.getField(entity, Surface3D, "shader") !== handle)
       throw new Error(label + " requires matching Surface3D.shader");
+    const registry = owner.world === "game" ? this.app.components : this.app.presentationComponents;
+    const terrain = registry.has(Terrain3D.name);
     const drawable = world.has(entity, Model3D)
       ? Model3D
       : world.has(entity, Billboard3D)
         ? Billboard3D
         : world.has(entity, Primitive3D)
           ? Primitive3D
-          : owner.world === "presentation" && world.has(entity, Terrain3D)
+          : terrain && world.has(entity, Terrain3D)
             ? Terrain3D
             : undefined;
     if (!drawable) throw new Error(label + " requires a drawable");
@@ -141,7 +157,7 @@ export class SpatialMaterials {
         Model3D,
         Billboard3D,
         Primitive3D,
-        ...(owner.world === "presentation" ? [Terrain3D] : []),
+        ...(terrain ? [Terrain3D] : []),
       ])
         this.detach.push(
           world.onRemove(component, (_, id) => this.bindings.get(world)?.delete(id)),

@@ -136,8 +136,10 @@ function addTypeImports(file: string, bytes: string | Buffer, inputs: SourceImpo
   const paths = inputs.modules;
   visit(tree, (node) => {
     if ("source" in node && node.source?.type === "StringLiteral") paths.add(node.source.value);
-    else if (node.type === "TSImportType") paths.add(node.argument.value);
-    else if (node.type === "TSExternalModuleReference") paths.add(node.expression.value);
+    else if (node.type === "TSImportType" && node.argument.type === "StringLiteral")
+      paths.add(node.argument.value);
+    else if (node.type === "TSExternalModuleReference" && node.expression.type === "StringLiteral")
+      paths.add(node.expression.value);
   });
 }
 

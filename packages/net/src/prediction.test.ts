@@ -2613,6 +2613,33 @@ test("a resync behind a queued write reaches the client before its replacement b
   expect(r.one.view.checkpoint()).toMatchObject({ controlGen: 2, state: { private: 91 } });
 });
 
+test("a delayed baseline does not fill the future input window before control starts", () => {
+  const net = new MemoryNetwork({ lossy: false, latency: 40 });
+  const r = room(0, profile, () => true, net);
+  const send = r.transport.send;
+  let delayed = false;
+  r.transport.send = (peer, bytes, reliable) => {
+    if (delayed || peer !== 1 || bytes[0] !== 6) return send(peer, bytes, reliable);
+    delayed = true;
+    const usual = net.conditions;
+    net.conditions = { ...usual, latency: 140 };
+    const result = send(peer, bytes, reliable);
+    net.conditions = usual;
+    return result;
+  };
+  for (let frame = 0; frame < 120; frame++) {
+    net.advance(1000 / 60);
+    r.pump(1);
+    for (const peer of [r.one, r.two]) {
+      if (peer.view.firstTick !== undefined) peer.view.submit({ axis: 1, pulse: false });
+    }
+  }
+  expect(delayed).toBe(true);
+  expect(r.one.view.checkpoint()?.controlGen).toBe(1);
+  expect(r.one.view.checkpoint()!.ackInputSeq).toBeGreaterThan(70);
+  expect(r.a.state.value).toBeGreaterThan(70);
+});
+
 test("unknown backlog allows the measured round trip for the first input", () => {
   const r = room(0, profile, () => true, new MemoryNetwork({ lossy: false, latency: 100 }));
   r.transport.waitingBytes = () => undefined;
