@@ -1,6 +1,6 @@
 {
   "name": "@takten/render-native",
-  "version": "0.1.0-alpha.6",
+  "version": "0.1.0-alpha.7",
   "private": true,
   "description": "Native wgpu render backend over libtakten_native (zero pixi.js, zero DOM).",
   "license": "Apache-2.0",
