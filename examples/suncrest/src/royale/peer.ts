@@ -373,6 +373,8 @@ export function valleyPeer(
       let waiting: ((frame: FrameInfo) => void) | undefined;
       let begin: (() => void) | undefined;
       b.startup((app) => {
+        // A paired preview runs two games on one device. Use the shared low tier for both.
+        if (options === "paired") app.get(Render).setQuality("low");
         onSceneEnter(app, ({ file, context, instance, world }) => {
           if (file !== valleyScene) return;
           const match = instance!.entities.get("match")!;

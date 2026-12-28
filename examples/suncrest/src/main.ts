@@ -146,7 +146,11 @@ export const configure = Effect.fn("Suncrest.configure")(function* (
         },
       }),
     )
-    .use(headless ? headlessRender({ platform, layers }) : pixiRender({ layers }))
+    .use(
+      headless
+        ? headlessRender({ platform, layers })
+        : pixiRender({ layers, spatialPicking: room?.options !== "paired" }),
+    )
     .use(textPlugin(headless ? {} : { platform }))
     .use(ui)
     .use(inputPlugin(controls, matchInput(ui.input, platform.input)));
