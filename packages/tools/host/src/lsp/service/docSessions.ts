@@ -775,6 +775,8 @@ export const createDocSessions = Effect.fnUntraced(function* (
   const dirtyManagedBuffers = (): ReadonlyMap<string, string> => docTable.dirtyManagedFiles();
   const activeManagedBuffers = () => docTable.activeManagedFiles();
 
+  const relativeKey = (file: string) => file.replaceAll("\\", "/").replace(/^\.\//, "");
+
   const notifyFilesChanged = Effect.fn("ProjectLsp.notifyFilesChanged")(function* (
     changes: readonly WatchedFileChange[],
   ): Effect.fn.Return<void, LspError> {
@@ -791,13 +793,11 @@ export const createDocSessions = Effect.fnUntraced(function* (
       // evaluating mapper triggers or advancing `syncedConfigHashes`.
       const preNotifyConfigs = collectConfigFileHashes(projectRoot).fileHashes;
       const syncedConfigHashes = referenceScanner.getSyncedConfigHashes();
-      const tablesSchemaRel = readProjectContentLayout(projectRoot)
-        .tablesSchemaFile.replaceAll("\\", "/")
-        .replace(/^\.\//, "");
+      const tablesSchemaRel = relativeKey(readProjectContentLayout(projectRoot).tablesSchemaFile);
       const mayAffectMapper =
         contentMapperWanted &&
         initialResolved.some(({ file }) => {
-          const clean = file.replaceAll("\\", "/").replace(/^\.\//, "");
+          const clean = relativeKey(file);
           return (
             isContentMappedFile(clean) ||
             isResolutionConfigFile(clean) ||
@@ -825,7 +825,7 @@ export const createDocSessions = Effect.fnUntraced(function* (
       const notifiedConfigFiles = new Set<string>();
       let notifiedTsconfig = false;
       for (const { file } of resolvedChanges) {
-        const rel = file.replaceAll("\\", "/").replace(/^\.\//, "");
+        const rel = relativeKey(file);
         if (isResolutionConfigFile(rel) || rel in syncedConfigHashes || rel in preNotifyConfigs) {
           notifiedConfigFiles.add(rel);
           if (isResolutionConfigFile(rel) && rel !== "package.json") {
@@ -890,8 +890,8 @@ export const createDocSessions = Effect.fnUntraced(function* (
             })),
           });
           for (const { file, kind } of resolvedChanges) {
-            if (kind === "created") server.projectSources.add(file);
-            if (kind === "deleted") server.projectSources.delete(file);
+            if (kind === "created") server.projectSources.add(relativeKey(file));
+            if (kind === "deleted") server.projectSources.delete(relativeKey(file));
           }
           yield* supervisor.pullDiagnosticsWith(server);
         }),

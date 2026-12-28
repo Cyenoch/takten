@@ -45,7 +45,7 @@ test("paired development interrupts a load and starts a new generation with two 
   await using page = await openWebView({ width: 1280, height: 720 });
   async function launch(interrupt: boolean) {
     const scope = Scope.makeUnsafe();
-    let navigation: Promise<void> | undefined;
+    let navigationSettled: Promise<void> | undefined;
     try {
       const dev = await Effect.runPromise(Scope.provide(scope)(startDevelopment(2)));
       const room = dev.roomDev!;
@@ -62,9 +62,12 @@ test("paired development interrupts a load and starts a new generation with two 
       });
       let snapshot: RoomDevStatus["peers"];
       try {
-        navigation = page.navigate(dev.url);
-        void navigation.catch((error: unknown) => Deferred.doneUnsafe(reached, Effect.fail(error)));
+        const navigation = page.navigate(dev.url);
+        navigationSettled = navigation.catch((error: unknown) => {
+          Deferred.doneUnsafe(reached, Effect.fail(error));
+        });
         snapshot = await Effect.runPromise(Deferred.await(reached).pipe(Effect.timeout(45000)));
+        if (!interrupt) await navigation;
       } finally {
         unsubscribe();
       }
@@ -74,7 +77,6 @@ test("paired development interrupts a load and starts a new generation with two 
       expect(A.seat).not.toBe(B.seat);
       expect(A.roomId).toBe(B.roomId);
       if (!interrupt) {
-        await navigation;
         const guarded = () =>
           page.evaluate(`(() => {
             const peer = document.getElementById("frame-B").contentWindow;
@@ -117,7 +119,7 @@ test("paired development interrupts a load and starts a new generation with two 
       return room.generation;
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
-      await navigation;
+      await navigationSettled;
     }
   }
   const first = await launch(true);

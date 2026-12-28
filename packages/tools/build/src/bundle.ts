@@ -28,7 +28,7 @@ import {
 } from "./engineResolver";
 import { isAdminDependency, isSharedAdminSource } from "./projectFiles";
 import { installedInputHashes } from "./snapshotDependencies";
-import { NO_DOCUMENTS, NO_PREFABS } from "./projectTypes";
+import { generatedProjectConfig, NO_DOCUMENTS, NO_PREFABS } from "./projectTypes";
 import { pixiStaticCode } from "./pixiStatic";
 import { platformFiles, type BuildPlatform } from "./platformFiles";
 import { scenesInSubpackages } from "./assets";
@@ -1035,9 +1035,18 @@ function aotProblems(
     });
 }
 
-function projectTsconfig(project: Project): string | undefined {
+function projectTsconfig(
+  project: Project,
+  files: Record<string, string | Uint8Array>,
+): string | undefined {
   const path = join(project.root, "tsconfig.json");
-  return existsSync(path) ? path : undefined;
+  if (!existsSync(path)) return undefined;
+  // A fresh checkout can extend the generated config before the editor or 'takten types' has run.
+  // Keep the user's root options and supply the base alongside the virtual project modules.
+  files[join(project.root, ".takten/tsconfig.json")] = JSON.stringify(
+    generatedProjectConfig(project),
+  );
+  return path;
 }
 
 /**
@@ -1057,7 +1066,7 @@ export async function compileServerAot(
   const files: Record<string, string | Uint8Array> = Object.fromEntries(
     [...generated].map(([name, text]) => [generatedModule(project, name), text]),
   );
-  const tsconfig = projectTsconfig(project);
+  const tsconfig = projectTsconfig(project, files);
   const result = await Bun.build({
     entrypoints: [entryPath],
     ...(Object.keys(files).length > 0 ? { files } : {}),
@@ -1143,7 +1152,7 @@ export async function compileNativeAot(
   const warnings: Problem[] = [];
   const generatedConfig = join(project.root, ".takten/tsconfig.json");
   const tsconfig =
-    projectTsconfig(project) ?? (existsSync(generatedConfig) ? generatedConfig : undefined);
+    projectTsconfig(project, given) ?? (existsSync(generatedConfig) ? generatedConfig : undefined);
   const result = await Bun.build({
     entrypoints: [entryPath],
     ...(Object.keys(given).length > 0 ? { files: virtualFiles(given) } : {}),

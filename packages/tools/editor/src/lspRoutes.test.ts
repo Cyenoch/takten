@@ -132,6 +132,7 @@ function writeLampLspFixture(project: string): void {
       'import { headlessRender } from "@takten/render";',
       'import { pixiRender } from "@takten/render-pixi";',
       'import { scenesPlugin } from "@takten/scene/runtime";',
+      'import { spritePlugin } from "@takten/sprite";',
       'import { transformPlugin } from "@takten/transform";',
       'import { Effect } from "effect";',
       'import { damage } from "./combat";',
@@ -143,6 +144,7 @@ function writeLampLspFixture(project: string): void {
       "    .use(assetsPlugin)",
       "    .use(scenesPlugin)",
       "    .use(transformPlugin)",
+      "    .use(spritePlugin)",
       '    .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender());',
       "});",
       "",
@@ -190,6 +192,7 @@ import { Platform } from "@takten/platform";
 import { wfcPlugin } from "@takten/procgen/tilemap";
 import { headlessRender } from "@takten/render";
 import { pixiRender } from "@takten/render-pixi";
+import { spritePlugin } from "@takten/sprite";
 import { tilemapPlugin } from "@takten/tilemap";
 import { transformPlugin } from "@takten/transform";
 import { Effect } from "effect";
@@ -200,6 +203,7 @@ export const configure = Effect.fn("WfcLspFixture.configure")(function* () {
     .use(transformPlugin)
     .use(assetsPlugin)
     .use(cameraPlugin)
+    .use(spritePlugin)
     .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender())
     .use(tilemapPlugin({ files: platform }))
     .use(wfcPlugin({ files: platform }));

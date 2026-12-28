@@ -631,6 +631,33 @@ function shippedModules(project: Project): string[] {
 const tryStep = <A>(fn: () => Promise<A>): Effect.Effect<A, unknown> =>
   Effect.tryPromise({ try: fn, catch: (cause) => cause });
 
+/** The project config shared by editor generation and in-memory AOT builds. */
+export function generatedProjectConfig(project: Project) {
+  const scripts = join(project.root, "scripts");
+  const includeScripts = existsSync(scripts) && !existsSync(join(scripts, "tsconfig.json"));
+  return {
+    compilerOptions: {
+      ...COMPILER_OPTIONS,
+      ...BUN_TYPES,
+      paths: {
+        ...importPaths([
+          ...engineTypePackages("game"),
+          [BUILD_RUNTIME, resolveBuildTypeEntry(import.meta.dir, "runtime/index.ts")],
+          [BAKES, resolveBuildTypeEntry(import.meta.dir, "bakes.ts")],
+          [PLAY, resolveBuildTypeEntry(import.meta.dir, "play.ts")],
+          [TESTING, resolveBuildTypeEntry(import.meta.dir, "testing.ts")],
+          [TSX_PRELOAD, resolveBuildTypeEntry(import.meta.dir, "tsxPreload.ts")],
+        ]),
+        ...effectPaths(),
+        ...pixiPaths(),
+        "@project/*": ["./*"],
+      },
+    },
+    include: ["../src", "./*.d.ts", ...(includeScripts ? ["../scripts"] : [])],
+    exclude: ["../**/node_modules", "../dist"],
+  };
+}
+
 /**
  * Writes the folder `.takten`: types, schemas, and the module with the compiled scenes. The project's tsconfig extends
  * `tsconfig.json`, and the one of its plugins `tsconfig.plugins.json`, so editors and tsc find the engine without an
@@ -654,7 +681,6 @@ export const writeGenerated = Effect.fn("Build.writeGenerated")(function* (
   if (targets.has("configs")) {
     const hasRootConfig = existsSync(join(project.root, "tsconfig.json"));
     const hasPlugins = existsSync(join(project.root, "plugins"));
-    const hasScripts = existsSync(join(project.root, "scripts"));
     const hasScriptsConfig = existsSync(join(project.root, "scripts/tsconfig.json"));
     const serverFolders = dedicatedServerFolders(project);
     const clientFolder = dedicatedClientFolder(project);
@@ -676,27 +702,7 @@ export const writeGenerated = Effect.fn("Build.writeGenerated")(function* (
     const relClientEntryDts = siblingDtsOf(relative(dir, project.entry).replaceAll("\\", "/"));
     const effectMapping = effectPaths();
     const pixiMapping = pixiPaths();
-    yield* write("tsconfig.json", {
-      compilerOptions: {
-        ...COMPILER_OPTIONS,
-        ...BUN_TYPES,
-        paths: {
-          ...importPaths([
-            ...engineTypePackages("game"),
-            [BUILD_RUNTIME, resolveBuildTypeEntry(import.meta.dir, "runtime/index.ts")],
-            [BAKES, resolveBuildTypeEntry(import.meta.dir, "bakes.ts")],
-            [PLAY, resolveBuildTypeEntry(import.meta.dir, "play.ts")],
-            [TESTING, resolveBuildTypeEntry(import.meta.dir, "testing.ts")],
-            [TSX_PRELOAD, resolveBuildTypeEntry(import.meta.dir, "tsxPreload.ts")],
-          ]),
-          ...effectMapping,
-          ...pixiMapping,
-          "@project/*": ["./*"],
-        },
-      },
-      include: ["../src", "./*.d.ts", ...(hasScripts && !hasScriptsConfig ? ["../scripts"] : [])],
-      exclude: ["../**/node_modules", "../dist"],
-    });
+    yield* write("tsconfig.json", generatedProjectConfig(project));
     // Only what ships, without Bun and with the library of the oldest clients.
     // Narrowed `ENV_TYPES` (`declare var process`) is mounted exclusively in `tsconfig.game.json` `files`
     // (outside `project.root`) so overriding `exclude` in root `tsconfig.json` never leaks it into server code.

@@ -3477,6 +3477,7 @@ console.log(JSON.stringify({ kind: "api", count: migrations.length }));
       },
       {
         ".env": "TAKTEN_AOT_DOTENV=loaded\n",
+        "tsconfig.json": JSON.stringify({ extends: "./.takten/tsconfig.json" }),
         "db/migrations/0001_init.sql": "CREATE TABLE users (id INTEGER PRIMARY KEY);\n",
         [entry]: `import { migrations } from "@project/migrations.gen";
 console.log(JSON.stringify({
@@ -3502,6 +3503,7 @@ console.log(JSON.stringify({
         [executable, "server.json"].sort(),
       );
       expect(existsSync(genPath)).toBe(false);
+      expect(existsSync(join(root, ".takten/tsconfig.json"))).toBe(false);
 
       const manifest = JSON.parse(await Bun.file(join(report.outDir, "server.json")).text());
       expect(manifest).toMatchObject({

@@ -100,7 +100,7 @@ jobs:
             -DSDL_TESTS=OFF
           cmake --build sdl3-build
           cmake --install sdl3-build
-          export PKG_CONFIG_PATH="$RUNNER_TEMP/sdl3/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/sdl3/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
           echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
           pkg-config --exact-version="$SDL3_VERSION" sdl3
           pkg-config --modversion sdl3

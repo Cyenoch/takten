@@ -114,7 +114,20 @@ test("native build rejects DOM-only backends with accurate importer path", async
 
 test("compileNativeAot compiles TypeScript directly with trim and stripped function sources", async () => {
   const project = await createMinimalProject({
-    "src/main.ts": `export function secretMath(a: number, b: number): number { return a * 10 + b; }\nconsole.log(JSON.stringify({ platform: import.meta.env.PLATFORM, val: secretMath(4, 2), src: secretMath.toString(), standalone: Bun.isStandaloneExecutable }));\n`,
+    "tsconfig.json": JSON.stringify({
+      extends: "./.takten/tsconfig.json",
+      compilerOptions: { paths: { "@local/*": ["./src/*"] } },
+    }),
+    "src/calc.ts":
+      "export function secretMath(a: number, b: number): number { return a * 10 + b; }",
+    "src/main.ts": `import { secretMath } from "@local/calc";
+console.log(JSON.stringify({
+  platform: import.meta.env.PLATFORM,
+  val: secretMath(4, 2),
+  src: secretMath.toString(),
+  standalone: Bun.isStandaloneExecutable,
+}));
+`,
   });
   const outDir = await makeTempDir("takten-native-aot-");
   const outfile = join(outDir, nativeExecutableName("NativeTestApp"));
@@ -125,6 +138,7 @@ test("compileNativeAot compiles TypeScript directly with trim and stripped funct
   });
   expect(compiled.warnings.filter((w) => w.severity === "error")).toEqual([]);
   expect(existsSync(outfile)).toBe(true);
+  expect(existsSync(join(project.root, ".takten/tsconfig.json"))).toBe(false);
 
   const proc = Bun.spawnSync([outfile], { stdout: "pipe", stderr: "pipe" });
   expect(proc.exitCode).toBe(0);
