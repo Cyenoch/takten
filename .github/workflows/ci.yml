@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PAIRED_WEB_TEST: examples/suncrest/src/paired.test.ts
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -83,7 +86,23 @@ jobs:
           key: electrobun-${{ runner.os }}-${{ hashFiles('packages/tools/desktop/hutch-digests.json') }}
       - run: bun install --frozen-lockfile
       - name: Test workspace shard ${{ matrix.shard }}
-        run: bun scripts/test.ts --partition=workspace --shard=${{ matrix.shard }}
+        run: bun scripts/test.ts --partition=workspace --shard=${{ matrix.shard }} --path-ignore-patterns="**/$PAIRED_WEB_TEST"
+
+  test-paired-web:
+    # Two simultaneous 3D canvases can block Chromium's software renderer past the
+    # transport deadlines. Exercise the complete game on WebKit with its own runner.
+    name: Test paired 3D clients (WebKit)
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bun scripts/test.ts --partition=workspace "./$PAIRED_WEB_TEST"
 
   test-editor:
     name: Test editor & effect-check

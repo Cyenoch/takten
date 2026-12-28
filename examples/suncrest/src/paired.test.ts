@@ -66,7 +66,19 @@ test("paired development interrupts a load and starts a new generation with two 
         navigationSettled = navigation.catch((error: unknown) => {
           Deferred.doneUnsafe(reached, Effect.fail(error));
         });
-        snapshot = await Effect.runPromise(Deferred.await(reached).pipe(Effect.timeout(45000)));
+        snapshot = await Effect.runPromise(
+          Deferred.await(reached).pipe(
+            Effect.timeoutOrElse({
+              duration: "45 seconds",
+              orElse: () => {
+                const { A, B } = room.status().peers;
+                return Effect.fail(
+                  new Error(`Timed out waiting for ${phase} (A: ${A.phase}, B: ${B.phase})`),
+                );
+              },
+            }),
+          ),
+        );
         if (!interrupt) await navigation;
       } finally {
         unsubscribe();

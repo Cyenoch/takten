@@ -152,11 +152,14 @@ console.log(JSON.stringify({
 
 test("native AOT embeds the frozen WASM module with its readable source bytes", async () => {
   const project = await createMinimalProject({
+    "tsconfig.json": JSON.stringify({ extends: "./.takten/tsconfig.json" }),
     "src/main.ts": `
+      import type { PlatformApi } from "@takten/platform";
       import source module from "native-wasm:wasm/score.wasm";
       import file from "native-wasm:wasm/score.wasm" with { type: "file" };
       const game = new WebAssembly.Instance(module);
-      console.log((game.exports.score as () => number)(), await Bun.file(file).size);
+      const platform: PlatformApi["name"] | undefined = import.meta.env.PLATFORM;
+      console.log(platform, (game.exports.score as () => number)(), await Bun.file(file).size);
     `,
   });
   // (module (func (export "score") (result i32) i32.const 42))
@@ -207,7 +210,7 @@ test("native AOT embeds the frozen WASM module with its readable source bytes", 
   });
   const proc = Bun.spawnSync([outfile], { stdout: "pipe", stderr: "pipe" });
   expect(proc.exitCode).toBe(0);
-  expect(proc.stdout.toString().trim()).toBe(`42 ${bytes.length}`);
+  expect(proc.stdout.toString().trim()).toBe(`native 42 ${bytes.length}`);
 });
 
 test("packageNative emits manifest, assets, and ad-hoc signed macOS .app bundle", async () => {

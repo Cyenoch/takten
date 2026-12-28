@@ -1,3 +1,4 @@
+import { Animations } from "@takten/animation";
 import { expect, test } from "bun:test";
 import { createTestGame, type GameRun } from "@takten/build/testing";
 import { Platform, type PlatformStorage } from "@takten/platform";
@@ -82,6 +83,10 @@ test("a fresh App resumes its frozen seat with only platform storage, retries a 
             }),
         });
       const bind = async (game: GameRun, index = 0) => {
+        // A peer can mount its first pose on the same turn as admission.
+        const library = game.app.get(Animations);
+        expect(library.peekMachine(library.machine("stride.machine.json"))).toBeDefined();
+        expect(library.peekClip(library.clip("carbine-aim.clip.json"))).toBeDefined();
         game.frame();
         await expect.poll(() => game.platform.sockets.length, { timeout: 4000 }).toBe(index + 1);
         const socket = game.platform.sockets[index]!;

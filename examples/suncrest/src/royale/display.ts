@@ -16,7 +16,7 @@ import { Effect } from "effect";
 import { fieldMask } from "../layers";
 import { mix } from "../mix";
 import { models, yaw } from "../models";
-import { LOBBY_STAGE_ANCHOR, operators } from "../operators";
+import { LOBBY_STAGE_ANCHOR, operatorAnimations, operators } from "../operators";
 import { valleyWeather } from "../weather";
 import { installAtmosphere } from "./atmosphere";
 import {
@@ -205,7 +205,8 @@ export function valleyCamera(app: App, context: SceneContext, rig: RoyaleCameraR
     });
   }
 
-  return { camera, rig, publish, lobby, view, map };
+  const animations = operatorAnimations(app, view);
+  return { camera, rig, publish, lobby, view, map, animations };
 }
 
 export function display(
@@ -253,7 +254,7 @@ export function display(
     minimumDistance: 90,
     shadowFar: 45,
   });
-  const team = operators(app, view, player);
+  const team = operators(app, view, player, cameraView.animations);
   const trails = movementEffects(app, context, team, view);
   const combat = combatEffects(app, context, team, trails.batches + 1, player);
   const rescue = node({});

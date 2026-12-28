@@ -89,14 +89,12 @@ const REACH_BY_WEAPON: Readonly<Record<WeaponsRow["id"], number>> = {
   "summit-bolt": 1.84,
 };
 
-export function operators(app: App, view: Models, player: EntityId) {
-  const { world, model, node, decal, assets } = view;
+// An online player is assigned after scene startup. Register the whole rig before the
+// scene waits for assets so the first authoritative pose can use its clips immediately.
+export function operatorAnimations(app: App, { assets }: Models) {
   const animation = presentationAnimation(app);
   const { library } = animation;
   const gait = library.machine("stride.machine.json");
-  const parameters = machineParameters(animation, gait);
-  const layers = animationLayers(animation);
-  const physics = app.get(Physics3D);
   const magazine = assets.asset("model3d", "magazine.voxel");
   const carbine = {
     kind: "gun" as const,
@@ -147,11 +145,8 @@ export function operators(app: App, view: Models, player: EntityId) {
       item: 1,
     },
   };
-  type Actions = (typeof loadout)[keyof typeof loadout];
   const tables = app.get(Tables);
-  const profile = tables.get(movement, "operator");
-  const recoverySteps = tables.get(flight, "skydive").recovery;
-  const guns = new Map<WeaponsRow["id"], Actions>();
+  const guns = new Map<WeaponsRow["id"], typeof carbine>();
   for (const gun of tables.all(weapons)) {
     const base =
       gun.role === "shotgun"
@@ -173,6 +168,26 @@ export function operators(app: App, view: Models, player: EntityId) {
       optics.set(row.id, assets.byPath("model3d", row.model));
     }
   }
+  return { animation, gait, loadout, guns, optics };
+}
+
+export function operators(
+  app: App,
+  view: Models,
+  player: EntityId,
+  rig: ReturnType<typeof operatorAnimations>,
+) {
+  const { world, model, node, decal, assets } = view;
+  const { animation, gait, loadout, guns, optics } = rig;
+  const { library } = animation;
+  const carbine = loadout.rifle;
+  type Actions = (typeof loadout)[keyof typeof loadout];
+  const parameters = machineParameters(animation, gait);
+  const layers = animationLayers(animation);
+  const physics = app.get(Physics3D);
+  const tables = app.get(Tables);
+  const profile = tables.get(movement, "operator");
+  const recoverySteps = tables.get(flight, "skydive").recovery;
   const members = app.world.query(
     Read(Member),
     Read(Motion),
