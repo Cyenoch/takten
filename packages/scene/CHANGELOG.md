@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/scene@0.1.0-alpha.6...@takten/scene@0.1.0-alpha.7) (2026-12-28)
+
+
+### Features
+
+* **debug,render:** implement measure-spatial-frame-costs ([0b856ad](https://github.com/Cyenoch/takten/commit/0b856ad4602769b7151843104be48447a7852156))
+* **render,graphics3d,assets,scene,audio:** implement core stream-spatial-environments-and-lods ([#16](https://github.com/Cyenoch/takten/issues/16)) ([82740f1](https://github.com/Cyenoch/takten/commit/82740f125ae47dbb14fd5881c5ec59058b54d058))
+* **scene,build,editor:** implement compile-scene-presentation-bindings ([a48e8fe](https://github.com/Cyenoch/takten/commit/a48e8fe747734768e5e1f89e839406d6b9a1c21b))
+* ship spatial rendering, deterministic movement and large-world builds ([6b4b94d](https://github.com/Cyenoch/takten/commit/6b4b94ddbad0bc9c0ddb25953765f6aeac2220e4))
+
+
+### Bug Fixes
+
+* validate both light components on mixed scene anchors ([2566eee](https://github.com/Cyenoch/takten/commit/2566eee571dfcd4be94452cea48ab6bde564862f))
+
 ## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/scene@0.1.0-alpha.5...@takten/scene@0.1.0-alpha.6) (2026-12-24)
 
 

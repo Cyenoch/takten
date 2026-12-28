@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/render-pixi@0.1.0-alpha.6...@takten/render-pixi@0.1.0-alpha.7) (2026-12-28)
+
+
+### Features
+
+* **animation,graphics3d,render-pixi,editor:** implement layer-spatial-animation-machines ([997b9c6](https://github.com/Cyenoch/takten/commit/997b9c66cb95b97f58eb0c8eaedcfda208b7210f))
+* **debug,render:** implement measure-spatial-frame-costs ([0b856ad](https://github.com/Cyenoch/takten/commit/0b856ad4602769b7151843104be48447a7852156))
+* **graphics3d,render,render-pixi,build,frostline:** implement add-lit-surfaces-and-cutaways ([#06](https://github.com/Cyenoch/takten/issues/06)) ([9d8fc0f](https://github.com/Cyenoch/takten/commit/9d8fc0f6e5d323e8f2dfe57a7e1ec80ec7523782))
+* **platform,render,render-pixi:** guard web Ctrl game shortcuts, fullscreen keyboard lock, preventUnload, and optional SurfaceProgram wgsl ([3083de0](https://github.com/Cyenoch/takten/commit/3083de07f9765619dfae10943a4cd3039827195f))
+* **render-pixi:** preserve linear HDR output from 3D views into post-processing ([53da5a3](https://github.com/Cyenoch/takten/commit/53da5a3b2360be87ca1d46d54bb4056ab13fc0bd))
+* **render-pixi:** texel-snap directional shadows with soft PCF radius ([771f110](https://github.com/Cyenoch/takten/commit/771f110d951b1fc9cef9a96b17b56666d90f90bf))
+* **render,graphics3d,assets,scene,audio:** implement core stream-spatial-environments-and-lods ([#16](https://github.com/Cyenoch/takten/issues/16)) ([82740f1](https://github.com/Cyenoch/takten/commit/82740f125ae47dbb14fd5881c5ec59058b54d058))
+* **render,graphics3d,render-pixi:** implement retain-spatial-view-resources ([1c3c520](https://github.com/Cyenoch/takten/commit/1c3c520340aeb469046efb422318e400eada7fbb))
+* ship spatial rendering, deterministic movement and large-world builds ([6b4b94d](https://github.com/Cyenoch/takten/commit/6b4b94ddbad0bc9c0ddb25953765f6aeac2220e4))
+* **ui,render,build,frostline:** implement support-spatial-hud-and-retained-vector-primitives ([#11](https://github.com/Cyenoch/takten/issues/11)) ([6ddebd4](https://github.com/Cyenoch/takten/commit/6ddebd4dc55904de1683edc407c5d7901b8dd53a))
+
+
+### Bug Fixes
+
+* preserve view, motion and session state across retries ([5f32339](https://github.com/Cyenoch/takten/commit/5f3233991d4d7a0252e410f2a1f0e3eabb472f03))
+* validate shadow volumes before rendering and qualify native builds ([5aa3eb8](https://github.com/Cyenoch/takten/commit/5aa3eb8e330d7fb7c6b936287f8294b232db2376))
+
 ## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/render-pixi@0.1.0-alpha.5...@takten/render-pixi@0.1.0-alpha.6) (2026-12-24)
 
 

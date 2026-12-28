@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/assets@0.1.0-alpha.5...@takten/assets@0.1.0-alpha.6) (2026-12-28)
+
+
+### Features
+
+* **render,graphics3d,assets,scene,audio:** implement core stream-spatial-environments-and-lods ([#16](https://github.com/Cyenoch/takten/issues/16)) ([82740f1](https://github.com/Cyenoch/takten/commit/82740f125ae47dbb14fd5881c5ec59058b54d058))
+* ship spatial rendering, deterministic movement and large-world builds ([6b4b94d](https://github.com/Cyenoch/takten/commit/6b4b94ddbad0bc9c0ddb25953765f6aeac2220e4))
+
+
+### Bug Fixes
+
+* preserve view, motion and session state across retries ([5f32339](https://github.com/Cyenoch/takten/commit/5f3233991d4d7a0252e410f2a1f0e3eabb472f03))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/assets@0.1.0-alpha.4...@takten/assets@0.1.0-alpha.5) (2026-12-24)
 
 

@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.0-alpha.10](https://github.com/Cyenoch/takten/compare/@takten/tools-host@0.1.0-alpha.9...@takten/tools-host@0.1.0-alpha.10) (2026-12-28)
+
+
+### Features
+
+* **build,cli,server:** implement launch-local-room-peers ([cc72e59](https://github.com/Cyenoch/takten/commit/cc72e5971ec988cdcdbd9352647bb7cd3658b553))
+* **build,cli:** implement audit-target-specific-game-budgets ([4bb1e25](https://github.com/Cyenoch/takten/commit/4bb1e25738f6f7fa8aa10f184a051e8c8cbc4b3d))
+* **net,server,build,cli:** implement declare-predicted-worlds and replicate-authoritative-player-inputs ([ecc94ad](https://github.com/Cyenoch/takten/commit/ecc94ad8381a60edb1990ee04fc32902ba4b1e0e))
+* **scene,build,editor:** implement compile-scene-presentation-bindings ([a48e8fe](https://github.com/Cyenoch/takten/commit/a48e8fe747734768e5e1f89e839406d6b9a1c21b))
+* **server,api-client,build,cli,frostline:** implement configure-room-regions-and-tickets and serve-bundled-room-games ([5d4c4e5](https://github.com/Cyenoch/takten/commit/5d4c4e5f2d67c29bfe112d09330ac4a4b6725b1b))
+* ship spatial rendering, deterministic movement and large-world builds ([6b4b94d](https://github.com/Cyenoch/takten/commit/6b4b94ddbad0bc9c0ddb25953765f6aeac2220e4))
+
+
+### Bug Fixes
+
+* compile fresh projects with the generated TypeScript configuration ([4db6071](https://github.com/Cyenoch/takten/commit/4db6071c950fa445650750f460163d04db66a1f8))
+* stabilize editor and paired sessions and reduce visibility overhead ([d3223af](https://github.com/Cyenoch/takten/commit/d3223af76d8e9a104feac9653b3b503c45af783a))
+
 ## [0.1.0-alpha.9](https://github.com/Cyenoch/takten/compare/@takten/tools-host@0.1.0-alpha.8...@takten/tools-host@0.1.0-alpha.9) (2026-12-24)
 
 

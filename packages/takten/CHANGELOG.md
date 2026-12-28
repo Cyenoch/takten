@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/takten@0.1.0-alpha.5...takten@0.1.0-alpha.6) (2026-12-28)
+
+
+### Bug Fixes
+
+* validate shadow volumes before rendering and qualify native builds ([5aa3eb8](https://github.com/Cyenoch/takten/commit/5aa3eb8e330d7fb7c6b936287f8294b232db2376))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/takten@0.1.0-alpha.4...takten@0.1.0-alpha.5) (2026-12-23)
 
 
