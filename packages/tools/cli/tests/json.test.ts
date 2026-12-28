@@ -33,14 +33,16 @@ describe("--json", () => {
     await Bun.write(file, text.replace(from, to));
   };
 
+  test("check accepts a clean project", async () => {
+    const good = await json("check", await newProject("clean"));
+    expect(errors(good)).toEqual([]);
+    expect(good).toMatchObject({ ok: true, code: 0 });
+  });
+
   test("check reports wrong types, scenes and sizes in one run, each with its place", async () => {
     const project = await newProject("check");
     const scene = join(project, SCENE);
     const main = join(project, "src/main.ts");
-    const good = await json("check", project);
-    expect(errors(good)).toEqual([]);
-    expect(good).toMatchObject({ ok: true, code: 0 });
-
     await replaceIn(
       main,
       "const SPEED = 240;",
