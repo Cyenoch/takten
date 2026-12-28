@@ -42,7 +42,8 @@ test("ordinary development acknowledges the proxy origin and serves the online l
 }, 45000);
 
 test("paired development interrupts a load and starts a new generation with two authenticated peers", async () => {
-  await using page = await openWebView({ width: 1280, height: 720 });
+  // Keep both clients side by side while software rendering shares the CPU with the room.
+  await using page = await openWebView({ width: 720, height: 256 });
   async function launch(interrupt: boolean) {
     const scope = Scope.makeUnsafe();
     let navigationSettled: Promise<void> | undefined;

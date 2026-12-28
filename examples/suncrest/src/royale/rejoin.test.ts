@@ -8,6 +8,7 @@ import { Clock, Effect, Redacted } from "effect";
 import { TestClock } from "effect/testing";
 import { Networked } from "@takten/net";
 import { Camera3D, CameraRig3D } from "@takten/camera";
+import { Render } from "@takten/render";
 import { UiApi, type InspectedNode } from "@takten/ui";
 import { Match, Member, Life } from "./match";
 import { Motion, Intent } from "./control";
@@ -141,6 +142,11 @@ test("a fresh App resumes its frozen seat with only platform storage, retries a 
       a.frame(16);
       const stage = a.app.presentation;
       const stageCam = stage.query(Camera3D, CameraRig3D).first();
+      const render = a.app.get(Render);
+      const queuedViews = render.views.filter((view) => view.kind === "3d");
+      expect(queuedViews).toHaveLength(1);
+      expect(queuedViews[0]!.camera).toBe(stageCam);
+      expect(queuedViews[0]!.range?.shadowDistance).toBe(queuedViews[0]!.projection.far);
       expect(stage.getField(stageCam, Camera3D, "projection")).toBe("perspective");
       const fovDeg = (stage.getField(stageCam, Camera3D, "fovY") * 180) / Math.PI;
       expect(fovDeg).toBeGreaterThanOrEqual(33);
@@ -148,6 +154,8 @@ test("a fresh App resumes its frozen seat with only platform storage, retries a 
       yield* manager.startRoom(room.roomId, "server");
       yield* TestClock.adjust(17);
       const first = yield* waitForSeat(a, link);
+      const flight = render.views.find((view) => view.kind === "3d");
+      expect(flight?.projection.far).toBeGreaterThan(queuedViews[0]!.projection.far);
       const id = room.host.entity(1)!;
       const w = room.app.world;
       expect(a.app.world.getField(first, Member, "seat")).toBe(1);

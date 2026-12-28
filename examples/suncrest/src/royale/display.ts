@@ -128,6 +128,7 @@ export function valleyCamera(app: App, context: SceneContext, rig: RoyaleCameraR
     layerMask: fieldMask,
     clearColor: 0xb6d6eb,
   });
+  local.show(camera);
   world.add(camera, CameraRig3D, { mode: "orbit", subject: pivot });
   if (app.presentationComponents.has(CameraShake.name)) {
     world.add(camera, CameraShake, {
@@ -145,6 +146,7 @@ export function valleyCamera(app: App, context: SceneContext, rig: RoyaleCameraR
   const hemisphere = context.instance ? presentationPart(app, context.instance, "sky") : undefined;
   const atmosphere = installAtmosphere(world, camera, { sun, hemisphere }, { assets: view.assets });
   context.onCleanup(() => {
+    if (local.camera === camera) local.show(null);
     local.setRange3D(camera, null);
     local.visualShake = undefined;
     atmosphere.dispose();
@@ -158,17 +160,23 @@ export function valleyCamera(app: App, context: SceneContext, rig: RoyaleCameraR
   let legendFocusRemaining = 0;
 
   function publish(frame: FrameInfo, viewName: RoyaleCameraView, input: RoyaleCameraInput) {
-    const overview = context.instance
-      ? presentationPart(app, context.instance, "overview")
-      : undefined;
-    if (overview && world.getField(overview, Camera3D, "active"))
-      world.setField(overview, Camera3D, "active", false);
     rig.setView(viewName);
     const sample = rig.update(frame.realDt, {
       ...input,
       aspect: render.size.width / Math.max(1, render.size.height),
     });
-    rig.applyToCamera(world, pivot, camera, local);
+    // The queue only frames the stage. Keep its shadow volume and cull the distant valley.
+    const queued = viewName === "queue";
+    rig.applyToCamera(world, pivot, camera, queued ? undefined : local);
+    if (queued) {
+      const { shadowDistance, shadowFadeStart } = sample.range;
+      local.setRange3D(camera, {
+        ...sample.range,
+        far: shadowDistance,
+        horizonStart: shadowFadeStart,
+        horizonEnd: shadowDistance,
+      });
+    }
     atmosphere.update({
       focusX: sample.focusX,
       focusY: sample.focusY,
