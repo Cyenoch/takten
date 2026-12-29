@@ -18,7 +18,7 @@ export function heightfieldAt(field: Heightfield3D, x: number, z: number): numbe
   const u = (x / width + 0.5) * columns;
   const v = (z / depth + 0.5) * rows;
   if (Number.isInteger(u) || Number.isInteger(v) || Number.isInteger(u + v))
-    return edgeHeight(field, u, v, x, z);
+    return edgeHeight(field, u, v, x * columns, z * rows);
   return sampleHeight(field, u, v);
 }
 
@@ -79,28 +79,37 @@ function firstEdge(origin: number, speed: number, center: number, spacing: numbe
   return edgeTime(origin, speed, index, center, spacing) <= t ? index + Math.sign(speed) : index;
 }
 
-// Grid coordinates identify the two samples. Keep the position in metres
-// until the final division so a rounded fraction cannot move the edge.
+// Grid coordinates identify the samples. Solve for the fraction along the
+// edge directly, since projecting a rounded ray time can change its height.
 function edgeHeight(
   { columns, rows, width, depth, heights }: Heightfield3D,
   u: number,
   v: number,
-  x: number,
-  z: number,
+  originU: number,
+  originV: number,
+  speedU = 0,
+  speedV = 0,
 ) {
   const column = Math.floor(u);
   const row = Math.floor(v);
   const base = column * (rows + 1) + row;
   if (column === u && row === v) return heights[base]!;
-  if (column === u) {
-    const start = heights[base]!;
-    const offset = z * rows - (row - rows / 2) * depth;
-    return start + ((heights[base + 1]! - start) * offset) / depth;
-  }
-  // The X edge starts at 00 and the diagonal at 01. Both end at 10.
-  const start = heights[row === v ? base : base + 1]!;
-  const offset = x * columns - (column - columns / 2) * width;
-  return start + ((heights[base + rows + 1]! - start) * offset) / width;
+  const alongZ = column === u;
+  const diagonal = !alongZ && row !== v;
+  const start = heights[diagonal ? base + 1 : base]!;
+  const rise = heights[alongZ ? base + 1 : base + rows + 1]! - start;
+  const offsetU = originU - (column - columns / 2) * width;
+  const offsetV = originV - (row + (diagonal ? 1 : 0) - rows / 2) * depth;
+  if (speedU === 0 && speedV === 0)
+    return start + (alongZ ? (rise * offsetV) / depth : (rise * offsetU) / width);
+  // Cross both sides of origin + t * speed = start + fraction * edge with speed.
+  const numerator = offsetU * speedV - offsetV * speedU;
+  const denominator = alongZ
+    ? -depth * speedU
+    : diagonal
+      ? width * speedV + depth * speedU
+      : width * speedV;
+  return start + (rise * numerator) / denominator;
 }
 
 /** Highest world Y at or below maxY. An optional output receives the upward world face normal. */
@@ -401,15 +410,14 @@ function trace(
         edge = edgeTime(originV, speedV, fz, centerV, depth);
       // A horizontal ray above the edge can only hit a rising outgoing face.
       // Below it, the incoming face owns the contact.
-      let edgeGap: number | undefined;
-      if (dy === 0 && touching && edge !== Infinity) {
-        const edgeX = px + dx * edge;
-        const edgeZ = pz + dz * edge;
-        const edgeU = (edgeX / width + 0.5) * columns;
-        const edgeV = (edgeZ / depth + 0.5) * rows;
-        if (Math.abs(edgeU - fx) <= errorU && Math.abs(edgeV - fz) <= errorV)
-          edgeGap = py - edgeHeight(field, fx, fz, edgeX, edgeZ);
-      }
+      const edgeGap =
+        dy === 0 &&
+        touching &&
+        edge !== Infinity &&
+        Math.abs((originU + speedU * edge) / width + centerU - fx) <= errorU &&
+        Math.abs((originV + speedV * edge) / depth + centerV - fz) <= errorV
+          ? py - edgeHeight(field, fx, fz, originU, originV, speedU, speedV)
+          : undefined;
       const raySide = Math.sign(edgeGap ?? 0);
       const side = diagonalTime === Infinity ? 0 : (raySide || t - diagonalTime) * diagonalSpeed;
       const plane = incidentFace(
@@ -443,14 +451,12 @@ function trace(
         // Internal seams on a single plane retain the board's dot-product order.
         const rimX = fx === 0 || fx === columns;
         const rimZ = fz === 0 || fz === rows;
-        if (
+        const physicalEdge =
           edgeGap !== undefined &&
           ((rimX && dx !== 0) ||
             (rimZ && dz !== 0) ||
-            incidentFace(field, fx, fz, errorU + errorV, face, "different-plane") !== undefined)
-        ) {
-          hit = edge - edgeGap / speed;
-        }
+            incidentFace(field, fx, fz, errorU + errorV, face, "different-plane") !== undefined);
+        if (physicalEdge) hit = edge - edgeGap / speed;
         let contact: number | undefined;
         if (hit === t || (touching && t === 0 && heightfieldAt(field, px, pz) === py)) contact = t;
         else if (hit > previous && hit < t) contact = hit;
@@ -459,14 +465,20 @@ function trace(
           Math.abs((hit - t) * du) <= errorU &&
           Math.abs((hit - t) * dv) <= errorV
         ) {
-          // The inverse transform can move the same point past a clip endpoint.
+          // Only a projected plane hit can round onto a clip endpoint.
           const clipped = hit < near || hit > far;
-          if (clipped && (t === near || t === far) && canRoundClip(local, face, rimX || rimZ)) {
+          if (
+            clipped &&
+            !physicalEdge &&
+            (t === near || t === far) &&
+            canRoundClip(local, face, rimX || rimZ)
+          ) {
             contact = t;
           } else if (edge === t) {
             // A crest may only touch the ray at the edge. Test the authored
             // point before accepting the rounded edge time in place of the plane.
-            const h = dy === 0 ? undefined : heightfieldAt(field, px + dx * t, pz + dz * t);
+            const h =
+              dy === 0 ? undefined : edgeHeight(field, fx, fz, originU, originV, speedU, speedV);
             if (h !== undefined && (h - py) / dy === t) contact = t;
             else if (!clipped && hit > t) contact = hit;
           }

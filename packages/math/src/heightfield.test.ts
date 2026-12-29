@@ -279,6 +279,60 @@ test("sloping edges keep the exact height and reject the next higher ray", () =>
   }
 });
 
+test("a rounded ray distance keeps the exact contact on diagonal and grid crests", () => {
+  const local = affine3D.identity();
+  // The crest is at x = 0.9 on the diagonal and one third along each grid edge.
+  for (const [field, origin, direction, distance] of [
+    [
+      { width: 3, depth: 5, columns: 1, rows: 1, heights: [0, 7, 2, 0] },
+      { x: -4, y: 3, z: -1.5 },
+      { x: 1, y: 0, z: 0 },
+      4.9,
+    ],
+    [
+      { width: 4, depth: 2, columns: 2, rows: 1, heights: [-6, -6, 0, 3, -6, -6] },
+      { x: -8, y: 1, z: -3 },
+      { x: 3, y: 0, z: 1 },
+      8 / 3,
+    ],
+    [
+      { width: 2, depth: 4, columns: 1, rows: 2, heights: [-6, 0, -6, -6, 3, -6] },
+      { x: -3, y: 1, z: -8 },
+      { x: 1, y: 0, z: 3 },
+      8 / 3,
+    ],
+  ] as const) {
+    const hit = (near: number, far: number) =>
+      heightfieldRayDistance(field, local, { origin, direction, near, far });
+    const step = distance * Number.EPSILON;
+    expect(hit(0.1, 10)).toBe(distance);
+    expect(hit(0.1, distance)).toBe(distance);
+    expect(hit(distance, 10)).toBe(distance);
+    expect(hit(distance, distance)).toBe(distance);
+    expect(hit(0.1, distance - step)).toBeUndefined();
+    expect(hit(distance + step, 10)).toBeUndefined();
+  }
+});
+
+test("a transformed perimeter contact respects both clip endpoints to the last bit", () => {
+  const direction = { x: 1, y: 0, z: 0 };
+  for (const [heights, m00, m20, y, z, distance] of [
+    [[2, 2, 14, 5], 3, 1, 6, 1, 7 / 6],
+    [[-5, -5, 0, 6], 2, 3, 0.5, -2, 1.25],
+  ] as const) {
+    const local = { ...affine3D.identity(), m00, m20 };
+    const field = { width: 1, depth: 3, columns: 1, rows: 1, heights };
+    const origin = { x: -1, y, z };
+    const hit = (near: number, far: number) =>
+      heightfieldRayDistance(field, local, { origin, direction, near, far });
+    expect(hit(0.1, 10)).toBe(distance);
+    expect(hit(0.1, distance)).toBe(distance);
+    expect(hit(distance, 10)).toBe(distance);
+    expect(hit(0.1, distance - Number.EPSILON)).toBeUndefined();
+    expect(hit(distance + Number.EPSILON, 10)).toBeUndefined();
+  }
+});
+
 test("a ray just above an uphill seam hits the outgoing face at either clip endpoint", () => {
   const local = affine3D.identity();
   const field = { width: 4, depth: 2, columns: 2, rows: 1, heights: [0, 0, 1, 1, 3, 3] };
