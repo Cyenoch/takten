@@ -301,9 +301,11 @@ const zero = ClipTime(0);
 const one = ClipTime(1);
 
 // A clock value can be one tick, a batch of ticks or a whole period.
-// Try continued-fraction denominators until the quotient round-trips exactly.
+// Continued fractions recover the tick rate. An explicit time must round-trip
+// as seconds. When adding batches, the caller may have multiplied by stepDt
+// instead or used a rate that reduces to the same integer tick count.
 // Stop before neighbouring denominators become indistinguishable in a double.
-function clockSpan(seconds: number): Big {
+function frameSpan(seconds: number, batch = false): Big | undefined {
   if (Number.isInteger(seconds)) return ClipTime(seconds);
   let value = seconds;
   let previousDenominator = 0;
@@ -311,7 +313,11 @@ function clockSpan(seconds: number): Big {
   while (Number.isSafeInteger(denominator * denominator)) {
     const ticks = Math.round(seconds * denominator);
     if (!Number.isSafeInteger(ticks)) break;
-    if (ticks / denominator === seconds) return ClipTime(ticks).div(denominator);
+    if (
+      ticks / denominator === seconds ||
+      (batch && (ticks * (1 / denominator) === seconds || seconds * denominator === ticks))
+    )
+      return ClipTime(ticks).div(denominator);
     const remainder = value - Math.floor(value);
     if (remainder === 0) break;
     value = 1 / remainder;
@@ -319,7 +325,7 @@ function clockSpan(seconds: number): Big {
     previousDenominator = denominator;
     denominator = next;
   }
-  return ClipTime(seconds);
+  return undefined;
 }
 
 interface EventWindow {
@@ -716,7 +722,7 @@ export class UnifiedTimelinePlayer {
       ? timeline
       : compileTimeline(timeline, options.file);
     this.duration = this.timeline.duration;
-    this.period = clockSpan(this.duration);
+    this.period = frameSpan(this.duration) ?? ClipTime(this.duration);
     this.loop = this.timeline.loop;
     this.onMarker = options.onMarker;
     this.onCue = options.onCue;
@@ -824,7 +830,7 @@ export class UnifiedTimelinePlayer {
     }
     const scrub = Boolean(options?.scrub);
     this.loopStart = zero;
-    const target = this.playbackTarget(clockSpan(time));
+    const target = this.playbackTarget(frameSpan(time) ?? ClipTime(time));
     if (!scrub && time > this.time && !this.isFinished) {
       this.advanceTo(target);
       return;
@@ -845,7 +851,18 @@ export class UnifiedTimelinePlayer {
       );
     }
     if (dt === 0 || this.isFinished) return;
-    this.advanceTo(this.playbackTarget(this.loopStart.plus(this.cursor).plus(clockSpan(dt))));
+    // An offset relative to the public clock may differ from the internal fraction.
+    const time = this.time;
+    if (this.loop === "none" && dt === this.duration - time) {
+      this.advanceTo(this.period);
+      return;
+    }
+    const batch = this.loop === "none" && !this._atStart;
+    const span = frameSpan(dt, batch);
+    // Only join frame batches. Preserve sub-frame deltas still held by the cursor.
+    let from = this.cursor;
+    if (batch && span && from.eq(time)) from = frameSpan(time, true) ?? from;
+    this.advanceTo(this.playbackTarget(this.loopStart.plus(from).plus(span ?? dt)));
   }
 
   dispose(): void {

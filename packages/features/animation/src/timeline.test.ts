@@ -856,6 +856,39 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
     expect(sounds).toHaveLength(1);
   });
 
+  test("a batch of steps or the remaining duration reaches a scrubbed clip's final cue", () => {
+    const dt = 1 / 60;
+    for (const [duration, start, delta] of [
+      [0.8, 25 * dt, 23 * dt],
+      [1, 9 / 120, 111 * (1 / 120)],
+      [0.45, 23 / 60, undefined],
+    ] as const) {
+      const events: string[] = [];
+      const player = createUnifiedTimelinePlayer(
+        { duration, markers: [{ time: duration, name: "end" }] },
+        { onMarker: (marker) => events.push(marker.name) },
+      );
+      player.seek(start, { scrub: true });
+      player.advance(delta ?? player.duration - player.time);
+      expect(player.isFinished).toBe(true);
+      expect(events).toEqual(["end"]);
+    }
+  });
+
+  test("a sub-frame advance cannot rewind a cue at an explicit seek position", () => {
+    const time = 3 * 0.1;
+    const events: string[] = [];
+    const player = createUnifiedTimelinePlayer(
+      { duration: 1, markers: [{ time, name: "shown" }] },
+      { onMarker: (marker) => events.push(marker.name) },
+    );
+    player.seek(time);
+    player.advance(1e-18);
+    expect(player.time).toBe(time);
+    player.advance(1 / 60);
+    expect(events).toEqual(["shown"]);
+  });
+
   test("a loop restart follows simultaneous cues even when the step spans the boundary", () => {
     const target = { kind: "subclip", id: "actor", property: "timeline" };
     const loop = { target, clip: "run", start: 0, speed: 1.1 };
