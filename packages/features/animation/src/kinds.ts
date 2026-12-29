@@ -26,7 +26,7 @@ import { normalizeMachine, serializeMachine, type MachineDoc } from "./machineDo
 import { normalizeSkin, serializeSkin, type SkinDoc } from "./skinDoc";
 import { normalizeSkinSet, serializeSkinSet, type SkinSetDoc } from "./skinSetDoc";
 
-import { serializeTimeline, validateTimeline } from "./editing/timelineDoc";
+import { serializeTimeline, timelineKeySource, validateTimeline } from "./editing/timelineDoc";
 import { TIMELINE_SUFFIX, timelineCueSource, type TimelineDoc } from "./timeline";
 import { editVfx, validateVfxEdit } from "./vfx/commands";
 import { readComposition } from "./vfx/document";
@@ -98,16 +98,20 @@ function renameInClip(
   return next;
 }
 
+function isFileTrack({ registry }: AnimationSchema, property: string): boolean {
+  const type = trackType(registry, property);
+  return type?.kind === "asset" && isFileKind(type.asset);
+}
+
 /** Keys of `fadeFrom` are clips too. A `sprites` track names sequences, which are no files. */
-function assetsOfClip(data: DataRoot, { registry }: AnimationSchema): DataAsset[] {
+function assetsOfClip(data: DataRoot, schema: AnimationSchema): DataAsset[] {
   const named = findAssets(data, ([section, track = "", keys, , part]) => {
     if (section === "model") return track === "source";
     if (keys !== "keys") return false;
     if (section === "effects" || section === "clips") return true;
     if (section === "sounds") return part === undefined || part === "sound";
     if (section !== "tracks" || (part !== undefined && part !== "value")) return false;
-    const type = trackType(registry, track);
-    return type?.kind === "asset" && isFileKind(type.asset);
+    return isFileTrack(schema, track);
   });
   const fades = Object.keys((data as ClipDoc).fadeFrom ?? {}).map(
     (asset) => ({ path: ["fadeFrom", asset], asset, key: true }) as const,
@@ -115,11 +119,24 @@ function assetsOfClip(data: DataRoot, { registry }: AnimationSchema): DataAsset[
   return [...named, ...fades];
 }
 
-function timelineAssets(data: DataRoot): DataAsset[] {
-  const { spatial, cues, subclips } = data as TimelineDoc;
+function timelineAssets(data: DataRoot, schema: AnimationSchema): DataAsset[] {
+  const { spatial, tracks, cues, subclips } = data as TimelineDoc;
   const files: DataAsset[] = [];
   if (typeof spatial?.scene === "string")
     files.push({ path: ["spatial", "scene"], asset: spatial.scene, projectFile: "scene" });
+  for (const [i, { target, keys }] of (tracks ?? []).entries()) {
+    // Only clip paths allow a part prefix. Timeline entities are identified by target.id.
+    if (
+      target.kind !== "entity" ||
+      target.property.includes(":") ||
+      !isFileTrack(schema, target.property)
+    )
+      continue;
+    for (const [time, key] of Object.entries(keys)) {
+      const { path, value } = timelineKeySource(i, time, key);
+      if (typeof value === "string" && value !== "") files.push({ path, asset: value });
+    }
+  }
   for (const [i, cue] of (cues ?? []).entries()) {
     if (cue.target.kind !== "audio") continue;
     const { path, sound } = timelineCueSource(cue);
@@ -213,7 +230,7 @@ export function animationKinds(
       suffix: TIMELINE_SUFFIX,
       normalize: (raw, file) => validateTimeline(raw, file) as DataRoot,
       serialize: (data) => serializeTimeline(data as TimelineDoc),
-      assets: timelineAssets,
+      assets: (data) => timelineAssets(data, schema),
     },
     schema.vfx
       ? {

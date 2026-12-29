@@ -149,13 +149,16 @@ export function navigationPlugin({
 function createApi(internals: NavigationInternalsValue): NavigationApi {
   const { device, areas } = internals;
   const buffer = new PathBuffer();
+  const hasFloor = (floor: number) =>
+    Number.isInteger(floor) && floor >= 0 && floor < device.floors;
   function checkFloor(floor: number) {
-    if (!Number.isInteger(floor) || floor < 0 || floor >= device.floors)
+    if (!hasFloor(floor))
       throw new Error(`[navigation] floor ${floor} outside 0..${device.floors - 1}`);
   }
 
   return {
     areas,
+    hasFloor,
     get version() {
       device.refresh();
       return device.version;

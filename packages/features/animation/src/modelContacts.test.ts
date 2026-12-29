@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { affine3D } from "@takten/math";
-import { createApp } from "@takten/core";
+import { createApp, type App } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import type { EntityId } from "@takten/ecs";
 import { sampleDrawable3D } from "@takten/graphics3d";
@@ -84,6 +84,56 @@ test("a longer stride locks to a moving slope and releases back to the authored 
   expect(tip.m11).toBeCloseTo(1, 7);
 });
 
+test("a shoe follows the knee through float32 hip scale noise and keeps its own scale", () => {
+  const shoeScale = [0.75, 1.25, 1.5];
+  const pose = new ModelPose("boot.glb", {
+    ...rig,
+    nodes: rig.nodes.map((node) => {
+      if (node.id === "hip") return { ...node, scale: [1, Math.fround(1 - 6e-8), 1] };
+      if (node.id === "shoe") return { ...node, scale: shoeScale };
+      return node;
+    }),
+  });
+  pose.preview([]);
+  const knee = pose.byId.get("knee")!.global;
+  const { global: shoe, local } = pose.byId.get("shoe")!;
+  const distance = () => length(shoe.m03 - knee.m03, shoe.m13 - knee.m13, shoe.m23 - knee.m23);
+  const before = distance();
+  pose.preview(
+    [],
+    [],
+    [
+      {
+        ...plant,
+        plane: { point: origin, normal: { x: 0.6, y: 0.8, z: 0 } },
+        followers: [{ joint: "shoe", driver: "knee" }],
+      },
+    ],
+  );
+  expect(pose.contacts[0]!.residual).toBeLessThan(1e-7);
+  expect([local.scaleX, local.scaleY, local.scaleZ]).toEqual(shoeScale);
+  expect(distance()).toBeCloseTo(before, 10);
+  expect(shoe.m21 / local.scaleY).toBeCloseTo(knee.m21, 6);
+});
+
+test("a follower rejects a turn that requires shear under a nonuniform parent", () => {
+  const pose = new ModelPose("boot.glb", {
+    ...rig,
+    nodes: [
+      ...rig.nodes.map((node) => (node.id === "shoe" ? { ...node, scale: [2, 1, 1] } : node)),
+      { ...rest, id: "trim", parent: 5, index: 7 },
+    ],
+  });
+  const turn: ModelContact3D = {
+    id: "turn",
+    kind: "warp",
+    joint: "ankle",
+    rotation: { qx: 0, qy: 0.5, qz: 0, qw: Math.sqrt(0.75) },
+    followers: [{ joint: "trim", driver: "ankle" }],
+  };
+  expect(() => pose.preview([], [], [turn])).toThrow(/shoe.*uniform/);
+});
+
 test("a pin tracks a retargeted prop, preserves roll and reports an unreachable target", () => {
   const pose = new ModelPose("boot.glb", rig);
   const hold: ModelContact3D = { ...chain, kind: "pin", target: { joint: "prop" } };
@@ -138,14 +188,19 @@ test("clearance uses the least turn, reports blocked tools and remeasures the fi
   expect(affine3D.transformPoint({ ...origin }, tip, origin).z).toBeCloseTo(-0.2, 7);
 });
 
-function actors(contacts?: ModelContacts) {
-  const app = buildTestApp(
-    createApp({ maxEntities: 10, presentationEntities: 10, rollback: true, stepRate: 60 })
-      .use(transformPlugin)
-      .use(transform3D())
-      .use(assetsPlugin)
-      .use(animationPlugin({ modelContacts: contacts })),
-  );
+function actors(contacts?: ModelContacts, preUpdate?: (app: App) => void) {
+  const builder = createApp({
+    maxEntities: 10,
+    presentationEntities: 10,
+    rollback: true,
+    stepRate: 60,
+  })
+    .use(transformPlugin)
+    .use(transform3D())
+    .use(assetsPlugin)
+    .use(animationPlugin({ modelContacts: contacts }));
+  if (preUpdate) builder.system("preUpdate", "readWeaponSocket", (app) => () => preUpdate(app));
+  const app = buildTestApp(builder);
   const source = "boot.glb";
   const clip = "stride";
   const models = new Map([
@@ -195,6 +250,95 @@ function actors(contacts?: ModelContacts) {
   }
   return { app, spawn, run, hold };
 }
+
+function moveRoot(x: number): ModelContact3D {
+  return { kind: "warp", id: "move", joint: "root", target: { delta: { ...origin, x } } };
+}
+
+test("a one-tick contact and its release give the same weapon hit after restore in either read order", () => {
+  let lead: EntityId, follower: EntityId, weapon: EntityId;
+  const { app, spawn } = actors(
+    (world, entity) => {
+      if (entity === lead) return world.tick === 2 ? [moveRoot(0.5)] : [];
+      return [
+        {
+          kind: "warp",
+          id: "match",
+          joint: "root",
+          target: { actor: { world, entity: lead }, joint: "prop" },
+        },
+      ];
+    },
+    (app) => {
+      if (app.world.tick >= 2)
+        app.world.set(weapon, Transform3D, { x: modelSocketOf(app, follower, "tip").m03 });
+    },
+  );
+  const { world } = app;
+  follower = spawn(0);
+  lead = spawn(0);
+  weapon = world.spawn();
+  addTransform3D(world, weapon);
+  const tip = (entity: EntityId) => modelSocketOf(app, entity, "tip").m03;
+  const fire = () => {
+    app.step();
+    return { hit: world.getField(weapon, Transform3D, "x"), hash: world.stateHash() };
+  };
+  app.stepN(2);
+  for (const offset of [0.5, 0]) {
+    const checkpoint = world.snapshot();
+    expect(tip(lead)).toBeCloseTo(offset, 8);
+    expect(tip(follower)).toBeCloseTo(offset + 0.25, 8);
+    const expected = fire();
+    expect(expected.hit).toBeCloseTo(offset + 0.25, 8);
+    world.restore(checkpoint);
+    expect(fire()).toEqual(expected);
+    world.restore(checkpoint);
+    app.frame(0);
+    expect(tip(follower)).toBeCloseTo(offset + 0.25, 8);
+    expect(modelPoseOf(app, lead)!.contacts).toHaveLength(offset ? 1 : 0);
+    expect(fire()).toEqual(expected);
+  }
+});
+
+test.each(["paused", "stopped"])(
+  "a %s playhead uses the committed inputs even when a step writes new ones before its first read",
+  (mode) => {
+    let actor: EntityId, weapon: EntityId;
+    const { app, spawn } = actors(
+      (world) => (world.getField(weapon, Transform3D, "y") ? [moveRoot(world.tick)] : []),
+      (app) => {
+        const { world } = app;
+        if (world.tick < 2) return;
+        world.set(weapon, Transform3D, { y: world.tick === 2 ? 1 : 0 });
+        world.set(weapon, Transform3D, { x: modelSocketOf(app, actor, "tip").m03 });
+      },
+    );
+    const { world } = app;
+    actor = spawn(0);
+    weapon = world.spawn();
+    addTransform3D(world, weapon);
+    app.step();
+    if (mode === "paused") world.set(actor, AnimationPlayer, { playing: false });
+    else stopAnimation(app, actor);
+    app.step();
+    const checkpoint = world.snapshot();
+    const fire = () => {
+      app.step();
+      return { hit: world.getField(weapon, Transform3D, "x"), hash: world.stateHash() };
+    };
+    const released = fire();
+    const active = fire();
+    expect([released.hit, active.hit]).toEqual([0, 3]);
+    world.restore(checkpoint);
+    expect([fire(), fire()]).toEqual([released, active]);
+    world.restore(checkpoint);
+    expect(modelPoseOf(app, actor)!.contacts).toHaveLength(0);
+    expect(fire()).toEqual(released);
+    expect(modelSocketOf(app, actor, "tip").m03).toBe(3);
+    expect(fire()).toEqual(active);
+  },
+);
 
 test("the follower uses its partner's same-frame grip in either spawn order, after restore and at fractional display time", () => {
   for (const first of [true, false]) {

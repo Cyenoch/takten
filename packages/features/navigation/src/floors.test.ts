@@ -131,6 +131,29 @@ test("only a directed link connects coincident floors, including across the last
   expect(up()).toBeNull();
 });
 
+test("a link cannot bypass the entrance area's walking layers", () => {
+  const { world, nav, cells } = building({
+    cols: 1,
+    rows: 1,
+    areaOf: (_col, _row, floor) => (floor === 0 ? 2 : 1),
+  });
+  nav.areas.set(2, { layers: 2 });
+  world.add(world.spawn(), NavLink, {
+    startX: 0.5,
+    startY: 0.5,
+    endX: 0.5,
+    endY: 0.5,
+    endFloor: 1,
+    layers: 1,
+    snap: 0,
+    bidirectional: false,
+  });
+  expect(cells.findCellPath(0, 1, { layers: 3 })).toEqual([0, 1]);
+  expect(cells.flowField(1, { layers: 1 })!.next[0]).toBe(-1);
+  expect(nav.findPath(0.5, 0.5, 0.5, 0.5, { layers: 1, goalFloor: 1 })).toBeNull();
+  expect(cells.findCellPath(0, 1, { layers: 1 })).toBeNull();
+});
+
 test("a priced stair and lift retain both landings, split only walking legs and repair flows after a local edit", () => {
   const { world, nav, grid, cells } = building({
     floors: 3,

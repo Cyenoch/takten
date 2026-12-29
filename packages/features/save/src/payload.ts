@@ -36,10 +36,8 @@ export const writeChunks = Effect.fnUntraced(function* <E>(
   onFirstWritten: () => void,
   confirm: Effect.Effect<unknown, E>,
 ): Effect.fn.Return<void, PlatformError | E> {
-  // Chunk zero is written first and removed last. Only an occupied destination
-  // can have a tail, and another handle may have committed it since preparation.
-  const occupied = (yield* storage.get(`${key}/0`)) !== null;
-  if (occupied) yield* confirm;
+  // Another handle may have committed this payload since preparation.
+  if ((yield* storage.get(`${key}/0`)) !== null) yield* confirm;
   for (const [index, chunk] of chunks.entries()) {
     if (index > 0) yield* confirm;
     // Wait for each dispatched native write to settle before honoring interruption so a late callback cannot
@@ -49,7 +47,9 @@ export const writeChunks = Effect.fnUntraced(function* <E>(
       index === 0 ? Effect.tap(write, Effect.sync(onFirstWritten)) : write,
     );
   }
-  if (occupied) {
+  // A damaged payload can have a tail even when its first chunk was missing.
+  // Recovery reads consecutive chunks without the directory's count.
+  if ((yield* storage.get(`${key}/${chunks.length}`)) !== null) {
     yield* confirm;
     yield* Effect.uninterruptible(removeChunks(storage, key, chunks.length));
   }

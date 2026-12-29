@@ -1,6 +1,6 @@
 import type { EntityId, World } from "@takten/ecs";
 import { affine3D, detAtan2, type Affine3D, type Quaternion, type Vec3 } from "@takten/math";
-import { inverse, product, type PoseHierarchy, type PoseNode } from "./modelCurves";
+import { identityPose, inverse, product, type PoseHierarchy, type PoseNode } from "./modelCurves";
 import {
   add,
   align,
@@ -13,6 +13,7 @@ import {
   jointRotation,
   reach,
   rotate,
+  setJointRotation,
   sub,
   turn,
   unit,
@@ -55,7 +56,7 @@ export type ModelContact3D = {
   /** Local to the marker, or to the joint when no marker is given. */
   readonly offset?: Vec3;
   readonly weight?: number;
-  /** Independent skin joints that follow a driver's rigid correction. */
+  /** Independent skin joints retain their scale. Turns require positive uniform parent scales. */
   readonly followers?: readonly { readonly joint: string; readonly driver: string }[];
 } & (
   | (ContactChain & {
@@ -190,15 +191,12 @@ function place(
     },
     at,
   );
-  const parent = jointRotation(joint.parent!);
-  inverse(parent, parent);
-  product(joint.local, parent, orientation);
+  setJointRotation(joint, orientation);
   pose.compose();
   return result.reachable;
 }
 
-function translate(node: PoseNode, delta: Vec3) {
-  const target = add(point(node), delta);
+function setPoint(node: PoseNode, target: Vec3) {
   if (node.parent)
     affine3D.transformPoint(
       target,
@@ -224,19 +222,24 @@ function clear(p: Vec3, pivot: Vec3, normal: Vec3, depth: number, axis: Vec3, li
 }
 
 function follow(pose: PoseHierarchy, at: At, followers: NonNullable<ModelContact3D["followers"]>) {
-  const offsets = followers.map(({ joint, driver }) => {
+  const offsets = followers.map(({ joint, driver: driverId }) => {
     const bone = at(joint);
-    const parent = at(driver);
-    const offset = affine3D.invert(affine3D.identity(), parent.global);
-    affine3D.multiply(offset, offset, bone.global);
-    return { bone, parent, offset };
+    const driver = at(driverId);
+    const offset = sub(point(bone), point(driver));
+    const delta = identityPose();
+    inverse(delta, jointRotation(driver));
+    return { bone, driver, offset, delta, orientation: jointRotation(bone) };
   });
   return () => {
-    for (const { bone, parent, offset } of offsets) {
-      affine3D.multiply(offset, parent.global, offset);
-      if (bone.parent)
-        affine3D.multiply(offset, affine3D.invert(affine3D.identity(), bone.parent.global), offset);
-      Object.assign(bone.local, affine3D.decompose(offset));
+    for (const { bone, driver, offset, delta, orientation } of offsets) {
+      // Transfer only the driver's rigid motion. Its inherited scale can contain float32 noise.
+      product(delta, jointRotation(driver), delta);
+      if (bone.parent && (delta.qx || delta.qy || delta.qz)) checkChain(bone.parent);
+      Object.assign(delta, point(driver));
+      affine3D.transformPoint(offset, affine3D.fromTRS(affine3D.identity(), delta), offset);
+      setPoint(bone, offset);
+      product(orientation, delta, orientation);
+      setJointRotation(bone, orientation);
       bone.compose();
     }
     pose.compose();
@@ -335,7 +338,7 @@ function solve(
   const delta = sub(move, before);
   if (c.kind === "warp") {
     if (length(delta) > 1e-10) {
-      translate(joint, delta);
+      setPoint(joint, add(point(joint), delta));
       pose.compose();
     }
   } else out.reachable = place(pose, c, at, delta);

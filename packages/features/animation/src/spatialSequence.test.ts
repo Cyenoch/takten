@@ -11,10 +11,16 @@ import {
   createSpatialAudioPlayer,
   createUnifiedTimelinePlayer,
   type TimelineTrackDoc,
+  type UnifiedTimelinePlayerOptions,
 } from "./index";
 import { animationKinds } from "./authoring";
-import { setup } from "./testing";
-import { compileTimelineData, serializeTimeline, validateSpatialSequence } from "./documents";
+import { registry as animationRegistry, setup } from "./testing";
+import {
+  compileTimelineData,
+  compileTimelineDoc,
+  serializeTimeline,
+  validateSpatialSequence,
+} from "./documents";
 
 const file = "assets/takes/arrival.timeline.json";
 const camera = (id: string, property: string, value: number) => ({
@@ -85,6 +91,57 @@ test("timeline authoring preserves scene launch and exposes only file references
   expect(validateSpatialSequence(session.data.get(file)).subclips?.[2]?.clip).toBe("slow.wav");
   session.undo("user:author");
   expect(session.data.get(file)).toEqual(parsed);
+});
+
+test("renaming a shared texture updates entity keys across timelines and undo restores every use", () => {
+  const kinds = animationKinds({ registry: animationRegistry });
+  const kind = findDataKind(kinds, file)!;
+  const target = { kind: "entity", id: "runner", property: "Sprite.texture" };
+  const texture = { target, keys: { 0: "runner.png", 30: { value: "runner.png#jump" }, 60: "" } };
+  const doc = take();
+  const spatial = { ...doc, tracks: [...doc.tracks, texture] };
+  const other = "assets/overlay.timeline.json";
+  const overlay = {
+    tracks: [
+      { target: { ...target, property: "SkinnedMesh2D.texture" }, keys: { 0: "runner.png" } },
+      { target: { ...target, property: "SpriteAnimation.sequence" }, keys: { 0: "runner.png" } },
+      { target: { ...target, kind: "ui" }, keys: { 0: "runner.png" } },
+    ],
+  };
+  const data = new Map([
+    [file, parseData(kind, JSON.stringify(spatial), file)],
+    [other, parseData(kind, JSON.stringify(overlay), other)],
+  ]);
+  const session = new EditSession({
+    registry: animationRegistry,
+    documents: new Map(),
+    kinds,
+    data,
+  });
+  const from = "assets/runner.png";
+  session.run("asset.rename", { from, to: "assets/hero.png" }, "user:author");
+  const paths: string[] = [];
+  compileTimelineDoc(validateSpatialSequence(session.data.get(file)), file, {
+    registry: animationRegistry,
+    resolveAsset: (_, path) => paths.push(path),
+  });
+  expect(paths).toEqual(["hero.png", "hero.png#jump"]);
+  expect(session.data.get(other)).toMatchObject({
+    tracks: [
+      { keys: { 0: "hero.png" } },
+      { keys: { 0: "runner.png" } },
+      { keys: { 0: "runner.png" } },
+    ],
+  });
+  session.undo("user:author");
+  expect(session.data).toEqual(data);
+  expect(() =>
+    session.run("asset.delete", { file: from, to: ".takten/files/1/runner.png" }, "user:author"),
+  ).toThrow(/arrival\.timeline\.json/);
+  expect(kind.assets!({ tracks: [texture] })).toEqual([
+    { path: ["tracks", "0", "keys", "0"], asset: "runner.png" },
+    { path: ["tracks", "0", "keys", "30", "value"], asset: "runner.png#jump" },
+  ]);
 });
 
 test("a rejected edit locates ambiguous cuts, conflicting lenses and overlapping actions", () => {
@@ -407,6 +464,107 @@ test("a spatial cut excludes the outgoing nested endpoint and includes the next 
   player.advance(22);
   expect(heard).toEqual(["hold", "let-go"]);
 });
+
+test("a spatial cut excludes scaled markers and cues through a nested loop", () => {
+  const doc = take();
+  const target = doc.subclips[0]!.target;
+  const sequence = compileSpatialSequence(
+    validateSpatialSequence({
+      ...doc,
+      subclips: [
+        { target, clip: "Lift", start: 0, duration: 30, speed: 1.1 },
+        { target, clip: "Release", start: 30, duration: 30 },
+      ],
+    }),
+  );
+  const heard: string[] = [];
+  const player = createUnifiedTimelinePlayer(sequence, {
+    subclips: {
+      Lift: {
+        duration: 60,
+        markers: [
+          { time: 32, name: "hold" },
+          { time: 33, name: "past-cut" },
+        ],
+        cues: [{ time: 33, target: { kind: "audio", id: "tail.wav", property: "play" } }],
+        subclips: [{ target, clip: "Loop", start: 3, clipIn: 3, speed: 2 }],
+      },
+      Loop: {
+        loop: "loop",
+        duration: 30,
+        markers: [
+          { time: 2, name: "echo" },
+          { time: 3, name: "last-echo" },
+        ],
+      },
+      Release: { markers: [{ time: 0, name: "let-go" }] },
+    },
+    onMarker: (event) => heard.push(event.name),
+    onCue: (event) => heard.push(event.target.id),
+  });
+  player.seek(29, { scrub: true });
+  // A seek to the event's mapped time can land just before the cut.
+  player.seek(33 / 1.1);
+  player.advance(1);
+  expect(heard).toEqual(["hold", "echo", "let-go"]);
+});
+
+test("an implicit child endpoint at a cut is excluded only for spatial spans", () => {
+  const doc = take();
+  const target = doc.subclips[0]!.target;
+  const subclips = [{ target, clip: "Move", start: 0, duration: 50 }];
+  const sequence = compileSpatialSequence(validateSpatialSequence({ ...doc, subclips }));
+  const markers = [
+    { time: 54.99999999999999, name: "before" },
+    { time: 55, name: "end" },
+  ];
+  const heard: string[] = [];
+  const options: UnifiedTimelinePlayerOptions = {
+    subclips: {
+      Move: { duration: 60, subclips: [{ target, clip: "Lift", start: 0, speed: 1.1 }] },
+      Lift: { markers },
+    },
+    onMarker: (event) => heard.push(event.name),
+  };
+  createUnifiedTimelinePlayer(sequence, options).advance(60);
+  expect(heard).toEqual(["before"]);
+  heard.length = 0;
+  createUnifiedTimelinePlayer({ duration: 60, subclips }, options).advance(60);
+  expect(heard).toEqual(["before", "end"]);
+});
+
+test.each([
+  [1.1, ["before"]],
+  [1.10001, ["before", "end"]],
+] satisfies [number, string[]][])(
+  "a fractional cut preserves the authored speed %p through a nested loop",
+  (speed, expected) => {
+    const doc = take();
+    const target = doc.subclips[0]!.target;
+    const subclips = [{ target, clip: "Loop", start: 0, duration: 13, speed }];
+    const sequence = compileSpatialSequence(validateSpatialSequence({ ...doc, subclips }));
+    const heard: string[] = [];
+    const player = createUnifiedTimelinePlayer(sequence, {
+      subclips: {
+        Loop: {
+          duration: 10,
+          loop: "loop",
+          subclips: [{ target, clip: "Lift", start: 0, speed: 10 }],
+        },
+        Lift: {
+          markers: [
+            { time: 42, name: "before" },
+            { time: 43, name: "end" },
+          ],
+        },
+      },
+      onMarker: (event) => heard.push(event.name),
+    });
+    player.seek(12, { scrub: true });
+    player.advance(1);
+    expect(heard).toEqual(expected);
+  },
+);
 
 test("the scene registers a live cursor and releasing it retires the binding", () => {
   const { anim, app } = setup();

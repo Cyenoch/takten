@@ -15,6 +15,7 @@ import { buildTestApp } from "@takten/core/testing";
 import {
   gridNavigation,
   meshNavigation,
+  NAV_IDLE,
   NavAgent,
   NavLink,
   NavigationGrid,
@@ -294,4 +295,9 @@ test("walkTo reaches a point on its requested floor before accepting the arrival
   app.stepN(40);
   expect(world.getField(e, NavAgent, "floor")).toBe(1);
   expect(world.getField(e, Transform2D, "x")).toBeLessThanOrEqual(9);
+
+  app.get(NavigationGrid).grid.reset({ cols: 5, rows: 1, cellSize: 10 });
+  app.step();
+  expect(app.get(Ai).explain(e)[0]?.result).toBe("failure");
+  expect(world.getField(e, NavAgent, "status")).toBe(NAV_IDLE);
 });

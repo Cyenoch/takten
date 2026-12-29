@@ -506,6 +506,17 @@ export interface CompileTimelineDocOptions {
   readonly resolveAsset?: ResolveAsset;
 }
 
+/** The same key location identifies an asset edit and a compilation error. */
+export function timelineKeySource(
+  index: number,
+  time: string,
+  key: TimelineScalar | TimelineKeyframeDoc,
+) {
+  const path = ["tracks", String(index), "keys", time];
+  if (typeof key === "object") return { value: key.value, path: [...path, "value"] };
+  return { value: key, path };
+}
+
 function encodeEntityTracks(
   doc: TimelineDoc,
   file: string,
@@ -591,9 +602,7 @@ function encodeEntityTracks(
     const encodedKeys: Record<string, TimelineScalar | TimelineKeyframeDoc> = {};
     for (const ts of sortedKeys(track.keys)) {
       const raw = track.keys[ts]!;
-      const isObj = isObject(raw);
-      const rawVal = (isObj ? (raw as TimelineKeyframeDoc).value : raw) as JsonValue;
-      const valPath = isObj ? [...basePath, "keys", ts, "value"] : [...basePath, "keys", ts];
+      const { value: rawVal, path: valPath } = timelineKeySource(i, ts, raw);
       let hasNormError = false;
       const normalized = normalizeField(scalarType, rawVal, "full", (msg) => {
         hasNormError = true;
@@ -613,7 +622,7 @@ function encodeEntityTracks(
                 normalized as JsonValue,
                 resolveAsset,
               ) as TimelineScalar);
-        encodedKeys[ts] = isObj ? { ...(raw as TimelineKeyframeDoc), value } : value;
+        encodedKeys[ts] = typeof raw === "object" ? { ...raw, value } : value;
       } catch (err) {
         issues.push({
           file,

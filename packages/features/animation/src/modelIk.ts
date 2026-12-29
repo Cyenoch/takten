@@ -124,11 +124,17 @@ export function align(from: Vec3, to: Vec3, limit = Math.PI) {
 
 // Imported rigid chains can carry independent float32 scale noise. Composing the keyed
 // rotations avoids decomposing the small shear that this introduces in a global matrix.
-export function jointRotation(node: PoseNode): Quaternion {
+export function jointRotation(node: PoseNode | undefined): Quaternion {
   const rotation = identityPose();
-  for (let at: PoseNode | undefined = node; at; at = at.parent)
-    product(rotation, at.local, rotation);
+  for (let at = node; at; at = at.parent) product(rotation, at.local, rotation);
   return rotation;
+}
+
+/** Set a model-space orientation without changing the joint's local scale. */
+export function setJointRotation(node: PoseNode, orientation: Quaternion) {
+  const parent = jointRotation(node.parent);
+  inverse(parent, parent);
+  product(node.local, parent, orientation);
 }
 
 /** Apply a model-space rotation through the current parent. Preserve the existing twist. */

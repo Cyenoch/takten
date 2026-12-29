@@ -233,6 +233,9 @@ const createDevice = (
       get hostSuspended() {
         return hostSuspended();
       },
+      get outputReady() {
+        return !isSuspended() && (!output.context || output.context.state === "running");
+      },
       get output() {
         const { effects } = output;
         return effects

@@ -552,7 +552,7 @@ describe("pausing", () => {
 
   test("a touch resumes a context the host left suspended, but not during an interruption", async () => {
     const ctx = new FakeContext();
-    const { platform } = await setup({ audioContext: asContext(ctx) });
+    const { platform, mixer } = await setup({ audioContext: asContext(ctx) });
     const tap = () =>
       platform.input.emit({
         type: "pointerdown",
@@ -563,11 +563,14 @@ describe("pausing", () => {
         buttons: 1,
       });
     ctx.state = "suspended";
+    expect(mixer.outputReady).toBeFalse();
     tap();
     expect(ctx.state).toBe("running");
+    expect(mixer.outputReady).toBeTrue();
     platform.audioInterruption.begin();
     tap();
     expect(ctx.state).toBe("suspended");
+    expect(mixer.outputReady).toBeFalse();
   });
 
   test("stepping_once (F10) keeps streamed BGM paused while playing the single step's SFX, and resumes BGM on playing", async () => {

@@ -27,11 +27,18 @@ import { ChildOf, Transform2D, addTransform, transformPlugin } from "@takten/tra
 
 import {
   NAV_ARRIVED,
+  NAV_FLOW,
+  NAV_LINK,
+  NAV_MOVING,
+  NAV_PATH,
   NavAgent,
   NavAvoidance,
+  NavLink,
+  NavLinkEntered,
   Navigation,
   NavigationGrid,
   NavigationMesh,
+  completeLink,
   gridNavigation,
   meshNavigation,
   navigationPlugin,
@@ -271,6 +278,83 @@ test("bodies and characters walk around walls to the goal, pushed or not, and re
   expect(run(200)).toEqual(first);
   run(700);
   expect(all.map((e) => world.getField(e, NavAgent, "status"))).toEqual(all.map(() => NAV_ARRIVED));
+});
+
+function stairway(startX: number, endX: number, mode = NAV_PATH) {
+  const app = buildTestApp(
+    createApp({ deterministic: true, rollback: true })
+      .use(transformPlugin)
+      .use(physics2dPlugin({ backend: box2dForTests(), settings: { gravityY: 0 } }))
+      .use(
+        navigationPlugin({
+          backend: gridNavigation({ cols: 5, rows: 1, floors: 2, cellSize: 10 }),
+        }),
+      )
+      .use(navigationPhysics2d),
+  );
+  const { world } = app;
+  const stairs = world.spawn();
+  world.add(stairs, NavLink, { startX, startY: 5, endX, endY: 5, endFloor: 1, snap: 0 });
+  const walker = world.spawn();
+  addTransform(world, walker, { x: 5, y: 5 });
+  world.add(walker, Collider2D, circle(1));
+  world.add(walker, NavAgent, { mode, speed: 120, stopDistance: 0.1, moveTransform: false });
+  return { app, world, stairs, walker };
+}
+
+for (const mode of [NAV_PATH, NAV_FLOW]) {
+  const route = mode === NAV_PATH ? "path" : "field";
+  test(`a character following a ${route} must reach both stair landings against collisions`, () => {
+    const { app, world, stairs, walker } = stairway(15, 25, mode);
+    const wall = world.spawn();
+    addTransform(world, wall, { x: 16.5, y: 5 });
+    world.add(wall, Collider2D, box(1, 4));
+    world.add(walker, CharacterController2D, { upX: 0, upY: 0 });
+    const entered: number[] = [];
+    app.onStepEvent(NavLinkEntered, (event) => entered.push(event.link));
+    setDestination(world, walker, 25, 5, 1);
+
+    app.stepN(20);
+    expect(world.getField(walker, Transform2D, "x")).toBeCloseTo(14, 2);
+    expect(entered).toEqual([]);
+    expect(world.get(walker, NavAgent)).toMatchObject({ floor: 0, status: NAV_MOVING });
+
+    world.set(wall, Transform2D, { x: 26.5 });
+    app.stepN(20);
+    expect(world.getField(walker, Transform2D, "x")).toBeCloseTo(24, 2);
+    expect(entered).toEqual([stairs]);
+    expect(world.get(walker, NavAgent)).toMatchObject({ floor: 0, status: NAV_LINK });
+
+    world.destroyImmediate(wall);
+    app.stepN(5);
+    expect(world.getField(walker, Transform2D, "x")).toBeCloseTo(25, 2);
+    expect(world.get(walker, NavAgent)).toMatchObject({ floor: 1, status: NAV_ARRIVED });
+    expect(entered).toEqual([stairs]);
+  });
+}
+
+test("a physics body can reach fractional landings and resume a manual return after restore", () => {
+  const { app, world, stairs, walker } = stairway(15.1, 25.3);
+  world.add(walker, RigidBody2D, { type: BodyType.Kinematic });
+  world.add(walker, Velocity2D);
+  setDestination(world, walker, 35, 5, 1);
+  app.stepN(24);
+  expect(world.get(walker, NavAgent)).toMatchObject({ floor: 1, status: NAV_ARRIVED });
+  world.set(stairs, NavLink, { manual: true });
+  setDestination(world, walker, 5, 5, 0);
+  app.stepN(10);
+  expect(world.get(walker, NavAgent)).toMatchObject({ floor: 1, status: NAV_LINK });
+  const waiting = world.snapshot();
+  const descend = () => {
+    expect(completeLink(world, walker)).toBeTrue();
+    world.set(walker, Transform2D, { x: 15.1, y: 5 });
+    app.stepN(10);
+    expect(world.get(walker, NavAgent)).toMatchObject({ floor: 0, status: NAV_ARRIVED });
+    return world.stateHash();
+  };
+  const hash = descend();
+  world.restore(waiting);
+  expect(descend()).toBe(hash);
 });
 
 test("a stopped agent stops its body and then leaves it alone", () => {

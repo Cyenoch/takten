@@ -184,7 +184,8 @@ export class GridSearch {
           }
         }
       }
-      if (!useLinks) continue;
+      // Walking can escape a blocked start cell. A link needs two usable landings.
+      if (!useLinks || here === 0) continue;
       for (const i of linksFrom.get(cell) ?? []) {
         const { link, to, stepCost } = links[i] as GridView["links"][number];
         if ((link.layers & layers) === 0 || !((costs[cells[to] as number] as number) > 0)) continue;

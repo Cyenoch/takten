@@ -583,6 +583,24 @@ describe("damage", () => {
   const directoryKeys = ["save/p/device/dir/0", "save/p/device/dir/1"] as const;
   const progressionPayload = "save/p/device/s/progression/main/0/" + "0";
 
+  test("reusing a slot with a missing first chunk preserves exports and recovery", async () => {
+    const Page = defineSave("page", 1, Schema.Struct({ text: Schema.String }), { history: 0 });
+    const memory = memoryStorage();
+    const store = open(memory, "device");
+    await runSave(store.save(Page, "main", { text: "x".repeat(310_000) }));
+    memory.texts.delete("save/p/device/s/page/main/0/0");
+    expect((await runSave(store.load(Page, "main"))).status).toBe("unreadable");
+    await runSave(store.delete(Page, "main", { overwrite: true }));
+    const value = { text: "new" };
+    await runSave(store.save(Page, "main", value));
+    const exported = await runSave(store.export(Page, "main"));
+    expect(readSave(Page, exported)).toMatchObject({ status: "ok", value });
+    for (const key of directoryKeys) memory.texts.delete(key);
+    await runSave(store.rebuild([{ kind: Page, slot: "main" }]));
+    expect(await runSave(store.load(Page, "main"))).toMatchObject({ status: "ok", value });
+    await store.dispose();
+  });
+
   test("rebuild protects unreadable progression until an explicit reset", async () => {
     const memory = memoryStorage();
     const store = open(memory, "device");

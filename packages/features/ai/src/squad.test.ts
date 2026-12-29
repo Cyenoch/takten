@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 
-import { entitySlot, type EntityId } from "@takten/ecs";
+import { entitySlot, NULL_ENTITY, type EntityId } from "@takten/ecs";
 import { assetsPlugin } from "@takten/assets";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
-import { Navigation, NavObstacle } from "@takten/navigation";
+import { NavAgent, Navigation, NavigationGrid, NavObstacle } from "@takten/navigation";
 import { DebugDraw } from "@takten/render";
 import { addTransform, Transform2D } from "@takten/transform";
 
@@ -98,6 +98,24 @@ test("places around a target beside a wall are on its side and apart from each o
     for (const q of places.slice(i + 1)) {
       expect(Math.hypot(p.x - q.x, p.y - q.y)).toBeGreaterThan(11);
     }
+  }
+});
+
+test("surround releases its place when the target or the walker loses its floor", () => {
+  const { app, world, members, target } = squadScene(1, brute.act("surround"));
+  const member = members[0]!;
+  const grid = app.get(NavigationGrid).grid;
+  const shape = { cols: 40, rows: 40, cellSize: 10 };
+  world.add(target, NavAgent);
+  for (const upstairs of [target, member]) {
+    grid.reset({ ...shape, floors: 2 });
+    world.set(upstairs, NavAgent, { floor: 1 });
+    app.stepN(6);
+    expect(world.getField(member, SquadMember, "around")).toBe(target);
+    grid.reset(shape);
+    app.stepN(6);
+    expect(world.getField(member, SquadMember, "around")).toBe(NULL_ENTITY);
+    world.set(upstairs, NavAgent, { floor: 0 });
   }
 });
 

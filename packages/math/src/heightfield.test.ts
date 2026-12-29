@@ -177,6 +177,24 @@ test("terrain rays visit the nearest front face, including a thin ridge before a
   ).toBeCloseTo(0.001, 14);
 });
 
+test("a level triangle keeps the plane distance at and next to each clip endpoint", () => {
+  const field = { width: 80, depth: 80, columns: 1, rows: 1, heights: [0.1, 0, 0, 0] };
+  const local = affine3D.identity();
+  const ray = {
+    origin: { x: -1, y: 8, z: 0 },
+    direction: { x: 0.6, y: -0.8, z: 0 },
+    near: 0,
+    far: 12,
+  };
+  const step = 8 * Number.EPSILON;
+  expect(heightfieldRayDistance(field, local, ray, (t) => t === 10)).toBe(10);
+  expect(heightfieldRayDistance(field, local, { ...ray, near: 10, far: 10 })).toBe(10);
+  expect(heightfieldRayDistance(field, local, { ...ray, near: 10 - step })).toBe(10);
+  expect(heightfieldRayDistance(field, local, { ...ray, far: 10 + step })).toBe(10);
+  expect(heightfieldRayDistance(field, local, { ...ray, near: 10 + step })).toBeUndefined();
+  expect(heightfieldRayDistance(field, local, { ...ray, far: 10 - step })).toBeUndefined();
+});
+
 test("a saddle uses the same diagonal from either direction, even at the clip endpoints", () => {
   const field = { width: 2, depth: 2, columns: 1, rows: 1, heights: [0, 1, 1, 0] };
   const local = affine3D.identity();
@@ -235,8 +253,14 @@ test("terrain rays preserve their world parameter through shear, reflection and 
     m23: 2,
   };
   const local = affine3D.invert(affine3D.identity(), pose);
-  for (const x of [-2, 0, 2]) {
-    const point = affine3D.transformPoint({ x: 0, y: 0, z: 0 }, pose, { x, y: 1, z: 1 });
+  for (const [x, z] of [
+    [-2, 1],
+    [0, 1],
+    [2, 1],
+    [-2, -0.5],
+    [0, -1],
+  ] as const) {
+    const point = affine3D.transformPoint({ x: 0, y: 0, z: 0 }, pose, { x, y: 1, z });
     const origin = { x: point.x + 3, y: point.y + 8, z: point.z - 4 };
     const ray = { origin, direction: { x: -0.375, y: -1, z: 0.5 }, near: 0, far: 8 };
     expect(heightfieldRayDistance(field, local, ray)).toBeCloseTo(8, 12);
@@ -314,6 +338,18 @@ test("a level base rests on the clipped diagonal of a sheared triangle, above al
   const tilted = { ...pose, m01: 2 };
   const inverse = affine3D.invert(affine3D.identity(), tilted);
   expect(heightfieldPeak({ field, pose: tilted, local: inverse }, 1, 1, 0.2, 0.2)).toBe(7);
+});
+
+test("a masked base can rest on the other end of a clipped ridge", () => {
+  const field = { width: 2, depth: 2, columns: 1, rows: 1, heights: [0, 1, 1, 0] };
+  const pose = affine3D.identity();
+  const sheet = { field, pose, local: pose };
+  // The diagonal crosses the base at (0.5, -0.5) and (0.25, -0.25).
+  const include = (x: number) => x < 0.5;
+  expect(heightfieldPeak(sheet, 0, -0.375, 1.5, 0.25, include)).toBe(1);
+  const slope = { ...sheet, field: { ...field, heights: [0, 1, 2, 0] } };
+  expect(heightfieldPeak(slope, 0, -0.375, 1.5, 0.25, include)).toBe(1.625);
+  expect(heightfieldPeak(slope, 0, -0.375, 1.5, 0.25, () => false)).toBeUndefined();
 });
 
 test("height change bounds track the footprint of modified triangles in either history direction", () => {

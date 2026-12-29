@@ -73,6 +73,10 @@ function createPlaces(app: App): PlacesApi {
       const nav = app.get(Navigation);
       const { radius, layers, floor: here } = world.get(self, NavAgent);
       const floor = targetFloor(world, target, here);
+      if (!nav.hasFloor(here) || !nav.hasFloor(floor)) {
+        world.setField(self, SquadMember, "around", NULL_ENTITY);
+        return false;
+      }
       const body = { radius, layers, floor };
       const centreX = x.get(target);
       const centreY = y.get(target);

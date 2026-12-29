@@ -4,6 +4,7 @@ import { easeFns, easeId, type EaseName } from "@takten/tween";
 
 import type { KeyEase, KeyHandle } from "./clipDoc";
 import { Curve, type CurveKey } from "./curve";
+import { TICKS_PER_STEP } from "./time";
 
 export const TIMELINE_VERSION = 1 as const;
 export const TIMELINE_SUFFIX = ".timeline.json";
@@ -630,6 +631,18 @@ function subClipEndTime(
   return spec.start + Math.max(0, nested.duration - spec.clipIn) / spec.speed;
 }
 
+/** Map the cut into each source clock. Dividing events by speed can round them before the cut. */
+function subClipCutTime(spec: CompiledTimelineSubClip, cut: number, cycleStart = 0): number {
+  if (cut === Infinity) return Infinity;
+  const elapsed = cut - spec.start;
+  // Use integer ticks when exact, without quantizing finer rates or source offsets.
+  const rate = Math.round(spec.speed * TICKS_PER_STEP);
+  const ticks = elapsed * rate + spec.clipIn * TICKS_PER_STEP - cycleStart * TICKS_PER_STEP;
+  if (rate / TICKS_PER_STEP === spec.speed && Number.isSafeInteger(ticks))
+    return ticks / TICKS_PER_STEP;
+  return elapsed * spec.speed + spec.clipIn - cycleStart;
+}
+
 export function mapSubClipLocalTime(
   time: number,
   spec: CompiledTimelineSubClip,
@@ -894,11 +907,9 @@ export class UnifiedTimelinePlayer {
       const event = events[i]!;
       const afterStart = inclusiveStart ? event.time >= start : event.time > start;
       if (!afterStart) continue;
-      if (event.time > end) break;
-      const parentTime = toParentTime(event.time);
-      if (parentTime >= exclusiveEnd) break;
+      if (event.time > end || event.time >= exclusiveEnd) break;
       out.push({
-        parentTime,
+        parentTime: toParentTime(event.time),
         order: nextOrder.value++,
         timelineFile: timeline.file,
         event,
@@ -910,13 +921,10 @@ export class UnifiedTimelinePlayer {
       const { spec, nested, children } = child;
       if (!nested) continue;
       const scEnd = subClipEndTime(spec, nested);
-      // Descendants share the outer cut, even when a nested timeline uses closed intervals.
-      const cutoff = child.exclusiveEnd
-        ? Math.min(exclusiveEnd, toParentTime(scEnd))
-        : exclusiveEnd;
+      const cutoff = child.exclusiveEnd ? Math.min(exclusiveEnd, scEnd) : exclusiveEnd;
       const wStart = Math.max(start, spec.start);
       const wEnd = Math.min(end, scEnd);
-      if (wEnd < wStart) continue;
+      if (wEnd < wStart || wStart >= cutoff) continue;
       const subInclusive = wStart === spec.start && (start < spec.start || inclusiveStart);
       if (wEnd === wStart && !subInclusive) continue;
 
@@ -939,7 +947,7 @@ export class UnifiedTimelinePlayer {
           (localTime) => toParentTime(spec.start + (localTime - spec.clipIn) / spec.speed),
           out,
           nextOrder,
-          cutoff,
+          subClipCutTime(spec, cutoff),
         );
         continue;
       }
@@ -969,7 +977,7 @@ export class UnifiedTimelinePlayer {
             toParentTime(spec.start + (cycleStart + localTime - spec.clipIn) / spec.speed),
           out,
           nextOrder,
-          cutoff,
+          subClipCutTime(spec, cutoff, cycleStart),
         );
       }
     }

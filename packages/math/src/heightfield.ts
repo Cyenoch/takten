@@ -15,12 +15,11 @@ export interface Heightfield3D {
 export function heightfieldAt(field: Heightfield3D, x: number, z: number): number | undefined {
   const { width, depth, columns, rows } = field;
   if (!(Math.abs(x) <= width / 2 && Math.abs(z) <= depth / 2)) return undefined;
-  return heightAbove(field, (x / width + 0.5) * columns, (z / depth + 0.5) * rows);
+  return sampleHeight(field, (x / width + 0.5) * columns, (z / depth + 0.5) * rows);
 }
 
-// A clipped ray supplies the reference Y and the uncertainty in its projected
-// coordinates. A local height query evaluates the same plane relative to zero.
-function heightAbove(
+// Snap to the ray's Y only within the uncertainty of its projected coordinates.
+function sampleHeight(
   { columns, rows, heights }: Heightfield3D,
   fx: number,
   fz: number,
@@ -37,14 +36,15 @@ function heightAbove(
   const front = Math.min(row + 1, rows);
   const h01 = heights[left + front]!;
   const h10 = heights[right + row]!;
-  // Interpolate differences so a level triangle returns its exact authored height.
   const lower = u + v <= 1;
   const base = lower ? heights[left + row]! : heights[right + front]!;
+  // Keep the exact height of a level face even when its diagonal is
+  // sampled from the sloping triangle on the other side.
+  if (h01 === h10 && (base === h01 || Math.abs(u + v - 1) <= errorU + errorV)) return h01;
   const dx = (lower ? h10 : h01) - base;
   const dz = (lower ? h01 : h10) - base;
   const h = base + dx * (lower ? u : 1 - u) + dz * (lower ? v : 1 - v);
-  const gap = h - level;
-  return Math.abs(gap) <= Math.abs(dx) * errorU + Math.abs(dz) * errorV ? 0 : gap;
+  return Math.abs(h - level) <= Math.abs(dx) * errorU + Math.abs(dz) * errorV ? level : h;
 }
 
 // Entry into one local slab. Reversing the direction gives the exit.
@@ -192,10 +192,10 @@ function incidentFace(
         normal.y = 1;
         normal.z = ((lower ? h00 - h01 : h10 - h11) * rows) / depth;
       }
-      return true;
+      return h01 === h10 && h01 === (lower ? h00 : h11) ? "level" : "slope";
     }
   }
-  return false;
+  return undefined;
 }
 
 function facing(x: number, z: number, dy: number) {
@@ -286,26 +286,48 @@ function trace(
   let j = firstEdge(v + dv * t, dv, rows);
   let k = firstEdge(u + v + diagonal * t, diagonal, columns + rows);
   let before = 0;
+  let previousHeight = 0;
   let previous = t;
   for (;;) {
     const fx = gridCoordinate(u + du * t, columns, errorU);
     const fz = gridCoordinate(v + dv * t, rows, errorV);
-    const gap = -heightAbove(field, fx, fz, py + dy * t, errorU, errorV);
+    const level = py + dy * t;
+    const height = sampleHeight(field, fx, fz, level, errorU, errorV);
+    let gap = level - height;
     // Entry through the padded perimeter precedes the actual edge. Only a
     // clipped near point can itself be a contact on the first iteration.
-    const touching = Math.abs(gap) <= errorY + tolerance * Math.abs(dy * t);
-    if (touching) {
+    if (Math.abs(gap) <= errorY + tolerance * Math.abs(dy * t)) {
       const onSheet = t === near || t > previous;
-      if (
-        onSheet &&
-        (!ray || incidentFace(field, fx, fz, errorU + errorV, normal, du, dv, dy)) &&
-        (!accept || accept(t))
-      )
-        return t;
-    } else if ((before > 0 && gap < 0) || (!ray && before < 0 && gap > 0)) {
-      // The gap is linear on each triangle. Interpolate from the closer end.
-      const rate = (before - gap) / (previous - t);
-      const hit = Math.abs(gap) < Math.abs(before) ? t - gap / rate : previous - before / rate;
+      const face =
+        onSheet && ray && incidentFace(field, fx, fz, errorU + errorV, normal, du, dv, dy);
+      let contact = t;
+      gap = 0;
+      if (face === "level") {
+        const distance = (height - py) / dy;
+        // Only snap a nearby hit in the span just traversed. A grazing ray
+        // can be close in Y long before it reaches the plane.
+        if (distance > previous && distance <= t && t - distance <= tolerance * t) {
+          contact = distance;
+        } else if (
+          (distance >= near && distance <= far) ||
+          (local.m10 === 0 && local.m12 === 0 && local.m13 === 0 && exactScale(local.m11))
+        ) {
+          // A transformed endpoint may have rounded just outside the clip.
+          gap = (t - distance) * dy;
+        }
+      }
+      if (gap === 0 && onSheet && (!ray || face) && (!accept || accept(contact))) return contact;
+    }
+    if ((before > 0 && gap < 0) || (!ray && before < 0 && gap > 0)) {
+      // Height is linear between edges. A level span intersects at the same
+      // distance as a plane, independent of how the ray was clipped.
+      let hit: number;
+      if (ray && height === previousHeight) {
+        hit = (height - py) / dy;
+      } else {
+        const rate = (before - gap) / (previous - t);
+        hit = Math.abs(gap) < Math.abs(before) ? t - gap / rate : previous - before / rate;
+      }
       if (!accept || accept(hit)) {
         if (normal) {
           // No edge intervenes between these endpoints. Sample the interior to
@@ -318,7 +340,8 @@ function trace(
         return hit;
       }
     }
-    before = touching ? 0 : gap;
+    before = gap;
+    previousHeight = height;
     if (t === end) return;
     previous = t;
     const edgeX = du && i >= 0 && i <= columns ? (i - u) / du : Infinity;
@@ -389,10 +412,18 @@ export function heightfieldPeak(
     const dz = to.z - from.z;
     const px = from.x - x;
     const pz = from.z - z;
-    const t = Math.max(0, enter(px, dx, halfX), enter(pz, dz, halfZ));
-    if (t > Math.min(1, -enter(px, -dx, halfX), -enter(pz, -dz, halfZ))) return;
-    const y = from.y + (to.y - from.y) * t;
-    if (y > top && (!include || include(from.x + dx * t, from.z + dz * t))) top = y;
+    const start = Math.max(0, enter(px, dx, halfX), enter(pz, dz, halfZ));
+    const end = Math.min(1, -enter(px, -dx, halfX), -enter(pz, -dz, halfZ));
+    if (start > end) return;
+    const dy = to.y - from.y;
+    const high = from.y + dy * start;
+    if (high <= top) return;
+    if (!include || include(from.x + dx * start, from.z + dz * start)) {
+      top = high;
+    } else if (start < end) {
+      const low = from.y + dy * end;
+      if (low > top && include(from.x + dx * end, from.z + dz * end)) top = low;
+    }
   }
 
   function vertex(i: number, j: number) {

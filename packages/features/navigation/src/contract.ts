@@ -64,6 +64,8 @@ export interface NavRayHit extends Vec2 {
  */
 export interface NavigationApi {
   readonly areas: NavAreas;
+  /** Whether a floor is present in the current map, including after a grid reset. */
+  hasFloor(floor: number): boolean;
   /** Changes whenever paths may have changed; equal maps have equal versions. */
   readonly version: number;
   /** Work of the last step, for tuning `searchBudget`. */

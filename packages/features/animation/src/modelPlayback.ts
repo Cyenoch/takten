@@ -2,6 +2,7 @@ import { Assets } from "@takten/assets";
 import type { App } from "@takten/core";
 import {
   defineComponent,
+  defineRuntimeResource,
   eid,
   f64,
   fixedArray,
@@ -20,6 +21,7 @@ import { ChildOf, currentTransform3D, sampleTransform3D, Transform3D } from "@ta
 import type { Clip } from "./clip";
 import {
   AnimationCapture,
+  AnimationLayerState3D,
   AnimationOneShot,
   AnimationPlayer,
   AnimationStateMachine,
@@ -68,8 +70,12 @@ export const ModelHold = defineComponent(
 export type ModelControls = (world: World, entity: EntityId) => readonly ModelControl3D[];
 export type ModelContacts = (world: World, entity: EntityId) => readonly ModelContact3D[];
 
+const ModelPoseRestore = defineRuntimeResource("ModelPoseRestore", {
+  onRestore: (rebuild: () => void) => rebuild(),
+});
+
 interface Actor {
-  status: "pending" | "solving" | "ready";
+  status: "pending" | "solving" | "unconstrained" | "ready";
   readonly layers: ModelContribution[];
   readonly intervals: Map<number, ModelInterval>;
   readonly available: ModelInterval[];
@@ -142,15 +148,26 @@ export class ModelPlayback {
   ) {
     const components = app.world === world ? app.components : app.presentationComponents;
     this.spatial = components.has(Transform3D.name);
-    this.drivers = this.spatial
-      ? [
-          AnimationPlayer,
-          AnimationStateMachine,
-          AnimationOneShot,
-          ModelHold,
-          SocketAttachment3D,
-        ].map((component) => world.query(With(component)))
-      : [];
+    const fixedInputs = world === app.world && !!(controls || contacts);
+    this.drivers =
+      this.spatial || fixedInputs
+        ? [
+            AnimationPlayer,
+            AnimationStateMachine,
+            AnimationOneShot,
+            ModelHold,
+            SocketAttachment3D,
+          ].map((component) => world.query(With(component)))
+        : [];
+    if (fixedInputs) {
+      // Both paths see the completed tick, before gameplay can change the next step's inputs.
+      const commit = () => {
+        if (!this.library.hasModelClips) return;
+        this.solveControls("commit");
+      };
+      app.onAfterStep(commit);
+      world.setResource(ModelPoseRestore, commit);
+    }
     if (components.has(ModelAnimation3D.name))
       world.onAdd(ModelAnimation3D, (_, entity) => {
         if (world.has(entity, ModelHold)) {
@@ -424,7 +441,7 @@ export class ModelPlayback {
   }
 
   /** Targets may move while the playhead holds, or refer to a later actor's socket. */
-  solveControls() {
+  solveControls(phase: "animate" | "commit" = "animate") {
     if (!this.controls && !this.contacts && !this.presentationInputs.size) return;
     this.refresh();
     for (const [entity, actor] of this.actors)
@@ -434,18 +451,32 @@ export class ModelPlayback {
         this.world.isActive(entity)
       )
         actor.status = "pending";
+    // In-step reads can sample the pending layers. Commit resolves inputs after the tick advances.
+    if (this.world === this.app.world && phase === "animate") return;
+    // A restore or a newly stopped player can have a driver but no cached pose.
+    if (phase === "commit")
+      for (const query of this.drivers) query.forEachSlot(this.rebuildMissing);
     for (const [entity, actor] of this.actors)
       if (actor.status === "pending" && actor.count && this.world.isActive(entity))
         this.evaluate(entity, actor, true);
   }
 
+  private readonly rebuildMissing = (_: number, entity: EntityId) => {
+    if (!this.actors.get(entity)?.count && !this.world.has(entity, AnimationLayerState3D))
+      this.sample(entity);
+  };
+
   private evaluate(entity: EntityId, actor: Actor, controlsOnly = false) {
+    const needsInputs = actor.status === "pending";
     actor.status = "solving";
-    if (this.controls) actor.controls = this.controls(this.world, entity);
-    actor.contacts =
-      this.contacts?.(this.world, entity) ?? this.presentationInputs.get(entity) ?? empty;
+    actor.alpha = 1;
+    if (needsInputs) {
+      if (this.controls) actor.controls = this.controls(this.world, entity);
+      actor.contacts =
+        this.contacts?.(this.world, entity) ?? this.presentationInputs.get(entity) ?? empty;
+    }
     if (controlsOnly && !actor.controls.length && !actor.contacts.length) {
-      actor.status = "pending";
+      actor.status = "unconstrained";
       return;
     }
     actor.fixed.evaluate(
@@ -528,7 +559,7 @@ export class ModelPlayback {
           (layer) => layer.previousWeight !== undefined && layer.previousWeight !== layer.weight,
         ))
     ) {
-      if (actor.status === "pending") this.evaluate(entity, actor);
+      if (actor.status !== "ready") this.evaluate(entity, actor);
       return actor.fixed;
     }
     if (actor.alpha !== alpha) {

@@ -548,6 +548,16 @@ export function createSteering(
       a.floor,
       hit,
     ) === Infinity;
+  // Rigid bodies report float32 positions. A controller can also stop within
+  // its minimum displacement of 1e-9 world units.
+  const atLanding = (x: number, y: number) => {
+    if (a.moveTransform) return steerX === x && steerY === y;
+    return (
+      (steerX === Math.fround(x) || Math.abs(steerX - x) <= 1e-9) &&
+      (steerY === Math.fround(y) || Math.abs(steerY - y) <= 1e-9)
+    );
+  };
+
   /** Walks straight towards a point; whether it gets there. */
   const walkTo = (tx: number, ty: number): boolean => {
     const d = detHypot(tx - steerX, ty - steerY);
@@ -555,7 +565,9 @@ export function createSteering(
       steerX = tx;
       steerY = ty;
       steerLeft -= d;
-      return true;
+      // An external mover can be stopped by physics. Only its next transform
+      // confirms that it reached the waypoint or crossed the link.
+      return a.moveTransform || d === 0;
     }
     steerX += ((tx - steerX) / d) * steerLeft;
     steerY += ((ty - steerY) / d) * steerLeft;
@@ -580,7 +592,7 @@ export function createSteering(
     for (let leg = 0; leg < MAX_LEGS; leg++) {
       if (!isNullEntity(a.link)) {
         status = NAV_LINK;
-        if (a.linkManual || !walkTo(a.linkX, a.linkY)) break;
+        if (a.linkManual || (!atLanding(a.linkX, a.linkY) && !walkTo(a.linkX, a.linkY))) break;
         a.floor = a.linkFloor;
         a.link = NULL_ENTITY;
       }
@@ -631,7 +643,7 @@ export function createSteering(
           break;
         }
       }
-      if (steerX === aim.x && steerY === aim.y) {
+      if (aim.link !== 0 ? atLanding(aim.x, aim.y) : steerX === aim.x && steerY === aim.y) {
         if (aim.link !== 0) {
           // It waits for a search that knows about it.
           if (isGone(aim.link as EntityId)) break;

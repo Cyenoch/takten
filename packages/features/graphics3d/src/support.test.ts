@@ -104,6 +104,32 @@ test("ties are stable and a tilted floor returns the same world contact by point
   expect(supportRay3D([same, surface], { ...above, near: 7 })).toBeUndefined();
 });
 
+test("a board and a level terrain face tie in input order across ray clip intervals", () => {
+  const field = { width: 80, depth: 80, columns: 1, rows: 1, heights: [0, 0, 0, 0] };
+  const earth = { ...bank, field };
+  const board: SupportPlane3D = { ...deck, kind: "board", height: 0, contains: () => true };
+  const ray = {
+    origin: { x: 0, y: 8, z: 0 },
+    direction: { x: 0.6, y: -0.8, z: 0 },
+    near: 0,
+    far: 40,
+  };
+  for (const clip of [ray, { ...ray, far: 12 }, { ...ray, near: 0.1 }, { ...ray, near: 1 }]) {
+    expect(supportRay3D([earth, board], clip)?.id).toBe(earth.id);
+    expect(supportRay3D([board, earth], clip)?.id).toBe(board.id);
+  }
+  const rise = 8 * Number.EPSILON;
+  expect(supportRay3D([earth, { ...board, height: rise }], ray)?.id).toBe(board.id);
+  expect(supportRay3D([{ ...board, height: -rise }, earth], ray)?.id).toBe(earth.id);
+  const translated = {
+    ...earth,
+    local: { ...earth.local, m13: 2 },
+    field: { ...field, heights: [2, 2, 2, 2] },
+  };
+  expect(supportRay3D([board, translated], { ...ray, near: 10 - rise })?.id).toBe(board.id);
+  expect(supportRay3D([translated, board], { ...ray, far: 10 + rise })?.id).toBe(earth.id);
+});
+
 test("a ray rejected beneath a solid continues to the next front face of the same terrain", () => {
   const field = {
     width: 4,

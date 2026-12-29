@@ -38,6 +38,11 @@ export function walk(
   const status = get("status");
   const here = get("floor");
   const goalFloor = floor ?? here;
+  const nav = app.get(Navigation);
+  if (!nav.hasFloor(here) || !nav.hasFloor(goalFloor)) {
+    stopWalking(mind);
+    return "failure";
+  }
   // In the middle of a link it can neither stop nor be anywhere.
   if (status !== NAV_LINK) {
     const sameGoal = get("goalFloor") === goalFloor && get("goalX") === x && get("goalY") === y;
@@ -47,7 +52,7 @@ export function walk(
       const atY = world.getField(entity, Transform2D, "y");
       if (detHypot(x - atX, y - atY) > reach) return false;
       const body = { layers: get("layers"), radius: get("radius"), floor: here };
-      return app.get(Navigation).lineOfSight(atX, atY, x, y, body);
+      return nav.lineOfSight(atX, atY, x, y, body);
     };
     const stuck =
       sameGoal && elapsed > 0 && status === NAV_UNREACHABLE && get("vx") === 0 && get("vy") === 0;
