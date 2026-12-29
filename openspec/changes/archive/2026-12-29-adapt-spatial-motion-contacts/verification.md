@@ -4,13 +4,13 @@
 
 A headless game ran at 60 Hz with seed 2026 on macOS arm64, Bun 1.5.0 and Effect 4.2.0. The integration snapshot used the engine source at `a750e599`. The checks measured world-space contact markers and probes. Retained mesh and audio captures cover the original route.
 
-| Input change                                                 | Observed contact                                                                        |
-| ------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
-| Raise each of 17 risers by 2 mm                              | Nine landings rose from 34 to 2 mm in 4 mm steps. The four floor landings stayed level. |
-| Raise the tread covering by 12 mm                            | Eight soles rose 12 mm and kept 1.4 mm clearance.                                       |
-| Raise the latch by 30 mm and extend the pickup grip by 20 mm | The palm rose 30 mm. Four pickup samples tracked the grip within 0.1 mm.                |
-| Increase the tool probe radius from 71.511 to 86.511 mm      | At step 2253 the center moved from 84.263 to 86.511 mm from the door plane.             |
-| Reduce actor separation from 1.0373 to 1.0090 m              | Wrist markers met within 0.1 mm at step 1715.                                           |
+| Input change                                                     | Observed contact                                                                        |
+| ---------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Raise each of 17 risers by 2 mm                                  | Nine landings rose from 34 to 2 mm in 4 mm steps. The four floor landings stayed level. |
+| Raise the tread covering by 12 mm                                | Eight soles rose 12 mm and kept 1.4 mm clearance.                                       |
+| Raise the door pull by 30 mm and extend the pickup grip by 20 mm | The palm rose 30 mm. Four pickup samples tracked the grip within 0.1 mm.                |
+| Increase the tool probe radius from 71.511 to 86.511 mm          | At step 2253 the center moved from 84.263 to 86.511 mm from the door plane.             |
+| Reduce actor separation from 1.0373 to 1.0090 m                  | Wrist markers met within 0.1 mm at step 1715.                                           |
 
 The reachable variants produced 13 landings at the authored cue steps. The 48 kHz recording placed each footstep and the block at the step index times 800 samples. Inspection covered seven contact IDs across 23 steps. The original route had zero measured intersections between soles and stairs or between the tool and door.
 

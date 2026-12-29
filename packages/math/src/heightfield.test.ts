@@ -281,13 +281,19 @@ test("sloping edges keep the exact height and reject the next higher ray", () =>
 
 test("a rounded ray distance keeps the exact contact on diagonal and grid crests", () => {
   const local = affine3D.identity();
-  // The crest is at x = 0.9 on the diagonal and one third along each grid edge.
+  // The first crest is at x = 0.9. The others are one third along their edges.
   for (const [field, origin, direction, distance] of [
     [
       { width: 3, depth: 5, columns: 1, rows: 1, heights: [0, 7, 2, 0] },
       { x: -4, y: 3, z: -1.5 },
       { x: 1, y: 0, z: 0 },
       4.9,
+    ],
+    [
+      { width: 1, depth: 1, columns: 1, rows: 1, heights: [0, 0, 9, 0] },
+      { x: -0.5, y: 3, z: -0.5 },
+      { x: 3, y: 0, z: 6 },
+      1 / 9,
     ],
     [
       { width: 4, depth: 2, columns: 2, rows: 1, heights: [-6, -6, 0, 3, -6, -6] },
@@ -340,6 +346,38 @@ test("a rotated crest keeps exact contacts along its length and only within the 
     origin.y += y * Number.EPSILON;
     expect(hit(0.1, 3)).toBeUndefined();
   }
+});
+
+test("a translated diagonal crest keeps its midpoint and rejects the next higher ray", () => {
+  const rotation = { ...affine3D.identity(), m00: 0.6, m02: -0.8, m20: 0.8, m22: 0.6 };
+  const local = { ...rotation, m03: -0.6, m23: -0.8 };
+  const direction = { x: 1, y: 0, z: 0 };
+  for (const heights of [
+    [0, 1, 0, 0],
+    [0, 0, 1, 0],
+  ]) {
+    const field = { width: 2, depth: 3, columns: 1, rows: 1, heights };
+    const origin = { x: 0, y: 0.5, z: 0 };
+    const hit = (near: number, far: number) =>
+      heightfieldRayDistance(field, local, { origin, direction, near, far });
+    expect(hit(0.1, 3)).toBe(1);
+    expect(hit(1, 1)).toBe(1);
+    expect(hit(0.1, 1 - Number.EPSILON / 2)).toBeUndefined();
+    expect(hit(1 + Number.EPSILON, 3)).toBeUndefined();
+    origin.y += Number.EPSILON / 2;
+    expect(hit(0.1, 3)).toBeUndefined();
+  }
+});
+
+test("a rotated grid crest keeps the midpoint shared by two columns", () => {
+  const field = { width: 2, depth: 6, columns: 2, rows: 1, heights: [0, 0, 3, 1, 0, 0] };
+  const local = { ...affine3D.identity(), m00: 0.6, m02: -0.8, m20: 0.8, m22: 0.6 };
+  const origin = { x: -1, y: 2, z: 0 };
+  const direction = { x: 1, y: 0, z: 0 };
+  const hit = (near: number, far: number) =>
+    heightfieldRayDistance(field, local, { origin, direction, near, far });
+  expect(hit(0.1, 3)).toBe(1);
+  expect(hit(1, 1)).toBe(1);
 });
 
 test("a transformed perimeter contact respects both clip endpoints to the last bit", () => {

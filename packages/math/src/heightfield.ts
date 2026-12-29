@@ -103,6 +103,11 @@ function edgeHeight(
   const offsetV = originV - (row + (diagonal ? 1 : 0) - rows / 2) * depth;
   if (speedU === 0 && speedV === 0)
     return start + (alongZ ? (rise * offsetV) / depth : (rise * offsetU) / width);
+  // A ray through the midpoint has equal weights even when projection from
+  // an endpoint would round the fraction away from one half.
+  const midU = (column + (alongZ ? 0 : 0.5) - columns / 2) * width;
+  const midV = (row + (row === v ? 0 : 0.5) - rows / 2) * depth;
+  if ((originU - midU) * speedV === (originV - midV) * speedU) return (start + end) / 2;
   const numerator = offsetU * speedV - offsetV * speedU;
   const denominator = alongZ
     ? -depth * speedU
@@ -442,15 +447,25 @@ function trace(
           const wz = z * diagonalSpeed + d.z * distance;
           const projected = local.m00 * wx + local.m01 * wy + local.m02 * wz;
           const column = Math.floor(fx);
-          const base = column * (rows + 1) + Math.floor(fz);
+          const row = Math.floor(fz);
+          const base = column * (rows + 1) + row;
           const start = field.heights[base + 1]!;
-          const rise = field.heights[base + rows + 1]! - start;
+          const finish = field.heights[base + rows + 1]!;
+          const rise = finish - start;
           const offset = local.m03 * columns - (column - centerU) * width;
           const change =
             projected === 0
               ? (rise * offset) / width
               : (rise * (projected * columns + offset * diagonalSpeed)) / (width * diagonalSpeed);
-          edgeGap = py - (start + change);
+          // Check the midpoint without scaling the translation. Both the ray
+          // and its crossing time must agree to preserve adjacent clip limits.
+          const toMidU = (column + 0.5 - centerU) * width - originU;
+          const toMidV = (row + 0.5 - centerV) * depth - originV;
+          const midpoint =
+            toMidU * speedV === toMidV * speedU &&
+            toMidU === speedU * edge &&
+            toMidV === speedV * edge;
+          edgeGap = py - (midpoint ? (start + finish) / 2 : start + change);
         }
       }
       const raySide = Math.sign(edgeGap ?? 0);
