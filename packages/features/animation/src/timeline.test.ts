@@ -896,11 +896,16 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
 
   test("resuming fixed-step batches keeps a nested closing key visible with its cue", () => {
     const dt = 1 / 90;
-    for (const [first, second] of [
+    for (const [first, ...batches] of [
       [5, 40],
       [9, 63],
+      [5, 10],
+      [5, 18],
+      [26, 1],
+      [18, 20, 7],
+      [5, 23, 17],
     ] as const) {
-      const duration = (first + second) * dt;
+      const duration = batches.reduce<number>((sum, frames) => sum + frames, first) * dt;
       const target = { kind: "subclip", id: "overlay", property: "timeline" };
       let visible: unknown;
       const events: string[] = [];
@@ -924,7 +929,7 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
         },
       );
       player.seek(first * dt, { scrub: true });
-      player.advance(second * dt);
+      for (const frames of batches) player.advance(frames * dt);
       expect(player.time).toBe(duration);
       expect(visible).toBe(true);
       expect(events).toEqual(["shown"]);

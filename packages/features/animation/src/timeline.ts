@@ -708,6 +708,7 @@ export class UnifiedTimelinePlayer {
   private readonly onMarker: ((event: TimelineMarkerEvent) => void) | undefined;
   private readonly onCue: ((event: TimelineCueEvent) => void) | undefined;
   private cursor = zero;
+  private sampleTime = 0;
   private loopStart = zero;
   private readonly period: Big;
   private _atStart = true;
@@ -799,7 +800,14 @@ export class UnifiedTimelinePlayer {
   }
 
   get time(): number {
-    return this.cursor.toNumber();
+    return this.sampleTime;
+  }
+
+  // Keep the frame fraction for the next advance. Rounding an explicit
+  // offset for the current sample must not bias later batches.
+  private setCursor(cursor: Big, time = cursor.toNumber()): void {
+    this.cursor = cursor;
+    this.sampleTime = time;
   }
 
   get isFinished(): boolean {
@@ -809,7 +817,7 @@ export class UnifiedTimelinePlayer {
   /** Resets the playback cursor to `0` and notifies adapters without mutating scene/UI state. */
   reset(): void {
     this._epoch++;
-    this.cursor = zero;
+    this.setCursor(zero);
     this.loopStart = zero;
     this._atStart = true;
     for (let i = 0; i < this.uniqueAdapters.length; i++) {
@@ -836,8 +844,8 @@ export class UnifiedTimelinePlayer {
       return;
     }
     this._epoch++;
-    if (this.loop === "loop" && this.duration > 0) this.cursor = target.mod(this.period);
-    else this.cursor = time < this.duration ? target : this.period;
+    if (this.loop === "loop" && this.duration > 0) this.setCursor(target.mod(this.period));
+    else this.setCursor(time < this.duration ? target : this.period);
     this._atStart = this.cursor.eq(0);
     this.applyState(this.time, scrub);
   }
@@ -863,13 +871,21 @@ export class UnifiedTimelinePlayer {
     if (batch && span && this.cursor.eq(time)) {
       const from = frameSpan(time, true) ?? this.cursor;
       const target = from.plus(span);
-      // Compare once after adding. Rounding both offsets up independently
-      // can move the sample past the last visible frame of a nested clip.
-      const shortened = from.toNumber() < time || span.toNumber() < dt;
-      this.advanceTo(shortened && target.toNumber() < time + dt ? ClipTime(time + dt) : target);
+      const end = time + dt;
+      const frame = target.toNumber();
+      let minimum = time;
+      if (frame < end && (from.toNumber() < time || span.toNumber() < dt)) {
+        // Keep an explicit offset if the decimal and numeric sums agree.
+        // A repeating fraction may also have a multiplied representation
+        // of the same frame. Neither correction feeds back into the clock.
+        const explicit = from.toNumber() < time && this.cursor.plus(dt).toNumber() === end;
+        const sameFrame = !target.eq(frame) && frameSpan(end, true)?.toNumber() === frame;
+        if (explicit || sameFrame) minimum = end;
+      }
+      this.advanceTo(target, minimum);
       return;
     }
-    this.advanceTo(this.playbackTarget(this.loopStart.plus(this.cursor).plus(span ?? dt)));
+    this.advanceTo(this.playbackTarget(this.loopStart.plus(this.cursor).plus(span ?? dt)), time);
   }
 
   dispose(): void {
@@ -893,18 +909,21 @@ export class UnifiedTimelinePlayer {
     return elapsed === end.toNumber() || elapsed === cycles * this.duration ? end : target;
   }
 
-  private advanceTo(target: Big): void {
+  private advanceTo(target: Big, minimum = 0): void {
     const epoch = ++this._epoch;
     for (;;) {
       const prev = this.time;
       const wasAtStart = this._atStart;
       const end = this.loopStart.plus(this.period);
-      const atEnd = this.loop === "loop" ? target.gte(end) : target.toNumber() >= this.duration;
-      this.cursor = atEnd ? this.period : target.minus(this.loopStart);
+      const next = target.minus(this.loopStart);
+      const time = this.loop === "loop" ? next.toNumber() : Math.max(minimum, next.toNumber());
+      const atEnd = this.loop === "loop" ? target.gte(end) : time >= this.duration;
+      if (atEnd) this.setCursor(this.period);
+      else this.setCursor(next, time);
       this._atStart = false;
       if (!this.fireWindow(prev, this.time, wasAtStart, epoch)) return;
       if (!atEnd || this.loop === "none" || this.duration === 0) break;
-      this.cursor = zero;
+      this.setCursor(zero);
       this._atStart = true;
       // Exact arrivals defer the next opening marker until the next advance.
       if (target.eq(end)) {
