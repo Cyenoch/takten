@@ -150,7 +150,7 @@ export function releaseCapture(world: World, entity: EntityId) {
 
 export class ModelPlayback {
   private readonly actors = new Map<EntityId, Actor>();
-  private readonly edits = new Set<Actor>();
+  private readonly edits = new Set<EntityId>();
   private readonly presentationInputs = new Map<EntityId, readonly ModelContact3D[]>();
   private machines = new WeakMap<Machine, ModelBindingData | null>();
   private readonly spatial: boolean;
@@ -172,9 +172,8 @@ export class ModelPlayback {
   ) {
     const components = app.world === world ? app.components : app.presentationComponents;
     this.spatial = components.has(Transform3D.name);
-    const fixedInputs = world === app.world && !!(controls || contacts);
     this.drivers =
-      this.spatial || fixedInputs
+      this.spatial || world === app.world
         ? [
             AnimationPlayer,
             AnimationStateMachine,
@@ -185,12 +184,12 @@ export class ModelPlayback {
         : [];
     if (world === app.world) {
       // Both paths see the completed tick, before gameplay can change the next step's inputs.
-      const commit = () => {
-        if (!this.library.hasModelClips) return;
-        this.solveControls("commit");
-      };
-      app.onAfterStep(commit);
-      if (fixedInputs) world.setResource(ModelPoseRestore, commit);
+      app.onAfterStep(() => {
+        if (this.library.hasModelClips) this.solveControls("commit");
+      });
+      world.setResource(ModelPoseRestore, () => {
+        if (this.library.hasModelClips) this.solveControls("restore");
+      });
     }
     if (components.has(ModelAnimation3D.name))
       world.onAdd(ModelAnimation3D, (_, entity) => {
@@ -285,6 +284,7 @@ export class ModelPlayback {
     if (this.spatial) registerModelPoseSource3D(world, this);
     const forget = (_: World, e: EntityId) => {
       this.presentationInputs.delete(e);
+      this.edits.delete(e);
       this.actors.delete(e);
     };
     world.onDestroy(forget);
@@ -412,16 +412,19 @@ export class ModelPlayback {
   }
 
   /** Commands can arrive before gameplay reads the last committed socket. */
-  private edited(actor: Actor) {
-    if (this.world === this.app.world && this.app.isStepping) this.edits.add(actor);
-    else actor.count = 0;
+  private edited(entity: EntityId) {
+    if (!this.library.hasModelClips) return;
+    this.refresh();
+    const actor = this.actors.get(entity);
+    if (this.world === this.app.world) this.edits.add(entity);
+    if (actor && (this.world !== this.app.world || !this.app.isStepping)) actor.count = 0;
+    return actor;
   }
 
   begin(entity: EntityId) {
     this.refresh();
     const actor = this.actors.get(entity);
     if (!actor) return;
-    this.edits.delete(actor);
     actor.count = actor.baseCount = 0;
   }
 
@@ -442,10 +445,8 @@ export class ModelPlayback {
 
   /** Rebuild from the Arena on publication. Only a restarted clock loses its interval. */
   invalidateLayers(entity: EntityId, restartedSlot?: number) {
-    this.refresh();
-    const actor = this.actors.get(entity);
+    const actor = this.edited(entity);
     if (!actor) return;
-    this.edited(actor);
     actor.baseCount = 0;
     if (restartedSlot !== undefined) {
       const fade = actor.fades?.[0];
@@ -481,10 +482,8 @@ export class ModelPlayback {
   }
 
   invalidateShots(entity: EntityId, restartedClip?: number) {
-    const actor = this.actors.get(entity);
-    if (!actor) return;
-    this.edited(actor);
-    if (restartedClip !== undefined) actor.intervals.delete(-restartedClip);
+    const actor = this.edited(entity);
+    if (restartedClip !== undefined) actor?.intervals.delete(-restartedClip);
   }
 
   /** A completed fade may already have released its outgoing layer from the Arena. */
@@ -530,7 +529,8 @@ export class ModelPlayback {
     layer.interval = interval?.delta ? interval : undefined;
   }
 
-  finish(entity: EntityId, share: number, previousShare = share, deferControls = false) {
+  finish(entity: EntityId, share: number, previousShare: number, sampleNow = false) {
+    this.edits.delete(entity);
     const actor = this.actors.get(entity);
     if (!actor) return;
     if (!actor.count) {
@@ -542,15 +542,29 @@ export class ModelPlayback {
     actor.share = share;
     actor.previousShare = previousShare;
     actor.status = "pending";
-    if (!deferControls) this.evaluate(entity, actor);
+    if (sampleNow) this.evaluate(entity, actor);
   }
 
   /** Targets may move while the playhead holds, or refer to a later actor's socket. */
-  solveControls(phase: "animate" | "commit" = "animate") {
-    for (const actor of this.edits) actor.count = 0;
-    this.edits.clear();
-    if (!this.controls && !this.contacts && !this.presentationInputs.size) return;
+  solveControls(phase: "beforeStep" | "animate" | "commit" | "restore" = "animate") {
+    if (phase === "beforeStep" && !this.edits.size) return;
     this.refresh();
+    // Freeze the layer clocks before the next command, even when nobody draws this actor.
+    // The animation pass already consumed edits for every actor it posed.
+    const inputs = this.controls || this.contacts || this.presentationInputs.size;
+    for (const entity of this.edits) {
+      if (!this.world.isActive(entity)) continue;
+      this.rebuild(entity);
+      if (phase === "beforeStep" && inputs) {
+        const actor = this.actors.get(entity);
+        if (actor) this.evaluate(entity, actor, true);
+      }
+    }
+    this.edits.clear();
+    if (phase === "beforeStep") return;
+    if (phase === "restore" || (phase === "commit" && inputs))
+      for (const query of this.drivers) query.forEachSlot(this.rebuildMissing);
+    if (!inputs) return;
     for (const [entity, actor] of this.actors)
       if (
         actor.count &&
@@ -560,9 +574,6 @@ export class ModelPlayback {
         actor.status = "pending";
     // In-step reads can sample the pending layers. Commit resolves inputs after the tick advances.
     if (this.world === this.app.world && phase === "animate") return;
-    // A restore or a late playback edit can leave a driver without prepared layers.
-    if (phase === "commit")
-      for (const query of this.drivers) query.forEachSlot(this.rebuildMissing);
     for (const [entity, actor] of this.actors)
       if (actor.status === "pending" && actor.count && this.world.isActive(entity))
         this.evaluate(entity, actor, true);
@@ -570,7 +581,7 @@ export class ModelPlayback {
 
   private readonly rebuildMissing = (_: number, entity: EntityId) => {
     if (!this.actors.get(entity)?.count && !this.world.has(entity, AnimationLayerState3D))
-      this.sample(entity);
+      this.rebuild(entity);
   };
 
   private evaluate(entity: EntityId, actor: Actor, controlsOnly = false) {
@@ -692,6 +703,7 @@ export class ModelPlayback {
 
   clear(entity: EntityId) {
     this.actors.delete(entity);
+    this.edited(entity);
   }
 
   socket(entity: EntityId, id: string, alpha?: number): Affine3D | undefined {

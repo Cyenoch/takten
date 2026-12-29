@@ -729,6 +729,57 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
     }
   });
 
+  test("fixed steps reach the closing cue and discrete key on the same frame", () => {
+    const target = { kind: "ui", id: "panel", property: "visible" };
+    for (const [duration, rate, steps] of [
+      [0.05, 60, 3],
+      [0.8, 60, 48],
+      [1, 49, 49],
+    ] as const) {
+      let visible: unknown;
+      const events: string[] = [];
+      const player = createUnifiedTimelinePlayer(
+        {
+          duration,
+          tracks: [{ target, keys: { 0: false, [duration]: true } }],
+          markers: [{ time: duration, name: "end" }],
+        },
+        {
+          adapters: { ui: { apply: (_, value) => (visible = value) } },
+          onMarker: (event) => events.push(event.name),
+        },
+      );
+      for (let step = 1; step < steps; step++) player.advance(1 / rate);
+      expect(visible).toBe(false);
+      expect(events).toEqual([]);
+      player.advance(1 / rate);
+      expect(player.time).toBe(duration);
+      expect(player.isFinished).toBe(true);
+      expect(visible).toBe(true);
+      expect(events).toEqual(["end"]);
+    }
+  });
+
+  test("a full fixed-step loop defers the next opening marker until playback resumes", () => {
+    const events: string[] = [];
+    const player = createUnifiedTimelinePlayer(
+      {
+        duration: 1 / 3,
+        loop: "loop",
+        markers: [
+          { time: 0, name: "open" },
+          { time: 1 / 3, name: "close" },
+        ],
+      },
+      { onMarker: (event) => events.push(event.name) },
+    );
+    for (let frame = 0; frame < 20; frame++) player.advance(1 / 60);
+    expect(player.time).toBe(0);
+    expect(events).toEqual(["open", "close"]);
+    player.advance(1 / 60);
+    expect(events).toEqual(["open", "close", "open"]);
+  });
+
   test("a loop restart follows simultaneous cues even when the step spans the boundary", () => {
     const target = { kind: "subclip", id: "actor", property: "timeline" };
     const loop = { target, clip: "run", start: 0, speed: 1.1 };

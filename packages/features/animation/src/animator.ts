@@ -1670,7 +1670,7 @@ export class Animator {
         applyDeltas(binding);
       }
     this.poseShots(e, mixer);
-    if (this.library.hasModelClips) models.finish(e, share, previousShare, mode === "step");
+    if (this.library.hasModelClips) models.finish(e, share, previousShare, mode === "seek");
     if (!mixer) return;
     this.parts.begin(e);
     this.skippedPart = this.rootPart.has(e) ? this.rootPart.get(e) : undefined;
@@ -1823,7 +1823,7 @@ export class Animator {
           hold.ticks.set(0, time);
           hold.weights.set(0, 1);
         });
-        this.pose(e, "rebuild");
+        this.models.sample(e);
       } else if (world.has(e, ModelHold)) world.remove(e, ModelHold);
     }
     this.mixer.settle(undefined);

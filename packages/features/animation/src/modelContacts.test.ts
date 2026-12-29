@@ -3,7 +3,7 @@ import { affine3D } from "@takten/math";
 import { createApp, type App } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { defineRuntimeResource, SnapshotRing, type EntityId } from "@takten/ecs";
-import { sampleDrawable3D } from "@takten/graphics3d";
+import { sampleDrawable3D, sampleModelPose3D } from "@takten/graphics3d";
 import { assetsPlugin } from "@takten/assets";
 import { addTransform3D, Transform3D, transform3D, transformPlugin } from "@takten/transform";
 import { compileClip } from "./documents";
@@ -471,6 +471,50 @@ test("a late parallel edit preserves the outgoing base clock through the last fa
   app.step();
   expect(currentState(app, actor)).toBe("move");
 });
+
+test.each(["steady", "postUpdate", "play", "seek", "stop"])(
+  "a preUpdate shot uses the committed socket with or without rendering and restore (%s)",
+  (command) => {
+    const { app, spawn, hold } = actors(command === "stop" ? () => [] : undefined);
+    const { world, schedule } = app;
+    const actor = spawn(0, hold);
+    const weapon = world.spawn();
+    addTransform3D(world, weapon);
+    const rewind = () => play(app, actor, hold, { restart: true, from: 0.5 });
+    schedule.addSystem("postUpdate", "restart", () => {
+      if (command === "postUpdate" && world.tick === 1) rewind();
+    });
+    schedule.addSystem("preUpdate", "fire", () => {
+      if (world.tick !== 2) return;
+      playOneShot(app, actor, hold, { additive: true, speed: -1 });
+      world.set(weapon, Transform3D, { x: modelSocketOf(app, actor, "tip").m03 });
+    });
+    const prepare = () => {
+      app.step();
+      if (command === "play") rewind();
+      if (command === "seek") seek(app, actor, 0.5);
+      if (command === "stop") stopAnimation(app, actor);
+    };
+    const fire = () => {
+      app.step();
+      return { hit: world.getField(weapon, Transform3D, "x"), hash: world.stateHash() };
+    };
+    app.step();
+    const previous = world.snapshot();
+    prepare();
+    const checkpoint = world.snapshot();
+    const expected = fire();
+    expect(expected.hit).toBe(command === "steady" || command === "stop" ? 0.005 : 0.15);
+    world.restore(checkpoint);
+    expect(fire()).toEqual(expected);
+    world.restore(previous);
+    prepare();
+    expect(sampleModelPose3D(world, actor, 0.5)?.nodes[0]!.local.x).toBe(
+      command === "steady" ? 0.0025 : expected.hit,
+    );
+    expect(fire()).toEqual(expected);
+  },
+);
 
 test("preUpdate playback requests keep the last committed socket until animation runs", () => {
   const { app, hold } = actors((world) =>

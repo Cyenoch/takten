@@ -678,6 +678,7 @@ export class UnifiedTimelinePlayer {
   private readonly onMarker: ((event: TimelineMarkerEvent) => void) | undefined;
   private readonly onCue: ((event: TimelineCueEvent) => void) | undefined;
   private cursor = zero;
+  private ticksPerSecond = 1;
   private _atStart = true;
   private _epoch = 0;
   private _disposed = false;
@@ -766,7 +767,10 @@ export class UnifiedTimelinePlayer {
   }
 
   get time(): number {
-    return this.cursor.toNumber();
+    const ticks = this.cursor.toNumber();
+    if (this.ticksPerSecond === 1) return ticks;
+    if (Number.isSafeInteger(ticks) && this.cursor.eq(ticks)) return ticks / this.ticksPerSecond;
+    return this.cursor.div(this.ticksPerSecond).toNumber();
   }
 
   get isFinished(): boolean {
@@ -777,6 +781,7 @@ export class UnifiedTimelinePlayer {
   reset(): void {
     this._epoch++;
     this.cursor = zero;
+    this.ticksPerSecond = 1;
     this._atStart = true;
     for (let i = 0; i < this.uniqueAdapters.length; i++) {
       this.uniqueAdapters[i]!.reset?.();
@@ -800,6 +805,7 @@ export class UnifiedTimelinePlayer {
       return;
     }
     this._epoch++;
+    this.ticksPerSecond = 1;
     this.cursor =
       this.loop === "loop" && this.duration > 0
         ? ClipTime(time).mod(this.duration)
@@ -817,7 +823,21 @@ export class UnifiedTimelinePlayer {
       );
     }
     if (dt === 0 || this.isFinished) return;
-    this.advanceTo(this.cursor.plus(dt));
+    // Count whole fixed steps. Summing the decimal spelling of 1 / 60 can
+    // otherwise leave frame 48 just short of a cue at 0.8 seconds.
+    const rate = Math.round(1 / dt);
+    if (Number.isSafeInteger(rate) && dt === 1 / rate) {
+      const ticks =
+        rate === this.ticksPerSecond
+          ? this.cursor
+          : this.cursor.times(rate).div(this.ticksPerSecond);
+      this.advanceTo(ticks.plus(1), rate);
+    } else {
+      this.advanceTo(
+        this.cursor.plus(ClipTime(dt).times(this.ticksPerSecond)),
+        this.ticksPerSecond,
+      );
+    }
   }
 
   dispose(): void {
@@ -830,20 +850,27 @@ export class UnifiedTimelinePlayer {
   }
 
   /** Round once at the sampled clock, so cues and tracks see the same instant. */
-  private advanceTo(target: Big): void {
+  private advanceTo(target: Big, rate = 1): void {
     const epoch = ++this._epoch;
     for (;;) {
       const prev = this.time;
       const wasAtStart = this._atStart;
-      const atEnd = target.toNumber() >= this.duration;
-      this.cursor = atEnd ? ClipTime(this.duration) : target;
+      this.ticksPerSecond = rate;
+      this.cursor = target;
+      const sampled = this.time;
+      const atEnd = sampled >= this.duration;
+      if (atEnd) {
+        this.cursor = ClipTime(this.duration);
+        this.ticksPerSecond = 1;
+      }
       this._atStart = false;
-      if (!this.fireWindow(prev, this.time, wasAtStart, epoch)) return;
+      if (!this.fireWindow(prev, atEnd ? this.duration : sampled, wasAtStart, epoch)) return;
       if (!atEnd || this.loop === "none" || this.duration === 0) break;
       this.cursor = zero;
       this._atStart = true;
-      target = target.minus(this.duration);
-      if (target.lte(0)) break;
+      // A rounded closing frame has no visible remainder to start the next pass.
+      if (sampled === this.duration) break;
+      target = target.minus(ClipTime(this.duration).times(rate));
     }
     this.applyState(this.time, false);
   }

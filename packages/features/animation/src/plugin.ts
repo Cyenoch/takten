@@ -117,6 +117,11 @@ export function animationPlugin(options: AnimationPluginOptions = {}): Plugin {
         }),
       );
 
+      b.beforeStep("animation.prepare", (app) => {
+        const { models } = app.get(AnimatorContract).simulation;
+        return () => models.solveControls("beforeStep");
+      });
+
       b.system("update", "animation.advance", (app) => {
         const animator = app.get(AnimatorContract).simulation;
         return () => animator.advance();
