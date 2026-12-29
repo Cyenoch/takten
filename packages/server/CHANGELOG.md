@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/server@0.1.0-alpha.5...@takten/server@0.1.0-alpha.6) (2026-12-29)
+
+
+### Bug Fixes
+
+* measure rollback network timing independently of simulation ticks ([68dac52](https://github.com/Cyenoch/takten/commit/68dac52b60d903dba15097ace9224037a2024947))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/server@0.1.0-alpha.4...@takten/server@0.1.0-alpha.5) (2026-12-28)
 
 

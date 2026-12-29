@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/ecs@0.1.0-alpha.6...@takten/ecs@0.1.0-alpha.7) (2026-12-29)
+
+
+### Features
+
+* ship spatial lighting, layered navigation, story and cinematic tools ([ed078b1](https://github.com/Cyenoch/takten/commit/ed078b1253bdcd37d7f768afe75d6b265c65fabd))
+
+
+### Bug Fixes
+
+* prepare committed model drivers before sampling step input ([1826107](https://github.com/Cyenoch/takten/commit/18261073783be7992d4bf0b27430c18d68c5dafd))
+* rebuild restored animation layers and protect committed save chunks ([c09f0ca](https://github.com/Cyenoch/takten/commit/c09f0ca228b49b7aa02e23b72279c42f8f67150d))
+
 ## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/ecs@0.1.0-alpha.5...@takten/ecs@0.1.0-alpha.6) (2026-12-28)
 
 

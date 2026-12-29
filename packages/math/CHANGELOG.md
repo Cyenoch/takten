@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/math@0.1.0-alpha.4...@takten/math@0.1.0-alpha.5) (2026-12-29)
+
+
+### Features
+
+* ship spatial lighting, layered navigation, story and cinematic tools ([ed078b1](https://github.com/Cyenoch/takten/commit/ed078b1253bdcd37d7f768afe75d6b265c65fabd))
+
+
+### Bug Fixes
+
+* align sequence previews, nested loop events and spatial boundaries ([7be408a](https://github.com/Cyenoch/takten/commit/7be408a90320122f3103fc344f22bc3b286212c9))
+* intersect rotated terrain crests in world space ([8c3733b](https://github.com/Cyenoch/takten/commit/8c3733bfeafca3a63c9c09e08325e367b1ad5a1b))
+* keep restored poses, navigation and recovered saves consistent ([a750e59](https://github.com/Cyenoch/takten/commit/a750e599f0099251a81715511fa5b755766e4033))
+* preserve exact midpoint contacts on translated terrain crests ([fe696b0](https://github.com/Cyenoch/takten/commit/fe696b0e79ac4df5c04ab9f508b1c2a4d7506b89))
+* preserve off-center contacts on rotated terrain edges ([5d2829a](https://github.com/Cyenoch/takten/commit/5d2829a894e13322bd2f9e2dffa33a255fb547fd))
+* preserve short saves across codec changes and center terrain edge interpolation ([6e450a0](https://github.com/Cyenoch/takten/commit/6e450a0f2ccb31aa5071ad930125ff6cfb39c5da))
+* recover staged saves and resolve terrain contacts at exact boundaries ([8b38940](https://github.com/Cyenoch/takten/commit/8b38940730c5bfc6a5ff9d3c4b762eddc5caf8a8))
+* resolve finite terrain edges and keep playback on the same loop clock ([69cbb89](https://github.com/Cyenoch/takten/commit/69cbb89ce3f303a44723e0fa20f3e67e1f99e8b4))
+* sample repeated frame intervals and terrain edges consistently ([7ba4c07](https://github.com/Cyenoch/takten/commit/7ba4c0721567902db63b4e5c575e2fcaf0639b31))
+* solve terrain edge contacts before clipping ray distances ([4d2778a](https://github.com/Cyenoch/takten/commit/4d2778a5583f025a158566d2f2f3fc516276eebc))
+* stabilize spatial queries, waypoint arrival and camera rendering ([ec3e92d](https://github.com/Cyenoch/takten/commit/ec3e92d48d511dfb9e568e6d8d6a6e800549c4fb))
+
 ## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/math@0.1.0-alpha.3...@takten/math@0.1.0-alpha.4) (2026-12-28)
 
 

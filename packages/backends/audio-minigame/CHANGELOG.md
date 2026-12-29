@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/audio-minigame@0.1.0-alpha.3...@takten/audio-minigame@0.1.0-alpha.4) (2026-12-29)
+
+
+### Bug Fixes
+
+* keep restored poses, navigation and recovered saves consistent ([a750e59](https://github.com/Cyenoch/takten/commit/a750e599f0099251a81715511fa5b755766e4033))
+
 ## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/audio-minigame@0.1.0-alpha.2...@takten/audio-minigame@0.1.0-alpha.3) (2026-12-28)
 
 

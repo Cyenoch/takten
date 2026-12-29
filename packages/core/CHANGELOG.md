@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/core@0.1.0-alpha.7...@takten/core@0.1.0-alpha.8) (2026-12-29)
+
+
+### Bug Fixes
+
+* prepare committed model drivers before sampling step input ([1826107](https://github.com/Cyenoch/takten/commit/18261073783be7992d4bf0b27430c18d68c5dafd))
+* record input edits separately from sampled replay data ([7b80c28](https://github.com/Cyenoch/takten/commit/7b80c2827f12623ae57448619d65f20f891e426b))
+
 ## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/core@0.1.0-alpha.6...@takten/core@0.1.0-alpha.7) (2026-12-28)
 
 

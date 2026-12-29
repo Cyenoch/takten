@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/render@0.1.0-alpha.6...@takten/render@0.1.0-alpha.7) (2026-12-29)
+
+
+### Features
+
+* ship spatial lighting, layered navigation, story and cinematic tools ([ed078b1](https://github.com/Cyenoch/takten/commit/ed078b1253bdcd37d7f768afe75d6b265c65fabd))
+
+
+### Bug Fixes
+
+* stabilize spatial queries, waypoint arrival and camera rendering ([ec3e92d](https://github.com/Cyenoch/takten/commit/ec3e92d48d511dfb9e568e6d8d6a6e800549c4fb))
+
 ## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/render@0.1.0-alpha.5...@takten/render@0.1.0-alpha.6) (2026-12-28)
 
 

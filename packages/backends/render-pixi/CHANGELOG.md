@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/render-pixi@0.1.0-alpha.7...@takten/render-pixi@0.1.0-alpha.8) (2026-12-29)
+
+
+### Features
+
+* ship spatial lighting, layered navigation, story and cinematic tools ([ed078b1](https://github.com/Cyenoch/takten/commit/ed078b1253bdcd37d7f768afe75d6b265c65fabd))
+
+
+### Bug Fixes
+
+* align sequence previews, nested loop events and spatial boundaries ([7be408a](https://github.com/Cyenoch/takten/commit/7be408a90320122f3103fc344f22bc3b286212c9))
+* align shadow coverage, preview revisions and movie playback ([2249ed6](https://github.com/Cyenoch/takten/commit/2249ed69ffc5edf610c58ed00b02f372dcbd72ae))
+* stabilize spatial queries, waypoint arrival and camera rendering ([ec3e92d](https://github.com/Cyenoch/takten/commit/ec3e92d48d511dfb9e568e6d8d6a6e800549c4fb))
+
 ## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/render-pixi@0.1.0-alpha.6...@takten/render-pixi@0.1.0-alpha.7) (2026-12-28)
 
 

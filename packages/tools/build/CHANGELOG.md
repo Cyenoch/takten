@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.0-alpha.11](https://github.com/Cyenoch/takten/compare/@takten/build@0.1.0-alpha.10...@takten/build@0.1.0-alpha.11) (2026-12-29)
+
+
+### Features
+
+* ship spatial lighting, layered navigation, story and cinematic tools ([ed078b1](https://github.com/Cyenoch/takten/commit/ed078b1253bdcd37d7f768afe75d6b265c65fabd))
+
+
+### Bug Fixes
+
+* align shadow coverage, preview revisions and movie playback ([2249ed6](https://github.com/Cyenoch/takten/commit/2249ed69ffc5edf610c58ed00b02f372dcbd72ae))
+* keep browser capture state out of shared game runtimes ([412ad2d](https://github.com/Cyenoch/takten/commit/412ad2d019d221fccb058da80258b07b951a0496))
+* record input edits separately from sampled replay data ([7b80c28](https://github.com/Cyenoch/takten/commit/7b80c2827f12623ae57448619d65f20f891e426b))
+* retain explicit cue offsets and own hot-reload input buffers ([9cdb118](https://github.com/Cyenoch/takten/commit/9cdb118069da4e12438163a47cf991a7a0ddede3))
+
 ## [0.1.0-alpha.10](https://github.com/Cyenoch/takten/compare/@takten/build@0.1.0-alpha.9...@takten/build@0.1.0-alpha.10) (2026-12-28)
 
 

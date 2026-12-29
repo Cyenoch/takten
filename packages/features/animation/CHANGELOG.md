@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/animation@0.1.0-alpha.7...@takten/animation@0.1.0-alpha.8) (2026-12-29)
+
+
+### Features
+
+* ship spatial lighting, layered navigation, story and cinematic tools ([ed078b1](https://github.com/Cyenoch/takten/commit/ed078b1253bdcd37d7f768afe75d6b265c65fabd))
+
+
+### Bug Fixes
+
+* align fixed-step cues and model poses across playback and restore ([6915356](https://github.com/Cyenoch/takten/commit/69153563fef00a92ecf3b6673b0dea68c7fe76e8))
+* align resumed frame batches with the visible timeline clock ([673169f](https://github.com/Cyenoch/takten/commit/673169f1c9dfd1cf3734f7ccec5b81150d549bd4))
+* align sequence previews, nested loop events and spatial boundaries ([7be408a](https://github.com/Cyenoch/takten/commit/7be408a90320122f3103fc344f22bc3b286212c9))
+* dispatch nested timeline events at exact authored boundaries ([87cb2c5](https://github.com/Cyenoch/takten/commit/87cb2c54561e689751f4e684872fad0142ed1429))
+* keep restored poses, navigation and recovered saves consistent ([a750e59](https://github.com/Cyenoch/takten/commit/a750e599f0099251a81715511fa5b755766e4033))
+* keep scrubbed cues on time and verify save prefixes before cleanup ([b96eff7](https://github.com/Cyenoch/takten/commit/b96eff74973d2895309eb596bb4eacd94a3293fa))
+* prepare committed model drivers before sampling step input ([1826107](https://github.com/Cyenoch/takten/commit/18261073783be7992d4bf0b27430c18d68c5dafd))
+* rebuild restored animation layers and protect committed save chunks ([c09f0ca](https://github.com/Cyenoch/takten/commit/c09f0ca228b49b7aa02e23b72279c42f8f67150d))
+* resolve finite terrain edges and keep playback on the same loop clock ([69cbb89](https://github.com/Cyenoch/takten/commit/69cbb89ce3f303a44723e0fa20f3e67e1f99e8b4))
+* resolve frame offsets after joining timeline batches ([7e203d7](https://github.com/Cyenoch/takten/commit/7e203d716190e40aaeb0397de31f1e748e26a0a3))
+* retain explicit cue offsets and own hot-reload input buffers ([9cdb118](https://github.com/Cyenoch/takten/commit/9cdb118069da4e12438163a47cf991a7a0ddede3))
+* retain the fractional playhead between timeline samples ([e99d3e1](https://github.com/Cyenoch/takten/commit/e99d3e17a20b5ec07eaeb47ab6ed584a3c525ca6))
+* sample repeated frame intervals and terrain edges consistently ([7ba4c07](https://github.com/Cyenoch/takten/commit/7ba4c0721567902db63b4e5c575e2fcaf0639b31))
+* sample timeline tracks and animation contacts from committed clocks ([a23e60b](https://github.com/Cyenoch/takten/commit/a23e60b1574ed3a5c8e5b59bc46def431fc9d180))
+
 ## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/animation@0.1.0-alpha.6...@takten/animation@0.1.0-alpha.7) (2026-12-28)
 
 
