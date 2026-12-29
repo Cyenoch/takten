@@ -75,6 +75,17 @@ function firstEdge(origin: number, speed: number, center: number, spacing: numbe
   return edgeTime(origin, speed, index, center, spacing) <= t ? index + Math.sign(speed) : index;
 }
 
+// Evaluate the edge itself. Rounding onto either adjacent triangle can move
+// a sloping 01–10 diagonal above or below a horizontal ray.
+function edgeHeight(field: Heightfield3D, u: number, v: number) {
+  if (Number.isInteger(u) || Number.isInteger(v)) return sampleHeight(field, u, v);
+  const column = Math.floor(u);
+  const base = column * (field.rows + 1) + Math.floor(v);
+  const h01 = field.heights[base + 1]!;
+  const h10 = field.heights[base + field.rows + 1]!;
+  return h01 + (h10 - h01) * (u - column);
+}
+
 /** Highest world Y at or below maxY. An optional output receives the upward world face normal. */
 export function heightfieldWorldY(
   field: Heightfield3D,
@@ -170,21 +181,21 @@ function verticalNormal(
   }
 }
 
-// Return the incident plane constant (normal · point). A grazing query also
-// checks for a non-facing neighbour without overwriting the incoming normal.
+// Triangles sharing a point are coplanar exactly when their slopes match.
+// The second query compares all neighbours without changing the incident normal.
 function incidentFace(
   { columns, rows, heights, width, depth }: Heightfield3D,
   u: number,
   v: number,
   error: number,
-  output: Vec3 | "non-facing",
+  normal: Vec3,
+  query: "incident" | "different-plane" = "incident",
   du = 0,
   dv = 0,
   dy?: number,
   diagonalSide = 0,
   level?: number,
 ) {
-  const front = output !== "non-facing";
   for (let i = Math.max(0, Math.ceil(u) - 1); i <= u && i < columns; i++) {
     for (let j = Math.max(0, Math.ceil(v) - 1); j <= v && j < rows; j++) {
       const base = i * (rows + 1) + j;
@@ -201,22 +212,24 @@ function incidentFace(
         continue;
       const projected = u - i + (v - j) - 1;
       const side = Math.abs(projected) <= error ? diagonalSide : projected;
-      const lower =
-        side <= 0 && (dy === undefined || facing((h10 - h00) * du, (h01 - h00) * dv, dy) === front);
-      if (
-        !lower &&
-        (side < 0 || (dy !== undefined && facing((h11 - h01) * du, (h11 - h10) * dv, dy) !== front))
-      )
-        continue;
-      const nx = lower ? h00 - h10 : h01 - h11;
-      const nz = lower ? h00 - h01 : h10 - h11;
-      if (front) {
-        output.x = (nx * columns) / width;
-        output.y = 1;
-        output.z = (nz * rows) / depth;
+      const first = side > 0 ? 1 : 0;
+      const last = side < 0 ? 0 : 1;
+      for (let triangle = first; triangle <= last; triangle++) {
+        const nx = triangle === 0 ? h00 - h10 : h01 - h11;
+        const nz = triangle === 0 ? h00 - h01 : h10 - h11;
+        if (dy !== undefined && !facing(-nx * du, -nz * dv, dy)) continue;
+        const x = (nx * columns) / width;
+        const z = (nz * rows) / depth;
+        if (query === "different-plane") {
+          if (x === normal.x && z === normal.z) continue;
+        } else {
+          normal.x = x;
+          normal.y = 1;
+          normal.z = z;
+        }
+        // Both triangles contain 01. Evaluate its dot product in grid units.
+        return h01 + nx * (i - columns / 2) + nz * (j + 1 - rows / 2);
       }
-      // Both triangles contain 01. Evaluate its dot product in grid units.
-      return h01 + nx * (i - columns / 2) + nz * (j + 1 - rows / 2);
     }
   }
   return undefined;
@@ -368,6 +381,7 @@ function trace(
         hz,
         errorU + errorV,
         face,
+        "incident",
         du,
         dv,
         touching ? dy : undefined,
@@ -392,18 +406,28 @@ function trace(
           edge = edgeTime(originU, speedU, fx, centerU, width);
         else if (touching && Number.isInteger(fz) && dz !== 0)
           edge = edgeTime(originV, speedV, fz, centerV, depth);
-        // Use the edge only where the surface falls away or runs parallel.
-        // An unbroken plane keeps its plane distance even at a seam.
-        if (
-          dy === 0 &&
-          touching &&
-          Math.abs((edge - t) * du) <= errorU &&
-          Math.abs((edge - t) * dv) <= errorV &&
-          incidentFace(field, fx, fz, errorU + errorV, "non-facing", du, dv, 0) !== undefined
-        ) {
-          // Anchor the incident plane at the crest. A lower ray meets it before the edge.
-          const h = heightfieldAt(field, px + dx * edge, pz + dz * edge);
-          if (h !== undefined && h >= py) hit = edge + (h - py) / speed;
+        // A finite edge or a change of slope fixes the contact in local space.
+        // Internal seams on a single plane retain the board's dot-product order.
+        const rimX = fx === 0 || fx === columns;
+        const rimZ = fz === 0 || fz === rows;
+        if (dy === 0 && touching) {
+          const edgeU = ((px + dx * edge) / width + 0.5) * columns;
+          const edgeV = ((pz + dz * edge) / depth + 0.5) * rows;
+          if (
+            Math.abs(edgeU - fx) <= errorU &&
+            Math.abs(edgeV - fz) <= errorV &&
+            ((rimX && dx !== 0) ||
+              (rimZ && dz !== 0) ||
+              incidentFace(field, fx, fz, errorU + errorV, face, "different-plane") !== undefined)
+          ) {
+            const h = edgeHeight(
+              field,
+              Number.isInteger(fx) ? fx : edgeU,
+              Number.isInteger(fz) ? fz : edgeV,
+            );
+            // A higher ray clears the incoming face. A lower ray meets it before the edge.
+            hit = h < py ? Infinity : edge + (h - py) / speed;
+          }
         }
         let contact: number | undefined;
         if (hit === t || (touching && t === 0 && heightfieldAt(field, px, pz) === py)) contact = t;
@@ -415,8 +439,7 @@ function trace(
         ) {
           // The inverse transform can move the same point past a clip endpoint.
           const clipped = hit < near || hit > far;
-          const perimeter = fx === 0 || fx === columns || fz === 0 || fz === rows;
-          if (clipped && (t === near || t === far) && canRoundClip(local, face, perimeter)) {
+          if (clipped && (t === near || t === far) && canRoundClip(local, face, rimX || rimZ)) {
             contact = t;
           } else if (edge === t) {
             // A crest may only touch the ray at the edge. Test the authored

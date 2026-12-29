@@ -204,19 +204,17 @@ test("level and sloping triangles keep the plane distance at and next to each cl
 test("a horizontal ray preserves the shared distance to a lifted sloping plane", () => {
   const local = affine3D.identity();
   const direction = { x: 1, y: 0, z: 0 };
-  // The plane y = 1 + x/2 coincides with the board inside a cell and on its edges.
+  // The plane y = 1 + x/2 coincides with the board across internal grid and diagonal seams.
   for (const [x, distance] of [
     [0.1, 0.8999999999999999],
     [0.3, 0.7000000000000002],
   ] as const) {
-    for (const [width, z] of [
-      [32, 0],
-      [32, -1],
-      [2, 0],
+    for (const [width, columns, heights, z] of [
+      [32, 1, [-7, -7, 9, 9], 0],
+      [32, 1, [-7, -7, 9, 9], -1],
+      [4, 4, [0, 0, 0.5, 0.5, 1, 1, 1.5, 1.5, 2, 2], 0],
     ] as const) {
-      const low = 1 - width / 4;
-      const high = 1 + width / 4;
-      const field = { width, depth: 32, columns: 1, rows: 1, heights: [low, low, high, high] };
+      const field = { width, depth: 32, columns, rows: 1, heights };
       const origin = { x, y: 1.5, z };
       const ray = { origin, direction, near: 0.1, far: 8 };
       expect(heightfieldRayDistance(field, local, ray)).toBe(distance);
@@ -225,6 +223,50 @@ test("a horizontal ray preserves the shared distance to a lifted sloping plane",
       );
     }
   }
+});
+
+test("a horizontal ray meets a finite boundary or a change of slope at the edge time", () => {
+  const local = affine3D.identity();
+  const direction = { x: 1, y: 0, z: 0 };
+  // Both sides of the interior edge rise toward +X, at different rates.
+  for (const [width, columns, heights, x, y, distance] of [
+    [3, 1, [0, 0, 1, 1], -0.5, 1, 2],
+    [5, 1, [0, 0, 1, 1], 2.25, 1, 0.25],
+    [2, 1, [0.5, 0.5, 1.5, 1.5], 0.1, 1.5, 0.9],
+    [2, 1, [0.5, 0.5, 1.5, 1.5], 0.3, 1.5, 0.7],
+    [2, 1, [0, 0, 1, 3], 0, 2, 1],
+    [3, 2, [0, 0, 1, 1, 3, 3], -1, 1, 1],
+  ] as const) {
+    const field = { width, depth: 2, columns, rows: 1, heights };
+    const origin = { x, y, z: 0 };
+    const hit = (near: number, far: number) =>
+      heightfieldRayDistance(field, local, { origin, direction, near, far });
+    const step = distance * Number.EPSILON;
+    expect(hit(0, 4)).toBe(distance);
+    expect(hit(0, distance)).toBe(distance);
+    expect(hit(distance, 4)).toBe(distance);
+    expect(hit(distance, distance)).toBe(distance);
+    expect(hit(0, distance - step / 2)).toBeUndefined();
+    expect(hit(distance + step, 4)).toBeUndefined();
+    if (columns === 1) {
+      origin.y += y * Number.EPSILON;
+      expect(hit(0, 4)).toBeUndefined();
+    }
+  }
+});
+
+test("a coplanar grid seam uses the board distance even when the slope rounds", () => {
+  const field = { width: 3, depth: 2, columns: 2, rows: 1, heights: [0, 0, 2, 2, 4, 4] };
+  const local = affine3D.identity();
+  const origin = { x: -1, y: 2, z: 0 };
+  const direction = { x: 1, y: 0, z: 0 };
+  const hit = (near: number, far: number) =>
+    heightfieldRayDistance(field, local, { origin, direction, near, far });
+  // A board on y = 2 + 4x/3 reaches this seam just below the exact grid time.
+  const distance = 0.9999999999999998;
+  expect(hit(0, 2)).toBe(distance);
+  expect(hit(distance, distance)).toBe(distance);
+  expect(hit(1, 2)).toBeUndefined();
 });
 
 test("a ray along a grid line keeps its distance when clipped just before the contact", () => {

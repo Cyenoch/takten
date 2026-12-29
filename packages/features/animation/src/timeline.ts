@@ -295,8 +295,19 @@ interface SubClipRuntime {
 // An event's local time is rootTime × rate + offset. Exact decimal endpoints
 // let nested cuts distinguish the final marker from the first excluded one.
 const ClipTime = Big();
+// Leave enough fractional digits for a reciprocal safe-integer step rate
+// and a full double-precision sample after the decimal point.
+ClipTime.DP = 40;
 const zero = ClipTime(0);
 const one = ClipTime(1);
+
+// Use the same time base for a step and a period, even when their decimal
+// expansions repeat. Only an exact round trip identifies a fixed rate.
+function clockSpan(seconds: number): Big {
+  if (seconds >= 1 || seconds === 0) return ClipTime(seconds);
+  const rate = Math.round(1 / seconds);
+  return Number.isSafeInteger(rate) && 1 / rate === seconds ? one.div(rate) : ClipTime(seconds);
+}
 
 interface EventWindow {
   readonly start: Big;
@@ -678,7 +689,8 @@ export class UnifiedTimelinePlayer {
   private readonly onMarker: ((event: TimelineMarkerEvent) => void) | undefined;
   private readonly onCue: ((event: TimelineCueEvent) => void) | undefined;
   private cursor = zero;
-  private ticksPerSecond = 1;
+  private loopStart = zero;
+  private readonly period: Big;
   private _atStart = true;
   private _epoch = 0;
   private _disposed = false;
@@ -691,6 +703,7 @@ export class UnifiedTimelinePlayer {
       ? timeline
       : compileTimeline(timeline, options.file);
     this.duration = this.timeline.duration;
+    this.period = clockSpan(this.duration);
     this.loop = this.timeline.loop;
     this.onMarker = options.onMarker;
     this.onCue = options.onCue;
@@ -767,10 +780,7 @@ export class UnifiedTimelinePlayer {
   }
 
   get time(): number {
-    const ticks = this.cursor.toNumber();
-    if (this.ticksPerSecond === 1) return ticks;
-    if (Number.isSafeInteger(ticks) && this.cursor.eq(ticks)) return ticks / this.ticksPerSecond;
-    return this.cursor.div(this.ticksPerSecond).toNumber();
+    return this.cursor.toNumber();
   }
 
   get isFinished(): boolean {
@@ -781,7 +791,7 @@ export class UnifiedTimelinePlayer {
   reset(): void {
     this._epoch++;
     this.cursor = zero;
-    this.ticksPerSecond = 1;
+    this.loopStart = zero;
     this._atStart = true;
     for (let i = 0; i < this.uniqueAdapters.length; i++) {
       this.uniqueAdapters[i]!.reset?.();
@@ -800,15 +810,16 @@ export class UnifiedTimelinePlayer {
       );
     }
     const scrub = Boolean(options?.scrub);
+    this.loopStart = zero;
+    const target = this.playbackTarget(clockSpan(time));
     if (!scrub && time > this.time && !this.isFinished) {
-      this.advanceTo(ClipTime(time));
+      this.advanceTo(target);
       return;
     }
     this._epoch++;
-    this.ticksPerSecond = 1;
     this.cursor =
       this.loop === "loop" && this.duration > 0
-        ? ClipTime(time).mod(this.duration)
+        ? target.mod(this.period)
         : ClipTime(Math.min(time, this.duration));
     this._atStart = this.cursor.eq(0);
     this.applyState(this.time, scrub);
@@ -823,21 +834,7 @@ export class UnifiedTimelinePlayer {
       );
     }
     if (dt === 0 || this.isFinished) return;
-    // Count whole fixed steps. Summing the decimal spelling of 1 / 60 can
-    // otherwise leave frame 48 just short of a cue at 0.8 seconds.
-    const rate = Math.round(1 / dt);
-    if (Number.isSafeInteger(rate) && dt === 1 / rate) {
-      const ticks =
-        rate === this.ticksPerSecond
-          ? this.cursor
-          : this.cursor.times(rate).div(this.ticksPerSecond);
-      this.advanceTo(ticks.plus(1), rate);
-    } else {
-      this.advanceTo(
-        this.cursor.plus(ClipTime(dt).times(this.ticksPerSecond)),
-        this.ticksPerSecond,
-      );
-    }
+    this.advanceTo(this.playbackTarget(this.loopStart.plus(this.cursor).plus(clockSpan(dt))));
   }
 
   dispose(): void {
@@ -849,28 +846,38 @@ export class UnifiedTimelinePlayer {
     }
   }
 
-  /** Round once at the sampled clock, so cues and tracks see the same instant. */
-  private advanceTo(target: Big, rate = 1): void {
+  // Both a fixed-step clock and a caller passing n * duration can land
+  // exactly on a loop boundary. Compare before subtracting earlier cycles.
+  private playbackTarget(target: Big): Big {
+    if (this.loop !== "loop" || this.duration === 0) return target;
+    const elapsed = target.toNumber();
+    if (elapsed < this.duration) return target;
+    const cycles = Math.round(elapsed / this.duration);
+    if (cycles < 1 || !Number.isSafeInteger(cycles)) return target;
+    if (elapsed === cycles * this.duration || target.div(cycles).toNumber() === this.duration)
+      return this.period.times(cycles);
+    return target;
+  }
+
+  private advanceTo(target: Big): void {
     const epoch = ++this._epoch;
     for (;;) {
       const prev = this.time;
       const wasAtStart = this._atStart;
-      this.ticksPerSecond = rate;
-      this.cursor = target;
-      const sampled = this.time;
-      const atEnd = sampled >= this.duration;
-      if (atEnd) {
-        this.cursor = ClipTime(this.duration);
-        this.ticksPerSecond = 1;
-      }
+      const end = this.loopStart.plus(this.period);
+      const atEnd = this.loop === "loop" ? target.gte(end) : target.toNumber() >= this.duration;
+      this.cursor = atEnd ? this.period : target.minus(this.loopStart);
       this._atStart = false;
-      if (!this.fireWindow(prev, atEnd ? this.duration : sampled, wasAtStart, epoch)) return;
+      if (!this.fireWindow(prev, this.time, wasAtStart, epoch)) return;
       if (!atEnd || this.loop === "none" || this.duration === 0) break;
       this.cursor = zero;
       this._atStart = true;
-      // A rounded closing frame has no visible remainder to start the next pass.
-      if (sampled === this.duration) break;
-      target = target.minus(ClipTime(this.duration).times(rate));
+      // Exact arrivals defer the next opening marker until the next advance.
+      if (target.eq(end)) {
+        this.loopStart = zero;
+        break;
+      }
+      this.loopStart = end;
     }
     this.applyState(this.time, false);
   }

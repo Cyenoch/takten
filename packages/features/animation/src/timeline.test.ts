@@ -780,6 +780,33 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
     expect(events).toEqual(["open", "close", "open"]);
   });
 
+  test("crossing multiple cycles plays each opening sound once in bulk or at fixed rate", () => {
+    for (const [duration, rate, frames] of [
+      [1 / 12, 6, 1],
+      [1 / 12, 12, 2],
+      [53 / 120, 60, 53],
+    ] as const) {
+      const sounds: string[] = [];
+      const player = createUnifiedTimelinePlayer(
+        {
+          duration,
+          loop: "loop",
+          cues: [{ time: 0, target: { kind: "audio", id: "click.wav", property: "play" } }],
+        },
+        {
+          adapters: {
+            audio: createAudioCueTimelineAdapter({ onCue: (cue) => sounds.push(cue.sound) }),
+          },
+        },
+      );
+      for (let i = 0; i < frames; i++) player.advance(1 / rate);
+      expect(player.time).toBe(0);
+      expect(sounds).toEqual(["click.wav", "click.wav"]);
+      player.advance(1 / 60);
+      expect(sounds).toHaveLength(3);
+    }
+  });
+
   test("a loop restart follows simultaneous cues even when the step spans the boundary", () => {
     const target = { kind: "subclip", id: "actor", property: "timeline" };
     const loop = { target, clip: "run", start: 0, speed: 1.1 };
