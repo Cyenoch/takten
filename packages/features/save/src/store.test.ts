@@ -598,6 +598,105 @@ describe("crashes", () => {
     expect(await runSave(store.load(Page, "other"))).toMatchObject({ status: "ok", value });
     await store.dispose();
   });
+
+  for (const stage of ["first write", "partial trim"]) {
+    test(`cancelling a replacement during its ${stage} keeps the old tail discoverable`, async () => {
+      const Page = defineSave("page", 1, Schema.Struct({ text: Schema.String }), { history: 0 });
+      const sandbox = createSandboxStorage();
+      const { get, set, remove } = sandbox;
+      const host = { storage: { get, set, remove }, lock: "none" } as const;
+      const first = open(host);
+      sandbox.injectNextHalfWrite(7);
+      await expect(
+        runSave(first.save(Page, "main", { text: "a".repeat(610_000) })),
+      ).rejects.toThrow("power loss");
+      await first.dispose();
+      sandbox.clearFaults();
+
+      const paused = Deferred.makeUnsafe<void>();
+      const release = Deferred.makeUnsafe<void>();
+      const wait = Effect.andThen(Deferred.succeed(paused, undefined), Deferred.await(release));
+      const retry = open({
+        lock: "none",
+        storage: {
+          get,
+          set: (key, value) =>
+            stage === "first write" && key.endsWith("/main/0/0")
+              ? Effect.andThen(set(key, value), wait)
+              : set(key, value),
+          remove: (key) =>
+            stage === "partial trim" && key.endsWith("/main/0/2")
+              ? Effect.andThen(remove(key), wait)
+              : remove(key),
+        },
+      });
+      await runSave(
+        Effect.gen(function* () {
+          const text = stage === "first write" ? "b".repeat(310_000) : "short";
+          const saving = yield* Effect.forkChild(retry.save(Page, "main", { text }));
+          yield* Deferred.await(paused);
+          saving.interruptUnsafe();
+          yield* Deferred.succeed(release, undefined);
+          const exit = yield* Fiber.await(saving);
+          expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+        }),
+      );
+      await retry.dispose();
+      const reader = open(host);
+      await runSave(reader.deleteAll());
+      expect([...sandbox.entries().keys()].filter((key) => key.startsWith("save/p/ann/"))).toEqual(
+        [],
+      );
+      await reader.dispose();
+    });
+  }
+
+  for (const listed of [true, false]) {
+    for (const locked of [true, false]) {
+      test(`a failed retry releases interrupted chunks for other slots (listKeys: ${listed}, lock: ${locked})`, async () => {
+        const Page = defineSave("page", 1, Schema.Struct({ text: Schema.String }), { history: 0 });
+        const sandbox = createSandboxStorage({ maxTotalBytes: 350_000 });
+        const { get, set, remove, listKeys } = sandbox;
+        const host: SaveHost = {
+          storage: { get, set, remove, ...(listed && { listKeys }) },
+          lock: locked ? (_name, task) => task() : "none",
+        };
+        const first = open(host);
+        await runSave(first.save(Page, "independent", { text: "seed" }));
+        // Cut power at directory publication, after indexing on opaque hosts and writing both chunks.
+        sandbox.injectNextHalfWrite(listed ? 2 : 4);
+        await expect(
+          runSave(first.save(Page, "main", { text: "a".repeat(310_000) })),
+        ).rejects.toThrow("power loss");
+        await first.dispose();
+        sandbox.clearFaults();
+
+        const retry = open(host);
+        expect((await runSave(retry.load(Page, "main"))).status).toBe("empty");
+        for (let i = 0; i < 2; i++) {
+          const failed = retry.save(Page, "main", { text: "b".repeat(380_000) });
+          expect((await failure(failed)).code).toBe("FULL");
+        }
+        await retry.dispose();
+
+        const reader = open(host);
+        expect(await runSave(reader.load(Page, "independent"))).toMatchObject({
+          value: { text: "seed" },
+        });
+        const value = { text: "c".repeat(345_000) };
+        await runSave(reader.save(Page, "independent", value));
+        expect(await runSave(reader.load(Page, "independent"))).toMatchObject({
+          status: "ok",
+          value,
+        });
+        await runSave(reader.deleteAll());
+        expect(
+          [...sandbox.entries().keys()].filter((key) => key.startsWith("save/p/ann/")),
+        ).toEqual([]);
+        await reader.dispose();
+      });
+    }
+  }
 });
 
 describe("damage", () => {

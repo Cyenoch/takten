@@ -16,7 +16,8 @@ type Storage = Pick<PlatformStorage, "get" | "set" | "remove">;
 
 export interface StagedChunks {
   readonly chunks: readonly string[];
-  written: number;
+  /** Present once the first write succeeds, including any older pieces still in place. */
+  staged?: readonly (string | null)[];
 }
 
 /** The directory must know the exact chunk count before any payload is written. */
@@ -42,12 +43,21 @@ export const writeChunks = Effect.fnUntraced(function* <E>(
   first = true,
 ): Effect.fn.Return<void, PlatformError | E> {
   const { chunks } = payload;
-  // A damaged payload can have a tail even when its head was lost. Only the
-  // range observed before our first write is eligible for trimming.
-  const end = yield* chunkEnd(storage, key, chunks.length);
+  // A failed replacement must remove the old tail before the head that opaque
+  // stores use to find it. Capture the covered pieces and the first excess one.
+  const tail = yield* Effect.forEach(chunks, (_, i) => storage.get(`${key}/${i + 1}`), {
+    concurrency: 2,
+  });
+  // Chunk zero becomes our responsibility only once its replacement succeeds.
+  const staged = [null, ...tail];
+  while (staged.at(-1) !== null) staged.push(yield* storage.get(`${key}/${staged.length}`));
+  staged.pop();
   // Recheck before starting the batch and before replacing any existing bytes.
   // Reading the whole directory for every empty destination is quadratic.
-  if (confirm && (first || end > chunks.length || (yield* storage.get(`${key}/0`)) !== null))
+  if (
+    confirm &&
+    (first || staged.some((piece) => piece !== null) || (yield* storage.get(`${key}/0`)) !== null)
+  )
     yield* confirm;
   for (const [index, chunk] of chunks.entries()) {
     if (confirm && index > 0) yield* confirm;
@@ -57,16 +67,21 @@ export const writeChunks = Effect.fnUntraced(function* <E>(
     yield* Effect.uninterruptible(
       Effect.tap(
         write,
-        Effect.sync(() => payload.written++),
+        Effect.sync(() => {
+          staged[index] = chunk;
+          payload.staged = staged;
+        }),
       ),
     );
   }
-  if (end > chunks.length) {
+  if (staged.length > chunks.length) {
     yield* removeChunks(storage, key, {
       from: chunks.length,
-      count: end,
+      count: staged.length,
+      expected: staged,
       keep: confirm && Effect.as(confirm, chunks.length),
     });
+    staged.length = chunks.length;
   }
 });
 
@@ -116,14 +131,19 @@ export const removeChunks = Effect.fnUntraced(function* <E = never>(
   }: {
     readonly from?: number;
     readonly count?: number;
-    readonly expected?: readonly string[];
+    readonly expected?: readonly (string | null)[];
     readonly keep?: Effect.Effect<number, E>;
   },
 ): Effect.fn.Return<void, PlatformError | E> {
   const end = count ?? (yield* chunkEnd(storage, key, from));
   // The last one first: an interrupted removal must not leave pieces nobody finds.
   for (let i = end - 1; i >= from; i--) {
-    if (expected && (yield* storage.get(`${key}/${i}`)) !== expected[i]) return;
+    if (expected) {
+      // The previous trim may already have removed part of the suffix before cancellation.
+      const current = yield* storage.get(`${key}/${i}`);
+      if (current === null) continue;
+      if (current !== expected[i]) return;
+    }
     if (keep && i < (yield* keep)) return;
     yield* Effect.uninterruptible(storage.remove(`${key}/${i}`));
   }

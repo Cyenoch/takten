@@ -201,6 +201,32 @@ test("level and sloping triangles keep the plane distance at and next to each cl
   }
 });
 
+test("a horizontal ray preserves the shared distance to a lifted sloping plane", () => {
+  const local = affine3D.identity();
+  const direction = { x: 1, y: 0, z: 0 };
+  // The plane y = 1 + x/2 coincides with the board inside a cell and on its edges.
+  for (const [x, distance] of [
+    [0.1, 0.8999999999999999],
+    [0.3, 0.7000000000000002],
+  ] as const) {
+    for (const [width, z] of [
+      [32, 0],
+      [32, -1],
+      [2, 0],
+    ] as const) {
+      const low = 1 - width / 4;
+      const high = 1 + width / 4;
+      const field = { width, depth: 32, columns: 1, rows: 1, heights: [low, low, high, high] };
+      const origin = { x, y: 1.5, z };
+      const ray = { origin, direction, near: 0.1, far: 8 };
+      expect(heightfieldRayDistance(field, local, ray)).toBe(distance);
+      expect(heightfieldRayDistance(field, local, { ...ray, near: distance, far: distance })).toBe(
+        distance,
+      );
+    }
+  }
+});
+
 test("a ray along a grid line keeps its distance when clipped just before the contact", () => {
   const field = { width: 3, depth: 3, columns: 1, rows: 2, heights: [-1, -1, -1, 1, 1, 1] };
   const local = affine3D.identity();
@@ -266,6 +292,36 @@ test("the same ridge hit stays inside a closed ray interval on rectangular cells
       expect(hit(1, 1)).toBe(1);
       expect(hit(0, 1 - Number.EPSILON)).toBeUndefined();
       expect(hit(1 + Number.EPSILON, 2)).toBeUndefined();
+    }
+  }
+});
+
+test("a horizontal ray keeps the exact crossing of diagonal and grid ridges", () => {
+  const local = affine3D.identity();
+  // The diagonal z = -3x and the grid edge z = -1.5 both pass through (0.5, 1, -1.5).
+  for (const [rows, heights] of [
+    [1, [0, 1, 1, 0]],
+    [4, [0, 1, 0, 0, 0, 0, 1, 0, 0, 0]],
+  ] as const) {
+    const field = { width: 2, depth: 6, columns: 1, rows, heights };
+    for (const dz of [1, -1]) {
+      const origin = { x: 0.5, y: 1, z: -1.5 - dz };
+      const direction = { x: 0, y: 0, z: dz };
+      const normal = { x: 0, y: 0, z: 0 };
+      const hit = (near: number, far: number) =>
+        heightfieldRayDistance(field, local, { origin, direction, near, far }, undefined, normal);
+      expect(hit(1, 2)).toBe(1);
+      expect(Math.sign(normal.z)).toBe(-dz);
+      expect(hit(0, 2)).toBe(1);
+      expect(hit(1 - Number.EPSILON / 2, 2)).toBe(1);
+      expect(hit(0, 1)).toBe(1);
+      expect(hit(1, 1)).toBe(1);
+      expect(hit(1 + Number.EPSILON, 2)).toBeUndefined();
+      expect(hit(0, 1 - Number.EPSILON / 2)).toBeUndefined();
+      origin.y += Number.EPSILON;
+      expect(hit(0, 2)).toBeUndefined();
+      origin.y = 1 - Number.EPSILON / 2;
+      expect(hit(0, 2)).toBeLessThan(1);
     }
   }
 });

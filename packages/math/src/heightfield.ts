@@ -54,10 +54,6 @@ function enter(at: number, speed: number, half: number) {
   return Math.abs(at) <= half ? -Infinity : Infinity;
 }
 
-function firstEdge(at: number, speed: number, limit: number) {
-  return speed > 0 ? Math.max(0, Math.floor(at) + 1) : Math.min(limit, Math.ceil(at) - 1);
-}
-
 function gridCoordinate(value: number, limit: number, error: number) {
   if (value <= 0) return 0;
   if (value >= limit) return limit;
@@ -67,8 +63,16 @@ function gridCoordinate(value: number, limit: number, error: number) {
 
 // Keep the grid centre separate so a fractional ray origin survives subtraction
 // at the crest. A ray travelling along an edge never crosses it.
-function edgeTime(origin: number, speed: number, index: number, center: number) {
-  return speed === 0 ? Infinity : (index - center - origin) / speed;
+function edgeTime(origin: number, speed: number, index: number, center: number, spacing: number) {
+  return speed === 0 ? Infinity : ((index - center) * spacing - origin) / speed;
+}
+
+function firstEdge(origin: number, speed: number, center: number, spacing: number, t: number) {
+  if (speed === 0) return -1;
+  const at = (origin + speed * t) / spacing + center;
+  const index = speed > 0 ? Math.max(0, Math.ceil(at)) : Math.min(2 * center, Math.floor(at));
+  // Projecting near can round onto an edge the ray has yet to reach.
+  return edgeTime(origin, speed, index, center, spacing) <= t ? index + Math.sign(speed) : index;
 }
 
 /** Highest world Y at or below maxY. An optional output receives the upward world face normal. */
@@ -166,19 +170,21 @@ function verticalNormal(
   }
 }
 
-// Write the local face normal and return its plane constant (normal · point).
-// At a crest either incident triangle can face the ray, even without a sign change.
+// Return the incident plane constant (normal · point). A grazing query also
+// checks for a non-facing neighbour without overwriting the incoming normal.
 function incidentFace(
   { columns, rows, heights, width, depth }: Heightfield3D,
   u: number,
   v: number,
   error: number,
-  normal: Vec3,
+  output: Vec3 | "non-facing",
   du = 0,
   dv = 0,
   dy?: number,
   diagonalSide = 0,
+  level?: number,
 ) {
+  const front = output !== "non-facing";
   for (let i = Math.max(0, Math.ceil(u) - 1); i <= u && i < columns; i++) {
     for (let j = Math.max(0, Math.ceil(v) - 1); j <= v && j < rows; j++) {
       const base = i * (rows + 1) + j;
@@ -186,20 +192,29 @@ function incidentFace(
       const h01 = heights[base + 1]!;
       const h10 = heights[base + rows + 1]!;
       const h11 = heights[base + rows + 2]!;
+      // A horizontal ray outside the cell's height range cannot touch a crest,
+      // even when projection roundoff puts it on the extended face plane.
+      if (
+        level !== undefined &&
+        (level > Math.max(h00, h01, h10, h11) || level < Math.min(h00, h01, h10, h11))
+      )
+        continue;
       const projected = u - i + (v - j) - 1;
       const side = Math.abs(projected) <= error ? diagonalSide : projected;
       const lower =
-        side <= 0 && (dy === undefined || facing((h10 - h00) * du, (h01 - h00) * dv, dy));
+        side <= 0 && (dy === undefined || facing((h10 - h00) * du, (h01 - h00) * dv, dy) === front);
       if (
         !lower &&
-        (side < 0 || (dy !== undefined && !facing((h11 - h01) * du, (h11 - h10) * dv, dy)))
+        (side < 0 || (dy !== undefined && facing((h11 - h01) * du, (h11 - h10) * dv, dy) !== front))
       )
         continue;
       const nx = lower ? h00 - h10 : h01 - h11;
       const nz = lower ? h00 - h01 : h10 - h11;
-      normal.x = (nx * columns) / width;
-      normal.y = 1;
-      normal.z = (nz * rows) / depth;
+      if (front) {
+        output.x = (nx * columns) / width;
+        output.y = 1;
+        output.z = (nz * rows) / depth;
+      }
       // Both triangles contain 01. Evaluate its dot product in grid units.
       return h01 + nx * (i - columns / 2) + nz * (j + 1 - rows / 2);
     }
@@ -297,20 +312,28 @@ function trace(
 
   // Every triangle edge is an integer crossing of grid X, Z or X + Z.
   // Recompute from the integer index to avoid drift at seams.
-  const u = (px / width) * columns;
-  const v = (pz / depth) * rows;
+  const originU = px * columns;
+  const originV = pz * rows;
+  const speedU = dx * columns;
+  const speedV = dz * rows;
+  const u = originU / width;
+  const v = originV / depth;
   const centerU = columns / 2;
   const centerV = rows / 2;
   const centerD = centerU + centerV;
-  const du = (dx / width) * columns;
-  const dv = (dz / depth) * rows;
-  const diagonal = du + dv;
-  if (!Number.isFinite(diagonal)) return;
+  const du = speedU / width;
+  const dv = speedV / depth;
+  // Clear both grid denominators before subtracting. Dividing X and Z first
+  // can put the same rectangular crest on opposite sides of a clip endpoint.
+  const spacing = width * depth;
+  const diagonalOrigin = originU * depth + originV * width;
+  const diagonalSpeed = speedU * depth + speedV * width;
+  if (!Number.isFinite(diagonalSpeed)) return;
   const errorU = (errorX * columns) / width;
   const errorV = (errorZ * rows) / depth;
-  let i = firstEdge(u + du * t + centerU, du, columns);
-  let j = firstEdge(v + dv * t + centerV, dv, rows);
-  let k = firstEdge(u + v + diagonal * t + centerD, diagonal, columns + rows);
+  let i = firstEdge(originU, speedU, centerU, width, t);
+  let j = firstEdge(originV, speedV, centerV, depth, t);
+  let k = firstEdge(diagonalOrigin, diagonalSpeed, centerD, spacing, t);
   let before = 0;
   let previous = t;
   let face = normal;
@@ -336,9 +359,9 @@ function trace(
       face ??= { x: 0, y: 1, z: 0 };
       // Projected coordinates can round onto a crest just after it was clipped.
       const diagonalTime = touching
-        ? edgeTime(u + v, diagonal, Math.round(fx + fz), centerD)
+        ? edgeTime(diagonalOrigin, diagonalSpeed, Math.round(fx + fz), centerD, spacing)
         : Infinity;
-      const side = diagonalTime === Infinity ? 0 : (t - diagonalTime) * diagonal;
+      const side = diagonalTime === Infinity ? 0 : (t - diagonalTime) * diagonalSpeed;
       const plane = incidentFace(
         field,
         hx,
@@ -349,6 +372,7 @@ function trace(
         dv,
         touching ? dy : undefined,
         side,
+        dy === 0 ? py : undefined,
       );
       if (plane !== undefined) {
         // Compose the plane before evaluating the ray, so a shear can cancel
@@ -358,15 +382,29 @@ function trace(
         const nz = local.m02 * face.x + local.m12 + local.m22 * face.z;
         const offset = local.m03 * face.x + local.m13 + local.m23 * face.z;
         const speed = nx * d.x + ny * d.y + nz * d.z;
-        // A level grazing ray can run at the exact height of the crest.
-        // Otherwise keep the same dot-product order as a planar support.
-        const numerator =
-          dy === 0
-            ? plane - (ny * y + offset) - (nx * x + nz * z)
-            : plane - (nx * x + ny * y + nz * z + offset);
+        // Use the same dot-product order as a planar support, including level rays.
+        const numerator = plane - (nx * x + ny * y + nz * z + offset);
         // A fixed projection onto a vertex already has the exact plane height.
         const vertex = dx === 0 && dz === 0 && Number.isInteger(fx) && Number.isInteger(fz);
-        const hit = vertex ? (field.heights[fx * (rows + 1) + fz]! - py) / dy : numerator / speed;
+        let hit = vertex ? (field.heights[fx * (rows + 1) + fz]! - py) / dy : numerator / speed;
+        let edge = diagonalTime;
+        if (touching && Number.isInteger(fx) && dx !== 0)
+          edge = edgeTime(originU, speedU, fx, centerU, width);
+        else if (touching && Number.isInteger(fz) && dz !== 0)
+          edge = edgeTime(originV, speedV, fz, centerV, depth);
+        // Use the edge only where the surface falls away or runs parallel.
+        // An unbroken plane keeps its plane distance even at a seam.
+        if (
+          dy === 0 &&
+          touching &&
+          Math.abs((edge - t) * du) <= errorU &&
+          Math.abs((edge - t) * dv) <= errorV &&
+          incidentFace(field, fx, fz, errorU + errorV, "non-facing", du, dv, 0) !== undefined
+        ) {
+          // Anchor the incident plane at the crest. A lower ray meets it before the edge.
+          const h = heightfieldAt(field, px + dx * edge, pz + dz * edge);
+          if (h !== undefined && h >= py) hit = edge + (h - py) / speed;
+        }
         let contact: number | undefined;
         if (hit === t || (touching && t === 0 && heightfieldAt(field, px, pz) === py)) contact = t;
         else if (hit > previous && hit < t) contact = hit;
@@ -380,15 +418,11 @@ function trace(
           const perimeter = fx === 0 || fx === columns || fz === 0 || fz === rows;
           if (clipped && (t === near || t === far) && canRoundClip(local, face, perimeter)) {
             contact = t;
-          } else if (
-            diagonalTime === t ||
-            edgeTime(u, du, Math.round(fx), centerU) === t ||
-            edgeTime(v, dv, Math.round(fz), centerV) === t
-          ) {
+          } else if (edge === t) {
             // A crest may only touch the ray at the edge. Test the authored
             // point before accepting the rounded edge time in place of the plane.
-            const h = heightfieldAt(field, px + dx * t, pz + dz * t);
-            if (h !== undefined && (dy === 0 ? h === py : (h - py) / dy === t)) contact = t;
+            const h = dy === 0 ? undefined : heightfieldAt(field, px + dx * t, pz + dz * t);
+            if (h !== undefined && (h - py) / dy === t) contact = t;
             else if (!clipped && hit > t) contact = hit;
           }
         }
@@ -403,14 +437,17 @@ function trace(
     before = gap;
     if (t === end) return;
     previous = t;
-    const edgeX = i >= 0 && i <= columns ? edgeTime(u, du, i, centerU) : Infinity;
-    const edgeZ = j >= 0 && j <= rows ? edgeTime(v, dv, j, centerV) : Infinity;
-    const edgeD = k >= 0 && k <= columns + rows ? edgeTime(u + v, diagonal, k, centerD) : Infinity;
+    const edgeX = i >= 0 && i <= columns ? edgeTime(originU, speedU, i, centerU, width) : Infinity;
+    const edgeZ = j >= 0 && j <= rows ? edgeTime(originV, speedV, j, centerV, depth) : Infinity;
+    const edgeD =
+      k >= 0 && k <= columns + rows
+        ? edgeTime(diagonalOrigin, diagonalSpeed, k, centerD, spacing)
+        : Infinity;
     // Preserve small world heights on almost upright sheets.
     const next = Math.min(end, edgeX, edgeZ, edgeD, t < 0 ? 0 : Infinity);
-    if (next === edgeX) i += Math.sign(du);
-    if (next === edgeZ) j += Math.sign(dv);
-    if (next === edgeD) k += Math.sign(diagonal);
+    if (next === edgeX) i += Math.sign(speedU);
+    if (next === edgeZ) j += Math.sign(speedV);
+    if (next === edgeD) k += Math.sign(diagonalSpeed);
     t = Math.max(t, next);
   }
 }

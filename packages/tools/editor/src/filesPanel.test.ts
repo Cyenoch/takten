@@ -6,7 +6,7 @@ import { openWebView } from "@takten/tools-host";
 
 import { t } from "./client/messages";
 import { openEditor } from "./run";
-import { createEditorTestHost } from "./testing";
+import { createEditorTestHost, withEditorRoutes } from "./testing";
 
 setDefaultTimeout(60_000);
 
@@ -480,7 +480,21 @@ describe("FilesPanel real WebView behavior", () => {
     makeProject(project);
 
     const env = await createEditorTestHost(project);
-    const { url, token, stop } = await openEditor(env.host, 0);
+    const creating = Promise.withResolvers<void>();
+    const releaseCreate = Promise.withResolvers<void>();
+    let holdCreate = false;
+    let createCalls = 0;
+    const host = withEditorRoutes(env.host, {
+      "/_editor/code/create": (next) => async (request, path) => {
+        if (holdCreate) {
+          createCalls++;
+          creating.resolve();
+          await releaseCreate.promise;
+        }
+        return next(request, path);
+      },
+    });
+    const { url, token, stop } = await openEditor(host, 0);
     await using view = await openWebView({ width: 1280, height: 800 });
 
     const evalWait = async (expr: string, label: string, timeoutMs = 15_000) => {
@@ -735,21 +749,8 @@ describe("FilesPanel real WebView behavior", () => {
       await evalWait(`!document.querySelector('[role="dialog"]')`, "rename dialog closed");
 
       // 4. Async submit re-entrancy lock: disables controls, blocks duplicate submit, ignores Escape while in-flight, and closes upon resolution.
+      holdCreate = true;
       await view.evaluate(`(() => {
-        const origFetch = window.fetch.bind(window);
-        window.__createCalls = 0;
-        window.__releaseCreate = null;
-        window.fetch = async (input, init) => {
-          const u = typeof input === "string" ? input : input.url;
-          if (u.includes("/_editor/code/create")) {
-            window.__createCalls += 1;
-            await new Promise((resolve) => {
-              window.__releaseCreate = resolve;
-            });
-            window.fetch = origFetch;
-          }
-          return origFetch(input, init);
-        };
         document.querySelector('button[aria-label="New file"]').click();
         return true;
       })()`);
@@ -773,7 +774,7 @@ describe("FilesPanel real WebView behavior", () => {
         })()`,
         "submit in-flight create",
       );
-      await evalWait(`window.__createCalls === 1`, "create request in flight");
+      await creating.promise;
 
       const lockState = (await view.evaluate(`(() => {
         const input = document.querySelector('[role="dialog"] input');
@@ -801,9 +802,9 @@ describe("FilesPanel real WebView behavior", () => {
         dialogStillOpen: true,
       });
       await Bun.sleep(60);
-      expect(await view.evaluate(`window.__createCalls`)).toBe(1);
+      expect(createCalls).toBe(1);
 
-      await view.evaluate(`(() => { window.__releaseCreate(); return true; })()`);
+      releaseCreate.resolve();
       await evalWait(
         `!document.querySelector('[role="dialog"]') && Boolean(document.querySelector('[role="treeitem"][title="src/lockedCreate.ts"]'))`,
         "dialog closes and file appears after create resolves",
@@ -880,6 +881,7 @@ describe("FilesPanel real WebView behavior", () => {
       })()`);
       await evalWait(`!document.querySelector('[role="menu"]')`, "closed file context menu");
     } finally {
+      releaseCreate.resolve();
       await stop?.();
       await env.dispose();
     }

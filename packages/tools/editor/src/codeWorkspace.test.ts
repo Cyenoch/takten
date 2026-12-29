@@ -44,7 +44,7 @@ import { lspWsProtocols, mountLspRoutes, type LspController } from "./lspRoutes"
 import { t } from "./client/messages";
 import { openEditor } from "./run";
 import { SaveReceiptRegistry } from "./saveReceipts";
-import { createEditorTestHost } from "./testing";
+import { createEditorTestHost, withEditorRoutes } from "./testing";
 
 setDefaultTimeout(60_000);
 
@@ -1678,7 +1678,20 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
     }
 
     const env = await createEditorTestHost(project);
-    const { url, token, stop } = await openEditor(env.host, 0);
+    const renamed = Promise.withResolvers<void>();
+    const releaseRename = Promise.withResolvers<void>();
+    let holdRename = false;
+    const host = withEditorRoutes(env.host, {
+      "/_editor/code/rename": (next) => async (request, path) => {
+        const response = await next(request, path);
+        if (holdRename) {
+          renamed.resolve();
+          await releaseRename.promise;
+        }
+        return response;
+      },
+    });
+    const { url, token, stop } = await openEditor(host, 0);
     const { origin } = new URL(url);
     const { client: visualClient, close: closeVisual } = await env.openSession();
     const verifierWs = new TestLspWsClient(origin, token);
@@ -1950,24 +1963,9 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
         "Monaco model for src/inFlightRename.ts",
       );
 
-      // Gate `/_editor/code/rename` in browser fetch so we can type into Monaco mid-flight!
+      // Keep the response pending after the rename commits so Monaco can still edit the old tab.
+      holdRename = true;
       await view.evaluate(`(() => {
-        const origFetch = window.fetch.bind(window);
-        window.__origFetch = origFetch;
-        window.__renameInFlight = false;
-        window.__releaseRename = null;
-        window.fetch = async (input, init) => {
-          const u = typeof input === "string" ? input : input.url;
-          const resp = await origFetch(input, init);
-          if (u.includes("/_editor/code/rename")) {
-            window.__renameInFlight = true;
-            await new Promise((resolve) => {
-              window.__releaseRename = resolve;
-            });
-            window.fetch = origFetch;
-          }
-          return resp;
-        };
         document.querySelector('[aria-label="inFlightRename.ts actions"]').click();
         return true;
       })()`);
@@ -2000,7 +1998,7 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
         })()`,
         "submit inFlightRename to src/inFlightRenamed.ts",
       );
-      await evalWait(`window.__renameInFlight === true`, "rename HTTP request in flight");
+      await renamed.promise;
 
       // Type new code into `src/inFlightRename.ts` WHILE rename is in flight, then release rename!
       await view.evaluate(`(async () => {
@@ -2008,9 +2006,9 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
         const model = m.editor.getModels().find((mod) => mod.uri.path === "/src/inFlightRename.ts");
         const edited = model.getValue() + "export const typedDuringAsyncRename = 9876;\\n";
         model.pushEditOperations([], [{ range: model.getFullModelRange(), text: edited }], () => null);
-        window.__releaseRename();
         return true;
       })()`);
+      releaseRename.resolve();
 
       await evalWait(
         `(async () => {
@@ -2228,6 +2226,7 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
       ).toBe(false);
       expect(await view.evaluate(`window.__cspViolations`)).toEqual([]);
     } finally {
+      releaseRename.resolve();
       verifierWs.close();
       closeVisual();
       await stop?.();

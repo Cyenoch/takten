@@ -716,7 +716,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
     key: string,
     at: number,
     expected?: Copies<Directory>,
-    pieces?: { readonly count: number; readonly expected?: readonly string[] },
+    pieces?: { readonly count: number; readonly expected?: readonly (string | null)[] },
   ) =>
     removeChunks(storage, payloadKey(key, at), {
       ...pieces,
@@ -836,7 +836,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
         }
         size += bytes;
       }
-      payloads.push({ key, at, chunks, written: 0 });
+      payloads.push({ key, at, chunks });
       const [latest] = record.history;
       const spaced =
         rebase !== undefined ||
@@ -958,12 +958,14 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
 
       const cleanupWritten = Effect.gen(function* () {
         yield* Effect.validate(
-          payloads.filter(({ written }) => written > 0),
-          ({ key, at, chunks, written }) =>
-            removeUnused(key, at, locked ? undefined : copies, {
-              count: written,
-              expected: locked ? undefined : chunks,
-            }),
+          payloads,
+          ({ key, at, staged }) =>
+            staged
+              ? removeUnused(key, at, locked ? undefined : copies, {
+                  count: staged.length,
+                  expected: staged,
+                })
+              : Effect.void,
           { discard: true },
         ).pipe(
           Effect.mapError((errors) =>

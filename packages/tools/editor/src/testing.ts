@@ -5,11 +5,27 @@ import {
   ProjectServiceKey,
   ServerServiceKey,
   type AnyToolPlugin,
+  type EffectRouteHandler,
   type ListeningServer,
   type Project,
   type ToolHost,
 } from "@takten/tools-host";
 import { Effect, Exit, Scope } from "effect";
+
+/** Observe or delay specific requests on the test server before opening the editor. */
+export function withEditorRoutes(
+  host: ToolHost,
+  routes: Readonly<Record<string, (next: EffectRouteHandler) => EffectRouteHandler>>,
+): ToolHost {
+  const { server } = host;
+  return {
+    ...host,
+    server: {
+      ...server,
+      route: (path, handle, owner) => server.route(path, routes[path]?.(handle) ?? handle, owner),
+    },
+  };
+}
 
 export interface EditorTestHost {
   readonly host: ToolHost;

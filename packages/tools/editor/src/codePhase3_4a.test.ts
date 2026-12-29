@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { openWebView } from "@takten/tools-host";
 
 import { openEditor } from "./run";
-import { createEditorTestHost } from "./testing";
+import { createEditorTestHost, withEditorRoutes } from "./testing";
 
 setDefaultTimeout(60_000);
 
@@ -104,7 +104,20 @@ describe("Phase 3 + Phase 4a real WebView end-to-end", () => {
     makeGitProject(project);
 
     const env = await createEditorTestHost(project);
-    const { url, token, stop } = await openEditor(env.host, 0);
+    let searchRequests = 0;
+    let gitStatusCalls = 0;
+    const host = withEditorRoutes(env.host, {
+      "/_editor/code/search": (next) => (request, path) => {
+        searchRequests++;
+        return next(request, path);
+      },
+      "/_editor/git/status": (next) => (request, path) => {
+        gitStatusCalls++;
+        if (gitStatusCalls === 1) return Response.json({ error: "Simulated 500" }, { status: 500 });
+        return next(request, path);
+      },
+    });
+    const { url, token, stop } = await openEditor(host, 0);
     await using view = await openWebView({ width: 1280, height: 800 });
 
     const evalWait = async (expr: string, label: string, timeoutMs = 15_000) => {
@@ -132,26 +145,6 @@ describe("Phase 3 + Phase 4a real WebView end-to-end", () => {
             super(scriptURL, opts);
             window.__spawnedWorkers.push(String(scriptURL));
           }
-        };
-        window.__searchRequests = 0;
-        window.__gitStatusCalls = 0;
-        window.__failGitStatusOnce = true;
-        const origFetch = window.fetch.bind(window);
-        window.fetch = async (input, init) => {
-          const urlStr = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
-          if (urlStr.includes("/_editor/code/search")) {
-            window.__searchRequests += 1;
-          }
-          if (urlStr.includes("/_editor/git/status")) {
-            window.__gitStatusCalls += 1;
-            if (window.__failGitStatusOnce) {
-              return new Response(JSON.stringify({ error: "Simulated 500" }), {
-                status: 500,
-                headers: { "Content-Type": "application/json" },
-              });
-            }
-          }
-          return origFetch(input, init);
         };
         return true;
       })()`);
@@ -185,7 +178,7 @@ describe("Phase 3 + Phase 4a real WebView end-to-end", () => {
       );
       // Wait past the 180ms debounce window and confirm only 1 search request fired (no duplicate debounce + Enter)
       await Bun.sleep(240);
-      expect(await view.evaluate(`window.__searchRequests`)).toBe(1);
+      expect(searchRequests).toBe(1);
       await evalWait(
         `Boolean(document.querySelector('[data-code-editor]') && document.querySelector('[role="tab"][title="src/extra.ts"]'))`,
         "CodeWorkspace opened src/extra.ts",
@@ -199,7 +192,7 @@ describe("Phase 3 + Phase 4a real WebView end-to-end", () => {
         return true;
       })()`);
       await Bun.sleep(60);
-      expect(await view.evaluate(`window.__searchRequests`)).toBe(1);
+      expect(searchRequests).toBe(1);
       await evalWait(
         `document.body.innerText.includes("1 match · 1 file")`,
         "single search summary rendered",
@@ -231,9 +224,8 @@ describe("Phase 3 + Phase 4a real WebView end-to-end", () => {
         "GitPanel shows retry button on failure",
       );
       await Bun.sleep(300);
-      expect(await view.evaluate(`window.__gitStatusCalls`)).toBe(1);
+      expect(gitStatusCalls).toBe(1);
       await view.evaluate(`(() => {
-        window.__failGitStatusOnce = false;
         const btn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes("Retry"));
         btn?.click();
         return Boolean(btn);
