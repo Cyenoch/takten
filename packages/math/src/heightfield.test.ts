@@ -318,15 +318,17 @@ test("a rotated crest keeps exact contacts along its length and only within the 
   const rotation = { ...affine3D.identity(), m00: 0.6, m02: -0.8, m20: 0.8, m22: 0.6 };
   const direction = { x: 1, y: 0, z: 0 };
   // The world origin projects onto each of these points on the 01–10 edge.
-  for (const [offset, heights, y] of [
-    [0, [0, 3, 1, 0], 2],
-    [0, [0, 0, 4, 0], 2],
-    [-0.25, [0, 1, 5, 0], 2],
-    [0.375, [0, 4, 0, 0], 0.5],
+  for (const [offset, heights, y, width] of [
+    [0, [0, 3, 1, 0], 2, 1],
+    [0, [0, 0, 4, 0], 2, 1],
+    [-0.25, [0, 1, 5, 0], 2, 1],
+    [0.375, [0, 4, 0, 0], 0.5, 1],
+    [-0.25, [0, 0, 1, 0], 0.25, 2],
+    [-0.375, [0, 0, 3, 0], 0.375, 1],
   ] as const) {
-    const local = { ...rotation, m03: offset, m23: -offset };
+    const local = { ...rotation, m03: offset * width, m23: -offset };
     const origin = { x: -1, y, z: 0 };
-    const field = { width: 1, depth: 1, columns: 1, rows: 1, heights };
+    const field = { width, depth: 1, columns: 1, rows: 1, heights };
     const hit = (near: number, far: number) =>
       heightfieldRayDistance(field, local, { origin, direction, near, far });
     expect(hit(0.1, 3)).toBe(1);
@@ -335,6 +337,8 @@ test("a rotated crest keeps exact contacts along its length and only within the 
     expect(hit(1, 1)).toBe(1);
     expect(hit(0.1, 1 - Number.EPSILON / 2)).toBeUndefined();
     expect(hit(1 + Number.EPSILON, 3)).toBeUndefined();
+    origin.y += y * Number.EPSILON;
+    expect(hit(0.1, 3)).toBeUndefined();
   }
 });
 

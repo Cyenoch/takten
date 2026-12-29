@@ -103,11 +103,6 @@ function edgeHeight(
   const offsetV = originV - (row + (diagonal ? 1 : 0) - rows / 2) * depth;
   if (speedU === 0 && speedV === 0)
     return start + (alongZ ? (rise * offsetV) / depth : (rise * offsetU) / width);
-  // A ray through the midpoint has equal weights even when projection from
-  // an endpoint would round the fraction away from one half.
-  const midU = (column + (alongZ ? 0 : 0.5) - columns / 2) * width;
-  const midV = (row + (row === v ? 0 : 0.5) - rows / 2) * depth;
-  if ((originU - midU) * speedV === (originV - midV) * speedU) return (start + end) / 2;
   const numerator = offsetU * speedV - offsetV * speedU;
   const denominator = alongZ
     ? -depth * speedU
@@ -373,8 +368,21 @@ function trace(
   // Clear both grid denominators before subtracting. Dividing X and Z first
   // can put the same rectangular crest on opposite sides of a clip endpoint.
   const spacing = width * depth;
-  const diagonalOrigin = originU * depth + originV * width;
-  const diagonalSpeed = speedU * depth + speedV * width;
+  let diagonalOrigin = originU * depth + originV * width;
+  let diagonalSpeed = speedU * depth + speedV * width;
+  if (dy === 0) {
+    // For a level ray the diagonal itself can be the only point of contact.
+    // Combine the two grid rows before projecting so translations cancel
+    // independently of the ray's origin.
+    const scaleX = columns * depth;
+    const scaleZ = rows * width;
+    const nx = scaleX * local.m00 + scaleZ * local.m20;
+    const ny = scaleX * local.m01 + scaleZ * local.m21;
+    const nz = scaleX * local.m02 + scaleZ * local.m22;
+    const offset = scaleX * local.m03 + scaleZ * local.m23;
+    diagonalOrigin = nx * x + ny * y + nz * z + offset;
+    diagonalSpeed = nx * d.x + ny * d.y + nz * d.z;
+  }
   if (!Number.isFinite(diagonalSpeed)) return;
   const errorU = (errorX * columns) / width;
   const errorV = (errorZ * rows) / depth;
@@ -415,14 +423,36 @@ function trace(
         edge = edgeTime(originV, speedV, fz, centerV, depth);
       // A horizontal ray above the edge can only hit a rising outgoing face.
       // Below it, the incoming face owns the contact.
-      const edgeGap =
+      let edgeGap: number | undefined;
+      if (
         dy === 0 &&
         touching &&
         edge !== Infinity &&
         Math.abs((originU + speedU * edge) / width + centerU - fx) <= errorU &&
         Math.abs((originV + speedV * edge) / depth + centerV - fz) <= errorV
-          ? py - edgeHeight(field, fx, fz, originU, originV, speedU, speedV)
-          : undefined;
+      ) {
+        if (Number.isInteger(fx) || Number.isInteger(fz)) {
+          edgeGap = py - edgeHeight(field, fx, fz, originU, originV, speedU, speedV);
+        } else {
+          // Keep the world point scaled by the denominator of the crossing
+          // time. Dividing first can move a grazing ray to the wrong face.
+          const distance = (Math.round(fx + fz) - centerD) * spacing - diagonalOrigin;
+          const wx = x * diagonalSpeed + d.x * distance;
+          const wy = y * diagonalSpeed + d.y * distance;
+          const wz = z * diagonalSpeed + d.z * distance;
+          const projected = local.m00 * wx + local.m01 * wy + local.m02 * wz;
+          const column = Math.floor(fx);
+          const base = column * (rows + 1) + Math.floor(fz);
+          const start = field.heights[base + 1]!;
+          const rise = field.heights[base + rows + 1]! - start;
+          const offset = local.m03 * columns - (column - centerU) * width;
+          const change =
+            projected === 0
+              ? (rise * offset) / width
+              : (rise * (projected * columns + offset * diagonalSpeed)) / (width * diagonalSpeed);
+          edgeGap = py - (start + change);
+        }
+      }
       const raySide = Math.sign(edgeGap ?? 0);
       const side = diagonalTime === Infinity ? 0 : (raySide || t - diagonalTime) * diagonalSpeed;
       const plane = incidentFace(
@@ -456,12 +486,14 @@ function trace(
         // Internal seams on a single plane retain the board's dot-product order.
         const rimX = fx === 0 || fx === columns;
         const rimZ = fz === 0 || fz === rows;
-        const physicalEdge =
+        const edgeOffset =
           edgeGap !== undefined &&
           ((rimX && dx !== 0) ||
             (rimZ && dz !== 0) ||
-            incidentFace(field, fx, fz, errorU + errorV, face, "different-plane") !== undefined);
-        if (physicalEdge) hit = edge - edgeGap / speed;
+            incidentFace(field, fx, fz, errorU + errorV, face, "different-plane") !== undefined)
+            ? edgeGap / speed
+            : undefined;
+        if (edgeOffset !== undefined) hit = edge - edgeOffset;
         let contact: number | undefined;
         if (hit === t || (touching && t === 0 && heightfieldAt(field, px, pz) === py)) contact = t;
         else if (hit > previous && hit < t) contact = hit;
@@ -474,7 +506,7 @@ function trace(
           const clipped = hit < near || hit > far;
           if (
             clipped &&
-            !physicalEdge &&
+            edgeOffset === undefined &&
             (t === near || t === far) &&
             canRoundClip(local, face, rimX || rimZ)
           ) {
