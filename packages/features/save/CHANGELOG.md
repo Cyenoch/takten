@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/save@0.1.0-alpha.5...@takten/save@0.1.0-alpha.6) (2026-12-29)
+
+
+### Features
+
+* ship spatial lighting, layered navigation, story and cinematic tools ([ed078b1](https://github.com/Cyenoch/takten/commit/ed078b1253bdcd37d7f768afe75d6b265c65fabd))
+
+
+### Bug Fixes
+
+* keep restored poses, navigation and recovered saves consistent ([a750e59](https://github.com/Cyenoch/takten/commit/a750e599f0099251a81715511fa5b755766e4033))
+* keep scrubbed cues on time and verify save prefixes before cleanup ([b96eff7](https://github.com/Cyenoch/takten/commit/b96eff74973d2895309eb596bb4eacd94a3293fa))
+* preserve shared save chunks when a replacement is interrupted ([7edec44](https://github.com/Cyenoch/takten/commit/7edec44b323ac011a5b2eb5d2d0272d1426190a6))
+* preserve short saves across codec changes and center terrain edge interpolation ([6e450a0](https://github.com/Cyenoch/takten/commit/6e450a0f2ccb31aa5071ad930125ff6cfb39c5da))
+* rebuild restored animation layers and protect committed save chunks ([c09f0ca](https://github.com/Cyenoch/takten/commit/c09f0ca228b49b7aa02e23b72279c42f8f67150d))
+* recover staged saves and resolve terrain contacts at exact boundaries ([8b38940](https://github.com/Cyenoch/takten/commit/8b38940730c5bfc6a5ff9d3c4b762eddc5caf8a8))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/save@0.1.0-alpha.4...@takten/save@0.1.0-alpha.5) (2026-12-28)
 
 

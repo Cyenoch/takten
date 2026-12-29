@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/replay@0.1.0-alpha.5...@takten/replay@0.1.0-alpha.6) (2026-12-29)
+
+
+### Features
+
+* ship spatial lighting, layered navigation, story and cinematic tools ([ed078b1](https://github.com/Cyenoch/takten/commit/ed078b1253bdcd37d7f768afe75d6b265c65fabd))
+
+
+### Bug Fixes
+
+* record input edits separately from sampled replay data ([7b80c28](https://github.com/Cyenoch/takten/commit/7b80c2827f12623ae57448619d65f20f891e426b))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/replay@0.1.0-alpha.4...@takten/replay@0.1.0-alpha.5) (2026-12-28)
 
 

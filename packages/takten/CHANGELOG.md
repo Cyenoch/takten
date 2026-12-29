@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/takten@0.1.0-alpha.6...takten@0.1.0-alpha.7) (2026-12-29)
+
+
+### Bug Fixes
+
+* keep browser capture state out of shared game runtimes ([412ad2d](https://github.com/Cyenoch/takten/commit/412ad2d019d221fccb058da80258b07b951a0496))
+
 ## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/takten@0.1.0-alpha.5...takten@0.1.0-alpha.6) (2026-12-28)
 
 

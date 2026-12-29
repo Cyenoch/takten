@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/audio-webaudio@0.1.0-alpha.3...@takten/audio-webaudio@0.1.0-alpha.4) (2026-12-29)
+
+
+### Features
+
+* ship spatial lighting, layered navigation, story and cinematic tools ([ed078b1](https://github.com/Cyenoch/takten/commit/ed078b1253bdcd37d7f768afe75d6b265c65fabd))
+
+
+### Bug Fixes
+
+* align shadow coverage, preview revisions and movie playback ([2249ed6](https://github.com/Cyenoch/takten/commit/2249ed69ffc5edf610c58ed00b02f372dcbd72ae))
+
 ## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/audio-webaudio@0.1.0-alpha.2...@takten/audio-webaudio@0.1.0-alpha.3) (2026-12-28)
 
 

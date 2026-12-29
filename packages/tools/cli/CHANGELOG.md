@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.0-alpha.13](https://github.com/Cyenoch/takten/compare/@takten/cli@0.1.0-alpha.12...@takten/cli@0.1.0-alpha.13) (2026-12-29)
+
+
+### Features
+
+* ship spatial lighting, layered navigation, story and cinematic tools ([ed078b1](https://github.com/Cyenoch/takten/commit/ed078b1253bdcd37d7f768afe75d6b265c65fabd))
+
+
+### Bug Fixes
+
+* align shadow coverage, preview revisions and movie playback ([2249ed6](https://github.com/Cyenoch/takten/commit/2249ed69ffc5edf610c58ed00b02f372dcbd72ae))
+* keep browser capture state out of shared game runtimes ([412ad2d](https://github.com/Cyenoch/takten/commit/412ad2d019d221fccb058da80258b07b951a0496))
+
 ## [0.1.0-alpha.12](https://github.com/Cyenoch/takten/compare/@takten/cli@0.1.0-alpha.11...@takten/cli@0.1.0-alpha.12) (2026-12-28)
 
 
