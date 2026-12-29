@@ -330,6 +330,9 @@ export function createSteering(
     return moved > GOAL_DRIFT * distance && stale(e, "goal moved");
   };
 
+  const atPoint = (e: EntityId, x: number, y: number, tx: number, ty: number): boolean =>
+    (x === tx && y === ty) || (!a.moveTransform && !!internals.mover?.atPoint(e, x, y, tx, ty));
+
   /** Skips corners that going straight makes needless, for example after a detour around someone. */
   const advance = (e: EntityId, x: number, y: number) => {
     const { layers, radius } = a;
@@ -338,7 +341,7 @@ export function createSteering(
       if (!isNullEntity(linkTo(a, i + 1))) return;
       const cx = cornerX(a, i);
       const cy = cornerY(a, i);
-      if (x !== cx || y !== cy) {
+      if (!atPoint(e, x, y, cx, cy)) {
         const nx = cornerX(a, i + 1);
         const ny = cornerY(a, i + 1);
         const direct = device.trace(x, y, nx, ny, layers, radius, a.floor);
@@ -374,7 +377,7 @@ export function createSteering(
     // The map has not changed along its path, so its way is as clear as in the last step. Checked now and then anyway.
     const checks = searched || (step + entitySlot(e)) % CHECK_EVERY === 0 || !isOnCourse(x, y);
     if (checks) advance(e, x, y);
-    const atCut = a.pathCut && a.corner === a.cornerCount && x === a.endX && y === a.endY;
+    const atCut = a.pathCut && a.corner === a.cornerCount && atPoint(e, x, y, a.endX, a.endY);
     const tx = cornerX(a, a.corner);
     const ty = cornerY(a, a.corner);
     const { layers, radius } = a;
@@ -548,15 +551,6 @@ export function createSteering(
       a.floor,
       hit,
     ) === Infinity;
-  // Rigid bodies report float32 positions. A controller can also stop within
-  // its minimum displacement of 1e-9 world units.
-  const atLanding = (x: number, y: number) => {
-    if (a.moveTransform) return steerX === x && steerY === y;
-    return (
-      (steerX === Math.fround(x) || Math.abs(steerX - x) <= 1e-9) &&
-      (steerY === Math.fround(y) || Math.abs(steerY - y) <= 1e-9)
-    );
-  };
 
   /** Walks straight towards a point; whether it gets there. */
   const walkTo = (tx: number, ty: number): boolean => {
@@ -592,7 +586,8 @@ export function createSteering(
     for (let leg = 0; leg < MAX_LEGS; leg++) {
       if (!isNullEntity(a.link)) {
         status = NAV_LINK;
-        if (a.linkManual || (!atLanding(a.linkX, a.linkY) && !walkTo(a.linkX, a.linkY))) break;
+        if (a.linkManual) break;
+        if (!atPoint(e, steerX, steerY, a.linkX, a.linkY) && !walkTo(a.linkX, a.linkY)) break;
         a.floor = a.linkFloor;
         a.link = NULL_ENTITY;
       }
@@ -602,7 +597,10 @@ export function createSteering(
         status = NAV_UNREACHABLE;
         break;
       }
-      const near = a.floor === a.goalFloor && detHypot(a.goalX - steerX, a.goalY - steerY) <= stop;
+      const near =
+        a.floor === a.goalFloor &&
+        (detHypot(a.goalX - steerX, a.goalY - steerY) <= stop ||
+          atPoint(e, steerX, steerY, a.goalX, a.goalY));
       if (near && seesGoal(steerX, steerY)) {
         status = NAV_ARRIVED;
         a.searchAt = 0;
@@ -643,7 +641,7 @@ export function createSteering(
           break;
         }
       }
-      if (aim.link !== 0 ? atLanding(aim.x, aim.y) : steerX === aim.x && steerY === aim.y) {
+      if (atPoint(e, steerX, steerY, aim.x, aim.y)) {
         if (aim.link !== 0) {
           // It waits for a search that knows about it.
           if (isGone(aim.link as EntityId)) break;

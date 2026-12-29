@@ -25,6 +25,8 @@ import {
 import { box2dForTests } from "@takten/physics2d-box2d/testing";
 import { ChildOf, Transform2D, addTransform, transformPlugin } from "@takten/transform";
 
+import { backendOf } from "../../../backends/physics2d-rapier/src/backend";
+import { newInstance } from "../../../backends/physics2d-rapier/src/testing/instances";
 import {
   NAV_ARRIVED,
   NAV_FLOW,
@@ -280,14 +282,14 @@ test("bodies and characters walk around walls to the goal, pushed or not, and re
   expect(all.map((e) => world.getField(e, NavAgent, "status"))).toEqual(all.map(() => NAV_ARRIVED));
 });
 
-function stairway(startX: number, endX: number, mode = NAV_PATH) {
+function stairway(startX: number, endX: number, mode = NAV_PATH, backend = box2dForTests()) {
   const app = buildTestApp(
     createApp({ deterministic: true, rollback: true })
       .use(transformPlugin)
-      .use(physics2dPlugin({ backend: box2dForTests(), settings: { gravityY: 0 } }))
+      .use(physics2dPlugin({ backend, settings: { gravityY: 0 } }))
       .use(
         navigationPlugin({
-          backend: gridNavigation({ cols: 5, rows: 1, floors: 2, cellSize: 10 }),
+          backend: gridNavigation({ cols: 5, rows: 1, floors: 2, cellSize: 10, maxCells: 30 }),
         }),
       )
       .use(navigationPhysics2d),
@@ -304,6 +306,17 @@ function stairway(startX: number, endX: number, mode = NAV_PATH) {
 
 for (const mode of [NAV_PATH, NAV_FLOW]) {
   const route = mode === NAV_PATH ? "path" : "field";
+  test(`a Rapier body following a ${route} can reach fractional landings across substeps`, () => {
+    const { app, world, walker } = stairway(15.1, 25.2, mode, backendOf(newInstance()));
+    world.add(walker, RigidBody2D, { type: BodyType.Dynamic });
+    world.add(walker, Velocity2D);
+    world.set(walker, NavAgent, { stopDistance: 0 });
+    setDestination(world, walker, 35.1, 5, 1);
+    app.stepN(30);
+    expect(world.get(walker, NavAgent)).toMatchObject({ floor: 1, status: NAV_ARRIVED });
+    expect(world.getField(walker, Transform2D, "x")).toBeCloseTo(35.1, 4);
+  });
+
   test(`a character following a ${route} must reach both stair landings against collisions`, () => {
     const { app, world, stairs, walker } = stairway(15, 25, mode);
     const wall = world.spawn();
@@ -332,6 +345,33 @@ for (const mode of [NAV_PATH, NAV_FLOW]) {
     expect(entered).toEqual([stairs]);
   });
 }
+
+test("a body continues a long route from a fractional landing", () => {
+  const { app, world, walker, stairs } = stairway(15, 15);
+  app.get(NavigationGrid).grid.reset({ cols: 5, rows: 1, cellSize: 10, floors: 6 });
+  world.set(stairs, NavLink, { bidirectional: false, enterCost: 1 });
+  for (const [i, x] of [25, 15, 25, 15.1].entries()) {
+    world.add(world.spawn(), NavLink, {
+      startX: x,
+      startY: 5,
+      startFloor: i + 1,
+      endX: x,
+      endY: 5,
+      endFloor: i + 2,
+      bidirectional: false,
+      enterCost: 1,
+      snap: 0,
+    });
+  }
+  world.add(walker, RigidBody2D, { type: BodyType.Kinematic });
+  world.add(walker, Velocity2D);
+  const floors: number[] = [];
+  app.onStepEvent(NavLinkEntered, (event) => floors.push(event.floor));
+  setDestination(world, walker, 35, 5, 5);
+  app.stepN(80);
+  expect(floors).toEqual([1, 2, 3, 4, 5]);
+  expect(world.get(walker, NavAgent)).toMatchObject({ floor: 5, status: NAV_ARRIVED });
+});
 
 test("a physics body can reach fractional landings and resume a manual return after restore", () => {
   const { app, world, stairs, walker } = stairway(15.1, 25.3);

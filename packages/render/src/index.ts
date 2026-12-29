@@ -124,6 +124,7 @@ export {
   ColorAdjust,
   Crt,
   Pixelate,
+  isIdle as isIdlePostEffect,
   isSpatialDisplayPass,
   planPost,
   planPostInto,

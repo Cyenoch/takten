@@ -177,22 +177,79 @@ test("terrain rays visit the nearest front face, including a thin ridge before a
   ).toBeCloseTo(0.001, 14);
 });
 
-test("a level triangle keeps the plane distance at and next to each clip endpoint", () => {
-  const field = { width: 80, depth: 80, columns: 1, rows: 1, heights: [0.1, 0, 0, 0] };
+test("level and sloping triangles keep the plane distance at and next to each clip endpoint", () => {
+  const local = affine3D.identity();
+  const step = 8 * Number.EPSILON;
+  // At t = 10 the ray reaches x = 5 on the second triangle, at y = 0 or y = x / 2.
+  for (const [heights, y] of [
+    [[0.1, 0, 0, 0], 8],
+    [[0.1, -20, 20, 20], 10.5],
+  ] as const) {
+    const field = { width: 80, depth: 80, columns: 1, rows: 1, heights };
+    const ray = {
+      origin: { x: -1, y, z: 0 },
+      direction: { x: 0.6, y: -0.8, z: 0 },
+      near: 0,
+      far: 12,
+    };
+    expect(heightfieldRayDistance(field, local, ray, (t) => t === 10)).toBe(10);
+    expect(heightfieldRayDistance(field, local, { ...ray, near: 10, far: 10 })).toBe(10);
+    expect(heightfieldRayDistance(field, local, { ...ray, near: 10 - step })).toBe(10);
+    expect(heightfieldRayDistance(field, local, { ...ray, far: 10 + step })).toBe(10);
+    expect(heightfieldRayDistance(field, local, { ...ray, near: 10 + step })).toBeUndefined();
+    expect(heightfieldRayDistance(field, local, { ...ray, far: 10 - step })).toBeUndefined();
+  }
+});
+
+test("a ray along a grid line keeps its distance when clipped just before the contact", () => {
+  const field = { width: 3, depth: 3, columns: 1, rows: 2, heights: [-1, -1, -1, 1, 1, 1] };
   const local = affine3D.identity();
   const ray = {
-    origin: { x: -1, y: 8, z: 0 },
+    origin: { x: 0.1, y: 2, z: 0 },
     direction: { x: 0.6, y: -0.8, z: 0 },
     near: 0,
-    far: 12,
+    far: 2,
   };
-  const step = 8 * Number.EPSILON;
-  expect(heightfieldRayDistance(field, local, ray, (t) => t === 10)).toBe(10);
-  expect(heightfieldRayDistance(field, local, { ...ray, near: 10, far: 10 })).toBe(10);
-  expect(heightfieldRayDistance(field, local, { ...ray, near: 10 - step })).toBe(10);
-  expect(heightfieldRayDistance(field, local, { ...ray, far: 10 + step })).toBe(10);
-  expect(heightfieldRayDistance(field, local, { ...ray, near: 10 + step })).toBeUndefined();
-  expect(heightfieldRayDistance(field, local, { ...ray, far: 10 - step })).toBeUndefined();
+  const distance = 29 / 18;
+  const before = distance - Number.EPSILON;
+  expect(heightfieldRayDistance(field, local, { ...ray, near: before })).toBe(distance);
+  expect(heightfieldRayDistance(field, local, { ...ray, far: before })).toBeUndefined();
+  const origin = { ...ray.origin, y: heightfieldAt(field, ray.origin.x, ray.origin.z)! };
+  expect(heightfieldRayDistance(field, local, { ...ray, origin })).toBe(0);
+});
+
+test("a vertical ray reaches an authored vertex even when its slope rounds", () => {
+  const field = { width: 7, depth: 2, columns: 1, rows: 1, heights: [-2, -2, 27, 27] };
+  const local = affine3D.identity();
+  const ray = {
+    origin: { x: 3.5, y: 28, z: 1 },
+    direction: { x: 0, y: -1, z: 0 },
+    near: 1,
+    far: 1,
+  };
+  expect(heightfieldRayDistance(field, local, ray)).toBe(1);
+  expect(
+    heightfieldRayDistance(field, local, { ...ray, near: 0, far: 1 - Number.EPSILON }),
+  ).toBeUndefined();
+});
+
+test("a grazing ray retains the incoming face at a clipped ridge with nonbinary slopes", () => {
+  const field = { width: 3, depth: 3, columns: 1, rows: 1, heights: [0, 5, 5, 0] };
+  const local = affine3D.identity();
+  const ray = {
+    origin: { x: -1, y: 5, z: -1 },
+    direction: { x: 1, y: 0, z: 1 },
+    near: 0,
+    far: 2,
+  };
+  const normal = { x: 0, y: 0, z: 0 };
+  expect(heightfieldRayDistance(field, local, ray, undefined, normal)).toBe(1);
+  expect(normal.x).toBeCloseTo(-5 / Math.sqrt(59), 12);
+  expect(heightfieldRayDistance(field, local, { ...ray, near: 1, far: 1 })).toBe(1);
+  expect(
+    heightfieldRayDistance(field, local, { ...ray, near: 1 + Number.EPSILON }),
+  ).toBeUndefined();
+  expect(heightfieldRayDistance(field, local, { ...ray, far: 1 - Number.EPSILON })).toBeUndefined();
 });
 
 test("a saddle uses the same diagonal from either direction, even at the clip endpoints", () => {
@@ -259,6 +316,7 @@ test("terrain rays preserve their world parameter through shear, reflection and 
     [2, 1],
     [-2, -0.5],
     [0, -1],
+    [-0.5, -0.25],
   ] as const) {
     const point = affine3D.transformPoint({ x: 0, y: 0, z: 0 }, pose, { x, y: 1, z });
     const origin = { x: point.x + 3, y: point.y + 8, z: point.z - 4 };

@@ -24,7 +24,6 @@ import {
   SpotLight,
   Vector2,
   Vector3,
-  WebGPUCoordinateSystem,
 } from "three";
 import { CascadedShadow, snapShadowCenter, type CascadeSettings } from "./cascades";
 import { casterFrustum, receiverFrustum } from "./casters";
@@ -168,7 +167,7 @@ export class ViewLights {
     }
     const shadow = light.shadow;
     state.fade.set(view.range?.shadowFadeStart ?? 0, view.range?.shadowDistance ?? 0);
-    if (!shadow.shadowNode && !shadow.filterNode) view.setupDirectionalShadow?.(light, state.fade);
+    if (!shadow.shadowNode) view.setupDirectionalShadow?.(light, state.fade);
     shadow.intensity = view.strength;
     // Four 1024 tiles cap high-tier fill at the previous single 2048 map.
     shadow.mapSize.setScalar(view.quality === "high" && count === 1 ? 2048 : 1024);
@@ -185,11 +184,11 @@ export class ViewLights {
       const projection = shadow.camera;
       const texel = (projection.right - projection.left) / shadow.mapSize.x;
       const guard = Math.abs(shadow.normalBias) + (shadow.radius + 2) * texel;
-      this.restrict(
-        light,
+      casterFrustum(light).extrude(
         receiverFrustum(view.camera),
-        guard + Math.abs(shadow.bias) * (projection.far - projection.near),
         direction,
+        false,
+        guard + Math.abs(shadow.bias) * (projection.far - projection.near),
       );
     }
     this.shadowed.add(light);
@@ -340,9 +339,10 @@ export class ViewLights {
       const depth =
         (Math.abs(light.shadow.bias) * distance * (distance - light.shadow.camera.near)) /
         light.shadow.camera.near;
-      this.restrict(
-        light,
+      casterFrustum(light).extrude(
         frustum,
+        light.position,
+        true,
         Math.abs(light.shadow.normalBias) +
           (light.shadow.radius + 2) * texel * 2 +
           depth * Math.hypot(1, slope, slope),
@@ -356,26 +356,6 @@ export class ViewLights {
       casters++;
     }
     return { casters, omitted: this.ranked.length - this.admitted.length };
-  }
-
-  private restrict(
-    light: DirectionalLight | PointLight | SpotLight,
-    view: Frustum,
-    padding: number,
-    direction?: Vector3,
-  ) {
-    const bounds = casterFrustum(light);
-    // Three can reuse a WebGPU map when a screenshot revisits the first
-    // camera after another view. A shared map must cover both receivers.
-    if (
-      light instanceof DirectionalLight &&
-      this.shadowed.has(light) &&
-      light.shadow.camera.coordinateSystem === WebGPUCoordinateSystem
-    ) {
-      bounds.clearReceivers();
-    } else {
-      bounds.extrude(view, direction ?? light.position, !direction, padding);
-    }
   }
 
   clear() {

@@ -1,7 +1,7 @@
 import type { EntityId, World } from "@takten/ecs";
 import {
+  isIdlePostEffect,
   isSpatialDisplayPass,
-  postChain,
   postEffects,
   PostShader,
   qualityLevel,
@@ -159,18 +159,23 @@ export function canUseSpatialDisplay(pass: PostPass): boolean {
   return pass.kind === "color" || isSpatialDisplayPass(pass);
 }
 
-/** Prepare the current chain and the one with every eligible component switched on. */
+/** Prepare the current chain, all enabled, and all including currently neutral parameters. */
 export function postVariants(world: World, camera: EntityId, tier: QualityTier, spatial: boolean) {
   const level = qualityLevel(tier);
-  const active = postChain(world, camera, tier);
-  const current = spatial ? active.filter(isSpatialDisplayPass) : active;
   const possible = postEffects(world, camera).filter(
     (pass) =>
       pass.minQuality <= level &&
       (pass.kind !== "shader" || pass.shader !== 0) &&
       (!spatial || canUseSpatialDisplay(pass)),
   );
-  return current.length === possible.length ? [current] : [current, possible];
+  const enabled = possible.filter(
+    (pass) => !isIdlePostEffect(pass) && (!spatial || isSpatialDisplayPass(pass)),
+  );
+  const current = enabled.filter((pass) => pass.enabled);
+  const variants = [current];
+  if (enabled.length > current.length) variants.push(enabled);
+  if (possible.length > enabled.length) variants.push(possible);
+  return variants;
 }
 
 /** Runs the stages of one view, from its finished picture to where it belongs. */

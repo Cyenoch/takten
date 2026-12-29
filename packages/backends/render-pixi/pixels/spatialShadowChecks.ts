@@ -9,7 +9,7 @@ import {
 } from "@takten/graphics3d";
 import { surfaceHandle, type SurfaceProgram } from "@takten/render";
 import { addTransform3D, Transform3D } from "@takten/transform";
-import { check, shots } from "./report";
+import { check, close, shots } from "./report";
 import { BACKEND, makeApp, type Scene } from "./scene";
 
 declare const TEST_SHADOW_RECEIVER: SurfaceProgram;
@@ -291,6 +291,28 @@ export async function cascadedShadows() {
         moved.values[1]! > mixed.values[1]! + 15,
       { mixed, moved },
     );
+
+    // Both seats share one shadow map, but only the left seat sees the first caster.
+    world.destroyImmediate(sun);
+    world.set(single, Transform3D, { x: -39 });
+    visuals.set(boxes[0]!, Primitive3D, { layer: 1 });
+    world.set(right, Camera3D, { layerMask: 5 });
+    local.setRange3D(right, range);
+    const readSeats = async (source: "display" | "screenshot") => {
+      const { at } = await s.pixels(source);
+      return seats.map((x) => at(x, 120));
+    };
+    for (const first of ["left", "right"]) {
+      world.set(right, Camera3D, { order: first === "left" ? 0 : -2 });
+      s.frame();
+      const display = await readSeats("display");
+      const screenshot = await readSeats("screenshot");
+      check(
+        `a single shadow map preserves each view's caster layers on replay with the ${first} camera first`,
+        display[0]![0]! < 12 && display[1]![0]! > 150 && close(display, screenshot),
+        { display, screenshot },
+      );
+    }
   } finally {
     s.dispose();
   }

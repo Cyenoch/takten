@@ -125,6 +125,7 @@ createApp().use(transformPlugin).use(physics2dPlugin({ ... })).use(navigationPlu
 ```
 
 - It moves every agent with `moveTransform: false` that has a `CharacterController2D` (with `moveAndSlide`; set `upX` and `upY` to 0) or a kinematic or dynamic `RigidBody2D` (with `Velocity2D`). Steering starts from the velocity that collisions left.
+- A waypoint, landing or visible goal is reached when the remaining motion falls below the controller or physics solver's precision, even with `stopDistance: 0`.
 - A blow to a walking body fades with the `acceleration` of its agent; without one it lasts a single step. `stopAgent` stops the body once and then leaves it to you, except while it gives way (see avoidance below).
 - Without it, read `vx` / `vy` in a system after `navigation.steer`.
 

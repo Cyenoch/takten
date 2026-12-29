@@ -179,6 +179,62 @@ async function checkLocalCoverage() {
   }
 }
 
+// Inspector materials can extend Three's default key and replace their compile hooks between frames.
+async function checkNativePrograms(s: Scene) {
+  const geometry = new PlaneGeometry(1, 1);
+  const left = nativeReceiver(geometry);
+  const right = nativeReceiver(geometry);
+  left.position.x = -2;
+  right.position.x = 2;
+  for (const mesh of [left, right]) {
+    mesh.receiveShadow = true;
+    const key = mesh.material.customProgramCacheKey.bind(mesh.material);
+    mesh.material.customProgramCacheKey = () => key() + "/inspector";
+  }
+  const red: MeshLambertMaterial["onBeforeCompile"] = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      "#include <opaque_fragment>",
+      "outgoingLight = vec3(1.,0.,0.);\n#include <opaque_fragment>",
+    );
+  };
+  const green: MeshLambertMaterial["onBeforeCompile"] = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      "#include <opaque_fragment>",
+      "outgoingLight = vec3(0.,1.,0.);\n#include <opaque_fragment>",
+    );
+  };
+  const detach = (s.render as PixiRender).addSpatialOverlay((scene) => {
+    scene.add(left, right);
+    return () => scene.remove(left, right);
+  });
+  try {
+    const samples = [];
+    for (const swap of [false, true, false, true]) {
+      left.material.onBeforeCompile = swap ? green : red;
+      right.material.onBeforeCompile = swap ? red : green;
+      left.material.needsUpdate = right.material.needsUpdate = true;
+      const image = await capture(s);
+      const a = rgb(image, 48, 32);
+      const b = rgb(image, 80, 32);
+      const compiled = image.diagnostic.stats.programsCompiled;
+      samples.push({ red: swap ? b : a, green: swap ? a : b, compiled });
+    }
+    check(
+      "native inspector materials retain distinct programs and reuse them after swapping hooks",
+      samples.every(
+        ({ red, green, compiled }, i) =>
+          red[0] > 0.9 && red[1] === 0 && green[0] === 0 && green[1] > 0.9 && (i < 2 || !compiled),
+      ),
+      { samples },
+    );
+  } finally {
+    detach();
+    geometry.dispose();
+    left.material.dispose();
+    right.material.dispose();
+  }
+}
+
 async function checkSpotEdges() {
   const s = await makeApp(129, 65, { graphics3D: true });
   const { world } = s;
@@ -203,6 +259,7 @@ async function checkSpotEdges() {
     if (BACKEND === "webgl2") {
       // Only the high-priority lamp reaches the center of this native material.
       world.set(panel, Transform3D, { x: 40 });
+      await checkNativePrograms(s);
       const external = nativeReceiver(new PlaneGeometry(1, 1));
       const detach = (s.render as PixiRender).addSpatialOverlay((scene) => {
         scene.add(external);

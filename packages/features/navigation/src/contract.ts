@@ -321,6 +321,8 @@ export type SearchReason =
 
 /** Moves the agents that do not move their transform themselves. */
 export interface NavMover {
+  /** Whether the remaining displacement to a waypoint is below the resolution of this mover. */
+  atPoint(entity: EntityId, x: number, y: number, tx: number, ty: number): boolean;
   /** Before steering: gives agents the velocity they really have. */
   read(): void;
   /** After steering: moves them with the velocity they should have. */

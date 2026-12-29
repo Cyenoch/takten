@@ -65,6 +65,11 @@ function gridCoordinate(value: number, limit: number, error: number) {
   return Math.abs(value - nearest) <= error ? nearest : value;
 }
 
+// A ray travelling along an edge does not cross it at every clip endpoint.
+function edgeTime(origin: number, speed: number, t: number) {
+  return speed === 0 ? Infinity : (Math.round(origin + speed * t) - origin) / speed;
+}
+
 /** Highest world Y at or below maxY. An optional output receives the upward world face normal. */
 export function heightfieldWorldY(
   field: Heightfield3D,
@@ -160,17 +165,18 @@ function verticalNormal(
   }
 }
 
-// At a clip endpoint or a shared edge the gap need not change sign. Check the
-// incident triangles, including both sides of a crest touched only at its tip.
+// Write the local face normal and return its plane constant (normal · point).
+// At a crest either incident triangle can face the ray, even without a sign change.
 function incidentFace(
   { columns, rows, heights, width, depth }: Heightfield3D,
   u: number,
   v: number,
   error: number,
-  normal?: Vec3,
+  normal: Vec3,
   du = 0,
   dv = 0,
   dy?: number,
+  diagonalSide = 0,
 ) {
   for (let i = Math.max(0, Math.ceil(u) - 1); i <= u && i < columns; i++) {
     for (let j = Math.max(0, Math.ceil(v) - 1); j <= v && j < rows; j++) {
@@ -179,20 +185,22 @@ function incidentFace(
       const h01 = heights[base + 1]!;
       const h10 = heights[base + rows + 1]!;
       const h11 = heights[base + rows + 2]!;
-      const side = u - i + (v - j) - 1;
+      const projected = u - i + (v - j) - 1;
+      const side = Math.abs(projected) <= error ? diagonalSide : projected;
       const lower =
-        side <= error && (dy === undefined || facing((h10 - h00) * du, (h01 - h00) * dv, dy));
+        side <= 0 && (dy === undefined || facing((h10 - h00) * du, (h01 - h00) * dv, dy));
       if (
         !lower &&
-        (side < -error || (dy !== undefined && !facing((h11 - h01) * du, (h11 - h10) * dv, dy)))
+        (side < 0 || (dy !== undefined && !facing((h11 - h01) * du, (h11 - h10) * dv, dy)))
       )
         continue;
-      if (normal) {
-        normal.x = ((lower ? h00 - h10 : h01 - h11) * columns) / width;
-        normal.y = 1;
-        normal.z = ((lower ? h00 - h01 : h10 - h11) * rows) / depth;
-      }
-      return h01 === h10 && h01 === (lower ? h00 : h11) ? "level" : "slope";
+      const nx = lower ? h00 - h10 : h01 - h11;
+      const nz = lower ? h00 - h01 : h10 - h11;
+      normal.x = (nx * columns) / width;
+      normal.y = 1;
+      normal.z = (nz * rows) / depth;
+      // Both triangles contain 01. Evaluate its dot product in grid units.
+      return h01 + nx * (i - columns / 2) + nz * (j + 1 - rows / 2);
     }
   }
   return undefined;
@@ -205,12 +213,26 @@ function facing(x: number, z: number, dy: number) {
 const down = { x: 0, y: -1, z: 0 };
 const tolerance = 32 * Number.EPSILON;
 
-// Only a power-of-two scale leaves the binary64 significand unchanged.
-// On those axes an adjacent representable point outside the sheet is a miss.
+// Zero and powers of two contribute no rounding from the multiplication.
 const scaleBits = new DataView(new ArrayBuffer(8));
 function exactScale(scale: number) {
   scaleBits.setFloat64(0, scale);
   return (scaleBits.getUint32(0) & 0xfffff) === 0 && scaleBits.getUint32(4) === 0;
+}
+
+function roundsProduct(a: number, b: number, c: number) {
+  return !exactScale(a) || !exactScale(b) || !exactScale(c);
+}
+
+function canRoundClip(local: Readonly<Affine3D>, face: Vec3, perimeter: boolean) {
+  // Only the perimeter and sheets coupling world Y to local XZ need a
+  // projection bound. Consider only the inverse rows used by this plane.
+  if (!perimeter && local.m01 === 0 && local.m21 === 0) return false;
+  return (
+    roundsProduct(local.m10, local.m11, local.m12) ||
+    (face.x !== 0 && roundsProduct(local.m00, local.m01, local.m02)) ||
+    (face.z !== 0 && roundsProduct(local.m20, local.m21, local.m22))
+  );
 }
 
 function roundoff(a: number, b: number, c: number, translation: number, span = 0) {
@@ -286,8 +308,8 @@ function trace(
   let j = firstEdge(v + dv * t, dv, rows);
   let k = firstEdge(u + v + diagonal * t, diagonal, columns + rows);
   let before = 0;
-  let previousHeight = 0;
   let previous = t;
+  let face = normal;
   for (;;) {
     const fx = gridCoordinate(u + du * t, columns, errorU);
     const fz = gridCoordinate(v + dv * t, rows, errorV);
@@ -296,52 +318,74 @@ function trace(
     let gap = level - height;
     // Entry through the padded perimeter precedes the actual edge. Only a
     // clipped near point can itself be a contact on the first iteration.
-    if (Math.abs(gap) <= errorY + tolerance * Math.abs(dy * t)) {
-      const onSheet = t === near || t > previous;
-      const face =
-        onSheet && ray && incidentFace(field, fx, fz, errorU + errorV, normal, du, dv, dy);
-      let contact = t;
-      gap = 0;
-      if (face === "level") {
-        const distance = (height - py) / dy;
-        // Only snap a nearby hit in the span just traversed. A grazing ray
-        // can be close in Y long before it reaches the plane.
-        if (distance > previous && distance <= t && t - distance <= tolerance * t) {
-          contact = distance;
-        } else if (
-          (distance >= near && distance <= far) ||
-          (local.m10 === 0 && local.m12 === 0 && local.m13 === 0 && exactScale(local.m11))
+    if (Math.abs(gap) <= errorY + tolerance * Math.abs(dy * t)) gap = 0;
+    const touching = gap === 0 && (t === near || t > previous);
+    const crossing = (before > 0 && gap < 0) || (!ray && before < 0 && gap > 0);
+    if (!ray && touching) {
+      if (!accept || accept(t)) return t;
+    } else if (touching || crossing) {
+      // Edges bracket a single triangle. Pick it in the interior for a crossing,
+      // then intersect the original ray so clipping cannot change its distance.
+      const middle = previous + (t - previous) / 2;
+      const hx = touching ? fx : gridCoordinate(u + du * middle, columns, errorU);
+      const hz = touching ? fz : gridCoordinate(v + dv * middle, rows, errorV);
+      face ??= { x: 0, y: 1, z: 0 };
+      // Projected coordinates can round onto a crest just after it was clipped.
+      const diagonalTime = touching ? edgeTime(u + v, diagonal, t) : Infinity;
+      const side = diagonalTime === Infinity ? 0 : (t - diagonalTime) * diagonal;
+      const plane = incidentFace(
+        field,
+        hx,
+        hz,
+        errorU + errorV,
+        face,
+        du,
+        dv,
+        touching ? dy : undefined,
+        side,
+      );
+      if (plane !== undefined) {
+        // Compose the plane before evaluating the ray, so a shear can cancel
+        // the slope exactly. Keep the coefficients unnormalized until after the hit.
+        const nx = local.m00 * face.x + local.m10 + local.m20 * face.z;
+        const ny = local.m01 * face.x + local.m11 + local.m21 * face.z;
+        const nz = local.m02 * face.x + local.m12 + local.m22 * face.z;
+        const offset = local.m03 * face.x + local.m13 + local.m23 * face.z;
+        const speed = nx * d.x + ny * d.y + nz * d.z;
+        const numerator = plane - (nx * x + ny * y + nz * z + offset);
+        // A fixed projection onto a vertex already has the exact plane height.
+        const vertex = dx === 0 && dz === 0 && Number.isInteger(fx) && Number.isInteger(fz);
+        const hit = vertex ? (field.heights[fx * (rows + 1) + fz]! - py) / dy : numerator / speed;
+        let contact: number | undefined;
+        if (hit === t || (touching && t === 0 && heightfieldAt(field, px, pz) === py)) contact = t;
+        else if (hit > previous && hit < t) contact = hit;
+        else if (
+          touching &&
+          Math.abs((hit - t) * du) <= errorU &&
+          Math.abs((hit - t) * dv) <= errorV
         ) {
-          // A transformed endpoint may have rounded just outside the clip.
-          gap = (t - distance) * dy;
+          // The inverse transform can move the same point past a clip endpoint.
+          const clipped = hit < near || hit > far;
+          const perimeter = fx === 0 || fx === columns || fz === 0 || fz === rows;
+          if (clipped && (t === near || t === far) && canRoundClip(local, face, perimeter)) {
+            contact = t;
+          } else if (diagonalTime === t || edgeTime(u, du, t) === t || edgeTime(v, dv, t) === t) {
+            // A crest may only touch the ray at the edge. Test the authored
+            // point before accepting the rounded edge time in place of the plane.
+            const h = heightfieldAt(field, px + dx * t, pz + dz * t);
+            if (h !== undefined && (dy === 0 ? h === py : (h - py) / dy === t)) contact = t;
+            else if (!clipped && hit > t) contact = hit;
+          }
         }
-      }
-      if (gap === 0 && onSheet && (!ray || face) && (!accept || accept(contact))) return contact;
-    }
-    if ((before > 0 && gap < 0) || (!ray && before < 0 && gap > 0)) {
-      // Height is linear between edges. A level span intersects at the same
-      // distance as a plane, independent of how the ray was clipped.
-      let hit: number;
-      if (ray && height === previousHeight) {
-        hit = (height - py) / dy;
-      } else {
-        const rate = (before - gap) / (previous - t);
-        hit = Math.abs(gap) < Math.abs(before) ? t - gap / rate : previous - before / rate;
-      }
-      if (!accept || accept(hit)) {
-        if (normal) {
-          // No edge intervenes between these endpoints. Sample the interior to
-          // avoid rounding a hit near the endpoint onto its neighbouring face.
-          const middle = previous + (t - previous) / 2;
-          const hx = gridCoordinate(u + du * middle, columns, errorU);
-          const hz = gridCoordinate(v + dv * middle, rows, errorV);
-          incidentFace(field, hx, hz, errorU + errorV, normal);
+        if (contact !== undefined) {
+          if (!accept || accept(contact)) return contact;
+        } else if (touching) {
+          // A grazing ray can be close in Y well before it reaches the plane.
+          gap = (t - hit) * speed;
         }
-        return hit;
       }
     }
     before = gap;
-    previousHeight = height;
     if (t === end) return;
     previous = t;
     const edgeX = du && i >= 0 && i <= columns ? (i - u) / du : Infinity;

@@ -471,6 +471,36 @@ async function prepareColorAdjust(enabled: boolean) {
   }
 }
 
+async function prepareExposureChain() {
+  const s = await makeApp(64, 64, { graphics3D: true });
+  const { world, render } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    render.setQuality("high");
+    const eye = world.spawn();
+    addTransform3D(world, eye);
+    world.add(eye, Camera3D, { clearColor: 0x4080c0 });
+    world.add(eye, Pixelate);
+    world.add(eye, ColorAdjust, { exposure: -1 });
+    world.add(eye, Vignette, { enabled: false, strength: 1, color: 0x00ff00 });
+    await Effect.runPromise(render.prepare("startup"));
+    const idle = frame(s);
+    world.set(eye, Vignette, { enabled: true });
+    const first = frame(s);
+    const image = await s.pixels("display");
+    const corner = image.at(2, 2);
+    const center = image.at(32, 32);
+    const compiled = [idle.stats.programsCompiled, first.stats.programsCompiled];
+    check(
+      "a camera using only exposure prepares the pixelated vignette without a display adjustment",
+      compiled.every((n) => n === 0) && corner[1]! > 230 && close([center], [[44, 92, 140]]),
+      { compiled, corner, center },
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
 async function prepareDisplayTargets(antialias: boolean) {
   const s = await makeApp(128, 64, {
     graphics3D: true,
@@ -600,6 +630,7 @@ export async function spatialOptics() {
   await pendingPostShader();
   await prepareColorAdjust(false);
   await prepareColorAdjust(true);
+  await prepareExposureChain();
   await prepareDisplayTargets(true);
   await prepareDisplayTargets(false);
   await highlightRange();

@@ -128,6 +128,57 @@ test("a board and a level terrain face tie in input order across ray clip interv
   };
   expect(supportRay3D([board, translated], { ...ray, near: 10 - rise })?.id).toBe(board.id);
   expect(supportRay3D([translated, board], { ...ray, far: 10 + rise })?.id).toBe(earth.id);
+  // The inverse shear cancels the slope, so the world plane is still y = 0.
+  const sheared = {
+    ...earth,
+    local: { ...earth.local, m10: 0.125 },
+    field: { ...field, width: 32, heights: [-2, -2, 2, 2] },
+  };
+  const offset = { ...ray, origin: { ...ray.origin, x: 0.1 }, near: 1 };
+  expect(supportRay3D([board, sheared], offset)?.id).toBe(board.id);
+  expect(supportRay3D([sheared, board], offset)?.id).toBe(earth.id);
+  for (const surface of [translated, sheared]) {
+    expect(supportRay3D([surface, board], { ...offset, near: 10 + rise })).toBeUndefined();
+    expect(supportRay3D([surface, board], { ...offset, far: 10 - rise })).toBeUndefined();
+  }
+  // The edge at x = 20 is reached at the shared contact.
+  const tiled = { ...earth, field: { ...field, columns: 4, heights: Array<number>(10).fill(0) } };
+  const seam = { ...ray, origin: { ...ray.origin, x: 14 } };
+  expect(supportRay3D([board, tiled], seam)?.id).toBe(board.id);
+  expect(supportRay3D([tiled, board], seam)?.id).toBe(earth.id);
+});
+
+test("a sloping board and its terrain face keep the same contact when the ray is clipped", () => {
+  const field = { width: 32, depth: 32, columns: 1, rows: 1, heights: [-8, -8, 8, 8] };
+  const earth = { ...bank, field };
+  const local = { ...affine3D.identity(), m10: -0.5, m01: 0.5 };
+  const board: SupportPlane3D = {
+    ...deck,
+    kind: "board",
+    height: 0,
+    local,
+    contains: () => true,
+  };
+  // Both surfaces follow y = x / 2 and meet the ray at (6, 3, 0).
+  const origin = { x: 0, y: 11, z: 0 };
+  const direction = { x: 0.6, y: -0.8, z: 0 };
+  const rise = 8 * Number.EPSILON;
+  for (const near of [0, 1]) {
+    const ray = { origin, direction, near, far: 40 };
+    expect(supportRay3D([board, earth], ray)).toEqual(supportAt3D([board], 6, 0));
+    expect(supportRay3D([earth, board], ray)).toEqual(supportAt3D([earth], 6, 0));
+    expect(supportRay3D([earth, { ...board, height: rise }], ray)?.id).toBe(board.id);
+    expect(supportRay3D([{ ...board, height: -2 * rise }, earth], ray)?.id).toBe(earth.id);
+  }
+  const tilted = { ...earth, local, field: { ...field, heights: [0, 0, 0, 0] } };
+  const ray = { origin, direction, near: 0, far: 40 };
+  expect(supportRay3D([tilted, board], { ...ray, near: 10 + rise })).toBeUndefined();
+  expect(supportRay3D([tilted, board], { ...ray, far: 10 - rise })).toBeUndefined();
+  const lifted = { ...earth, field: { ...field, heights: [-7, -7, 9, 9] } };
+  const raised = { ...board, height: 1 };
+  const low = { ...ray, origin: { x: -0.4, y: 1, z: 0 } };
+  expect(supportRay3D([lifted, raised], low)?.id).toBe(earth.id);
+  expect(supportRay3D([raised, lifted], low)?.id).toBe(board.id);
 });
 
 test("a ray rejected beneath a solid continues to the next front face of the same terrain", () => {

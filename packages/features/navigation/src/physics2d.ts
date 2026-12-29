@@ -6,6 +6,7 @@ import {
   CharacterController2D,
   Collider2D,
   Frames,
+  Physics2DSettings,
   RigidBody2D,
   ShapeKind,
   StaticGround2D,
@@ -283,6 +284,7 @@ export const navigationPhysics2d: Plugin = {
 
 function createMover(app: App): NavMover {
   const { world } = app;
+  const settings = world.resource(Physics2DSettings);
   const agents = world.query(NavAgent, Transform2D);
   const [a] = agents.cursors;
   const driven: EntityId[] = [];
@@ -310,6 +312,19 @@ function createMover(app: App): NavMover {
   };
 
   return {
+    atPoint(e, x, y, tx, ty) {
+      if (world.has(e, CharacterController2D)) {
+        // moveAndSlide ignores motion this small.
+        return (tx - x) ** 2 + (ty - y) ** 2 <= 1e-18;
+      }
+      if (!isBody(e)) return false;
+      // A float32 solver can round each substep back to the same position,
+      // even when the full step would move the body by one or more ulps.
+      const { substeps } = settings;
+      return (
+        Math.fround(x + (tx - x) / substeps) === x && Math.fround(y + (ty - y) / substeps) === y
+      );
+    },
     read() {
       for (let i = 0, n = agents.count(); i < n; i++) {
         const e = agents.seek(i);

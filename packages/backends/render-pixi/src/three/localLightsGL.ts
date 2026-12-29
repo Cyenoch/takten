@@ -583,16 +583,22 @@ function bindCoverage({ uniforms }: WebGLProgramParametersWithUniforms) {
   uniforms.tkSpotCoverage = shadowCoverage(uniforms.spotLightMatrix!);
 }
 
-const nativeHooks = new WeakSet<Material["onBeforeCompile"]>();
+type CompileHook = Material["onBeforeCompile"];
+type ProgramKey = Material["customProgramCacheKey"];
+const nativeHooks = new WeakMap<CompileHook, CompileHook>();
+const nativeKeys = new WeakMap<ProgramKey, ProgramKey>();
 const nativeLights = coveredLights(ShaderChunk.lights_fragment_begin);
 const lightLoop = /^[ \t]*#include +<lights_fragment_begin>/m;
 
 /** A custom material may keep Three's own light loop and its native uniform arrays. */
 export function installNativeCoverage(material: Material) {
-  const compile = material.onBeforeCompile;
-  if (nativeHooks.has(compile)) return;
-  const key = material.customProgramCacheKey;
-  const base = key === Material.prototype.customProgramCacheKey ? () => compile.toString() : key;
+  const previousCompile = nativeHooks.get(material.onBeforeCompile);
+  const previousKey = nativeKeys.get(material.customProgramCacheKey);
+  if (previousCompile && previousKey) return;
+  // Inspectors may replace either hook between draws. Always compose with the author's hooks.
+  const compile = previousCompile ?? material.onBeforeCompile;
+  const key = previousKey ?? material.customProgramCacheKey;
+  const source = compile.toString();
   material.onBeforeCompile = function (shader, renderer) {
     compile.call(this, shader, renderer);
     const { vertexShader, fragmentShader, uniforms } = shader;
@@ -609,10 +615,13 @@ export function installNativeCoverage(material: Material) {
     bindCoverage(shader);
     shader.fragmentShader = coverage + fragmentShader.replace(lightLoop, nativeLights);
   };
-  nativeHooks.add(material.onBeforeCompile);
+  nativeHooks.set(material.onBeforeCompile, compile);
   material.customProgramCacheKey = function () {
-    return base.call(this) + "/localCoverage";
+    // Three's default key reads this.onBeforeCompile, including inside a custom key.
+    const extra = key === Material.prototype.customProgramCacheKey ? "" : key.call(this);
+    return source + "/localCoverage/" + extra;
   };
+  nativeKeys.set(material.customProgramCacheKey, key);
   material.needsUpdate = true;
 }
 

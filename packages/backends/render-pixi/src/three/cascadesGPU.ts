@@ -98,10 +98,43 @@ export function setupDirectionalShadow(light: DirectionalLight, range: Vector2) 
   const fade = uniform(range).setGroup(renderGroup);
   const { shadow } = light;
   if (shadow instanceof CascadedShadow) shadow.shadowNode = new CascadeNode(light, shadow, fade);
-  else
+  else {
+    shadow.shadowNode = new DirectionalShadowNode(light, shadow);
     shadow.filterNode = Fn(({ depthTexture, shadowCoord, depthLayer }: FilterInputs) =>
       fadeShadow(filter({ depthTexture, shadowCoord, depthLayer, shadow }), fade),
     );
+  }
+}
+
+// Three tracks refreshes per camera and frame. The shared map holds only the
+// last camera's casters, so replaying an earlier view needs a fresh pass.
+class DirectionalShadowNode extends ShadowNode {
+  declare light: DirectionalLight;
+  private cameraId?: number;
+
+  override needsRefresh(frame: NodeFrame) {
+    return (
+      this.shadow.needsUpdate || this.cameraId !== frame.camera!.id || super.needsRefresh(frame)
+    );
+  }
+
+  override updateShadow(frame: NodeFrame) {
+    // The nested shadow render reuses the NodeFrame with the light's camera.
+    const cameraId = frame.camera!.id;
+    super.updateShadow(frame);
+    this.cameraId = cameraId;
+  }
+
+  protected replacement(): ShadowNode {
+    return new DirectionalShadowNode(this.light, this.shadow);
+  }
+
+  override dispose() {
+    super.dispose();
+    // A disposed ShadowNode carries a version for the old depth texture. r188
+    // would invalidate every lit pipeline again one frame after re-enabling it.
+    if (this.shadow.shadowNode === this) this.shadow.shadowNode = this.replacement();
+  }
 }
 
 // Three owns the target, comparison sampler, shadow materials and light-space filtering.
@@ -189,8 +222,7 @@ export function setupLocalShadow(light: PointLight | SpotLight) {
 }
 
 /** ShadowNode owns pass state, caster materials, camera refresh and target disposal. */
-class CascadeNode extends ShadowNode {
-  declare light: DirectionalLight;
+class CascadeNode extends DirectionalShadowNode {
   declare shadow: CascadedShadow;
   declare shadowMap: RenderTarget;
 
@@ -210,12 +242,8 @@ class CascadeNode extends ShadowNode {
     super(light, shadow);
   }
 
-  override dispose() {
-    super.dispose();
-    // A disposed ShadowNode carries a version for the old depth texture. r188
-    // would invalidate every lit pipeline again one frame after re-enabling it.
-    if (this.shadow.shadowNode === this)
-      this.shadow.shadowNode = new CascadeNode(this.light, this.shadow, this.fade, this.inputs);
+  protected override replacement(): ShadowNode {
+    return new CascadeNode(this.light, this.shadow, this.fade, this.inputs);
   }
 
   setupShadow() {
@@ -265,12 +293,6 @@ class CascadeNode extends ShadowNode {
       }
       return mix(1, fadeShadow(visibility, this.fade), intensity);
     })().toVar();
-  }
-
-  override needsRefresh(frame: NodeFrame) {
-    // A screenshot can revisit a camera after another view reused this light's
-    // depth array within the same frame.
-    return this.shadow.needsUpdate || super.needsRefresh(frame);
   }
 
   renderShadow({ renderer, scene }: NodeFrame) {
