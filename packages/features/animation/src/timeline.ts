@@ -313,12 +313,11 @@ function frameSpan(seconds: number, batch = false): Big | undefined {
   while (Number.isSafeInteger(denominator * denominator)) {
     const ticks = Math.round(seconds * denominator);
     if (!Number.isSafeInteger(ticks)) break;
-    const fraction = ticks / denominator;
-    if (fraction === seconds) return ClipTime(ticks).div(denominator);
-    if (batch && (ticks * (1 / denominator) === seconds || seconds * denominator === ticks)) {
-      // Recover a rounded-down batch without shortening an explicit offset.
-      return fraction < seconds ? ClipTime(seconds) : ClipTime(ticks).div(denominator);
-    }
+    if (
+      ticks / denominator === seconds ||
+      (batch && (ticks * (1 / denominator) === seconds || seconds * denominator === ticks))
+    )
+      return ClipTime(ticks).div(denominator);
     const remainder = value - Math.floor(value);
     if (remainder === 0) break;
     value = 1 / remainder;
@@ -861,9 +860,16 @@ export class UnifiedTimelinePlayer {
     const batch = this.loop === "none" && !this._atStart;
     const span = frameSpan(dt, batch);
     // Only join frame batches. Preserve sub-frame deltas still held by the cursor.
-    let from = this.cursor;
-    if (batch && span && from.eq(time)) from = frameSpan(time, true) ?? from;
-    this.advanceTo(this.playbackTarget(this.loopStart.plus(from).plus(span ?? dt)));
+    if (batch && span && this.cursor.eq(time)) {
+      const from = frameSpan(time, true) ?? this.cursor;
+      const target = from.plus(span);
+      // Compare once after adding. Rounding both offsets up independently
+      // can move the sample past the last visible frame of a nested clip.
+      const shortened = from.toNumber() < time || span.toNumber() < dt;
+      this.advanceTo(shortened && target.toNumber() < time + dt ? ClipTime(time + dt) : target);
+      return;
+    }
+    this.advanceTo(this.playbackTarget(this.loopStart.plus(this.cursor).plus(span ?? dt)));
   }
 
   dispose(): void {

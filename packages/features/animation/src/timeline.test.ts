@@ -894,6 +894,43 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
     }
   });
 
+  test("resuming fixed-step batches keeps a nested closing key visible with its cue", () => {
+    const dt = 1 / 90;
+    for (const [first, second] of [
+      [5, 40],
+      [9, 63],
+    ] as const) {
+      const duration = (first + second) * dt;
+      const target = { kind: "subclip", id: "overlay", property: "timeline" };
+      let visible: unknown;
+      const events: string[] = [];
+      const player = createUnifiedTimelinePlayer(
+        { duration: 1, subclips: [{ target, clip: "panel", start: 0, duration }] },
+        {
+          subclips: {
+            panel: {
+              duration,
+              markers: [{ time: duration, name: "shown" }],
+              tracks: [
+                {
+                  target: { kind: "ui", id: "panel", property: "visible" },
+                  keys: { 0: false, [duration]: true },
+                },
+              ],
+            },
+          },
+          adapters: { ui: { apply: (_, value) => (visible = value) } },
+          onMarker: (marker) => events.push(marker.name),
+        },
+      );
+      player.seek(first * dt, { scrub: true });
+      player.advance(second * dt);
+      expect(player.time).toBe(duration);
+      expect(visible).toBe(true);
+      expect(events).toEqual(["shown"]);
+    }
+  });
+
   test("a sub-frame advance cannot rewind a cue at an explicit seek position", () => {
     const time = 3 * 0.1;
     const events: string[] = [];
