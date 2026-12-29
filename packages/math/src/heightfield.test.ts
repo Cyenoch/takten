@@ -314,14 +314,18 @@ test("a rounded ray distance keeps the exact contact on diagonal and grid crests
   }
 });
 
-test("a rotated crest meets a horizontal ray at its midpoint and only within the clip", () => {
-  const local = { ...affine3D.identity(), m00: 0.6, m02: -0.8, m20: 0.8, m22: 0.6 };
-  const origin = { x: -1, y: 2, z: 0 };
+test("a rotated crest keeps exact contacts along its length and only within the clip", () => {
+  const rotation = { ...affine3D.identity(), m00: 0.6, m02: -0.8, m20: 0.8, m22: 0.6 };
   const direction = { x: 1, y: 0, z: 0 };
-  for (const heights of [
-    [0, 3, 1, 0],
-    [0, 0, 4, 0],
-  ]) {
+  // The world origin projects onto each of these points on the 01–10 edge.
+  for (const [offset, heights, y] of [
+    [0, [0, 3, 1, 0], 2],
+    [0, [0, 0, 4, 0], 2],
+    [-0.25, [0, 1, 5, 0], 2],
+    [0.375, [0, 4, 0, 0], 0.5],
+  ] as const) {
+    const local = { ...rotation, m03: offset, m23: -offset };
+    const origin = { x: -1, y, z: 0 };
     const field = { width: 1, depth: 1, columns: 1, rows: 1, heights };
     const hit = (near: number, far: number) =>
       heightfieldRayDistance(field, local, { origin, direction, near, far });

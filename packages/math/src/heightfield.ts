@@ -99,23 +99,22 @@ function edgeHeight(
   const start = heights[diagonal ? base + 1 : base]!;
   const end = heights[alongZ ? base + 1 : base + rows + 1]!;
   const rise = end - start;
-  if (speedU === 0 && speedV === 0) {
-    const offset = alongZ
-      ? originV - (row - rows / 2) * depth
-      : originU - (column - columns / 2) * width;
-    return start + (rise * offset) / (alongZ ? depth : width);
-  }
-  // Measure from the midpoint so both ends contribute symmetrically. Crossing
-  // with the ray direction eliminates t before interpolation.
+  const offsetU = originU - (column - columns / 2) * width;
+  const offsetV = originV - (row + (diagonal ? 1 : 0) - rows / 2) * depth;
+  if (speedU === 0 && speedV === 0)
+    return start + (alongZ ? (rise * offsetV) / depth : (rise * offsetU) / width);
+  // A ray through the midpoint has equal weights even when projection from
+  // an endpoint would round the fraction away from one half.
   const midU = (column + (alongZ ? 0 : 0.5) - columns / 2) * width;
   const midV = (row + (row === v ? 0 : 0.5) - rows / 2) * depth;
-  const numerator = (originU - midU) * speedV - (originV - midV) * speedU;
+  if ((originU - midU) * speedV === (originV - midV) * speedU) return (start + end) / 2;
+  const numerator = offsetU * speedV - offsetV * speedU;
   const denominator = alongZ
     ? -depth * speedU
     : diagonal
       ? width * speedV + depth * speedU
       : width * speedV;
-  return (start + end) / 2 + (rise * numerator) / denominator;
+  return start + (rise * numerator) / denominator;
 }
 
 /** Highest world Y at or below maxY. An optional output receives the upward world face normal. */
