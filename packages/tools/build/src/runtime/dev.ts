@@ -1,7 +1,7 @@
 import type { App } from "@takten/core";
 import { Platform, PlatformError, type PlatformApi, type PlatformSocket } from "@takten/platform";
 import { createRecorder, recordingToBytes } from "@takten/replay";
-import { Effect, type Scope } from "effect";
+import { Effect, Schema, type Scope } from "effect";
 
 import {
   createGameApp,
@@ -10,6 +10,7 @@ import {
   type StartOptions,
 } from "./createGameApp";
 import { goOnWith, hotPage, keptRun } from "./hotReload";
+import { movieTiming } from "./movie";
 import { play } from "./play";
 import type { Start } from "./start/start";
 import { startBehindScreen, startGameLoop } from "./startGame";
@@ -39,7 +40,12 @@ export const runDev = Effect.fn("Dev.run")(function* (
   const query = new URLSearchParams(location.search);
   const seed = query.get("seed");
   if (query.has("play")) {
-    return yield* play(game, start, hashes, seed === null ? undefined : Number(seed));
+    const movie = query.get("movie");
+    const timing =
+      movie === null
+        ? undefined
+        : yield* Schema.decodeUnknownEffect(Schema.fromJsonString(movieTiming))(movie);
+    return yield* play(game, start, hashes, seed === null ? undefined : Number(seed), timing);
   }
   const platform = yield* Platform;
   const launch = resolveGameLaunch(game, start);

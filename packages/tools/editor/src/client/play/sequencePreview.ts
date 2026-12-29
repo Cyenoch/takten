@@ -169,7 +169,7 @@ export async function openSequencePreview(
             const job = new AbortController();
             drawing = job;
             const load = () => runEditorPromise(assets.whenLoaded(), job.signal);
-            void settlePicture(app, load, () => {
+            void settlePicture(app, document.fonts, load, () => {
               job.signal.throwIfAborted();
               signal.throwIfAborted();
               picture = undefined;

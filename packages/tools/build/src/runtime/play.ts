@@ -35,7 +35,7 @@ import {
   type PhysicsInspectionQuery,
 } from "./inspectionQuery";
 import { loadFiles } from "./loadFiles";
-import { moviePlayback, movieTiming, type MovieSound } from "./movie";
+import { moviePlayback, type MovieSound, type MovieTiming } from "./movie";
 import { createReproServices } from "./reproServices";
 import { settlePicture } from "./settlePicture";
 import { seeEntities, spatialId, type EntityQuery, type SeenEntity } from "./seeEntities";
@@ -262,6 +262,7 @@ export const play = Effect.fn("Dev.play")(function* (
   start: StartOptions,
   hashes: RunHashes,
   seed: number | undefined,
+  timing?: MovieTiming,
 ): Effect.fn.Return<void, unknown, Scope.Scope | Platform> {
   const web = yield* Platform;
   const runEffect = yield* FiberSet.makeRuntimePromise();
@@ -270,11 +271,6 @@ export const play = Effect.fn("Dev.play")(function* (
   configureLogging({ level: "info" });
   const headlessCtx = yield* Layer.build(headlessPlatform({ viewport: web.getViewport() }));
   const { input, clock } = Context.get(headlessCtx, Headless);
-  const request = new URLSearchParams(location.search).get("movie");
-  const timing =
-    request === null
-      ? undefined
-      : yield* Schema.decodeUnknownEffect(Schema.fromJsonString(movieTiming))(request);
   const mix = timing && new OfflineMix(timing.stepRate, timing.samples);
   const base = mix
     ? wrapPlatformWithSandbox(web, {
@@ -627,7 +623,8 @@ export const play = Effect.fn("Dev.play")(function* (
     },
     async show(picture) {
       const render = app.tryGet(Render);
-      if (!movie) await settlePicture(app, () => runEffect(loadFiles(app)), settleUiLayout);
+      if (!movie)
+        await settlePicture(app, document.fonts, () => runEffect(loadFiles(app)), settleUiLayout);
       const frame = displayed(render);
       if (render?.spatial.kind === "rendered") {
         // The renderer owns the displayed model generation and can reject a lost device.

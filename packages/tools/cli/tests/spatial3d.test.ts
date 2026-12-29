@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -332,7 +332,7 @@ test("rendered range audits report actual view work and shared resources", async
   }
 });
 
-test("a rendered lighting audit fails the same visibility budget when a door opens", async () => {
+async function lightingRoom() {
   const room = join(temp, "lighting");
   await cp(project, room, { recursive: true, verbatimSymlinks: true });
   const door = { x: -0.5, z: 2, scaleY: 6, scaleZ: 0.1 };
@@ -370,11 +370,11 @@ test("a rendered lighting audit fails the same visibility budget when a door ope
   };
   const path = join(room, SCENE);
   await Bun.write(path, JSON.stringify(scene));
-  const args = [
+  const audit = (project: string) => [
     "audit",
     "render",
     "--project",
-    room,
+    project,
     "--rendered",
     "--steps",
     "2",
@@ -382,7 +382,7 @@ test("a rendered lighting audit fails the same visibility budget when a door ope
     "16",
     "--json",
   ];
-  const initial = await engine(...args, "--lighting");
+  const initial = await engine(...audit(room), "--lighting");
   expect(initial.code).toBe(0);
   const baseline = JSON.parse(initial.stdout);
   const { camera, world, lighting } = baseline.diagnostic.spatial.views[0];
@@ -397,44 +397,22 @@ test("a rendered lighting audit fails the same visibility budget when a door ope
     x: Math.floor(lighting.width / 2 + lighting.height / 4),
     y: Math.floor(lighting.height / 2),
   };
-  const sample = () =>
-    engine(...args, "--lighting-pixel", JSON.stringify(pixel), "--max-light-visibility", "0.01");
-  const closed = await sample();
+  const sample = (dir: string) =>
+    engine(
+      ...audit(dir),
+      "--lighting-pixel",
+      JSON.stringify(pixel),
+      "--max-light-visibility",
+      "0.01",
+    );
+  const closed = await sample(room);
   expect(closed.code).toBe(0);
   const measured = JSON.parse(closed.stdout);
-  expect(measured.hash).toBe(baseline.hash);
-  expect(measured.diagnostic.stats.draws).toBe(baseline.diagnostic.stats.draws);
-  const captured = measured.diagnostic.spatial.views[0].lighting;
-  const blocked = captured.pixel;
-  expect(captured.shadows).toMatchObject([{ static: "reused", dynamic: "reused", draws: 0 }]);
-  expect(measured.diagnostic.resources.estimatedPeakBytes).toBeGreaterThanOrEqual(
-    captured.cost.shadowBytes,
-  );
-  expect(captured.cost.compilations).toBe(0);
-  expect(captured.cost.shadowGpuMs).toBeUndefined();
-  expect(blocked.shadowMap.faces).toHaveLength(1);
-  expect(Math.max(...blocked.shadowMap.faces[0])).toBeGreaterThan(0);
-  expect(blocked).toMatchObject({ status: "measured", encoding: "linear", light: pixel.light });
-  expect(blocked.visibleFraction).toBeLessThan(0.01);
-  expect(blocked.withoutShadow[0]).toBeGreaterThan(0.1);
-  const { client, json } = await connectAgent(room);
-  try {
-    const repeated = await json("audit_render", {
-      rendered: true,
-      steps: 2,
-      seed: 16,
-      lightingPixel: pixel,
-      maxStaticShadowRedraws: 0,
-      maxLightVisibility: 0.01,
-    });
-    expect(repeated.ok).toBe(true);
-    expect(repeated.hash).toBe(measured.hash);
-    expect(repeated.diagnostic.spatial.views[0].lighting.pixel).toEqual(blocked);
-  } finally {
-    await client.close();
-  }
+  const blocked = measured.diagnostic.spatial.views[0].lighting.pixel;
+  const overlay = join(temp, "lighting-overlay");
+  await cp(room, overlay, { recursive: true, verbatimSymlinks: true });
   // Another inspector requests the blocked point before the same draw. Keep the audit on the lit point.
-  const main = join(room, "src/main.ts");
+  const main = join(overlay, "src/main.ts");
   const original = await Bun.file(main).text();
   const external = original.replace(
     ".use(playerPlugin);",
@@ -466,81 +444,143 @@ import type { PixiRender } from "@takten/render-pixi";
 import { Mesh, MeshBasicMaterial, PlaneGeometry } from "three";
 ${external}`,
   );
-  const helpers = await sample();
-  expect(helpers.code).toBe(0);
-  const clean = JSON.parse(helpers.stdout).diagnostic.spatial.views[0].lighting;
-  expect(clean.overlay).toBe(true);
-  expect(clean.pixel).toEqual(blocked);
-  const lit = { ...pixel, x: Math.floor(lighting.width / 2 + lighting.height / 16) };
-  const competing = await engine(
-    ...args,
-    "--lighting-pixel",
-    JSON.stringify(lit),
-    "--max-light-visibility",
-    "0.01",
-  );
-  expect(competing.code).toBe(1);
-  const failure = JSON.parse(competing.stdout);
-  expect(failure.diagnostic.spatial.views[0].lighting.pixel).toMatchObject({
-    x: lit.x,
-    visibleFraction: 1,
+  return {
+    room,
+    overlay,
+    scene,
+    path,
+    baseline,
+    measured,
+    blocked,
+    pixel,
+    lighting,
+    sample,
+    args: audit(overlay),
+  };
+}
+
+describe("rendered lighting", () => {
+  let fixture: Awaited<ReturnType<typeof lightingRoom>>;
+
+  beforeAll(async () => {
+    fixture = await lightingRoom();
   });
-  expect(failure.violations).toMatchObject([{ metric: "lightVisibility", actual: 1 }]);
-  const noPoint = await engine(...args, "--max-light-visibility", "0.01");
-  expect(noPoint.code).toBe(1);
-  const table = JSON.parse(noPoint.stdout);
-  expect(table.diagnostic.spatial.views[0].lighting).not.toHaveProperty("pixel");
-  expect(table.violations).toMatchObject([{ metric: "lightVisibility", actual: null }]);
-  const absent = await engine(
-    ...args,
-    "--lighting-pixel",
-    JSON.stringify({ ...pixel, camera: 991, seat: 1 }),
-    "--max-light-visibility",
-    "0.01",
-    "--max-static-shadow-redraws",
-    "0",
-  );
-  expect(absent.code).toBe(1);
-  const missed = JSON.parse(absent.stdout);
-  expect(missed.lightingError).toContain("not refreshed");
-  expect(missed.diagnostic.gpuUnavailable).not.toBe("pending");
-  expect(missed.summary.backend).toBe(baseline.summary.backend);
-  expect(missed.evidence).toMatchObject({
-    draws: "measured",
-    uploadBytes: "measured",
-    lighting: "measured",
-  });
-  expect(missed.violations).toMatchObject([{ metric: "lightVisibility", actual: null }]);
-  const other = await connectAgent(room);
-  try {
-    const response = await other.json("audit_render", {
-      rendered: true,
-      steps: 2,
-      seed: 16,
-      lightingPixel: lit,
-      maxLightVisibility: 0.01,
-    });
-    expect(response.ok).toBe(false);
-    expect(response.violations).toEqual(failure.violations);
-    expect(response.diagnostic.spatial.views[0].lighting.pixel).toEqual(
-      failure.diagnostic.spatial.views[0].lighting.pixel,
+
+  test("a rendered lighting audit fails the same visibility budget when a door opens", async () => {
+    const { room, scene, path, baseline, measured, blocked, pixel, sample } = fixture;
+    expect(measured.hash).toBe(baseline.hash);
+    expect(measured.diagnostic.stats.draws).toBe(baseline.diagnostic.stats.draws);
+    const captured = measured.diagnostic.spatial.views[0].lighting;
+    expect(captured.shadows).toMatchObject([{ static: "reused", dynamic: "reused", draws: 0 }]);
+    expect(measured.diagnostic.resources.estimatedPeakBytes).toBeGreaterThanOrEqual(
+      captured.cost.shadowBytes,
     );
-  } finally {
-    await other.client.close();
-  }
-  await Bun.write(main, original);
-  door.x = -1.8;
-  await Bun.write(path, JSON.stringify(scene));
-  const open = await sample();
-  expect(open.code).toBe(1);
-  const report = JSON.parse(open.stdout);
-  expect(report.violations).toMatchObject([{ metric: "lightVisibility", limit: 0.01 }]);
-  expect(report.violations[0].actual).toBeGreaterThan(0.98);
-  const exposed = report.diagnostic.spatial.views[0].lighting.pixel;
-  expect(exposed.contribution[0]).toBeGreaterThan(0.1);
-  expect(exposed.reference.owner).toEqual(blocked.reference.owner);
-  expect(exposed.region.candidates).toEqual(blocked.region.candidates);
-  expect(exposed.shadowMap.faces).not.toEqual(blocked.shadowMap.faces);
+    expect(captured.cost.compilations).toBe(0);
+    expect(captured.cost.shadowGpuMs).toBeUndefined();
+    expect(blocked.shadowMap.faces).toHaveLength(1);
+    expect(Math.max(...blocked.shadowMap.faces[0])).toBeGreaterThan(0);
+    expect(blocked).toMatchObject({ status: "measured", encoding: "linear", light: pixel.light });
+    expect(blocked.visibleFraction).toBeLessThan(0.01);
+    expect(blocked.withoutShadow[0]).toBeGreaterThan(0.1);
+    const { client, json } = await connectAgent(room);
+    try {
+      const repeated = await json("audit_render", {
+        rendered: true,
+        steps: 2,
+        seed: 16,
+        lightingPixel: pixel,
+        maxStaticShadowRedraws: 0,
+        maxLightVisibility: 0.01,
+      });
+      expect(repeated.ok).toBe(true);
+      expect(repeated.hash).toBe(measured.hash);
+      expect(repeated.diagnostic.spatial.views[0].lighting.pixel).toEqual(blocked);
+    } finally {
+      await client.close();
+    }
+    scene.entities.door.Transform3D.x = -1.8;
+    await Bun.write(path, JSON.stringify(scene));
+    const open = await sample(room);
+    expect(open.code).toBe(1);
+    const report = JSON.parse(open.stdout);
+    expect(report.violations).toMatchObject([{ metric: "lightVisibility", limit: 0.01 }]);
+    expect(report.violations[0].actual).toBeGreaterThan(0.98);
+    const exposed = report.diagnostic.spatial.views[0].lighting.pixel;
+    expect(exposed.contribution[0]).toBeGreaterThan(0.1);
+    expect(exposed.reference.owner).toEqual(blocked.reference.owner);
+    expect(exposed.region.candidates).toEqual(blocked.region.candidates);
+    expect(exposed.shadowMap.faces).not.toEqual(blocked.shadowMap.faces);
+  });
+
+  test("an overlay and a concurrent inspector leave each requested point intact", async () => {
+    const { overlay, blocked, pixel, lighting, sample, args } = fixture;
+    const helpers = await sample(overlay);
+    expect(helpers.code).toBe(0);
+    const clean = JSON.parse(helpers.stdout).diagnostic.spatial.views[0].lighting;
+    expect(clean.overlay).toBe(true);
+    expect(clean.pixel).toEqual(blocked);
+    const lit = { ...pixel, x: Math.floor(lighting.width / 2 + lighting.height / 16) };
+    const competing = await engine(
+      ...args,
+      "--lighting-pixel",
+      JSON.stringify(lit),
+      "--max-light-visibility",
+      "0.01",
+    );
+    expect(competing.code).toBe(1);
+    const failure = JSON.parse(competing.stdout);
+    expect(failure.diagnostic.spatial.views[0].lighting.pixel).toMatchObject({
+      x: lit.x,
+      visibleFraction: 1,
+    });
+    expect(failure.violations).toMatchObject([{ metric: "lightVisibility", actual: 1 }]);
+    const other = await connectAgent(overlay);
+    try {
+      const response = await other.json("audit_render", {
+        rendered: true,
+        steps: 2,
+        seed: 16,
+        lightingPixel: lit,
+        maxLightVisibility: 0.01,
+      });
+      expect(response.ok).toBe(false);
+      expect(response.violations).toEqual(failure.violations);
+      expect(response.diagnostic.spatial.views[0].lighting.pixel).toEqual(
+        failure.diagnostic.spatial.views[0].lighting.pixel,
+      );
+    } finally {
+      await other.client.close();
+    }
+  });
+
+  test("missing audit points do not adopt another inspector's measurement", async () => {
+    const { args, pixel, baseline } = fixture;
+    const noPoint = await engine(...args, "--max-light-visibility", "0.01");
+    expect(noPoint.code).toBe(1);
+    const table = JSON.parse(noPoint.stdout);
+    expect(table.diagnostic.spatial.views[0].lighting).not.toHaveProperty("pixel");
+    expect(table.violations).toMatchObject([{ metric: "lightVisibility", actual: null }]);
+    const absent = await engine(
+      ...args,
+      "--lighting-pixel",
+      JSON.stringify({ ...pixel, camera: 991, seat: 1 }),
+      "--max-light-visibility",
+      "0.01",
+      "--max-static-shadow-redraws",
+      "0",
+    );
+    expect(absent.code).toBe(1);
+    const missed = JSON.parse(absent.stdout);
+    expect(missed.lightingError).toContain("not refreshed");
+    expect(missed.diagnostic.gpuUnavailable).not.toBe("pending");
+    expect(missed.summary.backend).toBe(baseline.summary.backend);
+    expect(missed.evidence).toMatchObject({
+      draws: "measured",
+      uploadBytes: "measured",
+      lighting: "measured",
+    });
+    expect(missed.violations).toMatchObject([{ metric: "lightVisibility", actual: null }]);
+  });
 });
 
 test("check and MCP locate the same invalid clip on an inherited prefab part", async () => {

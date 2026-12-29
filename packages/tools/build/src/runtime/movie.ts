@@ -60,7 +60,7 @@ export function moviePlayback(
         assertSpatialPlayhead(app, timing.file, timing.stepRate);
         if (step < target) await load();
       }
-      await settlePicture(app, load, redraw);
+      await settlePicture(app, document.fonts, load, redraw);
       assertSpatialPlayhead(app, timing.file, timing.stepRate);
     },
     async finish(): Promise<MovieSound> {

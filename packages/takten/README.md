@@ -27,7 +27,19 @@ bunx takten --help
 
 The starter project uses 2D. To add 3D views, register `cameraPlugin` from `@takten/camera`, then [`graphics3D()`](https://github.com/Cyenoch/takten/tree/main/packages/features/graphics3d) before the renderer. Use `bunx takten@alpha editor .` to place models and preview animations. The [Suncrest example](https://github.com/Cyenoch/takten/tree/main/examples/suncrest) demonstrates voxel models, skeletal animation, 3D physics, navigation and a replayable game.
 
-For a native desktop game, configure the native renderer and audio provider in the client entry. Follow the [native host and SDL3 setup](https://github.com/Cyenoch/takten/tree/main/packages/tools/build#spatial-builds-and-model-files) for the matching CLI version. From the game directory, check both client targets and build the executable on the target platform.
+To see which lights and shadows contribute to each camera view, run a rendered audit from the game directory.
+
+```sh
+bunx takten@alpha audit render --project . --steps 30 --rendered --lighting --json
+```
+
+To record a [spatial sequence](https://github.com/Cyenoch/takten/tree/main/packages/features/animation#spatial-sequences) with its game audio, bind the timeline to the scene and use `webAudio()`. Install FFmpeg with libx264 and AAC, plus `ffprobe`. Choose a new output path.
+
+```sh
+bunx takten@alpha movie . --sequence assets/sequences/intro.timeline.json --out intro.mp4
+```
+
+For a native desktop game, configure the native renderer and audio provider in the client entry. This release requires native host ABI 9. Follow the [native host and SDL3 setup](https://github.com/Cyenoch/takten/tree/main/packages/tools/build#spatial-builds-and-model-files) for the matching CLI version. From the game directory, check both client targets and build the executable on the target platform.
 
 ```sh
 bunx takten@alpha check --target web,native
