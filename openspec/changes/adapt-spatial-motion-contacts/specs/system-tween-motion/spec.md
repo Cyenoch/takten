@@ -35,7 +35,7 @@ Skeletal playback SHALL match an authored action to a moving point, a local prop
 
 ### Requirement: Committed skeletal pose
 
-Simulation sockets and contacts SHALL reflect the playheads and control inputs at the completed tick, including empty inputs and held poses. After a snapshot or history restore, playback SHALL sample those inputs after runtime resources rebuild and before the next gameplay read or input change.
+Simulation sockets and contacts SHALL reflect the completed tick, including empty inputs and held poses. Playback SHALL prepare snapshot state, including edits between steps, before the first `beforeStep` hook regardless of display reads or plugin order. Inputs from that hook onward belong to the new step. On snapshot or history restore, playback SHALL sample playheads and controls after runtime resources rebuild and before gameplay reads or changes inputs.
 
 #### Scenario: Restore a moving support
 

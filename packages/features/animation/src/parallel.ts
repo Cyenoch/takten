@@ -277,7 +277,7 @@ export class ParallelMachines implements AnimationLayerApi {
           generation,
         });
         world.add(slot, AnimationStateMachine, { machine: plan.handle, speed });
-        world.mutate(slot, AnimationStateMachine, (m) => this.animator.prepareMachine(m));
+        world.mutate(slot, AnimationStateMachine, (m) => this.animator.prepareMachine(actor, m));
         return { slot, plan, actor, order: layer + 1, generation };
       });
       this.actors.set(actor, { machine, layers });

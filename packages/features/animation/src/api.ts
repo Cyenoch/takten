@@ -423,8 +423,7 @@ export function machineParameters<P extends MachineParamsSchema>(
       if (m.machine !== machine) {
         throw new Error(`[animation] entity ${e} runs another state machine`);
       }
-      animator.prepareMachine(m);
-      animator.models.invalidateLayers(e);
+      animator.prepareMachine(e, m);
       const before = m.parameters.get(index);
       if (value !== undefined) m.parameters.set(index, value);
       return before;
@@ -481,7 +480,7 @@ export function machineParameters<P extends MachineParamsSchema>(
 /** Name of the state an entity is in, e.g. `air/jump`. */
 export function currentState(app: AnimationTarget, e: EntityId): string {
   return app.world.mutate(e, AnimationStateMachine, (m) => {
-    const machine = animatorOf(app).prepareMachine(m);
+    const machine = animatorOf(app).prepareMachine(e, m);
     return (machine.states[m.source.get(m.depth - 1)] as { name: string }).name;
   });
 }
@@ -501,7 +500,7 @@ function withState(
 ): void {
   const animator = animatorOf(app);
   app.world.mutate(e, AnimationStateMachine, (m) => {
-    const machine = animator.prepareMachine(m);
+    const machine = animator.prepareMachine(e, m);
     const index = machine.states.findIndex((s) => s.name === state);
     if (index < 0) throw new Error(`[animation] "${machine.name}" has no state "${state}"`);
     enter(m, machine, index);

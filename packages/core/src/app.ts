@@ -1403,6 +1403,8 @@ export class App implements CapacityInspection {
   private stepper: Stepper | undefined;
   private profilerNow: (() => number) | undefined;
   private readonly frameStarts: ((realDt: number) => void)[] = [];
+  private readonly beforeStepInputs: (() => void)[] = [];
+  private _stepMutationEpoch = -1;
   private readonly afterSteps: (() => void)[] = [];
   private readonly committedSteps: (() => void)[] = [];
   private readonly stepEnds: (() => void)[] = [];
@@ -2034,6 +2036,7 @@ export class App implements CapacityInspection {
   }
 
   private runStep(): void {
+    for (const prepare of this.beforeStepInputs) prepare();
     if (process.env.NODE_ENV !== "production") {
       for (const h of this.stepHooks) {
         if (!h.enabled) continue;
@@ -2061,6 +2064,7 @@ export class App implements CapacityInspection {
     } finally {
       this.world.events.clearAll();
     }
+    this._stepMutationEpoch = this.world.mutationEpoch;
     time.elapsed += time.dt;
     time.step += 1;
     this.world.advanceTick();
@@ -2144,6 +2148,16 @@ export class App implements CapacityInspection {
   /** Receives the elapsed real seconds before input sampling, simulation steps and event delivery. */
   onFrameStart(fn: (realDt: number) => void): void {
     this.frameStarts.push(fn);
+  }
+
+  /** Prepare derived state from the completed tick before any `beforeStep` hook writes new input. */
+  onBeforeStepInputs(fn: () => void): void {
+    this.beforeStepInputs.push(fn);
+  }
+
+  /** @internal The World's invalidation token after systems and event listeners, before the clock advances. */
+  get stepMutationEpoch(): number {
+    return this._stepMutationEpoch;
   }
 
   /** No step runs in the presentation World, so what is drawn of it by the time gets the time of the game. */

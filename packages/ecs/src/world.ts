@@ -1848,8 +1848,11 @@ export class World {
     return this.rawRestore?.phase ?? "ready";
   }
 
-  /** The entity index already counts spawns, removals and pending destruction. */
-  private get mutationEpoch(): number {
+  /**
+   * @internal Host-side cache invalidation token. Writable views count on acquisition.
+   * Runtime objects are outside the Arena. Use restoreCount for restores and stateHash for replay.
+   */
+  get mutationEpoch(): number {
     return (
       this.arena.mutationEpoch +
       this.entityIndex.aliveVersion +

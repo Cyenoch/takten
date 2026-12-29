@@ -33,6 +33,7 @@ import {
   play,
   playOneShot,
   stopOneShot,
+  travel,
   RootMotion3D,
   seek,
   type ModelContacts,
@@ -197,7 +198,11 @@ test("clearance uses the least turn, reports blocked tools and remeasures the fi
   expect(affine3D.transformPoint({ ...origin }, tip, origin).z).toBeCloseTo(-0.2, 7);
 });
 
-function actors(contacts?: ModelContacts, preUpdate?: (app: App) => void) {
+function actors(
+  contacts?: ModelContacts,
+  preUpdate?: (app: App) => void,
+  beforeStep?: (app: App) => void,
+) {
   const builder = createApp({
     maxEntities: 10,
     presentationEntities: 10,
@@ -206,8 +211,9 @@ function actors(contacts?: ModelContacts, preUpdate?: (app: App) => void) {
   })
     .use(transformPlugin)
     .use(transform3D())
-    .use(assetsPlugin)
-    .use(animationPlugin({ modelContacts: contacts }));
+    .use(assetsPlugin);
+  if (beforeStep) builder.beforeStep("input.sample", () => beforeStep);
+  builder.use(animationPlugin({ modelContacts: contacts }));
   if (preUpdate) builder.system("preUpdate", "readWeaponSocket", (app) => () => preUpdate(app));
   const app = buildTestApp(builder);
   const source = "boot.glb";
@@ -237,27 +243,26 @@ function actors(contacts?: ModelContacts, preUpdate?: (app: App) => void) {
     ],
   ]);
   const take = (name: string, extract: boolean) =>
-    app.get(Animations).defineClip(
+    compileClip(
+      {
+        model: { source, clip, ...(extract && { rootMotion: { node: "root", x: true } }) },
+        loop: "none",
+      },
       name,
-      compileClip(
-        {
-          model: { source, clip, ...(extract && { rootMotion: { node: "root", x: true } }) },
-          loop: "none",
-        },
-        name,
-        schema,
-        models,
-      ),
+      schema,
+      models,
     );
-  const run = take("run", true),
-    hold = take("hold", false);
+  const library = app.get(Animations);
+  const run = library.defineClip("run", take("run", true));
+  const holdData = take("hold", false);
+  const hold = library.defineClip("hold", holdData);
   function spawn(x: number, clip = run, world = app.world) {
     const e = world.spawn();
     addTransform3D(world, e, { x });
     world.add(e, AnimationPlayer, { clip });
     return e;
   }
-  return { app, spawn, run, hold };
+  return { app, spawn, run, hold, holdData };
 }
 
 function moveRoot(x: number): ModelContact3D {
@@ -409,6 +414,11 @@ test("a late gesture preserves the final display interval of a base fade", () =>
   expect(modelSocketOf(app, actor, "tip", 0).m03).toBeCloseTo(0.15, 8);
   expect(modelSocketOf(app, actor, "tip", 0.5).m03).toBeCloseTo(0.07625, 8);
   expect(modelSocketOf(app, actor, "tip").m03).toBe(0);
+  app.world.set(actor, Transform3D, { y: 1 });
+  app.schedule.addSystem("preUpdate", "readFade", () => {
+    expect(modelSocketOf(app, actor, "tip", 0.5).m03).toBeCloseTo(0.07625, 8);
+  });
+  app.step();
 });
 
 test("a late parallel edit preserves the outgoing base clock through the last fade interval", () => {
@@ -516,6 +526,131 @@ test.each(["steady", "postUpdate", "play", "seek", "stop"])(
   },
 );
 
+test.each([
+  "currentState",
+  "travel",
+  "copied player",
+  "patched player",
+  "late patch",
+  "paused patch",
+  "replaceClip",
+])("the first input hook sees the same socket as a restored game after %s", (command) => {
+  let actor: EntityId;
+  const { app, spawn, hold, holdData } = actors(undefined, undefined, ({ world }) => {
+    if (world.tick !== 2) return;
+    playOneShot(app, actor, hold, { additive: true, speed: -1 });
+    world.set(weapon, Transform3D, { x: modelSocketOf(app, actor, "tip").m03 });
+  });
+  const { world } = app;
+  const weapon = world.spawn();
+  addTransform3D(world, weapon);
+  const original = spawn(0, hold);
+  actor = original;
+  const alternate = spawn(0, hold);
+  world.set(alternate, AnimationPlayer, { speed: 30 });
+  if (command === "paused patch") {
+    play(app, alternate, hold, { from: 0.5 });
+    app.schedule.addSystem("preUpdate", "copyPausedClock", () => {
+      if (world.tick === 1)
+        world.set(actor, AnimationPlayer, {
+          ...world.get(alternate, AnimationPlayer),
+          playing: false,
+        });
+    });
+  }
+  if (command === "late patch")
+    app.schedule.addSystem("postUpdate", "copyClock", () => {
+      if (world.tick === 1)
+        world.set(actor, AnimationPlayer, world.get(alternate, AnimationPlayer));
+    });
+  app.stepN(2);
+  const library = app.get(Animations);
+  if (command === "replaceClip") {
+    library.replaceClip("hold", holdData);
+  } else if (command === "patched player") {
+    world.set(actor, AnimationPlayer, world.get(alternate, AnimationPlayer));
+    playOneShot(app, actor, hold, { additive: true, speed: -1 });
+  } else if (command === "copied player") {
+    const player = world.get(original, AnimationPlayer);
+    world.destroyImmediate(original);
+    actor = world.spawn();
+    world.add(actor, AnimationPlayer, player);
+  } else if (command === "currentState" || command === "travel") {
+    const machine = library.defineMachine(
+      "aim",
+      defineMachine({
+        initial: "aim",
+        params: { height: 0.25 },
+        states: { aim: { clip: "hold", at: "height" } },
+      }),
+    );
+    actor = world.spawn();
+    world.add(actor, AnimationStateMachine, { machine });
+    if (command === "currentState") currentState(app, actor);
+    else travel(app, actor, "aim");
+  }
+  const checkpoint = world.snapshot();
+  const fire = () => {
+    app.step();
+    return { hit: world.getField(weapon, Transform3D, "x"), hash: world.stateHash() };
+  };
+  const expected = fire();
+  if (command === "patched player") expect(expected.hit).toBeCloseTo(0.45, 8);
+  else if (command === "late patch" || command === "paused patch") expect(expected.hit).toBe(0.15);
+  else
+    expect(expected.hit).toBe(command === "currentState" || command === "travel" ? 0.075 : 0.005);
+  world.restore(checkpoint);
+  expect(fire()).toEqual(expected);
+});
+
+test.each(["support", "playback"])(
+  "a follower sees the final %s edit before input replaces the support",
+  (edit) => {
+    let actor: EntityId, follower: EntityId, support: EntityId;
+    const { app, spawn, hold } = actors(
+      (world, entity) =>
+        entity === actor
+          ? [moveRoot(world.getField(support, Transform3D, "y"))]
+          : [
+              {
+                kind: "warp",
+                id: "grip",
+                joint: "root",
+                target: { actor: { world, entity: actor }, joint: "prop" },
+              },
+            ],
+      (app) => {
+        if (app.world.tick === 2)
+          app.world.set(support, Transform3D, { x: modelSocketOf(app, follower, "tip").m03 });
+      },
+      ({ world }) => {
+        if (world.tick === 2) world.set(support, Transform3D, { y: 2 });
+      },
+    );
+    const { world } = app;
+    support = world.spawn();
+    addTransform3D(world, support);
+    follower = spawn(0);
+    actor = spawn(0, hold);
+    app.stepN(2);
+    if (edit === "playback") {
+      play(app, actor, hold, { restart: true, from: 0.5 });
+      expect(sampleModelPose3D(world, actor, 0.5)?.nodes[0]!.local.x).toBe(0.15);
+    }
+    world.set(support, Transform3D, { y: 1 });
+    const checkpoint = world.snapshot();
+    app.step();
+    expect(world.getField(support, Transform3D, "x")).toBeCloseTo(
+      edit === "playback" ? 1.4 : 1.255,
+      8,
+    );
+    const hash = world.stateHash();
+    world.restore(checkpoint);
+    app.step();
+    expect(world.stateHash()).toBe(hash);
+  },
+);
+
 test("preUpdate playback requests keep the last committed socket until animation runs", () => {
   const { app, hold } = actors((world) =>
     world.getField(support, Transform3D, "y") ? [moveRoot(2)] : [],
@@ -580,6 +715,11 @@ test("a restored socket uses the rebuilt support before the next input replaces 
       if (app.world.tick)
         app.world.set(support, Transform3D, { x: modelSocketOf(app, actor, "tip").m03 });
     },
+    ({ world }) => {
+      if (!world.tick) return;
+      world.set(support, Transform3D, { y: 0 });
+      world.getResource(Floor).height = 0;
+    },
   );
   const { world } = app;
   actor = spawn(0);
@@ -591,8 +731,6 @@ test("a restored socket uses the rebuilt support before the next input replaces 
   const history = new SnapshotRing(world, 2, { storage: "pages" });
   history.capture(world);
   const fire = () => {
-    world.set(support, Transform3D, { y: 0 });
-    world.getResource(Floor).height = 0;
     app.step();
     return { hit: world.getField(support, Transform3D, "x"), hash: world.stateHash() };
   };

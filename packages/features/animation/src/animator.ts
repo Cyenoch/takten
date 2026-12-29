@@ -390,9 +390,11 @@ export class Animator {
     advanced.set(e, { playback, wasAtEnd, wasTime });
   }
 
-  private showBase(entity: EntityId, shown: boolean) {
+  private showBase(entity: EntityId, shown: boolean, refreshIdle = false) {
     if (!shown) {
       this.posed.delete(entity);
+      // The Arena may have received a new clock while playback was paused.
+      if (refreshIdle) this.models.invalidateLayers(entity);
       return;
     }
     if (this.library.hasModelClips && this.world.has(entity, ModelHold))
@@ -405,6 +407,7 @@ export class Animator {
     const { world, players, machines, oneShots, posed, starts, advanced } = this;
     this.tweens = this.tweensOf();
     if (!this.presentation) this.parallel.bind();
+    const refreshIdle = this.models.inputsChanged;
     const [p] = players.cursors;
     for (let i = 0, n = players.count(); i < n; i++) {
       const e = players.seek(i);
@@ -414,7 +417,7 @@ export class Animator {
         );
       }
       const shown = advanced.has(e) ? this.updatePlayer(e, p) : this.advancePlayer(e, p) !== "idle";
-      this.showBase(e, shown);
+      this.showBase(e, shown, refreshIdle);
     }
     const [m] = machines.cursors;
     for (let i = 0, n = machines.count(); i < n; i++) {
@@ -424,7 +427,7 @@ export class Animator {
         sample === undefined
           ? this.advanceMachine(e, m) !== "idle"
           : this.updateMachine(e, m, sample.wasAtEnd, sample.wasTime);
-      this.showBase(e, shown);
+      this.showBase(e, shown, refreshIdle);
       const layers = this.parallel.of(e);
       if (!layers) continue;
       if (!m.playing) {
@@ -610,7 +613,7 @@ export class Animator {
   // ---- State machine ----
 
   /** Makes sure the component runs its `machine`: start state and default parameters. */
-  prepareMachine(m: MachineCursor): Machine {
+  prepareMachine(entity: EntityId, m: MachineCursor): Machine {
     const machine = this.library.machineOf(m.machine);
     if (m.running === m.machine) return machine;
     m.running = m.machine;
@@ -619,6 +622,7 @@ export class Animator {
     m.fading.fill(0);
     machine.parameterNames.forEach((name, i) => m.parameters.set(i, startValue(machine, name)));
     this.enterState(m, machine, machine.start, { time: 0, fadeSteps: 0, ease: 0 });
+    this.models.invalidateLayers(entity, 0);
     return machine;
   }
 
@@ -678,7 +682,7 @@ export class Animator {
       return "idle";
     }
     if (!m.playing) return this.showPaused(m) ? "poseOnly" : "idle";
-    const machine = this.prepareMachine(m);
+    const machine = this.prepareMachine(e, m);
     if (!this.presentation || (m.pending !== PENDING_SHOW && this.clockTicks > 0)) {
       this.evaluate(
         e,
@@ -773,7 +777,7 @@ export class Animator {
       return false;
     }
     if (!m.playing) return m.pending === 0 ? this.posed.has(e) : this.showPaused(m);
-    const machine = this.prepareMachine(m);
+    const machine = this.prepareMachine(e, m);
     if (m.stateSteps > 0) this.evaluate(e, m, machine, m.stateSteps - 1, wasAtEnd, wasTime);
     if (m.pending === 0) return this.posed.has(e);
     const state = machine.states[m.source.get(m.depth - 1)] as State;
@@ -1264,7 +1268,7 @@ export class Animator {
       const phases: number[] = [];
       const seekMachine = (binding?: Binding) =>
         this.world.mutate(binding?.slot ?? e, AnimationStateMachine, (m) => {
-          const machine = this.prepareMachine(m);
+          const machine = this.prepareMachine(e, m);
           const top = m.depth - 1;
           const state = machine.states[m.source.get(top)] as State;
           const leaves = this.leaves.collect(state.motion, m.parameters, m.fading);
@@ -1543,12 +1547,6 @@ export class Animator {
   private pose(e: EntityId, mode: "step" | "seek" | "rebuild" = "seek"): void {
     const { world, models } = this;
     const modelsOnly = mode === "rebuild";
-    const base = modelsOnly && models.resumeBase(e);
-    if (base) {
-      this.poseShots(e);
-      models.finish(e, base.share, base.previousShare);
-      return;
-    }
     const mixer = modelsOnly ? undefined : this.mixer;
     mixer?.begin();
     if (this.library.hasModelClips) models.begin(e);
@@ -1573,17 +1571,18 @@ export class Animator {
       });
     } else if (world.has(e, AnimationPlayer)) {
       reset = world.read(e, AnimationPlayer, (p) => {
-        const weights = layerWeights(p, this.weights);
-        const prior =
-          mode === "step" && this.library.hasModelClips && p.playing && p.depth > 1
-            ? layerWeights(p, this.previousWeights, 1)
-            : weights;
+        const current = layerWeights(p, this.weights);
+        const fade = modelsOnly ? models.fade(e, 0, p, current) : undefined;
+        const weights = fade?.weights ?? current;
+        const fading = mode === "step" && this.library.hasModelClips && p.playing && p.depth > 1;
+        const prior = fade?.prior ?? (fading ? layerWeights(p, this.previousWeights, 1) : weights);
         for (let i = 0, n = weights.length; i < n; i++) {
-          const clip = this.library.clipOf(p.source.get(i));
-          const time = clipTimeAt(p.time.get(i), clip.length, clip.loop);
+          const clip = this.library.clipOf(fade?.source[i] ?? p.source.get(i));
+          const time = clipTimeAt(fade?.time[i] ?? p.time.get(i), clip.length, clip.loop);
           if (weights[i]) mixer?.add(clip, time, weights[i]!);
           if (clip.model) models.add(e, clip, time, weights[i]!, "mix", i, prior[i]);
         }
+        if (fading) models.retainFade(e, 0, p, weights, prior);
         share = captureShare(p);
         previousShare = p.playing && mode === "step" ? captureShare(p, 1) : share;
         return p.reset;
@@ -1595,8 +1594,9 @@ export class Animator {
         if (m.machine === 0 || m.running === 0) return 0;
         const machine = this.library.machineOf(m.running);
         const order = binding?.order ?? 0;
-        const fade = modelsOnly ? models.fade(e, order) : undefined;
-        const weights = fade?.weights ?? layerWeights(m, this.weights);
+        const current = layerWeights(m, this.weights);
+        const fade = modelsOnly ? models.fade(e, order, m, current) : undefined;
+        const weights = fade?.weights ?? current;
         const fading = mode === "step" && this.library.hasModelClips && m.playing && m.depth > 1;
         const prior = fade?.prior ?? (fading ? layerWeights(m, this.previousWeights, 1) : weights);
         for (let i = 0, n = weights.length; i < n; i++) {
@@ -1670,7 +1670,7 @@ export class Animator {
         applyDeltas(binding);
       }
     this.poseShots(e, mixer);
-    if (this.library.hasModelClips) models.finish(e, share, previousShare, mode === "seek");
+    if (this.library.hasModelClips) models.finish(e, share, previousShare, mode);
     if (!mixer) return;
     this.parts.begin(e);
     this.skippedPart = this.rootPart.has(e) ? this.rootPart.get(e) : undefined;

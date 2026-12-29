@@ -74,8 +74,9 @@ export type ModelContacts = (world: World, entity: EntityId) => readonly ModelCo
 const ModelPoseRestore = defineRuntimeResource("ModelPoseRestore", {
   afterRestore: (rebuild: () => void) => rebuild(),
 });
+const modelDrivers = [AnimationPlayer, AnimationStateMachine, AnimationOneShot, ModelHold] as const;
 
-interface MachineFade {
+interface LayerFade {
   readonly source: number[];
   readonly time: number[];
   readonly weights: number[];
@@ -85,7 +86,7 @@ interface MachineFade {
 interface Actor {
   status: "pending" | "solving" | "unconstrained" | "ready";
   readonly layers: ModelContribution[];
-  fades?: MachineFade[];
+  fades?: LayerFade[];
   readonly intervals: Map<number, ModelInterval>;
   readonly available: ModelInterval[];
   readonly fixed: ModelPose;
@@ -95,7 +96,6 @@ interface Actor {
   previousShare: number;
   controls: readonly ModelControl3D[];
   contacts: readonly ModelContact3D[];
-  baseCount: number;
   count: number;
 }
 
@@ -155,11 +155,14 @@ export class ModelPlayback {
   private machines = new WeakMap<Machine, ModelBindingData | null>();
   private readonly spatial: boolean;
   private readonly drivers;
+  private readonly attachments;
   private restored = -1;
   private inputEpoch = -1;
   private inputRestore = -1;
   private epoch = -1;
   private revision = -1;
+  private committedMutation = -1;
+  private animatedMutation = -1;
   private installed = false;
 
   constructor(
@@ -172,24 +175,27 @@ export class ModelPlayback {
   ) {
     const components = app.world === world ? app.components : app.presentationComponents;
     this.spatial = components.has(Transform3D.name);
-    this.drivers =
-      this.spatial || world === app.world
-        ? [
-            AnimationPlayer,
-            AnimationStateMachine,
-            AnimationOneShot,
-            ModelHold,
-            SocketAttachment3D,
-          ].map((component) => world.query(With(component)))
-        : [];
+    this.drivers = modelDrivers.map((component) => world.query(With(component)));
+    this.attachments = this.spatial ? world.query(With(SocketAttachment3D)) : undefined;
     if (world === app.world) {
-      // Both paths see the completed tick, before gameplay can change the next step's inputs.
-      app.onAfterStep(() => {
-        if (this.library.hasModelClips) this.solveControls("commit");
+      let committedRevision = -1;
+      const commit = (reload: boolean) => {
+        if (!library.hasModelClips) return;
+        this.solveControls(reload || committedRevision !== library.revision ? "reload" : "commit");
+        this.committedMutation = world.mutationEpoch;
+        committedRevision = library.revision;
+      };
+      // Between steps a direct component write can replace a clock, and any Arena value
+      // can feed a control or contact. A display read never advances this boundary.
+      app.onBeforeStepInputs(() => {
+        if (
+          this.committedMutation !== world.mutationEpoch ||
+          committedRevision !== library.revision
+        )
+          commit(true);
       });
-      world.setResource(ModelPoseRestore, () => {
-        if (this.library.hasModelClips) this.solveControls("restore");
-      });
+      app.onAfterStep(() => commit(this.animatedMutation !== app.stepMutationEpoch));
+      world.setResource(ModelPoseRestore, () => commit(true));
     }
     if (components.has(ModelAnimation3D.name))
       world.onAdd(ModelAnimation3D, (_, entity) => {
@@ -204,6 +210,14 @@ export class ModelPlayback {
         }
       });
     if (this.spatial) world.onAdd(SocketAttachment3D, () => this.install());
+  }
+
+  get inputsChanged() {
+    return (
+      this.world === this.app.world &&
+      this.library.hasModelClips &&
+      this.committedMutation !== this.world.mutationEpoch
+    );
   }
 
   setContacts(entity: EntityId, inputs: readonly ModelContact3D[]) {
@@ -238,6 +252,7 @@ export class ModelPlayback {
         targets.add(entity);
       });
     }
+    this.attachments?.forEachSlot((_, entity) => targets.add(entity));
     return targets;
   }
 
@@ -254,7 +269,7 @@ export class ModelPlayback {
     if (this.restored === this.world.restoreCount && this.revision === this.library.revision)
       return;
     this.actors.clear();
-    this.edits.clear();
+    if (this.restored !== this.world.restoreCount) this.edits.clear();
     if (this.revision !== this.library.revision) this.machines = new WeakMap();
     this.restored = this.world.restoreCount;
     this.revision = this.library.revision;
@@ -292,6 +307,7 @@ export class ModelPlayback {
       forget(w, e);
       if (w.has(e, ModelHold)) w.remove(e, ModelHold);
       releaseCapture(w, e);
+      if (w.has(e, AnimationOneShot)) this.invalidateShots(e);
     };
     world.onRemove(AnimationPlayer, release);
     world.onRemove(AnimationStateMachine, release);
@@ -336,7 +352,6 @@ export class ModelPlayback {
       alpha: 1,
       controls: empty,
       contacts: empty,
-      baseCount: 0,
       count: 0,
       display: undefined,
     };
@@ -425,7 +440,7 @@ export class ModelPlayback {
     this.refresh();
     const actor = this.actors.get(entity);
     if (!actor) return;
-    actor.count = actor.baseCount = 0;
+    actor.count = 0;
   }
 
   parameterChanged(entity: EntityId, machine: Machine, index: number, owner = entity) {
@@ -447,7 +462,6 @@ export class ModelPlayback {
   invalidateLayers(entity: EntityId, restartedSlot?: number) {
     const actor = this.edited(entity);
     if (!actor) return;
-    actor.baseCount = 0;
     if (restartedSlot !== undefined) {
       const fade = actor.fades?.[0];
       if (fade) fade.weights.length = 0;
@@ -455,7 +469,7 @@ export class ModelPlayback {
     }
   }
 
-  /** A machine compacts its stack as soon as a fade completes. Display still owns both ends. */
+  /** A stack compacts as soon as a fade completes. Display still owns both ends. */
   retainFade(
     entity: EntityId,
     order: number,
@@ -476,22 +490,24 @@ export class ModelPlayback {
     }
   }
 
-  fade(entity: EntityId, order: number) {
+  fade(entity: EntityId, order: number, stack: LayerView, weights: number[]) {
     const fade = this.actors.get(entity)?.fades?.[order];
-    return fade?.weights.length ? fade : undefined;
+    if (!fade?.weights.length || !stack.depth) return;
+    // Only the covered prefix may have disappeared. A replaced clock takes precedence.
+    const offset = fade.weights.length - stack.depth;
+    for (let i = 0; i < stack.depth; i++)
+      if (
+        fade.source[offset + i] !== stack.source.get(i) ||
+        fade.time[offset + i] !== stack.time.get(i) ||
+        fade.weights[offset + i] !== weights[i]
+      )
+        return;
+    return fade;
   }
 
   invalidateShots(entity: EntityId, restartedClip?: number) {
     const actor = this.edited(entity);
     if (restartedClip !== undefined) actor?.intervals.delete(-restartedClip);
-  }
-
-  /** A completed fade may already have released its outgoing layer from the Arena. */
-  resumeBase(entity: EntityId) {
-    const actor = this.actors.get(entity);
-    if (!actor?.baseCount) return;
-    actor.count = actor.baseCount;
-    return actor;
   }
 
   add(
@@ -517,7 +533,6 @@ export class ModelPlayback {
     const prior = previousWeight ?? interval?.previousWeight;
     if (weight === 0 && !prior && mode === "mix") return;
     const index = actor.count++;
-    if (slot === undefined || slot >= 0) actor.baseCount = actor.count;
     const layer = (actor.layers[index] ??= { binding: model, phase: 0, weight, mode, interval });
     layer.group = group;
     layer.influence = influence;
@@ -529,8 +544,14 @@ export class ModelPlayback {
     layer.interval = interval?.delta ? interval : undefined;
   }
 
-  finish(entity: EntityId, share: number, previousShare: number, sampleNow = false) {
-    this.edits.delete(entity);
+  finish(
+    entity: EntityId,
+    share: number,
+    previousShare: number,
+    mode: "step" | "seek" | "rebuild",
+  ) {
+    // Only the animation pass consumes commands. Display reads can preview the same layers.
+    if (mode === "step") this.edits.delete(entity);
     const actor = this.actors.get(entity);
     if (!actor) return;
     if (!actor.count) {
@@ -539,32 +560,22 @@ export class ModelPlayback {
     }
     actor.layers.length = actor.count;
     actor.alpha = 1;
+    if (mode !== "rebuild" || actor.share !== share) actor.previousShare = previousShare;
     actor.share = share;
-    actor.previousShare = previousShare;
     actor.status = "pending";
-    if (sampleNow) this.evaluate(entity, actor);
+    if (mode === "seek") this.evaluate(entity, actor);
   }
 
   /** Targets may move while the playhead holds, or refer to a later actor's socket. */
-  solveControls(phase: "beforeStep" | "animate" | "commit" | "restore" = "animate") {
-    if (phase === "beforeStep" && !this.edits.size) return;
+  solveControls(phase: "animate" | "commit" | "reload" = "animate") {
     this.refresh();
+    if (phase === "reload") for (const query of this.drivers) query.forEachSlot(this.reloadDriver);
     // Freeze the layer clocks before the next command, even when nobody draws this actor.
     // The animation pass already consumed edits for every actor it posed.
-    const inputs = this.controls || this.contacts || this.presentationInputs.size;
-    for (const entity of this.edits) {
-      if (!this.world.isActive(entity)) continue;
-      this.rebuild(entity);
-      if (phase === "beforeStep" && inputs) {
-        const actor = this.actors.get(entity);
-        if (actor) this.evaluate(entity, actor, true);
-      }
-    }
+    for (const entity of this.edits) if (this.world.isActive(entity)) this.rebuild(entity);
     this.edits.clear();
-    if (phase === "beforeStep") return;
-    if (phase === "restore" || (phase === "commit" && inputs))
-      for (const query of this.drivers) query.forEachSlot(this.rebuildMissing);
-    if (!inputs) return;
+    if (phase === "animate") this.animatedMutation = this.world.mutationEpoch;
+    if (!this.controls && !this.contacts && !this.presentationInputs.size) return;
     for (const [entity, actor] of this.actors)
       if (
         actor.count &&
@@ -579,9 +590,8 @@ export class ModelPlayback {
         this.evaluate(entity, actor, true);
   }
 
-  private readonly rebuildMissing = (_: number, entity: EntityId) => {
-    if (!this.actors.get(entity)?.count && !this.world.has(entity, AnimationLayerState3D))
-      this.rebuild(entity);
+  private readonly reloadDriver = (_: number, entity: EntityId) => {
+    if (!this.world.has(entity, AnimationLayerState3D)) this.edits.add(entity);
   };
 
   private evaluate(entity: EntityId, actor: Actor, controlsOnly = false) {
