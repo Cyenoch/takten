@@ -33,6 +33,7 @@ import type { Caster } from "./casterInputs";
 import { cutSample, installCut } from "./cutaway";
 import { landscapeSamples } from "./landscape";
 import { installLandscapeGL } from "./landscapeGL";
+import { usesShadowProgram } from "./programs";
 
 const shadowSides = [BackSide, FrontSide, DoubleSide] as const;
 const depthLayer = 2;
@@ -203,10 +204,7 @@ export class ShadowPass {
   private readonly depth = (source: Material, custom?: Material) => {
     const registered = shadowPrograms.get(source);
     const program =
-      registered &&
-      !registered.spatial.color &&
-      !registered.spatial.depth &&
-      (source.alphaTest > 0 || registered.spatial.discards !== false)
+      registered && usesShadowProgram(registered.spatial, source.alphaTest > 0)
         ? registered
         : undefined;
     if (!program && custom instanceof MeshDepthMaterial) return this.configure(source, custom);

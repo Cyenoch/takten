@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { compileSpatialShaderSource } from "@takten/build";
 import { affine3D } from "@takten/math";
 import { SpatialLightingCapture, view3D } from "@takten/render";
 import {
@@ -25,6 +26,8 @@ import { CasterFrustum } from "./casters";
 import { ShadowCache, ShadowFace } from "./casterCache";
 import { casterFootprint } from "./casterFootprint";
 import { createSurfaceGL } from "./deviceGL";
+import { createSurfaceGPU } from "./deviceGPU";
+import { defaultSurface, type Surface, Surfaces } from "./materials";
 import { sampleView } from "./modelTextures";
 
 const camera = new OrthographicCamera(-2, 2, 2, -2, 0.1, 9);
@@ -240,6 +243,102 @@ test("vertex alpha, morph weights and base influence invalidate a masked caster"
   expect(sample()).toBe("static");
   expect(sample()).toBe("reuse");
 });
+
+for (const [backend, createProgram] of [
+  ["WebGL2", createSurfaceGL],
+  ["WebGPU", createSurfaceGPU],
+] as const) {
+  test(backend + " tracks surfaceTint only when the program can change shadow coverage", () => {
+    const surfaces = new Surfaces(
+      {
+        createProgram,
+        sample() {
+          throw new Error("unexpected texture");
+        },
+      },
+      () => undefined,
+    );
+    const geometry = new BoxGeometry();
+    const count = geometry.getAttribute("position").count;
+    const root = new Mesh(geometry);
+    root.castShadow = true;
+    const inputs = new CasterInputs();
+    const face = new ShadowFace();
+    function program(
+      body: string,
+      alphaMode: Surface["alphaMode"] = "opaque",
+      vertexColors = true,
+    ) {
+      const shader = compileSpatialShaderSource(
+        `// @spatial opaque
+fn effect(uv: vec2<f32>) -> vec4<f32> { ${body} }`,
+        "tint.shader.wgsl",
+      );
+      const sample = { shader, values: { time: 0, uniforms: {} } };
+      const data = { ...defaultSurface, alphaMode };
+      return (color: number) => {
+        surfaces.beginView();
+        const surface = surfaces.program(
+          sample,
+          "mesh",
+          color,
+          1,
+          0,
+          "straight",
+          data,
+          vertexColors,
+        );
+        root.material = surface.material;
+        expect(surfaces.bind(surface)).toBe(true);
+        inputs.collect([{ root, layer: 0, surface }], camera, 128, 128);
+        surfaces.endFrame();
+        return face.select(inputs.members, frustum);
+      };
+    }
+    const cut = "if (surfaceTint.r < 0.5) { discard; } return vec4<f32>(surfaceTint, 1.0);";
+    const discard = program(cut);
+    const unpainted = program(cut, "opaque", false);
+    const mask = program("return vec4<f32>(surfaceTint, surfaceTint.g);", "mask");
+    const paint = program("return vec4<f32>(surfaceTint, 1.0);");
+    const slats = program("if (uv.y < 0.5) { discard; } return vec4<f32>(1.0);");
+    const glass = program("if (surfaceTint.r < 0.5) { discard; } return source(uv);", "blend");
+    for (const size of [3, 4]) {
+      const colors = new Float32BufferAttribute(new Float32Array(count * size).fill(1), size);
+      geometry.setAttribute("color", colors);
+      expect(discard(0xff0000)).toBe("dynamic");
+      expect(discard(0xff0000)).toBe("reuse");
+      expect(discard(0)).toBe("dynamic");
+      expect(discard(0xff0000)).toBe("dynamic");
+      colors.setX(0, 0);
+      colors.needsUpdate = true;
+      expect(discard(0xff0000)).toBe("dynamic");
+      expect(discard(0xff0000)).toBe("reuse");
+
+      unpainted(0xff0000);
+      colors.setX(0, 1);
+      colors.needsUpdate = true;
+      expect(unpainted(0xff0000)).toBe("reuse");
+
+      mask(0x00ff00);
+      expect(mask(0)).toBe("dynamic");
+      expect(mask(0x00ff00)).toBe("dynamic");
+      colors.setY(0, 0);
+      colors.needsUpdate = true;
+      expect(mask(0x00ff00)).toBe("dynamic");
+
+      // A shader sampling the scene also stays out of the shadow pass.
+      for (const draw of [paint, slats, glass]) {
+        draw(0xffffff);
+        expect(draw(0x0000ff)).toBe("reuse");
+        colors.setZ(0, 1 - colors.getZ(0));
+        colors.needsUpdate = true;
+        expect(draw(0x0000ff)).toBe("reuse");
+      }
+    }
+    surfaces.dispose();
+    geometry.dispose();
+  });
+}
 
 test("programmable shadows follow only coverage inputs, including discard, view and image changes", () => {
   const authored = {

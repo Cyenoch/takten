@@ -704,7 +704,7 @@ takten movie . --sequence assets/sequences/intro.timeline.json --out intro.mp4 -
 
 The project must bind the selected timeline to the scene in `spatial.scene` and use `webAudio()`. Install `ffmpeg` with libx264 and AAC, plus `ffprobe`, on PATH. The output is a new file relative to the working directory. The Timeline editor uses the accepted session revision and writes to `.takten/exports/movies/`.
 
-The defaults are `--size 1920x1080 --fps 30 --seed 2026`. Both dimensions must be even and between 2 and 4096. Use an integer frame rate up to 120 and no higher than the game's step rate. A movie can last up to ten minutes at up to 240 simulation steps per second.
+The defaults are `--size 1920x1080` and `--seed 2026`. The CLI and editor export at 30 fps, or at the sequence step rate for slower clocks. Both dimensions must be even and between 2 and 4096. Use an integer frame rate up to 120 and no higher than the game's step rate. A movie can last up to ten minutes at up to 240 simulation steps per second.
 
 The game starts at step zero in isolated storage. The exporter runs every step through the last one before handoff, including steps between output pictures. The MP4 contains H.264 video in BT.709 and 48 kHz stereo AAC. Use `--json` for the selected revision, launch, frame and sample counts, each picture's step and state hash, and each audio source's scheduled step and sample. Interrupting a capture removes its temporary files.
 

@@ -49,7 +49,7 @@ const dimension = Schema.Int.check(
 const settings = Schema.Struct({
   width: dimension,
   height: dimension,
-  fps: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 120 })),
+  fps: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 120 }))),
   seed: Schema.Number.check(Schema.isUint32()),
   out: Schema.String.check(Schema.isPattern(/^[^\0]+\.mp4$/i)),
 });
@@ -82,8 +82,16 @@ export const exportMovie = Effect.fn("Movie.export")(function* (
   options: MovieOptions,
 ) {
   const { file, progress, boundaryRoot } = options;
-  const { width, height, fps, seed, out } = yield* Schema.decodeUnknownEffect(settings)({
-    ...MOVIE_DEFAULTS,
+  const {
+    width,
+    height,
+    fps: requestedFps,
+    seed,
+    out,
+  } = yield* Schema.decodeUnknownEffect(settings)({
+    width: MOVIE_DEFAULTS.width,
+    height: MOVIE_DEFAULTS.height,
+    seed: MOVIE_DEFAULTS.seed,
     ...options,
   }).pipe(Effect.mapError((cause) => new CliUsageError({ message: `[movie] ${cause.message}` })));
   progress?.({ phase: "preparing", frame: 0, frames: 0 });
@@ -98,6 +106,7 @@ export const exportMovie = Effect.fn("Movie.export")(function* (
     catch: (cause) => cause,
   });
   const { stepRate, scene } = doc.spatial;
+  const fps = requestedFps ?? MOVIE_DEFAULTS.fps(stepRate);
   if (fps > stepRate) {
     return yield* new CliUsageError({
       message: `[movie] ${file}: --fps exceeds the ${stepRate} Hz sequence clock`,

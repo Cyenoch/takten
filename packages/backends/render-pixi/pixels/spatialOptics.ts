@@ -4,6 +4,8 @@ import {
   Bloom,
   ColorAdjust,
   DepthOfField,
+  Pixelate,
+  PostShader,
   RenderTarget2D,
   Tonemap,
   Vignette,
@@ -11,7 +13,7 @@ import {
 } from "@takten/render";
 import { addTransform3D } from "@takten/transform";
 import { Effect } from "effect";
-import { imageAt } from "./images";
+import { imageAt, SWAP_SHADER } from "./images";
 import { check, close, shots } from "./report";
 import { makeApp, type Scene } from "./scene";
 
@@ -351,6 +353,180 @@ async function displayOrder() {
   }
 }
 
+async function pendingPostShader() {
+  const source = Promise.withResolvers<string>();
+  const s = await makeApp(64, 64, {
+    graphics3D: true,
+    platform: { fetchText: () => Effect.promise(() => source.promise) },
+  });
+  const { world, assets, render } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    render.setQuality("high");
+    const eye = world.spawn();
+    addTransform3D(world, eye);
+    world.add(eye, Camera3D, { clearColor: 0x0000ff });
+    world.add(eye, Pixelate);
+    const shader = assets.declare("shader", "swap.shader.json");
+    world.add(eye, PostShader, { order: 10, shader, params: [1] });
+    world.add(eye, Vignette, { strength: 1, color: 0x00ff00 });
+    await Effect.runPromise(render.prepare("startup"));
+    const first = frame(s);
+    const image = await s.pixels("display");
+    const corner = image.at(2, 2);
+    const center = image.at(32, 32);
+    const passes = first.passes.map((pass) => pass.id);
+    const compiled = first.stats.programsCompiled;
+    const effects = first.spatial!.views[0]!.quality!.effects;
+    check(
+      "a pending shader leaves its vignette ready on the first pixelated frame",
+      compiled === 0 &&
+        passes.join() === "world3D,postStage0,postStage1" &&
+        effects.some(
+          (e) => e.kind === "shader" && e.status === "skipped" && e.reason === "loading",
+        ) &&
+        corner[1]! > 230 &&
+        close([center], [[0, 0, 255]]),
+      { corner, center, compiled, passes, effects },
+    );
+    world.set(eye, Pixelate, { enabled: false });
+    world.set(eye, Vignette, { enabled: false });
+    world.add(eye, Environment3D, { toneMapping: "aces" });
+    await Effect.runPromise(render.prepare());
+    const only = frame(s);
+    check(
+      "a pending shader on its own keeps the camera's display output ready",
+      only.stats.programsCompiled === 0,
+      { compiled: only.stats.programsCompiled, passes: only.passes.map((pass) => pass.id) },
+    );
+    world.remove(eye, Environment3D);
+    world.set(eye, Pixelate, { enabled: true });
+    world.set(eye, Vignette, { enabled: true });
+    source.resolve(JSON.stringify(SWAP_SHADER));
+    await Effect.runPromise(assets.whenLoaded([shader]));
+    await Effect.runPromise(render.prepare());
+    const loaded = frame(s);
+    const after = await s.pixels("display");
+    check(
+      "the loaded shader swaps the center and keeps the same vignette",
+      loaded.stats.programsCompiled === 0 &&
+        after.at(2, 2)[1]! > 230 &&
+        close([after.at(32, 32)], [[255, 0, 0]]),
+      { compiled: loaded.stats.programsCompiled, corner: after.at(2, 2), center: after.at(32, 32) },
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
+async function prepareColorAdjust(enabled: boolean) {
+  const s = await makeApp(64, 64, { graphics3D: true });
+  const { world, render } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    render.setQuality("high");
+    const eye = world.spawn();
+    addTransform3D(world, eye);
+    world.add(eye, Camera3D, { clearColor: 0x4080c0 });
+    world.add(eye, ColorAdjust, { enabled });
+    await Effect.runPromise(render.prepare("startup"));
+    const idle = frame(s);
+    const plain = (await s.pixels("display")).at(32, 32);
+    world.set(eye, ColorAdjust, { enabled: true, contrast: 1.2 });
+    const first = frame(s);
+    const adjusted = (await s.pixels("display")).at(32, 32);
+    const compiled = [idle.stats.programsCompiled, first.stats.programsCompiled];
+    const passes = [idle, first].map((d) => d.passes.map((pass) => pass.id).join());
+    check(
+      (enabled ? "neutral" : "disabled") +
+        " ColorAdjust costs no draw and prepares the first contrast change",
+      compiled.every((n) => n === 0) &&
+        passes[0] === "world3D" &&
+        passes[1] === "world3D,postStage0" &&
+        close(
+          [plain, adjusted],
+          [
+            [64, 128, 192],
+            [37, 128, 202],
+          ],
+        ),
+      { compiled, passes, plain, adjusted },
+    );
+    if (!enabled) {
+      world.set(eye, ColorAdjust, { enabled: false, contrast: 1, tonemap: Tonemap.Reinhard });
+      await Effect.runPromise(render.prepare());
+      world.set(eye, ColorAdjust, { enabled: true });
+      const mapped = frame(s);
+      const rgb = (await s.pixels("display")).at(32, 32);
+      check(
+        "an explicitly disabled tone curve prepares without a color pass",
+        mapped.stats.programsCompiled === 0 &&
+          mapped.passes.length === 1 &&
+          close([rgb], [[62, 118, 161]]),
+        { compiled: mapped.stats.programsCompiled, passes: mapped.passes.map((p) => p.id), rgb },
+      );
+    }
+  } finally {
+    s.dispose();
+  }
+}
+
+async function prepareDisplayTargets(antialias: boolean) {
+  const s = await makeApp(128, 64, {
+    graphics3D: true,
+    antialias,
+    aa: (_, destination) => (destination === undefined ? "fxaa" : "off"),
+  });
+  const { world, assets, render } = s;
+  try {
+    render.setQuality(antialias ? "high" : "low");
+    const named = world.spawn();
+    const texture = targetTexture(assets, "grade");
+    addTransform3D(world, named);
+    world.add(named, Camera3D, { clearColor: 0x4080c0 });
+    world.add(named, RenderTarget2D, { texture, width: 64, height: 64 });
+    world.add(named, ColorAdjust, { enabled: false });
+    s.sprite("target:grade", 32, 32, 64, 64);
+    const inset = world.spawn();
+    addTransform3D(world, inset);
+    world.add(inset, Camera3D, {
+      clearColor: 0x4080c0,
+      order: 1,
+      viewportX: 0.5,
+      viewportWidth: 0.5,
+    });
+    world.add(inset, Pixelate);
+    // An empty shader slot never separates Pixelate from the color operations it can absorb.
+    world.add(inset, PostShader, { order: 10 });
+    world.add(inset, ColorAdjust);
+    await Effect.runPromise(assets.whenLoaded());
+    await Effect.runPromise(render.prepare("startup"));
+    world.set(named, ColorAdjust, { enabled: true, contrast: 1.2 });
+    world.set(inset, ColorAdjust, { saturation: 0 });
+    const first = frame(s);
+    const image = await s.pixels("display");
+    const colors = [image.at(32, 32), image.at(96, 32)];
+    const passes = first.passes.map((pass) => pass.id);
+    const compiled = first.stats.programsCompiled;
+    const samples = first.spatial!.views.map((view) => view.quality!.samples);
+    check(
+      (antialias ? "4x" : "single-sample") + " views prepare both named and FXAA post outputs",
+      compiled === 0 &&
+        samples.length === 2 &&
+        samples.every((n) => n === (antialias ? 4 : 1)) &&
+        passes.filter((id) => id.startsWith("postStage")).length === 2 &&
+        passes.includes("fxaa") &&
+        close(colors, [
+          [37, 128, 202],
+          [125, 125, 125],
+        ]),
+      { colors, compiled, passes, samples },
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
 async function highlightRange() {
   const s = await makeApp(192, 64, { graphics3D: true });
   const { world, render } = s;
@@ -421,5 +597,10 @@ export async function spatialOptics() {
   await competingViews();
   await stripAndCoverage();
   await displayOrder();
+  await pendingPostShader();
+  await prepareColorAdjust(false);
+  await prepareColorAdjust(true);
+  await prepareDisplayTargets(true);
+  await prepareDisplayTargets(false);
   await highlightRange();
 }

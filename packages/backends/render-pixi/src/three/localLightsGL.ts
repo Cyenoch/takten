@@ -7,6 +7,7 @@ import {
 } from "@takten/render";
 import {
   DynamicDrawUsage,
+  Material,
   OrthographicCamera,
   PerspectiveCamera,
   PointLight,
@@ -17,13 +18,15 @@ import {
   Vector2,
   Vector3,
   type Camera,
+  type IUniform,
   type Matrix3,
+  type Matrix4,
   type Color,
   type Vector4,
-  type Material,
+  type WebGLProgramParametersWithUniforms,
   type WebGLRenderer,
 } from "three";
-import { localLightBounds } from "./lights";
+import { localLightBounds, localShadowCoverage } from "./lights";
 import type { LightingView } from "./lightingView";
 
 const compactCapacity = spatialLightLimits.high.lights;
@@ -528,17 +531,105 @@ const expanded = `
 #endif
 `;
 
-export function localLightingGL(fragment: string, capacity: number) {
-  // Direct-light multi-scattering compensation also applies to a data-only view.
-  const lit = fragment
-    .replace("#include <lights_pars_begin>", parameters)
+// Three orders shadow slots independently for each light type and camera.
+// External projectors have no Takten policy and keep Three's own sampling.
+const externalShadow = new Vector3();
+function shadowCoverage(matrices: IUniform<Matrix4[]>) {
+  const slots: Vector3[] = [];
+  return {
+    get value() {
+      const bound = matrices.value;
+      for (let i = 0; i < bound.length; i++)
+        slots[i] = localShadowCoverage.get(bound[i]!) ?? externalShadow;
+      return slots;
+    },
+  };
+}
+
+const coverage = `precision highp float;
+#if defined(USE_SHADOWMAP) && NUM_POINT_LIGHT_SHADOWS > 0
+uniform vec3 tkPointCoverage[NUM_POINT_LIGHT_SHADOWS];
+bool tkPointCovered(vec3 ray, vec3 bounds) {
+  vec3 d = abs(ray);
+  float depth = max(max(d.x, d.y), d.z);
+  return bounds.x == 0.0 || (depth > bounds.x && depth < bounds.y);
+}
+#endif
+#if defined(USE_SHADOWMAP) && NUM_SPOT_LIGHT_SHADOWS > 0
+uniform vec3 tkSpotCoverage[NUM_SPOT_LIGHT_SHADOWS];
+bool tkSpotCovered(vec4 p, vec3 bounds) {
+  return bounds.x == 0.0 || (p.w > bounds.x && p.w < bounds.y &&
+    all(greaterThanEqual(p.xy, vec2(0.0))) && all(lessThanEqual(p.xy, vec2(p.w))));
+}
+#endif
+`;
+
+function coveredLights(fragment: string) {
+  return fragment
     .replace(
-      "spotLight = spotLights[ i ];",
-      `$&
+      /getPointShadow\( pointShadowMap\[ i \][^;]*?\)/,
+      `(tkPointCovered(vPointShadowCoord[ i ].xyz, tkPointCoverage[ i ])
+      ? $& : mix(1.0, tkPointCoverage[ i ].z, pointLightShadow.shadowIntensity))`,
+    )
+    .replace(
+      /getShadow\( spotShadowMap\[ i \][^;]*?\)/,
+      `(tkSpotCovered(vSpotLightCoord[ i ], tkSpotCoverage[ i ])
+      ? $& : mix(1.0, tkSpotCoverage[ i ].z, spotLightShadow.shadowIntensity))`,
+    );
+}
+
+function bindCoverage({ uniforms }: WebGLProgramParametersWithUniforms) {
+  uniforms.tkPointCoverage = shadowCoverage(uniforms.pointShadowMatrix!);
+  uniforms.tkSpotCoverage = shadowCoverage(uniforms.spotLightMatrix!);
+}
+
+const nativeHooks = new WeakSet<Material["onBeforeCompile"]>();
+const nativeLights = coveredLights(ShaderChunk.lights_fragment_begin);
+const lightLoop = /^[ \t]*#include +<lights_fragment_begin>/m;
+
+/** A custom material may keep Three's own light loop and its native uniform arrays. */
+export function installNativeCoverage(material: Material) {
+  const compile = material.onBeforeCompile;
+  if (nativeHooks.has(compile)) return;
+  const key = material.customProgramCacheKey;
+  const base = key === Material.prototype.customProgramCacheKey ? () => compile.toString() : key;
+  material.onBeforeCompile = function (shader, renderer) {
+    compile.call(this, shader, renderer);
+    const { vertexShader, fragmentShader, uniforms } = shader;
+    if (
+      !uniforms.pointShadowMatrix ||
+      !uniforms.spotLightMatrix ||
+      !/^[ \t]*#include +<shadowmap_pars_vertex>/m.test(vertexShader) ||
+      !/^[ \t]*#include +<shadowmap_vertex>/m.test(vertexShader) ||
+      !/^[ \t]*#include +<lights_pars_begin>/m.test(fragmentShader) ||
+      !/^[ \t]*#include +<shadowmap_pars_fragment>/m.test(fragmentShader) ||
+      !lightLoop.test(fragmentShader)
+    )
+      return;
+    bindCoverage(shader);
+    shader.fragmentShader = coverage + fragmentShader.replace(lightLoop, nativeLights);
+  };
+  nativeHooks.add(material.onBeforeCompile);
+  material.customProgramCacheKey = function () {
+    return base.call(this) + "/localCoverage";
+  };
+  material.needsUpdate = true;
+}
+
+export function localLightingGL(shader: WebGLProgramParametersWithUniforms, capacity: number) {
+  bindCoverage(shader);
+  // Direct-light multi-scattering compensation also applies to a data-only view.
+  const lit =
+    coverage +
+    coveredLights(shader.fragmentShader)
+      .replace("#include <lights_pars_begin>", parameters)
+      .replace(
+        "spotLight = spotLights[ i ];",
+        `$&
     spotLight.coneCos = tkSpotLimits[ i ].x;
     spotLight.penumbraCos = tkSpotLimits[ i ].y;`,
-    )
-    .replace("NUM_POINT_LIGHTS > 0 || NUM_SPOT_LIGHTS > 0", "1");
+      )
+      .replace("NUM_POINT_LIGHTS > 0 || NUM_SPOT_LIGHTS > 0", "1");
   const sun = "#if ( NUM_SUN_LIGHTS > 0 ) && defined( RE_Direct )";
   if (capacity > compactCapacity)
     return clusterDeclarations(capacity) + lit.replace(sun, expanded + "\n$&");

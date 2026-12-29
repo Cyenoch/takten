@@ -101,9 +101,24 @@ export function checkShadowCoverage({
     world.add(wall, Primitive3D, { castShadow: true });
     world.add(wall, VisibilityRange3D, { shadowOnly: true });
     world.addTag(wall, StaticTransform3D);
+    if (kind !== "directional") {
+      // The receiver is 4.1 m from the light. Neither it nor the wall reaches this map.
+      world.setField(lamp, Light3D, "shadowNear", 4.2);
+      samples.push(check(lamp, 0, 0, true, kind + " before the required shadow map"));
+      world.setField(lamp, Light3D, "occlusion", "optional");
+      samples.push(check(lamp, 0, 0, false, kind + " before the optional shadow map"));
+      world.set(lamp, Light3D, { shadowNear: 0.1, occlusion: "required" });
+    }
     samples.push(check(lamp, 0.28, 0.13, true, kind + " near-plane wall"));
     world.setField(wall, Primitive3D, "castShadow", false);
     samples.push(check(lamp, 0.28, 0.13, false, kind + " wall removed"));
+    if (kind === "spot") {
+      // Bias moves the sample to a depth of 1.1 m, where the cone radius is 1.91 m.
+      world.setField(lamp, Light3D, "shadowNormalBias", 3);
+      samples.push(check(lamp, 1.75, 0, false, "inside the biased spot projection"));
+      samples.push(check(lamp, 2.05, 0, true, "outside the biased spot projection"));
+      world.setField(lamp, Light3D, "shadowNormalBias", 0);
+    }
 
     world.set(lamp, Transform3D, { x: -2, z: 4, qy: -Math.sqrt(0.1), qw: Math.sqrt(0.9) });
     world.set(wall, Transform3D, { x: -0.5, z: 2, scaleX: 1.25, scaleY: 1.5, scaleZ: 1 });

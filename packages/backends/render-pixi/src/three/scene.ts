@@ -1673,12 +1673,18 @@ export class SpatialScene {
         throw new Error("[graphics3D] invalid VisibilityRange3D on entity " + entity);
       const error = worldError(draw.root.matrixWorld, range.deviation);
       const padding = draw.foliage?.padding ?? 0;
-      // Managed terrain shades fragments. Its vertices remain inside the exact tile bounds.
       let bounds =
         actor?.restBounds?.error === error && actor.restBounds.padding === padding
           ? actor.restBounds.bounds
           : draw.terrain?.bounds;
-      if (!bounds && !("parts" in draw) && draw.surface && "program" in draw.surface) {
+      // Fixed-stride terrain has no LOD record, but its fragment program preserves the tile bounds.
+      if (
+        !bounds &&
+        !("parts" in draw) &&
+        draw.surface &&
+        "program" in draw.surface &&
+        !(state.terrain && world.has(entity, Terrain3D))
+      ) {
         bounds = new Box3().makeEmpty();
       } else if (draw.billboard) {
         // All camera-facing orientations fit in the sphere around the anchor.

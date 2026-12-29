@@ -187,7 +187,7 @@ const movie = await Effect.runPromise(
 
 Use an existing snapshot host to export a frozen editor revision. The movie starts the scene declared by the sequence. Bind the sequence and its current simulation step through `Animations.bindSpatialSequence` and use the Web Audio backend. A changed binding or a mismatched step fails the export.
 
-`MOVIE_DEFAULTS` is also available from the browser entry point `@takten/build/runtime`. Picture `i` displays step `floor(i * stepRate / fps)`. All intervening steps present and play sounds in the same run. The soundtrack covers the full final picture interval. The optional `progress` callback reports preparation, completed pictures, encoding and verification. Interrupt the Effect to cancel and release the WebView and encoder.
+`MOVIE_DEFAULTS` is also available from the browser entry point `@takten/build/runtime`. `MOVIE_DEFAULTS.fps(stepRate)` limits the default frame rate to the lower of 30 fps and the sequence clock. Picture `i` displays step `floor(i * stepRate / fps)`. All intervening steps present and play sounds in the same run. The soundtrack covers the full final picture interval. The optional `progress` callback reports preparation, completed pictures, encoding and verification. Interrupt the Effect to cancel and release the WebView and encoder.
 
 The host needs `ffmpeg` with libx264 and AAC, and `ffprobe`. The verified file is installed at a new destination. The result includes the launch, camera and hash evidence for each picture, and source positions in samples at 48 kHz.
 

@@ -17,8 +17,8 @@ export class FakeContext {
   readonly resume = async () => void (this.state = "running");
   readonly suspend = async () => void (this.state = "suspended");
   readonly close = async () => void (this.state = "closed");
-  readonly createGain = () => {
-    const node = fakeNode();
+  readonly createGain = (): FakeNode & { context: FakeContext } => {
+    const node = Object.assign(fakeNode(), { context: this });
     this.gains.push(node);
     return node;
   };

@@ -40,7 +40,13 @@ import type { ViewInputs } from "./viewMaterials";
 import { weatherAlbedoGPU } from "./weatherGPU";
 import { installLandscapeGPU } from "./landscapeGPU";
 import { destinationInputs, separateAdditiveProgram } from "./blend";
-import { surfaceSettings, surfaceUV, surfaceWgsl, type DeviceProgram } from "./programs";
+import {
+  surfaceSettings,
+  surfaceUV,
+  surfaceWgsl,
+  usesShadowProgram,
+  type DeviceProgram,
+} from "./programs";
 import { edgeShadowGPU } from "./edgeShadow";
 import { outlineGPU } from "./outlinesGPU";
 import { createShadowPreview } from "./shadowPreviewGPU";
@@ -740,6 +746,7 @@ export function createSurfaceGPU(
   }
   return {
     shader,
+    vertexColors,
     material,
     tint: tint.value,
     horizon: horizon?.value,
@@ -752,10 +759,8 @@ export function createSurfaceGPU(
       material.alphaTestNode = material.alphaTest > 0 ? threshold : null;
       // r188 already evaluates a masked PBR colorNode. Explicit discard and
       // unlit fragment programs also need coverage on the depth override.
-      const evaluate =
-        shader.spatial.discards !== false ||
-        (shader.lighting === "unlit" && material.alphaTest > 0);
-      material.maskShadowNode = evaluate && !color && !depth ? shadowMask : null;
+      const unlitMask = shader.lighting === "unlit" && material.alphaTest > 0;
+      material.maskShadowNode = usesShadowProgram(shader.spatial, unlitMask) ? shadowMask : null;
       straight.value = Number(material.premultipliedAlpha);
       opaque.value = !material.transparent;
       time.value = values.time;

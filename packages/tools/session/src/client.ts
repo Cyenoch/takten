@@ -451,6 +451,8 @@ export function openWebSocket(
   const protocols = wsAuthProtocols(SESSION_WS_PROTOCOL, token);
   const aliveUrl = new URL(SESSION_ALIVE_PATH, url);
   aliveUrl.protocol = url.protocol === "wss:" ? "https:" : "http:";
+  // Reconnects must probe the same session even while Play intercepts page requests.
+  const probe = globalThis.fetch.bind(globalThis);
   return (events, client) => {
     const address = new URL(url);
     if (client !== null) address.searchParams.set("client", client);
@@ -474,7 +476,7 @@ export function openWebSocket(
         reportClosed(false);
         return;
       }
-      void fetch(aliveUrl, { headers: { Authorization: `Bearer ${token}` } })
+      void probe(aliveUrl, { headers: { Authorization: `Bearer ${token}` } })
         .then((response) => reportClosed(response.status === 403))
         .catch(() => reportClosed(false));
     };

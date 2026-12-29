@@ -101,6 +101,8 @@ export interface ViewColor {
   readonly exposure: number;
   readonly filmic: boolean;
   readonly linearOutput?: boolean;
+  /** Warm the linear transfer as well as the current display output before a post effect switches on. */
+  readonly prepareLinearOutput?: boolean;
 }
 
 type TextureRole = "color" | "premultiplied" | "data" | "sky" | "environment";
@@ -1664,13 +1666,23 @@ export function spatialDevice<T extends RenderTarget, Cube extends RenderTarget>
             ledger,
           );
         }
+        const outputColor = curve ? { ...options, exposure: 1 } : options;
+        const edgeTarget = edges?.size ? picture.surface?.target : undefined;
+        if (options.prepareLinearOutput) {
+          // WebGPU uses a different material and attachment format. Reuse the prepared scene image.
+          const target = new Target(1, 1, {
+            type: picture.linear.texture.type,
+            depthBuffer: false,
+          });
+          try {
+            transfer.bind(target);
+            transfer.encode(radiance, { ...outputColor, linearOutput: true }, edgeTarget, field);
+          } finally {
+            target.dispose();
+          }
+        }
         transfer.bind(picture.display);
-        transfer.encode(
-          radiance,
-          curve ? { ...options, exposure: 1 } : options,
-          edges?.size ? picture.surface?.target : undefined,
-          field,
-        );
+        transfer.encode(radiance, outputColor, edgeTarget, field);
         if (!picture.published) {
           picture.published = transfer.publish(picture.display);
           trackPicture(picture);

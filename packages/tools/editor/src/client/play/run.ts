@@ -393,7 +393,13 @@ function createPlayHttpSend(
   const send = guard.guardHttpSend(
     createFetchHttpSend("[platform/web]", hostFetch.bind(globalThis)),
   );
-  return (request) => sandbox.tryHttpSend(request) ?? send(request);
+  return (request) => {
+    const mock = sandbox.tryHttpSend(request);
+    if (mock) return mock;
+    // Capture the original write restriction, then check this run's sandbox on every execution.
+    const guarded = send(request);
+    return Effect.suspend(() => sandbox.tryHttpSend(request) ?? guarded);
+  };
 }
 
 /**

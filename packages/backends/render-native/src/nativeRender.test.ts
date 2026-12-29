@@ -468,13 +468,21 @@ describe("NativeRender", () => {
     expect(render.textureSize(99)).toBeUndefined();
 
     const stopStats = render.collectStats();
+    fake.bindings.spatialTargetBytes = (_host, bytes) => {
+      const [width, height] = fake.submits.at(-1)!.canvas;
+      const canvas = width === 1600 && height === 1200 ? 0 : width * height * 4;
+      bytes.set([canvas, 0, 0, 0, canvas]);
+      return 0;
+    };
+    render.requestFrameDiagnostic();
     render.frame(1, 1 / 60);
-    expect(render.stats.draws).toBe(2);
-    expect(render.stats.vertices).toBe(12);
-    expect(render.stats.passes).toBe(1);
+    expect(render.stats.draws).toBe(3);
+    expect(render.stats.vertices).toBe(15);
+    expect(render.stats.passes).toBe(2);
+    expect(render.stats.targetBytes).toBe(4_320_000);
+    expect(render.consumeFrameDiagnostic()?.stats).toEqual(render.stats);
     expect(render.stats.drawn).toBe(2);
     expect(render.stats.uploadBytes).toBeGreaterThan(0);
-    stopStats();
 
     expect(fake.submits.length).toBe(1);
     expect(fake.submits[0]!.canvas).toEqual([1200, 900]);
@@ -485,6 +493,22 @@ describe("NativeRender", () => {
     expect(fake.submits[0]!.cmds[8]).toBe(3);
     expect(fake.submits[0]!.cmds[14]).toBe(2);
     expect(render.drawnParts().map((p) => p.entity)).toEqual([e2, e1]);
+
+    // A skipped presentation retains its canvas but executes no resolve.
+    const submit = fake.bindings.submitFrame;
+    fake.bindings.submitFrame = () => 2;
+    render.frame(1, 1 / 60);
+    expect(render.stats).toMatchObject({
+      draws: 0,
+      vertices: 0,
+      passes: 0,
+      targetBytes: 4_320_000,
+    });
+    fake.bindings.submitFrame = submit;
+    render.setMaxPixelRatio(2);
+    render.frame(1, 1 / 60);
+    expect(render.stats).toMatchObject({ draws: 2, vertices: 12, passes: 1, targetBytes: 0 });
+    stopStats();
 
     // Canvas texture throws explicit error.
     expect(() => render.createCanvasTexture({ width: 10, height: 10 } as any)).toThrow(/Canvas2D/i);

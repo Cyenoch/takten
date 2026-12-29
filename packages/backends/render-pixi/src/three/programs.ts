@@ -16,6 +16,8 @@ export interface DeviceProgram {
   /** Start depth and inverse fade span in the active view. */
   readonly horizon?: Vector2;
   readonly tint: Vector4;
+  /** WebGPU reads vertexColor() in the program, independently of Material.vertexColors. */
+  readonly vertexColors: boolean;
   readonly material: Material;
   readonly shader: SurfaceProgram;
   update(
@@ -58,6 +60,11 @@ export function surfaceWgsl(shader: SurfaceProgram): string {
   if (!shader.wgsl)
     throw new Error(`[render-pixi] WebGPU ${shader.sourceFile}: missing prepared WGSL surface`);
   return shader.wgsl;
+}
+
+/** A shadow pass has no opaque scene attachments to sample. */
+export function usesShadowProgram(spatial: SurfaceProgram["spatial"], masked: boolean) {
+  return !spatial.color && !spatial.depth && (masked || spatial.discards !== false);
 }
 
 export const surfaceSettings = {

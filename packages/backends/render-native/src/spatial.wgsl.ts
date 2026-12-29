@@ -496,7 +496,10 @@ fn tkLocalVisibility(world: vec3f, normal: vec3f, emitter: vec3f, point: bool, s
   let at = u32(info.x) + face * 16u;
   let lens = tkRow(at + 3u);
   let clip = tkLocalClip(receiver, tkRow(at), tkRow(at + 1u), tkRow(at + 2u), lens);
-  if clip.w <= lens.y || clip.w >= lens.z { return 1.0; }
+  let required = shadow < 0.0;
+  // Normal bias can move the receiver outside the projection even inside the light cone.
+  let covered = clip.w > lens.y && clip.w < lens.z && all(abs(clip.xy) <= vec2f(clip.w));
+  if !covered { return select(1.0, 0.0, required); }
   let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
   let z = clip.z / clip.w + info.z;
   let layer = i32(info.y) + i32(face);
@@ -506,7 +509,7 @@ fn tkLocalVisibility(world: vec3f, normal: vec3f, emitter: vec3f, point: bool, s
   } else {
     visibility = tkFilterDepth(spotDepth, uv, layer, z);
   }
-  return mix(1.0, visibility, select(camera.back.w, 1.0, shadow < 0.0));
+  return mix(1.0, visibility, select(camera.back.w, 1.0, required));
 }
 
 fn tkFresnel(cosine: f32, f0: vec3f) -> vec3f {

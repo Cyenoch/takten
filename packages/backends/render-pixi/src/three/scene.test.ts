@@ -2588,6 +2588,42 @@ test("terrain keeps its paint while detail pages load and diagnoses incomplete s
   map.dispose();
 });
 
+test("a fixed-stride terrain program respects independent color and shadow distances", () => {
+  const { visuals, spatial, materials, map } = setup("presentation", 8, {
+    flat: { width: 1, depth: 1, columns: 1, rows: 1, heights: [0, 0, 0, 0] },
+  });
+  const sun = visuals.spawn();
+  addTransform3D(visuals, sun, { z: 3 });
+  visuals.add(sun, Light3D, { kind: "directional", castShadow: true, lowShadow: true });
+  const tile = visuals.spawn();
+  addTransform3D(visuals, tile, { z: 1, qx: Math.SQRT1_2, qw: Math.SQRT1_2 });
+  visuals.add(tile, Terrain3D, { source: "flat", castShadow: true });
+  visuals.add(tile, VisibilityRange3D);
+  visuals.add(tile, Surface3D, { shader: surfaceHandle(fieldProgram), texture: 23 });
+  materials
+    .bind({ world: "presentation", entity: tile }, fieldProgram)
+    .commit({ uniforms: { gain: 1 } });
+  const select = (far: number, shadowFar: number, shadowOnly = false) => {
+    visuals.set(tile, VisibilityRange3D, { far, shadowFar, shadowOnly });
+    spatial.beginFrame(1);
+    const { scene, programs } = spatial.prepareView(view);
+    const shadow = scene.children.some(
+      (node) => node instanceof Mesh && node.visible && node.castShadow,
+    );
+    spatial.endFrame();
+    return { color: programs.length, shadow };
+  };
+  // The camera is four metres from the tile.
+  expect(select(2, 2)).toEqual({ color: 0, shadow: false });
+  expect(select(2, 6)).toEqual({ color: 0, shadow: true });
+  expect(select(6, 2)).toEqual({ color: 1, shadow: false });
+  expect(select(6, 6)).toEqual({ color: 1, shadow: true });
+  expect(select(6, 2, true)).toEqual({ color: 0, shadow: false });
+  materials.dispose();
+  spatial.dispose();
+  map.dispose();
+});
+
 test("a chunk with an unbounded program stays eligible beside an offscreen primitive", () => {
   const { visuals, spatial, materials, map } = setup("presentation");
   const plane = visuals.spawn();

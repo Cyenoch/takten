@@ -538,10 +538,11 @@ export class NativeSpatialScene {
     batch: NativeBatchBuffer,
     stats: RenderStats,
     presented: boolean,
+    targetBytes: number | undefined,
   ) {
     stats.programsCompiled = this.gpu.programsCompiled - this.framePrograms;
     stats.uploadBytes += this.gpu.uploadedBytes;
-    return diagnostic.finish(this.render.host!, this.gpu, batch, stats, presented);
+    return diagnostic.finish(this.render.host!, this.gpu, batch, stats, presented, targetBytes);
   }
 
   submitted(presented: boolean) {

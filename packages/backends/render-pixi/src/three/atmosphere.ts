@@ -27,6 +27,7 @@ import { destinationInputs, isAdditive } from "./blend";
 import { lightingView } from "./lightingView";
 import {
   bindLocalBlock,
+  installNativeCoverage,
   lightCapacity,
   LocalLightsGL,
   localLightingGL,
@@ -310,8 +311,10 @@ export class Atmosphere {
       material.onBeforeCompile !== Material.prototype.onBeforeCompile &&
       !surfaceProgramsGL.has(material) &&
       !destinationInputs.has(material)
-    )
+    ) {
+      if (view.hasLocal) installNativeCoverage(material);
       return "native";
+    }
     const cascaded = view.cascades.size > 0 && physical;
     const localCapacity =
       !basic && (view.hasLocal || previous?.localCapacity) ? view.table.capacity : 0;
@@ -345,8 +348,8 @@ export class Atmosphere {
         bindLocalBlock(renderer, this, binding.localCapacity, inputs?.table);
     };
     bindings.set(material.onBeforeRender, binding);
-    material.onBeforeCompile = (shader, renderer) => {
-      compile.call(material, shader, renderer);
+    material.onBeforeCompile = function (shader, renderer) {
+      compile.call(this, shader, renderer);
       const lights = binding.cascaded
         ? cascadeLights
         : binding.atmosphere
@@ -414,7 +417,7 @@ export class Atmosphere {
             return binding.view.spotLimits;
           },
         };
-        shader.fragmentShader = localLightingGL(shader.fragmentShader, binding.localCapacity);
+        shader.fragmentShader = localLightingGL(shader, binding.localCapacity);
       }
     };
     material.customProgramCacheKey = () =>

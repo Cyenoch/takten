@@ -1,6 +1,10 @@
 import type { EntityId, World } from "@takten/ecs";
 import {
+  isSpatialDisplayPass,
+  postChain,
+  postEffects,
   PostShader,
+  qualityLevel,
   qualityRenderProfile,
   readShaderParamsInto,
   type GlobalShaderParamsDef,
@@ -13,7 +17,7 @@ import {
   Matrix,
   Texture,
   type Renderer,
-  type TextureSource,
+  TextureSource,
   type UniformData,
   type UniformGroup,
 } from "pixi.js";
@@ -144,11 +148,38 @@ export interface PostView {
 
 const EMPTY_STAGE: PostStage = { reader: undefined, colors: [] };
 
+/** Only a custom reader depends on a loaded program. Color operations remain executable. */
+export function postPassReady(loaded: (shader: number) => boolean) {
+  return (pass: PostPass | undefined) =>
+    pass?.kind !== "shader" || (pass.shader !== 0 && loaded(pass.shader));
+}
+
+/** Neutral ColorAdjust can enter the display chain as soon as contrast, tint or the LUT changes. */
+export function canUseSpatialDisplay(pass: PostPass): boolean {
+  return pass.kind === "color" || isSpatialDisplayPass(pass);
+}
+
+/** Prepare the current chain and the one with every eligible component switched on. */
+export function postVariants(world: World, camera: EntityId, tier: QualityTier, spatial: boolean) {
+  const level = qualityLevel(tier);
+  const active = postChain(world, camera, tier);
+  const current = spatial ? active.filter(isSpatialDisplayPass) : active;
+  const possible = postEffects(world, camera).filter(
+    (pass) =>
+      pass.minQuality <= level &&
+      (pass.kind !== "shader" || pass.shader !== 0) &&
+      (!spatial || canUseSpatialDisplay(pass)),
+  );
+  return current.length === possible.length ? [current] : [current, possible];
+}
+
 /** Runs the stages of one view, from its finished picture to where it belongs. */
 export class PostRenderer {
   private readonly programs = new Map<string, FullscreenPass>();
   readonly bloom: BloomPass;
   private readonly stageTextures: Record<string, TextureSource> = {};
+  private readonly isReady = postPassReady((handle) => this.shaderOf(handle) !== undefined);
+  private readonly readyScratch: PostStage[] = [];
 
   constructor(
     private readonly targets: TargetPool,
@@ -162,9 +193,26 @@ export class PostRenderer {
     this.bloom = new BloomPass(targets, halfFloat);
   }
 
-  /** Whether `stage`'s custom shader (if any) is loaded and ready to execute. */
-  isReady({ reader }: PostStage): boolean {
-    return reader?.kind !== "shader" || this.shaderOf(reader.shader) !== undefined;
+  /** Keep only the attachment settings across async compilation, even if the named target is replaced. */
+  warmupNamedTarget(destination?: number): Texture {
+    const source = destination === undefined ? undefined : this.textureOf(destination)?.source;
+    const { format, antialias } = source ?? TextureSource.defaultOptions;
+    return this.targets.get("aa.output", { width: 1, height: 1, format, antialias });
+  }
+
+  /** Resolve before choosing intermediate and final color spaces. Returns whether a shader is missing. */
+  resolveStages(stages: readonly PostStage[], ready: PostStage[]): boolean {
+    ready.length = 0;
+    let missingShader = false;
+    for (const stage of stages) {
+      if (this.isReady(stage.reader)) {
+        ready.push(stage);
+      } else {
+        missingShader = true;
+        if (stage.colors.length) ready.push({ reader: undefined, colors: stage.colors });
+      }
+    }
+    return missingShader;
   }
 
   run(
@@ -177,10 +225,9 @@ export class PostRenderer {
     dither = true,
   ): void {
     const profile = qualityRenderProfile(view.tier, this.halfFloat, linearInput ? "3d" : "2d");
-    let readyCount = 0;
-    for (let i = 0; i < stages.length; i++) {
-      if (this.isReady(stages[i] as PostStage)) readyCount++;
-    }
+    const ready = this.readyScratch;
+    this.resolveStages(stages, ready);
+    const readyCount = ready.length;
     if (readyCount === 0) {
       this.stage(
         renderer,
@@ -195,14 +242,11 @@ export class PostRenderer {
       return;
     }
     let from = picture;
-    let drawn = 0;
-    for (let i = 0; i < stages.length; i++) {
-      const stage = stages[i] as PostStage;
-      if (!this.isReady(stage)) continue;
-      const cs = stageColorSpace(profile.linearHdr, drawn, readyCount, linearInput);
-      drawn++;
-      const isFinal = drawn === readyCount;
-      const to = isFinal ? target : this.between(drawn - 1, view, profile.hdrFormat);
+    for (let i = 0; i < readyCount; i++) {
+      const stage = ready[i]!;
+      const cs = stageColorSpace(profile.linearHdr, i, readyCount, linearInput);
+      const isFinal = i === readyCount - 1;
+      const to = isFinal ? target : this.between(i, view, profile.hdrFormat);
       const bloomTex =
         stage.reader?.kind === "bloom"
           ? this.bloom.render(
@@ -248,9 +292,15 @@ export class PostRenderer {
     tier: QualityTier,
     linearInput = false,
   ): Drawable[] {
+    if (!stages.length) return [];
+    const ready = this.readyScratch;
+    this.resolveStages(stages, ready);
+    if (!ready.length) return [this.program(EMPTY_STAGE, "ldr").into(target)];
     const profile = qualityRenderProfile(tier, this.halfFloat, linearInput ? "3d" : "2d");
-    const between = this.between(0, { width: 1, height: 1, pixelRatio: 1 }, profile.hdrFormat);
-    const ready = stages.filter((stage) => this.isReady(stage));
+    const between =
+      ready.length > 1
+        ? this.between(0, { width: 1, height: 1, pixelRatio: 1 }, profile.hdrFormat)
+        : target;
     return ready.flatMap((stage, i) => [
       this.program(stage, stageColorSpace(profile.linearHdr, i, ready.length, linearInput)).into(
         i === ready.length - 1 ? target : between,

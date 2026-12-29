@@ -46,6 +46,9 @@ interface DirectionalShadowState extends CascadeSettings {
 }
 
 const directionalShadowStates = new WeakMap<DirectionalLight, DirectionalShadowState>();
+// Three binds the same matrix object to the receiving shader on both devices.
+// Store its near plane, far plane and visibility outside the projection.
+export const localShadowCoverage = new WeakMap<Matrix4, Vector3>();
 const _look = new Matrix4();
 const _target = new Vector3();
 
@@ -344,6 +347,10 @@ export class ViewLights {
           (light.shadow.radius + 2) * texel * 2 +
           depth * Math.hypot(1, slope, slope),
       );
+      const { matrix, camera } = light.shadow;
+      let coverage = localShadowCoverage.get(matrix);
+      if (!coverage) localShadowCoverage.set(matrix, (coverage = new Vector3()));
+      coverage.set(camera.near, camera.far, required ? 0 : 1);
       this.shadowed.add(light);
       this.localShadows.push(source);
       casters++;

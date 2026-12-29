@@ -4,15 +4,12 @@ import { Time, type App } from "@takten/core";
 import type { LightGroup } from "@takten/light2d";
 import {
   buildRenderGraph,
-  isSpatialDisplayPass,
   spatialCameraPost,
   type SpatialAA,
   type SpatialCameraPost,
   planPost,
   planPostInto,
   POST_EFFECTS,
-  postChain,
-  postEffects,
   qualityRenderProfile,
   RenderTarget2D,
   showsLayer,
@@ -42,15 +39,16 @@ import {
 } from "@takten/render";
 import { Effect } from "effect";
 import {
+  Container,
   Matrix,
-  type Container,
+  RenderTexture,
   type Renderer,
-  type RenderTexture,
   type Texture,
-  TextureSource,
+  type TextureSource,
   type TEXTURE_FORMATS,
   type UniformGroup,
   type WebGLRenderer,
+  type WebGPURenderer,
 } from "pixi.js";
 
 import { SpatialFilter, spatialPictureAA, type AAMode } from "./aa";
@@ -68,7 +66,7 @@ import { createMeshShaderWarmup } from "./meshNode";
 import { FullscreenPass } from "./pass";
 import { pixelGrid, PixelPass, type PixelGrid } from "./pixelPicture";
 import { TargetPool } from "./pool";
-import { PostRenderer, stageColorSpace } from "./post";
+import { PostRenderer, postVariants, stageColorSpace } from "./post";
 import { RunQuads } from "./shadedSprites";
 import { bytesPerPixel } from "./stats";
 import { uiBackdropBlurPipe } from "./uiBackdropBlur";
@@ -239,6 +237,7 @@ export class Compositor {
   private readonly targets: TargetPool;
   private readonly lights: LightRenderer | undefined;
   private readonly post: PostRenderer;
+  private preparedMsaaRestore = false;
   declare readonly filter?: SpatialFilter;
   private readonly copy = new FullscreenPass(
     { gl: COPY_FRAGMENT, wgsl: (code) => code.COPY_WGSL },
@@ -344,6 +343,21 @@ export class Compositor {
     return this._lastGraph;
   }
 
+  /** On tile-based GPUs, Pixi restores the canvas when a later view or UI reopens an MSAA pass. */
+  private prepareMsaaRestore(renderer: WebGPURenderer): void {
+    const { antialias, format } = renderer.view.texture.source;
+    if (this.preparedMsaaRestore || !antialias || !renderer.device.extensions.tileBased) return;
+    const target = RenderTexture.create({ width: 1, height: 1, format, antialias });
+    const container = new Container();
+    try {
+      renderer.render({ container, target, clear: false });
+      this.preparedMsaaRestore = true;
+    } finally {
+      container.destroy();
+      target.destroy(true);
+    }
+  }
+
   /**
    * Compiles what the world is drawn with: batches, these shaders on sprites, lights, and the effects of all cameras,
    * with and without those that do not show now.
@@ -358,8 +372,11 @@ export class Compositor {
       const { app, shaderOf } = this.options;
       const { world } = app;
       const canvas = this.renderer.view.texture;
+      const gpu = this.renderer.name === "webgpu";
+      if (gpu) this.prepareMsaaRestore(this.renderer as WebGPURenderer);
       // Also of cameras that are visuals, so that their first frame compiles nothing.
       const worlds = app.hasPresentation ? [world, app.presentation] : [world];
+      const inPost = new Set<ShaderDef>();
       const chains = worlds.flatMap((of) => {
         const cameras = new Set<EntityId>();
         for (const def of Object.values(POST_EFFECTS)) {
@@ -371,21 +388,27 @@ export class Compositor {
             !!this.options.drawSpatial &&
             of.componentCount(Camera3D) > 0 &&
             of.has(camera, Camera3D);
-          const active = postChain(of, camera, tier);
-          const all = postEffects(of, camera);
-          return [active, all].map((passes) => ({
+          if (of.has(camera, POST_EFFECTS.shader)) {
+            const shader = shaderOf(of.getField(camera, POST_EFFECTS.shader, "shader"));
+            if (shader) inPost.add(shader);
+          }
+          const target =
+            gpu && of.has(camera, RenderTarget2D)
+              ? this.post.warmupNamedTarget(of.getField(camera, RenderTarget2D, "texture"))
+              : canvas;
+          return postVariants(of, camera, tier, spatial).map((passes) => ({
             spatial,
-            passes: spatial ? passes.filter(isSpatialDisplayPass) : passes,
+            passes,
+            target,
           }));
         });
       });
-      const hasPost = chains.some(({ passes }) => passes.length > 0);
-      const targets = hasPost ? [canvas, this.picture(tier, this.options.antialias)] : [canvas];
-      const inPost = chains
-        .flatMap(({ passes }) => passes)
-        .map((e) => e.kind === "shader" && shaderOf(e.shader));
+      const hasPlanarPost = chains.some(({ spatial, passes }) => !spatial && passes.length > 0);
+      const targets = hasPlanarPost
+        ? [canvas, this.picture(tier, this.options.antialias)]
+        : [canvas];
       const onSprites = [...defs]
-        .filter((d) => !inPost.includes(d))
+        .filter((d) => !inPost.has(d))
         .map((d) => (isBatchedSpriteShader(d) ? new RunQuads(d) : createMeshShaderWarmup(d)));
       const groupPipe = canvasGroupPipe(this.renderer);
       const drawables: Drawable[] = [
@@ -395,24 +418,20 @@ export class Compositor {
           ...(groupPipe ? [groupPipe.into(target)] : []),
           ...(this.lights?.drawables(tier, target) ?? []),
         ]),
-        ...chains.flatMap(({ passes, spatial }) =>
-          this.post.drawables(planPost(passes), canvas, tier, spatial),
+        ...chains.flatMap(({ passes, spatial, target }) =>
+          this.post.drawables(planPost(passes), target, tier, spatial),
         ),
       ];
-      if (this.renderer.name === "webgpu" && this.options.drawSpatial) {
+      if (gpu && this.options.drawSpatial) {
         drawables.push(...spatialBatchDrawables(this.renderer, canvas));
-        if (hasPost)
+        if (chains.some(({ spatial, passes }) => spatial && passes.length > 0))
           drawables.push(...spatialBatchDrawables(this.renderer, this.picture(tier, false, "3d")));
         if (worlds.some((of) => of.query(RenderTarget2D).count() > 0)) {
-          // Match the texture loader's RenderTexture defaults, independent of the canvas.
-          const { format, antialias } = TextureSource.defaultOptions;
-          const output = this.targets.get("aa.output", { width: 1, height: 1, format, antialias });
-          drawables.push(...spatialBatchDrawables(this.renderer, output));
+          drawables.push(...spatialBatchDrawables(this.renderer, this.post.warmupNamedTarget()));
         }
       }
       // One after the other: where compiling holds up the page, a loading screen can move in between.
-      const release =
-        this.renderer.name === "webgpu" ? this.targets.retainForWarmup(drawables) : undefined;
+      const release = gpu ? this.targets.retainForWarmup(drawables) : undefined;
       const yieldTask = Effect.promise(yieldWarmupTask);
       return Effect.forEach(
         drawables,
@@ -538,18 +557,7 @@ export class Compositor {
       plan.postPassPool,
       view.kind === "3d",
     );
-    state.readyStages.length = 0;
-    state.missingShader = false;
-    for (const stage of state.stages) {
-      if (this.post.isReady(stage)) {
-        state.readyStages.push(stage);
-      } else {
-        state.missingShader = true;
-        // An unloaded reader must not suppress the color operations fused into its pass.
-        if (stage.colors.length)
-          state.readyStages.push({ reader: undefined, colors: stage.colors });
-      }
-    }
+    state.missingShader = this.post.resolveStages(state.stages, state.readyStages);
 
     const profile = qualityRenderProfile(this.tier, this.options.halfFloat, view.kind);
     if (view.kind === "3d") {
@@ -1362,7 +1370,7 @@ export class Compositor {
               const s = plan.frameState;
               this.post.run(
                 this.renderer,
-                s.stages,
+                s.readyStages,
                 ctx.texture<Texture>(colorTarget),
                 ctx.texture<Texture>(display),
                 this.fillPostView(s),

@@ -277,7 +277,7 @@ class WebAudioDevice implements AudioDevice {
             this.effects.busNode(DEFAULT_BUSES.music),
             buffers,
             trims,
-            "mix" in target ? (start) => target.mix.music(paths, start) : undefined,
+            "mix" in target ? { mix: target.mix, paths } : undefined,
           );
         }),
       ),

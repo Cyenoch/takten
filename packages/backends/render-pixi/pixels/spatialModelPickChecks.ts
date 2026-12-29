@@ -8,6 +8,7 @@ import {
   type ModelAnimationData,
 } from "@takten/animation";
 import type { AssetRegistry, ModelDescriptor3D } from "@takten/assets";
+import { compileSpatialShaderSource } from "@takten/build" with { type: "macro" };
 import type { PublishedAssets } from "@takten/build/runtime";
 import { Camera2D, Camera3D, LocalCamera } from "@takten/camera";
 import { MAX_CAPACITY, entitySlot, type World } from "@takten/ecs";
@@ -685,9 +686,16 @@ async function modelParts() {
   }
 }
 
-async function multipart() {
+function tricolor() {
   const path = "tricolor.glb";
-  const data = new Float32Array([-0.4, -0.4, 0, 0.4, -0.4, 0, 0, 0.4, 0, 0, 0, 1, 0, 0.5, 1]);
+  const data = new Float32Array([
+    // POSITION
+    -0.4, -0.4, 0, 0.4, -0.4, 0, 0, 0.4, 0,
+    // TEXCOORD_0
+    0, 0, 1, 0, 0.5, 1,
+    // NORMAL
+    0, 0, 1, 0, 0, 1, 0, 0, 1,
+  ]);
   const slots = ["Left", "Middle", "Right"];
   const colors = [
     [1, 0, 0, 1],
@@ -714,7 +722,7 @@ async function multipart() {
         { name: "Right", mesh: 2, translation: [1, 0, 0] },
       ],
       meshes: slots.map((_, material) => ({
-        primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, material }],
+        primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1, NORMAL: 2 }, material }],
       })),
       materials: slots.map((name, i) => ({
         name,
@@ -732,19 +740,80 @@ async function multipart() {
           max: [0.4, 0.4, 0],
         },
         { componentType: 5126, type: "VEC2", count: 3, bufferView: 0, byteOffset: 36 },
+        { componentType: 5126, type: "VEC3", count: 3, bufferView: 0, byteOffset: 60 },
       ],
       bufferViews: [{ buffer: 0, byteLength: data.byteLength }],
       buffers: [{ uri: "0.bin", byteLength: data.byteLength }],
     },
   };
-  const s = await makeApp(480, 160, {
-    graphics3D: true,
-    presentationEntities: 16,
+  return {
+    path,
     platform: {
       fetchText: () => Effect.succeed(JSON.stringify(descriptor)),
       fetchBytes: () => Effect.succeed(new Uint8Array(data.buffer)),
     },
-  });
+  };
+}
+
+async function modelCutaway() {
+  const { path, platform } = tricolor();
+  const s = await makeApp(256, 128, { graphics3D: true, platform });
+  const { world, assets, render } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    const eye = world.spawn();
+    addTransform3D(world, eye, { z: 3 });
+    world.add(eye, Camera3D, { projection: "orthographic", height: 2, clearColor: 0xff00ff });
+    const lamp = world.spawn();
+    addTransform3D(world, lamp, { z: 2 });
+    world.add(lamp, Light3D, { kind: "point", intensity: 8, range: 5 });
+    const white = compileSpatialShaderSource(
+      `// @spatial pbr
+fn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(1.0); }`,
+      "scratch/white.shader.wgsl",
+    );
+    const actor = world.spawn();
+    addTransform3D(world, actor);
+    world.add(actor, Model3D, { source: assets.asset("model3d", path) });
+    world.add(actor, Surface3D, { slot: "Middle", shader: surfaceHandle(white) });
+    world.add(actor, Cutaway3D, { mode: "clip", feather: 0 });
+    const { spatial } = render;
+    if (spatial.kind !== "rendered") throw new Error("missing 3D renderer");
+    spatial.bindUniforms({ world: "game", entity: actor }, white).commit();
+    await Effect.runPromise(assets.whenLoaded());
+    const view = { world: "game", entity: eye, seat: 0 } as const;
+    // Draw the clipped variant first, before an unclipped draw can set a white GL attribute.
+    spatial.setCutaway(view, {
+      at: { x: 0, y: 0, z: -1 },
+      groups: 1,
+      radiusPixels: 8,
+      fadeSeconds: 0,
+    });
+    s.frame();
+    const cut = await s.pixels("display");
+    shots["model-cutaway"] = cut.png;
+    const opening = cut.at(128, 64);
+    const edge = cut.at(128, 78);
+    spatial.setCutaway(view);
+    s.frame();
+    const solid = await s.pixels("display");
+    const center = solid.at(128, 64);
+    const reference = solid.at(128, 78);
+    check(
+      "a lit PBR model slot without COLOR_0 keeps its white tint around a cutaway",
+      center.every((value) => value > 160) &&
+        reference.every((value) => value > 160) &&
+        close([opening, edge], [[255, 0, 255], reference]),
+      { opening, edge, center, reference },
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
+async function multipart() {
+  const { path, platform } = tricolor();
+  const s = await makeApp(480, 160, { graphics3D: true, presentationEntities: 16, platform });
   const { world, assets, render } = s;
   try {
     world.remove(s.camera, Camera2D);
@@ -1380,11 +1449,11 @@ async function terrainMorph() {
     addTransform3D(world, plane, { ...down, y: 0.34, scaleX: 16, scaleY: 16 });
     world.add(plane, Primitive3D, { kind: "plane", receiveShadow: true });
     world.add(plane, Surface3D, { color: 0x0000ff });
-    async function sample(height: number, expected: number[]) {
+    async function sample(height: number, expected: number[], label = "terrain-morph-" + height) {
       world.setField(camera, Camera3D, "height", height);
       s.frame();
       const image = await s.pixels();
-      shots["terrain-morph-" + height] = image.png;
+      shots[label] = image.png;
       const points = [];
       for (const x of [128, 128 + 64 / height]) {
         const [r, , b] = image.at(x, 64);
@@ -1398,7 +1467,7 @@ async function terrainMorph() {
         });
       }
       check(
-        "terrain color, depth and displayed picks agree at " + height + " m span",
+        "terrain color, depth and displayed picks agree for " + label,
         points.every(({ shown, picked }, i) => shown === expected[i] && picked === shown),
         { points, expected },
       );
@@ -1430,6 +1499,20 @@ async function terrainMorph() {
     } finally {
       counter.stop();
     }
+
+    // The closest point on the fixed tile is 11 m from the camera.
+    world.setField(peak, Terrain3D, "morphBand", 0);
+    world.setField(peak, VisibilityRange3D, "far", 8);
+    const shadowOnly = await sample(4, [plane, plane], "terrain-shadow-only");
+    world.set(peak, VisibilityRange3D, { far: 0, shadowFar: 8 });
+    const colorOnly = await sample(4, [peak, peak], "terrain-color-only");
+    check(
+      "a fixed PBR tile casts beyond its color range until its shadow range excludes it",
+      shadowOnly + 40 < colorOnly,
+      { shadowOnly, colorOnly },
+    );
+    world.setField(peak, VisibilityRange3D, "shadowFar", 0);
+    world.setField(peak, Terrain3D, "morphBand", 0.5);
 
     // In linear light, sRGB #80c0ff multiplied by #808040 rounds to #3d5f40.
     world.setField(peak, Surface3D, "color", 0x3d5f40);
@@ -1548,6 +1631,7 @@ export const SPATIAL_MODEL_PICK_SUITES = {
   "spatial-pick-cutaway-decals": cutawayDecalReceivers,
   "spatial-pick-cutaway": cutawayPicks,
   "spatial-pick-model-fox": fox,
+  "spatial-pick-model-cutaway": modelCutaway,
   "spatial-pick-model-parts": modelParts,
   "spatial-pick-model-multipart": multipart,
   "spatial-pick-model-slots": highestSlots,

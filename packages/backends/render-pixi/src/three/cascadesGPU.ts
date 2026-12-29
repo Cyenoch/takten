@@ -47,6 +47,7 @@ import {
 import { CascadedShadow } from "./cascades";
 import { casterFrustums, receiverFrustum } from "./casters";
 import { lightingView } from "./lightingView";
+import { localShadowCoverage } from "./lights";
 
 // r188 discards alpha <= alphaTest. A sample exactly on Takten's cutoff must
 // survive, including in the depth override and at a cutoff of 1.
@@ -107,6 +108,7 @@ export function setupDirectionalShadow(light: DirectionalLight, range: Vector2) 
 // An explicit update is required even when this camera revisits a light in the same frame.
 class LocalSpotNode extends ShadowNode {
   declare light: SpotLight;
+  private projectionDepth!: Node<"float">;
 
   setupShadowCoord(builder: NodeBuilder, shadowPosition: Node<"vec4">): Node<"vec3"> {
     // Fold the camera translation into the projection before the f32 upload.
@@ -128,8 +130,22 @@ class LocalSpotNode extends ShadowNode {
       const point = positionView.add(normalView.normalize().mul(bias));
       return projection.mul(vec4(point, 1));
     })();
+    // Keep linear depth before Three divides by w and applies the comparison bias.
+    this.projectionDepth = projected.w;
     // @ts-expect-error r188 omits ShadowNode.setupShadowCoord from its declarations.
     return super.setupShadowCoord(builder, projected);
+  }
+
+  setupShadowFilter(builder: NodeBuilder, inputs: FilterInputs) {
+    const bounds = uniform(localShadowCoverage.get(this.shadow.matrix)!).setGroup(renderGroup);
+    const uv = inputs.shadowCoord.xy;
+    const covered = this.projectionDepth
+      .greaterThan(bounds.x)
+      .and(this.projectionDepth.lessThan(bounds.y))
+      .and(uv.greaterThanEqual(0).all())
+      .and(uv.lessThanEqual(1).all());
+    // @ts-expect-error r188 omits ShadowNode.setupShadowFilter from its declarations.
+    return covered.select(super.setupShadowFilter(builder, inputs), bounds.z);
   }
 
   override needsRefresh() {
@@ -143,6 +159,15 @@ class LocalSpotNode extends ShadowNode {
 
 class LocalPointNode extends PointShadowNode {
   declare light: PointLight;
+
+  setupShadowFilter(builder: NodeBuilder, inputs: FilterInputs) {
+    const bounds = uniform(localShadowCoverage.get(this.shadow.matrix)!).setGroup(renderGroup);
+    const ray = inputs.shadowCoord.xyz.abs();
+    const depth = ray.x.max(ray.y).max(ray.z);
+    const covered = depth.greaterThan(bounds.x).and(depth.lessThan(bounds.y));
+    // @ts-expect-error r188 omits PointShadowNode.setupShadowFilter from its declarations.
+    return covered.select(super.setupShadowFilter(builder, inputs), bounds.z);
+  }
 
   override needsRefresh() {
     return this.shadow.needsUpdate;

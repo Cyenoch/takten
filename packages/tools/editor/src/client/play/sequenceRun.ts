@@ -4,11 +4,14 @@ import type { App } from "@takten/core";
 import { ReplayCheckpoints, suspendInputHooks } from "@takten/replay";
 
 /** A changed interpolation endpoint can affect the path well before the edited key. */
-function simulationInputs(doc: SpatialSequenceDoc) {
+export function simulationInputs(doc: SpatialSequenceDoc) {
   const simulated = ({ target }: { target: { kind: string } }) =>
     target.kind !== "camera3d" && target.kind !== "subtitle" && target.kind !== "audio";
   return JSON.stringify([
+    doc.spatial.scene,
+    doc.spatial.stepRate,
     doc.duration,
+    doc.loop,
     doc.markers,
     doc.cues?.filter(simulated),
     doc.tracks?.filter(simulated),
@@ -23,7 +26,7 @@ export class SequenceRun {
   private target = 0;
   private presented = 0;
   private steps = 0;
-  private inputs: string;
+  private readonly inputs: string;
 
   constructor(
     private readonly app: App,
@@ -48,18 +51,15 @@ export class SequenceRun {
     this.app.setStepper(undefined);
   }
 
-  replace(next: SpatialSequenceDoc) {
-    if (next === this.doc) return;
-    const inputs = simulationInputs(next);
+  /** The first checkpoint already includes onEnter. Only presentation edits can keep this run. */
+  replacePresentation(next: SpatialSequenceDoc): boolean {
+    if (next === this.doc) return true;
+    if (simulationInputs(next) !== this.inputs) return false;
     const data = compileTimelineData(next, this.file);
     this.app.setExecutionPhase("scrub_resim");
-    if (inputs !== this.inputs) {
-      this.checkpoints.dropAfter(0);
-      this.restore(0);
-    }
     this.app.get(Animations).replaceTimeline(this.file, data);
     this.doc = next;
-    this.inputs = inputs;
+    return true;
   }
 
   private restore(step: number) {

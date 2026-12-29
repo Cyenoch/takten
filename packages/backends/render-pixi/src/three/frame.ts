@@ -48,6 +48,7 @@ import {
 
 import type { PixiPlatform, PixiRenderOptions } from "../backend";
 import type { Compositor, ViewOutput, WithSpatialSamples } from "../compositor";
+import { canUseSpatialDisplay, postPassReady } from "../post";
 import { graphAttachmentBytes } from "../pool";
 import type { FrameCounter } from "../stats";
 import { activeDiagnostic } from "../diagnostics";
@@ -671,6 +672,7 @@ export class SpatialFrame {
         (view, handle) => (view.kind === "3d" ? scene.materialReader(view, handle) : undefined),
       );
       const checked = new Set<string>();
+      const ready = postPassReady((handle) => this.assets.status(handle).state === "loaded");
       let completed = 0;
       for (const { view, destination } of views) {
         if (!current()) return;
@@ -704,12 +706,13 @@ export class SpatialFrame {
             if (!current()) return;
           }
           const owner = worldOfCamera(view, this.app.world);
-          const passes = postChain(owner, view.camera, quality);
+          const passes = postChain(owner, view.camera, quality).filter(ready);
           const potential = postEffects(owner, view.camera).filter(
-            (pass) => pass.minQuality <= qualityLevel(quality),
+            (pass) => pass.minQuality <= qualityLevel(quality) && ready(pass),
           );
           const linearOutput = passes.some(isSpatialDisplayPass);
           const bloom = potential.find((pass) => pass.kind === "bloom");
+          const color = potential.find((pass) => pass.kind === "color");
           const lens =
             owner.has(view.camera, DepthOfField) &&
             owner.getField(view.camera, DepthOfField, "minQuality") <= qualityLevel(quality);
@@ -755,12 +758,15 @@ export class SpatialFrame {
                 ...post,
                 dof,
                 bloom: bloom && (hdr || bloom.threshold < 1) ? bloom : undefined,
+                // Authored curves run in this resolve, even when no display adjustment follows.
+                color: draw.filmic ? post.color : color,
               },
               clearColor: view.clearColor,
               clearAlpha: 0,
               exposure: spatialExposure(view, post.color, draw.exposure, draw.filmic),
               filmic: draw.filmic,
               linearOutput,
+              prepareLinearOutput: !!gpu && !linearOutput && potential.some(canUseSpatialDisplay),
               programs: draw.programs,
               softParticles: draw.softParticles,
               surface: draw.surface,

@@ -41,9 +41,9 @@ export const movieCommand = definePlugin({
             fps: wholeNumberFlag("fps", {
               min: 1,
               max: 120,
-              default: MOVIE_DEFAULTS.fps,
-              description: "Output frames per second, up to the sequence step rate",
-            }),
+              description:
+                "Output frames per second (default: 30 or the sequence step rate, whichever is lower)",
+            }).pipe(Flag.optional),
             seed: wholeNumberFlag("seed", {
               max: 0xffffffff,
               default: MOVIE_DEFAULTS.seed,
@@ -63,7 +63,7 @@ export const movieCommand = definePlugin({
                 file: sequence,
                 out,
                 seed,
-                fps,
+                ...(Option.isSome(fps) && { fps: fps.value }),
                 width: Number(dimensions[1]),
                 height: Number(dimensions[2]),
               });

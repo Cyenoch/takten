@@ -9,7 +9,14 @@ import { downloadError } from "@takten/platform";
 import { Deferred, Effect, Exit, Fiber, Scope } from "effect";
 import { TestClock } from "effect/testing";
 
-import { Effects, webAudio, type LoadBytes } from "./index";
+import {
+  Effects,
+  OfflineAudio,
+  OfflineMix,
+  webAudio,
+  type EffectsContext,
+  type LoadBytes,
+} from "./index";
 import { FakeContext, fakeNode } from "./testing";
 
 const BUS_PARENTS = [0, 0, 0] as BusId[];
@@ -57,6 +64,116 @@ const setup = (
   });
 
 const voice = (n: number) => n as VoiceId;
+
+describe("offline mix", () => {
+  const setupMix = Effect.fnUntraced(function* (delays: number[] = [50]) {
+    const ctx = new FakeContext();
+    ctx.state = "running";
+    class TestMix extends OfflineMix {
+      override open() {
+        return ctx as unknown as EffectsContext;
+      }
+    }
+    const mix = new TestMix(60, 6400);
+    const backend = webAudio({ loadBytes: () => Effect.succeed(new Uint8Array(0)) });
+    const builder = createApp()
+      .use(assetsPlugin)
+      .use(transformPlugin)
+      .use(
+        audioPlugin({
+          backend,
+          maxVoices: delays.length,
+          sounds: {
+            "hit.wav": { layers: delays.map((delayMs) => ({ path: "hit.wav", delayMs })) },
+          },
+        }),
+      );
+    const app = yield* buildApp(builder).pipe(Effect.provideService(OfflineAudio, mix));
+    const assets = app.get(Assets);
+    const hit = assets.asset("sound", "hit.wav");
+    const other = assets.asset("sound", "other.wav");
+    yield* assets.whenLoaded();
+    return { app, ctx, mix, mixer: app.get(AudioMixer), hit, other };
+  });
+
+  test("a stop or steal cancels a pending voice but preserves a voice that started", () =>
+    runTest(
+      Effect.gen(function* () {
+        const { ctx, mix, mixer, hit, other } = yield* setupMix();
+        const stopped = mixer.play(hit);
+        ctx.currentTime = 1 / 60;
+        mixer.stop(stopped, 0.2);
+        mixer.play(hit);
+        const replacement = mixer.play(other, { priority: 10 });
+        ctx.currentTime = 2 / 60;
+        mixer.stop(replacement);
+        expect(mix.onsets).toMatchObject([{ kind: "sound", voice: replacement, sample: 800 }]);
+      }),
+    ));
+
+  test("only layers with a playable sample in the movie have an onset", () =>
+    runTest(
+      Effect.gen(function* () {
+        const { mix, mixer, hit, other } = yield* setupMix([
+          0,
+          6399 / 48,
+          6399.25 / 48,
+          6400 / 48,
+          150,
+        ]);
+        mixer.play(other, { duration: 0 });
+        mixer.play(other, { from: 1 });
+        mixer.play(other, { from: 1 - 0.25 / 48000 });
+        mixer.play(hit);
+        expect(mix.onsets.map((onset) => onset.sample)).toEqual([0, 6399]);
+      }),
+    ));
+
+  const changeOnBeat = Effect.gen(function* () {
+    const setup = yield* setupMix();
+    const { app, mixer, mix } = setup;
+    const score = {
+      bpm: 600,
+      sections: { intro: { files: "intro.wav" }, main: { files: { a: "a.wav", b: "b.wav" } } },
+    };
+    yield* Effect.promise(() => mixer.playMusic(score, { crossfade: 0 }));
+    const changed = mixer.setMusicSection("main", { at: "beat" });
+    yield* Effect.promise(() => mix.settle());
+    app.frame(0);
+    yield* Effect.promise(() => changed);
+    return setup;
+  });
+
+  test.each([
+    { fade: 0, samples: [0] },
+    { fade: 0.1, samples: [0] },
+    { fade: 0.2, samples: [0, 4800] },
+  ])("the scheduled music stop includes a $fade second fade", ({ fade, samples }) =>
+    runTest(
+      Effect.gen(function* () {
+        const { mix, mixer } = yield* changeOnBeat;
+        mixer.stopMusic(fade);
+        expect(mix.onsets.map((onset) => onset.sample)).toEqual([...samples]);
+      }),
+    ),
+  );
+
+  test("pausing before the beat reports the layers once at their resumed start", () =>
+    runTest(
+      Effect.gen(function* () {
+        const { app, ctx, mix } = yield* changeOnBeat;
+        ctx.currentTime = 1 / 60;
+        app.setExecutionPhase("paused_idle");
+        ctx.currentTime = 3 / 60;
+        app.setExecutionPhase("playing");
+        app.frame(0);
+        expect(mix.onsets).toMatchObject([
+          { kind: "music", paths: ["intro.wav"], sample: 0 },
+          { kind: "music", paths: ["a.wav", "b.wav"], sample: 2400 },
+        ]);
+      }),
+    ));
+});
 
 test("before the first gesture one-shots are dropped and loops wait; a gesture unlocks", async () => {
   await runTest(

@@ -4,13 +4,7 @@ import { MOVIE_DEFAULTS } from "@takten/build/runtime";
 import type { MovieProgress } from "@takten/build/play";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
-import {
-  documentRevision,
-  useEditor,
-  useSession,
-  useStore,
-  type EditorService,
-} from "../../client/api";
+import { useEditor, useStore, type EditorService } from "../../client/api";
 import { sequenceWords as w } from "../../client/messages/sequence";
 import { Button, IconButton, shared } from "../../ui";
 import { useSize } from "../../ui/timeline";
@@ -131,11 +125,13 @@ type Delivery =
 
 function ExportMovie({
   file,
-  disabled,
+  stepRate,
+  expectedRevision,
   clock,
 }: {
   file: string;
-  disabled: boolean;
+  stepRate: number;
+  expectedRevision: string | undefined;
   clock: SequenceTransport;
 }) {
   const editor = useEditor();
@@ -148,10 +144,8 @@ function ExportMovie({
     setJob({ kind: "cancelled" });
   }
   async function start() {
+    if (!expectedRevision || controller.current) return;
     clock.pause();
-    const { data, status } = editor.connection.state;
-    const base = data.get(file);
-    if (!base || controller.current) return;
     const abort = new AbortController();
     controller.current = abort;
     const progress = (value: MovieProgress) => {
@@ -159,14 +153,6 @@ function ExportMovie({
     };
     progress({ phase: "preparing", frame: 0, frames: 0 });
     try {
-      const expectedRevision = await documentRevision(
-        editor,
-        file,
-        base,
-        status.revision,
-        w.conflict,
-      );
-      abort.signal.throwIfAborted();
       const movie = await editor.service.exportMovie(
         { file, expectedRevision },
         progress,
@@ -189,12 +175,13 @@ function ExportMovie({
       </div>
     );
   }
-  const { width, height, fps } = MOVIE_DEFAULTS;
+  const { width, height } = MOVIE_DEFAULTS;
+  const fps = MOVIE_DEFAULTS.fps(stepRate);
   return (
     <>
       <Button
         icon="save"
-        disabled={disabled}
+        disabled={!expectedRevision}
         title={width + " × " + height + " · " + fps + " fps"}
         onClick={() => void start()}
       >
@@ -246,8 +233,6 @@ export function SequenceStage({
   issues: readonly string[];
 }) {
   const editor = useEditor();
-  const assets = useSession((s) => s.assets);
-  const scenes = useSession((s) => s.documents);
   const screen = useStore(clock.screen, (s) => s);
   const { status, shown, step } = screen;
   const host = useRef<HTMLDivElement>(null);
@@ -256,11 +241,10 @@ export function SequenceStage({
   const { width, height } = useSize(host);
   const scale = Math.min(width / MOVIE_DEFAULTS.width, height / MOVIE_DEFAULTS.height);
   const ready = scale > 0;
-  const binding = JSON.stringify([doc.spatial.scene, doc.spatial.stepRate]);
   useLayoutEffect(() => {
     if (!ready || !mount.current) return;
     return clock.mount(editor, mount.current, file);
-  }, [editor, file, clock, scenes, assets, binding, ready, version]);
+  }, [editor, file, clock, ready, version]);
   useLayoutEffect(() => clock.replace(doc), [clock, doc]);
   const shot = shown?.shot ?? sequence.shotAt(step);
   return (
@@ -327,9 +311,10 @@ export function SequenceStage({
           </span>
         )}
         <ExportMovie
+          stepRate={doc.spatial.stepRate}
           clock={clock}
           file={file}
-          disabled={editing || status.kind === "opening" || status.kind === "seeking"}
+          expectedRevision={ready && !editing && "revision" in status ? status.revision : undefined}
         />
       </div>
     </div>

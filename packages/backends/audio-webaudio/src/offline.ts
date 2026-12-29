@@ -1,4 +1,4 @@
-import type { MusicStart, VoiceId, VoiceStart } from "@takten/audio";
+import type { VoiceId, VoiceStart } from "@takten/audio";
 import { Context } from "effect";
 import type { EffectsContext } from "./context";
 
@@ -6,6 +6,16 @@ export const MIX_RATE = 48_000;
 const QUANTUM = 128;
 // Web Audio's DynamicsCompressorNode has a 6 ms lookahead on the master bus.
 const LOOKAHEAD = (6 * MIX_RATE) / 1000;
+
+// WebKit and Chromium round source boundaries up after snapping to 1/1024 of a frame.
+function sampleFrame(seconds: number) {
+  return Math.ceil(Math.round(seconds * MIX_RATE * 1024) / 1024);
+}
+
+// At normal speed a clip offset selects the nearest decoded frame.
+export function hasClipSample(offset: number, end: number, rate = 1) {
+  return rate === 1 ? Math.round(offset * MIX_RATE) < Math.round(end * MIX_RATE) : offset < end;
+}
 
 export type MixOnset =
   | ({ readonly kind: "sound"; readonly voice: VoiceId } & VoiceStart & MixTime)
@@ -20,6 +30,8 @@ interface MixTime {
   readonly sample: number;
 }
 
+export type MixStop = (at: number) => void;
+
 /** Supplied by controlled play for one App. Only the web backend constructs the device. */
 export class OfflineAudio extends Context.Service<OfflineAudio, OfflineMix>()(
   "@takten/audio-webaudio/OfflineAudio",
@@ -30,7 +42,7 @@ export class OfflineMix {
   private context?: OfflineAudioContext;
   private rendering?: Promise<AudioBuffer>;
   private readonly pending: Promise<unknown>[] = [];
-  private readonly starts: MixOnset[] = [];
+  private readonly starts = new Set<MixOnset>();
   private step = 0;
 
   constructor(
@@ -39,7 +51,7 @@ export class OfflineMix {
   ) {}
 
   get onsets(): readonly MixOnset[] {
-    return this.starts;
+    return [...this.starts];
   }
 
   get seconds() {
@@ -75,23 +87,32 @@ export class OfflineMix {
     };
   }
 
+  /** A source contributes only within [start, stop) and before the movie's last frame ends. */
+  private record(onset: MixOnset): MixStop | undefined {
+    if (onset.sample >= this.samples) return;
+    this.starts.add(onset);
+    return (at) => {
+      if (sampleFrame(at) <= onset.sample) this.starts.delete(onset);
+    };
+  }
+
   sound(voice: VoiceId, start: VoiceStart, at: number) {
-    this.starts.push({
+    return this.record({
       kind: "sound",
       voice,
       ...start,
       step: this.step,
-      sample: Math.round(at * MIX_RATE),
+      sample: sampleFrame(at),
     });
   }
 
-  music(paths: readonly string[], { loop, delay }: MusicStart) {
-    this.starts.push({
+  music(paths: readonly string[], loop: boolean, at: number) {
+    return this.record({
       kind: "music",
       paths,
       loop,
       step: this.step,
-      sample: Math.round((this.seconds + delay) * MIX_RATE),
+      sample: sampleFrame(at),
     });
   }
 

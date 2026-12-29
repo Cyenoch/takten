@@ -246,6 +246,25 @@ export async function decalReceivers() {
       { batched, separate, batches },
     );
 
+    world.set(sun, Light3D, { castShadow: true, lowShadow: true });
+    const roof = world.spawn();
+    addTransform3D(world, roof, { x: -0.45, z: 0.05, scaleX: 0.35, scaleZ: 0.04 });
+    world.add(roof, Primitive3D, { castShadow: true });
+    world.add(roof, Surface3D, { kind: "basic", color: 0xff00ff });
+    world.add(roof, VisibilityRange3D, { shadowOnly: true });
+    render.requestFrameDiagnostic();
+    const shaded = await sample("roof", 2);
+    const projected = render.consumeFrameDiagnostic()!.spatial!.views[0]!.surfaces!.decals;
+    check(
+      "a shadow-only unlit roof shades the lit panel without receiving its required normal decal",
+      shaded[0]![0]! < 30 &&
+        close([shaded[1]!], [separate[1]!]) &&
+        projected.length === 1 &&
+        projected[0]!.entity === mark &&
+        projected[0]!.status === "normal",
+      { shaded, separate, projected },
+    );
+    world.destroyImmediate(roof);
     world.destroyImmediate(right);
     world.destroyImmediate(mark);
     world.set(left, Transform3D, { x: 0, scaleX: 4 });
@@ -256,7 +275,6 @@ export async function decalReceivers() {
       emissiveMap: assets.texture("ballWhite"),
       emissive: 0x000020,
     });
-    world.setField(sun, Light3D, "castShadow", true);
     world.add(eye, Sky3D, { image: sky });
     world.add(eye, Environment3D, { image: sky, intensity: 0.2 });
     world.add(eye, Fog3D, { mode: "combined", density: 0.02 });

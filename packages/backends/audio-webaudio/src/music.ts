@@ -1,6 +1,7 @@
 import type { MusicStart, MusicTrack, SoundTrim } from "@takten/audio";
 
 import type { EffectsContext } from "./context";
+import { hasClipSample, type MixStop, type OfflineMix } from "./offline";
 import { Ramp } from "./ramp";
 
 /** Shortest fade; cutting a wave off at once clicks. */
@@ -14,20 +15,19 @@ interface Playing {
   readonly volumeNodes: readonly GainNode[];
   readonly volumes: readonly Ramp[];
   sources: readonly AudioBufferSourceNode[];
+  onStop?: MixStop;
   startAt: number;
   pausedAt: number | undefined;
 }
 
-function stopAndDisconnect(
-  sources: readonly AudioBufferSourceNode[],
-  at: number,
-  disconnectNow: boolean,
-): void {
-  for (const source of sources) {
+function stopAndDisconnect(playing: Playing, at: number): void {
+  for (const source of playing.sources) {
     source.onended = null;
     source.stop(at);
-    if (disconnectNow) source.disconnect();
+    source.disconnect();
   }
+  // Disconnect cuts the graph at the render cursor, which can precede the scheduled step.
+  playing.onStop?.(playing.outputNode.context.currentTime);
 }
 
 /** Decoded files that start on the same sample. */
@@ -46,7 +46,7 @@ export class DecodedMusic implements MusicTrack {
     output: AudioNode,
     buffers: readonly AudioBuffer[],
     trims: readonly (SoundTrim | undefined)[],
-    private readonly onStart?: (options: MusicStart) => void,
+    private readonly offline?: { readonly mix: OfflineMix; readonly paths: readonly string[] },
   ) {
     this.ctx = ctx;
     this.output = output;
@@ -96,7 +96,6 @@ export class DecodedMusic implements MusicTrack {
     };
     this.playing = playing;
     playing.sources = this.spawnSources(playing, startAt, 0);
-    this.onStart?.(options);
   }
 
   private spawnSources(
@@ -134,6 +133,15 @@ export class DecodedMusic implements MusicTrack {
       source.start(when, offset + offsetSec, remaining);
       batch.push(source);
     }
+    if (this.offline) {
+      const { mix, paths } = this.offline;
+      const active = options.loop
+        ? paths
+        : paths.filter((_, i) =>
+            hasClipSample(offsetSec, this.trims[i]?.duration ?? retainedBuffers[i]!.duration),
+          );
+      playing.onStop = active.length ? mix.music(active, options.loop, when) : undefined;
+    }
     return batch;
   }
 
@@ -149,7 +157,7 @@ export class DecodedMusic implements MusicTrack {
     const { playing } = this;
     if (!playing || playing.pausedAt !== undefined) return;
     playing.pausedAt = this.position;
-    stopAndDisconnect(playing.sources, this.ctx.currentTime, true);
+    stopAndDisconnect(playing, this.ctx.currentTime);
     playing.sources = [];
   }
 
@@ -184,6 +192,7 @@ export class DecodedMusic implements MusicTrack {
       at = Math.max(now, at - seconds);
     }
     playing.fade.moveTo(0, at, seconds);
+    const stopAt = at + seconds;
     let remaining = playing.sources.length;
     for (const source of playing.sources) {
       source.onended = () => {
@@ -192,8 +201,9 @@ export class DecodedMusic implements MusicTrack {
         for (const v of playing.volumeNodes) v.disconnect();
         playing.outputNode.disconnect();
       };
-      source.stop(at + seconds);
+      source.stop(stopAt);
     }
+    playing.onStop?.(stopAt);
   }
 
   seek(seconds: number): void {
@@ -205,7 +215,7 @@ export class DecodedMusic implements MusicTrack {
       return;
     }
     const now = ctx.currentTime;
-    stopAndDisconnect(playing.sources, now, true);
+    stopAndDisconnect(playing, now);
     playing.startAt = now - clamped;
     playing.sources = this.spawnSources(playing, now, clamped);
   }

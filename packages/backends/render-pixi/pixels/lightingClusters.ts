@@ -90,6 +90,95 @@ async function checkLightBlocks(s: Scene) {
   }
 }
 
+async function checkLocalCoverage() {
+  const s = await makeApp(129, 65, { graphics3D: true });
+  const { world, render } = s;
+  const native = nativeReceiver(new PlaneGeometry(0.018, 0.12));
+  native.position.z = 0.005;
+  native.receiveShadow = true;
+  const detach = (render as PixiRender).addSpatialOverlay((scene) => {
+    scene.add(native);
+    return () => scene.remove(native);
+  });
+  try {
+    const { eye, panel } = field(s);
+    // One centimetre per pixel. The camera is between the wall and the receivers.
+    world.set(eye, Transform3D, { z: 0.02 });
+    world.set(eye, Camera3D, { height: 0.65, near: 0.005, far: 2 });
+    world.set(panel, Transform3D, { x: -0.25, scaleX: 0.5 });
+    const custom = world.spawn();
+    addTransform3D(world, custom, { x: 0.25, scaleX: 0.5 });
+    world.add(custom, Primitive3D, { kind: "plane", receiveShadow: true });
+    world.add(custom, Surface3D, { shader: surfaceHandle(TEST_SHADOW_RECEIVER) });
+    if (render.spatial.kind !== "rendered") throw new Error("missing spatial renderer");
+    render.spatial
+      .bindUniforms({ world: "game", entity: custom }, TEST_SHADOW_RECEIVER)
+      .commit({ uniforms: {} });
+    const wall = world.spawn();
+    addTransform3D(world, wall, { z: 0.04, scaleX: 0.1, scaleY: 0.1, scaleZ: 0.02 });
+    world.add(wall, Primitive3D, { castShadow: true });
+    const lamp = world.spawn();
+    addTransform3D(world, lamp, { z: 0.08 });
+    world.add(lamp, Light3D, { kind: "point", castShadow: true, range: 5, intensity: 0.01 });
+    const sample = async () => {
+      const image = await capture(s);
+      return [62, 64, 66].map((x) => rgb(image, x, 32)[0]);
+    };
+    for (const kind of ["point", "spot"] as const) {
+      world.set(lamp, Light3D, { kind, shadowNear: 0.1, occlusion: "required" });
+      const missing = await sample();
+      world.setField(panel, Primitive3D, "receiveShadow", false);
+      const optOut = await sample();
+      world.setField(panel, Primitive3D, "receiveShadow", true);
+      world.setField(eye, Environment3D, "shadows", false);
+      const disabled = await sample();
+      world.setField(eye, Environment3D, "shadows", true);
+      world.setField(lamp, Light3D, "occlusion", "optional");
+      const optional = await sample();
+      world.setField(lamp, Light3D, "shadowNear", 0.01);
+      const covered = await sample();
+      world.setField(lamp, Light3D, "occlusion", "required");
+      const blocked = await sample();
+      world.setField(wall, Primitive3D, "castShadow", false);
+      const open = await sample();
+      world.setField(wall, Primitive3D, "castShadow", true);
+      check(
+        kind + " shadows respect the near plane on standard, native and managed materials",
+        [...missing, ...covered, ...blocked].every((value) => value === 0) &&
+          [...open, ...disabled, ...optional].every((value) => value > 0.05) &&
+          optOut[0]! > 0.05 &&
+          optOut[1] === 0 &&
+          optOut[2] === 0,
+        { missing, optOut, disabled, optional, covered, blocked, open },
+      );
+    }
+    // Bias shrinks the projected radius from 13.9 to 3.5 cm. Both samples still face the lamp.
+    world.setField(wall, Primitive3D, "castShadow", false);
+    world.setField(lamp, Light3D, "shadowNormalBias", 0.06);
+    const required = await capture(s);
+    world.setField(lamp, Light3D, "occlusion", "optional");
+    const optional = await capture(s);
+    for (const [material, sign] of [
+      ["standard", -1],
+      ["managed", 1],
+    ] as const) {
+      const inside = rgb(required, 64 + sign * 2, 32)[0];
+      const outside = rgb(required, 64 + sign * 5, 32)[0];
+      const direct = rgb(optional, 64 + sign * 5, 32)[0];
+      check(
+        material + " receives only optional light beyond the spot projection",
+        inside > 0.05 && outside === 0 && direct > 0.05,
+        { inside, outside, direct },
+      );
+    }
+  } finally {
+    detach();
+    native.geometry.dispose();
+    native.material.dispose();
+    s.dispose();
+  }
+}
+
 async function checkSpotEdges() {
   const s = await makeApp(129, 65, { graphics3D: true });
   const { world } = s;
@@ -521,6 +610,7 @@ export function distribute(s: Scene, count: number, dense = false) {
 }
 
 export async function lightingClusters() {
+  await checkLocalCoverage();
   await checkSpotEdges();
   const s = await makeApp(128, 80, { graphics3D: true });
   const { world, render } = s;

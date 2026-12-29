@@ -76,7 +76,7 @@ function start() {
   return { app, run, seek, jumps, unbind };
 }
 
-test("scrub, change motion and resume through the same cut with the bound game", () => {
+test("scrub, change the lens and resume through the same cut with the bound game", () => {
   const { app, run, seek, jumps } = start();
   expect(seek(0).step).toBe(0);
   const original = seek(235);
@@ -91,11 +91,9 @@ test("scrub, change motion and resume through the same cut with the bound game",
     91,
     70,
   );
-  run.replace(newLens);
+  expect(run.replacePresentation(newLens)).toBe(true);
   expect(seek(235)).toEqual(original);
-  run.replace(setChannel(script, role, 0, 4));
-  expect(seek(235).hash).not.toBe(original.hash);
-  run.replace(script);
+  expect(run.replacePresentation(setChannel(script, role, 0, 4))).toBe(false);
   expect(seek(235)).toEqual(original);
   seek(90);
   run.play(1);

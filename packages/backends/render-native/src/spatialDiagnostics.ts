@@ -279,13 +279,10 @@ export class SpatialDiagnostics {
     batch: NativeBatchBuffer,
     frame: RenderStats,
     presented: boolean,
+    targetBytes: number | undefined,
   ): SpatialReport {
     const views: ViewReport[] = [];
     let instances = 0;
-    const bytes = new Float64Array(5);
-    const resident = host.bindings.spatialTargetBytes?.(host.ptr, bytes);
-    if (resident !== undefined && resident < 0)
-      throw new Error("[render-native] spatial target bytes: " + host.lastError());
     for (const record of this.views) {
       const { ref, capture, offset, lighting, width, height } = record;
       let { draws, triangles } = record;
@@ -424,21 +421,14 @@ export class SpatialDiagnostics {
       });
     }
     for (const ref of this.held) views.push(unrefreshed(ref));
-    if (presented && bytes[4]) {
-      // A single presentation triangle resolves all cameras and screen layers.
-      frame.passes++;
-      frame.draws++;
-      frame.vertices += 3;
-    }
-    frame.targetBytes = bytes[0]!;
-    frame.textureBytes = resident === undefined ? gpu.textureBytes : bytes[3]!;
+    if (targetBytes === undefined) frame.textureBytes = gpu.textureBytes;
     return {
       views,
       particleOutputs: this.particleOutputs,
       instances,
       geometryBytes: gpu.geometryBytes,
       textureBytes: frame.textureBytes,
-      targetBytes: bytes[0]! + bytes[1]! + bytes[2]!,
+      targetBytes: targetBytes ?? 0,
     };
   }
 }

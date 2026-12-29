@@ -1,3 +1,4 @@
+import { compileSpatialShaderSource } from "@takten/build" with { type: "macro" };
 import { Camera2D, Camera3D } from "@takten/camera";
 import {
   Environment3D,
@@ -6,10 +7,13 @@ import {
   Model3D,
   Primitive3D,
   Surface3D,
+  Terrain3D,
   VisibilityRange3D,
+  replaceTerrainSource,
   setFoliageWind3D,
   windField3D,
 } from "@takten/graphics3d";
+import { surfaceHandle } from "@takten/render";
 import {
   addTransform3D,
   refreshTransform3D,
@@ -288,6 +292,42 @@ export async function lightingCasters() {
       setFoliageWind3D(s.app, undefined);
       compareLighting(kind + " wind removal restores the original caster", first, await capture(s));
     }
+
+    // An upright heightfield lets us repaint RGB in place without moving the caster.
+    world.setField(model, Model3D, "visible", false);
+    const shader = compileSpatialShaderSource(
+      `// @spatial opaque
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  if (surfaceTint.r < 0.5) { discard; }
+  return vec4<f32>(surfaceTint, 1.0);
+}`,
+      "scratch/tint.shader.wgsl",
+    );
+    const tile = { columns: 1, rows: 1, width: 2, depth: 2, heights: [0, 0, 0, 0] };
+    replaceTerrainSource(s.app, "panel", { ...tile, colors: Array(4).fill(0xff0000) });
+    const panel = world.spawn();
+    addTransform3D(world, panel, { z: 2, qx: Math.SQRT1_2, qw: Math.SQRT1_2 });
+    world.add(panel, Terrain3D, { source: "panel", castShadow: true });
+    world.add(panel, Surface3D, { shader: surfaceHandle(shader), side: "double", color: 0xff0000 });
+    if (render.spatial.kind !== "rendered") throw new Error("missing spatial renderer");
+    render.spatial.bindUniforms({ world: "presentation", entity: panel }, shader).commit();
+    const red = await capture(s);
+    const held = await capture(s);
+    world.setField(panel, Surface3D, "color", 0);
+    const black = await capture(s);
+    world.setField(panel, Surface3D, "color", 0xff0000);
+    const restored = await capture(s);
+    replaceTerrainSource(s.app, "panel", { ...tile, colors: [0, 0, 0, 0] });
+    const painted = await capture(s);
+    const light = [red, black, restored, painted].map((image) => rgb(image, 180, 80)[0]);
+    const draws = held.diagnostic.spatial!.views[0]!.lighting!.shadows[0]?.draws;
+    check(
+      "surfaceTint discard follows material and vertex RGB on a stationary caster",
+      draws === 0 && light[0]! < 0.005 && light[1]! > 0.02 && light[2]! < 0.005 && light[3]! > 0.02,
+      { light, draws },
+    );
+    world.setField(eye, Environment3D, "shadowCache", false);
+    compareLighting("repainting the caster clears its previous shadow", painted, await capture(s));
   } finally {
     s.dispose();
   }

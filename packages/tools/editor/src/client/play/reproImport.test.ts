@@ -25,6 +25,7 @@ import {
   Library,
   parseDocument,
 } from "@takten/scene";
+import { openWebSocket, SessionClient, SOCKET_PATH } from "@takten/session/client";
 import { spritePlugin } from "@takten/sprite";
 import { definePlugin, PluginHost } from "@takten/tools-host/plugins";
 import { Transform2D, Transform3D, transformPlugin } from "@takten/transform";
@@ -35,6 +36,7 @@ import { EMPTY_CONTENT_META, EMPTY_CONTENT_SNAPSHOT } from "../../contentTypes";
 import { compileEditorTestModule, EDITOR_TEST_BUILD_TIMEOUT_MS } from "../../ui/testBundle";
 import { installTestDom } from "../../ui/testDomHarness";
 import type { EditorService } from "../editor";
+import { ServiceClient } from "../service";
 import { Store } from "../store";
 import { terrainFiles } from "../viewport/terrainFiles";
 
@@ -402,6 +404,7 @@ async function fixture({
       notices,
       pick,
       waitForOffer,
+      toggleRunEnv: actions.get("play.toggleRunEnv")!,
       repro,
       content,
       async [Symbol.asyncDispose]() {
@@ -746,6 +749,107 @@ test("stopping during startup releases the game and its music while an asset is 
     );
   } finally {
     asset.resolve();
+  }
+});
+
+test("a game save uses the sandbox if prepared or executed there", async () => {
+  const received: string[] = [];
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      received.push(await request.text());
+      return new Response("saved");
+    },
+  });
+  let send!: PlatformHttpSend;
+  await using h = await fixture({
+    onConfigure: () =>
+      Effect.gen(function* () {
+        send = (yield* Platform).httpSend;
+      }),
+  });
+  const url = new URL("/api/save", server.url).href;
+  h.run.upsertNetworkRule({ tag: "POST /api/save", mode: "value", valueJson: '"preview"' });
+  const sandboxSave = send({ method: "POST", url, data: "sandbox" });
+  h.toggleRunEnv();
+  const liveSave = send({ method: "POST", url, data: "live" });
+  expect((await Effect.runPromise(sandboxSave)).data).toBe("preview");
+  expect((await Effect.runPromise(liveSave)).data).toBe("saved");
+  h.toggleRunEnv();
+  expect((await Effect.runPromise(liveSave)).data).toBe("preview");
+  expect(received).toEqual(["live"]);
+});
+
+test.each(["sandbox", "recording"])(
+  "authenticated editor requests stay outside the game's %s",
+  async (mode) => {
+    using server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        if (request.headers.get("Authorization") !== "Bearer editor") {
+          return new Response(null, { status: 403 });
+        }
+        if (new URL(request.url).pathname === "/api/movie") {
+          return Response.json({
+            _tag: "Complete",
+            path: "intro.mp4",
+            frames: 12,
+            fps: 30,
+            revision: "R1",
+          });
+        }
+        return Response.json(request.method);
+      },
+    });
+    const client = new ServiceClient("editor");
+    // Bun needs an origin for the relative export URL.
+    const hostFetch = globalThis.fetch.bind(globalThis);
+    const exporter = new ServiceClient("editor", (path, init) =>
+      hostFetch(new URL(path, server.url), init),
+    );
+    await using h = await fixture();
+    const inGame = () => fetch("/api/movie", { method: "POST" }).then((res) => res.text());
+    h.run.upsertNetworkRule({ tag: "POST /api/movie", mode: "value", valueJson: '"game"' });
+    if (mode === "recording") {
+      expect(await inGame()).toBe("game");
+      await h.play.importReproJson(h.run.exportRepro().json);
+    }
+    const run = h.play.state.state.run!;
+    const model = new URL("/api/models/generation", server.url).href;
+    expect((await client.requestJson("POST", model, { model: "actor.glb" })).data).toBe("POST");
+    expect(await client.get(new URL("/_session/alive", server.url).href)).toBe("GET");
+    const movie = await exporter.exportMovie(
+      { file: "intro.timeline.json", expectedRevision: "R1" },
+      () => {},
+      new AbortController().signal,
+    );
+    expect(movie.path).toBe("intro.mp4");
+    expect(run.liveDevGuard.records()).toEqual([]);
+    expect(await inGame()).toBe("game");
+    expect(run.writeBackRestriction()).toBeNull();
+  },
+);
+
+test("a refused editor connection during playback leaves the recording editable", async () => {
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response(null, { status: 403 }),
+  });
+  const url = new URL(SOCKET_PATH, server.url);
+  url.protocol = "ws:";
+  const open = openWebSocket(url, "expired");
+  await using h = await fixture();
+  await h.play.importReproJson(h.repro.json);
+  const client = new SessionClient(open);
+  try {
+    await expect(client.ready()).rejects.toThrow();
+    expect(client.state.connection).toBe("refused");
+    expect(h.play.state.state.run!.writeBackRestriction()).toBeNull();
+  } finally {
+    client.dispose();
   }
 });
 

@@ -1,7 +1,5 @@
 import {
-  isSpatialDisplayPass,
   planPost,
-  postChain,
   qualityRenderProfile,
   resolveSpatialAA,
   worldOfCamera,
@@ -9,7 +7,7 @@ import {
   type RenderGraphBuilder,
   type View3D,
 } from "@takten/render";
-import { BufferImageSource, TextureSource, type Renderer, type Texture } from "pixi.js";
+import { BufferImageSource, type Renderer, type Texture } from "pixi.js";
 
 import {
   fxaaFragment,
@@ -20,7 +18,7 @@ import {
 import type { PixiRenderOptions, SpatialAA } from "./backend";
 import { spatialBatchDrawables } from "./batcher";
 import type { CompositorOptions } from "./compositor";
-import type { PostRenderer } from "./post";
+import { postVariants, type PostRenderer } from "./post";
 import type { Drawable } from "./device";
 import { FullscreenPass } from "./pass";
 import type { TargetPool } from "./pool";
@@ -144,23 +142,14 @@ export class SpatialFilter {
     if (!mode) return;
     const size = { width: 1, height: 1 };
     const { app, halfFloat } = this.options;
-    const chain = postChain(worldOfCamera(view, app.world), view.camera, tier).filter(
-      isSpatialDisplayPass,
-    );
+    const chains = postVariants(worldOfCamera(view, app.world), view.camera, tier, true);
     const profile = qualityRenderProfile(tier, halfFloat, view.kind);
     const rgba = this.pool.get("aa.rgba", size);
     const gpu = this.renderer.name === "webgpu";
-    let output: Texture = this.renderer.view.texture;
-    if (gpu && destination !== undefined) {
-      // A target can be replaced while WebGPU compiles. Keep only its pipeline settings.
-      // Unloaded targets inherit Pixi's defaults when the texture loader creates them.
-      const source = this.options.textureOf(destination)?.source ?? TextureSource.defaultOptions;
-      output = this.pool.get("aa.output", {
-        ...size,
-        format: source.format,
-        antialias: source.antialias,
-      });
-    }
+    const output =
+      gpu && destination !== undefined
+        ? this.post.warmupNamedTarget(destination)
+        : this.renderer.view.texture;
     // A UI backdrop may become visible after preparation. Its scene has a different
     // WebGPU pipeline key than the canvas, even when the camera has no post effects.
     const backdrop = destination === undefined && tier !== "low" && canUseBackdrop;
@@ -180,25 +169,27 @@ export class SpatialFilter {
     }
     // The last post stage normally targets the canvas (often BGRA or 4x).
     // With AA it writes a single-sample RGBA texture instead.
-    if (chain.length) {
+    if (chains.some((chain) => chain.length > 0)) {
       const display =
         profile.dither && halfFloat
           ? this.pool.get("aa.display", { ...size, format: "rgba16float" })
           : rgba;
-      drawables.push(...this.post.drawables(planPost(chain), display, tier, true));
+      for (const chain of chains)
+        drawables.push(...this.post.drawables(planPost(chain), display, tier, true));
+      if (gpu) {
+        const picture = this.pool.get("picture", {
+          ...size,
+          format: profile.hdrFormat,
+          antialias: spatialPictureAA(this.options, view, tier),
+        });
+        drawables.push(
+          ...spatialBatchDrawables(this.renderer, picture, backdrop ? rgba : undefined),
+        );
+      }
     }
     if (backdrop) drawables.push(this.backdropCopy.into(output));
-    if (gpu) {
-      const target = chain.length
-        ? this.pool.get("picture", {
-            ...size,
-            resolution: 1,
-            format: profile.hdrFormat,
-            antialias: spatialPictureAA(this.options, view, tier),
-          })
-        : rgba;
-      drawables.push(...spatialBatchDrawables(this.renderer, target, backdrop ? rgba : undefined));
-    }
+    if (gpu && chains.some((chain) => chain.length === 0))
+      drawables.push(...spatialBatchDrawables(this.renderer, rgba));
     const release = gpu ? this.pool.retainForWarmup(drawables, signal) : undefined;
     try {
       for (const drawable of drawables) await compile(drawable, signal);

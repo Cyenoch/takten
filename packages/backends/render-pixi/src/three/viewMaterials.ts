@@ -333,10 +333,8 @@ export class ViewMaterials {
             this.probes.selection.enabled &&
             !("lightMap" in source && source.lightMap) &&
             !("lightMapNode" in source && source.lightMapNode);
-          const project =
-            !source.transparent &&
-            indices.length > 0 &&
-            (lit || source instanceof MeshBasicMaterial);
+          const decalReceiver = !source.transparent && indices.length > 0 && inView(mesh);
+          const project = decalReceiver && (lit || source instanceof MeshBasicMaterial);
           let selected: DecalRun[] | undefined;
           let probes: ProbeField | undefined;
           if (project || wantsProbes) {
@@ -372,9 +370,7 @@ export class ViewMaterials {
             }
           }
           const decisions =
-            capture && !source.transparent && indices.length
-              ? decals.decisions(indices, selected, lit, images)
-              : undefined;
+            capture && decalReceiver ? decals.decisions(indices, selected, lit, images) : undefined;
           const mode = destinationMode.get(source);
           const builtin =
             source instanceof MeshBasicMaterial || source instanceof MeshStandardMaterial;

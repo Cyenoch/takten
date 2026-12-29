@@ -7,9 +7,15 @@ import { runEditorPromise } from "./runtime";
 
 import type { ServiceJsonResponse } from "./servicesState";
 
+type EditorFetch = (path: string, init: RequestInit) => Promise<Response>;
+
 /** Requests to the editor's service besides those of the session. */
 export class ServiceClient {
-  constructor(private readonly token: string) {}
+  constructor(
+    private readonly token: string,
+    // Bind once when the editor connects, before Play installs its game transport.
+    private readonly editorFetch: EditorFetch = globalThis.fetch.bind(globalThis),
+  ) {}
 
   /** Builds the `Sec-WebSocket-Protocol` subprotocol pair carrying the bearer token out of the URL. */
   wsProtocols(protocol: string): [string, string] {
@@ -23,7 +29,7 @@ export class ServiceClient {
     body?: unknown,
     signal?: AbortSignal,
   ): Promise<ServiceJsonResponse<T>> {
-    const response = await fetch(path, {
+    const response = await this.editorFetch(path, {
       method,
       headers: {
         Authorization: `Bearer ${this.token}`,
@@ -47,7 +53,7 @@ export class ServiceClient {
 
   /** Authenticated GET returning parsed JSON; throws with the answer's text unless it succeeds. */
   async get(path: string): Promise<unknown> {
-    const response = await fetch(path, {
+    const response = await this.editorFetch(path, {
       method: "GET",
       headers: { Authorization: `Bearer ${this.token}` },
       cache: "no-store",
@@ -142,7 +148,7 @@ export class ServiceClient {
     type: string,
     signal?: AbortSignal,
   ): Promise<Response> {
-    const response = await fetch(path, {
+    const response = await this.editorFetch(path, {
       method: "POST",
       headers: { Authorization: `Bearer ${this.token}`, "Content-Type": type },
       body,

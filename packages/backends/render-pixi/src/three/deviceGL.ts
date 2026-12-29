@@ -663,6 +663,7 @@ void main() {
   shadowPrograms.set(material, { compile: material.onBeforeCompile, spatial: shader.spatial });
   return {
     shader,
+    vertexColors,
     material,
     tint,
     horizon,

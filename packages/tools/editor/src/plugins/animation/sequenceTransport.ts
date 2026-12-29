@@ -1,5 +1,5 @@
 import type { SpatialSequenceDoc } from "@takten/animation";
-import { Effect } from "effect";
+import { Effect, Semaphore } from "effect";
 import { useEffect, useMemo, useState } from "react";
 
 import {
@@ -14,7 +14,8 @@ import { waveformPeaks, type Waveform } from "../../ui/waveform";
 import { soundSources } from "./sequenceRows";
 
 type Status =
-  | { readonly kind: "opening" | "seeking" | "playing" | "ready" }
+  | { readonly kind: "opening" | "seeking" }
+  | { readonly kind: "playing" | "ready"; readonly revision: string | undefined }
   | { readonly kind: "failed"; readonly message: string };
 
 interface Screen {
@@ -36,6 +37,7 @@ export class SequenceTransport {
     urls: undefined,
   });
   private preview: SequencePreview | undefined;
+  private readonly sceneSlot = Semaphore.makeUnsafe(1);
 
   constructor(private doc: SpatialSequenceDoc) {}
 
@@ -43,37 +45,35 @@ export class SequenceTransport {
   readonly subscribe = this.screen.subscribe;
 
   mount(editor: EditorService, container: HTMLElement, file: string) {
-    const controller = new AbortController();
-    const { signal } = controller;
-    this.screen.set({ status: { kind: "opening" }, shown: undefined, urls: undefined });
-    const fail = (cause: unknown) => {
-      if (!signal.aborted)
-        this.screen.set({ status: { kind: "failed", message: messageOf(cause) } });
-    };
-    void openSequencePreview(
+    this.preview = openSequencePreview(
       editor,
-      container,
+      { container, slot: this.sceneSlot },
       file,
       {
+        opening: (keepPicture) =>
+          this.screen.set({
+            status: { kind: "opening" },
+            shown: keepPicture ? this.screen.state.shown : undefined,
+          }),
         sources: (urls) => this.screen.set({ urls }),
-        picture: (shown, playing) => {
-          if (!signal.aborted)
-            this.screen.set({
-              shown,
-              step: shown.step,
-              status: { kind: playing ? "playing" : "ready" },
-            });
+        picture: (shown, playing, revision) => {
+          this.screen.set({
+            shown,
+            step: shown.step,
+            status: { kind: playing ? "playing" : "ready", revision },
+          });
         },
-        error: fail,
+        error: (cause) =>
+          this.screen.set({
+            status: { kind: "failed", message: messageOf(cause) },
+            shown: undefined,
+            urls: undefined,
+          }),
       },
-      signal,
-    ).then((preview) => {
-      if (signal.aborted) return preview.dispose();
-      this.preview = preview;
-      this.seek(this.screen.state.step);
-    }, fail);
+      this.doc,
+      this.screen.state.step,
+    );
     return () => {
-      controller.abort();
       this.preview?.dispose();
       this.preview = undefined;
     };
@@ -91,7 +91,11 @@ export class SequenceTransport {
       this.screen.set({ step });
       return;
     }
-    this.screen.set({ step, status: { kind: "seeking" } });
+    const { status } = this.screen.state;
+    this.screen.set({
+      step,
+      status: status.kind === "opening" || status.kind === "failed" ? status : { kind: "seeking" },
+    });
     this.preview.seek(this.doc, step);
   }
 
@@ -104,9 +108,10 @@ export class SequenceTransport {
   }
 
   pause() {
-    if (this.screen.state.status.kind !== "playing") return;
+    const { status } = this.screen.state;
+    if (status.kind !== "playing") return;
     this.preview?.pause();
-    this.screen.set({ status: { kind: "ready" } });
+    this.screen.set({ status: { kind: "ready", revision: status.revision } });
   }
 
   toggle() {
@@ -114,7 +119,7 @@ export class SequenceTransport {
     if (status.kind === "playing") return this.pause();
     if (status.kind !== "ready" || !this.preview) return;
     if (step === this.doc.duration - 1) return this.seek(0);
-    this.screen.set({ status: { kind: "playing" } });
+    this.screen.set({ status: { kind: "playing", revision: status.revision } });
     this.preview.play();
   }
 }

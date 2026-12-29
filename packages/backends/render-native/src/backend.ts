@@ -38,6 +38,7 @@ import {
   type DrawnPart,
   type GpuBackend,
   type Layers,
+  type RenderStats,
   type RenderProof,
   type ShaderDef,
   type SpatialAAPolicy,
@@ -271,6 +272,7 @@ export class NativeRender extends RenderBase {
   private readonly scratchMat = mat2d.identity();
 
   private readonly whBuf = new Uint32Array(2);
+  private readonly targetStorage = new Float64Array(5);
   private readonly readbackWH = new Uint32Array(2);
   private readbackBuf = new Uint8Array(0);
   private pngReadbackBuf = new Uint8Array(256 * 1024);
@@ -1614,6 +1616,26 @@ export class NativeRender extends RenderBase {
     return { held, writes };
   }
 
+  // The scaled canvas belongs to the whole frame, including games without a 3D scene.
+  private measureTargets(stats: RenderStats, presented: boolean) {
+    const bytes = this.targetStorage;
+    const result = this.bindings.spatialTargetBytes?.(this.hostPtr, bytes);
+    if (result === undefined) return;
+    if (result < 0)
+      throw new Error(
+        "[render-native] spatial target bytes: " + (this.host?.lastError() ?? result),
+      );
+    if (presented && bytes[4]) {
+      // A single presentation triangle resolves all cameras and screen layers.
+      stats.passes++;
+      stats.draws++;
+      stats.vertices += 3;
+    }
+    stats.targetBytes = bytes[0]!;
+    stats.textureBytes = bytes[3]!;
+    return stats.targetBytes + bytes[1]! + bytes[2]!;
+  }
+
   frame(alpha: number, realDt: number): void {
     const frame = this.frameSeq++;
     this.beginRenderFrameMetrics(frame, this.app);
@@ -2020,8 +2042,11 @@ export class NativeRender extends RenderBase {
         }
         if (!stats.passes) stats.uploadBytes = 0;
       }
+      const targetBytes = submitted ? this.measureTargets(stats, presented) : undefined;
       const spatial =
-        diagnostics && submitted ? scene?.measure(diagnostics, batch, stats, presented) : undefined;
+        diagnostics && submitted
+          ? scene?.measure(diagnostics, batch, stats, presented, targetBytes)
+          : undefined;
       if (diagnostics && submitted)
         this.setLastFrameResources(this.ledger.snapshot(diagnostics.costs));
       if (request && submitted) {

@@ -14,7 +14,7 @@ import { cutSample } from "./cutaway";
 import { contactSamples, landscapeSamples, touchesField } from "./landscape";
 import type { Drawable } from "./instances";
 import { textureStorage } from "./modelTextures";
-import type { ProgramBinding } from "./programs";
+import { usesShadowProgram, type ProgramBinding } from "./programs";
 
 // Pixi images can be decoded into the same GPU attachment more than once.
 // Three's upload version alone cannot distinguish these successful conversions.
@@ -143,6 +143,11 @@ class Coverage {
   private program(binding: ProgramBinding, camera: Camera, width: number, height: number) {
     const { program, sampling, values } = binding;
     this.write(program.shader);
+    if (program.shader.spatial.tint) {
+      this.write(program.tint.x);
+      this.write(program.tint.y);
+      this.write(program.tint.z);
+    }
     this.write(program.tint.w);
     this.write(values.time);
     this.write(sampling?.uvScaleX);
@@ -179,10 +184,8 @@ class Coverage {
     this.write(geometry.drawRange.start);
     this.write(geometry.drawRange.count);
     this.buffer(geometry.index);
-    for (const name in geometry.attributes) {
-      const attribute = geometry.attributes[name]!;
-      if (name !== "color" || attribute.itemSize === 4) this.buffer(attribute);
-    }
+    for (const name in geometry.attributes)
+      if (name !== "color") this.buffer(geometry.attributes[name]);
     this.numbers(mesh.matrixWorld.elements);
     if (mesh instanceof InstancedMesh) {
       this.write(mesh.count);
@@ -212,12 +215,23 @@ class Coverage {
     } else this.surface(material, instances, mesh);
     // An opaque program without discard can animate its color without changing depth.
     const binding = draw.surface;
+    const managed =
+      binding && "program" in binding && (draw.root === mesh || draw.targets?.includes(mesh));
     const procedural =
-      binding &&
-      "program" in binding &&
-      (draw.root === mesh || draw.targets?.includes(mesh)) &&
-      (binding.material.alphaTest > 0 || binding.program.shader.spatial.discards !== false);
+      managed && usesShadowProgram(binding.program.shader.spatial, binding.material.alphaTest > 0);
     if (procedural) this.program(binding, camera, width, height);
+    const color = geometry.attributes.color;
+    if (color) {
+      const vertexTint =
+        procedural && binding.program.vertexColors && binding.program.shader.spatial.tint;
+      // Other slots on the mesh may still mask by vertex alpha.
+      const vertexAlpha =
+        color.itemSize === 4 &&
+        (!managed ||
+          Array.isArray(material) ||
+          (binding.program.vertexColors && binding.material.alphaTest > 0));
+      if (vertexTint || vertexAlpha) this.buffer(color);
+    }
     const dirty = this.changed || this.animated || this.cursor !== this.values.length;
     this.values.length = this.cursor;
     this.changed = false;

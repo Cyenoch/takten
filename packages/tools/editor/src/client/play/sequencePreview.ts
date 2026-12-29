@@ -1,22 +1,23 @@
 import type { SpatialSequenceDoc } from "@takten/animation";
-import { validateSpatialSequence } from "@takten/animation/documents";
+import { compileTimelineData, validateSpatialSequence } from "@takten/animation/documents";
 import { Assets } from "@takten/assets";
 import { createReproServices } from "@takten/build/reproduction";
 import { createGameApp, MOVIE_DEFAULTS, settlePicture } from "@takten/build/runtime";
 import { CurrentApp, FRAME_ORDER, type App, type Plugin } from "@takten/core";
 import { logPlugin } from "@takten/log";
 import { createSandboxFileStore, Platform, wrapPlatformWithSandbox } from "@takten/platform";
-import { Effect, Layer } from "effect";
+import { Effect, Equal, Layer, type Semaphore } from "effect";
 
 import { freezeRunDataSnapshot } from "../contentSnapshot";
 import type { EditorService } from "../editor";
+import { sequenceWords } from "../messages/sequence";
 import { createPlatform } from "../platform";
 import { collisionOptions, prepareProjectDocuments } from "../projectDocuments";
 import { closeEditorScope, openScopedEditor, runEditorPromise } from "../runtime";
 import { playInput } from "./playInput";
 import { buildPlaySubpackageWiring, createPlaySubpackageDataFiles } from "./run";
 import { savesPlugin } from "./sandboxDeps";
-import { SequenceRun } from "./sequenceRun";
+import { SequenceRun, simulationInputs } from "./sequenceRun";
 
 import { observePicture, type SequencePicture } from "./sequencePicture";
 
@@ -28,37 +29,216 @@ export interface SequencePreview {
 }
 
 interface PreviewEvents {
+  opening(keepPicture: boolean): void;
   sources(urls: Readonly<Record<string, string>>): void;
-  picture(frame: SequencePicture, playing: boolean): void;
+  picture(frame: SequencePicture, playing: boolean, revision: string | undefined): void;
   error(cause: unknown): void;
 }
 
-export async function openSequencePreview(
+interface Stage {
+  readonly container: HTMLElement;
+  readonly slot: Semaphore.Semaphore;
+}
+
+type Input = Awaited<ReturnType<typeof playInput>>;
+
+/** The active timeline is applied separately. A new asset, scene or linked file needs a fresh App. */
+function sceneInputs(input: Input, file: string, path: string) {
+  const data = new Map(input.data);
+  data.delete(file);
+  const { [path]: _, ...animations } = input.animations;
+  return {
+    data,
+    animations,
+    documents: input.documents,
+    geometry: input.registry.geometry3D?.fingerprint,
+    snapshot: input.snapshot,
+    meta: input.meta,
+    assets: input.assetUrls,
+    playedByCode: input.playedByCode,
+    modified: input.modified.filter((name) => name !== file),
+  };
+}
+
+/** Scene compilation and navigation baking are independent of edits to this timeline. */
+function prepare(
+  { project }: EditorService,
+  { registry, documents, snapshot }: Input,
+  dependencies: ReturnType<typeof sceneInputs>,
+) {
+  const compiled = prepareProjectDocuments({ project, registry }, documents);
+  const frozen = freezeRunDataSnapshot(snapshot);
+  const wiring = buildPlaySubpackageWiring(frozen, compiled.documents, project.codeLoaders);
+  return { dependencies, compiled, frozen, wiring };
+}
+
+async function capture(
   editor: EditorService,
-  container: HTMLElement,
   file: string,
-  events: PreviewEvents,
   signal: AbortSignal,
-): Promise<SequencePreview> {
-  const input = await playInput(editor, { signal });
-  signal.throwIfAborted();
-  events.sources(input.assetUrls);
-  const { project } = editor;
-  const doc = validateSpatialSequence(input.data.get(file), file);
+  previous?: ReturnType<typeof prepare>,
+) {
   const path = editor.assetPathOf(file);
   if (path === null) throw new Error(file + ": expected a sequence in the assets directory");
+  const input = await playInput(editor, { signal });
+  signal.throwIfAborted();
+  const raw = input.data.get(file);
+  // playInput shares the visual document only if the captured contents match it.
+  if (!raw || raw !== editor.connection.state.data.get(file))
+    throw new Error(file + ": " + sequenceWords.draftConflict);
+  const accepted = validateSpatialSequence(raw, file);
+  const dependencies = sceneInputs(input, file, path);
+  const prepared =
+    previous && Equal.equals(previous.dependencies, dependencies)
+      ? previous
+      : prepare(editor, input, dependencies);
+  return { path, input, accepted, prepared };
+}
+
+type Capture = Awaited<ReturnType<typeof capture>>;
+type Scene = Awaited<ReturnType<typeof openScene>>;
+type Active = { kind: "active"; source: Capture; scene: Scene; revision: string | undefined };
+type PreviewState =
+  | { kind: "capturing"; request: AbortController; previous?: Active }
+  | { kind: "opening"; request: AbortController; source: Capture }
+  | Active
+  | { kind: "idle"; source?: Capture };
+
+export function openSequencePreview(
+  editor: EditorService,
+  stage: Stage,
+  file: string,
+  events: PreviewEvents,
+  doc: SpatialSequenceDoc,
+  step: number,
+): SequencePreview {
+  let state: PreviewState = { kind: "idle" };
+
+  function suspend() {
+    const current = state;
+    state = { kind: "idle" };
+    if (current.kind === "active") {
+      current.scene.pause();
+      return current;
+    }
+    if (current.kind !== "idle") current.request.abort();
+    return current.kind === "capturing" ? current.previous : undefined;
+  }
+
+  function fail(cause: unknown) {
+    const source = state.kind === "capturing" ? undefined : state.source;
+    suspend()?.scene.dispose();
+    // A rejected local edit can be undone without changing the captured project.
+    state = { kind: "idle", source };
+    events.error(cause);
+  }
+
+  function picture(frame: SequencePicture, playing: boolean) {
+    if (state.kind !== "active") return;
+    step = frame.step;
+    events.picture(frame, playing, state.revision);
+  }
+
+  function show(source: Capture, scene?: Scene) {
+    if (scene) {
+      const revision = Equal.equals(doc, source.accepted) ? source.input.revision : undefined;
+      state = { kind: "active", source, scene, revision };
+      if (scene.seek(doc, step)) return;
+      scene.dispose();
+    }
+    const request = new AbortController();
+    state = { kind: "opening", request, source };
+    events.opening(false);
+    events.sources(source.prepared.dependencies.assets);
+    void openScene(editor, stage, source, doc, { picture, error: fail }, request.signal).then(
+      (opened) => {
+        if (request.signal.aborted) return opened.dispose();
+        show(source, opened);
+      },
+      (error) => {
+        if (!request.signal.aborted) fail(error);
+      },
+    );
+  }
+
+  function refresh() {
+    const previous = suspend();
+    const request = new AbortController();
+    state = { kind: "capturing", request, previous };
+    events.opening(!!previous);
+    void capture(editor, file, request.signal, previous?.source.prepared).then(
+      (source) => {
+        if (request.signal.aborted) return;
+        const reuse = previous?.source.prepared === source.prepared;
+        if (previous && !reuse) previous.scene.dispose();
+        show(source, reuse ? previous.scene : undefined);
+      },
+      (error) => {
+        if (!request.signal.aborted) fail(error);
+      },
+    );
+  }
+
+  // A source handoff advances the project revision even when every status field compares equal.
+  const unsubscribe = editor.connection.subscribe(() => {
+    const { connection, status } = editor.connection.state;
+    if (connection === "open" && !status.busy) refresh();
+  });
+  const unsubscribeContent = editor.contentState.subscribe(refresh);
+  refresh();
+  return {
+    seek(next, target) {
+      const previous = doc;
+      doc = next;
+      step = target;
+      if (state.kind === "active") show(state.source, state.scene);
+      else if (previous !== next && state.kind !== "capturing" && state.source) {
+        if (state.kind === "opening") {
+          if (simulationInputs(previous) === simulationInputs(next)) return;
+          state.request.abort();
+        }
+        show(state.source);
+      }
+    },
+    play() {
+      if (state.kind === "active") state.scene.play();
+    },
+    pause() {
+      if (state.kind === "active") state.scene.pause();
+    },
+    dispose() {
+      unsubscribe();
+      unsubscribeContent();
+      suspend()?.scene.dispose();
+    },
+  };
+}
+
+async function openScene(
+  editor: EditorService,
+  { container, slot }: Stage,
+  { path, input, accepted, prepared }: Capture,
+  doc: SpatialSequenceDoc,
+  events: { picture(frame: SequencePicture, playing: boolean): void; error(cause: unknown): void },
+  signal: AbortSignal,
+) {
+  const { project } = editor;
+  // A live gesture can change what onEnter reads before the edit reaches the session.
+  const animations = Equal.equals(doc, accepted)
+    ? input.animations
+    : { ...input.animations, [path]: JSON.stringify(compileTimelineData(doc, path)) };
   const { registry } = input;
-  const compiled = prepareProjectDocuments({ project, registry }, input.documents);
-  const frozen = freezeRunDataSnapshot(input.snapshot);
-  const wiring = buildPlaySubpackageWiring(frozen, compiled.documents, project.codeLoaders);
+  const { compiled, frozen, wiring } = prepared;
   return openScopedEditor(
     (scope) =>
       Effect.gen(function* () {
+        // The previous App may still be finalizing its renderer and canvas.
+        yield* slot.takeScoped(1);
         const base = yield* createPlatform(container, input.assets, project.generatedFiles, {
           ...wiring.platformOptions,
           codeHash: project.codeHash,
           assetUrls: input.assetUrls,
-          dataFiles: { ...wiring.platformOptions.dataFiles, ...input.animations },
+          dataFiles: { ...wiring.platformOptions.dataFiles, ...animations },
           inputEnabled: () => false,
         });
         let current: App | undefined;
@@ -71,7 +251,7 @@ export async function openSequencePreview(
           editor,
           sandbox.platform,
           frozen.assetSubpackages,
-          input,
+          { ...input, animations },
         );
         let picture: SequencePicture | undefined;
         const inspecting: Plugin = {
@@ -128,7 +308,6 @@ export async function openSequencePreview(
         yield* assets.whenLoaded();
         yield* Effect.promise(() => document.fonts.ready);
         const run = new SequenceRun(app, path, doc);
-        let requested = doc;
         let state: "seeking" | "playing" | "paused" | "closed" = "paused";
         let request = 0;
         let start = 0;
@@ -180,7 +359,7 @@ export async function openSequencePreview(
                 drawing = undefined;
                 if (!picture || picture.step !== app.stepIndex)
                   throw new Error(path + ": no 3D view presented at step " + app.stepIndex);
-                if (state !== "playing" || app.stepIndex >= requested.duration - 1) pause();
+                if (state !== "playing" || app.stepIndex >= doc.duration - 1) pause();
                 events.picture(picture, state === "playing");
                 if (state === "playing") schedule();
               })
@@ -208,14 +387,14 @@ export async function openSequencePreview(
           seek(next: SpatialSequenceDoc, step: number) {
             try {
               invalidate();
-              run.replace(next);
-              requested = next;
+              if (!run.replacePresentation(next)) return false;
               run.seek(step);
               state = "seeking";
               schedule();
             } catch (error) {
               fail(error);
             }
+            return true;
           },
           play() {
             invalidate();

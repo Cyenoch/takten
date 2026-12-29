@@ -26,6 +26,7 @@ import { supportsEffect } from "./busEffects";
 import { BusGraph, type BusGain } from "./buses";
 import type { EffectsContext } from "./context";
 import { DECLICK_SECONDS } from "./music";
+import { hasClipSample, type MixStop } from "./offline";
 import { canPan, createPanner, type Panner } from "./pan";
 import { VoiceEffects, VoiceRoute } from "./voiceEffects";
 import { Ramp } from "./ramp";
@@ -41,7 +42,7 @@ export interface EffectsOptions {
   readonly name: string;
   readonly context: EffectsContext;
   readonly host: AudioDeviceHost;
-  readonly onStart?: (id: VoiceId, start: VoiceStart, onset: number) => void;
+  readonly onStart?: (id: VoiceId, start: VoiceStart, onset: number) => MixStop | void;
   /** Current stream gains and remaining fades, sampled when constructing each graph. */
   readonly busGains?: readonly BusGain[];
   readonly assets: AssetsApi;
@@ -88,6 +89,7 @@ interface ContextDecodes {
 
 interface Playing {
   readonly source: AudioBufferSourceNode;
+  onStop?: MixStop;
   readonly route: VoiceRoute;
   readonly gain: Ramp;
   /** Factor for the volume. */
@@ -330,13 +332,14 @@ export class Effects implements Pick<
       return;
     }
     const now = this.ctx.currentTime;
-    if (voice.onset > now) {
-      playing.source.stop(now);
-      return;
+    let stopAt = now;
+    if (voice.onset <= now) {
+      const fade = Math.max(fadeSeconds, DECLICK_SECONDS);
+      playing.gain.moveTo(0, now, fade);
+      stopAt += fade;
     }
-    const fade = Math.max(fadeSeconds, DECLICK_SECONDS);
-    playing.gain.moveTo(0, now, fade);
-    playing.source.stop(now + fade);
+    playing.source.stop(stopAt);
+    playing.onStop?.(stopAt);
   }
 
   setBusGain(bus: BusId, gain: number, seconds: number): void {
@@ -574,8 +577,16 @@ export class Effects implements Pick<
       source.loopEnd = trim.start + trim.duration;
     }
     // Without a piece it ends by itself, but not only after the silence behind it.
-    source.start(onset, offset, duration ?? rest);
-    this.options.onStart?.(id, voice.start, onset);
+    const span = duration ?? rest;
+    source.start(onset, offset, span);
+    if (
+      this.options.onStart &&
+      span !== 0 &&
+      (loop || hasClipSample(offset, buffer.duration, pitch))
+    ) {
+      const onStop = this.options.onStart(id, voice.start, onset);
+      if (onStop) voice.playing.onStop = onStop;
+    }
     if (envelope)
       envelope.gain.endBy(rate.timeFor(envelope.remaining, onset), now, DECLICK_SECONDS);
   }
