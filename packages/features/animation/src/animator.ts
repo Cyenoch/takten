@@ -542,6 +542,7 @@ export class Animator {
     if (capture && fadeSteps) this.beginCapture(e);
     pushLayer(p, { source: handle, time, rate, fadeSteps, ease, capture });
     p.clip = handle;
+    this.models.invalidateLayers(e, p.depth - 1);
   }
 
   /** Whether the current clip has come to its end and stays there. */
@@ -917,7 +918,7 @@ export class Animator {
     const delta = deltaTicks(e, o.speed.get(i), this.clockTicks);
     const time = o.time.get(i);
     const advances = o.elapsed.get(i) > 0;
-    const previousWeight = advances && clip.model ? this.oneShotWeight(e, o, i, clip) : undefined;
+    const previousWeight = advances && clip.model ? this.oneShotWeight(e, o, i, clip) : 0;
     let ended = false;
     this.beginCues(e, o.clip.get(i), true, time, delta);
     if (advances) {
@@ -926,7 +927,6 @@ export class Animator {
       ended = clip.loop === "none" && reachesEnd(time, delta, clip.length, clip.loop);
       o.time.set(i, advanceTime(time, delta, clip.length, clip.loop));
     } else {
-      this.models.restart(e, -o.clip.get(i));
       for (const cue of clip.cues)
         if (o.left.get(i) < 0 && cue.time === time) this.collectCue(cue, this.frameEnd, delta >= 0);
     }
@@ -939,7 +939,8 @@ export class Animator {
       this.finish(e, o.clip.get(i), "");
     }
     o.ended.set(i, ended ? 1 : 0);
-    if (advances) {
+    // A new shot can fade in while its clock still holds the entry sample.
+    if (advances || (clip.model && o.fadeIn.get(i) > 0)) {
       const weight = this.oneShotWeight(e, o, i, clip);
       this.move(
         e,
@@ -947,7 +948,7 @@ export class Animator {
         clip.length,
         clip.loop,
         time,
-        delta,
+        advances ? delta : 0,
         weight,
         o.additive.get(i) === 0,
         -o.clip.get(i),
@@ -1022,7 +1023,7 @@ export class Animator {
       beginFade(l, !this.presentation && this.library.hasModelClips)
     )
       this.covered.add(e);
-    this.models.restart(e, l.depth - 1);
+    this.models.invalidateLayers(e, l.depth - 1);
     this.advanceTop(e, l, cues, scale, length, loop, Math.sign(speed));
   }
 
@@ -1504,6 +1505,7 @@ export class Animator {
         pushLayer(p, { source: cue.clip, time: at, rate: 1, fadeSteps: 0, ease: 0 });
         p.clip = cue.clip;
         p.pending = PENDING_SHOW;
+        this.models.invalidateLayers(entity, p.depth - 1);
         p.ended = loop === "none" && delta !== 0 && reachesEnd(start, delta, length, loop);
         shown = clipTimeAt(at, length, loop);
         touched?.push(entity);
@@ -1541,9 +1543,15 @@ export class Animator {
   private pose(e: EntityId, mode: "step" | "seek" | "rebuild" = "seek"): void {
     const { world, models } = this;
     const modelsOnly = mode === "rebuild";
+    const base = modelsOnly && models.resumeBase(e);
+    if (base) {
+      this.poseShots(e);
+      models.finish(e, base.share, base.previousShare);
+      return;
+    }
     const mixer = modelsOnly ? undefined : this.mixer;
     mixer?.begin();
-    if (this.library.hasModelClips) models.begin(e);
+    if (this.library.hasModelClips) models.invalidateLayers(e);
     const deltas = this.poseDeltas;
     deltas.length = 0;
     let reset = 0;
@@ -1656,6 +1664,19 @@ export class Animator {
         collect(binding);
         applyDeltas(binding);
       }
+    this.poseShots(e, mixer);
+    if (this.library.hasModelClips) models.finish(e, share, previousShare, mode === "step");
+    if (!mixer) return;
+    this.parts.begin(e);
+    this.skippedPart = this.rootPart.has(e) ? this.rootPart.get(e) : undefined;
+    if (share < 1 && world.has(e, AnimationCapture)) this.fadeFromCapture(e, share);
+    mixer.write(this.targetOf, this.tweens?.wroteAny ? this.checkTween : undefined);
+    if (this.physicalBones.count() > 0) mixer.forEach(this.keepPose);
+    this.skippedPart = undefined;
+  }
+
+  private poseShots(e: EntityId, mixer?: Mixer) {
+    const { world, models } = this;
     if (world.has(e, AnimationOneShot)) {
       world.read(e, AnimationOneShot, (o) => {
         for (let i = 0, n = oneShotCount(o); i < n; i++) {
@@ -1667,26 +1688,10 @@ export class Animator {
           else mixer?.cover(clip, time, weight);
           // A fading shot still owns its rest sample at the end of the display interval.
           if (clip.model && (weight > 0 || o.fadeOut.get(i) > 0))
-            models.add(
-              e,
-              clip,
-              time,
-              weight,
-              additive ? "add" : "cover",
-              -o.clip.get(i),
-              o.elapsed.get(i) === 1 && o.fadeIn.get(i) > 0 && mode === "step" ? 0 : undefined,
-            );
+            models.add(e, clip, time, weight, additive ? "add" : "cover", -o.clip.get(i));
         }
       });
     }
-    if (this.library.hasModelClips) models.finish(e, share, previousShare, mode === "step");
-    if (!mixer) return;
-    this.parts.begin(e);
-    this.skippedPart = this.rootPart.has(e) ? this.rootPart.get(e) : undefined;
-    if (share < 1 && world.has(e, AnimationCapture)) this.fadeFromCapture(e, share);
-    mixer.write(this.targetOf, this.tweens?.wroteAny ? this.checkTween : undefined);
-    if (this.physicalBones.count() > 0) mixer.forEach(this.keepPose);
-    this.skippedPart = undefined;
   }
 
   /** Physics moves the bone; what the clips would turn it to is kept for `PhysicalBone2D.follow`. */

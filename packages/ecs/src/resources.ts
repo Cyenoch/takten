@@ -57,7 +57,7 @@ function notRegistered(kind: string, name: string): EcsError {
  * World resources in three tiers:
  * - `binary`: one schema row inside the Arena (snapshotted, hashed, rolled back).
  * - `raw`: an opaque byte range inside the Arena (snapshotted, hashed, rolled back), of fixed length or resizable.
- * - `runtime`: any JS value outside the Arena; notified through `onRestore` after a rollback.
+ * - `runtime`: any JS value outside the Arena, with synchronous restore callbacks.
  */
 export class ResourceRegistry {
   private readonly defs: readonly AnyResourceDef[];
@@ -66,10 +66,7 @@ export class ResourceRegistry {
   private readonly lengthOffsets = new Map<number, number>();
   private readonly binaryCursors = new Map<number, Cursor<ComponentSchema>>();
   private readonly raws = new Map<number, RawEntry>();
-  /**
-   * Insertion-ordered, one entry per registered def: `onRestore` and `dispose` run in
-   * registration order whenever the value was set.
-   */
+  /** All lifecycle callbacks visit present values in registration order. */
   private readonly runtime = new Map<number, RuntimeEntry>();
 
   constructor(defs: readonly AnyResourceDef[]) {
@@ -230,9 +227,10 @@ export class ResourceRegistry {
     return this.runtime.get(def.id)?.present === true;
   }
 
-  /** Notifies every runtime value; if some throw, the rest still run and the first error is rethrown. */
+  /** Dependent caches can read other resources only after the first pass succeeds. */
   notifyRestore(world: World): void {
     visitAll(this.runtime.values(), (entry) => entry.def.onRestore?.(entry.value, world));
+    visitAll(this.runtime.values(), (entry) => entry.def.afterRestore?.(entry.value, world));
   }
 
   /** Disposes every runtime value; if some throw, the rest still run and the first error is rethrown. */

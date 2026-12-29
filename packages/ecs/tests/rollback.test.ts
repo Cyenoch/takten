@@ -554,12 +554,14 @@ describe("Snapshot / restore contracts", () => {
         pendingEventsSeen = w.events.count(Ping);
         pendingCommandsSeen = w.commands.pendingCount;
       },
+      afterRestore: () => order.push("after first"),
     });
     const Second = defineRuntimeResource<"Second", object>("Second", {
       create: () => ({}),
       onRestore: () => {
         order.push("second");
       },
+      afterRestore: () => order.push("after second"),
     });
     const world = createWorld({
       maxEntities: 4,
@@ -576,7 +578,7 @@ describe("Snapshot / restore contracts", () => {
 
     world.restore(snap);
 
-    expect(order).toEqual(["first", "second"]);
+    expect(order).toEqual(["first", "second", "after first", "after second"]);
     expect(pendingEventsSeen).toBe(0);
     expect(pendingCommandsSeen).toBe(0);
     world.flush();
@@ -627,6 +629,7 @@ describe("SnapshotRing bookkeeping follows the Arena", () => {
     const After = defineRuntimeResource<"After", number>("After", {
       create: () => 0,
       onRestore: () => notified.push("after"),
+      afterRestore: () => notified.push("dependent"),
     });
     const world = createWorld({ maxEntities: 4, components: [Pos], resources: [Failing, After] });
     const e = world.spawn();
@@ -649,6 +652,30 @@ describe("SnapshotRing bookkeeping follows the Arena", () => {
     expect(world.tick).toBe(0);
     expect(ring.count).toBe(1);
     expect(ring.has(1)).toBe(false);
+  });
+
+  test("a failed afterRestore finishes notifications and faults the restored World", () => {
+    const First = defineRuntimeResource("First", {
+      create: () => ({}),
+      afterRestore() {
+        throw new Error("dependent cache failed");
+      },
+    });
+    const Second = defineRuntimeResource("Second", {
+      create: () => ({ tick: -1 }),
+      afterRestore(cache, world) {
+        cache.tick = world.tick;
+      },
+    });
+    const world = createWorld({ maxEntities: 2, resources: [First, Second] });
+    const history = new SnapshotRing(world, 2);
+    history.capture(world);
+    world.advanceTick();
+    history.capture(world);
+    expect(() => history.restore(world, 0)).toThrow("dependent cache failed");
+    expect(world.getResource(Second).tick).toBe(0);
+    expect(history.has(1)).toBe(false);
+    expect(world.restoreStatus).toBe("faulted");
   });
 
   test("an onRestore that clears the ring leaves it empty", () => {

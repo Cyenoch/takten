@@ -8,6 +8,8 @@
 ## 2. Integrate playback
 
 - [x] 2.1 Resolve current partner joints and manage presentation inputs through existing animation playback. Verify held and interrupted poses, different spawn orders, invalid targets, restore, sockets, extraction and controller removal. Document simulation and presentation lifetimes.
+- [x] 2.2 Rebuild dependent poses after runtime resources restore. Verify direct and history restores, failure propagation and replay with a late-registered support cache before any socket read.
+- [x] 2.3 Use committed playheads for late restarts with and without partner contacts. Verify next-step hits, hashes and uninterrupted display interpolation.
 
 ## 3. Migrate and verify
 

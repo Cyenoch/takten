@@ -14,6 +14,11 @@ const CHUNK = 300_000;
 
 type Storage = Pick<PlatformStorage, "get" | "set" | "remove">;
 
+export interface StagedChunks {
+  readonly chunks: readonly string[];
+  written: number;
+}
+
 /** The directory must know the exact chunk count before any payload is written. */
 export function splitChunks(text: string): string[] {
   const chunks: string[] = [];
@@ -32,27 +37,50 @@ export function splitChunks(text: string): string[] {
 export const writeChunks = Effect.fnUntraced(function* <E>(
   storage: Storage,
   key: string,
-  chunks: readonly string[],
-  onFirstWritten: () => void,
-  confirm: Effect.Effect<unknown, E>,
+  payload: StagedChunks,
+  confirm?: Effect.Effect<unknown, E>,
+  first = true,
 ): Effect.fn.Return<void, PlatformError | E> {
-  // Another handle may have committed this payload since preparation.
-  if ((yield* storage.get(`${key}/0`)) !== null) yield* confirm;
+  const { chunks } = payload;
+  // A damaged payload can have a tail even when its head was lost. Only the
+  // range observed before our first write is eligible for trimming.
+  const end = yield* chunkEnd(storage, key, chunks.length);
+  // Recheck before starting the batch and before replacing any existing bytes.
+  // Reading the whole directory for every empty destination is quadratic.
+  if (confirm && (first || end > chunks.length || (yield* storage.get(`${key}/0`)) !== null))
+    yield* confirm;
   for (const [index, chunk] of chunks.entries()) {
-    if (index > 0) yield* confirm;
+    if (confirm && index > 0) yield* confirm;
     // Wait for each dispatched native write to settle before honoring interruption so a late callback cannot
     // overwrite a later save that reuses this payload number after the lock is released.
     const write = storage.set(`${key}/${index}`, chunk);
     yield* Effect.uninterruptible(
-      index === 0 ? Effect.tap(write, Effect.sync(onFirstWritten)) : write,
+      Effect.tap(
+        write,
+        Effect.sync(() => payload.written++),
+      ),
     );
   }
-  // A damaged payload can have a tail even when its first chunk was missing.
-  // Recovery reads consecutive chunks without the directory's count.
-  if ((yield* storage.get(`${key}/${chunks.length}`)) !== null) {
-    yield* confirm;
-    yield* Effect.uninterruptible(removeChunks(storage, key, chunks.length));
+  if (end > chunks.length) {
+    yield* removeChunks(storage, key, {
+      from: chunks.length,
+      count: end,
+      keep: confirm && Effect.as(confirm, chunks.length),
+    });
   }
+});
+
+/** Include the first absent key: export and recovery have no directory count to stop at. */
+export const matchesChunks = Effect.fnUntraced(function* (
+  storage: Storage,
+  key: string,
+  chunks: readonly string[],
+) {
+  if ((yield* storage.get(`${key}/${chunks.length}`)) !== null) return false;
+  for (let index = chunks.length - 1; index >= 0; index--) {
+    if ((yield* storage.get(`${key}/${index}`)) !== chunks[index]) return false;
+  }
+  return true;
 });
 
 /** Undefined if a piece is missing. Without `count` every piece there is. */
@@ -70,16 +98,33 @@ export const readChunks = Effect.fnUntraced(function* (
   return text;
 });
 
-/** Removes every piece from number `from` on. */
-export const removeChunks = Effect.fnUntraced(function* (
+const chunkEnd = Effect.fnUntraced(function* (storage: Storage, key: string, from: number) {
+  let end = from;
+  while ((yield* storage.get(`${key}/${end}`)) !== null) end++;
+  return end;
+});
+
+/** Keep the longest prefix still referenced by either copy of the directory. */
+export const removeChunks = Effect.fnUntraced(function* <E = never>(
   storage: Storage,
   key: string,
-  from = 0,
-): Effect.fn.Return<void, PlatformError> {
+  {
+    from = 0,
+    count,
+    expected,
+    keep,
+  }: {
+    readonly from?: number;
+    readonly count?: number;
+    readonly expected?: readonly string[];
+    readonly keep?: Effect.Effect<number, E>;
+  },
+): Effect.fn.Return<void, PlatformError | E> {
+  const end = count ?? (yield* chunkEnd(storage, key, from));
   // The last one first: an interrupted removal must not leave pieces nobody finds.
-  let count = from;
-  while ((yield* storage.get(`${key}/${count}`)) !== null) count++;
-  for (let i = count - 1; i >= from; i--) {
+  for (let i = end - 1; i >= from; i--) {
+    if (expected && (yield* storage.get(`${key}/${i}`)) !== expected[i]) return;
+    if (keep && i < (yield* keep)) return;
     yield* Effect.uninterruptible(storage.remove(`${key}/${i}`));
   }
 });

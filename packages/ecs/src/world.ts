@@ -2025,8 +2025,8 @@ export class World {
    * must not alias `world.arenaBytes`.
    * Everything outside the Arena that belonged to the abandoned timeline is dropped: queued
    * commands and pending events. Query caches resync, then runtime resources get `onRestore`
-   * in registration order; if some throw, the rest are still notified and the first error is
-   * rethrown, with the World already restored. The `inbox` (external input) is kept.
+   * followed on success by `afterRestore`. Each pass runs in registration order and rethrows its
+   * first error after notifying the rest. The `inbox` (external input) is kept.
    */
   restore(snapshot: Uint8Array): void {
     this.assertUsable();
@@ -2036,7 +2036,7 @@ export class World {
 
   /**
    * How many times `restore()` has replaced the Arena. A `restore()` that throws has replaced it
-   * exactly when this count went up (publication, an observer or a resource's `onRestore` failed).
+   * exactly when this count went up (publication, an observer or a resource callback failed).
    */
   get restoreCount(): number {
     return this._restoreCount;

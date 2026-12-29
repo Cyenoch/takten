@@ -743,6 +743,8 @@ export interface RuntimeResourceDef<TName extends string = string, TValue = unkn
   readonly kind: "runtime";
   readonly create?: () => TValue;
   onRestore?(value: TValue, world: World): void;
+  /** Rebuild from other runtime resources after all onRestore callbacks succeed. */
+  afterRestore?(value: TValue, world: World): void;
   dispose?(value: TValue): void;
 }
 
@@ -831,6 +833,8 @@ export function defineRuntimeResource<const TName extends string, TValue>(
   options?: {
     readonly create?: () => TValue;
     readonly onRestore?: (value: TValue, world: World) => void;
+    /** Rebuild from other runtime resources after all onRestore callbacks succeed. */
+    readonly afterRestore?: (value: TValue, world: World) => void;
     readonly dispose?: (value: TValue) => void;
   },
 ): RuntimeResourceDef<TName, TValue> {
@@ -843,6 +847,7 @@ export function defineRuntimeResource<const TName extends string, TValue>(
     kind: "runtime",
     create: options?.create,
     onRestore: options?.onRestore,
+    afterRestore: options?.afterRestore,
     dispose: options?.dispose,
   } as RuntimeResourceDef<TName, TValue>;
 }

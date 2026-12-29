@@ -308,6 +308,7 @@ export function playOneShot(
   const { world } = app;
   if (!world.has(e, AnimationOneShot)) world.add(e, AnimationOneShot);
   world.mutate(e, AnimationOneShot, (o) => startOneShot(o, shot));
+  animatorOf(app).models.invalidateShots(e, clip);
 }
 
 /** Whether `playOneShot` started the clip on the entity and it has neither ended nor given way to another one. */
@@ -327,7 +328,10 @@ export function stopOneShot(app: AnimationTarget, e: EntityId, clip?: number): v
   app.world.mutate(e, AnimationOneShot, (o) => {
     for (let i = 0, n = oneShotCount(o); i < n; i++) {
       if (clip !== undefined && o.clip.get(i) !== clip) continue;
-      if (o.left.get(i) < 0) o.left.set(i, o.fadeOut.get(i));
+      if (o.left.get(i) < 0) {
+        o.left.set(i, o.fadeOut.get(i));
+        animatorOf(app).models.invalidateShots(e);
+      }
     }
   });
 }
@@ -408,7 +412,10 @@ export function machineParameters<P extends MachineParamsSchema>(
       if (mRunning[row] === machine) {
         const at = row * MAX_PARAMETERS + index;
         const before = mParams[at]!;
-        if (value !== undefined) world.col(AnimationStateMachine, "parameters")[at] = value;
+        if (value !== undefined && !Object.is(value, before)) {
+          world.col(AnimationStateMachine, "parameters")[at] = value;
+          animator.models.invalidateLayers(e);
+        }
         return before;
       }
     }
@@ -417,6 +424,7 @@ export function machineParameters<P extends MachineParamsSchema>(
         throw new Error(`[animation] entity ${e} runs another state machine`);
       }
       animator.prepareMachine(m);
+      animator.models.invalidateLayers(e);
       const before = m.parameters.get(index);
       if (value !== undefined) m.parameters.set(index, value);
       return before;
@@ -512,6 +520,7 @@ export function enterState(
     const animator = animatorOf(app);
     if (capture && start.fadeSteps) animator.beginCapture(e);
     animator.enterState(m, machine, index, start);
+    animator.models.invalidateLayers(e, m.depth - 1);
   });
 }
 

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { affine3D } from "@takten/math";
 import { createApp, type App } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
-import type { EntityId } from "@takten/ecs";
+import { defineRuntimeResource, SnapshotRing, type EntityId } from "@takten/ecs";
 import { sampleDrawable3D } from "@takten/graphics3d";
 import { assetsPlugin } from "@takten/assets";
 import { addTransform3D, Transform3D, transform3D, transformPlugin } from "@takten/transform";
@@ -17,13 +17,19 @@ import {
   type ModelContact3D,
   type ModelSceneData,
   animationPlugin,
+  AnimationFinished,
   AnimationPlayer,
+  AnimationStateMachine,
   Animations,
+  defineMachine,
+  enterState,
   modelPoseOf,
   modelSocketOf,
   presentationAnimation,
   setPresentationContacts,
   play,
+  playOneShot,
+  stopOneShot,
   RootMotion3D,
   seek,
   type ModelContacts,
@@ -299,6 +305,148 @@ test("a one-tick contact and its release give the same weapon hit after restore 
     expect(modelPoseOf(app, lead)!.contacts).toHaveLength(offset ? 1 : 0);
     expect(fire()).toEqual(expected);
   }
+});
+
+test.each(["solo", "paired"])(
+  "a %s restart after AnimationFinished updates gameplay sockets and keeps the moving overlay",
+  (mode) => {
+    const follow: ModelContacts = (world, entity) =>
+      entity === lead
+        ? []
+        : [
+            {
+              kind: "warp",
+              id: "grip",
+              joint: "root",
+              target: { actor: { world, entity: lead }, joint: "prop" },
+            },
+          ];
+    const { app, spawn, hold } = actors(mode === "paired" ? follow : undefined);
+    const { world, schedule } = app;
+    const follower = mode === "paired" ? spawn(0) : undefined;
+    const lead = spawn(0, hold);
+    const weapon = world.spawn();
+    addTransform3D(world, weapon);
+    const tip = (alpha?: number) => modelSocketOf(app, follower ?? lead, "tip", alpha).m03;
+    schedule.addSystem("preUpdate", "fire", () => {
+      if (world.tick === 2) world.set(weapon, Transform3D, { x: tip() });
+    });
+    schedule.addSystem("postUpdate", "restart", () => {
+      world.events.peek(AnimationFinished, ({ entity }) => {
+        if (entity === lead) play(app, lead, hold, { restart: true });
+      });
+    });
+    world.set(lead, AnimationPlayer, { speed: 60 });
+    app.step();
+    playOneShot(app, lead, hold, { additive: true, speed: -15, fadeIn: 4 / 60 });
+    app.step();
+    const checkpoint = world.snapshot();
+    const grip = mode === "paired" ? 0.25 : 0;
+    expect(tip()).toBeCloseTo(grip + 0.075, 8);
+    expect(tip(0.5)).toBeCloseTo(grip + 0.0375, 8);
+    const fire = () => {
+      app.step();
+      return { hit: world.getField(weapon, Transform3D, "x"), hash: world.stateHash() };
+    };
+    const expected = fire();
+    world.restore(checkpoint);
+    expect(fire()).toEqual(expected);
+  },
+);
+
+test("late state and one-shot edits use the committed clocks without repeating the last interval", () => {
+  const { app, hold, spawn } = actors();
+  const { world } = app;
+  const actor = world.spawn();
+  const machine = app
+    .get(Animations)
+    .defineMachine(
+      "stride",
+      defineMachine({ initial: "move", states: { move: { clip: "hold" } } }),
+    );
+  world.add(actor, AnimationStateMachine, { machine, speed: 30 });
+  const item = spawn(0, hold);
+  world.set(item, AnimationPlayer, { speed: 15 });
+  playOneShot(app, item, hold, { additive: true, speed: 30 });
+  app.schedule.addSystem("postUpdate", "retarget", () => {
+    if (world.tick === 1) {
+      enterState(app, actor, "move");
+      playOneShot(app, item, hold, { additive: true, speed: -15 });
+    } else if (world.tick === 2) stopOneShot(app, item);
+  });
+  app.step();
+  for (const [fixed, half] of [
+    [0.375, 0.3375],
+    [0.15, 0.1125],
+  ] as const) {
+    app.step();
+    const sockets = () => [
+      modelSocketOf(app, actor, "tip").m03,
+      modelSocketOf(app, item, "tip").m03,
+    ];
+    const before = sockets();
+    expect(before[0]).toBe(0);
+    expect(before[1]).toBeCloseTo(fixed, 8);
+    expect(modelSocketOf(app, item, "tip", 0.5).m03).toBeCloseTo(half, 8);
+    world.restore(world.snapshot());
+    expect(sockets()).toEqual(before);
+  }
+});
+
+test("a late gesture preserves the final display interval of a base fade", () => {
+  const { app, spawn, hold, run } = actors();
+  const actor = spawn(0, hold);
+  play(app, actor, hold, { from: 0.5 });
+  app.step();
+  play(app, actor, run, { fade: 1 / 60 });
+  app.schedule.addSystem("postUpdate", "gesture", () => {
+    playOneShot(app, actor, hold, { additive: true });
+  });
+  app.step();
+  expect(modelSocketOf(app, actor, "tip", 0).m03).toBeCloseTo(0.15, 8);
+  expect(modelSocketOf(app, actor, "tip", 0.5).m03).toBeCloseTo(0.07625, 8);
+  expect(modelSocketOf(app, actor, "tip").m03).toBe(0);
+});
+
+test("a restored socket uses the rebuilt support before the next input replaces it", () => {
+  let actor: EntityId, support: EntityId;
+  const Floor = defineRuntimeResource("Floor", {
+    onRestore(floor: { height: number }, world) {
+      floor.height = world.getField(support, Transform3D, "y");
+    },
+  });
+  const { app, spawn } = actors(
+    (world) => {
+      const { height } = world.getResource(Floor);
+      return height ? [moveRoot(height)] : [];
+    },
+    (app) => {
+      if (app.world.tick)
+        app.world.set(support, Transform3D, { x: modelSocketOf(app, actor, "tip").m03 });
+    },
+  );
+  const { world } = app;
+  actor = spawn(0);
+  support = world.spawn();
+  addTransform3D(world, support, { y: 0.5 });
+  world.setResource(Floor, { height: 0.5 });
+  app.step();
+  const checkpoint = world.snapshot();
+  const history = new SnapshotRing(world, 2, { storage: "pages" });
+  history.capture(world);
+  const fire = () => {
+    world.set(support, Transform3D, { y: 0 });
+    world.getResource(Floor).height = 0;
+    app.step();
+    return { hit: world.getField(support, Transform3D, "x"), hash: world.stateHash() };
+  };
+  const expected = fire();
+  expect(expected.hit).toBe(0.5);
+  world.restore(checkpoint);
+  expect(modelSocketOf(app, actor, "tip").m03).toBe(expected.hit);
+  expect(fire()).toEqual(expected);
+  expect(history.restoreLatest(world)).toBe(true);
+  expect(fire()).toEqual(expected);
 });
 
 test.each(["paused", "stopped"])(

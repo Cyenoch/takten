@@ -574,6 +574,30 @@ describe("crashes", () => {
     // Chunk 0 of the failed save was cleaned up so no orphan keys remain.
     expect([...memory.texts.keys()].filter((k) => !keysBefore.has(k))).toEqual([]);
   });
+
+  test("a failed second chunk rolls back the first even when a damaged tail occupies the slot", async () => {
+    const Page = defineSave("page", 1, Schema.Struct({ text: Schema.String }), { history: 0 });
+    const sandbox = createSandboxStorage({ maxTotalBytes: 400_000 });
+    const tail = "save/p/ann/s/page/main/0/1";
+    await runSave(sandbox.set(tail, "old tail"));
+    const store = open({
+      lock: "none",
+      storage: {
+        ...sandbox,
+        set: (key, text) =>
+          key === tail
+            ? Effect.fail(new PlatformError({ reason: "io", detail: "second chunk failed" }))
+            : sandbox.set(key, text),
+      },
+    });
+    await expect(runSave(store.save(Page, "main", { text: "x".repeat(310_000) }))).rejects.toThrow(
+      "second chunk failed",
+    );
+    const value = { text: "y".repeat(200_000) };
+    await runSave(store.save(Page, "other", value));
+    expect(await runSave(store.load(Page, "other"))).toMatchObject({ status: "ok", value });
+    await store.dispose();
+  });
 });
 
 describe("damage", () => {
@@ -1079,6 +1103,195 @@ describe("history", () => {
 });
 
 describe("two writers", () => {
+  const Page = defineSave("page", 1, Schema.Struct({ text: Schema.String }), { history: 0 });
+
+  function unlockedStorage(listed: boolean) {
+    const { get, set, remove, listKeys } = createSandboxStorage();
+    return { get, set, remove, ...(listed && { listKeys }) };
+  }
+
+  test("a late native write rolls back only its extra chunk after a shorter save commits", async () => {
+    const sandbox = createSandboxStorage();
+    const writer = open({ storage: sandbox, lock: "none" });
+    await runSave(writer.save(Page, "main", { text: "seed" }));
+    const value = { text: "short" };
+    const other = open({
+      lock: "none",
+      storage: {
+        ...sandbox,
+        set: (key, text) =>
+          key.endsWith("/main/1/1")
+            ? Effect.andThen(Effect.orDie(writer.save(Page, "main", value)), sandbox.set(key, text))
+            : sandbox.set(key, text),
+      },
+    });
+    await runSave(other.list(Page));
+    const saving = other.save(Page, "main", { text: "x".repeat(310_000) });
+    expect((await failure(saving)).code).toBe("CONFLICT");
+    expect(readSave(Page, await runSave(writer.export(Page, "main")))).toMatchObject({
+      status: "ok",
+      value,
+    });
+    await other.dispose();
+    await writer.dispose();
+  });
+
+  for (const listed of [true, false]) {
+    for (const phase of ["staged", "committed"]) {
+      test(`an unlocked batch preserves a longer ${phase} save (listKeys: ${listed})`, async () => {
+        const storage = unlockedStorage(listed);
+        const shortWritten = Deferred.makeUnsafe<void>();
+        const longWritten = Deferred.makeUnsafe<void>();
+        const publish = Deferred.makeUnsafe<void>();
+        const published = Deferred.makeUnsafe<void>();
+        const pause = (ready: Deferred.Deferred<void>, resume: Deferred.Deferred<void>) =>
+          Effect.andThen(Deferred.succeed(ready, undefined), Deferred.await(resume));
+        const batch = open({
+          lock: "none",
+          storage: {
+            ...storage,
+            set: (key, value) =>
+              key.endsWith("/main/1/0")
+                ? Effect.andThen(storage.set(key, value), pause(shortWritten, longWritten))
+                : storage.set(key, value),
+            // Publish during the tail scan or as the batch moves to its next slot.
+            get: (key) =>
+              phase === "committed" && (key.endsWith("/main/1/2") || key.endsWith("/other/1/0"))
+                ? Effect.andThen(pause(publish, published), storage.get(key))
+                : storage.get(key),
+          },
+        });
+        const writer = open({
+          lock: "none",
+          storage: {
+            ...storage,
+            set: (key, value) =>
+              key.endsWith("/main/1/1")
+                ? Effect.andThen(storage.set(key, value), pause(longWritten, publish))
+                : storage.set(key, value),
+          },
+        });
+        const reader = open({ storage, lock: "none" });
+        await runSave(
+          Effect.gen(function* () {
+            yield* reader.write((tx) => {
+              tx.save(Page, "main", { text: "seed" });
+              tx.save(Page, "other", { text: "seed" });
+            });
+            yield* batch.list(Page);
+            yield* writer.list(Page);
+            const write = batch.write((tx) => {
+              tx.save(Page, "main", { text: "short" });
+              tx.save(Page, "other", { text: "short" });
+            });
+            const saving = yield* Effect.forkChild(Effect.result(write));
+            yield* Deferred.await(shortWritten);
+            const value = { text: "L".repeat(310_000) };
+            const publishing = yield* Effect.forkChild(writer.save(Page, "main", value));
+            if (phase === "staged") {
+              yield* Fiber.join(saving);
+              yield* Deferred.succeed(publish, undefined);
+            }
+            yield* Fiber.join(publishing);
+            if (phase === "committed") {
+              expect(yield* reader.load(Page, "main")).toMatchObject({ status: "ok", value });
+              yield* Deferred.succeed(published, undefined);
+            }
+            expect(yield* Fiber.join(saving)).toMatchObject({ failure: { code: "CONFLICT" } });
+            expect(yield* reader.load(Page, "main")).toMatchObject({ status: "ok", value });
+            expect(readSave(Page, yield* reader.export(Page, "main"))).toMatchObject({
+              status: "ok",
+              value,
+            });
+            expect(yield* reader.load(Page, "other")).toMatchObject({ value: { text: "seed" } });
+          }),
+        );
+        await batch.dispose();
+        await writer.dispose();
+        await reader.dispose();
+      });
+    }
+  }
+
+  for (const step of ["tail scan", "failed batch", "obsolete payload", "delayed empty read"]) {
+    test(`cleanup preserves a payload reused by another unlocked handle during ${step}`, async () => {
+      const sandbox = createSandboxStorage();
+      const writer = open({ storage: sandbox, lock: "none" });
+      await runSave(writer.save(Page, "main", { text: "seed" }));
+      if (step === "tail scan") await runSave(sandbox.set("save/p/ann/s/page/main/1/1", "tail"));
+      const value = { text: "L".repeat(310_000) };
+      const replace = Effect.orDie(writer.save(Page, "main", value, { overwrite: true }));
+      let failed = false;
+      const storage: SaveHost["storage"] = {
+        ...sandbox,
+        get: (key) => {
+          if (step === "delayed empty read" && key.endsWith("/main/1/1"))
+            return Effect.tap(sandbox.get(key), (current) =>
+              current === null ? replace : Effect.void,
+            );
+          if (
+            (step === "tail scan" && key.endsWith("/main/1/2")) ||
+            (failed && key.endsWith("/main/1/0"))
+          )
+            return Effect.andThen(replace, sandbox.get(key));
+          return sandbox.get(key);
+        },
+        set: (key, text) =>
+          Effect.gen(function* () {
+            if (step === "failed batch" && key.includes("/other/")) {
+              failed = true;
+              return yield* new PlatformError({ reason: "io", detail: "batch interrupted" });
+            }
+            yield* sandbox.set(key, text);
+            // A second writer can reuse the previous payload as soon as both mirrors commit.
+            if (step === "obsolete payload" && key.endsWith("/dir/0")) yield* replace;
+          }),
+      };
+      const batch = open({ storage, lock: "none" });
+      await runSave(batch.list(Page));
+      const saving = batch.write((tx) => {
+        tx.save(Page, "main", { text: "short" });
+        tx.save(Page, "other", { text: "short" });
+      });
+      if (step === "obsolete payload") await runSave(saving);
+      else if (step === "failed batch")
+        await expect(runSave(saving)).rejects.toThrow("batch interrupted");
+      else expect((await failure(saving)).code).toBe("CONFLICT");
+      expect(await runSave(writer.load(Page, "main"))).toMatchObject({ status: "ok", value });
+      expect(readSave(Page, await runSave(writer.export(Page, "main")))).toMatchObject({
+        status: "ok",
+        value,
+      });
+      await batch.dispose();
+      await writer.dispose();
+    });
+  }
+
+  for (const listed of [true, false]) {
+    test(`profile cleanup stops if a new save appears after both mirrors are emptied (listKeys: ${listed})`, async () => {
+      const storage = unlockedStorage(listed);
+      const writer = open({ storage, lock: "none" });
+      await runSave(writer.save(Run, "main", { coins: 1 }));
+      const other = open({
+        lock: "none",
+        storage: {
+          ...storage,
+          set: (key, text) =>
+            Effect.gen(function* () {
+              yield* storage.set(key, text);
+              if (key.endsWith("/dir/0")) {
+                yield* Effect.orDie(writer.save(Run, "main", { coins: 2 }, { overwrite: true }));
+              }
+            }),
+        },
+      });
+      expect((await failure(other.deleteAll())).code).toBe("CONFLICT");
+      expect(await runSave(writer.load(Run, "main"))).toMatchObject({ value: { coins: 2 } });
+      await other.dispose();
+      await writer.dispose();
+    });
+  }
+
   test("deleting a profile conflicts with a commit made while listing its keys", async () => {
     const sandbox = createSandboxStorage();
     const writer = open({ storage: sandbox, lock: "none" });

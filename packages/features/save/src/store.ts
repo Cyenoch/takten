@@ -1,5 +1,5 @@
 import { PlatformError, utf8Length } from "@takten/platform";
-import { Cause, Clock, Duration, Effect, Fiber, FiberSet, type Scope } from "effect";
+import { Cause, Clock, Duration, Effect, Fiber, FiberSet, Iterable, type Scope } from "effect";
 
 import { withSameDefaults } from "./defaults";
 import {
@@ -34,7 +34,15 @@ import {
 import { isObject, same } from "./json";
 import type { SaveKind } from "./kind";
 import type { Input, Output, Schema, SparseInput } from "./parse";
-import { readChunks, removeChunks, splitChunks, writeChunks, type Compression } from "./payload";
+import {
+  matchesChunks,
+  readChunks,
+  removeChunks,
+  splitChunks,
+  writeChunks,
+  type Compression,
+  type StagedChunks,
+} from "./payload";
 import { CHANGED_TEXT, type SaveChange } from "./repair";
 import {
   cleanDetails,
@@ -261,13 +269,20 @@ const entriesOf = (slot: SlotRecord | undefined): Entry[] =>
 const referencedEntries = (copies: Copies<Directory>, key: string) =>
   [copies.newest.content[key], copies.older?.content[key]].flatMap(entriesOf);
 
+function referencedChunks(copies: Copies<Directory>, key: string, at: number): number {
+  let count = 0;
+  for (const entry of referencedEntries(copies, key)) {
+    if (entry.at === at) count = Math.max(count, entry.chunks);
+  }
+  return count;
+}
+
 const EMPTY_SLOT: SlotRecord = { top: 0, history: [], damaged: [] };
 const isReservation = (slot: SlotRecord) => slot.top === 0 && same(slot, EMPTY_SLOT);
 
-interface PreparedPayload {
+interface PreparedPayload extends StagedChunks {
   readonly key: string;
   readonly at: number;
-  readonly chunks: readonly string[];
 }
 
 const profileList = (host: SaveHost) =>
@@ -695,10 +710,23 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
   const registerProfile = (expected?: Copies<Directory>): StoreOperation<void> =>
     changeProfiles((names) => (names.includes(profile) ? names : [...names, profile]), expected);
 
-  const sweep = (key: string, top: number): Effect.Effect<void, PlatformError> =>
+  // Payload numbers can be reused as soon as a directory is published. Check ownership
+  // after scanning and between removals, including when a failed batch rolls back.
+  const removeUnused = (
+    key: string,
+    at: number,
+    expected?: Copies<Directory>,
+    pieces?: { readonly count: number; readonly expected?: readonly string[] },
+  ) =>
+    removeChunks(storage, payloadKey(key, at), {
+      ...pieces,
+      keep: expected && Effect.map(readCopies(expected), (live) => referencedChunks(live, key, at)),
+    });
+
+  const sweep = (key: string, top: number, expected?: Copies<Directory>): StoreOperation<void> =>
     Effect.gen(function* () {
       for (let at = 0; at <= top; at++) {
-        yield* removeChunks(storage, payloadKey(key, at));
+        yield* removeUnused(key, at, expected);
       }
     });
 
@@ -706,18 +734,36 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
     keys: readonly string[],
     before: Copies<Directory>,
     next: Directory,
-  ): Effect.Effect<void, PlatformError> =>
+    expected?: Copies<Directory>,
+  ): StoreOperation<void> =>
     Effect.gen(function* () {
+      const retired: { key: string; at: number }[] = [];
       for (const key of keys) {
         const slot = next[key];
         if (slot && entriesOf(slot).length === 0) {
-          yield* sweep(key, slot.top);
+          yield* sweep(key, slot.top, expected);
           continue;
         }
         const needed = new Set(entriesOf(slot).map((entry) => entry.at));
-        for (const at of new Set(referencedEntries(before, key).map((entry) => entry.at))) {
-          if (!needed.has(at)) yield* removeChunks(storage, payloadKey(key, at));
+        for (const { at, chunks } of referencedEntries(before, key)) {
+          if (needed.has(at)) continue;
+          if (expected && chunks === 1) retired.push({ key, at });
+          else yield* removeUnused(key, at, expected, { count: chunks });
+          needed.add(at);
         }
+      }
+      if (!expected) return;
+      // Share a fresh directory read across independent deletes, bounding host I/O in large batches.
+      for (const batch of Iterable.chunksOf(retired, 32)) {
+        const live = yield* readCopies(expected);
+        yield* Effect.forEach(
+          batch,
+          ({ key, at }) => {
+            if (referencedChunks(live, key, at)) return Effect.void;
+            return Effect.uninterruptible(storage.remove(`${payloadKey(key, at)}/0`));
+          },
+          { discard: true, concurrency: "unbounded" },
+        );
       }
     });
 
@@ -790,7 +836,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
         }
         size += bytes;
       }
-      payloads.push({ key, at, chunks });
+      payloads.push({ key, at, chunks, written: 0 });
       const [latest] = record.history;
       const spaced =
         rebase !== undefined ||
@@ -910,19 +956,14 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
         copies = indexed.copies;
       }
 
-      let written = 0;
-      const markWritten = () => {
-        written++;
-      };
       const cleanupWritten = Effect.gen(function* () {
-        if (written === 0) return;
-        const live = locked ? copies : yield* readCopies(copies);
         yield* Effect.validate(
-          payloads.slice(0, written),
-          ({ key, at }) => {
-            if (referencedEntries(live, key).some((entry) => entry.at === at)) return Effect.void;
-            return removeChunks(storage, payloadKey(key, at));
-          },
+          payloads.filter(({ written }) => written > 0),
+          ({ key, at, chunks, written }) =>
+            removeUnused(key, at, locked ? undefined : copies, {
+              count: written,
+              expected: locked ? undefined : chunks,
+            }),
           { discard: true },
         ).pipe(
           Effect.mapError((errors) =>
@@ -936,11 +977,28 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
       // Phase 1: write payload chunks (each native write settles uninterruptibly; interruption between chunks
       // cleans up all uncommitted chunks before releasing the lock).
       yield* Effect.gen(function* () {
-        const confirm = locked ? Effect.succeed(copies) : confirmDirectory(copies);
-        for (const { key, at, chunks } of payloads) {
-          yield* writeChunks(storage, payloadKey(key, at), chunks, markWritten, confirm);
+        const confirm = locked ? undefined : confirmDirectory(copies);
+        for (const [index, payload] of payloads.entries()) {
+          yield* writeChunks(
+            storage,
+            payloadKey(payload.key, payload.at),
+            payload,
+            confirm,
+            index === 0,
+          );
         }
-        if (payloads.length) copies = yield* confirm;
+        if (confirm && payloads.length) {
+          // Another handle can stage bytes at the same number before either directory changes.
+          for (const { key, at, chunks } of payloads) {
+            if (!(yield* matchesChunks(storage, payloadKey(key, at), chunks)))
+              return yield* saveError(
+                "CONFLICT",
+                profile,
+                `the payload changed while saving ${key}`,
+              );
+          }
+          copies = yield* confirm;
+        }
       }).pipe(
         Effect.mapError(writeFailure),
         Effect.onError(() => cleanupWritten),
@@ -976,7 +1034,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
       );
       if (committed.status === "degraded") return committed.error;
 
-      yield* collectGarbage(keys, before, next).pipe(
+      yield* collectGarbage(keys, before, next, locked ? undefined : committed.copies).pipe(
         Effect.catch((error) =>
           Effect.sync(() => {
             // The changes are stored. What could not be removed is replaced by later writes.
@@ -998,7 +1056,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
       const old = copies.newest.content;
       const { compact } = yield* compactSlots(old);
       let content: Directory = compact ?? old;
-      const toRemove: string[] = [];
+      const toRemove: { key: string; entry: Entry }[] = [];
       for (;;) {
         let oldest: { readonly key: string; readonly entry: Entry } | undefined;
         for (const [key, { history }] of Object.entries(content)) {
@@ -1012,13 +1070,17 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
         const slot = content[key] as SlotRecord;
         content = { ...content, [key]: { ...slot, history: slot.history.slice(0, -1) } };
         if (!entriesOf(slot).some((e) => e !== entry && e.at === entry.at)) {
-          toRemove.push(payloadKey(key, entry.at));
+          toRemove.push(oldest);
         }
         const live = locked ? copies : yield* confirmDirectory(copies);
         const wrote = yield* Effect.result(directory.write(live, content));
         if (wrote._tag === "Success") {
           if (wrote.success.status === "degraded") return yield* wrote.success.error;
-          for (const stale of toRemove) yield* removeChunks(storage, stale);
+          for (const { key, entry } of toRemove) {
+            yield* removeUnused(key, entry.at, locked ? undefined : wrote.success.copies, {
+              count: entry.chunks,
+            });
+          }
           return true;
         }
         if (!isFull(wrote.failure)) return yield* wrote.failure;
@@ -1394,15 +1456,23 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
                 Object.entries(slots).map(([key, { top }]) => [key, { ...EMPTY_SLOT, top }]),
               );
           // Clear both mirrors. Opaque hosts retain the names until the last chunk is gone.
+          let cleared = copies;
           if (copies.newest.generation > 0) {
             const published = yield* directory.write(copies, emptied);
             if (published.status === "degraded") return yield* published.error;
+            cleared = published.copies;
           }
           if (chunks) {
-            for (const { key } of chunks) yield* Effect.uninterruptible(storage.remove(key));
+            for (const { key } of chunks) {
+              if (!locked) yield* confirmDirectory(cleared);
+              yield* Effect.uninterruptible(storage.remove(key));
+            }
           } else {
-            for (const [key, { top }] of Object.entries(slots)) yield* sweep(key, top);
+            for (const [key, { top }] of Object.entries(slots)) {
+              yield* sweep(key, top, locked ? undefined : cleared);
+            }
           }
+          if (!locked) yield* confirmDirectory(cleared);
           yield* directory.remove();
           yield* changeProfiles((names) => names.filter((name) => name !== profile));
           end();

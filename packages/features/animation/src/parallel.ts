@@ -331,6 +331,7 @@ export class ParallelMachines implements AnimationLayerApi {
           " requires a literal weight in [0, 1]",
       );
     this.world.setField(b.slot, AnimationLayerState3D, "weight", weight);
+    this.animator.models.invalidateLayers(actor);
   }
   setLayerParameter(actor: EntityId, layer: string, name: string, value: number | boolean) {
     const b = this.write(actor, layer, "setLayerParameter");
@@ -351,6 +352,7 @@ export class ParallelMachines implements AnimationLayerApi {
     this.world.mutate(b.slot, AnimationStateMachine, (m) =>
       m.parameters.set(machine.parameterNames.indexOf(name), Number(value)),
     );
+    this.animator.models.invalidateLayers(actor);
   }
   triggerLayer(actor: EntityId, layer: string, trigger: string) {
     const b = this.write(actor, layer, "triggerLayer");

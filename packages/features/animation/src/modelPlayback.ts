@@ -71,7 +71,7 @@ export type ModelControls = (world: World, entity: EntityId) => readonly ModelCo
 export type ModelContacts = (world: World, entity: EntityId) => readonly ModelContact3D[];
 
 const ModelPoseRestore = defineRuntimeResource("ModelPoseRestore", {
-  onRestore: (rebuild: () => void) => rebuild(),
+  afterRestore: (rebuild: () => void) => rebuild(),
 });
 
 interface Actor {
@@ -86,6 +86,7 @@ interface Actor {
   previousShare: number;
   controls: readonly ModelControl3D[];
   contacts: readonly ModelContact3D[];
+  baseCount: number;
   count: number;
 }
 
@@ -270,14 +271,13 @@ export class ModelPlayback {
     world.onRemove(AnimationPlayer, release);
     world.onRemove(AnimationStateMachine, release);
     world.onRemove(AnimationOneShot, (_, entity) => {
-      const actor = this.actors.get(entity);
       // The last shot can expire after this step has already moved the base layers.
       if (
         world.has(entity, AnimationPlayer) ||
         world.has(entity, AnimationStateMachine) ||
         world.has(entity, ModelHold)
       ) {
-        if (actor) actor.count = 0;
+        this.invalidateLayers(entity);
       } else forget(world, entity);
     });
     world.onRemove(ModelHold, (_, entity) => {
@@ -311,6 +311,7 @@ export class ModelPlayback {
       alpha: 1,
       controls: empty,
       contacts: empty,
+      baseCount: 0,
       count: 0,
       display: undefined,
     };
@@ -385,10 +386,28 @@ export class ModelPlayback {
     });
   }
 
-  begin(entity: EntityId) {
+  /** Rebuild from the Arena on the next sample. Only a restarted clock loses its interval. */
+  invalidateLayers(entity: EntityId, restartedSlot?: number) {
     this.refresh();
     const actor = this.actors.get(entity);
-    if (actor) actor.count = 0;
+    if (!actor) return;
+    actor.count = actor.baseCount = 0;
+    if (restartedSlot !== undefined) actor.intervals.delete(restartedSlot);
+  }
+
+  invalidateShots(entity: EntityId, restartedClip?: number) {
+    const actor = this.actors.get(entity);
+    if (!actor) return;
+    actor.count = 0;
+    if (restartedClip !== undefined) actor.intervals.delete(-restartedClip);
+  }
+
+  /** A completed fade may already have released its outgoing layer from the Arena. */
+  resumeBase(entity: EntityId) {
+    const actor = this.actors.get(entity);
+    if (!actor?.baseCount) return;
+    actor.count = actor.baseCount;
+    return actor;
   }
 
   add(
@@ -414,6 +433,7 @@ export class ModelPlayback {
     const prior = previousWeight ?? interval?.previousWeight;
     if (weight === 0 && !prior && mode === "mix") return;
     const index = actor.count++;
+    if (slot === undefined || slot >= 0) actor.baseCount = actor.count;
     const layer = (actor.layers[index] ??= { binding: model, phase: 0, weight, mode, interval });
     layer.group = group;
     layer.influence = influence;
@@ -422,7 +442,7 @@ export class ModelPlayback {
     layer.weight = weight;
     layer.previousWeight = prior;
     layer.mode = mode;
-    layer.interval = interval;
+    layer.interval = interval?.delta ? interval : undefined;
   }
 
   finish(entity: EntityId, share: number, previousShare = share, deferControls = false) {
@@ -453,7 +473,7 @@ export class ModelPlayback {
         actor.status = "pending";
     // In-step reads can sample the pending layers. Commit resolves inputs after the tick advances.
     if (this.world === this.app.world && phase === "animate") return;
-    // A restore or a newly stopped player can have a driver but no cached pose.
+    // A restore or a late playback edit can leave a driver without prepared layers.
     if (phase === "commit")
       for (const query of this.drivers) query.forEachSlot(this.rebuildMissing);
     for (const [entity, actor] of this.actors)
@@ -581,11 +601,6 @@ export class ModelPlayback {
       actor.alpha = alpha;
     }
     return actor.display;
-  }
-
-  /** A controller changed the playhead after movement was already consumed this step. */
-  restart(entity: EntityId, slot: number) {
-    this.actors.get(entity)?.intervals.delete(slot);
   }
 
   clear(entity: EntityId) {

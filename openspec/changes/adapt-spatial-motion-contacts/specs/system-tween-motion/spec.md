@@ -33,6 +33,20 @@ Skeletal playback SHALL match an authored action to a moving point, a local prop
 - **WHEN** a target references another World, a recycled actor, an absent joint or a cyclic dependency
 - **THEN** the solver identifies the invalid participant or unresolved target and never substitutes a different actor
 
+### Requirement: Committed skeletal pose
+
+Simulation sockets and contacts SHALL reflect the playheads and control inputs at the completed tick, including empty inputs and held poses. After a snapshot or history restore, playback SHALL sample those inputs after runtime resources rebuild and before the next gameplay read or input change.
+
+#### Scenario: Restore a moving support
+
+- **WHEN** a game restores a step with a planted foot after its support moved, and the support cache was registered after animation
+- **THEN** the restored socket and the next step's hit and state hash match uninterrupted playback whether or not the game draws or inspects the pose before stepping
+
+#### Scenario: Restart in response to clip completion
+
+- **WHEN** a system restarts a clip after animation reports its end in the same step
+- **THEN** the actor and any follower use the restarted pose at commit and after restore, and unaffected layers retain their display interpolation during continuous playback
+
 ### Requirement: Equipment clearance and contact inspection
 
 A skeletal control SHALL measure signed clearance of an offset probe against a support or obstacle plane, optionally rotating a joint within a declared angular limit. The sampled pose SHALL expose each contact's identifier, joint, achieved and requested points, influence, reachability, residual and remaining penetration in model space. Inspecting a pose SHALL produce no movement, events or extra corrections.
