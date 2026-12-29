@@ -16,8 +16,8 @@ type Storage = Pick<PlatformStorage, "get" | "set" | "remove">;
 
 export interface StagedChunks {
   readonly chunks: readonly string[];
-  /** Present once the first write succeeds, including any older pieces still in place. */
-  staged?: readonly (string | null)[];
+  /** Only the first `written` pieces were replaced. The rest predate this attempt. */
+  staged?: { readonly pieces: readonly (string | null)[]; readonly written: number };
 }
 
 /** The directory must know the exact chunk count before any payload is written. */
@@ -69,7 +69,7 @@ export const writeChunks = Effect.fnUntraced(function* <E>(
         write,
         Effect.sync(() => {
           staged[index] = chunk;
-          payload.staged = staged;
+          payload.staged = { pieces: staged, written: index + 1 };
         }),
       ),
     );
@@ -77,8 +77,7 @@ export const writeChunks = Effect.fnUntraced(function* <E>(
   if (staged.length > chunks.length) {
     yield* removeChunks(storage, key, {
       from: chunks.length,
-      count: staged.length,
-      expected: staged,
+      staged: payload.staged,
       keep: confirm && Effect.as(confirm, chunks.length),
     });
     staged.length = chunks.length;
@@ -119,6 +118,9 @@ const chunkEnd = Effect.fnUntraced(function* (storage: Storage, key: string, fro
   return end;
 });
 
+// splitChunks can shorten a non-final chunk by one code unit at a surrogate pair.
+const canContinue = (piece: string | null) => (piece?.length ?? 0) >= CHUNK - 1;
+
 /** Keep the longest prefix still referenced by either copy of the directory. */
 export const removeChunks = Effect.fnUntraced(function* <E = never>(
   storage: Storage,
@@ -126,23 +128,38 @@ export const removeChunks = Effect.fnUntraced(function* <E = never>(
   {
     from = 0,
     count,
-    expected,
+    staged,
     keep,
   }: {
     readonly from?: number;
     readonly count?: number;
-    readonly expected?: readonly (string | null)[];
+    readonly staged?: StagedChunks["staged"];
     readonly keep?: Effect.Effect<number, E>;
   },
 ): Effect.fn.Return<void, PlatformError | E> {
-  const end = count ?? (yield* chunkEnd(storage, key, from));
+  const end = staged?.pieces.length ?? count ?? (yield* chunkEnd(storage, key, from));
+  let checkedPrefix = false;
   // The last one first: an interrupted removal must not leave pieces nobody finds.
   for (let i = end - 1; i >= from; i--) {
-    if (expected) {
-      // The previous trim may already have removed part of the suffix before cancellation.
+    if (staged) {
+      // An interrupted trim may already have removed part of the old suffix.
       const current = yield* storage.get(`${key}/${i}`);
       if (current === null) continue;
-      if (current !== expected[i]) return;
+      if (current !== staged.pieces[i]) return;
+      if (keep) {
+        // A concurrent writer can reuse individual pieces before publishing its directory.
+        if (canContinue(current) && (yield* storage.get(`${key}/${i + 1}`)) !== null) return;
+        // Compare the whole prefix once, then recheck the head between removals.
+        const prefix = checkedPrefix ? Math.min(i, 1) : i;
+        for (let j = prefix - 1; j >= 0; j--) {
+          const piece = yield* storage.get(`${key}/${j}`);
+          if (piece === staged.pieces[j]) continue;
+          // Only our own late writes beyond a shorter payload are safe to remove.
+          if (i >= staged.written || (canContinue(piece) && !(yield* keep))) return;
+          break;
+        }
+        checkedPrefix = true;
+      }
     }
     if (keep && i < (yield* keep)) return;
     yield* Effect.uninterruptible(storage.remove(`${key}/${i}`));

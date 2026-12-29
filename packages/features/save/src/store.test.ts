@@ -1203,6 +1203,8 @@ describe("history", () => {
 
 describe("two writers", () => {
   const Page = defineSave("page", 1, Schema.Struct({ text: Schema.String }), { history: 0 });
+  const pause = (ready: Deferred.Deferred<void>, resume: Deferred.Deferred<void>) =>
+    Effect.andThen(Deferred.succeed(ready, undefined), Deferred.await(resume));
 
   function unlockedStorage(listed: boolean) {
     const { get, set, remove, listKeys } = createSandboxStorage();
@@ -1236,6 +1238,95 @@ describe("two writers", () => {
   });
 
   for (const listed of [true, false]) {
+    for (const [outcome, shared] of [
+      ["FULL", "old tail"],
+      ["FULL", "old tail during cleanup"],
+      ["cancelled", "old tail"],
+      ["cancelled", "written tail"],
+      ["cancelled", "head"],
+    ] as const) {
+      test(`rollback after ${outcome} preserves a staged save reusing the ${shared} (listKeys: ${listed})`, async () => {
+        const sandbox = createSandboxStorage({ maxTotalBytes: 350_000 });
+        const { get, set, remove, listKeys } = sandbox;
+        const storage = { get, set, remove, ...(listed && { listKeys }) };
+        const now = () => 1;
+        const original = { text: "L".repeat(310_000) };
+        const first = open({ storage, lock: "none" }, "ann", { now });
+        await runSave(first.save(Page, "independent", { text: "seed" }));
+        sandbox.injectNextHalfWrite(listed ? 2 : 4);
+        await expect(runSave(first.save(Page, "main", original))).rejects.toThrow("power loss");
+        await first.dispose();
+        sandbox.clearFaults();
+        const duringCleanup = shared === "old tail during cleanup";
+        if (duringCleanup) await runSave(set("save/p/ann/s/page/main/0/2", "old"));
+
+        // Padding lets two different saves share exactly one complete chunk.
+        const padded = {
+          name: "padded",
+          compress: (text: string) =>
+            shared === "head" ? text.padStart(310_000) : text.padEnd(310_000),
+          decompress: (text: string) => text.trim(),
+        };
+        const originalTail = shared === "old tail" || duringCleanup;
+        const make = (handle: SaveHost["storage"]) =>
+          open({ storage: handle, lock: "none" }, "ann", {
+            now,
+            compression: originalTail ? undefined : padded,
+          });
+        const value = originalTail ? original : { text: "B" };
+        const paused = Deferred.makeUnsafe<void>();
+        const resume = Deferred.makeUnsafe<void>();
+        const validated = Deferred.makeUnsafe<void>();
+        const publish = Deferred.makeUnsafe<void>();
+        const retry = make({
+          ...storage,
+          set: (key, text) =>
+            !duringCleanup && key.endsWith(originalTail ? "/main/0/0" : "/main/0/1")
+              ? Effect.andThen(set(key, text), pause(paused, resume))
+              : set(key, text),
+          remove: (key) =>
+            duringCleanup && key.endsWith("/main/0/2")
+              ? Effect.andThen(remove(key), pause(paused, resume))
+              : remove(key),
+        });
+        const writer = make({
+          ...storage,
+          set: (key, text) =>
+            key.includes("/dir/")
+              ? Effect.andThen(pause(validated, publish), set(key, text))
+              : set(key, text),
+        });
+        const reader = make(storage);
+        await runSave(
+          Effect.gen(function* () {
+            const replacement = retry.save(Page, "main", {
+              text: originalTail ? "A".repeat(380_000) : "A",
+            });
+            const saving = yield* Effect.forkChild(Effect.result(replacement));
+            yield* Deferred.await(paused);
+            const publishing = yield* Effect.forkChild(writer.save(Page, "main", value));
+            yield* Deferred.await(validated);
+            if (outcome === "cancelled") saving.interruptUnsafe();
+            yield* Deferred.succeed(resume, undefined);
+            const exit = yield* Fiber.await(saving);
+            yield* Deferred.succeed(publish, undefined);
+            yield* Fiber.join(publishing);
+            if (outcome === "cancelled")
+              expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+            else expect(exit).toMatchObject({ value: { failure: { code: "FULL" } } });
+            expect(yield* reader.load(Page, "main")).toMatchObject({ status: "ok", value });
+            expect(readSave(Page, yield* reader.export(Page, "main"))).toMatchObject({
+              status: "ok",
+              value,
+            });
+          }),
+        );
+        await retry.dispose();
+        await writer.dispose();
+        await reader.dispose();
+      });
+    }
+
     for (const phase of ["staged", "committed"]) {
       test(`an unlocked batch preserves a longer ${phase} save (listKeys: ${listed})`, async () => {
         const storage = unlockedStorage(listed);
@@ -1243,8 +1334,6 @@ describe("two writers", () => {
         const longWritten = Deferred.makeUnsafe<void>();
         const publish = Deferred.makeUnsafe<void>();
         const published = Deferred.makeUnsafe<void>();
-        const pause = (ready: Deferred.Deferred<void>, resume: Deferred.Deferred<void>) =>
-          Effect.andThen(Deferred.succeed(ready, undefined), Deferred.await(resume));
         const batch = open({
           lock: "none",
           storage: {

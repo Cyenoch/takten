@@ -716,7 +716,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
     key: string,
     at: number,
     expected?: Copies<Directory>,
-    pieces?: { readonly count: number; readonly expected?: readonly (string | null)[] },
+    pieces?: { readonly count: number } | Pick<StagedChunks, "staged">,
   ) =>
     removeChunks(storage, payloadKey(key, at), {
       ...pieces,
@@ -960,12 +960,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
         yield* Effect.validate(
           payloads,
           ({ key, at, staged }) =>
-            staged
-              ? removeUnused(key, at, locked ? undefined : copies, {
-                  count: staged.length,
-                  expected: staged,
-                })
-              : Effect.void,
+            staged ? removeUnused(key, at, locked ? undefined : copies, { staged }) : Effect.void,
           { discard: true },
         ).pipe(
           Effect.mapError((errors) =>
