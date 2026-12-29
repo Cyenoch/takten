@@ -476,6 +476,11 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
       return signature === (yield* signText(json));
     });
 
+  const encode = (text: string) => {
+    const { compression } = options;
+    return compression ? `${compression.name}:${compression.compress(text)}` : text;
+  };
+
   /** Removes the compression; undefined if the text is damaged. */
   const expand = (raw: string, place: string): Effect.Effect<string | undefined, SaveError> =>
     Effect.suspend(() => {
@@ -497,6 +502,22 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
         return Effect.succeed(undefined);
       }
     });
+
+  const expandForRecovery = (raw: string, place: string) =>
+    expand(raw, place).pipe(
+      Effect.catchTag("SaveError", (error) =>
+        error.code === "CODEC" ? Effect.succeed(undefined) : Effect.fail(error),
+      ),
+    );
+
+  // Before publication there is no directory count. A codec may accept a truncated
+  // stream (e.g. missing padding), so require the exact stored representation too.
+  const isComplete = Effect.fnUntraced(function* (raw: string) {
+    const text = yield* expandForRecovery(raw, profile);
+    return (
+      text !== undefined && unseal(text)?.intact === true && (text === raw || encode(text) === raw)
+    );
+  });
 
   const readEntry = (
     kind: KindMeta,
@@ -720,6 +741,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
   ) =>
     removeChunks(storage, payloadKey(key, at), {
       ...pieces,
+      isComplete,
       keep: expected && Effect.map(readCopies(expected), (live) => referencedChunks(live, key, at)),
     });
 
@@ -820,9 +842,8 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
       const problem = problemOfDetails(meta);
       if (problem !== undefined) return yield* saveError("INVALID", where(kind, slot), problem);
       const json = JSON.stringify(body);
-      const { compression } = options;
       const { text, hash } = seal(json, yield* signText(json));
-      const stored = compression ? `${compression.name}:${compression.compress(text)}` : text;
+      const stored = encode(text);
       const chunks = splitChunks(stored);
       let size = 0;
       for (const chunk of chunks) {
@@ -1509,11 +1530,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
               const raw = yield* readChunks(storage, key);
               if (raw === undefined) continue;
               top = at + 1;
-              const expanded = yield* expand(raw, where(kind, slot)).pipe(
-                Effect.catchTag("SaveError", (error) =>
-                  error.code === "CODEC" ? Effect.succeed(undefined) : Effect.fail(error),
-                ),
-              );
+              const expanded = yield* expandForRecovery(raw, where(kind, slot));
               const sealed = unseal(expanded ?? "");
               const body = readBody(sealed?.body);
               let chunks = 0;

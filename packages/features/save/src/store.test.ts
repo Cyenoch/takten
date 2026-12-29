@@ -1238,6 +1238,84 @@ describe("two writers", () => {
   });
 
   for (const listed of [true, false]) {
+    for (const [size, cancelled, compressed] of [
+      [299_999, true, false],
+      [300_000, false, false],
+      [300_000, true, true],
+    ] as const) {
+      test(`a late append leaves a complete ${size}-character save exportable (listKeys: ${listed}, compressed: ${compressed})`, async () => {
+        const sandbox = createSandboxStorage();
+        const { get, set, remove, listKeys } = sandbox;
+        const storage = { get, set, remove, ...(listed && { listKeys }) };
+        const compression = compressed
+          ? {
+              name: "pad",
+              compress: (text: string) => text.padStart(size - "pad:".length),
+              decompress: (text: string) => text.trimStart(),
+            }
+          : undefined;
+        const make = (handle: SaveHost["storage"], sign?: StoreOptions["sign"]) =>
+          open({ storage: handle, lock: "none" }, "ann", { compression, sign });
+        const reader = make(storage);
+        await runSave(reader.save(Page, "main", { text: "seed" }));
+        const pending = Deferred.makeUnsafe<void>();
+        const append = Deferred.makeUnsafe<void>();
+        const validated = Deferred.makeUnsafe<void>();
+        const publish = Deferred.makeUnsafe<void>();
+        const late = make({
+          ...storage,
+          set: (key, text) =>
+            key.endsWith("/main/1/1")
+              ? Effect.andThen(pause(pending, append), set(key, text))
+              : set(key, text),
+        });
+        // Pad the signature to exercise both split boundaries with ordinary JSON.
+        const writer = make(
+          {
+            ...storage,
+            set: (key, text) =>
+              key.includes("/dir/")
+                ? Effect.andThen(pause(validated, publish), set(key, text))
+                : set(key, text),
+          },
+          compressed ? undefined : (json) => "s".repeat(size - seal(json, "").text.length),
+        );
+        const importer = open(memoryStorage());
+        const value = { text: "winner" };
+        await runSave(
+          Effect.gen(function* () {
+            yield* late.list(Page);
+            yield* writer.list(Page);
+            const save = late.save(Page, "main", { text: "L".repeat(310_000) });
+            const saving = yield* Effect.forkChild(Effect.result(save));
+            yield* Deferred.await(pending);
+            const publishing = yield* Effect.forkChild(writer.save(Page, "main", value));
+            yield* Deferred.await(validated);
+            if (cancelled) saving.interruptUnsafe();
+            yield* Deferred.succeed(append, undefined);
+            const exit = yield* Fiber.await(saving);
+            yield* Deferred.succeed(publish, undefined);
+            yield* Fiber.join(publishing);
+            if (cancelled)
+              expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+            else expect(exit).toMatchObject({ value: { failure: { code: "CONFLICT" } } });
+            expect(sandbox.entries().get("save/p/ann/s/page/main/1/0")).toHaveLength(size);
+            expect(sandbox.entries().has("save/p/ann/s/page/main/1/1")).toBe(false);
+            const exported = yield* reader.export(Page, "main");
+            expect(readSave(Page, exported)).toMatchObject({ status: "ok", value });
+            yield* importer.import(Page, "main", exported);
+            expect(yield* importer.load(Page, "main")).toMatchObject({ status: "ok", value });
+            yield* reader.rebuild([{ kind: Page, slot: "main" }]);
+            expect(yield* reader.load(Page, "main")).toMatchObject({ status: "ok", value });
+          }),
+        );
+        await late.dispose();
+        await writer.dispose();
+        await reader.dispose();
+        await importer.dispose();
+      });
+    }
+
     for (const [outcome, shared] of [
       ["FULL", "old tail"],
       ["FULL", "old tail during cleanup"],

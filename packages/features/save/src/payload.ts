@@ -118,9 +118,6 @@ const chunkEnd = Effect.fnUntraced(function* (storage: Storage, key: string, fro
   return end;
 });
 
-// splitChunks can shorten a non-final chunk by one code unit at a surrogate pair.
-const canContinue = (piece: string | null) => (piece?.length ?? 0) >= CHUNK - 1;
-
 /** Keep the longest prefix still referenced by either copy of the directory. */
 export const removeChunks = Effect.fnUntraced(function* <E = never>(
   storage: Storage,
@@ -130,11 +127,13 @@ export const removeChunks = Effect.fnUntraced(function* <E = never>(
     count,
     staged,
     keep,
+    isComplete,
   }: {
     readonly from?: number;
     readonly count?: number;
     readonly staged?: StagedChunks["staged"];
     readonly keep?: Effect.Effect<number, E>;
+    readonly isComplete?: (raw: string) => Effect.Effect<boolean, E>;
   },
 ): Effect.fn.Return<void, PlatformError | E> {
   const end = staged?.pieces.length ?? count ?? (yield* chunkEnd(storage, key, from));
@@ -147,18 +146,24 @@ export const removeChunks = Effect.fnUntraced(function* <E = never>(
       if (current === null) continue;
       if (current !== staged.pieces[i]) return;
       if (keep) {
-        // A concurrent writer can reuse individual pieces before publishing its directory.
-        if (canContinue(current) && (yield* storage.get(`${key}/${i + 1}`)) !== null) return;
-        // Compare the whole prefix once, then recheck the head between removals.
+        // Only splitChunks' non-final pieces can be shared with a longer save.
+        // A surrogate pair can shorten such a piece by one code unit.
+        if (current.length >= CHUNK - 1 && (yield* storage.get(`${key}/${i + 1}`)) !== null) return;
+        // An unchanged prefix only needs its head rechecked between removals.
         const prefix = checkedPrefix ? Math.min(i, 1) : i;
+        checkedPrefix = true;
         for (let j = prefix - 1; j >= 0; j--) {
           const piece = yield* storage.get(`${key}/${j}`);
           if (piece === staged.pieces[j]) continue;
           // Only our own late writes beyond a shorter payload are safe to remove.
-          if (i >= staged.written || (canContinue(piece) && !(yield* keep))) return;
+          if (i >= staged.written || !isComplete) return;
+          if (piece !== null && !(yield* keep)) {
+            const before = yield* readChunks(storage, key, j);
+            if (before === undefined || !(yield* isComplete(before + piece))) return;
+          }
+          checkedPrefix = false;
           break;
         }
-        checkedPrefix = true;
       }
     }
     if (keep && i < (yield* keep)) return;

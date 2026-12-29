@@ -830,10 +830,8 @@ export class UnifiedTimelinePlayer {
       return;
     }
     this._epoch++;
-    this.cursor =
-      this.loop === "loop" && this.duration > 0
-        ? target.mod(this.period)
-        : ClipTime(Math.min(time, this.duration));
+    if (this.loop === "loop" && this.duration > 0) this.cursor = target.mod(this.period);
+    else this.cursor = time < this.duration ? target : this.period;
     this._atStart = this.cursor.eq(0);
     this.applyState(this.time, scrub);
   }

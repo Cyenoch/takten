@@ -839,6 +839,23 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
     }
   });
 
+  test("resuming a scrub uses the same frame clock as advancing in one batch", () => {
+    const sounds: string[] = [];
+    const player = createUnifiedTimelinePlayer(
+      {
+        duration: 1,
+        cues: [{ time: 0.2, target: { kind: "audio", id: "done.wav", property: "play" } }],
+      },
+      { onCue: (cue) => sounds.push(cue.target.id) },
+    );
+    player.seek(5 / 60, { scrub: true });
+    player.advance(7 / 60);
+    expect(player.time).toBe(0.2);
+    expect(sounds).toEqual(["done.wav"]);
+    player.advance(1 / 60);
+    expect(sounds).toHaveLength(1);
+  });
+
   test("a loop restart follows simultaneous cues even when the step spans the boundary", () => {
     const target = { kind: "subclip", id: "actor", property: "timeline" };
     const loop = { target, clip: "run", start: 0, speed: 1.1 };
