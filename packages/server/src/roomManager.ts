@@ -879,9 +879,8 @@ export function createRoomManager(
                 options.transportFactory
                   ? options.transportFactory(roomId)
                   : new ServerWsTransport(roomId, options.rateLimit),
-              networkClock: { now: () => admission.lastKnownNowMs },
+              networkClock,
               canStart: () => mayRoomStep(admission.state),
-              ...(mode === "replication" && { networkClock }),
             });
 
             const base: InternalRoomBase = {

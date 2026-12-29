@@ -1025,27 +1025,24 @@ describe("@takten/server real Bun.serve integration (HTTP + chunked 413 + native
           const appB = yield* buildApp(
             makeTestRoomApp({ seed: room.seed, stepRate: 20, maxPlayers: 2 }),
           );
-          const joinedA = yield* joinGame(appA, {
-            transport: cA.client,
-            clock: room.platform.clock,
-          });
-          const joinedB = yield* joinGame(appB, {
-            transport: cB.client,
-            clock: room.platform.clock,
-          });
+          const clock = { now: () => transport.network.now };
+          const joinedA = yield* joinGame(appA, { transport: cA.client, clock });
+          const joinedB = yield* joinGame(appB, { transport: cB.client, clock });
           transport.network.advance(0);
           yield* manager.startRoom("two-seat", "alice");
 
-          for (let i = 0; i < 12; i++) {
-            appA.frame(0.05);
-            appB.frame(0.05);
-            transport.network.advance(50);
-            yield* TestClock.adjust("50 millis");
-            transport.network.advance(50);
-            appA.frame(0.05);
-            appB.frame(0.05);
+          // For one second, A sends halfway between server ticks and B sends on the tick.
+          for (let i = 0; i < 20; i++) {
+            for (const app of [appA, appB]) {
+              transport.network.advance(25);
+              yield* TestClock.adjust("25 millis");
+              transport.network.advance(0);
+              app.frame(0.05);
+              transport.network.advance(0);
+            }
           }
 
+          expect([joinedA.status, joinedB.status]).toEqual(["playing", "playing"]);
           expect(joinedA.seat).toBe(0);
           expect(joinedB.seat).toBe(1);
           expect(room.host.players.map((p) => p.seat)).toEqual([0, 1]);

@@ -248,7 +248,8 @@ export const bootRoomHost = <
                   ...options.hostOptions,
                   admission: options.admission,
                   transport,
-                  clock: platform.clock,
+                  // The simulation clock rounds packet arrivals down to the previous tick.
+                  clock: options.networkClock ?? platform.clock,
                   plays: false,
                   minPlayers: 0,
                   maxSpectators: options.maxSpectators,

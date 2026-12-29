@@ -530,6 +530,7 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
                   ...(options.maxInboundQueue !== undefined && { burst: options.maxInboundQueue }),
                   now,
                 }),
+              ...(mode === "rollback" && { networkClock: { now } }),
               canStart: () => mayRoomStep(admission.state),
               closeReason: "durable object room closed",
             });
