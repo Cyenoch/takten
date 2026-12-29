@@ -27,6 +27,7 @@ import {
   recordingToBytes,
   recordingToJson,
   replayPlugin,
+  validateRecordingInputs,
   type Recorder,
   type Recording,
 } from "./index";
@@ -160,12 +161,78 @@ test("a recording holds the hash after every step and replays without live input
   for (const recorderFirst of [false, true]) {
     const { recording, hashes } = record(recorderFirst);
     expect(recording.steps.map((s) => s.hash)).toEqual(hashes);
+    expect(recording.steps.every((s) => s.beforeInput === undefined)).toBe(true);
     const app = game();
     const player = new ReplayPlayer(app, recording, same);
     expect(player.run()).toBeNull();
     expect(player.position).toBe(STEPS);
     expect(app.world.stateHash()).toBe(hashes.at(-1) as number);
   }
+});
+
+test("replay prepares the completed tick before supplying input to step hooks", () => {
+  const observe = (app: App) => {
+    const samples: number[][] = [];
+    let previous = 0;
+    app.onBeforeStepInputs(() => {
+      previous = app.world.readRawResource(Input)[0]!;
+    });
+    app.registerStepHook("observe.input", () => {
+      samples.push([previous, app.world.readRawResource(Input)[0]!]);
+    });
+    return samples;
+  };
+  const recorder = createRecorder(same);
+  const source = game({ recorder, goesRight: (step) => step === 1 });
+  const expected = observe(source);
+  source.world.rawResource(Input)[0] = 4;
+  source.stepN(2);
+  source.setStepHookEnabled("input.sample", false);
+  source.world.rawResource(Input)[0] = 3;
+  source.step();
+  expect(expected).toEqual([
+    [4, 255],
+    [255, 1],
+    [3, 3],
+  ]);
+
+  const recording = recorder.recording();
+  for (const copy of [
+    recordingFromBytes(recordingToBytes(recording)),
+    recordingFromJson(recordingToJson(recording)),
+  ]) {
+    const app = game();
+    const reference = game();
+    const samples = observe(app);
+    const referenceSamples = observe(reference);
+    const player = new ReplayPlayer(app, copy, { ...same, reference });
+    expect(player.run()).toBeNull();
+    expect(samples).toEqual(expected);
+    expect(referenceSamples).toEqual(expected);
+    player.seek(0);
+    samples.length = 0;
+    player.seek(3);
+    expect(samples).toEqual(expected);
+    player.dispose();
+  }
+});
+
+test("failed preparation leaves the sampled input for the attempted step unapplied", () => {
+  const recorder = createRecorder(same);
+  const source = game({ recorder });
+  source.step();
+  const app = game({ goesRight: () => false });
+  let fail = true;
+  app.onBeforeStepInputs(() => {
+    if (fail) throw new Error("preparation failed");
+  });
+  const player = new ReplayPlayer(app, recorder.recording(), same);
+  expect(() => player.step()).toThrow("preparation failed");
+  expect(app.world.readRawResource(Input)[0]).toBe(0);
+  player.dispose();
+  fail = false;
+  app.step();
+  expect(app.world.readRawResource(Input)[0]).toBe(255);
 });
 
 test("a recording continues from the step the World was restored to", () => {
@@ -389,6 +456,22 @@ test("a checkpoint is reused for the same content but never brings an old door b
   doors.each((_, door) => expect(door.x).toBe(20));
   expect(player.contentChanged).toBe(true);
   expect(player.divergence?.step).toBe(-1);
+});
+
+test("between-step input has the same file and resource checks as sampled input", () => {
+  const recorder = createRecorder(same);
+  const app = game({ recorder });
+  app.world.rawResource(Input)[0] = 4;
+  app.step();
+  const recording = recorder.recording();
+  const bytes = recordingToBytes(recording);
+  expect(() => recordingFromBytes(bytes.subarray(0, -1))).toThrow(/cut off/);
+  const json = recordingToJson(recording).replace('"beforeInput":"04000000"', '"beforeInput":"04"');
+  expect(() => recordingFromJson(json)).toThrow(/beforeInput must be 4 bytes/);
+  const limited = defineRawResource("TestInput", 4, { isValid: (data) => data[0] === 1 });
+  expect(() => validateRecordingInputs(recording, [limited])).toThrow(
+    /invalid input at step 0 for TestInput/,
+  );
 });
 
 test("a recording survives both file formats, and a damaged file is rejected", () => {

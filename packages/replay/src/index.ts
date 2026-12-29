@@ -34,6 +34,7 @@ export { layoutHash, replayPlugin } from "./layout";
 export {
   FORMAT_VERSION,
   readInputs,
+  replayStep,
   resolveInputs,
   writeInputs,
   type RecordedResource,

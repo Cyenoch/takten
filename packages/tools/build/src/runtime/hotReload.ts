@@ -12,9 +12,9 @@ import {
   recordingToBytes,
   ReplayError,
   ReplayPlayer,
+  replayStep,
   suspendInputHooks,
   validateRecordingInputs,
-  writeInputs,
   type Divergence,
   type Recorder,
   type Recording,
@@ -187,12 +187,14 @@ function cloneMasterInputs(recording: Recording): Recording {
   return {
     ...recording,
     inputs: recording.inputs.map((input) => ({ ...input })),
-    steps: recording.steps.map(({ input, hash }) => {
+    steps: recording.steps.map(({ input, hash, beforeInput }) => {
       if (!copy || input !== previous) {
         previous = input;
         copy = new Uint8Array(input);
       }
-      return { input: copy, hash };
+      return beforeInput
+        ? { input: copy, hash, beforeInput: beforeInput === input ? copy : beforeInput.slice() }
+        : { input: copy, hash };
     }),
   };
 }
@@ -352,8 +354,7 @@ export function hotReplay(
   try {
     app.withExecutionPhase("scrub_resim", () => {
       for (let stepIndex = 0; stepIndex < prepared.targetStep; stepIndex++) {
-        writeInputs(app.world, inputs, masterInputs.steps[stepIndex]!.input);
-        app.step();
+        replayStep(app, inputs, masterInputs.steps[stepIndex]!);
         replayedSteps++;
       }
     });
@@ -449,8 +450,7 @@ export const goOnWith = Effect.fn("Dev.goOnWith")(function* (
   } else {
     for (let stepIndex = 0; stepIndex < prepared.targetStep; stepIndex++) {
       app.withExecutionPhase("scrub_resim", () => {
-        writeInputs(app.world, inputs, masterInputs.steps[stepIndex]!.input);
-        app.step();
+        replayStep(app, inputs, masterInputs.steps[stepIndex]!);
       });
       replayedSteps++;
       if (performance.now() - shown < BUSY_MS) continue;

@@ -10,6 +10,7 @@ import {
   createRecorder,
   readInputs,
   recordingToBytes,
+  replayStep,
   suspendInputHooks,
   writeInputs,
   type RecordedStep,
@@ -60,10 +61,10 @@ class StateHistory {
         app.onAfterStep(() => {
           readInputs(app.world, this.inputs, this.input);
           // The recorder runs first and shares immutable input bytes between equal steps.
-          const { lastStepInput: input, lastStepHash: hash } = this.recorder;
-          if (!input || hash === undefined) throw new Error("[run] missing recorded step");
-          this.hash = hash;
-          this.steps[app.stepIndex - 1] = { input, hash };
+          const step = this.recorder.lastStep;
+          if (!step) throw new Error("[run] missing recorded step");
+          this.hash = step.hash;
+          this.steps[app.stepIndex - 1] = step;
         });
       });
       b.beforeStep("run.history", () => (app) => {
@@ -292,10 +293,9 @@ export class GameRun<P extends SteppedPlatform = HeadlessPlatform> {
     const steps = history.restore(app, step);
     const resume = suspendInputHooks(app);
     try {
-      for (const { input, hash } of steps) {
-        writeInputs(world, inputs, input);
-        app.step();
-        if (world.stateHash() === hash) continue;
+      for (const recorded of steps) {
+        replayStep(app, inputs, recorded);
+        if (world.stateHash() === recorded.hash) continue;
         throw new Error(
           `[run] step ${app.stepIndex} computes something else when it runs again: the game keeps state outside the World, which "takten run --synctest" finds, or something else than steps keeps changing the World`,
         );

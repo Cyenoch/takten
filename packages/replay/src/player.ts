@@ -8,8 +8,8 @@ import { layoutHash } from "./layout";
 import {
   FORMAT_VERSION,
   hex,
+  replayStep,
   resolveInputs,
-  writeInputs,
   type RecordedState,
   type Recording,
 } from "./recording";
@@ -439,6 +439,12 @@ export class ReplayCheckpoints {
   }
 }
 
+function hashInput(input: Uint8Array): number {
+  const words = new Uint32Array(Math.ceil(input.length / 4));
+  new Uint8Array(words.buffer).set(input);
+  return xxHash32Words(words);
+}
+
 /** Identifies the inputs and the expected hashes, since a checkpoint also remembers the first divergence. */
 function hashSteps(recording: Recording): number {
   let hash = recording.initialHash;
@@ -446,11 +452,11 @@ function hashSteps(recording: Recording): number {
   let inputHash = 0;
   for (const step of recording.steps) {
     if (step.input !== last) {
-      const words = new Uint32Array(Math.ceil(step.input.length / 4));
-      new Uint8Array(words.buffer).set(step.input);
       last = step.input;
-      inputHash = xxHash32Words(words);
+      inputHash = hashInput(step.input);
     }
+    if (step.beforeInput)
+      hash = xxHash32Words(new Uint32Array([hash, hashInput(step.beforeInput)]));
     hash = xxHash32Words(new Uint32Array([hash, inputHash, step.hash]));
   }
   return hash;
@@ -482,15 +488,14 @@ export function validateRecordingInputs(
 ): void {
   const expected = inputs.reduce((sum, def) => sum + def.byteLength, 0);
   let previous: Uint8Array | undefined;
-  for (let i = 0; i < recording.steps.length; i++) {
-    const bytes = recording.steps[i]?.input;
+  const check = (bytes: Uint8Array | undefined, i: number) => {
     if (!(bytes instanceof Uint8Array) || bytes.byteLength !== expected) {
       throw new ReplayError(
         "BAD_FORMAT",
         `invalid masterInputs at step ${recording.firstStep + i}: expected ${expected} input bytes, got ${bytes?.byteLength ?? typeof bytes}`,
       );
     }
-    if (bytes === previous) continue;
+    if (bytes === previous) return;
     previous = bytes;
     let offset = 0;
     for (const def of inputs) {
@@ -502,6 +507,11 @@ export function validateRecordingInputs(
       }
       offset += def.byteLength;
     }
+  };
+  for (let i = 0; i < recording.steps.length; i++) {
+    const step = recording.steps[i];
+    if (step?.beforeInput !== undefined) check(step.beforeInput, i);
+    check(step?.input, i);
   }
 }
 
@@ -683,13 +693,13 @@ export class ReplayPlayer {
     const checkpoints = this.options.checkpoints;
     checkpoints?.capture(this.checkpointKey, this.app, this.firstDivergence, { captureHot });
     const t0 = checkpoints ? checkpoints.nowMs() : 0;
-    this.advance(this.app, recorded.input);
+    replayStep(this.app, this.activeInputs, recorded);
     this.options.onBoundary?.(this.position);
     if (checkpoints) {
       checkpoints.observeStepMs(checkpoints.nowMs() - t0);
     }
     if (this.options.reference && this.referenceActive) {
-      this.advance(this.options.reference, recorded.input);
+      replayStep(this.options.reference, this.activeInputs, recorded);
     }
     this.firstDivergence ??= this.compare(index, recorded.hash);
     if (captureHot) {
@@ -792,11 +802,6 @@ export class ReplayPlayer {
         if (budgetMs !== Infinity && defaultClockNow() - startedAt >= budgetMs) return;
       }
     });
-  }
-
-  private advance(app: App, input: Uint8Array): void {
-    writeInputs(app.world, this.activeInputs, input);
-    app.step();
   }
 
   private compare(step: number, recordedHash: number): Divergence | null {

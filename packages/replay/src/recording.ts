@@ -1,10 +1,13 @@
 import type { RawResourceDef, World } from "@takten/ecs";
+import type { App } from "@takten/core";
 import { logger } from "@takten/log";
 
 const log = logger("replay");
 
 /** What went into one step and what came out. */
 export interface RecordedStep {
+  /** Input edited between steps, before the completed tick was prepared. Absent if unchanged. */
+  readonly beforeInput?: Uint8Array;
   /** The input resources as the step saw them, one after the other. Equal neighbours share one array. */
   readonly input: Uint8Array;
   /** `world.stateHash()` after the step. */
@@ -78,6 +81,13 @@ export function writeInputs(
     world.rawResource(def).set(bytes.subarray(at, at + def.byteLength));
     at += def.byteLength;
   }
+}
+
+/** Restore edits to the completed tick, then supply the sampled input to this step's hooks. */
+export function replayStep(app: App, inputs: readonly RawResourceDef[], step: RecordedStep): void {
+  if (step.beforeInput) writeInputs(app.world, inputs, step.beforeInput);
+  if (step.beforeInput === step.input) app.step();
+  else app.step(() => writeInputs(app.world, inputs, step.input));
 }
 
 export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {

@@ -1979,8 +1979,11 @@ export class App implements CapacityInspection {
     };
   }
 
-  /** Runs exactly one fixed simulation step. */
-  step(): void {
+  /**
+   * Runs one fixed simulation step. A replay can supply this step's input after the
+   * completed tick is prepared and before any enabled `beforeStep` hook runs.
+   */
+  step(supplyInput?: StepHook): void {
     const now = this.profilerNow;
     // Systems that are disabled or skipped this step must not keep an old time.
     if (now) for (const info of this.systems) info.lastMs = 0;
@@ -1993,7 +1996,7 @@ export class App implements CapacityInspection {
     let committed = false;
     try {
       try {
-        this.runStep();
+        this.runStep(supplyInput);
         this.world.commitStep();
         committed = true;
         for (const fn of this.afterSteps) fn();
@@ -2035,8 +2038,9 @@ export class App implements CapacityInspection {
     for (const info of this.frames) info.lastMs = 0;
   }
 
-  private runStep(): void {
+  private runStep(supplyInput?: StepHook): void {
     for (const prepare of this.beforeStepInputs) prepare();
+    supplyInput?.(this);
     if (process.env.NODE_ENV !== "production") {
       for (const h of this.stepHooks) {
         if (!h.enabled) continue;

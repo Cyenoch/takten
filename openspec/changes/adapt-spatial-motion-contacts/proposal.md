@@ -18,6 +18,7 @@ A boot slides when a stair moves under a baked stride. A hand can miss a moving 
 ### Modified Capabilities
 
 - `system-tween-motion` — Add adaptive placements, paired targets, equipment clearance and contact inspection to skeletal playback.
+- `module-playtest-replay` — Preserve input edits made between steps when replaying a completed pose.
 
 ## Impact
 

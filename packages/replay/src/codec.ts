@@ -87,11 +87,14 @@ function checkStart({ firstStep }: Header, state: RecordedState | null): void {
 export function recordingToJson(recording: Recording): string {
   const byteLength = checkSteps(recording, recording.steps.length);
   let previous: Uint8Array | null = null;
-  const steps = recording.steps.map(({ input, hash }, i) => {
+  const steps = recording.steps.map(({ input, hash, beforeInput }, i) => {
     checkInput(input, byteLength, i);
     const repeated = input === previous;
     previous = input;
-    return repeated ? { hash } : { hash, input: toHex(input) };
+    const step = repeated ? { hash } : { hash, input: toHex(input) };
+    if (!beforeInput) return step;
+    checkInput(beforeInput, byteLength, i);
+    return { ...step, beforeInput: beforeInput === input ? true : toHex(beforeInput) };
   });
   const state = recording.state && {
     byteLength: recording.state.byteLength,
@@ -146,7 +149,11 @@ export function recordingFromParsedJson(raw: unknown): Recording {
     if (!isRecord(step) || !isUint(step["hash"])) throw bad(`step ${i}: "hash" is missing`);
     if (step["input"] !== undefined) input = fromHex(step["input"], `step ${i}: input`, byteLength);
     if (!input) throw bad(`step ${i}: the first step needs an input`);
-    return { input, hash: step["hash"] };
+    const before = step["beforeInput"];
+    if (before === undefined) return { input, hash: step["hash"] };
+    const beforeInput =
+      before === true ? input : fromHex(before, `step ${i}: beforeInput`, byteLength);
+    return { input, hash: step["hash"], beforeInput };
   });
   return { ...header, state, steps };
 }
@@ -155,6 +162,9 @@ const MAGIC = 0x50524745; // "EGRP", little-endian
 const STEP_SAME = 0;
 const STEP_FULL = 1;
 const STEP_DELTA = 2;
+const STEP_ENCODING_MASK = 3;
+const BEFORE_SAME = 4;
+const BEFORE_FULL = 8;
 
 interface SparseDeltaRun {
   readonly offset: number;
@@ -195,6 +205,7 @@ function computeSparseRuns(prev: Uint8Array, next: Uint8Array): SparseDeltaRun[]
  * Compact form, little-endian: magic u32, header length u32, header as ASCII JSON, size of the state u32 (0 =
  * none), size of the packed state u32 and its bytes, step count u32, then per step the hash u32, a flag u8 (0 =
  * same input as before, 1 = full input follows, 2 = sparse byte runs follow) and any payload bytes.
+ * Bit 2 also applies the sampled bytes before preparation. Bit 3 appends a distinct pre-step input.
  */
 export function recordingToBytes(recording: Recording): Uint8Array {
   // ASCII only, because mini games have no TextEncoder.
@@ -220,6 +231,10 @@ export function recordingToBytes(recording: Recording): Uint8Array {
   let prev: Uint8Array | undefined;
   for (const step of recording.steps) {
     checkInput(step.input, byteLength, encodedSteps.length);
+    if (step.beforeInput) {
+      checkInput(step.beforeInput, byteLength, encodedSteps.length);
+      if (step.beforeInput !== step.input) payloadBytes += byteLength;
+    }
     const hash = step.hash >>> 0;
     if (step.input === prev || (prev !== undefined && bytesEqual(step.input, prev))) {
       encodedSteps.push({ flag: STEP_SAME, hash, input: step.input });
@@ -255,9 +270,12 @@ export function recordingToBytes(recording: Recording): Uint8Array {
   at += 8 + state.packed.length;
   view.setUint32(at, recording.steps.length, true);
   at += 4;
-  for (const encoded of encodedSteps) {
+  for (const [i, encoded] of encodedSteps.entries()) {
+    const { beforeInput } = recording.steps[i]!;
     view.setUint32(at, encoded.hash, true);
-    out[at + 4] = encoded.flag;
+    let tag: number = encoded.flag;
+    if (beforeInput) tag |= beforeInput === encoded.input ? BEFORE_SAME : BEFORE_FULL;
+    out[at + 4] = tag;
     at += 5;
     if (encoded.flag === STEP_FULL) {
       out.set(encoded.input, at);
@@ -271,6 +289,10 @@ export function recordingToBytes(recording: Recording): Uint8Array {
         out.set(encoded.input.subarray(run.offset, run.offset + run.length), at + 4);
         at += 4 + run.length;
       }
+    }
+    if (beforeInput && beforeInput !== encoded.input) {
+      out.set(beforeInput, at);
+      at += byteLength;
     }
   }
   return out;
@@ -337,7 +359,11 @@ function binaryRecordingFromBytes(bytes: Uint8Array, view: DataView): Recording 
     let input: Uint8Array | undefined;
     for (let i = 0; i < count; i++) {
       const hash = view.getUint32(take(4), true);
-      const flag = view.getUint8(take(1));
+      const tag = view.getUint8(take(1));
+      const flag = tag & STEP_ENCODING_MASK;
+      const before = tag & ~STEP_ENCODING_MASK;
+      if (before !== 0 && before !== BEFORE_SAME && before !== BEFORE_FULL)
+        throw bad(`step ${i}: unknown step encoding flag ${tag}`);
       if (i === 0 && flag !== STEP_FULL) throw bad("step 0: the first step needs an input");
       if (flag === STEP_FULL) {
         const start = take(byteLength);
@@ -363,7 +389,14 @@ function binaryRecordingFromBytes(bytes: Uint8Array, view: DataView): Recording 
       } else if (flag !== STEP_SAME) {
         throw bad(`step ${i}: unknown step encoding flag ${flag}`);
       }
-      if (input) steps!.push({ input, hash });
+      const offset = before === BEFORE_FULL ? take(byteLength) : 0;
+      if (!input) continue;
+      if (before === 0) steps!.push({ input, hash });
+      else {
+        const beforeInput =
+          before === BEFORE_SAME ? input : bytes.slice(offset, offset + byteLength);
+        steps!.push({ input, hash, beforeInput });
+      }
     }
     if (at !== bytes.length) throw bad(`${bytes.length - at} unexpected bytes after the last step`);
   }
