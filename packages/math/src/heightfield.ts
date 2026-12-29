@@ -15,7 +15,11 @@ export interface Heightfield3D {
 export function heightfieldAt(field: Heightfield3D, x: number, z: number): number | undefined {
   const { width, depth, columns, rows } = field;
   if (!(Math.abs(x) <= width / 2 && Math.abs(z) <= depth / 2)) return undefined;
-  return sampleHeight(field, (x / width + 0.5) * columns, (z / depth + 0.5) * rows);
+  const u = (x / width + 0.5) * columns;
+  const v = (z / depth + 0.5) * rows;
+  if (Number.isInteger(u) || Number.isInteger(v) || Number.isInteger(u + v))
+    return edgeHeight(field, u, v, x, z);
+  return sampleHeight(field, u, v);
 }
 
 // Snap to the ray's Y only within the uncertainty of its projected coordinates.
@@ -75,15 +79,28 @@ function firstEdge(origin: number, speed: number, center: number, spacing: numbe
   return edgeTime(origin, speed, index, center, spacing) <= t ? index + Math.sign(speed) : index;
 }
 
-// Evaluate the edge itself. Rounding onto either adjacent triangle can move
-// a sloping 01–10 diagonal above or below a horizontal ray.
-function edgeHeight(field: Heightfield3D, u: number, v: number) {
-  if (Number.isInteger(u) || Number.isInteger(v)) return sampleHeight(field, u, v);
+// Grid coordinates identify the two samples. Keep the position in metres
+// until the final division so a rounded fraction cannot move the edge.
+function edgeHeight(
+  { columns, rows, width, depth, heights }: Heightfield3D,
+  u: number,
+  v: number,
+  x: number,
+  z: number,
+) {
   const column = Math.floor(u);
-  const base = column * (field.rows + 1) + Math.floor(v);
-  const h01 = field.heights[base + 1]!;
-  const h10 = field.heights[base + field.rows + 1]!;
-  return h01 + (h10 - h01) * (u - column);
+  const row = Math.floor(v);
+  const base = column * (rows + 1) + row;
+  if (column === u && row === v) return heights[base]!;
+  if (column === u) {
+    const start = heights[base]!;
+    const offset = z * rows - (row - rows / 2) * depth;
+    return start + ((heights[base + 1]! - start) * offset) / depth;
+  }
+  // The X edge starts at 00 and the diagonal at 01. Both end at 10.
+  const start = heights[row === v ? base : base + 1]!;
+  const offset = x * columns - (column - columns / 2) * width;
+  return start + ((heights[base + rows + 1]! - start) * offset) / width;
 }
 
 /** Highest world Y at or below maxY. An optional output receives the upward world face normal. */
@@ -195,9 +212,12 @@ function incidentFace(
   dy?: number,
   diagonalSide = 0,
   level?: number,
+  raySide = 0,
 ) {
   for (let i = Math.max(0, Math.ceil(u) - 1); i <= u && i < columns; i++) {
+    if ((u === i && raySide * du < 0) || (u === i + 1 && raySide * du > 0)) continue;
     for (let j = Math.max(0, Math.ceil(v) - 1); j <= v && j < rows; j++) {
+      if ((v === j && raySide * dv < 0) || (v === j + 1 && raySide * dv > 0)) continue;
       const base = i * (rows + 1) + j;
       const h00 = heights[base]!;
       const h01 = heights[base + 1]!;
@@ -374,7 +394,24 @@ function trace(
       const diagonalTime = touching
         ? edgeTime(diagonalOrigin, diagonalSpeed, Math.round(fx + fz), centerD, spacing)
         : Infinity;
-      const side = diagonalTime === Infinity ? 0 : (t - diagonalTime) * diagonalSpeed;
+      let edge = diagonalTime;
+      if (touching && Number.isInteger(fx) && dx !== 0)
+        edge = edgeTime(originU, speedU, fx, centerU, width);
+      else if (touching && Number.isInteger(fz) && dz !== 0)
+        edge = edgeTime(originV, speedV, fz, centerV, depth);
+      // A horizontal ray above the edge can only hit a rising outgoing face.
+      // Below it, the incoming face owns the contact.
+      let edgeGap: number | undefined;
+      if (dy === 0 && touching && edge !== Infinity) {
+        const edgeX = px + dx * edge;
+        const edgeZ = pz + dz * edge;
+        const edgeU = (edgeX / width + 0.5) * columns;
+        const edgeV = (edgeZ / depth + 0.5) * rows;
+        if (Math.abs(edgeU - fx) <= errorU && Math.abs(edgeV - fz) <= errorV)
+          edgeGap = py - edgeHeight(field, fx, fz, edgeX, edgeZ);
+      }
+      const raySide = Math.sign(edgeGap ?? 0);
+      const side = diagonalTime === Infinity ? 0 : (raySide || t - diagonalTime) * diagonalSpeed;
       const plane = incidentFace(
         field,
         hx,
@@ -387,6 +424,7 @@ function trace(
         touching ? dy : undefined,
         side,
         dy === 0 ? py : undefined,
+        raySide,
       );
       if (plane !== undefined) {
         // Compose the plane before evaluating the ray, so a shear can cancel
@@ -401,33 +439,17 @@ function trace(
         // A fixed projection onto a vertex already has the exact plane height.
         const vertex = dx === 0 && dz === 0 && Number.isInteger(fx) && Number.isInteger(fz);
         let hit = vertex ? (field.heights[fx * (rows + 1) + fz]! - py) / dy : numerator / speed;
-        let edge = diagonalTime;
-        if (touching && Number.isInteger(fx) && dx !== 0)
-          edge = edgeTime(originU, speedU, fx, centerU, width);
-        else if (touching && Number.isInteger(fz) && dz !== 0)
-          edge = edgeTime(originV, speedV, fz, centerV, depth);
         // A finite edge or a change of slope fixes the contact in local space.
         // Internal seams on a single plane retain the board's dot-product order.
         const rimX = fx === 0 || fx === columns;
         const rimZ = fz === 0 || fz === rows;
-        if (dy === 0 && touching) {
-          const edgeU = ((px + dx * edge) / width + 0.5) * columns;
-          const edgeV = ((pz + dz * edge) / depth + 0.5) * rows;
-          if (
-            Math.abs(edgeU - fx) <= errorU &&
-            Math.abs(edgeV - fz) <= errorV &&
-            ((rimX && dx !== 0) ||
-              (rimZ && dz !== 0) ||
-              incidentFace(field, fx, fz, errorU + errorV, face, "different-plane") !== undefined)
-          ) {
-            const h = edgeHeight(
-              field,
-              Number.isInteger(fx) ? fx : edgeU,
-              Number.isInteger(fz) ? fz : edgeV,
-            );
-            // A higher ray clears the incoming face. A lower ray meets it before the edge.
-            hit = h < py ? Infinity : edge + (h - py) / speed;
-          }
+        if (
+          edgeGap !== undefined &&
+          ((rimX && dx !== 0) ||
+            (rimZ && dz !== 0) ||
+            incidentFace(field, fx, fz, errorU + errorV, face, "different-plane") !== undefined)
+        ) {
+          hit = edge - edgeGap / speed;
         }
         let contact: number | undefined;
         if (hit === t || (touching && t === 0 && heightfieldAt(field, px, pz) === py)) contact = t;
@@ -451,6 +473,9 @@ function trace(
         }
         if (contact !== undefined) {
           if (!accept || accept(contact)) return contact;
+          // A rejected contact on the outgoing face can lie just past this edge.
+          // Resume there so the interval endpoint cannot report it a second time.
+          t = Math.max(t, contact);
         } else if (touching) {
           // A grazing ray can be close in Y well before it reaches the plane.
           gap = (t - hit) * speed;
@@ -458,7 +483,7 @@ function trace(
       }
     }
     before = gap;
-    if (t === end) return;
+    if (t >= end) return;
     previous = t;
     const edgeX = i >= 0 && i <= columns ? edgeTime(originU, speedU, i, centerU, width) : Infinity;
     const edgeZ = j >= 0 && j <= rows ? edgeTime(originV, speedV, j, centerV, depth) : Infinity;

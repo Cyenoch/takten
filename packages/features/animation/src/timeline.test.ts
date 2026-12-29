@@ -807,6 +807,38 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
     }
   });
 
+  test("a discrete key inside a later loop agrees with a scrub and a fixed-step replay", () => {
+    for (const mode of ["single", "steps", "seek", "scrub"]) {
+      const events: string[] = [];
+      let visible: unknown;
+      const player = createUnifiedTimelinePlayer(
+        {
+          duration: 1 / 12,
+          loop: "loop",
+          tracks: [
+            {
+              target: { kind: "ui", id: "panel", property: "visible" },
+              keys: { 0: false, 0.05: true },
+            },
+          ],
+          markers: [{ time: 0.05, name: "shown" }],
+        },
+        {
+          adapters: { ui: { apply: (_, value) => (visible = value) } },
+          onMarker: (marker) => events.push(marker.name),
+        },
+      );
+      if (mode === "steps") {
+        for (let i = 0; i < 8; i++) player.advance(1 / 60);
+      } else if (mode === "single") player.advance(8 / 60);
+      else player.seek(8 / 60, { scrub: mode === "scrub" });
+      expect(player.time).toBe(0.05);
+      expect(visible).toBe(true);
+      player.advance(1 / 60);
+      expect(events).toEqual(mode === "scrub" ? [] : ["shown", "shown"]);
+    }
+  });
+
   test("a loop restart follows simultaneous cues even when the step spans the boundary", () => {
     const target = { kind: "subclip", id: "actor", property: "timeline" };
     const loop = { target, clip: "run", start: 0, speed: 1.1 };

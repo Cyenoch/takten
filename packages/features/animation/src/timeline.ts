@@ -295,18 +295,31 @@ interface SubClipRuntime {
 // An event's local time is rootTime × rate + offset. Exact decimal endpoints
 // let nested cuts distinguish the final marker from the first excluded one.
 const ClipTime = Big();
-// Leave enough fractional digits for a reciprocal safe-integer step rate
-// and a full double-precision sample after the decimal point.
+// Keep guard digits when subtracting a completed period from a frame time.
 ClipTime.DP = 40;
 const zero = ClipTime(0);
 const one = ClipTime(1);
 
-// Use the same time base for a step and a period, even when their decimal
-// expansions repeat. Only an exact round trip identifies a fixed rate.
+// A clock value can be one tick, a batch of ticks or a whole period.
+// Try continued-fraction denominators until the quotient round-trips exactly.
+// Stop before neighbouring denominators become indistinguishable in a double.
 function clockSpan(seconds: number): Big {
-  if (seconds >= 1 || seconds === 0) return ClipTime(seconds);
-  const rate = Math.round(1 / seconds);
-  return Number.isSafeInteger(rate) && 1 / rate === seconds ? one.div(rate) : ClipTime(seconds);
+  if (Number.isInteger(seconds)) return ClipTime(seconds);
+  let value = seconds;
+  let previousDenominator = 0;
+  let denominator = 1;
+  while (Number.isSafeInteger(denominator * denominator)) {
+    const ticks = Math.round(seconds * denominator);
+    if (!Number.isSafeInteger(ticks)) break;
+    if (ticks / denominator === seconds) return ClipTime(ticks).div(denominator);
+    const remainder = value - Math.floor(value);
+    if (remainder === 0) break;
+    value = 1 / remainder;
+    const next = previousDenominator + Math.floor(value) * denominator;
+    previousDenominator = denominator;
+    denominator = next;
+  }
+  return ClipTime(seconds);
 }
 
 interface EventWindow {
@@ -853,10 +866,9 @@ export class UnifiedTimelinePlayer {
     const elapsed = target.toNumber();
     if (elapsed < this.duration) return target;
     const cycles = Math.round(elapsed / this.duration);
-    if (cycles < 1 || !Number.isSafeInteger(cycles)) return target;
-    if (elapsed === cycles * this.duration || target.div(cycles).toNumber() === this.duration)
-      return this.period.times(cycles);
-    return target;
+    if (!Number.isSafeInteger(cycles)) return target;
+    const end = this.period.times(cycles);
+    return elapsed === end.toNumber() || elapsed === cycles * this.duration ? end : target;
   }
 
   private advanceTo(target: Big): void {

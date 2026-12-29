@@ -255,6 +255,54 @@ test("a horizontal ray meets a finite boundary or a change of slope at the edge 
   }
 });
 
+test("sloping edges keep the exact height and reject the next higher ray", () => {
+  const local = affine3D.identity();
+  const direction = { x: 1, y: 0, z: 0 };
+  // Both edges rise from 0 to 9. The contact is five sixths of the way along each.
+  for (const [width, heights, x, z] of [
+    [6, [-5, 0, 9, -5], 1, -1],
+    [2, [-5, -5, 0, 9], 0, 1],
+  ] as const) {
+    const field = { width, depth: 3, columns: 1, rows: 1, heights };
+    const origin = { x, y: 7.5, z };
+    const hit = (near: number, far: number) =>
+      heightfieldRayDistance(field, local, { origin, direction, near, far });
+    expect(heightfieldAt(field, x + 1, z)).toBe(7.5);
+    expect(hit(0.1, 4)).toBe(1);
+    expect(hit(0.1, 1)).toBe(1);
+    expect(hit(1, 4)).toBe(1);
+    expect(hit(1, 1)).toBe(1);
+    expect(hit(1 + Number.EPSILON, 4)).toBeUndefined();
+    expect(hit(0, 1 - Number.EPSILON / 2)).toBeUndefined();
+    origin.y += 4 * Number.EPSILON;
+    expect(hit(0.1, 4)).toBeUndefined();
+  }
+});
+
+test("a ray just above an uphill seam hits the outgoing face at either clip endpoint", () => {
+  const local = affine3D.identity();
+  const field = { width: 4, depth: 2, columns: 2, rows: 1, heights: [0, 0, 1, 1, 3, 3] };
+  const distance = 1 + 2 * Number.EPSILON;
+  const origin = { x: -1, y: distance, z: 0 };
+  const direction = { x: 1, y: 0, z: 0 };
+  const normal = { x: 0, y: 0, z: 0 };
+  const hit = (near: number, far: number) =>
+    heightfieldRayDistance(field, local, { origin, direction, near, far }, undefined, normal);
+  expect(hit(0.1, 2)).toBe(distance);
+  expect(hit(0.1, distance)).toBe(distance);
+  expect(hit(distance, 2)).toBe(distance);
+  expect(hit(distance, distance)).toBe(distance);
+  expect(normal.x).toBe(-normal.y);
+  expect(hit(0.1, distance - Number.EPSILON)).toBeUndefined();
+  expect(hit(distance + Number.EPSILON, 2)).toBeUndefined();
+  const contacts: number[] = [];
+  heightfieldRayDistance(field, local, { origin, direction, near: 0.1, far: distance }, (t) => {
+    contacts.push(t);
+    return false;
+  });
+  expect(contacts).toEqual([distance]);
+});
+
 test("a coplanar grid seam uses the board distance even when the slope rounds", () => {
   const field = { width: 3, depth: 2, columns: 2, rows: 1, heights: [0, 0, 2, 2, 4, 4] };
   const local = affine3D.identity();
