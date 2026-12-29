@@ -680,6 +680,29 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
     expect(abortPlayer.time).toBeCloseTo(0.95, 6);
   });
 
+  test("entering on a nested loop boundary fires its start once across split advances", () => {
+    const target = { kind: "subclip", id: "actor", property: "timeline" };
+    const markers: string[] = [];
+    const player = createUnifiedTimelinePlayer(
+      { duration: 4, subclips: [{ target, clip: "parent", start: 1, clipIn: 1 }] },
+      {
+        subclips: {
+          parent: { duration: 3, subclips: [{ target, clip: "child", start: 0 }] },
+          child: { duration: 1, loop: "loop", markers: [{ time: 0, name: "step" }] },
+        },
+        onMarker: (marker) => markers.push(marker.name),
+      },
+    );
+    player.advance(1);
+    expect(markers).toEqual(["step"]);
+    player.advance(1);
+    expect(markers).toEqual(["step"]);
+    player.advance(1);
+    expect(markers).toEqual(["step", "step"]);
+    player.advance(1);
+    expect(markers).toEqual(["step", "step"]);
+  });
+
   test("regression: looping subclip preserves t=0 on wrap boundaries, clipIn > duration skips spurious end events, and camera missingTarget:ignore works with onApply", () => {
     const loopSub: TimelineDoc = {
       duration: 0.5,

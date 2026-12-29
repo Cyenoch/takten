@@ -325,6 +325,7 @@ function ensureExecutableBins(pkg: PublishablePackage): Record<string, string> |
 
 // Physics rollback images and baked navigation maps depend on these exact implementations.
 const simulationPins = new Set([
+  "big.js",
   "@dimforge/rapier2d-deterministic",
   "@dimforge/rapier3d-deterministic",
   "delaunator",

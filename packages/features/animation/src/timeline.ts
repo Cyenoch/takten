@@ -1,10 +1,10 @@
 import { cubicBezier, solveCubicBezier, v2 } from "@takten/math";
 import type { SceneTarget } from "@takten/scene/runtime";
 import { easeFns, easeId, type EaseName } from "@takten/tween";
+import Big from "big.js";
 
 import type { KeyEase, KeyHandle } from "./clipDoc";
 import { Curve, type CurveKey } from "./curve";
-import { TICKS_PER_STEP } from "./time";
 
 export const TIMELINE_VERSION = 1 as const;
 export const TIMELINE_SUFFIX = ".timeline.json";
@@ -281,15 +281,33 @@ interface DiscreteKey {
 
 interface SubClipRuntime {
   readonly exclusiveEnd: boolean;
+  readonly hasEvents: boolean;
   readonly spec: CompiledTimelineSubClip;
   readonly nested: CompiledTimeline | undefined;
   readonly colorBufs: Map<CompiledTimelineTrack, [number, number, number, number]>;
   readonly children: readonly SubClipRuntime[];
 }
 
+// An event's local time is rootTime × rate + offset. Exact decimal endpoints
+// let nested cuts distinguish the final marker from the first excluded one.
+const ClipTime = Big();
+const zero = ClipTime(0);
+const one = ClipTime(1);
+
+interface EventWindow {
+  readonly start: Big;
+  readonly end: Big;
+  /** The window starts at this clip's entry, including a cut inherited from a parent. */
+  readonly atEntry: boolean;
+  readonly includeStart: boolean;
+  readonly includeEnd: boolean;
+  readonly offset: Big;
+  readonly rate: Big;
+}
+
 interface ScheduledDispatch {
-  readonly parentTime: number;
-  readonly order: number;
+  readonly elapsed: Big;
+  readonly rate: Big;
   readonly timelineFile: string;
   readonly event: CompiledTimelineEvent;
 }
@@ -631,18 +649,6 @@ function subClipEndTime(
   return spec.start + Math.max(0, nested.duration - spec.clipIn) / spec.speed;
 }
 
-/** Map the cut into each source clock. Dividing events by speed can round them before the cut. */
-function subClipCutTime(spec: CompiledTimelineSubClip, cut: number, cycleStart = 0): number {
-  if (cut === Infinity) return Infinity;
-  const elapsed = cut - spec.start;
-  // Use integer ticks when exact, without quantizing finer rates or source offsets.
-  const rate = Math.round(spec.speed * TICKS_PER_STEP);
-  const ticks = elapsed * rate + spec.clipIn * TICKS_PER_STEP - cycleStart * TICKS_PER_STEP;
-  if (rate / TICKS_PER_STEP === spec.speed && Number.isSafeInteger(ticks))
-    return ticks / TICKS_PER_STEP;
-  return elapsed * spec.speed + spec.clipIn - cycleStart;
-}
-
 export function mapSubClipLocalTime(
   time: number,
   spec: CompiledTimelineSubClip,
@@ -748,6 +754,7 @@ export class UnifiedTimelinePlayer {
           nested,
           colorBufs: nestedColors,
           children,
+          hasEvents: !!nested?.events.length || children.some((child) => child.hasEvents),
           exclusiveEnd: parent.spatial !== undefined,
         });
       }
@@ -894,108 +901,102 @@ export class UnifiedTimelinePlayer {
   private collectEventsInTimeline(
     timeline: CompiledTimeline,
     subclips: readonly SubClipRuntime[],
-    start: number,
-    end: number,
-    inclusiveStart: boolean,
-    toParentTime: (localTime: number) => number,
+    window: EventWindow,
     out: ScheduledDispatch[],
-    nextOrder: { value: number },
-    exclusiveEnd = Infinity,
   ): void {
+    const { start, end, includeStart, includeEnd, rate, offset } = window;
     const { events } = timeline;
-    for (let i = 0; i < events.length; i++) {
+    // Seek straight to the first event, retaining ties at a clip's entry.
+    let first = 0;
+    let limit = events.length;
+    while (first < limit) {
+      const mid = (first + limit) >>> 1;
+      const time = events[mid]!.time;
+      if (includeStart ? start.lte(time) : start.lt(time)) limit = mid;
+      else first = mid + 1;
+    }
+    for (let i = first; i < events.length; i++) {
       const event = events[i]!;
-      const afterStart = inclusiveStart ? event.time >= start : event.time > start;
-      if (!afterStart) continue;
-      if (event.time > end || event.time >= exclusiveEnd) break;
+      if (includeEnd ? end.lt(event.time) : end.lte(event.time)) break;
       out.push({
-        parentTime: toParentTime(event.time),
-        order: nextOrder.value++,
+        elapsed: ClipTime(event.time).minus(offset),
+        rate,
         timelineFile: timeline.file,
         event,
       });
     }
 
-    for (let i = 0; i < subclips.length; i++) {
-      const child = subclips[i]!;
-      const { spec, nested, children } = child;
-      if (!nested) continue;
-      const scEnd = subClipEndTime(spec, nested);
-      const cutoff = child.exclusiveEnd ? Math.min(exclusiveEnd, scEnd) : exclusiveEnd;
-      const wStart = Math.max(start, spec.start);
-      const wEnd = Math.min(end, scEnd);
-      if (wEnd < wStart || wStart >= cutoff) continue;
-      const subInclusive = wStart === spec.start && (start < spec.start || inclusiveStart);
-      if (wEnd === wStart && !subInclusive) continue;
+    for (const { spec, nested, children, exclusiveEnd, hasEvents } of subclips) {
+      if (!nested || !hasEvents || end.lt(spec.start)) continue;
+      const entry = ClipTime(spec.start);
+      const exit = spec.duration === undefined ? undefined : entry.plus(spec.duration);
+      if (exit?.lt(start)) continue;
+      const left = start.lt(entry) ? entry : start;
+      const right = exit?.lt(end) ? exit : end;
+      const enters = left.gt(start) || includeStart;
+      const exits = (right.lt(end) || includeEnd) && !(exclusiveEnd && exit?.eq(right));
+      if (left.eq(right) && !(enters && exits)) continue;
 
-      const rawStart = Math.max(0, wStart - spec.start) * spec.speed + spec.clipIn;
-      const rawEnd = Math.max(0, wEnd - spec.start) * spec.speed + spec.clipIn;
-      const loop = spec.loop ?? nested.loop;
-
-      if (loop !== "loop" || nested.duration <= 0) {
-        if (rawStart > nested.duration || (rawStart === nested.duration && !subInclusive)) {
-          continue;
-        }
-        const localStart = Math.min(nested.duration, rawStart);
-        const localEnd = Math.min(nested.duration, rawEnd);
+      // local = (parent - start) × speed + clipIn - cycle
+      const shift = ClipTime(spec.clipIn).minus(entry.times(spec.speed));
+      const rawStart = left.times(spec.speed).plus(shift);
+      const rawEnd = right.times(spec.speed).plus(shift);
+      const sourceRate = rate.times(spec.speed);
+      const sourceOffset = offset.times(spec.speed).plus(shift);
+      const duration = ClipTime(nested.duration);
+      const loops = (spec.loop ?? nested.loop) === "loop" && nested.duration > 0;
+      let localStart = loops ? rawStart.mod(duration) : rawStart;
+      let cycle = rawStart.minus(localStart);
+      // A normal wrap defers time zero to the next advance. A parent entering
+      // on the same boundary already fired that marker at its clip-in point.
+      const atEntry = window.atEntry || left.eq(entry);
+      let enter = enters || (loops && localStart.eq(0) && !atEntry);
+      if (!enter && localStart.eq(duration)) continue;
+      while (localStart.lte(duration)) {
+        const remaining = rawEnd.minus(cycle);
+        const wraps = remaining.gt(duration);
         this.collectEventsInTimeline(
           nested,
           children,
-          localStart,
-          localEnd,
-          subInclusive,
-          (localTime) => toParentTime(spec.start + (localTime - spec.clipIn) / spec.speed),
+          {
+            start: localStart,
+            end: wraps ? duration : remaining,
+            atEntry,
+            includeStart: enter,
+            includeEnd: wraps || exits,
+            offset: sourceOffset.minus(cycle),
+            rate: sourceRate,
+          },
           out,
-          nextOrder,
-          subClipCutTime(spec, cutoff),
         );
-        continue;
-      }
-
-      const dur = nested.duration;
-      const firstPass = Math.floor(rawStart / dur);
-      for (
-        let pass = firstPass;
-        pass * dur < rawEnd || (pass === firstPass && rawStart === rawEnd && subInclusive);
-        pass++
-      ) {
-        const cycleStart = pass * dur;
-        const segStart = Math.max(0, rawStart - cycleStart);
-        const segEnd = Math.min(dur, rawEnd - cycleStart);
-        if (segEnd < segStart) continue;
-        // A wrap entering a new cycle or landing at segStart === 0 after clipIn starts inclusively.
-        const segInclusive =
-          pass > firstPass || (segStart === 0 && rawStart > spec.clipIn) ? true : subInclusive;
-        if (segEnd === segStart && !segInclusive) continue;
-        this.collectEventsInTimeline(
-          nested,
-          children,
-          segStart,
-          segEnd,
-          segInclusive,
-          (localTime) =>
-            toParentTime(spec.start + (cycleStart + localTime - spec.clipIn) / spec.speed),
-          out,
-          nextOrder,
-          subClipCutTime(spec, cutoff, cycleStart),
-        );
+        if (!loops || !wraps) break;
+        localStart = zero;
+        cycle = cycle.plus(duration);
+        enter = true;
       }
     }
   }
 
   private fireWindow(start: number, end: number, inclusiveStart: boolean, epoch: number): boolean {
+    if (!this.timeline.events.length && !this.subclips.length) return true;
     const queue: ScheduledDispatch[] = [];
     this.collectEventsInTimeline(
       this.timeline,
       this.subclips,
-      start,
-      end,
-      inclusiveStart,
-      (t) => t,
+      {
+        start: ClipTime(start),
+        end: ClipTime(end),
+        atEntry: start === 0,
+        includeStart: inclusiveStart,
+        includeEnd: true,
+        offset: zero,
+        rate: one,
+      },
       queue,
-      { value: 0 },
     );
-    queue.sort((a, b) => a.parentTime - b.parentTime || a.order - b.order);
+    // Compare the root times elapsed / rate without rounding a quotient.
+    // Stable sorting preserves declaration order at simultaneous markers.
+    queue.sort((a, b) => a.elapsed.times(b.rate).cmp(b.elapsed.times(a.rate)));
 
     for (let i = 0; i < queue.length; i++) {
       if (this._epoch !== epoch) return false;

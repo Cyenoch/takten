@@ -25,7 +25,7 @@ test("clips, state machines and skin sets list the files they name, and no names
     model: { source: "hero.glb", scene: "Stage", clip: "Walk", mask: ["hip"] },
     fadeFrom: { "run.clip.json": 0.2 },
     tracks: {
-      "Sprite.texture": { keys: { 0: "a.png", 0.5: { value: "b.png" } } },
+      "Sprite.texture": { keys: { 0: "a.png", 0.5: { value: "b.png" }, 1: "target:portrait" } },
       "Transform2D.x": { keys: { 0: 1 } },
     },
     sprites: { one: { keys: { 0: { sequence: "walk" } } } },
@@ -62,4 +62,10 @@ test("clips, state machines and skin sets list the files they name, and no names
     parts: { body: { texture: "red.png" }, arm: { texture: null, skin: "arm.skin.json" } },
   };
   expect(assetsIn(".skinset.json", skins)).toEqual(["arm.skin.json", "red.png"]);
+});
+
+test("a texture track can switch between a camera and a file", () => {
+  const target = { kind: "entity", id: "screen", property: "Sprite.texture" };
+  const keys = { 0: "target:portrait", 10: "scene.png", 20: { value: "target:canvas" } };
+  expect(assetsIn(".timeline.json", { tracks: [{ target, keys }] })).toEqual(["scene.png"]);
 });

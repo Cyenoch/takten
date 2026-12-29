@@ -566,6 +566,51 @@ test.each([
   },
 );
 
+test.each([
+  [400, 0.6075, 0, 1, 243],
+  [8, 1.4, 10, 0.1, 0.12],
+  [8, 0.83, 2.1, 0.3, 1.362],
+  [13, 1.1, 10, 10, 43],
+  [13, 1.1, 10.1, 10, 42],
+])(
+  "a cut at step %p and rate %p respects the nested offset %p",
+  (duration, speed, start, rate, cut) => {
+    const doc = take();
+    const target = doc.subclips[0]!.target;
+    const sequence = compileSpatialSequence(
+      validateSpatialSequence({
+        ...doc,
+        duration: duration + 1,
+        cues: [],
+        subclips: [
+          { target, clip: "Move", start: 0, duration, speed },
+          { target, clip: "Release", start: duration, duration: 1 },
+        ],
+      }),
+    );
+    const heard: string[] = [];
+    const player = createUnifiedTimelinePlayer(sequence, {
+      subclips: {
+        Move: { duration: 500, subclips: [{ target, clip: "Lift", start, speed: rate }] },
+        Lift: {
+          duration: 300,
+          markers: [
+            { time: cut - cut * Number.EPSILON, name: "hold" },
+            { time: cut, name: "old" },
+          ],
+          cues: [{ time: cut, target: { kind: "audio", id: "tail.wav", property: "play" } }],
+        },
+        Release: { markers: [{ time: 0, name: "release" }] },
+      },
+      onMarker: (event) => heard.push(event.name),
+      onCue: (event) => heard.push(event.target.id),
+    });
+    player.advance(duration - 1);
+    player.advance(1);
+    expect(heard).toEqual(["hold", "release"]);
+  },
+);
+
 test("the scene registers a live cursor and releasing it retires the binding", () => {
   const { anim, app } = setup();
   const handle = anim.replaceTimeline(file, compileTimelineData(take(), file));

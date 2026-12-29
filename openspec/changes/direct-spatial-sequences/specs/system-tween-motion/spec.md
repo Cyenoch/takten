@@ -41,6 +41,12 @@ Actor and prop paths, action spans, sound clips, subtitle references and one-sho
 - **THEN** the new action takes effect on the transfer step, the old caption has ended, and the fixed step observes the marker before the sound cue in stable declaration order
 - **AND** repeated display samples of that step dispatch nothing
 
+#### Scenario: Retimed clips meet at a cut
+
+- **WHEN** an action ends at step 13 at 1.1× speed and a nested clip begins at source step 10 at 10× speed
+- **THEN** its marker immediately before step 43 runs before the next action begins
+- **AND** its marker and audio cue at step 43 stay silent, including when playback advances in multiple steps
+
 #### Scenario: Resume or skip during a take
 
 - **WHEN** the game restores the middle of a sequence and plays forward or completes its remaining gameplay transitions on skip

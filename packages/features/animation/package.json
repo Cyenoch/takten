@@ -65,12 +65,14 @@
     "@takten/sprite": "workspace:*",
     "@takten/transform": "workspace:*",
     "@takten/tween": "workspace:*",
+    "big.js": "7.0.1",
     "effect": "4.2.0"
   },
   "devDependencies": {
     "@takten/audio-silent": "workspace:*",
     "@takten/physics2d-box2d": "workspace:*",
     "@takten/physics3d-rapier": "workspace:*",
-    "@takten/platform": "workspace:*"
+    "@takten/platform": "workspace:*",
+    "@types/big.js": "7.0.0"
   }
 }

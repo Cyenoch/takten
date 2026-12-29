@@ -6,6 +6,7 @@ import {
   type DataKind,
   type DataRoot,
 } from "@takten/commands";
+import { isTargetPath } from "@takten/render";
 import {
   DocumentError,
   jsonPointer,
@@ -98,20 +99,29 @@ function renameInClip(
   return next;
 }
 
-function isFileTrack({ registry }: AnimationSchema, property: string): boolean {
+function fileTrackKind({ registry }: AnimationSchema, property: string) {
   const type = trackType(registry, property);
-  return type?.kind === "asset" && isFileKind(type.asset);
+  return type?.kind === "asset" && isFileKind(type.asset) ? type.asset : undefined;
+}
+
+function isFileValue(kind: string | undefined, value: unknown): value is string {
+  return (
+    kind !== undefined &&
+    typeof value === "string" &&
+    value !== "" &&
+    !(kind === "texture" && isTargetPath(value))
+  );
 }
 
 /** Keys of `fadeFrom` are clips too. A `sprites` track names sequences, which are no files. */
 function assetsOfClip(data: DataRoot, schema: AnimationSchema): DataAsset[] {
-  const named = findAssets(data, ([section, track = "", keys, , part]) => {
+  const named = findAssets(data, ([section, track = "", keys, , part], value) => {
     if (section === "model") return track === "source";
     if (keys !== "keys") return false;
     if (section === "effects" || section === "clips") return true;
     if (section === "sounds") return part === undefined || part === "sound";
     if (section !== "tracks" || (part !== undefined && part !== "value")) return false;
-    return isFileTrack(schema, track);
+    return isFileValue(fileTrackKind(schema, track), value);
   });
   const fades = Object.keys((data as ClipDoc).fadeFrom ?? {}).map(
     (asset) => ({ path: ["fadeFrom", asset], asset, key: true }) as const,
@@ -126,15 +136,12 @@ function timelineAssets(data: DataRoot, schema: AnimationSchema): DataAsset[] {
     files.push({ path: ["spatial", "scene"], asset: spatial.scene, projectFile: "scene" });
   for (const [i, { target, keys }] of (tracks ?? []).entries()) {
     // Only clip paths allow a part prefix. Timeline entities are identified by target.id.
-    if (
-      target.kind !== "entity" ||
-      target.property.includes(":") ||
-      !isFileTrack(schema, target.property)
-    )
-      continue;
+    if (target.kind !== "entity" || target.property.includes(":")) continue;
+    const kind = fileTrackKind(schema, target.property);
+    if (!kind) continue;
     for (const [time, key] of Object.entries(keys)) {
       const { path, value } = timelineKeySource(i, time, key);
-      if (typeof value === "string" && value !== "") files.push({ path, asset: value });
+      if (isFileValue(kind, value)) files.push({ path, asset: value });
     }
   }
   for (const [i, cue] of (cues ?? []).entries()) {
