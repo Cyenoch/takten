@@ -875,6 +875,25 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
     }
   });
 
+  test("frame batches preserve offsets above the reduced fraction", () => {
+    const start = 3 * 0.1;
+    const dt = 1 / 90;
+    for (const [from, by, at] of [
+      [start, 1 / 60, start + 1 / 60],
+      [5 * dt, 5 * dt, 10 * dt],
+    ] as const) {
+      const events: string[] = [];
+      const player = createUnifiedTimelinePlayer(
+        { duration: 1, markers: [{ time: at, name: "shown" }] },
+        { onMarker: (marker) => events.push(marker.name) },
+      );
+      player.seek(from, { scrub: true });
+      player.advance(by);
+      expect(player.time).toBe(at);
+      expect(events).toEqual(["shown"]);
+    }
+  });
+
   test("a sub-frame advance cannot rewind a cue at an explicit seek position", () => {
     const time = 3 * 0.1;
     const events: string[] = [];

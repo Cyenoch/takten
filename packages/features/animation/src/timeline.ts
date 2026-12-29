@@ -313,11 +313,12 @@ function frameSpan(seconds: number, batch = false): Big | undefined {
   while (Number.isSafeInteger(denominator * denominator)) {
     const ticks = Math.round(seconds * denominator);
     if (!Number.isSafeInteger(ticks)) break;
-    if (
-      ticks / denominator === seconds ||
-      (batch && (ticks * (1 / denominator) === seconds || seconds * denominator === ticks))
-    )
-      return ClipTime(ticks).div(denominator);
+    const fraction = ticks / denominator;
+    if (fraction === seconds) return ClipTime(ticks).div(denominator);
+    if (batch && (ticks * (1 / denominator) === seconds || seconds * denominator === ticks)) {
+      // Recover a rounded-down batch without shortening an explicit offset.
+      return fraction < seconds ? ClipTime(seconds) : ClipTime(ticks).div(denominator);
+    }
     const remainder = value - Math.floor(value);
     if (remainder === 0) break;
     value = 1 / remainder;

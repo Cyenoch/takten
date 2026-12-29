@@ -193,7 +193,11 @@ function cloneMasterInputs(recording: Recording): Recording {
         copy = new Uint8Array(input);
       }
       return beforeInput
-        ? { input: copy, hash, beforeInput: beforeInput === input ? copy : beforeInput.slice() }
+        ? {
+            input: copy,
+            hash,
+            beforeInput: beforeInput === input ? copy : new Uint8Array(beforeInput),
+          }
         : { input: copy, hash };
     }),
   };

@@ -9,6 +9,8 @@ import {
   ReplayError,
   createRecorder,
   layoutHash,
+  recordingFromBytes,
+  recordingToBytes,
   replayPlugin,
   type Recorder,
   type Recording,
@@ -411,6 +413,28 @@ describe("R-15 hotReplay allowLayoutChange", () => {
     recording.steps[7]!.input[1] = origByte7 ^ 0xff;
     expect(result.masterInputs.steps[0]!.input[0]).toBe(origByte0);
     expect(result.masterInputs.steps[7]!.input[1]).toBe(origByte7);
+  });
+
+  test("a hot reload owns future between-step input from a binary recording", () => {
+    const recorder = createRecorder({ inputs: [Input], contentHash: CONTENT, codeHash: CODE });
+    const { app } = createHarness({ recorder });
+    app.step();
+    app.world.rawResource(Input)[0] = 4;
+    app.step();
+    const bytes = recordingToBytes(recorder.recording());
+    for (const extraComponent of [false, true]) {
+      const recording = recordingFromBytes(Buffer.from(bytes));
+      const result = hotReplay(recording, createHarness({ extraComponent }).app, {
+        inputs: [Input],
+        contentHash: CONTENT,
+        codeHash: CODE,
+        allowLayoutChange: true,
+        targetStep: 1,
+      });
+      recording.steps[1]!.beforeInput![0] = 9;
+      expect(result.masterInputs.steps[1]!.beforeInput![0]).toBe(4);
+      expect(result.masterInputs.steps[1]!.input[0]).toBe(1);
+    }
   });
 
   test("cross-layout input-only hotReplay invalidates stale ReplayCheckpoints and allows safe reuse on new layout", () => {
