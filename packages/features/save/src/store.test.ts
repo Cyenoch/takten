@@ -1238,22 +1238,24 @@ describe("two writers", () => {
   });
 
   for (const listed of [true, false]) {
-    for (const [size, cancelled, compressed] of [
-      [299_999, true, false],
-      [300_000, false, false],
-      [300_000, true, true],
+    for (const [size, cancelled, codec] of [
+      [299_999, true, "plain"],
+      [300_000, false, "plain"],
+      [300_000, true, "same"],
+      [512, false, "changed"],
     ] as const) {
-      test(`a late append leaves a complete ${size}-character save exportable (listKeys: ${listed}, compressed: ${compressed})`, async () => {
+      test(`a late append leaves a complete ${size}-character save exportable (listKeys: ${listed}, codec: ${codec})`, async () => {
         const sandbox = createSandboxStorage();
         const { get, set, remove, listKeys } = sandbox;
         const storage = { get, set, remove, ...(listed && { listKeys }) };
-        const compression = compressed
-          ? {
-              name: "pad",
-              compress: (text: string) => text.padStart(size - "pad:".length),
-              decompress: (text: string) => text.trimStart(),
-            }
-          : undefined;
+        const compression =
+          codec !== "plain"
+            ? {
+                name: "pad",
+                compress: (text: string) => text.padStart(size - "pad:".length),
+                decompress: (text: string) => text.trimStart(),
+              }
+            : undefined;
         const make = (handle: SaveHost["storage"], sign?: StoreOptions["sign"]) =>
           open({ storage: handle, lock: "none" }, "ann", { compression, sign });
         const reader = make(storage);
@@ -1262,13 +1264,20 @@ describe("two writers", () => {
         const append = Deferred.makeUnsafe<void>();
         const validated = Deferred.makeUnsafe<void>();
         const publish = Deferred.makeUnsafe<void>();
-        const late = make({
-          ...storage,
-          set: (key, text) =>
-            key.endsWith("/main/1/1")
-              ? Effect.andThen(pause(pending, append), set(key, text))
-              : set(key, text),
-        });
+        const late = open(
+          {
+            lock: "none",
+            storage: {
+              ...storage,
+              set: (key, text) =>
+                key.endsWith("/main/1/1")
+                  ? Effect.andThen(pause(pending, append), set(key, text))
+                  : set(key, text),
+            },
+          },
+          "ann",
+          { compression: codec === "same" ? compression : undefined },
+        );
         // Pad the signature to exercise both split boundaries with ordinary JSON.
         const writer = make(
           {
@@ -1278,7 +1287,7 @@ describe("two writers", () => {
                 ? Effect.andThen(pause(validated, publish), set(key, text))
                 : set(key, text),
           },
-          compressed ? undefined : (json) => "s".repeat(size - seal(json, "").text.length),
+          compression ? undefined : (json) => "s".repeat(size - seal(json, "").text.length),
         );
         const importer = open(memoryStorage());
         const value = { text: "winner" };

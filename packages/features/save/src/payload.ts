@@ -157,7 +157,8 @@ export const removeChunks = Effect.fnUntraced(function* <E = never>(
           if (piece === staged.pieces[j]) continue;
           // Only our own late writes beyond a shorter payload are safe to remove.
           if (i >= staged.written || !isComplete) return;
-          if (piece !== null && !(yield* keep)) {
+          // A short chunk ends the other write regardless of its codec.
+          if (piece !== null && piece.length >= CHUNK - 1 && !(yield* keep)) {
             const before = yield* readChunks(storage, key, j);
             if (before === undefined || !(yield* isComplete(before + piece))) return;
           }

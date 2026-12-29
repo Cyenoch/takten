@@ -314,6 +314,26 @@ test("a rounded ray distance keeps the exact contact on diagonal and grid crests
   }
 });
 
+test("a rotated crest meets a horizontal ray at its midpoint and only within the clip", () => {
+  const local = { ...affine3D.identity(), m00: 0.6, m02: -0.8, m20: 0.8, m22: 0.6 };
+  const origin = { x: -1, y: 2, z: 0 };
+  const direction = { x: 1, y: 0, z: 0 };
+  for (const heights of [
+    [0, 3, 1, 0],
+    [0, 0, 4, 0],
+  ]) {
+    const field = { width: 1, depth: 1, columns: 1, rows: 1, heights };
+    const hit = (near: number, far: number) =>
+      heightfieldRayDistance(field, local, { origin, direction, near, far });
+    expect(hit(0.1, 3)).toBe(1);
+    expect(hit(0.1, 1)).toBe(1);
+    expect(hit(1, 3)).toBe(1);
+    expect(hit(1, 1)).toBe(1);
+    expect(hit(0.1, 1 - Number.EPSILON / 2)).toBeUndefined();
+    expect(hit(1 + Number.EPSILON, 3)).toBeUndefined();
+  }
+});
+
 test("a transformed perimeter contact respects both clip endpoints to the last bit", () => {
   const direction = { x: 1, y: 0, z: 0 };
   for (const [heights, m00, m20, y, z, distance] of [
