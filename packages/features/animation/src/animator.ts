@@ -1551,7 +1551,7 @@ export class Animator {
     }
     const mixer = modelsOnly ? undefined : this.mixer;
     mixer?.begin();
-    if (this.library.hasModelClips) models.invalidateLayers(e);
+    if (this.library.hasModelClips) models.begin(e);
     const deltas = this.poseDeltas;
     deltas.length = 0;
     let reset = 0;
@@ -1594,16 +1594,20 @@ export class Animator {
         const amount = binding ? this.parallel.weight(binding) : 1;
         if (m.machine === 0 || m.running === 0) return 0;
         const machine = this.library.machineOf(m.running);
-        const weights = layerWeights(m, this.weights);
-        const prior =
-          mode === "step" && this.library.hasModelClips && m.playing && m.depth > 1
-            ? layerWeights(m, this.previousWeights, 1)
-            : weights;
+        const order = binding?.order ?? 0;
+        const fade = modelsOnly ? models.fade(e, order) : undefined;
+        const weights = fade?.weights ?? layerWeights(m, this.weights);
+        const fading = mode === "step" && this.library.hasModelClips && m.playing && m.depth > 1;
+        const prior = fade?.prior ?? (fading ? layerWeights(m, this.previousWeights, 1) : weights);
         for (let i = 0, n = weights.length; i < n; i++) {
           const weight = weights[i]!;
-          const state = machine.states[m.source.get(i)] as State;
+          const state = machine.states[fade?.source[i] ?? m.source.get(i)] as State;
           const length = this.lengthOf(state);
-          const time = clipTimeAt(m.time.get(i), length, this.loopOf(state, machine));
+          const time = clipTimeAt(
+            fade?.time[i] ?? m.time.get(i),
+            length,
+            this.loopOf(state, machine),
+          );
           const leaves = this.leaves.collect(state.motion, m.parameters, m.fading);
           const clips = leaves.clips;
           for (let k = 0, cn = clips.length; k < cn; k++) {
@@ -1611,7 +1615,7 @@ export class Animator {
             const fixed = leaves.fixed[k] as number;
             const at = fixed >= 0 ? fixed : (time * clip.length) / length;
             const w = weight * (leaves.weights[k] as number);
-            const slot = fixed < 0 ? i + (binding?.order ?? 0) * MAX_LAYERS : undefined;
+            const slot = fixed < 0 ? i + order * MAX_LAYERS : undefined;
             const previousWeight = prior[i]! * leaves.weights[k]!;
             if (leaves.additive[k])
               deltas.push({ clip, time: at, weight: w, slot, previousWeight });
@@ -1632,6 +1636,7 @@ export class Animator {
             }
           }
         }
+        if (fading) models.retainFade(e, order, m, weights, prior);
         if (binding) return 0;
         share = captureShare(m);
         previousShare = m.playing && mode === "step" ? captureShare(m, 1) : share;

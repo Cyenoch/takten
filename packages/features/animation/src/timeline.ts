@@ -280,7 +280,10 @@ interface DiscreteKey {
 }
 
 interface SubClipRuntime {
-  readonly end: number;
+  readonly entry: Big;
+  readonly exit: Big | undefined;
+  readonly shift: Big;
+  readonly loops: boolean;
   readonly exclusiveEnd: boolean;
   readonly hasEvents: boolean;
   readonly spec: CompiledTimelineSubClip;
@@ -640,31 +643,22 @@ function collectTimelineColorBuffers(
   }
 }
 
-function subClipEndTime(
-  spec: CompiledTimelineSubClip,
-  nested: CompiledTimeline | undefined,
-): number {
-  if (spec.duration !== undefined) return ClipTime(spec.start).plus(spec.duration).toNumber();
-  if (!nested) return Number.POSITIVE_INFINITY;
-  const loop = spec.loop ?? nested.loop;
-  if (loop === "loop") return Number.POSITIVE_INFINITY;
-  return spec.start + Math.max(0, nested.duration - spec.clipIn) / spec.speed;
+// Sample in the event clock until the last nested clip. A discrete key at
+// an inclusive endpoint must be visible on the frame that fires its cue.
+function subClipPosition(clip: SubClipRuntime, time: Big): Big | undefined {
+  const { entry, exit, exclusiveEnd, spec, nested, shift, loops } = clip;
+  if (time.lt(entry) || (exit && (exclusiveEnd ? time.gte(exit) : time.gt(exit)))) return;
+  const source = time.times(spec.speed).plus(shift);
+  if (!nested) return source;
+  if (loops) return nested.duration ? source.mod(nested.duration) : zero;
+  if (source.lte(nested.duration)) return source;
+  // A declared span can hold the final pose beyond the source duration.
+  return exit || time.eq(entry) ? ClipTime(nested.duration) : undefined;
 }
 
-export function mapSubClipLocalTime(
-  time: number,
-  spec: CompiledTimelineSubClip,
-  nested: CompiledTimeline | undefined,
-): number {
-  const raw = Math.max(0, time - spec.start) * spec.speed + spec.clipIn;
-  if (!nested) return raw;
-  const loop = spec.loop ?? nested.loop;
-  if (nested.duration <= 0) return 0;
-  if (loop === "loop") {
-    const wrapped = raw % nested.duration;
-    return wrapped === 0 && raw > 0 ? 0 : wrapped;
-  }
-  return Math.min(nested.duration, raw);
+/** Source position of an active spatial span in the fixed-step clock. */
+export function mapSubClipLocalTime(time: number, spec: CompiledTimelineSubClip): number {
+  return ClipTime(time).minus(spec.start).times(spec.speed).plus(spec.clipIn).toNumber();
 }
 
 /**
@@ -683,7 +677,7 @@ export class UnifiedTimelinePlayer {
   private readonly subclips: readonly SubClipRuntime[];
   private readonly onMarker: ((event: TimelineMarkerEvent) => void) | undefined;
   private readonly onCue: ((event: TimelineCueEvent) => void) | undefined;
-  private _time = 0;
+  private cursor = zero;
   private _atStart = true;
   private _epoch = 0;
   private _disposed = false;
@@ -751,12 +745,16 @@ export class UnifiedTimelinePlayer {
           ancestorsByTimeline.delete(nested);
           ancestorsByName.delete(spec.clip);
         }
+        const entry = ClipTime(spec.start);
         list.push({
           spec,
           nested,
           colorBufs: nestedColors,
           children,
-          end: subClipEndTime(spec, nested),
+          entry,
+          exit: spec.duration === undefined ? undefined : entry.plus(spec.duration),
+          shift: ClipTime(spec.clipIn).minus(entry.times(spec.speed)),
+          loops: (spec.loop ?? nested?.loop) === "loop",
           hasEvents: !!nested?.events.length || children.some((child) => child.hasEvents),
           exclusiveEnd: parent.spatial !== undefined,
         });
@@ -768,17 +766,17 @@ export class UnifiedTimelinePlayer {
   }
 
   get time(): number {
-    return this._time;
+    return this.cursor.toNumber();
   }
 
   get isFinished(): boolean {
-    return this.loop === "none" && !this._atStart && this._time >= this.duration;
+    return this.loop === "none" && !this._atStart && this.time >= this.duration;
   }
 
   /** Resets the playback cursor to `0` and notifies adapters without mutating scene/UI state. */
   reset(): void {
     this._epoch++;
-    this._time = 0;
+    this.cursor = zero;
     this._atStart = true;
     for (let i = 0; i < this.uniqueAdapters.length; i++) {
       this.uniqueAdapters[i]!.reset?.();
@@ -797,25 +795,17 @@ export class UnifiedTimelinePlayer {
       );
     }
     const scrub = Boolean(options?.scrub);
-    if (scrub) {
-      this._epoch++;
-      const target = this.normalizeSeekTime(time);
-      this._time = target;
-      this._atStart = target === 0;
-      this.applyState(target, true);
+    if (!scrub && time > this.time && !this.isFinished) {
+      this.advanceTo(ClipTime(time));
       return;
     }
-
-    if (time > this._time && !this.isFinished) {
-      this.advanceInternal(time - this._time);
-      return;
-    }
-
     this._epoch++;
-    const target = this.normalizeSeekTime(time);
-    this._time = target;
-    this._atStart = target === 0;
-    this.applyState(target, false);
+    this.cursor =
+      this.loop === "loop" && this.duration > 0
+        ? ClipTime(time).mod(this.duration)
+        : ClipTime(Math.min(time, this.duration));
+    this._atStart = this.cursor.eq(0);
+    this.applyState(this.time, scrub);
   }
 
   /** Advances playback by `dt` seconds, firing markers and cues in exact timestamp order. */
@@ -827,7 +817,7 @@ export class UnifiedTimelinePlayer {
       );
     }
     if (dt === 0 || this.isFinished) return;
-    this.advanceInternal(dt);
+    this.advanceTo(this.cursor.plus(dt));
   }
 
   dispose(): void {
@@ -839,66 +829,23 @@ export class UnifiedTimelinePlayer {
     }
   }
 
-  private normalizeSeekTime(time: number): number {
-    if (this.duration === 0) return 0;
-    if (this.loop === "loop") {
-      const wrapped = time % this.duration;
-      return wrapped === 0 && time > 0 ? 0 : wrapped;
-    }
-    return Math.min(this.duration, time);
-  }
-
-  private advanceInternal(dt: number): void {
-    if (this.loop === "none") {
-      const prev = this._time;
-      const wasAtStart = this._atStart;
-      const next = Math.min(this.duration, prev + dt);
-      const epoch = ++this._epoch;
-      this._atStart = false;
-      this._time = next;
-      if (!this.fireWindow(prev, next, wasAtStart, epoch)) return;
-      if (this._epoch !== epoch) return;
-      this.applyState(next, false);
-      return;
-    }
-
-    if (this.duration === 0) {
-      const epoch = ++this._epoch;
-      if (this._atStart) {
-        this._atStart = false;
-        this._time = 0;
-        if (!this.fireWindow(0, 0, true, epoch)) return;
-      } else {
-        this._time = 0;
-      }
-      if (this._epoch !== epoch) return;
-      this.applyState(0, false);
-      return;
-    }
-
+  /** Round once at the sampled clock, so cues and tracks see the same instant. */
+  private advanceTo(target: Big): void {
     const epoch = ++this._epoch;
-    let remaining = dt;
-    while (remaining > 0) {
-      const prev = this._time;
+    for (;;) {
+      const prev = this.time;
       const wasAtStart = this._atStart;
-      const space = this.duration - prev;
-      if (remaining < space) {
-        const next = prev + remaining;
-        this._atStart = false;
-        this._time = next;
-        remaining = 0;
-        if (!this.fireWindow(prev, next, wasAtStart, epoch)) return;
-      } else {
-        this._atStart = false;
-        this._time = this.duration;
-        if (!this.fireWindow(prev, this.duration, wasAtStart, epoch)) return;
-        remaining -= space;
-        this._time = 0;
-        this._atStart = true;
-      }
+      const atEnd = target.toNumber() >= this.duration;
+      this.cursor = atEnd ? ClipTime(this.duration) : target;
+      this._atStart = false;
+      if (!this.fireWindow(prev, this.time, wasAtStart, epoch)) return;
+      if (!atEnd || this.loop === "none" || this.duration === 0) break;
+      this.cursor = zero;
+      this._atStart = true;
+      target = target.minus(this.duration);
+      if (target.lte(0)) break;
     }
-    if (this._epoch !== epoch) return;
-    this.applyState(this._time, false);
+    this.applyState(this.time, false);
   }
 
   private collectEventsInTimeline(
@@ -931,11 +878,9 @@ export class UnifiedTimelinePlayer {
       });
     }
 
-    for (const { spec, nested, children, exclusiveEnd, hasEvents } of subclips) {
-      if (!nested || !hasEvents || end.lt(spec.start)) continue;
-      const entry = ClipTime(spec.start);
-      const exit = spec.duration === undefined ? undefined : entry.plus(spec.duration);
-      if (exit?.lt(start)) continue;
+    for (const clip of subclips) {
+      const { spec, nested, children, exclusiveEnd, hasEvents, entry, exit, shift } = clip;
+      if (!nested || !hasEvents || end.lt(entry) || exit?.lt(start)) continue;
       const left = start.lt(entry) ? entry : start;
       const right = exit?.lt(end) ? exit : end;
       const entryBoundary = left.gt(start) ? "include" : boundary;
@@ -943,13 +888,12 @@ export class UnifiedTimelinePlayer {
       if (left.eq(right) && (entryBoundary === "open" || !exits)) continue;
 
       // local = (parent - start) × speed + clipIn - cycle
-      const shift = ClipTime(spec.clipIn).minus(entry.times(spec.speed));
       const rawStart = left.times(spec.speed).plus(shift);
       const rawEnd = right.times(spec.speed).plus(shift);
       const sourceRate = rate.times(spec.speed);
       const sourceOffset = offset.times(spec.speed).plus(shift);
       const duration = ClipTime(nested.duration);
-      const loops = (spec.loop ?? nested.loop) === "loop" && nested.duration > 0;
+      const loops = clip.loops && nested.duration > 0;
       let localStart = loops ? rawStart.mod(duration) : rawStart;
       let cycle = rawStart.minus(localStart);
       // A normal wrap defers time zero to the next advance. A parent entering
@@ -1064,32 +1008,29 @@ export class UnifiedTimelinePlayer {
   private applySubClips(
     subclips: readonly SubClipRuntime[],
     parentFile: string,
-    parentTime: number,
+    parentTime: Big,
     scrub: boolean,
   ): void {
-    for (let i = 0; i < subclips.length; i++) {
-      const { spec, nested, colorBufs, children, end, exclusiveEnd } = subclips[i]!;
-      const active =
-        parentTime >= spec.start && (exclusiveEnd ? parentTime < end : parentTime <= end);
-      const localTime = active ? mapSubClipLocalTime(parentTime, spec, nested) : 0;
-
-      if (active && nested) {
+    const time = parentTime.toNumber();
+    for (const clip of subclips) {
+      const { spec, nested, colorBufs, children } = clip;
+      const source = subClipPosition(clip, parentTime);
+      const localTime = source?.toNumber() ?? 0;
+      if (source && nested) {
         this.applyTimelineTracks(nested, colorBufs, localTime, scrub);
-        if (children.length > 0) {
-          this.applySubClips(children, nested.file, localTime, scrub);
-        }
+        if (children.length) this.applySubClips(children, nested.file, source, scrub);
       }
 
       this.adapters.get(spec.target.kind)?.applySubClip?.(spec.target, {
         timeline: parentFile,
-        time: parentTime,
+        time,
         localTime,
         clip: spec.clip,
         start: spec.start,
         ...(spec.duration !== undefined && { duration: spec.duration }),
         clipIn: spec.clipIn,
         speed: spec.speed,
-        active,
+        active: source !== undefined,
         scrub,
       });
     }
@@ -1108,7 +1049,8 @@ export class UnifiedTimelinePlayer {
     }
 
     this.applyTimelineTracks(this.timeline, this.colorBufs, time, scrub);
-    this.applySubClips(this.subclips, this.timeline.file, time, scrub);
+    if (this.subclips.length)
+      this.applySubClips(this.subclips, this.timeline.file, ClipTime(time), scrub);
 
     for (let i = 0; i < this.uniqueAdapters.length; i++) {
       this.uniqueAdapters[i]!.endApply?.(context);

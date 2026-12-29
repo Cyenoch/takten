@@ -193,7 +193,7 @@ export function compileSpatialSequence(
       const { span } = timelineKeyAt(entries, step);
       const duration = span.duration!;
       if (step < span.start || step >= span.start + duration) return;
-      return { ...span, duration, localTime: mapSubClipLocalTime(step, span, undefined) };
+      return { ...span, duration, localTime: mapSubClipLocalTime(step, span) };
     },
     cameraAt(step, resolve, stage) {
       const { camera } = shotAt(step);

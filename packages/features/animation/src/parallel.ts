@@ -330,6 +330,7 @@ export class ParallelMachines implements AnimationLayerApi {
           layer +
           " requires a literal weight in [0, 1]",
       );
+    if (Object.is(this.world.getField(b.slot, AnimationLayerState3D, "weight"), weight)) return;
     this.world.setField(b.slot, AnimationLayerState3D, "weight", weight);
     this.animator.models.invalidateLayers(actor);
   }
@@ -349,10 +350,13 @@ export class ParallelMachines implements AnimationLayerApi {
           " invalid parameter " +
           name,
       );
-    this.world.mutate(b.slot, AnimationStateMachine, (m) =>
-      m.parameters.set(machine.parameterNames.indexOf(name), Number(value)),
-    );
-    this.animator.models.invalidateLayers(actor);
+    const index = machine.parameterNames.indexOf(name);
+    const next = Number(value);
+    this.world.mutate(b.slot, AnimationStateMachine, (m) => {
+      if (Object.is(m.parameters.get(index), next)) return;
+      m.parameters.set(index, next);
+      this.animator.models.parameterChanged(actor, machine, index, b.slot);
+    });
   }
   triggerLayer(actor: EntityId, layer: string, trigger: string) {
     const b = this.write(actor, layer, "triggerLayer");

@@ -401,7 +401,7 @@ export function machineParameters<P extends MachineParamsSchema>(
 
   /** Returns the value the parameter had, after storing `value` if there is one. */
   const access = (e: EntityId, name: string, value?: number): number => {
-    currentMachine();
+    const definition = currentMachine();
     const index = paramIndices.get(name) ?? -1;
     if (index < 0) throw new Error(`[animation] the state machine has no parameter "${name}"`);
     const row = world.indexOf(e, AnimationStateMachine);
@@ -414,7 +414,7 @@ export function machineParameters<P extends MachineParamsSchema>(
         const before = mParams[at]!;
         if (value !== undefined && !Object.is(value, before)) {
           world.col(AnimationStateMachine, "parameters")[at] = value;
-          animator.models.invalidateLayers(e);
+          animator.models.parameterChanged(e, definition, index);
         }
         return before;
       }

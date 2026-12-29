@@ -355,7 +355,7 @@ export function createSpatialAudioPlayer(
       const handle = assets.byPath("sound", span.clip);
       if (assets.status(handle).state !== "loaded") continue;
       const id = mixer.play(handle, {
-        from: mapSubClipLocalTime(step, span, undefined) / sequence.stepRate,
+        from: mapSubClipLocalTime(step, span) / sequence.stepRate,
         duration: ((end - step) * span.speed) / sequence.stepRate,
         pitch: span.speed,
         priority,

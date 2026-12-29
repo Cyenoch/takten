@@ -26,10 +26,11 @@ import {
   AnimationPlayer,
   AnimationStateMachine,
   MAX_LAYERS,
+  type LayerView,
 } from "./components";
 import type { AnimationsApi } from "./library";
 import type { LayerBlend } from "./layerPlan";
-import type { Machine } from "./machine";
+import type { Machine, Motion } from "./machine";
 import { machineModel, sceneKey } from "./modelLibrary";
 import type { ModelBindingData } from "./modelData";
 import type { ModelControl3D } from "./modelIk";
@@ -74,9 +75,17 @@ const ModelPoseRestore = defineRuntimeResource("ModelPoseRestore", {
   afterRestore: (rebuild: () => void) => rebuild(),
 });
 
+interface MachineFade {
+  readonly source: number[];
+  readonly time: number[];
+  readonly weights: number[];
+  readonly prior: number[];
+}
+
 interface Actor {
   status: "pending" | "solving" | "unconstrained" | "ready";
   readonly layers: ModelContribution[];
+  fades?: MachineFade[];
   readonly intervals: Map<number, ModelInterval>;
   readonly available: ModelInterval[];
   readonly fixed: ModelPose;
@@ -92,6 +101,19 @@ interface Actor {
 
 function compatible(pose: ModelPose, binding: ModelBindingData): boolean {
   return pose.source === binding.source && sceneKey(pose.sceneData) === sceneKey(binding.scene);
+}
+
+/** Transition conditions and speeds affect the next advance, not the current motion sample. */
+function samplesParameter(motion: Motion, index: number): boolean {
+  if (motion.kind === "clip") return motion.at === index;
+  if (motion.kind === "add")
+    return (
+      motion.weight === index ||
+      samplesParameter(motion.base, index) ||
+      samplesParameter(motion.delta, index)
+    );
+  if (!motion.fadeSteps && (motion.x === index || motion.y === index)) return true;
+  return motion.motions.some((child) => samplesParameter(child, index));
 }
 const empty: readonly never[] = [];
 
@@ -128,6 +150,7 @@ export function releaseCapture(world: World, entity: EntityId) {
 
 export class ModelPlayback {
   private readonly actors = new Map<EntityId, Actor>();
+  private readonly edits = new Set<Actor>();
   private readonly presentationInputs = new Map<EntityId, readonly ModelContact3D[]>();
   private machines = new WeakMap<Machine, ModelBindingData | null>();
   private readonly spatial: boolean;
@@ -160,14 +183,14 @@ export class ModelPlayback {
             SocketAttachment3D,
           ].map((component) => world.query(With(component)))
         : [];
-    if (fixedInputs) {
+    if (world === app.world) {
       // Both paths see the completed tick, before gameplay can change the next step's inputs.
       const commit = () => {
         if (!this.library.hasModelClips) return;
         this.solveControls("commit");
       };
       app.onAfterStep(commit);
-      world.setResource(ModelPoseRestore, commit);
+      if (fixedInputs) world.setResource(ModelPoseRestore, commit);
     }
     if (components.has(ModelAnimation3D.name))
       world.onAdd(ModelAnimation3D, (_, entity) => {
@@ -232,6 +255,7 @@ export class ModelPlayback {
     if (this.restored === this.world.restoreCount && this.revision === this.library.revision)
       return;
     this.actors.clear();
+    this.edits.clear();
     if (this.revision !== this.library.revision) this.machines = new WeakMap();
     this.restored = this.world.restoreCount;
     this.revision = this.library.revision;
@@ -242,6 +266,7 @@ export class ModelPlayback {
     this.refresh();
     this.epoch = this.app.timelineEpoch;
     for (const actor of this.actors.values()) {
+      if (actor.fades) for (const fade of actor.fades) if (fade) fade.weights.length = 0;
       for (const interval of actor.intervals.values()) actor.available.push(interval);
       actor.intervals.clear();
       actor.alpha = 1;
@@ -386,19 +411,79 @@ export class ModelPlayback {
     });
   }
 
-  /** Rebuild from the Arena on the next sample. Only a restarted clock loses its interval. */
+  /** Commands can arrive before gameplay reads the last committed socket. */
+  private edited(actor: Actor) {
+    if (this.world === this.app.world && this.app.isStepping) this.edits.add(actor);
+    else actor.count = 0;
+  }
+
+  begin(entity: EntityId) {
+    this.refresh();
+    const actor = this.actors.get(entity);
+    if (!actor) return;
+    this.edits.delete(actor);
+    actor.count = actor.baseCount = 0;
+  }
+
+  parameterChanged(entity: EntityId, machine: Machine, index: number, owner = entity) {
+    if (!this.actors.has(entity)) return;
+    const name = machine.parameterNames[index]!;
+    if (typeof machine.parameters[name] !== "number") return;
+    if (
+      machine.layers?.some((layer) => layer.weight === name) ||
+      this.world.read(owner, AnimationStateMachine, (stack) => {
+        for (let i = 0; i < stack.depth; i++)
+          if (samplesParameter(machine.states[stack.source.get(i)]!.motion, index)) return true;
+        return false;
+      })
+    )
+      this.invalidateLayers(entity);
+  }
+
+  /** Rebuild from the Arena on publication. Only a restarted clock loses its interval. */
   invalidateLayers(entity: EntityId, restartedSlot?: number) {
     this.refresh();
     const actor = this.actors.get(entity);
     if (!actor) return;
-    actor.count = actor.baseCount = 0;
-    if (restartedSlot !== undefined) actor.intervals.delete(restartedSlot);
+    this.edited(actor);
+    actor.baseCount = 0;
+    if (restartedSlot !== undefined) {
+      const fade = actor.fades?.[0];
+      if (fade) fade.weights.length = 0;
+      actor.intervals.delete(restartedSlot);
+    }
+  }
+
+  /** A machine compacts its stack as soon as a fade completes. Display still owns both ends. */
+  retainFade(
+    entity: EntityId,
+    order: number,
+    stack: LayerView,
+    weights: number[],
+    prior: number[],
+  ) {
+    const actor = this.actors.get(entity);
+    if (!actor) return;
+    const fades = (actor.fades ??= []);
+    const fade = (fades[order] ??= { source: [], time: [], weights: [], prior: [] });
+    fade.weights.length = stack.depth;
+    for (let i = 0; i < stack.depth; i++) {
+      fade.source[i] = stack.source.get(i);
+      fade.time[i] = stack.time.get(i);
+      fade.weights[i] = weights[i]!;
+      fade.prior[i] = prior[i]!;
+    }
+  }
+
+  fade(entity: EntityId, order: number) {
+    const fade = this.actors.get(entity)?.fades?.[order];
+    return fade?.weights.length ? fade : undefined;
   }
 
   invalidateShots(entity: EntityId, restartedClip?: number) {
     const actor = this.actors.get(entity);
     if (!actor) return;
-    actor.count = 0;
+    this.edited(actor);
     if (restartedClip !== undefined) actor.intervals.delete(-restartedClip);
   }
 
@@ -462,6 +547,8 @@ export class ModelPlayback {
 
   /** Targets may move while the playhead holds, or refer to a later actor's socket. */
   solveControls(phase: "animate" | "commit" = "animate") {
+    for (const actor of this.edits) actor.count = 0;
+    this.edits.clear();
     if (!this.controls && !this.contacts && !this.presentationInputs.size) return;
     this.refresh();
     for (const [entity, actor] of this.actors)

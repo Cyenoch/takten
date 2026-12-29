@@ -21,8 +21,11 @@ import {
   AnimationPlayer,
   AnimationStateMachine,
   Animations,
+  animationLayers,
+  currentState,
   defineMachine,
   enterState,
+  machineParameters,
   modelPoseOf,
   modelSocketOf,
   presentationAnimation,
@@ -406,6 +409,115 @@ test("a late gesture preserves the final display interval of a base fade", () =>
   expect(modelSocketOf(app, actor, "tip", 0).m03).toBeCloseTo(0.15, 8);
   expect(modelSocketOf(app, actor, "tip", 0.5).m03).toBeCloseTo(0.07625, 8);
   expect(modelSocketOf(app, actor, "tip").m03).toBe(0);
+});
+
+test("a late parallel edit preserves the outgoing base clock through the last fade interval", () => {
+  const { app } = actors();
+  const { world } = app;
+  const library = app.get(Animations);
+  library.defineMachine(
+    "carry",
+    defineMachine({
+      initial: "lift",
+      params: { height: 0.5 },
+      states: { lift: { clip: "hold", at: "height" } },
+    }),
+  );
+  const machine = library.defineMachine(
+    "walker",
+    defineMachine({
+      initial: "move",
+      params: { hit: "trigger" },
+      states: {
+        move: { clip: "hold" },
+        stand: { clip: "hold", transitions: [{ to: "move", when: ({ params }) => params.hit }] },
+      },
+      layers: [
+        {
+          id: "carry",
+          machine: "carry",
+          mode: "additive",
+          reference: "rest",
+          weight: 1,
+          speed: 1,
+          events: "none",
+        },
+      ],
+    }),
+  );
+  const actor = world.spawn();
+  world.add(actor, AnimationStateMachine, { machine });
+  const params = machineParameters(app, machine);
+  const layers = animationLayers(app);
+  app.step();
+  seek(app, actor, 0.5, { sampleNow: true });
+  enterState(app, actor, "stand", { fade: 4 / 60 });
+  app.stepN(3);
+  app.schedule.addSystem("postUpdate", "adjustCarry", () => {
+    if (world.tick !== 4) return;
+    params.trigger(actor, "hit");
+    layers.setLayerWeight(actor, "carry", 0.5);
+    layers.setLayerParameter(actor, "carry", "height", 0.75);
+  });
+  app.step();
+  const tip = (alpha?: number) => modelSocketOf(app, actor, "tip", alpha).m03;
+  const carry = 0.75 * 0.3 * 0.5;
+  expect(tip(0)).toBeCloseTo(0.04875 + carry, 8);
+  expect(tip(0.5)).toBeCloseTo(0.031875 + carry, 8);
+  expect(tip(0.999)).toBeCloseTo(0.01503375 + carry, 8);
+  expect(tip()).toBeCloseTo(0.015 + carry, 8);
+  world.restore(world.snapshot());
+  expect(tip()).toBeCloseTo(0.015 + carry, 8);
+  app.step();
+  expect(currentState(app, actor)).toBe("move");
+});
+
+test("preUpdate playback requests keep the last committed socket until animation runs", () => {
+  const { app, hold } = actors((world) =>
+    world.getField(support, Transform3D, "y") ? [moveRoot(2)] : [],
+  );
+  const { world } = app;
+  const actor = world.spawn();
+  const support = world.spawn();
+  addTransform3D(world, support);
+  const machine = app.get(Animations).defineMachine(
+    "react",
+    defineMachine({
+      initial: "move",
+      params: { hit: "trigger", rate: 1 },
+      states: {
+        move: {
+          clip: "hold",
+          speed: "rate",
+          transitions: [{ to: "react", when: ({ params }) => params.hit }],
+        },
+        react: { clip: "hold" },
+      },
+    }),
+  );
+  world.add(actor, AnimationStateMachine, { machine });
+  const params = machineParameters(app, machine);
+  app.stepN(2);
+  const checkpoint = world.snapshot();
+  const tip = () => modelSocketOf(app, actor, "tip").m03;
+  app.schedule.addSystem("preUpdate", "react", () => {
+    world.set(support, Transform3D, { y: 1 });
+    params.trigger(actor, "hit");
+    expect(tip()).toBe(0.005);
+    params.set(actor, "rate", 2);
+    playOneShot(app, actor, hold, { additive: true, speed: -1 });
+    world.set(support, Transform3D, { x: tip() });
+  });
+  const fire = () => {
+    app.step();
+    expect(world.getField(support, Transform3D, "x")).toBe(0.005);
+    expect(currentState(app, actor)).toBe("react");
+    expect(tip()).toBeCloseTo(2.3, 8);
+    return world.stateHash();
+  };
+  const expected = fire();
+  world.restore(checkpoint);
+  expect(fire()).toBe(expected);
 });
 
 test("a restored socket uses the rebuilt support before the next input replaces it", () => {

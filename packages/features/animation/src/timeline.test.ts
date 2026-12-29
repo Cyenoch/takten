@@ -702,6 +702,33 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
     expect(player.time).toBe(0.8);
   });
 
+  test("advancing and scrubbing sample the same discrete key as the closing cue", () => {
+    const target = { kind: "subclip", id: "overlay", property: "timeline" };
+    const clip = { target, clip: "panel", start: 0.1, duration: 0.2 };
+    const panel = validateTimeline({
+      duration: 0.2,
+      markers: [{ time: 0.2, name: "shown" }],
+      tracks: [
+        { target: { kind: "ui", id: "panel", property: "visible" }, keys: { 0: false, 0.2: true } },
+      ],
+    });
+    for (const root of [{ subclips: [clip] }, { duration: 1, subclips: [clip] }]) {
+      const values: unknown[] = [];
+      const events: string[] = [];
+      const player = createUnifiedTimelinePlayer(compileTimelineDoc(root), {
+        subclips: { panel },
+        adapters: { ui: { apply: (_, value) => values.push(value) } },
+        onMarker: (marker) => events.push(marker.name),
+      });
+      player.seek(0.1, { scrub: true });
+      player.advance(0.2);
+      expect(player.time).toBe(0.3);
+      player.seek(0.3, { scrub: true });
+      expect(values).toEqual([false, true, true]);
+      expect(events).toEqual(["shown"]);
+    }
+  });
+
   test("a loop restart follows simultaneous cues even when the step spans the boundary", () => {
     const target = { kind: "subclip", id: "actor", property: "timeline" };
     const loop = { target, clip: "run", start: 0, speed: 1.1 };
