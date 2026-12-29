@@ -144,6 +144,7 @@ function installTimelineDom(viewportHeight: number, rulerWidth: number) {
           record.moveTos.push({ x, y, tx, ty });
         },
         lineTo() {},
+        roundRect() {},
         fill() {},
         stroke() {},
         fillRect(x: number, y: number, w: number, h: number) {
@@ -217,6 +218,65 @@ function makePointerEvent(
     ...extra,
   };
 }
+
+test("adjacent shot spans select their own start, including the first pixel of a cut", async () => {
+  const { Timeline } = await ensureCompiled();
+  const dom = installTimelineDom(104, 224);
+  const container = dom.doc.createElement("div");
+  dom.doc.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  const selected: number[] = [];
+  try {
+    await act(async () => {
+      root.render(
+        createElement(Timeline, {
+          label: "Sequence",
+          rows: [
+            {
+              id: "cuts",
+              times: [0, 1],
+              spans: [
+                { start: 0, end: 1, label: "Wide" },
+                { start: 1, end: 2, label: "Close" },
+              ],
+            },
+          ],
+          selected: new Map(),
+          active: null,
+          time: 0,
+          length: 2,
+          stepDt: 1 / 24,
+          words: { seconds: String, steps: String, at: String },
+          headWidth: 100,
+          corner: null,
+          menu: null,
+          head: () => "Shots",
+          onSeek() {},
+          onActivate() {},
+          onSelect: (keys) => selected.push(...keys.map((key) => key.time)),
+          onAdd() {},
+          onDragKeys: () => null,
+          onKeyDown() {},
+        }),
+      );
+    });
+    const grid = container.querySelector("[data-keys]")!;
+    const app = container.querySelector('[role="application"]')!;
+    const scale = Number(app.getAttribute("data-scale"));
+    const box = grid.getBoundingClientRect();
+    for (const at of [0.5, 1, 1.5]) {
+      const x = box.left + 12 + scale * at;
+      await act(async () => {
+        grid.dispatchEvent(makePointerEvent("pointerdown", x, box.top + 12));
+        grid.dispatchEvent(makePointerEvent("pointerup", x, box.top + 12));
+      });
+    }
+    expect(selected).toEqual([0, 1, 1]);
+  } finally {
+    await act(async () => root.unmount());
+    dom.cleanup();
+  }
+});
 
 describe("Timeline pinned category geometry & fold-button focus", () => {
   test("pins only left track-label cell and preserves fold-button DOM node & focus across pin, overscan, category handoff, and unpin", async () => {

@@ -1,4 +1,4 @@
-import { FXAA_NOTICE } from "./aaNotices";
+import { FXAA_NOTICE } from "@takten/render/aa";
 const DECLARATIONS = `#version 300 es
 precision highp float;
 precision highp sampler2D;

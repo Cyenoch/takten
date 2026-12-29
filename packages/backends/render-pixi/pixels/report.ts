@@ -17,3 +17,15 @@ export const close = (a: readonly number[][], b: readonly number[][]) =>
 
 export const median = (values: number[]) =>
   values.toSorted((a, b) => a - b)[values.length >> 1] as number;
+
+export function summary(values: number[]) {
+  const sorted = values.toSorted((a, b) => a - b);
+  const percentile = (p: number) => sorted[Math.ceil(sorted.length * p) - 1]!;
+  return {
+    samples: sorted.length,
+    p50: percentile(0.5),
+    p95: percentile(0.95),
+    p99: percentile(0.99),
+    max: sorted.at(-1),
+  };
+}

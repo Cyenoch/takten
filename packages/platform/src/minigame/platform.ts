@@ -20,6 +20,7 @@ import {
 } from "../shared";
 import { createSocket, createSocketSet } from "../socket";
 import {
+  MINI_GAME_MAX_ITEM_BYTES,
   Platform,
   type DisplayMetrics,
   type KeyEvent,
@@ -156,11 +157,14 @@ function createStorage({ api, name }: MiniGameHost): PlatformStorage {
       run,
       (detail) => new PlatformError({ detail, reason: reason ? reason(detail) : "io" }),
     );
-  const hasKey = (key: string) =>
+  const listKeys = () =>
     call<{ keys: readonly string[] }>("keys", (callbacks) => api.getStorageInfo(callbacks)).pipe(
-      Effect.map(({ keys }) => keys.includes(key)),
+      Effect.map(({ keys }) => keys),
     );
+  const hasKey = (key: string) => listKeys().pipe(Effect.map((keys) => keys.includes(key)));
   return {
+    maxItemBytes: MINI_GAME_MAX_ITEM_BYTES,
+    listKeys,
     get: Effect.fn("Platform.storage.get")(function* (key) {
       // Try reading directly first; only consult `getStorageInfo` when WeChat fails or Douyin returns "".
       const got = yield* Effect.result(

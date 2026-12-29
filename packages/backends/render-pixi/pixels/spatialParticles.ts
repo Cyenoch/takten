@@ -207,6 +207,7 @@ async function blendedBatches() {
         initial.views.every(
           (view) =>
             view.instances === 200 &&
+            view.surfaces?.particles === 200 &&
             view.captures === 0 &&
             view.batches?.length === 1 &&
             view.batches[0]!.draws === 1,
@@ -237,7 +238,9 @@ async function blendedBatches() {
       mixed?.views.length === 2 &&
         mixed.views.every(
           (view) =>
-            view.instances === 200 && view.batches?.filter((batch) => !batch.fallback).length === 2,
+            view.instances === 200 &&
+            view.surfaces?.particles === 200 &&
+            view.batches?.filter((batch) => !batch.fallback).length === 2,
         ) &&
         close(throughGlass, [
           [99, 137, 188],
@@ -521,6 +524,7 @@ async function flipbookParticles() {
     check(
       "one sheet draw clamps and blends independent frames 3 and 4 without edge bleed",
       first?.instances === 4 &&
+        first.surfaces?.particles === 4 &&
         first.captures === 0 &&
         first.batches?.length === 1 &&
         close(centers, expected) &&

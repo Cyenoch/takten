@@ -42,7 +42,7 @@ import {
   type NavigationOptions,
 } from "./index";
 import { PASSAGES, swapRooms } from "../bench/corridors";
-import { NavigationInternals } from "./contract";
+import { NavigationInternals, PathBuffer } from "./contract";
 
 const CELL = 10;
 type Point = readonly [number, number];
@@ -449,34 +449,14 @@ describe("multi-source and body-clearance flowField", () => {
     expect(settled).toBe(true);
 
     // Also verify raw device.beginSearch directly across interleaved shrunken evictions.
-    const rawInternals = app.get(NavigationInternals) as unknown as {
-      device: {
-        beginSearch: (
-          x0: number,
-          y0: number,
-          x1: number,
-          y1: number,
-          opts: { layers: number; radius: number; partial: boolean; maxCost: number },
-          out: { clear(): void; push(x: number, y: number, cost: number): void; partial: boolean },
-        ) => { lost: boolean; advance(most: number): boolean | undefined };
-      };
-    };
-    const points: number[] = [];
-    const outBuf = {
-      partial: false,
-      clear() {
-        points.length = 0;
-      },
-      push(x: number, y: number) {
-        points.push(x, y);
-      },
-    };
+    const rawInternals = app.get(NavigationInternals);
+    const outBuf = new PathBuffer();
     const search = rawInternals.device.beginSearch(
       15,
       15,
       305,
       305,
-      { layers: ~0, radius: 1.5 * CELL, partial: false, maxCost: Infinity },
+      { layers: ~0, radius: 1.5 * CELL, partial: false, maxCost: Infinity, floor: 0, goalFloor: 0 },
       outBuf,
     );
     expect(search.advance(2)).toBeUndefined();
@@ -485,7 +465,7 @@ describe("multi-source and body-clearance flowField", () => {
     }
     expect(search.lost).toBe(false);
     expect(search.advance(Infinity)).toBe(true);
-    expect(points.slice(-2)).toEqual([305, 305]);
+    expect([outBuf.x.at(-1), outBuf.y.at(-1), outBuf.floor.at(-1)]).toEqual([305, 305, 0]);
   });
 
   test("wholeField sizes buffers to active view.cols * view.rows instead of maxCells and stays bit-exact across room switches", () => {
@@ -557,6 +537,50 @@ describe("multi-source and body-clearance flowField", () => {
     // Earlier returned buffers were not aliased or mutated by subsequent room switches.
     expect(bytes(field1.dist).equals(bytes(snap1))).toBe(true);
   });
+});
+
+test("closing weighted ground leaves the search budget for new goals", () => {
+  const { app, nav, world } = build(
+    gridNavigation({ cols: 129, rows: 3, cellSize: CELL, areaOf: (x) => (x === 3 ? 0 : 2) }),
+    { 2: { cost: 1.5 } },
+    { searchBudget: 2 },
+  );
+  const waiting = spawnAgent(app, at(0, 0), { partial: false });
+  setDestination(world, waiting, ...at(4, 0));
+  app.stepN(10);
+  expect(status(app, waiting)).toBe(NAV_UNREACHABLE);
+  app.get(NavigationGrid).grid.setWalkable(100, 1, false);
+  for (let i = 0; i < 12; i++) {
+    app.step();
+    expect(nav.stats.nodes).toBe(0);
+  }
+  const other = spawnAgent(app, at(1, 1), { speed: 600 });
+  setDestination(world, other, ...at(2, 1));
+  app.step();
+  expect(status(app, other)).toBe(NAV_ARRIVED);
+});
+
+test("failed grid agents wait through closures and retry when a costlier area admits their layer", () => {
+  const {
+    app,
+    world,
+    grid: map,
+    nav,
+  } = grid(["...2".padEnd(129, "."), "...#".padEnd(129, ".")], {
+    2: { layers: 2 },
+    3: { layers: 3, cost: 2 },
+  });
+  const agent = spawnAgent(app, at(2, 0));
+  setDestination(world, agent, ...at(4, 0));
+  app.stepN(20);
+  expect(status(app, agent)).toBe(NAV_UNREACHABLE);
+  map.setWalkable(4, 1, false);
+  for (let step = 0; step < 12; step++) {
+    app.step();
+    expect(nav.stats.nodes).toBe(0);
+  }
+  map.setArea(3, 0, 3);
+  walk(app, agent, 30);
 });
 
 describe("large bodies on a grid", () => {
@@ -680,9 +704,34 @@ describe("large bodies on a grid", () => {
 
 for (const [backend, create] of Object.entries(BACKENDS)) {
   describe(`${backend} queries`, () => {
+    test("a wall edit retires a sliced reachability search before the next query", () => {
+      const { app, nav, world } = create(["..#..", "....."]);
+      const start = () => nav.beginReachability(...at(0, 0), ...at(4, 0), 100);
+      const search = start();
+      expect(search.advance(0)).toBeUndefined();
+      expect(search.advance(0)).toBeUndefined();
+      expect(search.nodes).toBe(0);
+      expect(search.advance(1)).toBeUndefined();
+      expect(search.advance(1)).toBeUndefined();
+      expect(search.nodes).toBe(1);
+      expect(search.reaches(...at(4, 0))).toBe(false);
+      const open = world.snapshot();
+      const mesh = app.tryGet(NavigationMesh);
+      if (mesh) mesh.bake(meshSource(["..#..", "..#.."]));
+      else app.get(NavigationGrid).grid.setWalkable(2, 1, false);
+      expect(search.lost).toBe(true);
+      expect(() => search.advance(100)).toThrow(/superseded/);
+      const blocked = start();
+      expect(blocked.advance(100)).toBe(false);
+      expect(blocked.reaches(...at(4, 0))).toBe(false);
+      world.restore(open);
+      expect(() => blocked.reaches(...at(4, 0))).toThrow(/superseded/);
+      expect(start().advance(100)).toBe(true);
+    });
+
     test("a path has no needless points and every leg is walkable", () => {
       const { nav } = create(WALL);
-      expect(nav.findPath(3, 3, 44, 7)!.points).toEqual([{ x: 44, y: 7, link: null }]);
+      expect(nav.findPath(3, 3, 44, 7)!.points).toEqual([{ x: 44, y: 7, floor: 0, link: null }]);
       const path = nav.findPath(...at(2, 2), ...at(4, 2))!;
       let [x, y] = at(2, 2);
       for (const p of path.points) {
@@ -1423,6 +1472,120 @@ for (const backend of ["grid", "mesh"]) {
         { searchBudget },
       );
 
+    test("edits beside a link that still carries the route", () => {
+      const row = "...#".padEnd(129, ".");
+      const { app, nav, world } = create([row, row, row], 1);
+      spawnLink(app, at(2, 0), at(4, 0), { bidirectional: false, travelCost: 0 });
+      const agent = spawnAgent(app, at(0, 0), { speed: 0 });
+      setDestination(world, agent, ...at(7, 0));
+      app.stepN(20);
+      world.set(agent, NavAgent, { speed: 60 });
+      const obstacle = spawnCircle(app, at(5, 2), 4, { carve: true });
+      for (let i = 0; i < 80; i++) {
+        if (i % 10 === 0) world.set(obstacle, NavObstacle, { carve: i % 20 === 0 });
+        app.step();
+        expect(nav.stats.nodes).toBe(0);
+      }
+      expect(status(app, agent)).toBe(NAV_ARRIVED);
+    });
+
+    test("which link closes on the far side of an impassable wall", () => {
+      const row = "...#".padEnd(129, ".");
+      const { app, nav, world } = create([row, row], 1);
+      const link = spawnLink(app, at(6, 0), at(7, 0));
+      spawnLink(app, at(6, 1), at(7, 1));
+      const agent = spawnAgent(app, at(0, 0), { partial: false });
+      setDestination(world, agent, ...at(7, 0));
+      app.stepN(12);
+      expect(status(app, agent)).toBe(NAV_UNREACHABLE);
+      world.set(link, NavLink, { enabled: false });
+      for (let i = 0; i < 20; i++) {
+        app.step();
+        expect(nav.stats.searches).toBe(0);
+      }
+    });
+
+    for (const crossing of ["ground", "link"]) {
+      test("who gets the first search after losing access to " + crossing, () => {
+        const row = crossing === "ground" ? "...2...." : "...#....";
+        const { app, nav, world } = create([row], 1);
+        nav.areas.set(2, { layers: 2 });
+        if (crossing === "link")
+          spawnLink(app, at(2, 0), at(4, 0), { layers: 2, bidirectional: false });
+        const agents = Array.from({ length: 2 }, () => {
+          const e = spawnAgent(app, at(0, 0), { layers: 3, partial: false, speed: 0 });
+          setDestination(world, e, ...at(7, 0));
+          return e;
+        });
+        app.stepN(30);
+        for (const e of agents) world.set(e, NavAgent, { speed: 1200 });
+        app.step();
+        for (const e of agents) {
+          expect(pos(app, e).x).toBe(25);
+          world.set(e, NavAgent, { layers: 1 });
+        }
+        app.stepN(20);
+        for (const e of agents) {
+          expect(pos(app, e).x).toBe(25);
+          expect(status(app, e)).toBe(NAV_UNREACHABLE);
+        }
+      });
+    }
+
+    test("who gets the first search after a wall closes across their path", () => {
+      const { app, nav, world } = create(["........", "........"], 1);
+      const agents = Array.from({ length: 2 }, () => {
+        const e = spawnAgent(app, at(0, 0), { partial: false, speed: 0 });
+        setDestination(world, e, ...at(7, 0));
+        return e;
+      });
+      app.stepN(16);
+      for (const e of agents) world.set(e, NavAgent, { speed: 1200 });
+      app.step();
+      for (const e of agents) expect(pos(app, e).x).toBe(25);
+      const mesh = app.tryGet(NavigationMesh);
+      if (mesh) mesh.bake(meshSource(["...#....", "........"]));
+      else app.get(NavigationGrid).grid.setWalkable(3, 0, false);
+      app.step();
+      expect(nav.stats.waiting).toBeGreaterThan(0);
+      for (const e of agents) expect(pos(app, e).x).toBe(25);
+      for (const e of agents) walk(app, e, 60);
+    });
+
+    test("other cells closing in the same block when a passage opens", () => {
+      const row = "...#".padEnd(129, ".");
+      const { app, nav, world } = create([row, row], 2);
+      const agents = [true, false].map((partial) => {
+        const e = spawnAgent(app, at(2, 0), { partial });
+        setDestination(world, e, ...at(4, 0));
+        return e;
+      });
+      app.stepN(30);
+      for (const e of agents) expect(status(app, e)).toBe(NAV_UNREACHABLE);
+
+      const mesh = app.tryGet(NavigationMesh);
+      if (mesh) mesh.bake(meshSource([".".repeat(129), "...###".padEnd(129, ".")]));
+      else {
+        const { grid } = app.get(NavigationGrid);
+        grid.setWalkable(3, 0, true);
+        grid.setWalkable(4, 1, false);
+        grid.setWalkable(5, 1, false);
+      }
+      const edited = world.snapshot();
+      const resume = () => {
+        for (let step = 0; step < 30; step++) {
+          app.step();
+          expect(nav.stats.nodes).toBeLessThanOrEqual(2);
+        }
+        for (const e of agents) expect(status(app, e)).toBe(NAV_ARRIVED);
+        return world.stateHash();
+      };
+      const hash = resume();
+      world.restore(edited);
+      expect(nav.findPath(...at(2, 0), ...at(4, 0))?.cost).toBe(20);
+      expect(resume()).toBe(hash);
+    });
+
     test("a search that was begun on the map of a discarded branch", () => {
       let unfinished = 0;
       for (let seed = 1; seed <= 12; seed++) {
@@ -1834,6 +1997,387 @@ test("a graph finds the cheapest way over open points and one-way connections", 
   expect(graph.closestPoint(9, 1, (p) => p !== 1)).toBe(0);
 });
 
+describe("grid path costs", () => {
+  test("an agent walking around a corner never takes a round trip through a nearby link", () => {
+    const from = at(3, 0);
+    const to = at(2, 2);
+    const a: Point = [29, 9];
+    const b: Point = [1, 1];
+    for (const { bidirectional, enterCost } of [
+      { bidirectional: true, enterCost: 0 },
+      { bidirectional: true, enterCost: 2 },
+      { bidirectional: false, enterCost: 0 },
+    ]) {
+      const { app, nav, world } = grid(["....", "...#", "...."]);
+      const walking = nav.findPath(...from, ...to);
+      const options = { bidirectional, travelCost: 0, enterCost };
+      spawnLink(app, a, b, options);
+      if (!bidirectional) spawnLink(app, b, a, options);
+      const entered: EntityId[] = [];
+      app.onStepEvent(NavLinkEntered, (event) => entered.push(event.link));
+      const e = spawnAgent(app, from);
+      setDestination(world, e, ...to);
+      walk(app, e, 100);
+      expect(entered).toEqual([]);
+      expect(nav.findPath(...from, ...to)).toEqual(walking);
+    }
+  });
+
+  test("a cycle back to an entrance cannot displace an affordable walk after a link", () => {
+    const { app, nav } = grid(["....2", ".####", "###.."], { 2: { cost: 2 } }, { cellSize: 1 });
+    const oneWay = { travelCost: 0, bidirectional: false };
+    const trip = [0.9, 1.5, 4.9, 0.9] as const;
+    const first = spawnLink(app, [0.9, 1.5], [0.9, 0.9], oneWay);
+    spawnLink(app, [2.5, 0.5], [4.5, 2.9], oneWay);
+    spawnLink(app, [4.5, 2.9], [3.1, 2.5], oneWay);
+    spawnLink(app, [3.1, 2.5], [2.5, 0.5], oneWay);
+    // After the first crossing, walk 3.1 on normal ground and 0.9 on double-cost ground.
+    const path = nav.findPath(...trip);
+    expect(path?.cost).toBeCloseTo(4.9, 8);
+    expect(path?.points.flatMap((p) => (p.link ? [p.link] : []))).toEqual([first]);
+    expect(nav.findPath(...trip, { maxCost: 4.9 })).toEqual(path);
+    const search = nav.beginReachability(...trip, 4.9);
+    expect(search.advance(1)).toBeUndefined();
+    expect(search.advance(32)).toBe(true);
+    expect(nav.beginReachability(...trip, 4.89).advance(32)).toBe(false);
+  });
+
+  test("a cheaper arrival that would have to double back leaves a legal transfer available", () => {
+    const from = at(3, 0);
+    const to = at(2, 2);
+    const near: Point = [29, 9];
+    const far: Point = [1, 1];
+    const oneWay = { bidirectional: false, travelCost: 0 };
+    for (const transfer of [0, 0.1]) {
+      const { app, nav, world } = grid(["....", "...#", "...."]);
+      const first = spawnLink(app, from, far, { ...oneWay, enterCost: 8 });
+      const route = [first];
+      // Walking to the near end and crossing costs less than 8, but rules out returning there.
+      if (transfer === 0) route.push(spawnLink(app, far, near, { travelCost: 0 }));
+      else {
+        spawnLink(app, near, far, oneWay);
+        route.push(spawnLink(app, [1 + transfer, 1], [1, 25], oneWay));
+        route.push(spawnLink(app, [1, 25], near, oneWay));
+      }
+      const path = nav.findPath(...from, ...to, { maxCost: 25 });
+      expect(path?.cost).toBeCloseTo(8 + transfer + Math.hypot(4, 16), 8);
+      expect(nav.findPath(...from, ...to)).toEqual(path);
+      expect(nav.beginReachability(...from, ...to, 25).advance(32)).toBe(true);
+      const entered: EntityId[] = [];
+      app.onStepEvent(NavLinkEntered, (event) => entered.push(event.link));
+      const e = spawnAgent(app, from);
+      setDestination(world, e, ...to);
+      walk(app, e, 100);
+      expect(entered).toEqual(route);
+    }
+  });
+
+  test("arrivals at the same exit compete on the smoothed cost between crossings", () => {
+    const { app, nav } = grid([".#....#..."]);
+    const oneWay = { travelCost: 0, bidirectional: false };
+    const first = spawnLink(app, at(0, 0), [27.5, 7.5], oneWay);
+    const second = spawnLink(app, [57.5, 7.5], at(7, 0), oneWay);
+    spawnLink(app, at(0, 0), at(7, 0), { ...oneWay, enterCost: 30.5 });
+    const trip = [...at(0, 0), ...at(9, 0)] as const;
+    const path = nav.findPath(...trip);
+    expect(path?.cost).toBe(50);
+    expect(path?.points.map((p) => p.link)).toEqual([null, first, null, second, null]);
+    expect(nav.findPath(...trip, { maxCost: 50 })).toEqual(path);
+    expect(nav.beginReachability(...trip, 50).advance(20)).toBe(true);
+  });
+
+  test("the cost of a clear weighted segment is independent of a distant entrance", () => {
+    const { app, nav } = grid(["..2..", ".#...", "....."], { 2: { cost: 5 } }, { cellSize: 1 });
+    const trip = [0.1, 0.5, 2.5, 1.1] as const;
+    const walking = nav.findPath(...trip);
+    spawnLink(app, [4.1, 0.5], [4.1, 1.5], { travelCost: 0 });
+    expect(nav.findPath(...trip)).toEqual(walking);
+    expect(nav.findPath(...trip, { maxCost: 2.9 })?.cost).toBeCloseTo(2.886174, 6);
+    expect(nav.beginReachability(...trip, 2.9).advance(16)).toBe(true);
+  });
+
+  test("an affordable crossing settles before exhausting the ground on this side of the wall", () => {
+    const { app, nav } = build(
+      gridNavigation({
+        cols: 256,
+        rows: 256,
+        cellSize: CELL,
+        areaOf: (col) => col !== 128,
+      }),
+    );
+    const from = at(127, 128);
+    const to = at(129, 128);
+    const bridge = spawnLink(app, from, to, { travelCost: 0, bidirectional: false });
+    const search = nav.beginReachability(...from, ...to, 5000);
+    expect(search.advance(1)).toBeUndefined();
+    expect(search.advance(2)).toBe(true);
+    app.world.set(bridge, NavLink, { travelCost: 1 });
+    expect(nav.beginReachability(...from, ...to, 5000).advance(2)).toBe(true);
+    app.world.set(bridge, NavLink, { enterCost: CELL });
+    expect(nav.beginReachability(...from, ...to, 5000).advance(32)).toBe(true);
+    app.world.set(bridge, NavLink, { travelCost: 0, enterCost: 0 });
+    spawnLink(app, at(0, 0), at(255, 0), { travelCost: 0 });
+    expect(nav.beginReachability(...from, ...to, 5000).advance(2)).toBe(true);
+  });
+
+  test("only the budget left after a toll can expand the walk from a remote exit", () => {
+    const { app, nav } = build(
+      gridNavigation({
+        cols: 128,
+        rows: 128,
+        cellSize: 1,
+        areaOf: (col, row) => (col < 2 ? row === 0 : col !== 2 && col !== 126),
+      }),
+    );
+    spawnLink(app, [0.5, 0.5], [125.5, 0.5], {
+      bidirectional: false,
+      travelCost: 0,
+      enterCost: 254,
+    });
+    const search = nav.beginReachability(0.5, 0.5, 127.5, 0.5, 256);
+    expect(search.advance(32)).toBe(false);
+  });
+
+  test("a row of free two-way crossings and an expensive last walk fit one search budget", () => {
+    const {
+      app,
+      nav,
+      grid: cells,
+    } = grid([".".repeat(48) + "22222."], { 2: { cost: 5 } }, { cellSize: 1 });
+    for (let x = 0.5; x < 48; x += 3) spawnLink(app, [x, 0.5], [x + 2, 0.5], { travelCost: 0 });
+    const trip = [0.5, 0.5, 53.5, 0.5] as const;
+    expect(nav.beginReachability(...trip, 41).advance(2000)).toBe(true);
+    expect(nav.beginReachability(...trip, 40.9).advance(2000)).toBe(false);
+    cells.setWalkable(48, 0, false);
+    expect(nav.beginReachability(...trip, 80).advance(128)).toBe(false);
+  });
+
+  test("a partial walk spends its budget even when it could pay the toll alone", () => {
+    const { app, nav } = grid([".........."], undefined, { cellSize: 1 });
+    const link = spawnLink(app, [1.5, 0.5], [9.5, 0.5], {
+      bidirectional: false,
+      travelCost: 0,
+      enterCost: 2,
+    });
+    const walk = (maxCost: number) => nav.findPath(0.5, 0.5, 9.5, 0.5, { maxCost, partial: true })!;
+    for (const budget of [1.99, 2, 2.99]) {
+      const path = walk(budget);
+      expect(path.partial).toBe(true);
+      expect(path.points).toEqual([
+        { x: expect.closeTo(0.5 + budget, 6), y: 0.5, floor: 0, link: null },
+      ]);
+    }
+    expect(walk(3).points.map((p) => p.link)).toContain(link);
+  });
+
+  test("a partial walk around a corner beats a visible finish beyond the budget of a link", () => {
+    const { app, nav } = grid(["......#.............", ".".repeat(20)], undefined, { cellSize: 1 });
+    const from: Point = [5.5, 0.5];
+    const find = () => nav.findPath(...from, 15.5, 1.5, { partial: true, maxCost: 5 })!;
+    const walking = find();
+    expect(walking.partial).toBe(true);
+    expect(walking.cost).toBeCloseTo(5, 6);
+    expect(walking.points.at(-1)!.x).toBeGreaterThan(9);
+    const link = spawnLink(app, from, [0.5, 1.5], { bidirectional: false, travelCost: 0 });
+    expect(find()).toEqual(walking);
+    app.world.set(link, NavLink, { endX: 5.5, enterCost: 4.9, bidirectional: true });
+    expect(find()).toEqual(walking);
+  });
+
+  test("an isolated goal keeps the affordable walk from each side of a crossing", () => {
+    const { app, nav } = grid(["..#.", "##..", "...."], undefined, { cellSize: 1 });
+    const trip = [3.5, 0.5, 0.5, 0.5] as const;
+    const options = { partial: true, maxCost: 2 };
+    const walking = nav.findPath(...trip, options)!;
+    spawnLink(app, [3.5, 0.5], [2.5, 1.5], { bidirectional: false, enterCost: 0.5, travelCost: 0 });
+    const withLink = nav.findPath(...trip, options)!;
+    const goal = { x: 0.5, y: 0.5 };
+    expect(withLink.partial).toBe(true);
+    expect(withLink.cost).toBeLessThanOrEqual(2);
+    expect(gap(withLink.points.at(-1)!, goal)).toBeLessThanOrEqual(
+      gap(walking.points.at(-1)!, goal),
+    );
+  });
+
+  test("a cheaper arrival at the same exit can still approach the near side of a wall", () => {
+    const { app, nav } = grid(["...#.", "##.##", "...#."], undefined, { cellSize: 1 });
+    const from: Point = [4.5, 2.5];
+    const exit: Point = [1.5, 2.5];
+    const find = () => nav.findPath(...from, 0.5, 0.5, { partial: true, maxCost: 1.5 })!;
+    const oneWay = { bidirectional: false, travelCost: 0 };
+    spawnLink(app, from, exit, { ...oneWay, enterCost: 0.5 });
+    const paid = find();
+    const free = spawnLink(app, from, exit, oneWay);
+    const path = find();
+    expect(path.points.map((p) => p.link)).toContain(free);
+    const goal = { x: 0.5, y: 0.5 };
+    expect(gap(path.points.at(-1)!, goal)).toBeLessThanOrEqual(gap(paid.points.at(-1)!, goal));
+    expect(path.points.at(-1)!.y).toBeCloseTo(2, 2);
+  });
+
+  test("a partial crossing chain pays both tolls and the walk before entering mud", () => {
+    const { app, nav, world } = grid([".#.#.2.", ".#.#..."], { 2: { cost: 5 } }, { cellSize: 1 });
+    const oneWay = { bidirectional: false, travelCost: 0 };
+    const a = spawnLink(app, [0.5, 0.5], [2.5, 0.5], { ...oneWay, enterCost: 0.25 });
+    const b = spawnLink(app, [2.5, 1.5], [4.5, 0.5], { ...oneWay, enterCost: 0.75 });
+    const trip = [0.5, 0.5, 6.5, 0.5] as const;
+    const find = () => nav.findPath(...trip, { partial: true, maxCost: 3 })!;
+    const snapshot = world.snapshot();
+    const path = find();
+    expect(path.partial).toBe(true);
+    expect(path.cost).toBeCloseTo(3, 6);
+    expect(path.points.map((p) => p.link)).toEqual([null, a, null, b, null]);
+    expect(path.points.at(-1)).toEqual({ x: expect.closeTo(5.1, 6), y: 0.5, floor: 0, link: null });
+    const search = nav.beginReachability(...trip, 3);
+    expect(search.advance(1)).toBeUndefined();
+    expect(search.advance(32)).toBe(false);
+    world.set(b, NavLink, { enabled: false });
+    expect(find().points.at(-1)!.x).toBeLessThan(3);
+    world.restore(snapshot);
+    expect(find()).toEqual(path);
+  });
+
+  test("a partial walk takes a link when the approach and toll use the exact budget", () => {
+    const { app, nav } = grid(["..#..."], undefined, { cellSize: 1 });
+    const link = spawnLink(app, [1.25, 0.5], [3.5, 0.5], { enterCost: 0.08, travelCost: 0 });
+    const path = nav.findPath(0.5, 0.5, 5.5, 0.5, { partial: true, maxCost: 0.83 });
+    expect(path?.points).toEqual([
+      { x: 1.25, y: 0.5, floor: 0, link: null },
+      { x: 3.5, y: 0.5, floor: 0, link },
+    ]);
+  });
+
+  test("the approach to a link pays for the smoothed walk around a wall", () => {
+    const { app, nav } = grid(["..........", "..#......."], undefined, { cellSize: 1 });
+    spawnLink(app, [4.5, 1.5], [9.5, 1.5], { bidirectional: false, travelCost: 0, enterCost: 2 });
+    const path = nav.findPath(0.5, 1.5, 9.5, 1.5, { maxCost: 6, partial: true })!;
+    expect(path.cost).toBeCloseTo(6, 6);
+    expect(path.points.at(-1)!.x).toBeGreaterThan(5);
+    expect(nav.beginReachability(0.5, 1.5, 9.5, 1.5, 6.48).advance(40)).toBe(true);
+  });
+
+  test("a free shortcut reached from weighted ground gives a finite path", () => {
+    const { app, nav } = grid([".....2"], { 2: { cost: 2.5 } }, { cellSize: 1 });
+    spawnLink(app, [2.75, 0.5], [1.85, 0.5], { travelCost: 0, bidirectional: false });
+    const path = nav.findPath(5.15, 0.5, 0.01, 0.5, { maxCost: 5 });
+    expect(path?.cost).toBeCloseTo(4.465, 6);
+  });
+
+  test("connections landing in one cell include the walk from each exit", () => {
+    const { app, nav } = grid(["..#....."], undefined, { cellSize: 1 });
+    spawnLink(app, [0.9, 0.5], [4.1, 0.5], { travelCost: 0, bidirectional: false });
+    const near = spawnLink(app, [0.9, 0.5], [4.9, 0.5], {
+      travelCost: 0,
+      enterCost: 0.1,
+      bidirectional: false,
+    });
+    const path = nav.findPath(0.9, 0.5, 7.1, 0.5, { maxCost: 2.31 });
+    expect(path?.cost).toBeCloseTo(2.3, 6);
+    expect(path?.points.map((point) => point.link)).toContain(near);
+  });
+
+  test("a zero-cost transfer can finish inside the arrival cell", () => {
+    const { app, nav } = grid([".#."], undefined, { cellSize: 1 });
+    const oneWay = { travelCost: 0, bidirectional: false };
+    spawnLink(app, [0.5, 0.5], [2.1, 0.5], oneWay);
+    spawnLink(app, [2.1, 0.5], [2.9, 0.5], oneWay);
+    expect(nav.beginReachability(0.5, 0.5, 2.9, 0.5, 0).advance(8)).toBe(true);
+    expect(nav.beginReachability(2.1, 0.5, 2.9, 0.5, 0).advance(8)).toBe(true);
+    expect(nav.beginReachability(2.9, 0.5, 2.1, 0.5, 0).advance(8)).toBe(false);
+  });
+
+  test("a cheap link cannot displace a shorter walk near a cell edge", () => {
+    const { app, nav } = build(gridNavigation({ cols: 256, rows: 256, cellSize: 1 }));
+    const link = spawnLink(app, [0.5, 0.5], [1.5, 0.5], { bidirectional: false, travelCost: 0 });
+    for (const [startX, endX] of [
+      [0.5, 1.5],
+      [0.9, 1.9],
+      [0.8, 1.3],
+    ] as const) {
+      app.world.set(link, NavLink, { startX, endX });
+      const path = nav.findPath(0.9, 0.5, 1.1, 0.5, { maxCost: 0.25 });
+      expect(path?.cost).toBeCloseTo(0.2, 6);
+      expect(nav.findPath(0.9, 0.5, 1.1, 0.5)).toEqual(path);
+      expect(nav.beginReachability(0.9, 0.5, 1.1, 0.5, 0.25).advance(2)).toBe(true);
+    }
+    app.world.set(link, NavLink, { startX: 0.9, endX: 1.1 });
+    expect(nav.beginReachability(0.9, 0.5, 1.1, 0.5, 0).advance(2)).toBe(true);
+  });
+
+  test("even a small toll change invalidates a pending reachability query", () => {
+    const { app, nav, world } = grid([".#."]);
+    const from = at(0, 0);
+    const to = at(2, 0);
+    const link = spawnLink(app, from, to, { travelCost: 0, enterCost: 0.01 });
+    const version = nav.version;
+    const search = nav.beginReachability(...from, ...to, 0.015);
+    expect(search.advance(1)).toBeUndefined();
+    world.set(link, NavLink, { enterCost: 0.02 });
+    expect(search.lost).toBe(true);
+    expect(nav.version).not.toBe(version);
+    expect(nav.findPath(...from, ...to, { maxCost: 0.015 })).toBeNull();
+  });
+
+  test("equal total link prices take the same work after an edit", () => {
+    const { app, nav, world } = grid([".....#."], undefined, { cellSize: 1 });
+    const link = spawnLink(app, [2.5, 0.5], [1.5, 0.5], {
+      travelCost: 0,
+      enterCost: 1,
+      bidirectional: false,
+    });
+    const start = () => nav.beginReachability(4.5, 0.5, 6.5, 0.5, 2);
+    const pending = start();
+    expect(pending.advance(1)).toBeUndefined();
+    world.set(link, NavLink, { travelCost: 1, enterCost: 0 });
+    const fresh = start();
+    expect(fresh.advance(8)).toBe(false);
+    expect(pending.advance(fresh.nodes)).toBe(false);
+    expect(pending.nodes).toBe(fresh.nodes);
+  });
+
+  test("a short crossing pays for the distance on each side of the cell edge", () => {
+    const { nav } = grid([".2"], { 2: { cost: 3 } });
+    const path = (maxCost: number, partial = false) =>
+      nav.findPath(9.5, 5, 10.5, 5, { maxCost, partial });
+    expect(path(2)).toMatchObject({ cost: expect.closeTo(2, 6), partial: false });
+    expect(path(1.5)).toBeNull();
+    expect(path(1.5, true)!.cost).toBeCloseTo(1.5, 6);
+    const search = nav.beginReachability(9.5, 5, 10.5, 5, 2);
+    expect(search.advance(1)).toBeUndefined();
+    expect(search.advance(2)).toBe(true);
+    expect(search.advance(3)).toBe(true);
+    expect(search.reaches(10.5, 5)).toBe(true);
+    expect(search.reaches(11, 5)).toBe(false);
+  });
+
+  test("the cost limit applies to the smoothed detour around a wall", () => {
+    const { nav } = grid([".....", "..#.."]);
+    const from = at(0, 1);
+    const to = at(4, 1);
+    expect(nav.findPath(...from, ...to, { maxCost: 45 })?.cost).toBeCloseTo(44.72136, 5);
+    expect(nav.beginReachability(...from, ...to, 45).advance(10)).toBe(true);
+    expect(nav.beginReachability(...from, ...to, 44).advance(10)).toBe(false);
+  });
+
+  test("a zero cost limit permits a stationary point and a free one-way link", () => {
+    const { app, nav } = grid(["..#."], undefined, { cellSize: 0.1 });
+    const from: Point = [0.1, 0.05];
+    const to: Point = [0.35, 0.05];
+    expect(nav.findPath(...from, ...from, { maxCost: 0 })?.cost).toBe(0);
+    spawnLink(app, from, to, { travelCost: 0, bidirectional: false });
+    expect(nav.beginReachability(...from, ...to, 0).advance(4)).toBe(true);
+    expect(nav.beginReachability(...to, ...from, 0).advance(4)).toBe(false);
+  });
+
+  test("a short reachability search stays local even with a distant free link", () => {
+    const { app, nav } = grid([".".repeat(64) + "#."]);
+    spawnLink(app, at(0, 0), at(1, 0), { travelCost: 0 });
+    const search = nav.beginReachability(...at(63, 0), ...at(65, 0), 30);
+    expect(search.advance(8)).toBe(false);
+    expect(nav.beginReachability(631, 5, 632, 5, 2).advance(1)).toBe(true);
+  });
+});
+
 describe("grid cells", () => {
   test("A* goes around a wall by the shortest way and does not cut its corners", () => {
     // From (2, 2) to (4, 2): down past (3, 3), never diagonally around it.
@@ -1935,7 +2479,7 @@ describe("grid cells", () => {
     const { cells, grid: g, nav } = grid(RIVER);
     g.reset({ cols: 2, rows: 2, cellSize: 5, originX: 100 });
     expect(cells.findCellPath(8, 0)).toBeNull();
-    expect(nav.findPath(101, 1, 109, 9)!.points).toEqual([{ x: 109, y: 9, link: null }]);
+    expect(nav.findPath(101, 1, 109, 9)!.points).toEqual([{ x: 109, y: 9, floor: 0, link: null }]);
     expect(nav.findPath(101, 1, 1, 1)).toBeNull();
     expect(() => g.reset({ cols: 4, rows: 4, cellSize: 5 })).toThrow(/maxCells is 15/);
     expect(() => g.setWalkable(0.5, 0, false)).toThrow(/not a cell/);
@@ -1995,6 +2539,31 @@ function bellmanFord(
 }
 
 describe("mesh", () => {
+  test("a smaller mesh can still have a shorter passage through the same region", () => {
+    const polygons = [{ points: rect(0, 0, 100, 70) }];
+    const { app, mesh: map, world } = mesh({ polygons, holes: [rect(30, 0, 40, 60)] });
+    const e = spawnAgent(app, at(0, 0), { speed: 0 });
+    setDestination(world, e, ...at(7, 0));
+    app.step();
+    map.bake({ polygons, holes: [rect(30, 10, 40, 60), rect(40, 10, 60, 20)] });
+    app.stepN(12);
+    world.set(e, NavAgent, { speed: 60 });
+    walk(app, e, 80);
+  });
+
+  test("an additional hole leaves a failed route asleep", () => {
+    const { app, nav, mesh: map, world } = mesh(meshSource(RIVER));
+    const e = spawnAgent(app, at(0, 0), { partial: false });
+    setDestination(world, e, ...at(4, 0));
+    app.step();
+    expect(status(app, e)).toBe(NAV_UNREACHABLE);
+    map.bake(meshSource(["..#..", "..#.#", "..#.."]));
+    for (let i = 0; i < 12; i++) {
+      app.step();
+      expect(nav.stats.searches).toBe(0);
+    }
+  });
+
   // A C-shaped room with a slanted wall, and a triangular pillar.
   const ROOM: NavMeshSource = {
     polygons: [{ points: [0, 0, 200, 0, 200, 40, 60, 60, 60, 140, 200, 160, 200, 200, 0, 200] }],

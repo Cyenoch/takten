@@ -214,7 +214,8 @@ function mergedEntity(entity: ResolvedEntity): ResolvedEntity {
     : entity;
 }
 
-function build(
+/** Compile an already resolved document, preserving its authored presentation links by default. */
+export function buildResolvedScene(
   resolved: ResolvedDocument,
   registry: ComponentRegistry,
   mergedPreview = false,
@@ -282,7 +283,10 @@ function build(
  * reads without the registry. The same documents and registry always give the same text.
  */
 export function buildScene(file: string, options: BuildOptions): SceneData {
-  return build(resolveDocument(options.documents, options.registry, file), options.registry);
+  return buildResolvedScene(
+    resolveDocument(options.documents, options.registry, file),
+    options.registry,
+  );
 }
 
 /** @internal */
@@ -305,7 +309,7 @@ function compile<T>(
   const { documents, registry, resolveAsset } = options;
   const resolved = resolveDocument(documents, registry, file);
   const compiled = load(
-    build(resolved, registry, options.mergedPreview),
+    buildResolvedScene(resolved, registry, options.mergedPreview),
     loadOptions(registry, resolveAsset),
   );
   const { validateSpatialSpawn } = registry;

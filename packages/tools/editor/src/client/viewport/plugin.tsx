@@ -19,6 +19,9 @@ import {
 
 import {
   Button,
+  ColorInput,
+  dragValue,
+  FieldRow,
   Icon,
   IconButton,
   isComposing,
@@ -27,6 +30,7 @@ import {
   MenuChoice,
   MenuItems,
   MenuSeparator,
+  NumberField,
   ScrollFade,
   Select,
   Slider,
@@ -60,8 +64,11 @@ import { DragHudPill, ViewportStatusHud } from "./hud";
 import { modelChoices } from "./modelChoices";
 import { NavigationPreview, PlayNavigation } from "./navigationPanel";
 import type { SpatialView } from "./spatialView";
+import type { TerrainBrush } from "./terrainBrush";
 import { Values } from "./values";
 import { CollisionReview } from "./collisionReview";
+
+declare const ENGINE_GRAPHICS3D: boolean;
 
 /** What can be switched on and off in the edit view. */
 const SWITCHES = [
@@ -179,7 +186,19 @@ const styles = stylex.create({
   shotValue: { margin: 0, textAlign: "end", overflowWrap: "anywhere" },
   previewRow: { display: "flex", alignItems: "center", gap: space.m, fontSize: size.small },
   previewClip: { display: "flex", flexDirection: "column", gap: space.xs },
+  spatialPanel: { display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: space.xs },
   spatialBar: { flexWrap: "wrap" },
+  brushOptions: {
+    display: "flex",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: space.l,
+    maxWidth: "100%",
+    paddingInline: space.s,
+  },
+  brushModes: { display: "flex", flexWrap: "wrap", gap: space.xs },
+  brushMode: { paddingInline: space.m },
+  brushColor: { width: 108 },
   readout: { textAlign: "end", minWidth: "6ch" },
   selection: { top: "auto", bottom: space.l },
   prefab: { color: color.prefab },
@@ -703,6 +722,92 @@ function coordinates({ x, y, z }: Vec3) {
   return [x, y, z].map((n) => n.toFixed(2)).join(", ");
 }
 
+function TerrainTint({ brush }: { brush: TerrainBrush }) {
+  const { mode, color } = useStore(brush.options, (s) => s);
+  if (mode !== "paint") return null;
+  const hex = "#" + color.toString(16).padStart(6, "0");
+  const tint = (value: string) => brush.options.set({ color: Number.parseInt(value.slice(1), 16) });
+  return (
+    <div {...stylex.props(styles.brushColor)}>
+      <ColorInput
+        label={t.terrain.color}
+        value={hex}
+        onChange={tint}
+        onDrag={() => dragValue(hex, tint)}
+      />
+    </div>
+  );
+}
+
+function TerrainOptions({ brush }: { brush: TerrainBrush }) {
+  const words = t.terrain;
+  const { mode, shape, radius, strength } = useStore(brush.options, (s) => s);
+  const elevation = mode === "raise" || mode === "lower";
+  const resize = (radius: number) => brush.options.set({ radius });
+  const pressure = (strength: number) => brush.options.set({ strength });
+  return (
+    <Toolbar label={words.tool} style={styles.brushOptions}>
+      <div {...stylex.props(styles.brushModes)}>
+        {(["raise", "lower", "level", "smooth", "paint"] as const).map((value) => (
+          <Button
+            key={value}
+            look="quiet"
+            style={styles.brushMode}
+            title={value === "level" ? words.levelHint : undefined}
+            pressed={mode === value}
+            onClick={() => brush.options.set({ mode: value })}
+          >
+            {words[value]}
+          </Button>
+        ))}
+      </div>
+      <div {...stylex.props(styles.brushModes)}>
+        {(["circle", "square"] as const).map((value) => (
+          <IconButton
+            key={value}
+            icon={{
+              path:
+                value === "circle"
+                  ? "M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11"
+                  : "M3 3h10v10H3z",
+            }}
+            label={words[value]}
+            pressed={shape === value}
+            onClick={() => brush.options.set({ shape: value })}
+          />
+        ))}
+      </div>
+      <FieldRow alone="one">
+        <NumberField
+          label={words.radius}
+          unit="m"
+          unitPlacement="input"
+          min={0.001}
+          max={Infinity}
+          step={0.1}
+          value={radius}
+          onChange={resize}
+          onDrag={() => dragValue(radius, resize)}
+        />
+      </FieldRow>
+      <FieldRow alone="one">
+        <NumberField
+          label={words.strength}
+          unit={elevation ? "m" : "%"}
+          unitPlacement="input"
+          min={0}
+          max={1}
+          step={0.01}
+          scale={elevation ? 1 : 100}
+          value={strength}
+          onChange={pressure}
+          onDrag={() => dragValue(strength, pressure)}
+        />
+      </FieldRow>
+    </Toolbar>
+  );
+}
+
 function SpatialTools({
   view,
   spatial,
@@ -715,7 +820,7 @@ function SpatialTools({
   right: number;
 }) {
   const editor = useEditor();
-  const { mode, camera, projection, space, anchor, editShape, shot } = useStore(
+  const { mode, camera, projection, space, anchor, editShape, shot, terrainAvailable } = useStore(
     spatial.settings,
     (s) => s,
   );
@@ -735,12 +840,11 @@ function SpatialTools({
   const problem = useStore(view.problem, (s) => s.frame ?? s.document);
   const [navigation, setNavigation] = useState(false);
   const maps = editor.project.navigation3D?.filter((recipe) => recipe.scene === file);
-  return (
+  const brush = terrainAvailable && mode === "3d" && !problem ? spatial.terrain : undefined;
+  const painting = brush && tool === "terrain";
+  const tools = (
     <>
-      <Toolbar
-        label={t.viewport.tools}
-        style={[styles.bar, styles.spatialBar, styles.from(left, right)]}
-      >
+      <Toolbar label={t.viewport.tools} style={styles.spatialBar}>
         {mode !== "model" && (
           <Button look="quiet" onClick={() => spatial.setMode("2d")}>
             2D
@@ -761,6 +865,20 @@ function SpatialTools({
                   onClick={() => editor.viewport.set({ tool: id })}
                 />
               ))}
+            {brush && (
+              <Button
+                icon="brush"
+                look="quiet"
+                title={t.terrain.gestures}
+                pressed={tool === "terrain"}
+                onClick={() => {
+                  spatial.cancel();
+                  editor.viewport.set({ tool: tool === "terrain" ? "select" : "terrain" });
+                }}
+              >
+                {t.terrain.tool}
+              </Button>
+            )}
             {collider && owner && (
               <Button
                 look="quiet"
@@ -790,13 +908,15 @@ function SpatialTools({
                   {editShape ? "Collider" : "Transform"}
                 </Button>
               )}
-            <Button
-              look="quiet"
-              disabled={!!collider && tool === "scale"}
-              onClick={() => spatial.switchSpace()}
-            >
-              {collider && tool === "scale" ? "Local" : space === "world" ? "World" : "Local"}
-            </Button>
+            {!painting && (
+              <Button
+                look="quiet"
+                disabled={!!collider && tool === "scale"}
+                onClick={() => spatial.switchSpace()}
+              >
+                {collider && tool === "scale" ? "Local" : space === "world" ? "World" : "Local"}
+              </Button>
+            )}
             <Separator />
             <IconButton
               icon="grid"
@@ -804,13 +924,15 @@ function SpatialTools({
               pressed={grid}
               onClick={() => editor.viewport.set({ grid: !grid })}
             />
-            <IconButton
-              icon="snap"
-              label={t.viewport.snap}
-              pressed={snap}
-              onClick={() => editor.viewport.set({ snap: !snap })}
-            />
-            {!!maps?.length && (
+            {!painting && (
+              <IconButton
+                icon="snap"
+                label={t.viewport.snap}
+                pressed={snap}
+                onClick={() => editor.viewport.set({ snap: !snap })}
+              />
+            )}
+            {!painting && !!maps?.length && (
               <Button look="quiet" pressed={navigation} onClick={() => setNavigation(!navigation)}>
                 Navigation
               </Button>
@@ -826,7 +948,7 @@ function SpatialTools({
               onClick={() => view.frameSelection()}
             />
             <Button look="quiet" onClick={() => spatial.switchProjection()}>
-              {projection === "perspective" ? "Perspective" : "Orthographic"}
+              {t.viewport[projection]}
             </Button>
           </>
         )}
@@ -838,8 +960,17 @@ function SpatialTools({
             onClick={() => spatial.setMode(mode === "camera" ? "3d" : "camera")}
           />
         )}
+        {painting && <TerrainTint brush={brush} />}
       </Toolbar>
-      {navigation && mode === "3d" && !problem && !!maps?.length && (
+      {painting && <TerrainOptions brush={brush} />}
+    </>
+  );
+  return (
+    <>
+      <div {...stylex.props(styles.bar, styles.spatialPanel, styles.from(left, right))}>
+        {tools}
+      </div>
+      {navigation && !painting && mode === "3d" && !problem && !!maps?.length && (
         <NavigationPreview key={file} spatial={spatial} left={left} right={right} maps={maps} />
       )}
       {mode === "camera" && shot && !problem && (
@@ -1459,6 +1590,14 @@ export const createViewportPlugin = (log: ConsoleLog) =>
           const editor = yield* EditorServiceKey;
           const play = yield* PlayServiceKey;
           const owner = "editor-viewport";
+          if (
+            (typeof ENGINE_GRAPHICS3D === "undefined" || ENGINE_GRAPHICS3D) &&
+            editor.hasCommand("terrain.stroke")
+          ) {
+            const { terrainFiles } = yield* Effect.promise(() => import("./terrainFiles"));
+            if (editor.project.dataKinds.some((kind) => kind.suffix === terrainFiles.suffix))
+              yield* editor.dataFiles(terrainFiles, owner);
+          }
           const camera = new EditCamera(sessionStorage);
           const zoom = (factor?: number) => {
             const view = editor.view.state.current;

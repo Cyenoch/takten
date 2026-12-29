@@ -1,4 +1,10 @@
 import { defineComponent, f64, fixedArray, u32, type EntityId, type World } from "@takten/ecs";
+import {
+  PoseContacts,
+  type ModelContact3D,
+  type ModelContactResult,
+  type ResolvePartner,
+} from "./modelContacts";
 import type { ModelPose3D } from "@takten/graphics3d";
 import { affine3D, hashString, type Affine3D } from "@takten/math";
 import {
@@ -90,6 +96,8 @@ export class ModelPose extends PoseHierarchy implements ModelPose3D {
   readonly rig: number;
   readonly sockets = new Map<string, Affine3D>();
   results: readonly ModelControlResult[] = [];
+  contacts: readonly ModelContactResult[] = [];
+  private solver?: PoseContacts;
   sampledChannels = 0;
   private readonly captureOrder: readonly number[];
   private readonly sample: PoseHierarchy;
@@ -157,14 +165,18 @@ export class ModelPose extends PoseHierarchy implements ModelPose3D {
   }
 
   /** Sample normalized take phases without a World, clocks, captures or cue delivery. */
-  preview(layers: readonly ModelContribution[], controls: readonly ModelControl3D[] = []): void {
+  preview(
+    layers: readonly ModelContribution[],
+    controls: readonly ModelControl3D[] = [],
+    contacts: readonly ModelContact3D[] = [],
+  ): void {
     for (const { binding } of layers)
       if (binding.source !== this.source || sceneKey(binding.scene) !== sceneKey(this.sceneData))
         throw new Error(
           `[animation] ${this.source} cannot preview ${binding.source} scene "${binding.scene.name}"`,
         );
     this.mix(layers, 1);
-    this.complete(controls);
+    this.complete(controls, contacts);
   }
 
   private mix(layers: readonly ModelContribution[], alpha: number) {
@@ -251,6 +263,8 @@ export class ModelPose extends PoseHierarchy implements ModelPose3D {
     world: World,
     entity: EntityId,
     share: number,
+    contacts: readonly ModelContact3D[] = [],
+    resolve?: ResolvePartner,
   ) {
     this.mix(layers, alpha);
     if (share < 1 && world.has(entity, ModelPoseCapture)) {
@@ -269,17 +283,23 @@ export class ModelPose extends PoseHierarchy implements ModelPose3D {
         }
       });
     }
-    this.complete(controls);
+    this.complete(controls, contacts, resolve);
   }
 
-  private complete(controls: readonly ModelControl3D[]) {
+  private complete(
+    controls: readonly ModelControl3D[],
+    contacts: readonly ModelContact3D[],
+    resolve?: ResolvePartner,
+  ) {
     this.compose();
     // Keep the blended, root-stripped pose in the sampling scratch space. A capture
     // fades between these locals before applying the current controls once.
-    if (controls.length)
+    if (controls.length || contacts.length)
       for (let i = 0; i < this.nodes.length; i++)
         Object.assign(this.sample.nodes[i]!.local, this.nodes[i]!.local);
     this.results = controls.length ? applyModelControls(this, controls) : [];
+    if (contacts.length || this.solver)
+      this.contacts = (this.solver ??= new PoseContacts(this)).solve(contacts, resolve);
     for (const { matrix, parent, offset } of this.socketOffsets)
       affine3D.multiply(matrix, parent.global, offset);
   }
@@ -300,7 +320,8 @@ export class ModelPose extends PoseHierarchy implements ModelPose3D {
       let offset = 0;
       for (const i of this.captureOrder) {
         const node = this.nodes[i]!;
-        const local = this.results.length ? this.sample.nodes[i]!.local : node.local;
+        const local =
+          this.results.length || this.contacts.length ? this.sample.nodes[i]!.local : node.local;
         for (const field of poseFields) capture.values.set(offset++, local[field]);
         for (const weight of node.weights) capture.values.set(offset++, weight);
       }

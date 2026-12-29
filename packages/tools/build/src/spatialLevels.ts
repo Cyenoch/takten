@@ -5,13 +5,14 @@ import { Box3, InstancedMesh, Matrix4, Mesh, SkinnedMesh, Triangle, Vector3 } fr
 import { Octree } from "three/addons/math/Octree.js";
 import type { ConvertedAsset } from "./assets";
 import { bakeFingerprint, cachedBake, engineSourceInputs } from "./bakes";
-import { openModelGeometry } from "./modelGeometry";
+import { modelBindings, openModelGeometry } from "./modelGeometry";
 
 export function spatialLevels(scenes: Readonly<Record<string, SceneData>>) {
   return Object.values(scenes).flatMap(({ file, entities, presentation }) =>
     [...entities, ...(presentation?.entities ?? [])].flatMap(({ id, components }) => {
       const range = components.VisibilityRange3D;
       const model = components.Model3D;
+      const surface = components.Surface3D;
       const source = model?.source,
         base = range?.base;
       if (
@@ -30,6 +31,9 @@ export function spatialLevels(scenes: Readonly<Record<string, SceneData>>) {
           base: base.path,
           scene: String(model?.scene ?? ""),
           deviation: Number(range?.deviation),
+          ...((surface?.alphaMode === "blend" || surface?.alphaMode === "mask") && {
+            coverageSlot: String(surface.slot),
+          }),
         },
       ];
     }),
@@ -37,29 +41,34 @@ export function spatialLevels(scenes: Readonly<Record<string, SceneData>>) {
 }
 
 /** Read the delivered buffers, including their actual index, normalization and instance transforms. */
-async function triangles(path: string, asset: ConvertedAsset, scene: string) {
-  const { descriptor, loader } = await openModelGeometry(path, asset.file);
+async function triangles(path: string, asset: ConvertedAsset, scene: string, generated: boolean) {
+  const { descriptor, loader, gltf } = await openModelGeometry(path, asset.file);
   validateModelSelection3D(path, descriptor, { scene });
-  const model = await loader.parseAsync(JSON.stringify(descriptor.gltf), "");
-  const selected = model.scenes[descriptor.scenes.indexOf(scene || descriptor.defaultScene)]!;
+  // GLTFLoader only retains bindings for one scene. Ignore roots outside the selected one.
+  const name = scene || descriptor.defaultScene;
+  const selectedScene = gltf.at("scenes").item(descriptor.scenes.indexOf(name)).value;
+  const input = { ...descriptor.gltf, scene: 0, scenes: [selectedScene], animations: [] };
+  const { scene: selected, parser } = await loader.parseAsync(JSON.stringify(input), "");
+  const { nodeIndex, primitiveIndex } = modelBindings(descriptor, parser);
   selected.updateMatrixWorld(true);
-  const slots = new Map<string, Triangle[]>();
+  const slots = new Map<string, { material: string; faces: Triangle[] }>();
   selected.traverse((mesh) => {
     if (!(mesh instanceof Mesh)) return;
     if (mesh instanceof SkinnedMesh || mesh.morphTargetInfluences || Array.isArray(mesh.material))
       throw new Error(path + ": spatial levels require rigid triangle primitives");
     const material = mesh.material;
-    const key = JSON.stringify([
-      material.name,
-      material.side,
-      material.transparent,
-      material.alphaTest,
-    ]);
-    const list = slots.get(key) ?? [];
-    slots.set(key, list);
+    const slot = [material.name, material.side, material.transparent, material.alphaTest];
+    // Authored bases may combine meshes. Generated bases must match each original binding.
+    if (generated) {
+      const node = nodeIndex(mesh);
+      slot.push(name, gltf.at("nodes").item(node).at("name").string(), primitiveIndex(mesh, node));
+    }
     const { index } = mesh.geometry;
     const positions = mesh.geometry.getAttribute("position");
     for (let j = 0; j < (mesh instanceof InstancedMesh ? mesh.count : 1); j++) {
+      const key = JSON.stringify(generated ? [...slot, j] : slot);
+      const group = slots.get(key) ?? { material: material.name, faces: new Array<Triangle>() };
+      slots.set(key, group);
       const matrix = new Matrix4();
       if (mesh instanceof InstancedMesh) mesh.getMatrixAt(j, matrix);
       matrix.premultiply(mesh.matrixWorld);
@@ -68,7 +77,7 @@ async function triangles(path: string, asset: ConvertedAsset, scene: string) {
           .fromBufferAttribute(positions, index ? index.getX(i) : i)
           .applyMatrix4(matrix);
       for (let i = 0; i < (index?.count ?? positions.count); i += 3)
-        list.push(new Triangle(point(i), point(i + 1), point(i + 2)));
+        group.faces.push(new Triangle(point(i), point(i + 1), point(i + 2)));
     }
   });
   if (!slots.size) throw new Error(path + ": empty spatial level");
@@ -83,6 +92,7 @@ export function certifyDeviation(
   limit: number,
   location: string,
 ) {
+  if (a.length === b.length && a.every((face, index) => face.equals(b[index]!))) return;
   const nearest = new Vector3();
   let work = 4_000_000;
   function cover(source: readonly Triangle[], other: readonly Triangle[]) {
@@ -150,8 +160,12 @@ export async function verifyLevels(
   const fingerprints = new Map<string, string>();
   const cache = new Map<string, Awaited<ReturnType<typeof triangles>>>();
   const checked = new Set<string>();
-  for (const { location, exact, base, scene, deviation } of levels) {
-    const key = JSON.stringify([exact, base, scene, deviation]);
+  for (const { location, exact, base, scene, deviation, coverageSlot } of levels) {
+    const source = assets.get(base)?.file.levelSource;
+    if (source && source !== exact)
+      throw new Error(`${location}: ${base} is generated from ${source}, expected ${exact}`);
+    const generated = source !== undefined;
+    const key = JSON.stringify([exact, base, scene, deviation, generated, coverageSlot]);
     if (checked.has(key)) continue;
     checked.add(key);
     const fingerprint = async (path: string) => {
@@ -169,19 +183,36 @@ export async function verifyLevels(
     const inputs = [verifier, key, await fingerprint(exact), await fingerprint(base)];
     await cachedBake(root, { name: "spatial.levels", inputs }, async () => {
       const read = async (path: string) => {
+        // Avoid retaining the expanded triangles of every generated forest until the build ends.
+        if (generated) return triangles(path, assets.get(path)!, scene, true);
         const id = JSON.stringify([path, scene]);
-        if (!cache.has(id)) cache.set(id, await triangles(path, assets.get(path)!, scene));
+        if (!cache.has(id)) cache.set(id, await triangles(path, assets.get(path)!, scene, false));
         return cache.get(id)!;
       };
       const first = await read(exact),
         second = await read(base);
+      let reduced = false;
       for (const slot of new Set([...first.keys(), ...second.keys()])) {
         const a = first.get(slot),
           b = second.get(slot);
         if (!a || !b)
           throw new Error(location + ": incompatible slot or coverage " + slot + " in " + base);
-        certifyDeviation(a, b, deviation, location + " " + exact + " / " + base);
+        if (generated && a.faces.length !== b.faces.length) {
+          if (coverageSlot === a.material)
+            throw new Error(
+              `${location}: ${base} simplifies Surface3D.slot "${coverageSlot}" with an alpha override`,
+            );
+          reduced = true;
+        }
+        certifyDeviation(
+          a.faces,
+          b.faces,
+          deviation,
+          location + " " + exact + " / " + base + " " + slot,
+        );
       }
+      if (generated && !reduced)
+        throw new Error(`${location}: ${base} does not reduce the selected scene of ${exact}`);
       return {};
     });
   }

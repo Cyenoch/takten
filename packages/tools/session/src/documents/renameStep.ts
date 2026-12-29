@@ -186,12 +186,12 @@ function namingGone(
   const onDisk = new Map(dMoves.map(({ from, to }) => [from, to]));
   const inSession = new Map(moves.map(({ from, to }) => [from, to]));
   const planned = new Map(writes.map((write) => [write.record, write]));
-  const records = new Map(
-    [...ctx.records.values()].map((record) => [
-      sameName(onDisk.get(record.diskPath) ?? record.diskPath),
-      record,
-    ]),
-  );
+  const records = new Map<string, FileRecord>();
+  for (const record of ctx.bySession.values()) {
+    // The destination may still have an empty record until the rename commits.
+    if (record.text === null) continue;
+    records.set(sameName(onDisk.get(record.diskPath) ?? record.diskPath), record);
+  }
   const placesIn = (file: string, content: Content | undefined) =>
     gone.flatMap((name) =>
       assetUses(ctx.users(file, content), name, sameName).map(({ path }) => `${name}\n${path}`),
@@ -386,7 +386,7 @@ export function validateStepOnDisk(
   for (const postFile of editorRefEdits.keys()) referencing.add(preOf(postFile));
   for (const postFile of diskRefEdits.keys()) referencing.add(preOf(postFile));
   if (movedFromPaths.length > 0) {
-    for (const record of ctx.records.values()) {
+    for (const record of ctx.bySession.values()) {
       if (record.issues.length === 0) continue;
       const text = record.text;
       const mentions =
@@ -491,7 +491,7 @@ function assertNamedAfter(
   const { registry, kindOf } = ctx.session;
   const { assetsDir } = ctx;
   const after = new Map(moves.map(({ from, to }) => [from, to]));
-  const issues = [...ctx.records.values()].flatMap((record): DocumentIssue[] => {
+  const issues = [...ctx.bySession.values()].flatMap((record): DocumentIssue[] => {
     const { sessionPath: file, disk } = record;
     if (!disk || record.issues.length > 0 || !ctx.isUnsaved(file)) return [];
     const users = ctx.users(after.get(file) ?? file, next.get(record) ?? disk);

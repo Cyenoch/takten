@@ -1,4 +1,4 @@
-import { defineRuntimeResource, type EntityId, type World } from "@takten/ecs";
+import type { EntityId, World } from "@takten/ecs";
 import { withCapacity, type Plugin } from "@takten/core";
 import type { Vec2 } from "@takten/math";
 
@@ -20,10 +20,12 @@ import {
   type NavigationApi,
   type NavigationBackend,
   type NavigationDevice,
+  NavigationCache,
   type NavigationInternalsValue,
 } from "./contract";
 import { NavAgentSearch } from "./agentSearch";
 import { NavSeenMap } from "./changes";
+import { cutPath } from "./derive";
 import { NavFlowFields } from "./flowFields";
 import { provideNavigation } from "./layer";
 import { createSteering, type NavigationStats } from "./steering";
@@ -50,13 +52,13 @@ export interface NavigationOptions {
    * they are used or not.
    */
   readonly capacity?: {
-    /** `NavAgent`, 338 bytes each. Default: 1024. */
+    /** `NavAgent`, 364 bytes each. Default: 1024. */
     readonly agents?: number;
     /** `NavAvoidance`, 35 bytes each. Default: 1024. */
     readonly avoidance?: number;
-    /** `NavObstacle`, 162 bytes each. Default: 256. */
+    /** `NavObstacle`, 164 bytes each. Default: 256. */
     readonly obstacles?: number;
-    /** `NavLink`, 65 bytes each. Default: 256. */
+    /** `NavLink`, 69 bytes each. Default: 256. */
     readonly links?: number;
   };
 }
@@ -71,12 +73,6 @@ const NO_STATS: NavigationStats = {
   repeated: 0,
   built: 0,
 };
-
-/** Tells the device that the Arena was restored. */
-const NavigationCache = defineRuntimeResource<"NavigationCache", NavigationDevice>(
-  "NavigationCache",
-  { onRestore: (device) => device.invalidate() },
-);
 
 /** Provides `Navigation` and moves every `NavAgent` in `update`. */
 export function navigationPlugin({
@@ -153,39 +149,10 @@ export function navigationPlugin({
 function createApi(internals: NavigationInternalsValue): NavigationApi {
   const { device, areas } = internals;
   const buffer = new PathBuffer();
-
-  const pathCost = (): number => buffer.cost.reduce((sum, cost) => sum + cost, 0);
-
-  /** Ends the path in `buffer` where its cost reaches `budget`; a link is taken whole or not at all. */
-  const cut = (x: number, y: number, budget: number, layers: number, radius: number): void => {
-    let left = budget;
-    for (let i = 0; i < buffer.length; i++) {
-      const nx = buffer.x[i] as number;
-      const ny = buffer.y[i] as number;
-      const cost = buffer.cost[i] as number;
-      if (cost > left) {
-        let reach = 0;
-        let used = 0;
-        for (let step = 0.5; buffer.link[i] === 0 && step > 1e-9; step /= 2) {
-          const at = reach + step;
-          const [tx, ty] = [x + (nx - x) * at, y + (ny - y) * at];
-          const part = device.legCost(x, y, tx, ty, layers, radius);
-          // Only the way back to the map leads over something else: as normal ground.
-          const way = part < Infinity ? part : cost * at;
-          if (way > left) continue;
-          reach = at;
-          used = way;
-        }
-        buffer.truncate(i);
-        buffer.push(x + (nx - x) * reach, y + (ny - y) * reach, used);
-        buffer.partial = true;
-        return;
-      }
-      left -= cost;
-      x = nx;
-      y = ny;
-    }
-  };
+  function checkFloor(floor: number) {
+    if (!Number.isInteger(floor) || floor < 0 || floor >= device.floors)
+      throw new Error(`[navigation] floor ${floor} outside 0..${device.floors - 1}`);
+  }
 
   return {
     areas,
@@ -196,7 +163,9 @@ function createApi(internals: NavigationInternalsValue): NavigationApi {
     get stats() {
       return internals.stats;
     },
-    beginReachability(x0, y0, x1, y1, maxCost, workspace) {
+    beginReachability(x0, y0, x1, y1, maxCost, workspace, { floor = 0, goalFloor = floor } = {}) {
+      checkFloor(floor);
+      checkFloor(goalFloor);
       if (!(Number.isFinite(maxCost) && maxCost >= 0))
         throw new Error("[navigation] expected a finite reachability cost");
       device.refresh();
@@ -206,18 +175,22 @@ function createApi(internals: NavigationInternalsValue): NavigationApi {
         y0,
         x1,
         y1,
-        { layers: 1, radius: 0, partial: false, maxCost },
+        { layers: 1, radius: 0, partial: false, maxCost, floor, goalFloor },
         path,
         workspace ?? path,
       );
       const version = device.version;
-      const lost = () => run.lost || device.version !== version;
+      const lost = () => {
+        device.refresh();
+        return run.lost || device.version !== version;
+      };
       const checkCurrent = () => {
         if (lost())
           throw new Error(
             "[navigation] reachability search superseded by a map or workspace change",
           );
       };
+      let cost: number | undefined;
       return {
         get nodes() {
           return run.nodes;
@@ -227,58 +200,91 @@ function createApi(internals: NavigationInternalsValue): NavigationApi {
         },
         reaches(x, y) {
           checkCurrent();
-          const extra = device.trace(x1, y1, x, y, 1, 0);
-          return path.cost.reduce((sum, cost) => sum + cost, extra) <= maxCost;
+          if (cost === undefined || cost > maxCost) return false;
+          return cost + device.trace(x1, y1, x, y, 1, 0, goalFloor) <= maxCost;
         },
         advance(limit) {
           checkCurrent();
-          const result = run.advance(limit);
-          return (
-            result && !path.partial && path.cost.reduce((sum, cost) => sum + cost, 0) <= maxCost
-          );
+          if (cost === undefined) {
+            const found = run.advance(limit);
+            if (found === undefined) return undefined;
+            cost = found && !path.partial ? path.totalCost : Infinity;
+          }
+          return cost <= maxCost;
         },
       };
     },
     findPath(x0, y0, x1, y1, options = {}) {
-      const { layers = 1, radius = 0, partial = false, maxCost = Infinity } = options;
+      const {
+        layers = 1,
+        radius = 0,
+        partial = false,
+        maxCost = Infinity,
+        floor = 0,
+        goalFloor = floor,
+      } = options;
+      checkFloor(floor);
+      checkFloor(goalFloor);
       device.refresh();
-      if (!device.search(x0, y0, x1, y1, { layers, radius, partial, maxCost }, buffer)) return null;
-      let cost = pathCost();
+      if (
+        !device.search(
+          x0,
+          y0,
+          x1,
+          y1,
+          { layers, radius, partial, maxCost, floor, goalFloor },
+          buffer,
+        )
+      )
+        return null;
+      let cost = buffer.totalCost;
       if (cost > maxCost) {
         if (!partial) return null;
-        cut(x0, y0, maxCost, layers, radius);
-        cost = pathCost();
+        cost = cutPath(buffer, x0, y0, maxCost, (ax, ay, bx, by, plane) =>
+          device.legCost(ax, ay, bx, by, layers, radius, plane),
+        );
       }
+      if (buffer.length === 0) buffer.push(x0, y0, 0, 0, floor);
       const points = buffer.x.map((x, i): NavPoint => {
         const link = buffer.link[i] as number;
-        return { x, y: buffer.y[i] as number, link: link === 0 ? null : (link as EntityId) };
+        return {
+          x,
+          y: buffer.y[i] as number,
+          floor: buffer.floor[i]!,
+          link: link === 0 ? null : (link as EntityId),
+        };
       });
       return { points, partial: buffer.partial, cost };
     },
-    lineOfSight(x0, y0, x1, y1, { layers = 1, radius = 0 } = {}) {
+    lineOfSight(x0, y0, x1, y1, { layers = 1, radius = 0, floor = 0 } = {}) {
+      checkFloor(floor);
       device.refresh();
-      return device.trace(x0, y0, x1, y1, layers, radius) < Infinity;
+      return device.trace(x0, y0, x1, y1, layers, radius, floor) < Infinity;
     },
-    raycast(x0, y0, x1, y1, { layers = 1, radius = 0 } = {}) {
+    raycast(x0, y0, x1, y1, { layers = 1, radius = 0, floor = 0 } = {}) {
+      checkFloor(floor);
       device.refresh();
       const hit = { fraction: 1, nx: 0, ny: 0 };
-      if (device.trace(x0, y0, x1, y1, layers, radius, hit) < Infinity) return null;
+      if (device.trace(x0, y0, x1, y1, layers, radius, floor, hit) < Infinity) return null;
       const { fraction } = hit;
       return { ...hit, x: x0 + (x1 - x0) * fraction, y: y0 + (y1 - y0) * fraction };
     },
-    areaAt(x, y, radius = 0) {
+    areaAt(x, y, radius = 0, floor = 0) {
+      checkFloor(floor);
       device.refresh();
-      return device.areaAt(x, y, radius);
+      return device.areaAt(x, y, radius, floor);
     },
-    closestPoint(x, y, { layers = 1, radius = 0 } = {}) {
+    closestPoint(x, y, { layers = 1, radius = 0, floor = 0 } = {}) {
+      checkFloor(floor);
       device.refresh();
       const out: Vec2 = { x: 0, y: 0 };
-      return device.closest(x, y, layers, radius, out) ? out : null;
+      return device.closest(x, y, layers, radius, out, floor) ? out : null;
     },
-    randomPoint(rng, { layers = 1, radius = 0 } = {}) {
+    randomPoint(rng, { layers = 1, radius = 0, floor = 0 } = {}) {
+      checkFloor(floor);
       device.refresh();
       const out: Vec2 = { x: 0, y: 0 };
-      return device.random(rng, layers, radius, out) ? out : null;
+      return device.random(rng, layers, radius, out, floor) ? out : null;
     },
   };
 }

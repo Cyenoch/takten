@@ -27,6 +27,7 @@ export function nativeStart(): Start {
   const log = logger("native");
   return {
     texts: NATIVE_START_TEXTS,
+    interactive: false,
     takeOver() {},
     show(state) {
       if (state.status === "failed") {

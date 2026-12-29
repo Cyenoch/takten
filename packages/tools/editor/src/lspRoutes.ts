@@ -30,6 +30,7 @@ import {
   type LspSignatureHelpContext,
   type LspStatus,
   type ProjectLspOptions,
+  type ProjectLspService,
   type ReferenceScanContext,
   type TsCodeRefSnapshot,
   type WatchedFileChange,
@@ -300,8 +301,7 @@ export interface LspController {
   readonly getLiveOverlayState: () => LspLiveOverlayState;
   /** Synchronous map of dirty non-TS managed source buffers (`file -> rawText`). */
   readonly dirtyManagedBuffers: () => ReadonlyMap<string, string>;
-  /** Synchronous map of all active (`dirty` or `source`-locked) non-TS managed source buffers (`file -> rawText`). */
-  readonly activeManagedBuffers: () => ReadonlyMap<string, string>;
+  readonly activeManagedBuffers: ProjectLspService["activeManagedBuffers"];
   readonly dirtySourceBuffers: () => ReadonlyMap<
     string,
     Extract<LspDocState, { kind: "editor-open" }>
@@ -550,15 +550,13 @@ export const mountLspRoutes = ({
       return timingSafeTokenEqual(secret, rec.resumeSecret) ? rec.sessionId : null;
     };
 
-    const activeManagedBuffers = (): ReadonlyMap<string, string> => {
-      const out = new Map<string, string>();
-      for (const [file, info] of lsp.activeManagedBuffers()) {
-        if (info.dirty || session?.documents.getManagedOwner(file).mode === "source") {
-          out.set(file, info.text);
-        }
-      }
-      return out;
-    };
+    const activeManagedBuffers = () =>
+      new Map(
+        [...lsp.activeManagedBuffers()].filter(
+          ([file, info]) =>
+            info.dirty || session?.documents.getManagedOwner(file).mode === "source",
+        ),
+      );
 
     const ensureLiveOverlayReferences = async (): Promise<void> => {
       if (shutdown.signal.aborted) return;
@@ -917,6 +915,7 @@ export const mountLspRoutes = ({
             if (acquiredLockHere && managedOwner) {
               broadcastRaw({ type: "managedOwner", file: docKey, owner: managedOwner });
             }
+            if (managed) session!.sourceDraftsChanged();
             replyOk(frame.reqId, {
               ...changed,
               ...(managedOwner ? { managedOwner } : {}),
@@ -1085,6 +1084,7 @@ export const mountLspRoutes = ({
                 );
               }
               const managedOwner = session!.documents.getManagedOwner(phaseA.docKey);
+              session!.sourceDraftsChanged();
               replyOk(frame.reqId, {
                 ...marked,
                 normalizedText: saved.normalizedText,
@@ -1149,6 +1149,7 @@ export const mountLspRoutes = ({
             if (!marked.ok) {
               throw new InvalidSaveReceiptError(`Cannot mark ${docKey} saved: ${marked.reason}`);
             }
+            if (session?.documents.isDocument(docKey)) session.sourceDraftsChanged();
             replyOk(frame.reqId, { ...marked, saveReceipt: consumed.entry });
           } catch (error) {
             replyErr(frame.reqId, error);
@@ -1168,6 +1169,11 @@ export const mountLspRoutes = ({
                 code: "NOT_ALLOWED",
                 message: `Cannot revert ${docKey}: ${reverted.reason}`,
               });
+            }
+            if (
+              session?.documents.advanceSourceEditVersion(docKey, sessionId, reverted.serverVersion)
+            ) {
+              session.sourceDraftsChanged();
             }
             replyOk(frame.reqId, reverted);
           } catch (error) {

@@ -95,11 +95,17 @@ export interface LiveDevGuardOptions {
   readonly externalWriteBlocker?: () => string | null;
 }
 
+interface LiveDevSession {
+  readonly isDisposed: boolean;
+  externalWriteRestriction(): string | null;
+}
+
 export interface LiveDevGuard {
   readonly getState: () => EditorRunEnvState;
   readonly transition: (event: RunEnvEvent) => EditorRunEnvState;
+  readonly writeRestriction: () => string | null;
   readonly isWriteBlocked: () => boolean;
-  readonly setExternalWriteBlocker?: (blocker: (() => string | null) | null) => void;
+  readonly attachSession: (session: LiveDevSession) => void;
   readonly guardHttpSend: (baseHttpSend: PlatformHttpSend) => PlatformHttpSend;
   readonly guardConnectSocket: (
     baseConnectSocket: PlatformApi["connectSocket"],
@@ -180,11 +186,14 @@ export function createLiveDevGuard(options: LiveDevGuardOptions): LiveDevGuard {
   const maxRecords = options.maxRecords ?? DEFAULT_MAX_NETWORK_RECORDS;
   const callLog: NetworkCallRecord[] = [];
   const isWriteRpc = options.isWriteRpc ?? ((tag: string) => defaultIsWriteRpc(tag));
-  let externalWriteBlocker: (() => string | null) | null = options.externalWriteBlocker ?? null;
+  let session: LiveDevSession | undefined;
 
-  const isWriteBlocked = (): boolean =>
-    (state.mode === "live-dev" && state.sync === "diverged-dry-run") ||
-    externalWriteBlocker?.() != null;
+  const writeRestriction = (): string | null =>
+    (session ? session.externalWriteRestriction() : options.externalWriteBlocker?.()) ??
+    (state.mode === "live-dev" && state.sync === "diverged-dry-run"
+      ? "Live Dev writes are suspended"
+      : null);
+  const isWriteBlocked = () => writeRestriction() !== null;
 
   const recordCall: LiveDevGuard["recordCall"] = (entry) => {
     const rec: NetworkCallRecord = {
@@ -202,6 +211,8 @@ export function createLiveDevGuard(options: LiveDevGuardOptions): LiveDevGuard {
   };
 
   const transition = (event: RunEnvEvent): EditorRunEnvState => {
+    // A stale menu must not redirect a closing game's final save to a different backend.
+    if (session?.isDisposed) return state;
     const next = transitionRunEnvState(state, event);
     if (next !== state) {
       state = next;
@@ -250,23 +261,20 @@ export function createLiveDevGuard(options: LiveDevGuardOptions): LiveDevGuard {
     (request) => {
       const method: HttpWriteMethod = request.method ?? "GET";
       const idempotencyKey = extractIdempotencyKey(request.data, request.header);
-      if (isWriteBlocked() && isHttpWriteMethod(method)) {
-        const err = blockDryRun({
-          channel: "HttpApi",
-          tag: request.url,
-          recordTag: `${method} ${request.url}`,
-          method,
-          payload: request.data ?? null,
-          ...(idempotencyKey !== undefined && { idempotencyKey }),
-        });
-        return Effect.fail(
-          new PlatformError({
-            detail: err.message,
-          }),
-        );
-      }
-
+      // A game can prepare an Effect while live and run it later from a replay or cleanup.
+      const blockedAtCreation = isWriteBlocked();
       return Effect.gen(function* () {
+        if (isHttpWriteMethod(method) && (blockedAtCreation || isWriteBlocked())) {
+          const err = blockDryRun({
+            channel: "HttpApi",
+            tag: request.url,
+            recordTag: `${method} ${request.url}`,
+            method,
+            payload: request.data ?? null,
+            ...(idempotencyKey !== undefined && { idempotencyKey }),
+          });
+          return yield* new PlatformError({ detail: err.message });
+        }
         const start = nowMs();
         const exit = yield* Effect.exit(baseHttpSend(request));
         const durationMs = Math.max(0, nowMs() - start);
@@ -370,9 +378,10 @@ export function createLiveDevGuard(options: LiveDevGuardOptions): LiveDevGuard {
   return {
     getState: () => state,
     transition,
+    writeRestriction,
     isWriteBlocked,
-    setExternalWriteBlocker: (blocker) => {
-      externalWriteBlocker = blocker;
+    attachSession: (owner) => {
+      session = owner;
     },
     guardHttpSend,
     guardConnectSocket,

@@ -438,6 +438,13 @@ function emitCall(
     return sampleCall(fns, expr.callee, emitExpr(args[0]!, target, fns, "float"));
   }
 
+  if (fns.spatial && expr.callee === "sourceGap") {
+    const uv = emitExpr(args[0]!, target, fns, "float");
+    return target === "glsl"
+      ? `sourceGap(${uv})`
+      : `sourceGap(tkSceneDepth, tkDepthFit, tkEyeDepth, ${uv})`;
+  }
+
   if (fns.spatial && expr.callee === "detail") {
     const uv = emitExpr(args[0]!, target, fns, "float");
     return target === "glsl"
@@ -825,6 +832,13 @@ export function emitTargetCode(
       uTime: "f32",
     });
     if (spatial.depth) parameters.depthGap = "f32";
+    if (spatial.tint) parameters.surfaceTint = "vec3f";
+    if (spatial.depthSamples)
+      Object.assign(parameters, {
+        tkSceneDepth: "texture_depth_2d",
+        tkDepthFit: "vec4f",
+        tkEyeDepth: "f32",
+      });
     if (spatial.horizon) parameters.horizonVisibility = "f32";
     if (spatial.color)
       Object.assign(parameters, { tkColor: "texture_2d<f32>", tkColorSampler: "sampler" });
@@ -853,6 +867,7 @@ export function emitTargetCode(
       "vec3 viewNormal, viewDirection;",
     ];
     if (spatial.horizon) prefix.push("uniform vec2 tkHorizonRange;", "float horizonVisibility;");
+    if (spatial.tint) prefix.push("#define surfaceTint tkTint.rgb");
     if (spatial.color)
       prefix.push(
         "uniform sampler2D tkColor;",
@@ -867,6 +882,14 @@ export function emitTargetCode(
         "uniform sampler2D tkDepth;",
         "uniform mat4 tkInverseProjection;",
         "float depthGap;",
+      );
+    if (spatial.depthSamples)
+      prefix.push(
+        "float sourceGap(vec2 p) {",
+        "  vec2 uv = vec2(p.x, 1.0 - p.y);",
+        "  vec4 q = tkInverseProjection * vec4(uv * 2.0 - 1.0, tkDepthNdc(textureLod(tkDepth, uv, 0.0).r), 1.0);",
+        "  return tkView.z - q.z / max(q.w, 1e-8);",
+        "}",
       );
     for (const [name, type] of Object.entries(uniforms))
       prefix.push(`uniform ${glslVarDecl(uniformTypeToShaderType(type), name)};`);
@@ -886,6 +909,17 @@ export function emitTargetCode(
     });
     out.push(`  return effect(tkUv, ${fns.inputs.join(", ")});`, entry.line);
     out.push("}", entry.line);
+    if (spatial.depthSamples) {
+      for (const line of [
+        "fn sourceGap(t: texture_depth_2d, fit: vec4f, current: f32, uv: vec2f) -> f32 {",
+        "  let size = vec2i(textureDimensions(t, 0));",
+        "  let at = clamp(vec2i(uv * vec2f(size)), vec2i(0), size - 1);",
+        "  let z = textureLoad(t, at, 0);",
+        "  return (fit.x * z + fit.y) / max(fit.z * z + fit.w, 1e-8) - current;",
+        "}",
+      ])
+        out.push(line, entry.line);
+    }
     if (spatial.color)
       out.push(
         "fn source(t: texture_2d<f32>, s: sampler, p: vec2f) -> vec4f { return textureSampleLevel(t, s, p, 0.0); }",

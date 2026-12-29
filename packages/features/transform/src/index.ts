@@ -19,6 +19,8 @@ export { ChildOf, CopyTransform, GlobalTransform2D, Inherit2D, PrevGlobalTransfo
 export * from "./components3d";
 export {
   addTransform3D,
+  applyPreviewOffset3D,
+  checkedPose3D,
   currentTransform3D,
   prepareTransform3D,
   propagatePresentation3D,
@@ -26,8 +28,10 @@ export {
   reparent3D,
   sampleTransform3D,
   setPresentationBasis3D,
+  setPreviewOffsets3D,
   transform3DRevision,
   transformStats3D,
+  tryLocalPose3D,
   type TransformStats3D,
   transform3D,
 } from "./transform3d";

@@ -1104,18 +1104,13 @@ export async function compileServerAot(
   return { warnings: aotProblems(project, target, result.logs) };
 }
 
-export interface NativeAotCompileOptions extends Pick<
-  RendererModules,
-  "transform3D" | "graphics3D"
-> {
+export interface NativeAotCompileOptions extends ReleaseInputs {
   /** Absolute path of the standalone executable to write. */
   readonly outfile: string;
   readonly wasm?: ReadonlyMap<string, Uint8Array>;
   readonly buildId?: string;
   readonly modules?: ReadonlyMap<string, string>;
   readonly toolModules?: ReadonlySet<string>;
-  readonly files?: ReadonlyMap<string, Uint8Array>;
-  readonly imports?: Bundle["imports"];
   /** In-memory TypeScript entry source (defaults to reading `entryPath` from disk). */
   readonly entrySource?: string;
 }

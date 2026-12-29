@@ -1,33 +1,92 @@
-import type { TsApiModules, TsChecker, TsExpression, TsNode, TsSymbol, TsType } from "../tsApi";
+import type {
+  TsApiModules,
+  TsCallExpression,
+  TsChecker,
+  TsExpression,
+  TsNode,
+  TsObjectLiteralExpression,
+  TsSymbol,
+  TsType,
+  TsTypeNode,
+  TsVariableDeclaration,
+} from "../tsApi";
 import {
   CONSTANTS_TABLE_REF_TYPE_NAMES,
   DECODED_TABLE_VIEW_TYPE_NAMES,
   I18N_SERVICE_TYPE_NAMES,
+  LOADED_TABLE_SENSITIVE_PROPS,
   LOADED_TABLE_TYPE_NAMES,
+  MAPPED_TABLES_FILE,
   SINGLE_KEY_TABLE_REF_TYPE_NAMES,
+  TABLES_METHODS,
   TABLES_SERVICE_TYPE_NAMES,
   TABLE_REF_TYPE_NAMES,
   TEXT_API_TYPE_NAMES,
   collectFiniteStringsFromType,
+  enclosingChoice,
   ensureTableMeta,
+  isDeclarationName,
+  isTestSourceFile,
+  staticMemberName,
+  stripDisplayAssertions,
+  unwrapOuterParensAndSatisfies,
+  valueBranches,
   type CheckerState,
   type CodeReferenceScanOptions,
   type LoadedFile,
   type ServiceHolderInfo,
   type ServiceScopeEntry,
   type SnapshotMetadata,
+  type TableCandidates,
+  type TableSource,
 } from "./constants";
 import { makePathMatcher } from "./tsconfig";
+
+const TABLE_FACTORIES = [
+  "defineMainTable",
+  "defineSubpackageTable",
+  "defineMainCompositeTable",
+  "defineSubpackageCompositeTable",
+  "defineMainGroupedTable",
+  "defineSubpackageGroupedTable",
+  "defineMainConstantsTable",
+  "defineSubpackageConstantsTable",
+];
+const MEMORY_TABLE_FACTORIES = new Set([...LOADED_TABLE_TYPE_NAMES].map((name) => `create${name}`));
 
 export interface TypeClassifierEnv {
   readonly tsApi: TsApiModules;
   readonly engineDirs: CodeReferenceScanOptions["engineDirs"];
+  readonly toDisplayPath: CodeReferenceScanOptions["toDisplayPath"];
   readonly index: SnapshotMetadata;
   readonly getCheckerState: (checker: TsChecker) => CheckerState;
   readonly checkAborted: () => void;
 }
 
 export type TypeClassifiers = ReturnType<typeof createTypeClassifiers>;
+
+interface TableBinding {
+  readonly symbol: TsSymbol;
+  readonly type: TsType;
+  readonly name: string;
+  readonly descriptor?: TsObjectLiteralExpression;
+}
+
+function addOwner<T extends TsType | TsSymbol>(map: WeakMap<T, string[]>, key: T, owner: string) {
+  const names = map.get(key);
+  if (!names) map.set(key, [owner]);
+  else if (!names.includes(owner)) names.push(owner);
+}
+
+function mergeCandidates(
+  parts: readonly (TableCandidates | undefined)[],
+): TableCandidates | undefined {
+  if (!parts.some(Boolean)) return undefined;
+  return {
+    tables: [...new Set(parts.flatMap((part) => part?.tables ?? []))],
+    complete: parts.every((part) => part?.complete),
+  };
+}
 
 export function createTypeClassifiers(env: TypeClassifierEnv) {
   const { tsApi, engineDirs, index, getCheckerState, checkAborted } = env;
@@ -58,13 +117,35 @@ export function createTypeClassifiers(env: TypeClassifierEnv) {
     Boolean(type && (type.flags & ~PRIMITIVE_NON_NULL_TYPE_FLAGS) === 0);
 
   const followAlias = (checker: TsChecker, symbol: TsSymbol): Promise<TsSymbol | null> => {
-    if ((symbol.flags & asyncApi.SymbolFlags.Alias) === 0) return Promise.resolve(symbol);
+    if (
+      !(symbol.flags & asyncApi.SymbolFlags.Alias) &&
+      symbol.valueDeclaration?.kind !== ast.SyntaxKind.ExportAssignment
+    )
+      return Promise.resolve(symbol);
     const state = getCheckerState(checker);
     let cached = state.aliasTargetCache.get(symbol);
     if (!cached) {
       cached = (async () => {
-        const aliased = await checker.getAliasedSymbol(symbol);
-        return (await checker.isUnknownSymbol(aliased)) ? null : aliased;
+        // An export assignment with a wrapped identifier gets a fresh default symbol.
+        // Resolve the forwarded value so the consumer still sees the original declaration.
+        const seen = new Set<TsSymbol>();
+        let target = symbol;
+        while (!seen.has(target)) {
+          seen.add(target);
+          if (target.flags & asyncApi.SymbolFlags.Alias) {
+            target = await checker.getAliasedSymbol(target);
+            if (await checker.isUnknownSymbol(target)) return null;
+          }
+          if (target.valueDeclaration?.kind !== ast.SyntaxKind.ExportAssignment) return target;
+          const decl = await target.valueDeclaration.resolve();
+          if (!decl || !ast.isExportAssignment(decl)) return target;
+          const value = inputExpression(decl.expression);
+          if (!ast.isIdentifier(value)) return target;
+          const forwarded = await checker.getSymbolAtLocation(value);
+          if (!forwarded) return null;
+          target = forwarded;
+        }
+        return null;
       })();
       state.aliasTargetCache.set(symbol, cached);
     }
@@ -83,45 +164,219 @@ export function createTypeClassifiers(env: TypeClassifierEnv) {
     return { sym, alias };
   };
 
-  const extractStringPropFromObjectLiteral = (obj: TsNode, propName: string): string | null => {
-    if (!ast.isObjectLiteralExpression(obj)) return null;
-    for (const prop of obj.properties) {
-      if (!ast.isPropertyAssignment(prop)) continue;
-      const name = ast.isIdentifier(prop.name)
-        ? prop.name.text
-        : ast.isStringLiteral(prop.name)
-          ? prop.name.text
-          : null;
-      if (name !== propName) continue;
-      if (
-        ast.isStringLiteral(prop.initializer) ||
-        ast.isNoSubstitutionTemplateLiteral(prop.initializer)
-      ) {
-        return prop.initializer.text;
+  // A later spread or dynamic key can replace any earlier assignment.
+  const finalProperty = (obj: TsObjectLiteralExpression, propName: string) => {
+    for (let i = obj.properties.length - 1; i >= 0; i--) {
+      const prop = obj.properties[i]!;
+      if (ast.isSpreadAssignment(prop)) return null;
+      let name = prop.name;
+      if (ast.isComputedPropertyName(name)) {
+        if (!ast.isNumericOrStringLikeLiteral(name.expression)) return null;
+        name = name.expression;
       }
+      if (name.text !== propName) continue;
+      if (ast.isPropertyAssignment(prop)) return prop.initializer;
+      if (ast.isShorthandPropertyAssignment(prop) && ast.isIdentifier(prop.name)) return prop.name;
+      return null;
     }
     return null;
   };
 
-  const extractIdentifierPropFromObjectLiteral = (obj: TsNode, propName: string): TsNode | null => {
-    if (!ast.isObjectLiteralExpression(obj)) return null;
-    for (const prop of obj.properties) {
-      if (ast.isPropertyAssignment(prop)) {
-        const name = ast.isIdentifier(prop.name)
-          ? prop.name.text
-          : ast.isStringLiteral(prop.name)
-            ? prop.name.text
-            : null;
-        if (name === propName) return prop.initializer;
-      } else if (
-        ast.isShorthandPropertyAssignment(prop) &&
-        ast.isIdentifier(prop.name) &&
-        prop.name.text === propName
+  const inputExpression = (value: TsExpression) => {
+    let inner = stripDisplayAssertions(value, ast);
+    while (ast.isSatisfiesExpression(inner)) inner = stripDisplayAssertions(inner.expression, ast);
+    return inner;
+  };
+
+  const literalTableName = async (checker: TsChecker, type: TsType): Promise<string | null> => {
+    const prop = await checker.getPropertyOfType(type, "name");
+    const name = prop && (await checker.getTypeOfSymbol(prop));
+    return name && asyncApi.isStringLiteralType(name) ? String(name.value) : null;
+  };
+
+  const isConstBindingDecl = (decl: TsNode): decl is TsVariableDeclaration =>
+    ast.isVariableDeclaration(decl) &&
+    Boolean(decl.parent) &&
+    ast.isVariableDeclarationList(decl.parent) &&
+    (decl.parent.flags & ast.NodeFlags.Const) !== 0;
+
+  const isExportedVariableDecl = (decl: TsNode): boolean => {
+    const stmt = decl.parent?.parent;
+    if (!stmt || !ast.isVariableStatement(stmt)) return false;
+    return Boolean(stmt.modifiers?.some((m) => m.kind === ast.SyntaxKind.ExportKeyword));
+  };
+
+  const tableMethod = async (checker: TsChecker, call: TsCallExpression) => {
+    let callee = call.expression;
+    while (ast.isParenthesizedExpression(callee)) callee = callee.expression;
+    if (!ast.isPropertyAccessExpression(callee) && !ast.isElementAccessExpression(callee))
+      return null;
+    const method = staticMemberName(callee, ast);
+    if (!method || !TABLES_METHODS.has(method)) return null;
+    const receiver = await checker.getTypeAtLocation(callee.expression);
+    return (await isTablesServiceType(checker, receiver)) ? method : null;
+  };
+
+  // Shorthand properties and static index accesses have a different symbol location than a
+  // bare identifier. Resolve the value on the input side, before a projection changes its type.
+  const valueSymbols = async (checker: TsChecker, expressions: readonly TsNode[]) => {
+    const locations = expressions.map((expr) => {
+      if (ast.isElementAccessExpression(expr)) return expr.argumentExpression;
+      if (ast.isCallExpression(expr) && expr.expression.kind === ast.SyntaxKind.ImportKeyword)
+        return expr.arguments[0] ?? expr;
+      return expr;
+    });
+    const symbols = await checker.getSymbolAtLocation(locations);
+    return Promise.all(
+      symbols.map(async (symbol, i) => {
+        const node = expressions[i]!;
+        const value =
+          node.parent && ast.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+            ? await checker.getShorthandAssignmentValueSymbol(node.parent)
+            : symbol;
+        return value && ((await followAlias(checker, value)) ?? value);
+      }),
+    );
+  };
+
+  const bindingKey = (element: import("typescript/ast").BindingElement) => {
+    const key = element.propertyName ?? element.name;
+    return key &&
+      !element.dotDotDotToken &&
+      (ast.isIdentifier(key) || ast.isStringLiteralLikeNode(key))
+      ? key.text
+      : null;
+  };
+
+  const moduleValues = async (checker: TsChecker, root: TsSymbol, use: TsNode) => {
+    const state = getCheckerState(checker);
+    const values = new Set<TsSymbol>();
+    // A direct member has its own resolved symbol. A forwarded import promise exposes the
+    // whole module to its consumer when it resolves.
+    let value = unwrapOuterParensAndSatisfies(use, ast);
+    const deferred =
+      ast.isCallExpression(value) && value.expression.kind === ast.SyntaxKind.ImportKeyword;
+    const awaited = deferred && ast.isAwaitExpression(value.parent);
+    if (awaited) value = unwrapOuterParensAndSatisfies(value.parent, ast);
+    const parent = value.parent;
+    if (
+      (!deferred || awaited) &&
+      (ast.isPropertyAccessExpression(parent) || ast.isElementAccessExpression(parent)) &&
+      parent.expression === value &&
+      staticMemberName(parent, ast) !== null
+    )
+      return values;
+    const keys =
+      ast.isVariableDeclaration(parent) && ast.isObjectBindingPattern(parent.name)
+        ? parent.name.elements.map(bindingKey)
+        : undefined;
+    const seen = new Set<TsSymbol>();
+    const visit = async (module: TsSymbol): Promise<void> => {
+      if (seen.has(module)) return;
+      checkAborted();
+      seen.add(module);
+      const path = module.valueDeclaration && env.toDisplayPath(module.valueDeclaration.path);
+      if (!path || !(state.programUserFiles.has(path) || state.programGeneratedFiles.has(path)))
+        return;
+      // getExportsOfModule includes export-star forwards, unlike Symbol.getExports().
+      for (const exp of await checker.getExportsOfModule(module)) {
+        if (module === root && keys && !keys.includes(null) && !keys.includes(exp.name)) continue;
+        if (
+          exp.flags & asyncApi.SymbolFlags.Alias &&
+          ((await checker.getSymbolFlags(exp, true)) & asyncApi.SymbolFlags.Value) === 0
+        )
+          continue;
+        const target = await followAlias(checker, exp);
+        if (!target) continue;
+        if (target.flags & asyncApi.SymbolFlags.Module) await visit(target);
+        else values.add(target);
+      }
+    };
+    await visit(root);
+    return values;
+  };
+
+  // An alias is local to this module only if every use stays in a fixed binding or
+  // reaches the descriptor argument of a Tables call. Other uses can mutate the object.
+  const isTableArgument = async (file: LoadedFile, node: TsNode) => {
+    const checker = file.project.checker;
+    const pending = [node];
+    const seen = new Set<TsNode>();
+    let consumed = false;
+    while (pending.length) {
+      checkAborted();
+      const value = enclosingChoice(pending.pop()!, ast);
+      if (seen.has(value)) continue;
+      seen.add(value);
+      const parent = value.parent;
+      if (
+        ast.isCallExpression(parent) &&
+        parent.arguments[0] === value &&
+        (await tableMethod(checker, parent))
       ) {
-        return prop.name;
+        consumed = true;
+        continue;
+      }
+      if (
+        !isConstBindingDecl(parent) ||
+        !ast.isIdentifier(parent.name) ||
+        isExportedVariableDecl(parent) ||
+        !ast.isExternalModule(file.sf)
+      )
+        return false;
+      const symbol = await checker.getSymbolAtLocation(parent.name);
+      if (!symbol) return false;
+      for (const handle of await checker.getReferencesToSymbolInFile(file.fileName, symbol)) {
+        const ref = await handle.resolve();
+        if (!ref) return false;
+        if (ref !== parent.name) pending.push(ref);
       }
     }
-    return null;
+    return consumed;
+  };
+
+  // Prove mutable objects before any file emits sites. Imports can pass an entire namespace
+  // around, so a proof confined to references in the declaration file is insufficient.
+  const excludeEscapedDescriptors = async (
+    state: CheckerState,
+    pending: Map<TsSymbol, TableBinding>,
+  ) => {
+    const { checker } = state;
+    for (const file of state.programUserFiles.values()) {
+      const { sf, display } = file;
+      if (pending.size === 0) break;
+      if (isTestSourceFile(display)) continue;
+      checkAborted();
+      const uses: TsNode[] = [];
+      const visit = (node: TsNode): void => {
+        if (ast.isTypeNode(node) || ast.isImportDeclaration(node) || ast.isExportDeclaration(node))
+          return;
+        if (
+          (ast.isIdentifier(node) && !isDeclarationName(node, ast)) ||
+          ast.isPropertyAccessExpression(node) ||
+          (ast.isElementAccessExpression(node) && staticMemberName(node, ast) !== null) ||
+          (ast.isCallExpression(node) && node.expression.kind === ast.SyntaxKind.ImportKeyword)
+        ) {
+          uses.push(node);
+        }
+        node.forEachChild(visit);
+      };
+      sf.forEachChild(visit);
+      if (!uses.length) continue;
+      const targets = await valueSymbols(checker, uses);
+      for (const [i, target] of targets.entries()) {
+        if (!target) continue;
+        const outer = unwrapOuterParensAndSatisfies(uses[i]!, ast);
+        const parent = outer.parent;
+        if (ast.isExpressionStatement(parent) || ast.isVoidExpression(parent)) continue;
+        if (ast.isExportAssignment(parent) && ast.isIdentifier(uses[i]!)) continue;
+        if (pending.has(target)) {
+          if (!(await isTableArgument(file, outer))) pending.delete(target);
+        } else if (target.flags & asyncApi.SymbolFlags.Module) {
+          for (const value of await moduleValues(checker, target, outer)) pending.delete(value);
+        }
+      }
+    }
   };
 
   const indexGeneratedMessages = async (loaded: LoadedFile): Promise<void> => {
@@ -152,34 +407,24 @@ export function createTypeClassifiers(env: TypeClassifierEnv) {
     for (const node of nodes) await visit(node);
   };
 
-  const registerTableFromTypeAndDecl = async (
-    checker: TsChecker,
-    varSymbol: TsSymbol,
-    refType: TsType,
-    initializer: TsExpression | undefined,
-  ): Promise<string | null> => {
-    const state = getCheckerState(checker);
-    let tableName: string | null = null;
-    const nameProp = await checker.getPropertyOfType(refType, "name");
-    if (nameProp) {
-      const nameType = await checker.getTypeOfSymbol(nameProp);
-      if (nameType && asyncApi.isStringLiteralType(nameType)) {
-        tableName = String(nameType.value);
-      }
-    }
-    if (!tableName && initializer && ast.isCallExpression(initializer)) {
-      const arg0 = initializer.arguments[0];
-      if (arg0) tableName = extractStringPropFromObjectLiteral(arg0, "name");
-    }
-    if (!tableName) tableName = varSymbol.name;
-
-    state.tableRefSymbols.set(varSymbol, tableName);
+  const registerTable = async (state: CheckerState, binding: TableBinding): Promise<void> => {
+    const { checker } = state;
+    const { symbol, name: tableName, type: refType, descriptor } = binding;
+    // A generated ID type belongs to its declaring table, even if another descriptor uses it.
+    const ownsIds = (value: TsSymbol) => {
+      const file = value.valueDeclaration ?? value.declarations[0];
+      const path = file && env.toDisplayPath(file.path);
+      return (
+        !path ||
+        !state.programGeneratedFiles.has(path) ||
+        file.path === symbol.valueDeclaration?.path
+      );
+    };
     const meta = ensureTableMeta(index.knownTables, tableName);
 
-    let refTypeName: string | undefined;
     if (asyncApi.isTypeReference(refType)) {
       const refInfo = await getTypeSymbolAndAlias(refType);
-      refTypeName = refInfo.alias?.name ?? refInfo.sym?.name;
+      const refTypeName = refInfo.sym?.name ?? refInfo.alias?.name;
       const typeArgs = await checker.getTypeArguments(refType);
       const idType = typeArgs[0];
       const rowType = typeArgs[1];
@@ -195,40 +440,49 @@ export function createTypeClassifiers(env: TypeClassifierEnv) {
             idAlias &&
             refTypeName &&
             SINGLE_KEY_TABLE_REF_TYPE_NAMES.has(refTypeName) &&
-            !state.rowIdAliasSymbols.has(idAlias)
+            ownsIds(idAlias)
           ) {
-            state.rowIdAliasSymbols.set(idAlias, tableName);
+            addOwner(state.rowIdAliasSymbols, idAlias, tableName);
           }
           const ids = await collectFiniteStringsFromType(idType, tsApi);
           if (ids) for (const id of ids) meta.rowIds.add(id);
         }
       }
-      if (rowType) {
-        const { sym: rowSym, alias: rowAlias } = await getTypeSymbolAndAlias(rowType);
-        if (rowSym) state.rowTypeSymbols.set(rowSym, tableName);
-        if (rowAlias) state.rowTypeSymbols.set(rowAlias, tableName);
+      if (
+        rowType &&
+        (rowType.flags & (asyncApi.TypeFlags.Any | asyncApi.TypeFlags.Unknown)) === 0
+      ) {
+        // The checker interns each instantiation. A symbol such as Pick is shared by all of them.
+        addOwner(state.rowTypeTables, rowType, tableName);
         const props = await checker.getPropertiesOfType(rowType);
         for (const prop of props) meta.columns.add(prop.name);
       }
     }
 
-    if (initializer && ast.isCallExpression(initializer)) {
-      const arg0 = initializer.arguments[0];
-      if (arg0) {
-        for (const idsPropName of ["ids", "expectedIds", "keys", "expectedKeys"]) {
-          const idsNode = extractIdentifierPropFromObjectLiteral(arg0, idsPropName);
-          if (idsNode && ast.isIdentifier(idsNode)) {
-            const idsSym = await checker.getSymbolAtLocation(idsNode);
-            if (idsSym) {
-              const target = (await followAlias(checker, idsSym)) ?? idsSym;
-              state.tableIdsSymbols.set(target, tableName);
-            }
-          }
-        }
-      }
+    // Generated lists are rebuilt with their CSV. Handwritten lists must still match the
+    // entire table when the runtime validates the descriptor, even for a single get().
+    const file = symbol.valueDeclaration && env.toDisplayPath(symbol.valueDeclaration.path);
+    const generated = file && state.programGeneratedFiles.has(file);
+    const keys =
+      descriptor &&
+      (await checker.getPropertiesOfType(refType)).find((prop) =>
+        ["ids", "expectedIds", "keys", "expectedKeys"].includes(prop.name),
+      );
+    const value = descriptor && keys && finalProperty(descriptor, keys.name);
+    const list = value && inputExpression(value);
+    if (generated && list && ast.isIdentifier(list)) {
+      const [target] = await valueSymbols(checker, [list]);
+      if (target) addOwner(state.tableIdsSymbols, target, tableName);
     }
-
-    return tableName;
+    const literal = list && ast.isArrayLiteralExpression(list);
+    if (!generated && literal) state.declaredKeyLists.set(list, tableName);
+    const dynamicKeys =
+      !generated && !literal && (keys || asyncApi.isUnionType(refType))
+        ? keys?.name === "expectedIds" || keys?.name === "expectedKeys"
+          ? "subpackage"
+          : "main"
+        : undefined;
+    state.tableRefSymbols.set(symbol, { name: tableName, dynamicKeys });
   };
 
   const isTableRefType = (checker: TsChecker, rawType: TsType): Promise<boolean> => {
@@ -242,15 +496,9 @@ export function createTypeClassifiers(env: TypeClassifierEnv) {
         const type = (await checker.getNonNullableType(rawType)) ?? rawType;
         if (isObviouslyPrimitiveType(type) || asyncApi.isErrorType(type)) return false;
         const { sym, alias } = await getTypeSymbolAndAlias(type);
-        const name = alias?.name ?? sym?.name;
-        if (!name || !TABLE_REF_TYPE_NAMES.has(name)) {
-          return false;
-        }
-        if (engineDirs.tablesDirs.length === 0) return true;
-        // Allow both real `@takten/tables` declarations and project/fixture contracts.
         return Boolean(
-          (sym && (symbolMatchesDirs(sym, isTablesFile) || sym.name === name)) ||
-          (alias && (symbolMatchesDirs(alias, isTablesFile) || alias.name === name)),
+          (sym && TABLE_REF_TYPE_NAMES.has(sym.name)) ||
+          (alias && TABLE_REF_TYPE_NAMES.has(alias.name)),
         );
       })();
       state.tableRefTypeCache.set(rawType.id, cached);
@@ -258,22 +506,108 @@ export function createTypeClassifiers(env: TypeClassifierEnv) {
     return cached;
   };
 
-  const indexTableDeclarationsInFile = async (loaded: LoadedFile): Promise<void> => {
-    const { sf, project } = loaded;
+  // The controlled mapper declares the tuple and its RowMap through the same imported namespace.
+  const indexMappedIds = async (state: CheckerState, { sf }: LoadedFile) => {
+    const namespace = (type: TsTypeNode | undefined) => {
+      const name = type && ast.isTypeReferenceNode(type) && type.typeName;
+      return name && ast.isQualifiedName(name) && ast.isIdentifier(name.left)
+        ? name.left.text
+        : null;
+    };
+    const names = new Map<string, string>();
+    for (const stmt of sf.statements) {
+      if (!ast.isInterfaceDeclaration(stmt) || stmt.name.text !== "TablesRowMap") continue;
+      for (const member of stmt.members) {
+        if (!ast.isPropertySignatureDeclaration(member) || !ast.isStringLiteral(member.name))
+          continue;
+        const prefix = namespace(member.type);
+        if (prefix) names.set(prefix, member.name.text);
+      }
+    }
+    for (const stmt of sf.statements) {
+      if (!ast.isVariableStatement(stmt)) continue;
+      for (const decl of stmt.declarationList.declarations) {
+        const prefix = namespace(decl.type);
+        const table = prefix && names.get(prefix);
+        if (!table) continue;
+        const symbol = await state.checker.getSymbolAtLocation(decl.name);
+        if (symbol) addOwner(state.tableIdsSymbols, symbol, table);
+      }
+    }
+  };
+
+  const indexTableDeclarationsInFile = async (
+    loaded: LoadedFile,
+    pending: Map<TsSymbol, TableBinding>,
+  ): Promise<void> => {
+    const { sf, project, display } = loaded;
     const checker = project.checker;
-    const varDecls: TsNode[] = [];
-    const walk = (n: TsNode): void => {
-      if (ast.isVariableDeclaration(n)) varDecls.push(n);
-      n.forEachChild(walk);
+    const state = getCheckerState(checker);
+    const mapped = display === MAPPED_TABLES_FILE;
+    if (mapped) await indexMappedIds(state, loaded);
+
+    const candidate = (decl: TsVariableDeclaration) => {
+      if (!ast.isIdentifier(decl.name)) return;
+      const id = decl.name;
+      // Only the controlled mapper declares a table by its export name alone.
+      if (!decl.initializer) return mapped ? { id, name: id.text } : undefined;
+      const init = inputExpression(decl.initializer);
+      const call = ast.isCallExpression(init) ? init : undefined;
+      const arg = call ? call.arguments[0] : init;
+      const descriptor = arg && inputExpression(arg);
+      if (!descriptor || !ast.isObjectLiteralExpression(descriptor)) return;
+      const property = finalProperty(descriptor, "name");
+      const name = property && inputExpression(property);
+      if (!name || !ast.isStringLiteralLikeNode(name) || !name.text) return;
+      return { id, name: name.text, descriptor, call };
+    };
+    const declarations: NonNullable<ReturnType<typeof candidate>>[] = [];
+    const walk = (node: TsNode): void => {
+      if (isConstBindingDecl(node)) {
+        const entry = candidate(node);
+        if (entry) declarations.push(entry);
+      }
+      node.forEachChild(walk);
     };
     sf.forEachChild(walk);
+    if (!declarations.length) return;
 
-    for (const decl of varDecls) {
-      if (!ast.isVariableDeclaration(decl) || !ast.isIdentifier(decl.name)) continue;
-      const varType = await checker.getTypeAtLocation(decl.name);
-      if (!varType || !(await isTableRefType(checker, varType))) continue;
-      const sym = await checker.getSymbolAtLocation(decl.name);
-      if (sym) await registerTableFromTypeAndDecl(checker, sym, varType, decl.initializer);
+    const ids = declarations.map(({ id }) => id);
+    const [types, symbols] = await Promise.all([
+      checker.getTypeAtLocation(ids),
+      checker.getSymbolAtLocation(ids),
+    ]);
+    for (const [i, decl] of declarations.entries()) {
+      const symbol = symbols[i];
+      let type = types[i]!;
+      // TableRef only exposes properties common to its variants. Match the actual initializer
+      // against the declared alternatives before looking up the row type or required key list.
+      const initializer = decl.call ?? decl.descriptor;
+      if (initializer && asyncApi.isUnionType(type)) {
+        const actual = await checker.getTypeAtLocation(initializer);
+        const matches = [];
+        for (const variant of await type.getTypes()) {
+          if (await checker.isTypeAssignableTo(actual, variant)) matches.push(variant);
+        }
+        if (matches.length === 1) type = matches[0]!;
+      }
+      if (!symbol || !(await isTableRefType(checker, type))) continue;
+      const binding = { symbol, type, name: decl.name, descriptor: decl.descriptor };
+      if (decl.call) {
+        const [factory] = await valueSymbols(checker, [decl.call.expression]);
+        if (
+          !factory ||
+          !TABLE_FACTORIES.includes(factory.name) ||
+          !symbolMatchesDirs(factory, isTablesFile)
+        )
+          continue;
+      }
+      if (decl.descriptor && !decl.call) {
+        state.tableRefSymbols.set(symbol, null);
+        pending.set(symbol, binding);
+      } else {
+        await registerTable(state, binding);
+      }
     }
   };
 
@@ -418,162 +752,246 @@ export function createTypeClassifiers(env: TypeClassifierEnv) {
     return cached;
   };
 
-  const resolveLoadedTableNameFromType = (
+  const resolveLoadedTableType = (
     checker: TsChecker,
     rawType: TsType | undefined,
-  ): Promise<string | null> => {
+  ): Promise<TableCandidates | undefined> => {
     if (!rawType || isObviouslyPrimitiveType(rawType) || asyncApi.isErrorType(rawType)) {
-      return Promise.resolve(null);
+      return Promise.resolve(undefined);
     }
     const state = getCheckerState(checker);
     let cached = state.loadedTableTypeCache.get(rawType.id);
     if (!cached) {
       cached = (async () => {
         const type = await unwrapNullableType(checker, rawType);
-        if (!type || isObviouslyPrimitiveType(type)) return null;
-        const { sym, alias } = await getTypeSymbolAndAlias(type);
-        const name = alias?.name ?? sym?.name;
-        if (!name || !LOADED_TABLE_TYPE_NAMES.has(name)) return null;
-
-        const nameProp = await checker.getPropertyOfType(type, "name");
-        if (nameProp) {
-          const nameType = await checker.getTypeOfSymbol(nameProp);
-          if (nameType && asyncApi.isStringLiteralType(nameType)) {
-            const table = String(nameType.value);
-            ensureTableMeta(index.knownTables, table);
-            return table;
-          }
+        if (!type || isObviouslyPrimitiveType(type)) return undefined;
+        if (asyncApi.isUnionType(type)) {
+          const variants = await type.getTypes();
+          return mergeCandidates(
+            await Promise.all(variants.map((t) => resolveLoadedTableType(checker, t))),
+          );
         }
+        const { sym, alias } = await getTypeSymbolAndAlias(type);
+        const name = sym?.name ?? alias?.name;
+        if (!name || !LOADED_TABLE_TYPE_NAMES.has(name)) return undefined;
+
+        const table = await literalTableName(checker, type);
+        if (table) {
+          ensureTableMeta(index.knownTables, table);
+          return { tables: [table], complete: true };
+        }
+        const tables = new Set<string>();
+        let complete = true;
         if (asyncApi.isTypeReference(type)) {
           const args = await checker.getTypeArguments(type);
-          if (args[1]) {
-            const rowInfo = await getTypeSymbolAndAlias(args[1]);
-            if (rowInfo.sym && state.rowTypeSymbols.has(rowInfo.sym)) {
-              return state.rowTypeSymbols.get(rowInfo.sym)!;
-            }
-            if (rowInfo.alias && state.rowTypeSymbols.has(rowInfo.alias)) {
-              return state.rowTypeSymbols.get(rowInfo.alias)!;
-            }
+          const row = args[1];
+          const variants =
+            row && asyncApi.isUnionType(row) && !state.rowTypeTables.has(row)
+              ? await row.getTypes()
+              : [row];
+          for (const variant of variants) {
+            const owners = await resolveRowTables(checker, variant);
+            if (!owners && variants.length > 1) complete = false;
+            for (const owner of owners ?? []) tables.add(owner);
           }
           if (name === "LoadedTable") {
             const idAlias = args[0] ? await args[0].getAliasSymbol() : undefined;
-            if (idAlias && state.rowIdAliasSymbols.has(idAlias)) {
-              return state.rowIdAliasSymbols.get(idAlias)!;
-            }
+            const idOwners = idAlias && state.rowIdAliasSymbols.get(idAlias);
+            for (const owner of idOwners ?? []) tables.add(owner);
           }
         }
-        return null;
+        return { tables: [...tables], complete: complete && tables.size > 0 };
       })();
       state.loadedTableTypeCache.set(rawType.id, cached);
     }
     return cached;
   };
 
-  const resolveTableNameFromRefExpr = async (
-    checker: TsChecker,
-    expr: TsNode,
-  ): Promise<string | null> => {
+  // Follow the values that can reach a use. The checker can collapse a conditional to just
+  // one of two structurally compatible types, even when the two tables have different names.
+  const tableOrigins = async (checker: TsChecker, expr: TsNode) => {
     const state = getCheckerState(checker);
-    let inner = expr;
-    while (ast.isParenthesizedExpression(inner) || ast.isSatisfiesExpression(inner)) {
-      inner = inner.expression;
-    }
-    if (ast.isIdentifier(inner) || ast.isPropertyAccessExpression(inner)) {
-      const sym = await checker.getSymbolAtLocation(inner);
-      if (sym) {
-        const target = (await followAlias(checker, sym)) ?? sym;
-        const cached = state.tableRefSymbols.get(target);
-        if (cached) return cached;
+    const pending = [expr];
+    const seen = new Set<TsNode>();
+    const origins: (TableSource | TsNode)[] = [];
+    while (pending.length) {
+      checkAborted();
+      const next = pending.pop()!;
+      const node = ast.isExpression(next) ? inputExpression(next) : next;
+      if (seen.has(node)) continue;
+      seen.add(node);
+      const branches = valueBranches(node, ast);
+      if (branches) {
+        pending.push(...branches);
+        continue;
       }
-    }
-    const rawType = await checker.getTypeAtLocation(inner);
-    const type = await unwrapNullableType(checker, rawType);
-    if (!type || !(await isTableRefType(checker, type))) return null;
-    const nameProp = await checker.getPropertyOfType(type, "name");
-    if (nameProp) {
-      const nameType = await checker.getTypeOfSymbol(nameProp);
-      if (nameType && asyncApi.isStringLiteralType(nameType)) {
-        const table = String(nameType.value);
-        ensureTableMeta(index.knownTables, table);
-        return table;
+      if (
+        !ast.isIdentifier(node) &&
+        !ast.isPropertyAccessExpression(node) &&
+        !(ast.isElementAccessExpression(node) && staticMemberName(node, ast) !== null)
+      ) {
+        origins.push(node);
+        continue;
       }
-    }
-    if (ast.isIdentifier(inner)) {
-      const sym = await checker.getSymbolAtLocation(inner);
-      if (sym) {
-        const target = (await followAlias(checker, sym)) ?? sym;
-        const declHandle = target.valueDeclaration ?? target.declarations[0];
-        const decl = declHandle ? await declHandle.resolve() : undefined;
-        const init = decl && ast.isVariableDeclaration(decl) ? decl.initializer : undefined;
-        return registerTableFromTypeAndDecl(checker, target, type, init);
+      const [target] = await valueSymbols(checker, [node]);
+      if (target && state.tableRefSymbols.has(target)) {
+        origins.push(state.tableRefSymbols.get(target) ?? node);
+        continue;
       }
+      const decl = await target?.valueDeclaration?.resolve();
+      if (decl && isConstBindingDecl(decl) && decl.initializer) {
+        pending.push(decl.initializer);
+        continue;
+      }
+      if (
+        decl &&
+        ast.isBindingElement(decl) &&
+        ast.isObjectBindingPattern(decl.parent) &&
+        !decl.initializer
+      ) {
+        const owner = decl.parent.parent;
+        const key = bindingKey(decl);
+        if (key && isConstBindingDecl(owner) && owner.initializer) {
+          const type = await checker.getTypeAtLocation(owner.initializer);
+          const prop = await checker.getPropertyOfType(type, key);
+          const original = prop && (await followAlias(checker, prop));
+          if (original && state.tableRefSymbols.has(original)) {
+            origins.push(state.tableRefSymbols.get(original) ?? node);
+            continue;
+          }
+          origins.push(decl);
+          continue;
+        }
+      }
+      origins.push(node);
     }
-    return null;
+    return origins;
   };
 
-  const resolveLoadedTableName = async (
+  const resolveTableSources = async (checker: TsChecker, expr: TsNode) => {
+    const sources: TableSource[] = [];
+    for (const origin of await tableOrigins(checker, expr)) {
+      if ("kind" in origin) {
+        const type = await checker.getTypeAtLocation(origin);
+        if (isObviouslyPrimitiveType(type)) continue;
+        return undefined;
+      }
+      sources.push(origin);
+    }
+    return sources.length ? sources : undefined;
+  };
+
+  const refCandidates = async (checker: TsChecker, ref: TsNode) => {
+    const sources = await resolveTableSources(checker, ref);
+    return sources && { tables: sources.map((source) => source.name), complete: true };
+  };
+
+  const loadedOrigins = async (checker: TsChecker, expr: TsNode, rawType?: TsType) => {
+    const origins = await tableOrigins(checker, expr);
+    const choices: (TableCandidates | undefined)[] = [];
+    for (const origin of origins) {
+      if (!("kind" in origin)) {
+        choices.push(undefined);
+        continue;
+      }
+      // A choice of Effects can occur before the yield. Use the yielded type only
+      // as a fallback when the underlying loader is opaque (e.g. a parameter).
+      const operand =
+        (ast.isYieldExpression(origin) || ast.isAwaitExpression(origin)) && origin.expression;
+      const producers = operand ? await tableOrigins(checker, operand) : [origin];
+      for (const producer of producers) {
+        if ("kind" in producer && ast.isCallExpression(producer)) {
+          if (producer.arguments[0] && (await tableMethod(checker, producer)) === "load") {
+            choices.push(await refCandidates(checker, producer.arguments[0]));
+            continue;
+          }
+          const [factory] = await valueSymbols(checker, [producer.expression]);
+          if (
+            factory &&
+            MEMORY_TABLE_FACTORIES.has(factory.name) &&
+            symbolMatchesDirs(factory, isTablesFile)
+          ) {
+            choices.push(undefined);
+            continue;
+          }
+          // An opaque call's inferred result can represent only one of its return paths.
+          choices.push(undefined);
+        }
+        const type = origin === expr && rawType ? rawType : await checker.getTypeAtLocation(origin);
+        if (isObviouslyPrimitiveType(type)) continue;
+        if (producers.length > 1) choices.push(undefined);
+        choices.push(await resolveLoadedTableType(checker, type));
+      }
+    }
+    return mergeCandidates(choices);
+  };
+
+  const resolveLoadedTables = async (
     checker: TsChecker,
     rawType: TsType | undefined,
     expr?: TsNode,
-  ): Promise<string | null> => {
-    const byType = await resolveLoadedTableNameFromType(checker, rawType);
-    if (byType) return byType;
-    if (!rawType || isObviouslyPrimitiveType(rawType) || asyncApi.isErrorType(rawType)) {
-      return null;
-    }
-    const type = await unwrapNullableType(checker, rawType);
-    if (!type) return null;
-    const { sym, alias } = await getTypeSymbolAndAlias(type);
-    const name = alias?.name ?? sym?.name;
-    if (!name || !LOADED_TABLE_TYPE_NAMES.has(name)) return null;
-
-    if (expr && ast.isIdentifier(expr)) {
-      const symId = await checker.getSymbolAtLocation(expr);
-      const target = symId ? await followAlias(checker, symId) : null;
-      const declHandle = target?.valueDeclaration ?? target?.declarations[0];
-      const decl = declHandle ? await declHandle.resolve() : undefined;
-      if (decl && ast.isVariableDeclaration(decl) && decl.initializer) {
-        let init: TsNode = decl.initializer;
-        while (
-          ast.isParenthesizedExpression(init) ||
-          ast.isYieldExpression(init) ||
-          ast.isAwaitExpression(init)
-        ) {
-          if (!init.expression) break;
-          init = init.expression;
-        }
-        if (ast.isCallExpression(init) && init.arguments[0]) {
-          const fromArg = await resolveTableNameFromRefExpr(checker, init.arguments[0]);
-          if (fromArg) return fromArg;
-        }
-      }
-    }
-    return null;
+  ) => {
+    const loaded = await resolveLoadedTableType(checker, rawType);
+    if (!expr) return loaded;
+    // A projected member can lose its loaded type at the selection itself.
+    if (!loaded && !(ast.isExpression(expr) && valueBranches(inputExpression(expr), ast)))
+      return undefined;
+    return loadedOrigins(checker, expr, rawType);
   };
 
-  const resolveRowTableNameFromType = (
+  const projectedTables = async (checker: TsChecker, expression: TsNode) => {
+    const sources: (TableCandidates | undefined)[] = [];
+    for (const value of await tableOrigins(checker, expression)) {
+      if (!("kind" in value)) continue;
+      if (
+        ast.isCallExpression(value) &&
+        value.arguments[0] &&
+        (await tableMethod(checker, value))
+      ) {
+        sources.push(await refCandidates(checker, value.arguments[0]));
+        continue;
+      }
+      let key: string | null = null;
+      let receiver: TsNode | undefined;
+      if (ast.isPropertyAccessExpression(value) || ast.isElementAccessExpression(value)) {
+        key = staticMemberName(value, ast);
+        receiver = value.expression;
+      } else if (ast.isBindingElement(value) && ast.isVariableDeclaration(value.parent.parent)) {
+        key = bindingKey(value);
+        receiver = value.parent.parent.initializer;
+      }
+      sources.push(
+        key && LOADED_TABLE_SENSITIVE_PROPS.has(key) && receiver
+          ? await loadedOrigins(checker, receiver)
+          : undefined,
+      );
+    }
+    return mergeCandidates(sources);
+  };
+
+  const resolveRowTables = (
     checker: TsChecker,
     rawType: TsType | undefined,
-  ): Promise<string | null> => {
+  ): Promise<readonly string[] | undefined> => {
     if (!rawType || isObviouslyPrimitiveType(rawType) || asyncApi.isErrorType(rawType)) {
-      return Promise.resolve(null);
+      return Promise.resolve(undefined);
     }
     const state = getCheckerState(checker);
     let cached = state.rowTableNameCache.get(rawType.id);
     if (!cached) {
       cached = (async () => {
-        const type = (await checker.getNonNullableType(rawType)) ?? rawType;
-        if (isObviouslyPrimitiveType(type) || asyncApi.isErrorType(type)) return null;
-        const { sym, alias } = await getTypeSymbolAndAlias(type);
-        if (sym && state.rowTypeSymbols.has(sym)) return state.rowTypeSymbols.get(sym)!;
-        if (alias && state.rowTypeSymbols.has(alias)) {
-          return state.rowTypeSymbols.get(alias)!;
-        }
+        const type = asyncApi.isObjectType(rawType)
+          ? rawType
+          : await checker.getNonNullableType(rawType);
+        if (isObviouslyPrimitiveType(type) || asyncApi.isErrorType(type)) return undefined;
+        const owners = state.rowTypeTables.get(type);
+        if (owners) return owners;
+        const alias = await type.getAliasSymbol();
         if (alias?.name === "Readonly") {
           const aliasArgs = await type.getAliasTypeArguments();
-          if (aliasArgs[0]) return resolveRowTableNameFromType(checker, aliasArgs[0]);
+          if (aliasArgs[0]) return resolveRowTables(checker, aliasArgs[0]);
         }
-        return null;
+        return undefined;
       })();
       state.rowTableNameCache.set(rawType.id, cached);
     }
@@ -638,20 +1056,19 @@ export function createTypeClassifiers(env: TypeClassifierEnv) {
       ),
     );
 
-  const classifyDirectServiceEntry = async (
+  const classifyDirectServiceEntries = async (
     checker: TsChecker,
     rawType: TsType,
-  ): Promise<ServiceScopeEntry | null> => {
-    if (isObviouslyPrimitiveType(rawType) || asyncApi.isErrorType(rawType)) return null;
+  ): Promise<readonly ServiceScopeEntry[]> => {
+    if (isObviouslyPrimitiveType(rawType) || asyncApi.isErrorType(rawType)) return [];
     if ((await isI18nType(checker, rawType)) || (await isTextApiType(checker, rawType))) {
-      return { scope: "messages" };
+      return [{ scope: "messages" }];
     }
     if (await isTablesServiceType(checker, rawType)) {
-      return { scope: "table-rows" };
+      return [{ scope: "table-rows" }];
     }
-    const loadedTable = await resolveLoadedTableNameFromType(checker, rawType);
-    if (loadedTable) return { scope: "table-rows", table: loadedTable };
-    return null;
+    const loaded = await resolveLoadedTableType(checker, rawType);
+    return loaded?.tables.map((table) => ({ scope: "table-rows", table })) ?? [];
   };
 
   const indexClassServiceHolders = async (checkerStates: Iterable<CheckerState>): Promise<void> => {
@@ -737,8 +1154,7 @@ export function createTypeClassifiers(env: TypeClassifierEnv) {
         for (const fieldNode of rec.fieldNodes) {
           const fieldType = typeByNode.get(fieldNode);
           if (!fieldType) continue;
-          const entry = await classifyDirectServiceEntry(checker, fieldType);
-          if (entry) directEntries.push(entry);
+          directEntries.push(...(await classifyDirectServiceEntries(checker, fieldType)));
         }
         if (directEntries.length > 0) {
           rec.entries = mergeServiceEntries(directEntries);
@@ -853,8 +1269,11 @@ export function createTypeClassifiers(env: TypeClassifierEnv) {
       checkAborted();
       const genMessages = state.programGeneratedFiles.get(".takten/messages.ts");
       if (genMessages) await indexGeneratedMessages(genMessages);
-      const genTables = state.programGeneratedFiles.get(".takten/tables.ts");
-      if (genTables) await indexTableDeclarationsInFile(genTables);
+      const pending = new Map<TsSymbol, TableBinding>();
+      for (const path of [".takten/tables.ts", MAPPED_TABLES_FILE]) {
+        const genTables = state.programGeneratedFiles.get(path);
+        if (genTables) await indexTableDeclarationsInFile(genTables, pending);
+      }
 
       // Also index any user-declared table refs or MessageParamsMap / MessageKey per program.
       for (const loaded of state.programUserFiles.values()) {
@@ -862,39 +1281,34 @@ export function createTypeClassifiers(env: TypeClassifierEnv) {
         if (!genMessages && loaded.sf.text.includes("MessageParamsMap")) {
           await indexGeneratedMessages(loaded);
         }
-        if (
-          loaded.sf.text.includes("defineMainTable") ||
-          loaded.sf.text.includes("defineSubpackageTable") ||
-          loaded.sf.text.includes("defineMainCompositeTable") ||
-          loaded.sf.text.includes("defineSubpackageCompositeTable") ||
-          loaded.sf.text.includes("defineMainGroupedTable") ||
-          loaded.sf.text.includes("defineSubpackageGroupedTable") ||
-          loaded.sf.text.includes("defineMainConstantsTable") ||
-          loaded.sf.text.includes("defineSubpackageConstantsTable") ||
-          loaded.sf.text.includes("TableRef")
-        ) {
-          await indexTableDeclarationsInFile(loaded);
-        }
+        await indexTableDeclarationsInFile(loaded, pending);
       }
+      await excludeEscapedDescriptors(state, pending);
+      for (const binding of pending.values()) await registerTable(state, binding);
     }
   };
 
   return {
     isObviouslyPrimitiveType,
     followAlias,
+    valueSymbols,
+    moduleValues,
     symbolMatchesDirs,
     getTypeSymbolAndAlias,
     indexProgramsMetadata,
-    registerTableFromTypeAndDecl,
+    isConstBindingDecl,
+    isExportedVariableDecl,
+    isTableArgument,
     isTableRefType,
     unwrapNullableType,
     isI18nType,
     isTextApiType,
     isTablesServiceType,
-    resolveLoadedTableNameFromType,
-    resolveLoadedTableName,
-    resolveTableNameFromRefExpr,
-    resolveRowTableNameFromType,
+    projectedTables,
+    tableOrigins,
+    resolveLoadedTables,
+    resolveTableSources,
+    resolveRowTables,
     isSetMessageSymbol,
     indexClassServiceHolders,
     resolveServiceHolderInfo,

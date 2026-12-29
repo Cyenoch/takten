@@ -41,6 +41,7 @@ export interface EffectsOptions {
   readonly name: string;
   readonly context: EffectsContext;
   readonly host: AudioDeviceHost;
+  readonly onStart?: (id: VoiceId, start: VoiceStart, onset: number) => void;
   /** Current stream gains and remaining fades, sampled when constructing each graph. */
   readonly busGains?: readonly BusGain[];
   readonly assets: AssetsApi;
@@ -574,6 +575,7 @@ export class Effects implements Pick<
     }
     // Without a piece it ends by itself, but not only after the silence behind it.
     source.start(onset, offset, duration ?? rest);
+    this.options.onStart?.(id, voice.start, onset);
     if (envelope)
       envelope.gain.endBy(rate.timeFor(envelope.remaining, onset), now, DECLICK_SECONDS);
   }

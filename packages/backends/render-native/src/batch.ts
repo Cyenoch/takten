@@ -39,6 +39,14 @@ export const CMD_KIND_SET_RENDER_TARGET = 6;
 export const CMD_KIND_BEGIN_SPATIAL = 7;
 export const CMD_KIND_DRAW_SPATIAL = 8;
 export const CMD_KIND_END_SPATIAL = 9;
+export const CMD_KIND_LOCAL_SHADOWS = 10;
+export const CMD_KIND_SPATIAL_PROBES = 11;
+export const CMD_KIND_HOLD_SPATIAL = 12;
+
+// DrawSpatial uses bits 0..2 for blend, 5..6 for attachment reads, 8..31 for local faces.
+export const CAST_SUN = 8;
+export const SHADOW_ONLY = 16;
+export const STATIC_CASTER = 128;
 
 export const SHADER_FLAG_ADDITIVE = 2;
 export const SHADER_FLAG_UI_SDF = 4;
@@ -1024,6 +1032,8 @@ export class NativeBatchBuffer {
     clearG: number,
     clearB: number,
     clearA: number,
+    canvasWidth: number,
+    canvasHeight: number,
   ): number {
     const stdBytesLen = this._vtxCount * VERTEX_STRIDE_BYTES;
     const sdfBytesLen = this._sdfVtxCount * SDF_VERTEX_STRIDE_BYTES;
@@ -1068,6 +1078,8 @@ export class NativeBatchBuffer {
       idxSlice,
       this.cmdData,
       this._cmdCount,
+      canvasWidth,
+      canvasHeight,
     );
   }
 }

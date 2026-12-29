@@ -96,7 +96,7 @@ Decomposed part names include the output name. To rename an accepted output, rem
 
 Add `{ "use": "@takten/media/models" }` to `plugins` in `takten.json` and enable `graphics3D()` for the target. Place a self-contained glTF 2.0 binary or a [voxel recipe](../voxel/README.md) in the assets directory. Use the asset-relative path, including the extension, in both scenes and code. For example, `assets/models/actor.glb` maps to `Model3D.source` set to `"models/actor.glb"`. A painted lamp can use `assets.asset("model3d", "models/lamp.voxel")`.
 
-The plugin registers `.voxel`, `.motion3d.json` and the corresponding edit commands. It supplies the clip and state machine kinds when the project does not already register them. Put motion documents outside the assets directory. For example, `motions/actor.motion3d.json` can name `"model": "models/actor.glb"`. Each model has at most one motion document. The importer adds the authored takes to the delivered GLB and keeps the original file available for reimport.
+The plugin registers `.voxel`, `.lod` and `.motion3d.json` documents and their edit commands. It supplies the clip and state machine kinds when the project does not already register them. Put motion documents outside the assets directory. For example, `motions/actor.motion3d.json` can name `"model": "models/actor.glb"`. Each model has at most one motion document. The importer adds the authored takes to the delivered GLB and keeps the original file available for reimport.
 
 ### GLB profile
 
@@ -111,6 +111,37 @@ The plugin registers `.voxel`, `.motion3d.json` and the corresponding edit comma
 
 Each logical model path serves a version 1 JSON descriptor in development and releases. Read it with `readModelDescriptor3D(path, value)` from `@takten/assets` for names, clip durations in seconds and the ordered buffer and image paths. Bounds are unknown (`null`) for this profile. Each model owns its private files under `<path>.parts/<revision>/`. The media cache keys the complete generation by model content, motion content, logical path, target, requested animation data and tool versions. Builds check effective scene and prefab selectors on cache hits too.
 
+### Generated model levels
+
+Save a JSON recipe such as `assets/trees/grove.lod` next to a rigid GLB.
+
+```json
+{ "source": "trees/grove.glb", "scene": "Crowns", "ratio": 0.5, "error": 0.01 }
+```
+
+`source` is relative to the assets directory. The optional `scene` keeps just that scene and its dependencies. Omitting it keeps every scene. `ratio` is the target fraction of eligible triangles to retain, strictly between zero and one, defaulting to 0.5. A positive `error` limits the simplifier's estimated error in mesh-local units. Open boundaries, UV seams, foliage roots and attribute differences can stop reduction early. The importer rejects animated models, skinning, morphs and action documents.
+
+Bind the source and the generated base on the same presentation entity.
+
+```json
+{
+  "domain": "presentation",
+  "Transform3D": {},
+  "Model3D": { "source": "trees/grove.glb", "scene": "Crowns" },
+  "VisibilityRange3D": {
+    "base": "trees/grove.lod",
+    "deviation": 0.02,
+    "tolerance": 1.5,
+    "minimumDistance": 12,
+    "transition": 0.25
+  }
+}
+```
+
+The build checks the actual surfaces in both directions against `deviation` in model metres, including every instance transform. Choose `tolerance` in physical pixels and `minimumDistance` in metres. Check the transition at the camera spans and resolutions the game uses. The resident base costs its own buffers and images, and both levels draw during the transition.
+
+The importer retains blended primitives and named index ranges. A masked batch can reduce branches with constant texture coordinates and uniform vertex alpha while preserving its cutout geometry. A selected scene must save triangles. An alpha override on a reduced material fails the build. Keep collision and navigation bound to the original geometry.
+
 ### Voxel delivery and cost
 
 **Exact** merges compatible surface rectangles and carries cell colors in a nearest-sampled atlas. Parts that move independently keep their contact faces. Compare `staticTriangles`, `exactTriangles` and `triangles` to see the cost of movement and the final mesh. **Fit** tries bounded alternatives when the exact mesh exceeds an explicit ceiling. Inspect the silhouette, paint and contact changes in the [delivery preview](../cli/README.md#voxel-models-and-motion). Fitting operates on the delivered copy. If every candidate fails, `BUDGET_UNMET` reports the measured attempts and the source remains editable.
@@ -120,6 +151,42 @@ Each logical model path serves a version 1 JSON descriptor in development and re
 - `inverseBindBytes` and `animationBytes` measure separate accessor payloads. `keyTimeBytes` is part of `animationBytes`. `bufferBytes` includes the image and binary padding. Adding `containerBytes` gives `glbBytes` for the standalone file.
 
 The GLB export carries visual takes. Keep the motion document for sockets and the [game clips](../../features/animation/README.md#game-clips-for-3d-models) for gameplay cues, masks and state transitions. Release builds package compiled model data and private resources for the selected renderer.
+
+### Skinned outfits
+
+Use `@takten/media/model-bake` with the source glTF Transform document. Each
+piece names a dedicated mesh leaf with indexed or nonindexed triangles, the
+same skin, transform and parents as the other leaves, and no morph targets or
+animation channels on the leaf. Animate the joints. Keep rigid props on sockets.
+
+```ts
+const coat = 1,
+  bag = 2;
+authorSkinnedOutfit3D(document, "Actor", [
+  { node: "Legs", part: "legs" },
+  { node: "Shirt", part: "shirt", coveredBy: coat },
+  { node: "Jacket", part: "jacket", requires: coat },
+  { node: "Pack", part: "pack", requires: bag },
+  { node: "Short straps", part: "straps", requires: bag, coveredBy: coat },
+  { node: "Long straps", part: "straps", requires: bag | coat },
+]);
+const bytes = await io.writeBinary(document);
+const preview = await bakeSkinnedOutfit3D(bytes, coat | bag);
+```
+
+The GLB displays the default actor in standard viewers. Each optional mesh
+is stored once, detached, with `mesh.extras.taktenOutfit` naming its unique
+skinned target. Keep detached meshes when optimizing the source. The importer
+joins compatible opaque or masked pieces by material and vertex layout before
+delivery. Translucent pieces retain their order and draw separately.
+
+On `primitive.extras.taktenParts` ranges, `requires` needs every selected bit
+in the mask and `coveredBy` hides the range if any listed bit is selected.
+The masks are unsigned 32-bit integers. Every detached triangle must require
+at least one flag. Leave untagged triangles on the default mesh for permanent
+parts. Keep each source primitive within three independent flags. The importer
+splits additional independent choices across batches, each with at most eight
+index views sharing the vertex data. Select a look with `Model3D.outfit`.
 
 ### Bake directional shadows
 
@@ -332,6 +399,7 @@ It is off unless a project lists images, because both files have to ship. It sav
 | `subset-font`, `harfbuzzjs`, `fontverter`                   | BSD-3, MIT, BSD-3 | HarfBuzz as WebAssembly: nothing to install on the machine, unlike `pyftsubset`, which needs Python.                                                                                                                                                                                                                                                                      |
 | `gltf-validator`                                            | Apache-2.0        | Khronos checks the source and converted data, including references and accessor contents. Source validation runs without an external resource loader. Takten checks the instance attributes that this version skips.                                                                                                                                                      |
 | `@gltf-transform/core`, `@gltf-transform/extensions`        | MIT               | NodeIO handles GLB parsing, accessor layout and image extraction. Its writer shares textures by image and sampler, so the importer splits bindings used for both color and numeric data.                                                                                                                                                                                  |
+| `@gltf-transform/functions`, `meshoptimizer`                | MIT               | Extract scenes, simplify rigid meshes with attribute weights and vertex locks, and compact vertex streams at build time.                                                                                                                                                                                                                                                  |
 | `@gpu-tex-enc/astc`                                         | Apache-2.0        | Arm's `astcenc` 4.7 for macOS, Windows and Linux on x64; not for Linux on ARM. `@gpu-tex-enc/etc` was measured for ETC2. Basis Universal was not used, because games would have to ship its transcoder.                                                                                                                                                                   |
 | `aseprite-io`                                               | MIT               | Reads the file and says what is wrong with it, and writes the files of the tests. `ase-parser` is used more, but checks nothing; `@pixelation/aseprite` cannot write. It is young: 0.1.0 was two weeks old when it came in, so it is pinned exactly, and is being checked for security by somebody else. None of them draws layers into one picture, so that is our code. |
 | `@audio/encode-mp3`, `@audio/decode-*`, `@audio/loudness-*` | MIT               | WebAssembly or plain code, the same on every machine. `ffmpeg` would have to be installed.                                                                                                                                                                                                                                                                                |

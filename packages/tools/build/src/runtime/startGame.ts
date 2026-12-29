@@ -13,7 +13,7 @@ import {
 } from "@takten/platform";
 import { Render, type WebGPUError } from "@takten/render";
 import { Library, missingInSteps } from "@takten/scene/runtime";
-import { Cache, Duration, Effect, Exit, Scope } from "effect";
+import { Cache, Deferred, Duration, Effect, Exit, Scope } from "effect";
 
 import { locateWasmError } from "./assetPaths";
 import {
@@ -94,10 +94,12 @@ const followed = Effect.fnUntraced(function* (platform: PlatformApi, files: Star
 });
 
 /** Until every file is there or the player wants to play without. */
-const settleFiles = (app: App, { show, texts }: Start): Effect.Effect<void, Error> =>
+const settleFiles = (app: App, { show, texts, interactive }: Start): Effect.Effect<void, Error> =>
   Effect.gen(function* () {
     const assets = app.tryGet(Assets);
     if (!assets) return;
+    // Include files requested during warmup without retrying failed files.
+    if (interactive === false) return yield* assets.whenLoaded();
     for (;;) {
       const broken: readonly LoadFailure[] = assets.failures();
       if (broken.length === 0) return;
@@ -125,20 +127,19 @@ const settleFiles = (app: App, { show, texts }: Start): Effect.Effect<void, Erro
     }
   });
 
-/** Draws the state as it is. */
-const drawFirst = (app: App, { clock }: PlatformApi): Effect.Effect<void, unknown> =>
+/** @internal Draw the initial state without advancing time until the picture is ready. */
+export const drawFirstFrame = (
+  clock: PlatformApi["clock"],
+  draw: () => boolean,
+): Effect.Effect<void, unknown> =>
   Effect.gen(function* () {
-    const render = app.tryGet(Render);
     for (let frames = 0; frames < MAX_FIRST_FRAMES; frames++) {
       yield* Effect.callback<void>((resume) => {
         const handle = clock.requestFrame(() => resume(Effect.void));
         return Effect.sync(() => clock.cancelFrame(handle));
       });
-      yield* Effect.try({
-        try: () => app.frame(0),
-        catch: (error) => error,
-      });
-      if (!render?.pending) return;
+      const ready = yield* Effect.try({ try: draw, catch: (error) => error });
+      if (ready) return;
     }
   });
 
@@ -155,9 +156,11 @@ export const startBehindScreen = Effect.fn("Game.startBehindScreen")(function* <
   const platform = yield* Platform;
   start.takeOver();
   let renderProgress = 0;
+  const blocked =
+    start.interactive === false ? yield* Deferred.make<never, DownloadError>() : undefined;
   const showProgress = () =>
     showFiles(start, files, Math.max(files.progress * FILES_READY, renderProgress));
-  const files = new StartFiles(platform, showProgress);
+  const files = new StartFiles(platform, showProgress, blocked);
   const parentScope = yield* Scope.Scope;
   const appScope = yield* Scope.fork(parentScope, "sequential");
 
@@ -186,7 +189,11 @@ export const startBehindScreen = Effect.fn("Game.startBehindScreen")(function* <
     yield* settleFiles(app, start);
     renderProgress = RENDER_READY;
     showProgress();
-    yield* drawFirst(app, platform) as Effect.Effect<void, Error>;
+    const render = app.tryGet(Render);
+    yield* drawFirstFrame(platform.clock, () => {
+      app.frame(0);
+      return !render?.pending;
+    }) as Effect.Effect<void, Error>;
     files.end();
     start.show({ status: "loading", progress: 1 });
     start.show({ status: "started" });
@@ -197,7 +204,8 @@ export const startBehindScreen = Effect.fn("Game.startBehindScreen")(function* <
     Exclude<R, Scope.Scope | Platform>
   >;
 
-  return yield* inner.pipe(
+  const startup = blocked ? Effect.raceFirst(inner, Deferred.await(blocked)) : inner;
+  return yield* startup.pipe(
     Effect.onInterrupt(() => Effect.sync(() => files.end())),
     Effect.catchTags(
       {

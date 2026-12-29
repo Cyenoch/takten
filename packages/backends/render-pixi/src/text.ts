@@ -23,6 +23,7 @@ import { createNumberFont, NUMBER_CHARACTERS, type NumberFont, type NumberPaint 
 import { GlyphAtlas } from "./glyphAtlas";
 import { DEFAULT_MSDF_MIN_PX, MeshTextNode, type TextNode, type TextPaint } from "./textNode";
 import { UiTextView } from "./uiTextPipe";
+import { yieldWarmupTask } from "./warmupTask";
 
 export interface PixiTextOptions {
   /** Registers a callback run after `atlas.beginFrame()` and before new glyphs are drawn, preserving static visible pages. */
@@ -165,7 +166,42 @@ function createLabelSync(
     return label.layout;
   };
 
+  function drawWarmUps(time: number) {
+    for (let i = warmUps.length - 1; i >= 0; i--) {
+      const warm = warmUps[i] as WarmUp;
+      if (warm.font !== 0 && assets.status(warm.font).state === "pending") continue;
+      if (warm.made?.version !== text.version) {
+        try {
+          warm.made = { layout: warm.layout(), version: text.version };
+        } catch (error) {
+          warm.node.destroy();
+          warmUps.splice(i, 1);
+          warm.reject(error as Error);
+          continue;
+        }
+      }
+      warm.node.draw(warm.made.layout, warm.paint, warm.scale, time);
+      if (!warm.node.ready) continue;
+      warm.node.destroy();
+      warmUps.splice(i, 1);
+      warm.resolve();
+    }
+  }
+
   return {
+    async prepareStartup(signal) {
+      const renderer = ctx.renderer();
+      if (!ownsAtlas || !renderer) return;
+      // Respect the same glyph budget as a live frame. A font still loading
+      // needs its normal asset notification, so only yield for budget pressure.
+      while (warmUps.length && !signal.aborted && ctx.renderer() === renderer) {
+        atlas.beginFrame();
+        drawWarmUps(0);
+        atlas.upload(renderer);
+        if (!atlas.behind) return;
+        await yieldWarmupTask();
+      }
+    },
     update(alpha) {
       frame++;
       if (ownsAtlas) {
@@ -220,25 +256,7 @@ function createLabelSync(
         labels.delete(e);
         label.node.destroy();
       }
-      for (let i = ownsAtlas ? warmUps.length - 1 : -1; i >= 0; i--) {
-        const warm = warmUps[i] as WarmUp;
-        if (warm.font !== 0 && assets.status(warm.font).state === "pending") continue;
-        if (warm.made?.version !== text.version) {
-          try {
-            warm.made = { layout: warm.layout(), version: text.version };
-          } catch (error) {
-            warm.node.destroy();
-            warmUps.splice(i, 1);
-            warm.reject(error as Error);
-            continue;
-          }
-        }
-        warm.node.draw(warm.made.layout, warm.paint, warm.scale, time);
-        if (!warm.node.ready) continue;
-        warm.node.destroy();
-        warmUps.splice(i, 1);
-        warm.resolve();
-      }
+      if (ownsAtlas) drawWarmUps(time);
     },
     pending: () => ownsAtlas && atlas.behind,
     // Every sync has asked for its characters by now, and none is drawn yet.

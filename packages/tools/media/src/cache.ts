@@ -27,7 +27,7 @@ const collisionTools = [
 
 // Resolve from the actual importer. Voxel uses tween when evaluating its palette.
 const versions = new Map<string, string>();
-function toolVersion(name: string): string {
+export function toolVersion(name: string): string {
   const known = versions.get(name);
   if (known) return known;
   const from =

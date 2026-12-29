@@ -21,6 +21,7 @@ import { mcpCommand } from "./commands/mcp";
 import { migrateVfxCommand } from "./commands/migrateVfx";
 import { vfxBakeCommand } from "./commands/vfxBake";
 import { modelsCommand } from "./commands/models";
+import { movieCommand } from "./commands/movie";
 import { newCommand } from "./commands/new";
 import { queryCommand } from "./commands/query";
 import { replayCommand } from "./commands/replay";
@@ -49,6 +50,7 @@ export const builtinTools: readonly AnyToolPlugin[] = [
   replayCommand,
   replayInspectCommand,
   screenshotCommand,
+  movieCommand,
   checkCommand,
   auditCommand,
   typesCommand,

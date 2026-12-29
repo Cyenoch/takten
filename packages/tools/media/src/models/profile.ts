@@ -110,6 +110,7 @@ export function splitTextureRoles(json: GLTF.IGLTF) {
 }
 
 export function checkProfile(json: GLTF.IGLTF) {
+  const foliage = new Map<number, string>();
   if (json.asset.version !== "2.0") throw new Error("asset.version: expected glTF 2.0");
   if (!json.scenes?.length) throw new Error("scenes: expected at least one scene");
   for (const [i, extension] of (json.extensionsUsed ?? []).entries()) {
@@ -125,6 +126,17 @@ export function checkProfile(json: GLTF.IGLTF) {
       if (primitive.attributes.POSITION === undefined)
         throw new Error(`${field}.attributes.POSITION: missing positions`);
       for (const key of Object.keys(primitive.attributes)) {
+        if (key === "_TAKTEN_FOLIAGE") {
+          const index = primitive.attributes[key]!;
+          const height = json.accessors![index]!;
+          const location = `${field}.attributes.${key}`;
+          if (height.type !== "SCALAR" || height.componentType !== 5126 || height.normalized)
+            throw new Error(location + ": expected non-normalized FLOAT SCALAR heights");
+          if (height.count !== json.accessors![primitive.attributes.POSITION]!.count)
+            throw new Error(location + ": expected one height per position");
+          foliage.set(index, location);
+          continue;
+        }
         if (
           ![
             "POSITION",
@@ -153,10 +165,25 @@ export function checkProfile(json: GLTF.IGLTF) {
       }
     }
   }
+  // The glTF validator checks neither instancing transforms nor plant root heights.
+  const checkInstances = checkInstanceBindings(json);
+  return (root: Root) => {
+    checkInstances(root);
+    if (!foliage.size) return;
+    const accessors = root.listAccessors();
+    for (const [index, location] of foliage) {
+      const array = accessors[index]!.getArray()!;
+      for (let i = 0; i < array.length; i++) {
+        if (!(array[i]! >= 0 && Number.isFinite(array[i])))
+          throw new Error(
+            `${location}[${i}]: expected a finite nonnegative height in local metres`,
+          );
+      }
+    }
+  };
 }
 
-/** The validator does not yet inspect EXT_mesh_gpu_instancing. Check references before readJSON. */
-export function checkInstances(json: GLTF.IGLTF) {
+function checkInstanceBindings(json: GLTF.IGLTF) {
   const checks: { field: string; semantic: string; index: number }[] = [];
   for (const [id, node] of (json.nodes ?? []).entries()) {
     const extension = node.extensions?.[instancing];

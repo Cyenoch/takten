@@ -9,6 +9,7 @@ import {
 } from "react";
 
 import { IconButton, shared } from "../../ui";
+import { waveformPeaks } from "../../ui/waveform";
 import { color, radius, size, space } from "../../ui/tokens.stylex";
 
 export const WAVEFORM_BAR_COUNT = 36;
@@ -39,23 +40,8 @@ export function extractWaveformPeaks(
   barCount = WAVEFORM_BAR_COUNT,
 ): readonly number[] {
   const count = Math.max(1, Math.floor(barCount));
-  if (samples.length === 0) {
-    return Array.from({ length: count }, () => FALLBACK_BAR_HEIGHT);
-  }
-  const bucketSize = samples.length / count;
-  const rawPeaks: number[] = [];
-  let maxPeak = 0;
-  for (let i = 0; i < count; i++) {
-    const start = Math.floor(i * bucketSize);
-    const end = Math.max(start + 1, Math.floor((i + 1) * bucketSize));
-    let peak = 0;
-    for (let j = start; j < end && j < samples.length; j++) {
-      const abs = Math.abs(samples[j] ?? 0);
-      if (abs > peak) peak = abs;
-    }
-    rawPeaks.push(peak);
-    if (peak > maxPeak) maxPeak = peak;
-  }
+  const rawPeaks = waveformPeaks([samples], count);
+  const maxPeak = rawPeaks.reduce((peak, sample) => Math.max(peak, sample), 0);
   if (maxPeak <= 0) {
     return Array.from({ length: count }, () => FALLBACK_BAR_HEIGHT);
   }

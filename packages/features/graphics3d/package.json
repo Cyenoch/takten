@@ -6,6 +6,10 @@
   "type": "module",
   "description": "3D drawables, surfaces, lighting and model playback for Takten.",
   "exports": {
+    "./probe-bindings": {
+      "types": "./src/probeBindings.ts",
+      "default": "./src/probeBindings.ts"
+    },
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
@@ -18,15 +22,17 @@
   "dependencies": {
     "@takten/assets": "workspace:*",
     "@takten/camera": "workspace:*",
+    "@takten/commands": "workspace:*",
     "@takten/core": "workspace:*",
     "@takten/ecs": "workspace:*",
     "@takten/math": "workspace:*",
     "@takten/render": "workspace:*",
     "@takten/scene": "workspace:*",
-    "@takten/transform": "workspace:*"
+    "@takten/transform": "workspace:*",
+    "@takten/tween": "workspace:*",
+    "effect": "4.2.0"
   },
   "devDependencies": {
-    "@takten/commands": "workspace:*",
     "@takten/sprite": "workspace:*"
   }
 }

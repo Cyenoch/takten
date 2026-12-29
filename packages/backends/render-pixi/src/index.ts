@@ -6,6 +6,7 @@ import {
   FRAME_ORDER,
   registerRenderComponents,
   Render,
+  spatialAACapabilities,
   type WebGPUError,
 } from "@takten/render";
 import { Effect, Layer } from "effect";
@@ -104,6 +105,7 @@ export function pixiRender(
           ...(graphics3D && {
             extra: {
               graphics3D,
+              ...spatialAACapabilities(options.aa),
               ...(options.backend === "webgpu" &&
                 options.particleCompute && {
                   particleCompute: true,

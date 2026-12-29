@@ -10,6 +10,14 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./aa": {
+      "types": "./src/aa.ts",
+      "default": "./src/aa.ts"
+    },
+    "./optics": {
+      "types": "./src/optics.wgsl.ts",
+      "default": "./src/optics.wgsl.ts"
+    },
     "./authoring": {
       "types": "./src/authoring.ts",
       "default": "./src/authoring.ts"

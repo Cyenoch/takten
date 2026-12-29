@@ -36,6 +36,7 @@ const eye = slime.entities.get("eye"); // typed stable part IDs, including neste
 - **Fixed arrays can name their slots.** Use `slot-0`, `slot-1`, and so on, or `p0x`, `p0y`, `p1x`, and so on for point coordinates. Omitted slots use the element default. Lists of ordinary item IDs are still read in lexical order. Use one convention per list.
 - `spawnPrefab` returns `root`, `entities` (stable ID to runtime ID) and `stableIds` (the reverse map). The IDs are available when queued. The entities are live after the next flush.
 - `spawnPrefab(app, prefab, overrides, parent, { ownership: "caller" })` skips the implicit `SceneScoped` tag so caller-owned spawns survive scene switches (even with `Transform2D`), and `{ ownership: "persistent" }` marks entities `Persistent`. Prefab parts reserve IDs and queue blueprints in stable ID order, then queue reference patches and relations. To match a handwritten spawn, reproduce this order and include the same initial transform matrices when present.
+- `spawnScene(world, scene)` checks the complete instance before allocating IDs. If the World lacks entity slots or sparse rows for its declared components, it throws `CAPACITY_EXCEEDED` and leaves the World intact.
 - Use `spawnScene(app.presentation, scene)` or `spawnPrefab({ world: app.presentation }, prefab)` for visuals. `despawnInstance(instance)` queues destruction of all its members in the spawning World. Normal relation deletion rules apply.
 - `prefabPart(prefab, partId)` extracts a self-contained branch of a compiled prefab by its resolved stable ID (rejecting missing IDs and references/relations to excluded entities), and `spawnPrefabPart(app, prefab, partId, overrides, parent, options)` spawns and attaches that branch onto an existing parent entity or as a root, inheriting scene ownership from `parent` when `ownership` is omitted and supporting clean replacement via `options.replace` without rebuilding the parent prefab.
 - Before spawning a standalone set, run `prepareSceneAssets(app, [sceneData, prefabData])`. It waits for the built documents' asset dependencies with the normal asset cache lifetime. Pass the same `resolveAsset` as compilation or loading when using a custom resolver. In development, both prefab spawn APIs check the owning App's asset registry before reserving entities, including for `{ world: app.presentation }`.
@@ -60,6 +61,7 @@ const prefabs = loadPrefabs(prefabFiles, builtPrefabsByFile, options);
 
 - Prefabs are expanded and enum names replaced; assets stay paths, so `resolveAsset` starts loading them.
 - `compileScene` is `buildScene` plus `loadScene`, so the editor and a shipped game spawn the same World.
+- If a tool already has a resolved document, `buildResolvedScene(resolved, registry)` compiles it directly, preserving the simulation and presentation links.
 - A component the App does not have, or a field of another type, is an error that names the scene and the entity. Build again after changing components.
 
 ## Spatial prefabs

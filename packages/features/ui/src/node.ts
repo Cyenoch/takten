@@ -17,7 +17,14 @@ import {
 import type { IconShape } from "./icons";
 import type { Animate } from "./motion/animate";
 import type { Track } from "./motion/track";
-import { currentNamedSources, getOwner, onCleanup, type Owner, type Signal } from "@takten/signals";
+import {
+  batch,
+  currentNamedSources,
+  getOwner,
+  onCleanup,
+  type Owner,
+  type Signal,
+} from "@takten/signals";
 import type { ResolvedTransition, Style, UiMaterial } from "./style";
 import type { Shadow, Theme } from "./theme";
 import type { ThemeScope } from "./themeScope";
@@ -296,6 +303,13 @@ export interface ViewLifetime {
   discarded: boolean;
 }
 
+/** @internal One sampled target, aligned again only when its coordinate system changes. */
+export interface Follower {
+  readonly place: (sample: boolean) => void;
+  frame: number;
+  aligned: number;
+}
+
 /**
  * One box of the retained tree: plain data that layout, input, focus, transitions and the renderer share.
  * It lives outside any World, so it can never be part of a snapshot or a state hash.
@@ -338,8 +352,12 @@ export interface UiNode extends LayoutNode {
   sharedId: string | undefined;
   /** Keep previous holder visible while fading out during a shared-element transition. */
   crossfade: boolean;
-  /** Another element with its `sharedId` is shown instead. */
+  /** Hidden from drawing and input while retaining its layout space. */
   concealed: boolean;
+  /** @internal Last change to the drawn pose, including layout and ancestor scroll. */
+  paintVersion: number;
+  /** @internal */
+  follow?: Follower;
   inherited: Inherited | undefined;
   motion: ResolvedTransition;
   readonly theme: ThemeScope;
@@ -529,6 +547,7 @@ export function makeNode(ui: Ui, theme: ThemeScope, name: string, animate: Anima
     canvasGroup: false,
     revealFrom: "left",
     paintDirty: true,
+    paintVersion: 0,
     drifting: false,
     childPaintDirty: true,
     text: undefined,
@@ -566,6 +585,7 @@ export function makeNode(ui: Ui, theme: ThemeScope, name: string, animate: Anima
 
 export function markPaint(node: UiNode): void {
   node.paintDirty = true;
+  node.paintVersion = ++node.ui.paintVersion;
   for (let p = node.parent; p && !p.childPaintDirty; p = p.parent) p.childPaintDirty = true;
 }
 
@@ -574,6 +594,17 @@ export function setConcealed(node: UiNode, concealed: boolean): void {
   if (node.concealed === concealed) return;
   node.concealed = concealed;
   markPaint(node);
+  if (!concealed) return;
+  batch(() => {
+    node.ui.pointer.releaseSubtree(node);
+    for (const child of walk(node)) node.ui.releaseFocusNode(child);
+  });
+}
+
+/** Includes concealment inherited from a retained ancestor. */
+export function isConcealed(node: UiNode): boolean {
+  for (let n: UiNode | null = node; n; n = n.parent) if (n.concealed) return true;
+  return false;
 }
 
 export function markStyle(node: UiNode): void {

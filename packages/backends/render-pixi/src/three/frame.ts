@@ -4,7 +4,20 @@ import type { App } from "@takten/core";
 import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
 import { defaultResidency, SpatialMaterials, type ResidencyPolicy } from "@takten/graphics3d";
 import { logger } from "@takten/log";
-import { Render, postChain, trackRenderTimeline, worldOfCamera } from "@takten/render";
+import {
+  Render,
+  SpatialLightingCapture,
+  DepthOfField,
+  postChain,
+  postEffects,
+  qualityLevel,
+  isSpatialDisplayPass,
+  spatialCameraPost,
+  spatialExposure,
+  spatialQualityDiagnostic,
+  trackRenderTimeline,
+  worldOfCamera,
+} from "@takten/render";
 import type {
   RenderVariant,
   ModelSurfaceOptions,
@@ -18,6 +31,7 @@ import type {
   ViewCost,
   RenderSize,
   RenderFrameDiagnostic,
+  SpatialCameraPost,
 } from "@takten/render";
 import { Container, Sprite, Texture, type Renderer, type TextureSource } from "pixi.js";
 import {
@@ -33,8 +47,10 @@ import {
 } from "three";
 
 import type { PixiPlatform, PixiRenderOptions } from "../backend";
-import type { ViewOutput, WithSpatialSamples } from "../compositor";
+import type { Compositor, ViewOutput, WithSpatialSamples } from "../compositor";
+import { graphAttachmentBytes } from "../pool";
 import type { FrameCounter } from "../stats";
+import { activeDiagnostic } from "../diagnostics";
 import { checkTargetOrder } from "../targetOrder";
 import type { SpatialDevice, ViewSampling } from "./device";
 import { modelDescriptor, modelInstance, registerModels } from "./models";
@@ -43,6 +59,8 @@ import { Cutaways } from "./cutaway";
 import { prepareSpatialCamera } from "./depth";
 import { surfaceWgsl } from "./programs";
 import { SpatialScene } from "./scene";
+import { ViewSurfaceCapture } from "./viewMaterials";
+import { inspectLightingPixel } from "./lightingPixel";
 import { reflectionSettings } from "./reflections";
 
 declare const ENGINE_SPATIAL_AA: boolean | undefined;
@@ -212,7 +230,7 @@ export class SpatialFrame {
     target: number | undefined,
     counter: FrameCounter,
     // A refreshed view also uses the compositor's transient attachments.
-    draw?: () => number,
+    draw?: () => ReturnType<Compositor["draw"]>,
     pixelRatio = 1,
     viewport = view.viewport,
   ) {
@@ -224,13 +242,29 @@ export class SpatialFrame {
     const instances = scene.instanceCount;
     const { device } = this.generation!;
     const captures = device.captures;
-    let graphBytes: number;
+    const physicalWidth = Math.max(1, Math.round(viewport.width * pixelRatio));
+    const physicalHeight = Math.max(1, Math.round(viewport.height * pixelRatio));
+    const session = activeDiagnostic(this.generation!.renderer);
+    const request = session?.lighting;
+    const world = worldOfCamera(view, this.app.world) === this.app.world ? "game" : "presentation";
+    const capture =
+      draw && request
+        ? new SpatialLightingCapture(view, target, physicalWidth, physicalHeight, request, world)
+        : undefined;
+    const beforeCompiles = capture ? counter.compilationCount : 0;
+    let plan: ReturnType<Compositor["draw"]> | undefined;
+    const surfaces = draw && session ? new ViewSurfaceCapture() : undefined;
+    scene.lighting = capture;
+    scene.surfacesCapture = surfaces;
     this.measuring = true;
     try {
-      graphBytes = draw?.() ?? 0;
+      plan = draw?.();
     } finally {
+      scene.lighting = undefined;
+      scene.surfacesCapture = undefined;
       this.measuring = false;
     }
+    if (capture) capture.cost.compilations = counter.compilationCount - beforeCompiles;
     const indirectDraws = counter.indirectDrawCount - beforeIndirect;
     const viewDraws = counter.drawCount - before;
     const viewInstances = scene.instanceCount - instances;
@@ -238,12 +272,33 @@ export class SpatialFrame {
     const triangles = indirectDraws ? undefined : counter.triangleCount - beforeTriangles;
     const skipped =
       draw && device.skippedSceneInputs.length ? device.skippedSceneInputs.slice() : undefined;
+    const key = this.outputs.find((k) => k.destination === target && matches(k.view, view));
+    const targetInfo = key ? device.viewTargetInfo?.(key) : undefined;
+    const samples = targetInfo?.samples ?? 1;
+    const state = plan?.frameState;
+    const lut = state?.post?.color?.lut;
+    const quality =
+      session && state && targetInfo
+        ? spatialQualityDiagnostic(this.app.world, view, {
+            tier: state.tier,
+            samples,
+            hdr: targetInfo.hdr,
+            requestedAA: state.requestedAA,
+            depth: !skipped?.includes("dof"),
+            lutReady: !lut || !!this.textureOf(lut),
+            skips: state.missingShader ? { shader: "loading" } : undefined,
+          })
+        : undefined;
     const batches = draw ? scene.batchStats() : [];
     this.work.push({
+      ...(quality && { quality }),
       batches,
       ...(draw && { selection: scene.selection }),
+      ...(capture && { lighting: capture.report }),
+      ...(surfaces && { surfaces: surfaces.report.snapshot() }),
       camera: view.camera,
-      world: view.cameraWorld ? "presentation" : "game",
+      seat: view.seat ?? 0,
+      world,
       ...(target !== undefined && { target }),
       refreshed: !!draw,
       instances: viewInstances,
@@ -257,15 +312,22 @@ export class SpatialFrame {
       ...(skipped && { skippedSceneInputs: skipped }),
       draws: viewDraws,
     });
-    const key = this.outputs.find((k) => k.destination === target && matches(k.view, view));
-    const targetInfo = key ? device.viewTargetInfo?.(key) : undefined;
-    const physicalWidth = Math.max(1, Math.round(viewport.width * pixelRatio));
-    const physicalHeight = Math.max(1, Math.round(viewport.height * pixelRatio));
-    const samples = targetInfo?.samples ?? 1;
+    if (capture?.pixel && session && key)
+      session.inspectLighting = () =>
+        inspectLightingPixel(
+          capture,
+          scene,
+          device,
+          view,
+          target,
+          key,
+          this.timeline,
+          this.app.world,
+        );
     this.viewCostList.push({
       batches,
       view: {
-        world: view.cameraWorld ? "presentation" : "game",
+        world,
         entity: view.camera,
         seat: view.seat ?? 0,
         ...(target !== undefined ? { destination: target } : {}),
@@ -280,7 +342,7 @@ export class SpatialFrame {
       ...(triangles !== undefined ? { triangles } : {}),
       resolves: draw && samples > 1 ? 1 + viewCaptures * (targetInfo?.opaqueResolves ?? 0) : 0,
       opaqueCopies: viewCaptures,
-      intermediateBytes: (targetInfo?.bytes ?? 0) + graphBytes,
+      intermediateBytes: (targetInfo?.bytes ?? 0) + graphAttachmentBytes(plan?.compiled),
       depthBytes: targetInfo?.depthBytes ?? 0,
       resolveBytes: targetInfo?.resolveBytes ?? 0,
       multisampleBytes: targetInfo?.multisampleBytes ?? 0,
@@ -365,6 +427,7 @@ export class SpatialFrame {
 
   restore() {
     this.invalidate();
+    this.generation?.scene.invalidateShadows();
     this.generation?.device.restore();
   }
 
@@ -640,9 +703,18 @@ export class SpatialFrame {
             });
             if (!current()) return;
           }
-          const linearOutput = () =>
-            quality === "high" &&
-            postChain(worldOfCamera(view, this.app.world), view.camera, quality).length > 0;
+          const owner = worldOfCamera(view, this.app.world);
+          const passes = postChain(owner, view.camera, quality);
+          const potential = postEffects(owner, view.camera).filter(
+            (pass) => pass.minQuality <= qualityLevel(quality),
+          );
+          const linearOutput = passes.some(isSpatialDisplayPass);
+          const bloom = potential.find((pass) => pass.kind === "bloom");
+          const lens =
+            owner.has(view.camera, DepthOfField) &&
+            owner.getField(view.camera, DepthOfField, "minQuality") <= qualityLevel(quality);
+          // Include a second Bloom level so both resampling passes compile.
+          const extent = bloom ? 32 : warmupSize;
           await submitView((prepared) => {
             const detach = device.bindSky(
               prepared.scene,
@@ -655,9 +727,9 @@ export class SpatialFrame {
                 prepared.scene,
                 prepared.camera,
                 key,
-                warmupSize,
+                extent,
                 quality,
-                linearOutput(),
+                linearOutput,
               );
             } finally {
               detach?.();
@@ -668,16 +740,32 @@ export class SpatialFrame {
           if (!current()) return;
           pass = "world3D resolve";
           await submitView((draw) => {
-            device.draw(draw.scene, draw.camera, key, warmupSize, warmupSize, {
+            const hdr = device.viewTargetInfo?.(key)?.hdr ?? false;
+            const post = spatialCameraPost(owner, view, quality, extent, hdr, passes);
+            // An opening shot can enable a lens after preparation or switch from
+            // orthographic projection. Prime the same kernel with an identity disc.
+            const { near, far } = view.projection;
+            const dof =
+              post.dof ??
+              (lens
+                ? { near, far, focusDistance: near, cocScale: 0, maxBlurRadius: 0 }
+                : undefined);
+            device.draw(draw.scene, draw.camera, key, extent, extent, {
+              post: {
+                ...post,
+                dof,
+                bloom: bloom && (hdr || bloom.threshold < 1) ? bloom : undefined,
+              },
               clearColor: view.clearColor,
               clearAlpha: 0,
-              exposure: draw.exposure,
+              exposure: spatialExposure(view, post.color, draw.exposure, draw.filmic),
               filmic: draw.filmic,
-              linearOutput: linearOutput(),
+              linearOutput,
               programs: draw.programs,
               softParticles: draw.softParticles,
               surface: draw.surface,
               edgeShadows: draw.edgeShadows,
+              outlines: draw.outlines,
               quality,
               reflections: this.reflections(view, destination, quality),
             });
@@ -742,7 +830,8 @@ export class SpatialFrame {
     view: View3D,
     out: ViewOutput,
     target: Texture | WithSpatialSamples,
-    linearHdr = false,
+    linearOutput = false,
+    post?: SpatialCameraPost,
   ) => {
     if (!this.generation)
       throw new Error(`[render-pixi] camera ${view.camera}: spatial device unavailable`);
@@ -779,7 +868,12 @@ export class SpatialFrame {
             }
           }
         : undefined;
-    function paint(output: Texture, linear: boolean, sampling?: ViewSampling) {
+    function paint(
+      output: Texture,
+      linear: boolean,
+      effects?: SpatialCameraPost,
+      sampling?: ViewSampling,
+    ) {
       picture.texture = device.draw(prepared.scene, prepared.camera, key!, width, height, {
         sampling,
         view,
@@ -787,13 +881,16 @@ export class SpatialFrame {
         pass: out.capture ? "screenshot" : detach || cleanup?.length ? "overlay" : "display",
         clearColor: view.clearColor,
         clearAlpha: out.clear?.[3] ?? 1,
-        exposure: prepared.exposure,
+        exposure: spatialExposure(view, effects?.color, prepared.exposure, prepared.filmic),
         filmic: prepared.filmic,
+        post: effects,
         linearOutput: linear,
         programs: prepared.programs,
+        surfaces: scene.surfacesCapture,
         softParticles: prepared.softParticles,
         surface: prepared.surface,
         edgeShadows: prepared.edgeShadows,
+        outlines: prepared.outlines,
         reflections,
         roots,
       });
@@ -828,9 +925,11 @@ export class SpatialFrame {
       }
       if (typeof target === "function") {
         const sampling = device.sampling(prepared.scene);
-        target(sampling.samples, (output, linear) => paint(output, linear, sampling));
+        target(sampling.samples, (output, linear, effects) =>
+          paint(output, linear, effects, sampling),
+        );
       } else {
-        paint(target, linearHdr);
+        paint(target, linearOutput, post);
       }
     } finally {
       if (!roots) scene.restoreRoots();

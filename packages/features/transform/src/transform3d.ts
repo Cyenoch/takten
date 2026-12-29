@@ -1,6 +1,6 @@
 import { FRAME_ORDER, type App, type Plugin } from "@takten/core";
 import { entitySlot, isNullEntity, NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
-import { affine3D, type Affine3D, type Pose3D } from "@takten/math";
+import { affine3D, type Affine3D, type Pose3D, type Vec3 } from "@takten/math";
 
 import { checkPlanar, ChildOf, Transform2D, writeTransformField } from "./components";
 import { GlobalTransform3D, PrevTransform3D, StaticTransform3D, Transform3D } from "./components3d";
@@ -40,6 +40,11 @@ interface SpatialWorld {
 
 // Display state belongs to the World and must never change the restored Arena.
 const worlds = new WeakMap<World, SpatialWorld>();
+// Presentation-only projects can have a merged edit World without a simulation transform pass.
+const previews = new WeakMap<
+  World,
+  { offsets: ReadonlyMap<EntityId, Readonly<Vec3>>; restored: number }
+>();
 
 function register(app: App, world: World, presentation: boolean): SpatialWorld {
   const existing = worlds.get(world);
@@ -79,7 +84,7 @@ function register(app: App, world: World, presentation: boolean): SpatialWorld {
   return state;
 }
 
-function invalid(entity: EntityId, reason: string): never {
+function invalid(entity: EntityId | string, reason: string): never {
   throw new Error(`[transform3D] entity ${entity}: ${reason}`);
 }
 
@@ -118,7 +123,8 @@ function spatialParent(world: World, at: EntityId): EntityId {
   return at;
 }
 
-function checkedPose(entity: EntityId, pose: Pose3D): Pose3D {
+/** Normalize in place or return the reason the local pose cannot be used. */
+function normalizePose(pose: Pose3D): string | undefined {
   if (
     !Number.isFinite(pose.x) ||
     !Number.isFinite(pose.y) ||
@@ -127,12 +133,27 @@ function checkedPose(entity: EntityId, pose: Pose3D): Pose3D {
     !Number.isFinite(pose.scaleY) ||
     !Number.isFinite(pose.scaleZ)
   ) {
-    invalid(entity, "non-finite Transform3D position or scale");
+    return "non-finite Transform3D position or scale";
   }
   const { qx, qy, qz, qw } = pose;
   const norm = qx * qx + qy * qy + qz * qz + qw * qw;
-  if (norm === 0 || !Number.isFinite(norm)) invalid(entity, "invalid Transform3D quaternion");
-  return Math.abs(norm - 1) > 1e-14 ? affine3D.normalizeRotation(pose) : pose;
+  if (norm === 0 || !Number.isFinite(norm)) return "invalid Transform3D quaternion";
+  if (Math.abs(norm - 1) > 1e-14) affine3D.normalizeRotation(pose);
+  return undefined;
+}
+
+/** @internal Normalize a scratch pose exactly as the World does, including authored scene queries. */
+export function checkedPose3D(entity: EntityId | string, pose: Pose3D): Pose3D {
+  const error = normalizePose(pose);
+  if (error) invalid(entity, error);
+  return pose;
+}
+
+/** @internal Resolve local defaults for cross-component checks. The resolver owns pose errors. */
+export function tryLocalPose3D(fields: Partial<Pose3D>): Pose3D | undefined {
+  const pose = { ...identityPose(), ...fields };
+  if (normalizePose(pose)) return;
+  return pose;
 }
 
 function transformScratch(world: World) {
@@ -180,7 +201,7 @@ function compose(
     const at = chain[i]!;
     const slot = world.slotOf(at);
     for (const key of poseFields) pose[key] = current[key][slot]!;
-    checkedPose(at, pose);
+    checkedPose3D(at, pose);
     if (alpha !== 1) {
       for (const key of poseFields) previous[key] = prior[key][slot]!;
       affine3D.interpolate(pose, previous, pose, alpha);
@@ -201,6 +222,29 @@ function compose(
 export function currentTransform3D(world: World, entity: EntityId): Affine3D {
   if (!world.has(entity, Transform3D)) invalid(entity, "missing Transform3D");
   return compose(world, entity);
+}
+
+/** @internal The merged edit World borrows the viewport's translations until the next draw or restore. */
+export function setPreviewOffsets3D(app: App, offsets?: ReadonlyMap<EntityId, Readonly<Vec3>>) {
+  if (!app.isEditorPreview) throw new Error("[transform3D] offsets require an editor preview");
+  const { world } = app;
+  if (offsets?.size) previews.set(world, { offsets, restored: world.restoreCount });
+  else previews.delete(world);
+}
+
+/** @internal Translate a display matrix (including a handle's parent frame) in world units. */
+export function applyPreviewOffset3D(world: World, entity: EntityId, matrix: Affine3D): Affine3D {
+  const preview = previews.get(world);
+  if (!preview || preview.restored !== world.restoreCount) return matrix;
+  for (let at = entity; !isNullEntity(at); at = world.getTarget(at, ChildOf)) {
+    const offset = preview.offsets.get(at);
+    if (!offset) continue;
+    matrix.m03 += offset.x;
+    matrix.m13 += offset.y;
+    matrix.m23 += offset.z;
+    break;
+  }
+  return matrix;
 }
 
 /**
@@ -229,9 +273,8 @@ export function sampleTransform3D(
     !state?.presentation &&
     (state ? state.scratch.snap.get(entity) : world.getField(entity, PrevTransform3D, "snap"))
   ) {
-    return compose(world, entity, 1, undefined, out);
-  }
-  if (
+    compose(world, entity, 1, undefined, out);
+  } else if (
     alpha === 1 ||
     (state &&
       (state.presentation ||
@@ -253,13 +296,14 @@ export function sampleTransform3D(
     out.m21 = global.m21[slot]!;
     out.m22 = global.m22[slot]!;
     out.m23 = global.m23[slot]!;
-    return out;
+  } else {
+    if (state && state.alpha !== alpha) {
+      state.alpha = alpha;
+      state.samples.clear();
+    }
+    compose(world, entity, alpha, state?.samples, out);
   }
-  if (state && state.alpha !== alpha) {
-    state.alpha = alpha;
-    state.samples.clear();
-  }
-  return compose(world, entity, alpha, state?.samples, out);
+  return state && !state.app.isEditorPreview ? out : applyPreviewOffset3D(world, entity, out);
 }
 
 interface Update {
@@ -283,7 +327,7 @@ function planSubtree(world: World, root: EntityId, parent: Affine3D, local?: Pos
           ? world.get(entity, Transform3D)
           : undefined;
     if (pose) {
-      global = affine3D.fromTRS(affine3D.identity(), checkedPose(entity, pose));
+      global = affine3D.fromTRS(affine3D.identity(), checkedPose3D(entity, pose));
       affine3D.multiply(global, above, global);
       if (!Object.values(global).every(Number.isFinite)) invalid(entity, "non-finite world matrix");
       updates.push({ entity, pose, global });
@@ -582,7 +626,7 @@ function propagation(world: World, state: SpatialWorld) {
       pose.scaleX = current.scaleX[slot]!;
       pose.scaleY = current.scaleY[slot]!;
       pose.scaleZ = current.scaleZ[slot]!;
-      checkedPose(entity, pose);
+      checkedPose3D(entity, pose);
       writeTransformField(world, current.qx, slot, pose.qx);
       writeTransformField(world, current.qy, slot, pose.qy);
       writeTransformField(world, current.qz, slot, pose.qz);

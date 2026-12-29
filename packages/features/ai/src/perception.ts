@@ -116,9 +116,10 @@ export function perceptionPlugin(options?: Partial<PerceptionBudget>): Plugin {
                 advance(budget, current) {
                   const before = search.nodes;
                   const heard = search.advance(before + budget);
+                  const moved = current.x !== to.x || current.y !== to.y;
                   return {
                     used: search.nodes - before,
-                    heard: heard && search.reaches(current.x, current.y),
+                    heard: heard && (!moved || search.reaches(current.x, current.y)),
                   };
                 },
               };

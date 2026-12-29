@@ -334,6 +334,16 @@ describe("RenderGraph", () => {
 });
 
 describe("Render feature registry & qualityRenderProfile", () => {
+  test("medium 3D keeps highlights until exposure on half-float devices", () => {
+    expect(qualityRenderProfile("medium", true, "3d")).toMatchObject({
+      hdrFormat: "rgba16float",
+      linearHdr: true,
+    });
+    expect(qualityRenderProfile("medium", false, "3d")).toEqual(
+      qualityRenderProfile("medium", false),
+    );
+  });
+
   test("Render contract registers and removes RenderFeatures cleanly", () => {
     const app = buildTestApp(createApp({ maxEntities: 8 }).use(headlessRender()));
     const render = app.get(Render);

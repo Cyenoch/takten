@@ -4,6 +4,7 @@ import { buildTestApp } from "@takten/core/testing";
 import {
   Bloom,
   headlessRender,
+  spatialCameraPost,
   intersectPlane3D,
   postEffects,
   project3D,
@@ -33,6 +34,7 @@ import {
   renderedView,
   renderedViewWorldRect,
   spatialViewsForPreparation,
+  setCameraShot3D,
 } from "./index";
 
 function setup(storage: "simulation" | "presentation" = "simulation") {
@@ -45,6 +47,48 @@ function setup(storage: "simulation" | "presentation" = "simulation") {
       .use(headlessRender({ size: { width: 640, height: 360, pixelRatio: 2 } })),
   );
 }
+
+test("a directed camera publishes pose, projection and depth of field on the same frame", () => {
+  const app = setup("presentation");
+  const world = app.presentation;
+  const camera = world.spawn();
+  addTransform3D(world, camera);
+  world.add(camera, Camera3D, { projection: "orthographic", near: 0.5, far: 50 });
+  const shot = {
+    x: 5,
+    y: 2,
+    z: 0,
+    targetX: 0,
+    targetY: 2,
+    targetZ: 0,
+    fovY: Math.PI / 2,
+    sensorHeight: 24,
+    focalLength: 12,
+    focusDistance: 5,
+    maxBlurRadius: 4,
+  };
+  const shown = () => {
+    app.frame(0);
+    const view = renderedView(app, { world, camera });
+    if (view?.kind !== "3d") throw new Error("no published camera");
+    return { view, dof: spatialCameraPost(app.world, view, "high", 720, true).dof };
+  };
+  const before = app.world.stateHash();
+  expect(setCameraShot3D(world, camera, { ...shot, aperture: 2 })).toBe(10);
+  const { view, dof } = shown();
+  expect(view.projection).toEqual({ kind: "perspective", near: 0.5, far: 50, fovY: Math.PI / 2 });
+  const point = project3D(view, { x: 0, y: 2, z: 0 });
+  if (point.kind !== "visible") throw new Error("camera missed its aim point");
+  expect(point.x).toBeCloseTo(320, 12);
+  expect(point.y).toBeCloseTo(180, 12);
+  expect(point.depth).toBeCloseTo(5, 12);
+  expect(dof).toMatchObject({ focusDistance: 5, maxBlurRadius: 4 });
+  setCameraShot3D(world, camera, { ...shot, x: 0, y: 7 });
+  const next = shown();
+  expect(next.view.pose.m12).toBeCloseTo(1);
+  expect(next.dof).toBeUndefined();
+  expect(app.world.stateHash()).toBe(before);
+});
 
 test("mixed cameras share ordering, seats, half-open edges and local selection", () => {
   const app = setup();

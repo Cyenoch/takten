@@ -1,7 +1,7 @@
 import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
 import { affine3D, type Pose3D } from "@takten/math";
 import { Collider3D, Joint3D, JointBodyA3D, JointBodyB3D, RigidBody3D } from "@takten/physics3d";
-import { ChildOf, currentTransform3D, Transform3D } from "@takten/transform";
+import { applyPreviewOffset3D, ChildOf, currentTransform3D, Transform3D } from "@takten/transform";
 import type { Object3D } from "three";
 import type { TransformControlsMode } from "three/addons/controls/TransformControls.js";
 
@@ -13,7 +13,8 @@ export type Anchor = "a" | "b";
 
 function colliderFrame(world: World, entity: EntityId) {
   for (let parent = entity; parent !== NULL_ENTITY; parent = world.getTarget(parent, ChildOf)) {
-    if (world.has(parent, Transform3D)) return currentTransform3D(world, parent);
+    if (world.has(parent, Transform3D))
+      return applyPreviewOffset3D(world, entity, currentTransform3D(world, parent));
   }
   throw new Error(`Collider3D on ${entity} has no spatial frame`);
 }
@@ -27,7 +28,7 @@ export function colliderPose(world: World, entity: EntityId, shape: Shape) {
 export function jointAnchor(world: World, entity: EntityId, side: Anchor) {
   const body = world.getTarget(entity, side === "a" ? JointBodyA3D : JointBodyB3D);
   const joint = world.get(entity, Joint3D);
-  const frame = currentTransform3D(world, body);
+  const frame = applyPreviewOffset3D(world, body, currentTransform3D(world, body));
   const local = {
     x: joint[`${side}x`],
     y: joint[`${side}y`],

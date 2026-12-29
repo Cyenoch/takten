@@ -1,11 +1,22 @@
+import { Assets } from "@takten/assets";
+import { OfflineAudio, OfflineMix } from "@takten/audio-webaudio";
 import { configureLogging } from "@takten/log";
+import { savesPlugin } from "@takten/save";
 import { rectContains, type Rect } from "@takten/math";
-import { Platform, type PlatformApi, type PointerInputEvent } from "@takten/platform";
+import {
+  createSandboxFileStore,
+  Platform,
+  wrapPlatformWithSandbox,
+  type PlatformApi,
+  type PointerInputEvent,
+} from "@takten/platform";
 import { Headless, headlessPlatform } from "@takten/platform/headless";
 import {
   Render,
+  settleSpatialLighting,
   type RenderApi,
   type RenderFrameDiagnostic,
+  type SpatialLightingRequest,
   type SpatialPick,
   type View3D,
 } from "@takten/render";
@@ -24,6 +35,9 @@ import {
   type PhysicsInspectionQuery,
 } from "./inspectionQuery";
 import { loadFiles } from "./loadFiles";
+import { moviePlayback, movieTiming, type MovieSound } from "./movie";
+import { createReproServices } from "./reproServices";
+import { settlePicture } from "./settlePicture";
 import { seeEntities, spatialId, type EntityQuery, type SeenEntity } from "./seeEntities";
 import type { RunHashes } from "./runHashes";
 
@@ -138,6 +152,9 @@ export interface PlayCalls {
     limit: number,
   ): ReturnType<typeof inspectPhysics3d> & InspectionBoundary;
   frames(input: PlayInput, frames: number, picture?: PictureSize): Promise<PlayState>;
+  movieStep(step: number): Promise<PlayState>;
+  movieSound(): Promise<MovieSound>;
+  moviePcm(offset: number): string;
   goTo(step: number): PlayState;
   entities(query: EntityQuery): {
     total: number;
@@ -171,9 +188,14 @@ export interface PlayCalls {
   show(
     picture: PictureSize,
   ): Promise<DisplayedFrame & { readonly canvas?: { png: string; rect: Rect } }>;
-  measure(advance: boolean): Promise<
+  measure(
+    advance: boolean,
+    lighting?: SpatialLightingRequest,
+  ): Promise<
     PlayState & {
       readonly cameras: DisplayedFrame["cameras"];
+      readonly backend: RenderFrameDiagnostic["backend"];
+      readonly deviceGeneration: number;
       readonly pending: boolean;
       readonly diagnostic: RenderFrameDiagnostic;
     }
@@ -184,8 +206,6 @@ export interface PlayCalls {
 export type PlayAnswer = { readonly value: unknown } | { readonly error: string };
 
 const MAX_LINES = 100;
-/** Far more than a screen full of new characters needs. */
-const MAX_DRAWS = 600;
 const LEVELS = ["debug", "log", "info", "warn", "error"] as const;
 
 /** Everything that reaches the console: the game's own lines, and the log of the engine. */
@@ -250,10 +270,34 @@ export const play = Effect.fn("Dev.play")(function* (
   configureLogging({ level: "info" });
   const headlessCtx = yield* Layer.build(headlessPlatform({ viewport: web.getViewport() }));
   const { input, clock } = Context.get(headlessCtx, Headless);
-  const platform = Object.assign(Object.create(web) as PlatformApi, { input, clock });
-  const opened = yield* openRun(game, platform, start, hashes, seed === undefined ? {} : { seed });
+  const request = new URLSearchParams(location.search).get("movie");
+  const timing =
+    request === null
+      ? undefined
+      : yield* Schema.decodeUnknownEffect(Schema.fromJsonString(movieTiming))(request);
+  const mix = timing && new OfflineMix(timing.stepRate, timing.samples);
+  const base = mix
+    ? wrapPlatformWithSandbox(web, {
+        ...createReproServices(undefined, () => run?.stepIndex ?? 0),
+        fileStore: createSandboxFileStore(),
+      }).platform
+    : web;
+  const platform = Object.assign(Object.create(base) as PlatformApi, { input, clock });
+  const open = openRun(game, platform, start, hashes, {
+    ...(seed !== undefined && { seed }),
+    ...(mix && { defaultPlugins: [savesPlugin({ sandbox: true })], record: false }),
+  });
+  const opened = yield* mix ? Effect.provideService(open, OfflineAudio, mix) : open;
   run = opened;
   const { app } = opened;
+  const movie =
+    timing &&
+    mix &&
+    moviePlayback(opened, timing, mix, () => runEffect(app.get(Assets).whenLoaded()));
+  const requireMovie = () => {
+    if (!movie) throw new Error("[run] open a movie capture first");
+    return movie;
+  };
   // Each page run owns one App and World, even when another run reuses the same handle.
   let worldId: string | undefined;
   const boundary = (): InspectionBoundary => ({
@@ -267,7 +311,7 @@ export const play = Effect.fn("Dev.play")(function* (
     step: app.stepIndex,
     hash: opened.stateHash.toString(16).padStart(8, "0"),
     presentationRevision: presentationRevision(app),
-    cameras: render ? capturedCameras(render) : [],
+    cameras: render ? capturedCameras(render, app.world) : [],
   });
 
   const state = (): PlayState => ({
@@ -393,6 +437,12 @@ export const play = Effect.fn("Dev.play")(function* (
       await runEffect(loadFiles(app));
       return state();
     },
+    async movieStep(step) {
+      await requireMovie().advance(step);
+      return state();
+    },
+    movieSound: () => requireMovie().finish(),
+    moviePcm: (offset) => requireMovie().pcm(offset),
     goTo(step) {
       opened.goTo(step);
       return state();
@@ -531,28 +581,53 @@ export const play = Effect.fn("Dev.play")(function* (
       const y = (rect.y + rect.height / 2) * scale;
       return calls.frames({ pointer: [{ type: "click", x, y, pointerType }] }, frames);
     },
-    async measure(advance) {
+    async measure(advance, lighting) {
       const render = app.get(Render);
       await runEffect(loadFiles(app));
-      render.requestFrameDiagnostic();
-      if (advance) opened.frame();
-      else settleUiLayout();
-      const diagnostic = render.consumeFrameDiagnostic();
-      if (!diagnostic) {
-        throw new Error(`[run] diagnostic unavailable at step ${app.stepIndex}`);
+      const capture = render.requestFrameDiagnostic(undefined, lighting);
+      try {
+        if (advance) opened.frame();
+        else settleUiLayout();
+        const diagnostic = capture.consume();
+        if (!diagnostic) {
+          throw new Error(`[run] diagnostic unavailable at step ${app.stepIndex}`);
+        }
+        // Report the work submitted by this frame, including incremental glyph uploads.
+        const frame = {
+          ...state(),
+          cameras: capturedCameras(render, app.world),
+          backend: render.diagnosticBackend,
+          deviceGeneration: render.deviceGeneration,
+          pending: render.pending,
+          diagnostic,
+        };
+        if (lighting?.pixel && !diagnostic.captureError && !diagnostic.pixelError)
+          await settleSpatialLighting(diagnostic);
+        if (!diagnostic.captureError && diagnostic.gpuUnavailable === "pending") {
+          // The driver can finish after draw submission. Await this report without advancing play.
+          await runEffect(
+            Effect.callback<void>((resume) => {
+              if (diagnostic.gpuUnavailable !== "pending") return resume(Effect.void);
+              const stop = render.onGpuTiming(() => {
+                if (diagnostic.gpuUnavailable === "pending") return;
+                stop();
+                resume(Effect.void);
+              });
+              return Effect.sync(stop);
+            }).pipe(Effect.timeoutOption("1 second")),
+          );
+        }
+        // Another observer may still own the query after this bridge's deadline.
+        if (diagnostic.gpuUnavailable === "pending")
+          return { ...frame, diagnostic: { ...diagnostic, gpuUnavailable: "expired" } };
+        return frame;
+      } finally {
+        capture.cancel();
       }
-      // Report the work submitted by this frame, including incremental glyph uploads.
-      return { ...state(), cameras: capturedCameras(render), pending: render.pending, diagnostic };
     },
     async show(picture) {
-      await runEffect(loadFiles(app));
       const render = app.tryGet(Render);
-      let draws = 0;
-      do settleUiLayout();
-      while (render?.pending && ++draws < MAX_DRAWS);
-      if (render?.pending) {
-        throw new Error(`[run] the picture is not complete after ${MAX_DRAWS} frames`);
-      }
+      if (!movie) await settlePicture(app, () => runEffect(loadFiles(app)), settleUiLayout);
       const frame = displayed(render);
       if (render?.spatial.kind === "rendered") {
         // The renderer owns the displayed model generation and can reject a lost device.

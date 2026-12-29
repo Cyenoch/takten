@@ -11,7 +11,7 @@ import {
   ToolHostKey,
   wholeNumberFlag,
 } from "@takten/tools-host";
-import { Effect, Layer, Option } from "effect";
+import { Effect, Layer, Option, Schema } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
 import { openSnapshot, selectedInput, snapshotFlags } from "../snapshot";
@@ -29,7 +29,7 @@ import {
   summarizeTargetReports,
 } from "../checkProject";
 import { invalidScene, parseScene, sceneHelp } from "../sceneSelection";
-import { auditRender, formatRenderAuditReport } from "../renderAudit";
+import { auditRender, formatRenderAuditReport, lightingPixel } from "../renderAudit";
 
 export const auditCommand = definePlugin({
   name: "command-audit",
@@ -67,6 +67,18 @@ export const auditCommand = definePlugin({
               Flag.withDescription("Measure frames in the project's web renderer"),
               Flag.withDefault(false),
             ),
+            lighting: Flag.Boolean("lighting").pipe(
+              Flag.withDescription(
+                "Use with --rendered to capture per-view light decisions, clusters, shadows and probes",
+              ),
+              Flag.withDefault(false),
+            ),
+            pixel: Flag.String("lighting-pixel").pipe(
+              Flag.withDescription(
+                'Use with --rendered to inspect a physical view pixel, e.g. {"world":"game","camera":1,"x":32,"y":24,"light":{"domain":0,"entity":12}}',
+              ),
+              Flag.optional,
+            ),
             frames: wholeNumberFlag("frames", {
               min: 1,
               max: 0xffffffff,
@@ -94,6 +106,24 @@ export const auditCommand = definePlugin({
             maxOver16Fallbacks: wholeNumberFlag("max-over16-fallbacks", {
               description: "Maximum allowed >16 float shader fallbacks",
             }).pipe(Flag.optional),
+            maxOmittedLights: wholeNumberFlag("max-omitted-lights", {
+              description: "Maximum lights dropped by the light budget across refreshed views",
+            }).pipe(Flag.optional),
+            maxSuppressedLights: wholeNumberFlag("max-suppressed-lights", {
+              description: "Maximum lights suppressed for missing occlusion",
+            }).pipe(Flag.optional),
+            maxStaticShadowRedraws: wholeNumberFlag("max-static-shadow-redraws", {
+              description: "Maximum local shadow maps with static geometry redrawn",
+            }).pipe(Flag.optional),
+            maxLightUploadBytes: wholeNumberFlag("max-light-upload-bytes", {
+              description: "Maximum submitted direct light table bytes",
+            }).pipe(Flag.optional),
+            maxLightVisibility: Flag.Finite("max-light-visibility").pipe(
+              Flag.withDescription(
+                "Maximum visible fraction at --lighting-pixel (0 to 1, requires a positive linear shadow control)",
+              ),
+              Flag.optional,
+            ),
             remoteUrl: remoteUrlFlag,
             json: jsonFlag,
           },
@@ -105,17 +135,30 @@ export const auditCommand = definePlugin({
             steps,
             frames,
             rendered,
+            lighting,
+            pixel,
             seed,
             maxGpuMs,
             maxDraws,
             maxBatchBreaks,
             maxTargetBytes,
             maxOver16Fallbacks,
+            maxOmittedLights,
+            maxSuppressedLights,
+            maxStaticShadowRedraws,
+            maxLightUploadBytes,
+            maxLightVisibility,
             remoteUrl,
             json,
           }) =>
             Effect.gen(function* () {
               const print = reserveStdout();
+              const sample = Option.isSome(pixel)
+                ? yield* Schema.decodeUnknownEffect(Schema.fromJsonString(lightingPixel))(
+                    pixel.value,
+                    { onExcessProperty: "error" },
+                  )
+                : undefined;
               const overrides = yield* resolveCliProjectOverrides({ remoteUrl });
               yield* host.project.open(
                 project,
@@ -129,6 +172,8 @@ export const auditCommand = definePlugin({
                 steps,
                 frames,
                 rendered,
+                lighting,
+                lightingPixel: sample,
                 seed,
                 budgets: {
                   maxGpuMs: Option.getOrUndefined(maxGpuMs),
@@ -136,6 +181,11 @@ export const auditCommand = definePlugin({
                   maxBatchBreaks: Option.getOrUndefined(maxBatchBreaks),
                   maxTargetBytes: Option.getOrUndefined(maxTargetBytes),
                   maxOver16Fallbacks: Option.getOrUndefined(maxOver16Fallbacks),
+                  maxOmittedLights: Option.getOrUndefined(maxOmittedLights),
+                  maxSuppressedLights: Option.getOrUndefined(maxSuppressedLights),
+                  maxStaticShadowRedraws: Option.getOrUndefined(maxStaticShadowRedraws),
+                  maxLightUploadBytes: Option.getOrUndefined(maxLightUploadBytes),
+                  maxLightVisibility: Option.getOrUndefined(maxLightVisibility),
                 },
               });
               if (json) {

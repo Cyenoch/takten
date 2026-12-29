@@ -24,7 +24,8 @@ A light on one render layer. Directional and spot lights point along local −Z.
 - `bakedShadow`: path of a texture, or "" for none. Default: `""`. Only has an effect if `kind` is `"directional"`. Sparse .layers.png depth field for fixed geometry under a directional light.
 - `bakedTexelSize`: number of at least 0.000001 in m. Default: `0.16`. Only has an effect if `kind` is `"directional"`. World metres per horizontal sample in the projected field.
 - `bakedHeightUnit` (Baked height step): number of at least 0.000001 in m. Default: `0.01`. Only has an effect if `kind` is `"directional"`. World metres per encoded height step.
-- `castShadow`: true or false. Default: `false`. Only has an effect if `kind` is `"directional"` or `"spot"` or `"point"`. Bounded spots cast from medium quality. Bounded points use six faces on high only.
+- `castShadow`: true or false. Default: `false`. Only has an effect if `kind` is `"directional"` or `"spot"` or `"point"`. Optional local shadows start at medium for spots and high for points.
+- `occlusion`: one of `"optional"`, `"required"`. Default: `"optional"`. Only has an effect if `kind` is `"point"` or `"spot"`. Required local lights need a finite range and suppress direct light without valid occlusion.
 - `shadowCascades` (Shadow cascades (0 = quality tier)): integer from 0 to 4. Default: `0`. Only has an effect if `kind` is `"directional"`. Directional maps. Zero selects the quality tier, one uses the light's own volume.
 - `shadowSplitLambda` (Logarithmic split weight): number from 0 to 1. Default: `0.75`. Only has an effect if `kind` is `"directional"`. Interpolate from uniform to logarithmic view-depth splits.
 - `shadowCascadeBlend` (Cascade blend fraction): number from 0 to 1. Default: `0.1`. Only has an effect if `kind` is `"directional"`. Fraction of each slice that blends into the next one.

@@ -32,7 +32,7 @@ export type ProvenanceProver = ReturnType<typeof createProvenanceProver>;
 export function createProvenanceProver(env: ProvenanceEnv) {
   const { tsApi, toDisplayPath, getCheckerState, classifiers } = env;
   const { ast, async: asyncApi } = tsApi;
-  const { followAlias } = classifiers;
+  const { followAlias, isConstBindingDecl, isExportedVariableDecl } = classifiers;
 
   const resolveConstDeclaration = async (
     checker: TsChecker,
@@ -47,12 +47,6 @@ export function createProvenanceProver(env: ProvenanceEnv) {
     const decl = await handles[0]!.resolve();
     return decl ?? null;
   };
-
-  const isConstBindingDecl = (decl: TsNode): boolean =>
-    ast.isVariableDeclaration(decl) &&
-    Boolean(decl.parent) &&
-    ast.isVariableDeclarationList(decl.parent) &&
-    (decl.parent.flags & ast.NodeFlags.Const) !== 0;
 
   const isAsConstWrapped = (node: TsNode): TsExpression | null => {
     let cur = node;
@@ -172,12 +166,6 @@ export function createProvenanceProver(env: ProvenanceEnv) {
       cur = cur.parent;
     }
     return null;
-  };
-
-  const isExportedVariableDecl = (decl: TsNode): boolean => {
-    const stmt = decl.parent?.parent;
-    if (!stmt || !ast.isVariableStatement(stmt)) return false;
-    return Boolean(stmt.modifiers?.some((m) => m.kind === ast.SyntaxKind.ExportKeyword));
   };
 
   /**
@@ -739,7 +727,6 @@ export function createProvenanceProver(env: ProvenanceEnv) {
   return {
     resolveConstDeclaration,
     isConstBindingDecl,
-    isExportedVariableDecl,
     sourceFileOfNode,
     isMutationTarget,
     proveClosedValues,

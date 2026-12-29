@@ -6,6 +6,7 @@ import {
   onCleanup,
   Provide,
   read,
+  setConcealed,
   signal,
   tryUseContext,
   useUi,
@@ -22,7 +23,6 @@ import {
   clipRectOf,
   isInside,
   onLayout,
-  onPlace,
   pointerRegionOf,
   screenRectOf,
   seatsOf,
@@ -193,8 +193,9 @@ const isVertical = (side: Side): boolean => side === "top" || side === "bottom";
 const byPriority = (a: Entry, b: Entry): number =>
   Number(b.interactive) - Number(a.interactive) || a.slot - b.slot || a.order - b.order;
 
-/** All popups of one interface, placed together once per frame so that they can keep off each other. */
+/** Place the open popups together against the settled content so that they stay clear of each other. */
 class Registry {
+  private readonly exiting = new Map<UiNode, UiNode>();
   private readonly entries: Entry[] = [];
   /** What popups must not cover, and the popup each of them is in (it does not count for that popup). */
   private readonly obstacles: MutableRect[] = [];
@@ -248,15 +249,30 @@ class Registry {
   add(entry: Omit<Entry, "order">): () => void {
     const full: Entry = { ...entry, order: this.nextOrder++ };
     this.entries.push(full);
-    this.stop ??= onPlace(this.ui, this.placeAll);
+    this.stop ??= onLayout(this.ui, this.placeAll, "overlay");
+    // A portal has its own input path. A lost anchor must disable it before focus dispatch.
+    const stopInput = full.interactive
+      ? onLayout(this.ui, () => {
+          if (!full.lostReported) full.hidden.set(!anchorInView(full.anchor, full.anchorRect));
+        })
+      : undefined;
     return () => {
+      stopInput?.();
+      // A portaled exit can outlive its anchor, even with motion paused.
+      if (full.node.styled && !this.ui.disposing) {
+        if (!anchorInView(full.anchor, full.anchorRect)) setConcealed(full.node, true);
+        else this.exiting.set(full.node, full.anchor);
+      }
       const at = this.entries.indexOf(full);
       if (at >= 0) this.entries.splice(at, 1);
-      if (this.entries.length === 0) {
-        this.stop?.();
-        this.stop = undefined;
-      }
+      this.stopIfIdle();
     };
+  }
+
+  private stopIfIdle(): void {
+    if (this.entries.length > 0 || this.exiting.size > 0) return;
+    this.stop?.();
+    this.stop = undefined;
   }
 
   /** The next free obstacle slot, to be filled by the caller and kept with `keep`. */
@@ -329,6 +345,14 @@ class Registry {
 
   private readonly placeAll = (): void => {
     const { ui, entries, safe } = this;
+    for (const [node, anchor] of this.exiting) {
+      if (isInside(node, ui.root)) {
+        if (anchorInView(anchor, this.anchorBox)) continue;
+        setConcealed(node, true);
+      }
+      this.exiting.delete(node);
+    }
+    if (entries.length === 0) return this.stopIfIdle();
     const vp = ui.viewport.peek();
     const sa = vp.safeArea;
     safe.x = sa.left + EDGE;
@@ -347,7 +371,7 @@ class Registry {
       }
     }
     for (const entry of entries) {
-      entry.anchorShown = isDrawn(entry.anchor) && visualRectOf(entry.anchor, entry.anchorRect);
+      entry.anchorShown = anchorInView(entry.anchor, entry.anchorRect);
       entry.host = this.popupOf(entry.anchor);
       entry.shown = false;
       if (entry.anchorShown) this.copy(entry.anchorRect, entry.host?.node);
@@ -1045,6 +1069,10 @@ function isDrawn(node: UiNode): boolean {
   return top === node.ui.root;
 }
 
+function anchorInView(anchor: UiNode, out: MutableRect): boolean {
+  return isDrawn(anchor) && visualRectOf(anchor, out);
+}
+
 /**
  * Keeps `content` next to `anchor` on the screen, also while things scroll, the window changes or the anchor moves,
  * without laying anything out. It never covers its anchor, a focused control of any seat, another popup or what the
@@ -1074,7 +1102,8 @@ export function Positioner(
   const y = signal(0);
   const placedSide = signal<Side>(side);
   const docked = signal(false);
-  const hidden = signal(false);
+  const anchorRect = newRect();
+  const hidden = signal(interactive && !anchorInView(anchor, anchorRect));
   // Laid out from the first frame under the width of the safe area, which is its limit without seats.
   const vp = ui.viewport.peek();
   const maxWidth = signal<number | undefined>(
@@ -1144,7 +1173,7 @@ export function Positioner(
       anchorOffset,
       previous: undefined,
       shrunk: undefined,
-      anchorRect: newRect(),
+      anchorRect,
       anchorShown: false,
       host: undefined,
       placed: newRect(),

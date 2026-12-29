@@ -1,5 +1,3 @@
-import { animationKinds } from "@takten/animation/authoring";
-import { CLIP_SUFFIX, MACHINE_SUFFIX, type AnimationSchema } from "@takten/animation/documents";
 import { motionKind, type MotionDocument } from "@takten/animation/motion";
 import { defineCommand, serializeDataJson, type DataKind } from "@takten/commands";
 import { Schema } from "effect";
@@ -90,18 +88,3 @@ export const voxelKind: DataKind = {
   },
   serialize: serializeDataJson,
 };
-
-/** The project and browser must edit the same dependencies that the model compiler resolves. */
-export function modelDataKinds(authored: readonly DataKind[], schema: AnimationSchema): DataKind[] {
-  const existing = new Set(authored.map(({ suffix }) => suffix));
-  for (const { suffix } of [voxelKind, motionKind]) {
-    if (existing.has(suffix))
-      throw new Error(
-        `[authoring] ${suffix} is registered by both src/authoring.ts and @takten/media/models`,
-      );
-  }
-  const playback = animationKinds(schema).filter(
-    ({ suffix }) => (suffix === CLIP_SUFFIX || suffix === MACHINE_SUFFIX) && !existing.has(suffix),
-  );
-  return [...authored, voxelKind, motionKind, ...playback];
-}

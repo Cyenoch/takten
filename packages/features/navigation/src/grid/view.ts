@@ -1,19 +1,29 @@
 import { BLOCKS_PER_SIDE, MapBlocks, type ConnectedLink } from "../blocks";
-import type { Carved, LinkEnds } from "../surroundings";
-import type { NavGrid } from "./grid";
+import type { Carved } from "../surroundings";
+import { gridCell, type NavGrid } from "./grid";
 import { AREA_BLOCKED, MAX_AREAS } from "../areas";
 import { COST_STRAIGHT, octile } from "./search";
 
-/** A link with the cells at its ends. Its cost is one of the grid's. */
+/** A link with the cells at its ends. */
 export interface GridLink extends ConnectedLink {
   readonly from: number;
   readonly to: number;
+  readonly length: number;
+  /** Rounded positive price for discrete steps and flow fields. */
+  readonly stepCost: number;
 }
 
 /** The grid as searches see it: cells with obstacles carved out, and links. Derived, outside the Arena. */
 export class GridView {
   cols = 0;
   rows = 0;
+  floors = 1;
+  get planeSize() {
+    return this.cols * this.rows;
+  }
+  get cellCount() {
+    return this.planeSize * this.floors;
+  }
   cellSize = 1;
   originX = 0;
   originY = 0;
@@ -26,6 +36,8 @@ export class GridView {
   readonly linksTo = new Map<number, number[]>();
   /** Keeps the A* estimate a lower bound when a link is cheaper than walking its distance. */
   estimateScale = 1;
+  /** Lower bound per world unit, including free links and ends away from cell centres. */
+  leastCost = 1;
 
   constructor(maxCells: number) {
     this.cells = new Uint8Array(maxCells);
@@ -34,11 +46,14 @@ export class GridView {
   load(grid: NavGrid, carved: readonly Carved[]): void {
     this.cols = grid.cols;
     this.rows = grid.rows;
+    this.floors = grid.floors;
     this.cellSize = grid.cellSize;
     this.originX = grid.originX;
     this.originY = grid.originY;
     this.cells.set(grid.cells);
-    for (const { area, outline } of carved) this.carve(area, outline);
+    for (const { area, outline, floor } of carved) {
+      if (floor < this.floors) this.carve(area, outline, floor);
+    }
   }
 
   /**
@@ -49,6 +64,7 @@ export class GridView {
     const { cols, rows } = from;
     this.cols = cols;
     this.rows = rows;
+    this.floors = from.floors;
     this.cellSize = from.cellSize;
     this.originX = from.originX;
     this.originY = from.originY;
@@ -57,7 +73,8 @@ export class GridView {
     cells.fill(0);
     // Open cells above each column, for rows in which all of the width is open.
     const above = new Int32Array(cols);
-    for (let row = 0; row < rows; row++) {
+    for (let row = 0; row < rows * this.floors; row++) {
+      if (row % rows === 0) above.fill(0);
       for (let col = 0, open = 0; col < cols; col++) {
         const passable = (costs[from.cells[row * cols + col] as number] as number) > 0;
         open = passable ? open + 1 : 0;
@@ -72,37 +89,34 @@ export class GridView {
     this.setLinks(from.links.filter((l) => cells[l.from] !== 0 && cells[l.to] !== 0));
   }
 
-  /** Counts cells and links in `blocks`. `costs` by area, for whoever may walk there. */
-  count(blocks: MapBlocks, costs: (area: number) => number): void {
+  /** Counts cells and links in `blocks`. */
+  count(blocks: MapBlocks): void {
     const { cols, rows, cells, cellSize, present } = this;
     present.fill(0);
-    const side = blockCells(cols, rows);
+    const side = blockCells(cols, rows, this.floors);
     blocks.size = side * cellSize;
     blocks.originX = this.originX;
     blocks.originY = this.originY;
+    blocks.floorRows = Math.ceil(rows / side);
     blocks.hash.fill(0);
     blocks.open.fill(0);
-    const room = Uint32Array.from({ length: MAX_AREAS }, (_, area) => {
-      const cost = costs(area);
-      return cost > 0 ? Math.round((1 << 12) / cost) : 0;
-    });
-    for (let cell = 0, row = 0; row < rows; row++) {
-      const line = MapBlocks.at(0, Math.floor(row / side));
-      for (let col = 0; col < cols; col++, cell++) {
-        const block = line + Math.floor(col / side);
-        const area = cells[cell] as number;
-        present[area] = 1;
-        blocks.hash[block] = Math.imul((blocks.hash[block] as number) ^ (area + 1), 0x01000193);
-        blocks.open[block] = (blocks.open[block] as number) + (room[area] as number);
+    let cell = 0;
+    for (let floor = 0; floor < this.floors; floor++) {
+      for (let row = 0; row < rows; row++) {
+        const line = blocks.index(0, Math.floor(row / side), floor);
+        for (let col = 0; col < cols; col++, cell++) {
+          const block = line + Math.floor(col / side);
+          const area = cells[cell] as number;
+          present[area] = 1;
+          blocks.hash[block] = Math.imul((blocks.hash[block] as number) ^ (area + 1), 0x01000193);
+        }
       }
     }
     for (const l of this.links) blocks.addLink(l, 0, 1);
   }
 
-  cellAt(x: number, y: number): number {
-    const col = Math.floor((x - this.originX) / this.cellSize);
-    const row = Math.floor((y - this.originY) / this.cellSize);
-    return col >= 0 && row >= 0 && col < this.cols && row < this.rows ? row * this.cols + col : -1;
+  cellAt(x: number, y: number, floor = 0): number {
+    return gridCell(this, x, y, floor);
   }
 
   centerX(cell: number): number {
@@ -110,7 +124,7 @@ export class GridView {
   }
 
   centerY(cell: number): number {
-    return this.originY + (Math.floor(cell / this.cols) + 0.5) * this.cellSize;
+    return this.originY + ((Math.floor(cell / this.cols) % this.rows) + 0.5) * this.cellSize;
   }
 
   setLinks(links: readonly GridLink[]): void {
@@ -118,22 +132,24 @@ export class GridView {
     this.linksFrom.clear();
     this.linksTo.clear();
     this.estimateScale = 1;
+    this.leastCost = 1;
     links.forEach((l, i) => {
       append(this.linksFrom, l.from, i);
       append(this.linksTo, l.to, i);
-      const walk = octile(this.cols, l.from, l.to);
-      if (walk > 0) this.estimateScale = Math.min(this.estimateScale, l.cost / walk);
+      const walk = octile(this, l.from, l.to);
+      if (walk > 0) this.estimateScale = Math.min(this.estimateScale, l.stepCost / walk);
+      if (l.length > 0) this.leastCost = Math.min(this.leastCost, l.cost / l.length);
     });
   }
 
   /** At least a tenth of a step, so that no way is free. */
-  linkCost(link: LinkEnds, length: number): number {
-    const cost = (COST_STRAIGHT * (link.enterCost + link.travelCost * length)) / this.cellSize;
+  stepCost(worldCost: number): number {
+    const cost = (COST_STRAIGHT * worldCost) / this.cellSize;
     return Math.max(Math.round(cost * 16) / 16, COST_STRAIGHT / 10);
   }
 
   /** Every open cell that an outline touches becomes this area. */
-  private carve(area: number, outline: readonly number[]): void {
+  private carve(area: number, outline: readonly number[], floor: number): void {
     const { cols, rows, cellSize, cells } = this;
     const px: number[] = [];
     const py: number[] = [];
@@ -147,7 +163,7 @@ export class GridView {
     const maxRow = Math.min(rows - 1, Math.floor(Math.max(...py)));
     for (let row = minRow; row <= maxRow; row++) {
       for (let col = minCol; col <= maxCol; col++) {
-        const cell = row * cols + col;
+        const cell = (floor * rows + row) * cols + col;
         if (cells[cell] !== AREA_BLOCKED && touchesCell(px, py, col, row)) cells[cell] = area;
       }
     }
@@ -155,8 +171,11 @@ export class GridView {
 }
 
 /** Cells along a side of a block: so few that every block has a number of its own. */
-export const blockCells = (cols: number, rows: number): number =>
-  Math.ceil(Math.max(cols, rows) / BLOCKS_PER_SIDE);
+export function blockCells(cols: number, rows: number, floors: number): number {
+  // Give each floor its own block rows whenever the fixed change table has room.
+  const perFloor = Math.max(1, Math.floor(BLOCKS_PER_SIDE / floors));
+  return Math.ceil(Math.max(cols / BLOCKS_PER_SIDE, rows / perFloor));
+}
 
 function append(map: Map<number, number[]>, key: number, value: number): void {
   const list = map.get(key);

@@ -277,7 +277,7 @@ describe("NativeBatchBuffer", () => {
           1,
         );
       }
-      expect(batch.submitTo(fake.bindings, 1, 0, 0, 0, 1)).toBe(0);
+      expect(batch.submitTo(fake.bindings, 1, 0, 0, 0, 1, 800, 600)).toBe(0);
     }
 
     expect(batch.verticesF32.buffer).toBe(initialVtxBuf);
@@ -438,6 +438,7 @@ describe("NativeRender", () => {
     const fakeApp = { world, hasPresentation: false } as unknown as App;
     const render = new NativeRender(fakeApp, fake.bindings, 1, { layers: DEFAULT_LAYERS });
     render.resize(800, 600, 2);
+    render.setMaxPixelRatio(1.5);
     const spatial = view3D({
       camera: e1,
       pose: affine3D.identity(),
@@ -476,6 +477,7 @@ describe("NativeRender", () => {
     stopStats();
 
     expect(fake.submits.length).toBe(1);
+    expect(fake.submits[0]!.canvas).toEqual([1200, 900]);
     // Cmd 0: SetGlobals(0), Cmd 1: DrawIndexed(tex=3), Cmd 2: DrawIndexed(tex=2)
     expect(fake.submits[0]!.cmdCount).toBe(3);
     expect(fake.submits[0]!.cmds[0]).toBe(CMD_KIND_SET_GLOBALS);
@@ -633,7 +635,7 @@ describe("NativeRender", () => {
       0,
     );
 
-    expect(batch.submitTo(fake.bindings, 1, 0, 0, 0, 1)).toBe(0);
+    expect(batch.submitTo(fake.bindings, 1, 0, 0, 0, 1, 800, 600)).toBe(0);
     expect(fake.submits.length).toBe(1);
     const sub = fake.submits[0]!;
     // 3 mesh vertices (3*48) + 4 SDF vertices (4*120)

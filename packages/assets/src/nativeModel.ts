@@ -2,6 +2,7 @@ import { Schema } from "effect";
 
 /** Packed at publish time so the native game never needs a glTF or image decoder. */
 export const NATIVE_PRIMITIVES = "__takten/primitives.bin";
+export const NATIVE_MODEL_FORMAT = "takten.native-model/2";
 export const primitiveShapes = ["box", "plane", "sphere", "cylinder"] as const;
 
 const index = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
@@ -55,13 +56,24 @@ const mesh = Schema.Struct({
   triangles: count,
   skinned: Schema.Boolean,
   extendedUv: Schema.Boolean,
+  foliageHeight: Schema.Boolean,
+  /** Preserve the source alpha of FLOAT and normalized u16 COLOR_0 attributes. */
+  floatAlpha: Schema.optionalKey(Schema.Literal(true)),
   /** One box for a rigid mesh, otherwise one per joint with nonzero packed weights. */
   bounds: Schema.Array(Schema.Struct({ joint: index, ...bounds })).check(Schema.isMinLength(1)),
 });
 
-export function nativeVertexStride(layout: { skinned?: boolean; extendedUv?: boolean }): number {
-  // Position, normal, base UV, linear RGBA8. Optional joints + weights and three UV pairs.
-  return 36 + (layout.skinned ? 16 : 0) + (layout.extendedUv ? 24 : 0);
+export function nativeVertexStride(
+  layout: Pick<NativeMeshLayout, "skinned" | "extendedUv" | "foliageHeight" | "floatAlpha">,
+): number {
+  // Append optional attributes in the same order as the mesh layout bits.
+  return (
+    36 +
+    (layout.skinned ? 16 : 0) +
+    (layout.extendedUv ? 24 : 0) +
+    (layout.foliageHeight ? 4 : 0) +
+    (layout.floatAlpha ? 4 : 0)
+  );
 }
 
 const matrix = Schema.Struct({
@@ -83,6 +95,8 @@ const part = Schema.Struct({
   mesh: index,
   material: index,
   primitive: index,
+  /** glTF primitive within this node's mesh, independent of the scene-wide draw ordinal. */
+  sourcePrimitive: index,
   instance: index,
   node: index,
   transform: matrix,
@@ -130,7 +144,7 @@ const clip = Schema.Struct({
  * Each channel has f32 times then f32 values.
  */
 export const nativeModelHeader = Schema.Struct({
-  format: Schema.Literal("takten.native-model/1"),
+  format: Schema.Literal(NATIVE_MODEL_FORMAT),
   meshes: Schema.Array(mesh),
   model: Schema.optionalKey(
     Schema.Struct({

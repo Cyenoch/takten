@@ -1,6 +1,14 @@
 import type { WorldRef, WorldTag } from "@takten/core";
 import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
-import { mat2d, rectContains, type Affine3D, type Mat2d, type Rect, type Vec2 } from "@takten/math";
+import {
+  mat2d,
+  rectContains,
+  type Affine3D,
+  type Mat2d,
+  type Rect,
+  type Vec2,
+  type Vec3,
+} from "@takten/math";
 
 /** Identifies a published or target camera view by World tag, full entity ID, seat, and optional texture destination. */
 export type ViewRef = WorldRef & { readonly seat: number; readonly destination?: number };
@@ -73,6 +81,24 @@ export interface View2D extends CameraView {
   readonly matrix: Readonly<Mat2d>;
   /** World units per pixel of the picture, whose pixels are then all the same size; 0 draws with those of the device. */
   readonly pixelSize: number;
+}
+
+/** A directed eye and target in the same reference frame, ready for a perspective camera. */
+export interface SpatialCameraSample extends Readonly<Vec3> {
+  readonly targetX: number;
+  readonly targetY: number;
+  readonly targetZ: number;
+  /** Vertical angle in radians, ready for Camera3D. */
+  readonly fovY: number;
+  /** Millimetres. */
+  readonly focalLength: number;
+  readonly sensorHeight: number;
+  /** Forward distance in metres. */
+  readonly focusDistance: number;
+  /** F-number. Omitted when depth of field is off. */
+  readonly aperture?: number;
+  /** Physical pixels. */
+  readonly maxBlurRadius: number;
 }
 
 export type Projection3D =

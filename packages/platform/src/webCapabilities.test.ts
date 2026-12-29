@@ -11,12 +11,14 @@ function withMockBrowserDom<T>(
     readonly coarsePointer?: boolean;
     readonly fineAnyPointer?: boolean;
     readonly getGamepads?: () => readonly (Gamepad | null)[];
+    readonly localStorage?: Pick<Storage, "length" | "key">;
   },
   run: (env: { readonly windowTarget: EventTarget }) => T,
 ): T {
   const keys = [
     "window",
     "document",
+    "localStorage",
     "navigator",
     "matchMedia",
     "HTMLElement",
@@ -84,6 +86,7 @@ function withMockBrowserDom<T>(
     addEventListener: () => {},
   });
   setGlobal("matchMedia", matchMedia);
+  if (config.localStorage) setGlobal("localStorage", config.localStorage);
   setGlobal("HTMLElement", class {});
   setGlobal(
     "window",
@@ -141,6 +144,37 @@ function openWebPlatform(scope: Scope.Scope, inputEnabled?: () => boolean) {
   const layer = webPlatform({ container: document.createElement("div"), inputEnabled });
   return Context.get(Effect.runSync(Layer.buildWithScope(layer, scope)), Platform);
 }
+
+test("web storage snapshots all keys and reports enumeration failures", () => {
+  const keys = ["", "save/p/ann/dir/0"];
+  let blocked = false;
+  const localStorage = {
+    get length() {
+      return keys.length;
+    },
+    key(index: number) {
+      if (blocked) throw new Error("storage blocked");
+      return keys[index] ?? null;
+    },
+  };
+  withMockBrowserDom({ localStorage }, () => {
+    const scope = Scope.makeUnsafe();
+    try {
+      const { storage } = openWebPlatform(scope);
+      const snapshot = Effect.runSync(storage.listKeys!());
+      keys.pop();
+      expect(snapshot).toEqual(["", "save/p/ann/dir/0"]);
+      expect(Effect.runSync(storage.listKeys!())).toEqual([""]);
+      blocked = true;
+      expect(Effect.runSync(Effect.flip(storage.listKeys!()))).toMatchObject({
+        reason: "io",
+        detail: expect.stringContaining("storage blocked"),
+      });
+    } finally {
+      Effect.runSync(Scope.close(scope, Exit.void));
+    }
+  });
+});
 
 describe("web platform input capabilities", () => {
   test("Ctrl shortcuts reach the game without triggering browser commands", () => {

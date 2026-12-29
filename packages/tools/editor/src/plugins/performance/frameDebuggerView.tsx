@@ -7,6 +7,7 @@ import { t, useStore } from "../../client/api";
 import { Button, Empty, PanelToolbar, ScrollFade, Select, shared } from "../../ui";
 import { color, font, radius, size, space } from "../../ui/tokens.stylex";
 import { formatBytes } from "./format";
+import { LightingView } from "./lightingView";
 import {
   filterBatchBreaks,
   formatCaptureTime,
@@ -296,7 +297,15 @@ function SummaryMetric({
   );
 }
 
-function SnapshotSections({ snapshot }: { readonly snapshot: FrameDebuggerSnapshot }) {
+function SnapshotSections({
+  snapshot,
+  controller,
+  busy,
+}: {
+  readonly snapshot: FrameDebuggerSnapshot;
+  readonly controller: FrameDebuggerController;
+  readonly busy: boolean;
+}) {
   const [reasonFilter, setReasonFilter] = useState<BatchBreakReason | "all">("all");
   const [passFilter, setPassFilter] = useState<string>("all");
 
@@ -335,6 +344,11 @@ function SnapshotSections({ snapshot }: { readonly snapshot: FrameDebuggerSnapsh
         <SummaryMetric label={labels.batchBreaks} value={String(snapshot.batchBreakCount)} />
       </div>
 
+      <LightingView
+        diagnostic={snapshot.diagnostic}
+        sample={(pixel) => controller.capture(pixel)}
+        busy={busy}
+      />
       {snapshot.uiAttribution !== null && (
         <section {...stylex.props(styles.section)} data-frame-ui-attribution="">
           <div {...stylex.props(styles.sectionHead)}>
@@ -753,7 +767,11 @@ export function FrameDebuggerView({ run }: { readonly run: PlayRun | null }) {
       {state.kind === "unavailable" ? (
         <Empty>{unavailableText(state.reason)}</Empty>
       ) : shownSnapshot ? (
-        <SnapshotSections snapshot={shownSnapshot} />
+        <SnapshotSections
+          snapshot={shownSnapshot}
+          controller={controller}
+          busy={state.kind === "capturing"}
+        />
       ) : state.kind === "error" ? (
         <div role="alert">
           <Empty>

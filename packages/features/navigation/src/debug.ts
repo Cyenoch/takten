@@ -35,14 +35,14 @@ const STATUS = {
   [NAV_LINK]: "crosses a link",
 } as const;
 
-function drawGrid(grid: NavGrid, out: DebugDraw): void {
+function drawGrid(grid: NavGrid, out: DebugDraw, floor: number): void {
   const { cols, rows, cellSize, originX, originY } = grid;
   out.rect(originX, originY, cols * cellSize, rows * cellSize, { color: GROUND });
   const style = { color: BLOCKED, alpha: 0.25, fill: true };
   for (let row = 0; row < rows; row++) {
     // Blocked cells next to each other are one shape.
     for (let col = 0, start = -1; col <= cols; col++) {
-      const blocked = col < cols && !grid.isWalkable(col, row);
+      const blocked = col < cols && !grid.isWalkable(col, row, floor);
       if (blocked && start < 0) start = col;
       if (blocked || start < 0) continue;
       const x = originX + start * cellSize;
@@ -53,23 +53,27 @@ function drawGrid(grid: NavGrid, out: DebugDraw): void {
 }
 
 /** The remembered path of every agent that walks, and its goal. */
-function drawAgents(app: App): (out: DebugDraw, picked: EntityId | undefined) => void {
+function drawAgents(
+  app: App,
+): (out: DebugDraw, picked: EntityId | undefined, floor: number) => void {
   const query = app.world.query(Read(NavAgent), Read(Transform2D));
   const [a, t] = query.cursors;
-  return (out, picked) => {
+  return (out, picked, floor) => {
     for (let i = 0, n = query.count(); i < n; i++) {
       const isPicked = query.seek(i) === picked;
-      if (a.status === NAV_IDLE || a.status === NAV_ARRIVED) continue;
+      if (a.floor !== floor || a.status === NAV_IDLE || a.status === NAV_ARRIVED) continue;
       const points = [t.x, t.y];
-      if (!isNullEntity(a.link)) points.push(a.linkX, a.linkY);
-      const hasWay = !a.pathNone || a.flowing;
+      if (!isNullEntity(a.link) && a.linkFloor === floor) points.push(a.linkX, a.linkY);
+      let hasWay = !a.pathNone || a.flowing;
       for (let k = a.corner; hasWay && k < a.cornerCount; k++) {
-        points.push(a.cornerX.get(k), a.cornerY.get(k));
+        hasWay = a.cornerFloor.get(k) === floor;
+        if (hasWay) points.push(a.cornerX.get(k), a.cornerY.get(k));
       }
-      if (hasWay) points.push(a.endX, a.endY);
+      if (hasWay && a.endFloor === floor) points.push(a.endX, a.endY);
       const style = { color: PATH, alpha: isPicked ? 1 : 0.35, width: isPicked ? 2 : 1 };
       if (points.length > 2) out.path(points, false, style);
-      if (isPicked) out.circle(a.goalX, a.goalY, Math.max(a.stopDistance, 3), { color: GOAL });
+      if (isPicked && a.goalFloor === floor)
+        out.circle(a.goalX, a.goalY, Math.max(a.stopDistance, 3), { color: GOAL });
     }
   };
 }
@@ -120,9 +124,10 @@ export const navigationDebug: DebugLayer = {
         for (const { points } of mesh?.cells() ?? []) {
           out.path(points, true, { color: GROUND, alpha: 0.6 });
         }
-        if (grid) drawGrid(grid.grid, out);
-        if (picked !== undefined && !world.isAlive(picked)) picked = undefined;
-        agents(out, picked);
+        if (picked !== undefined && !world.has(picked, NavAgent)) picked = undefined;
+        const floor = picked === undefined ? 0 : world.getField(picked, NavAgent, "floor");
+        if (grid) drawGrid(grid.grid, out, floor);
+        agents(out, picked, floor);
         if (picked !== undefined) avoidance(out, picked);
       },
       watch() {
@@ -166,6 +171,14 @@ export const navigationDebug: DebugLayer = {
           { name: "goal", value: `${a.goalX.toFixed(1)}, ${a.goalY.toFixed(1)}` },
           { name: "speed", value: `${detHypot(a.vx, a.vy).toFixed(1)} of ${a.speed}` },
         ];
+        if (grid && grid.grid.floors > 1) {
+          rows.push(
+            { name: "floor", value: String(a.floor) },
+            { name: "goal floor", value: String(a.goalFloor) },
+          );
+          if (!isNullEntity(a.link))
+            rows.push({ name: "landing floor", value: String(a.linkFloor) });
+        }
         if (a.mode === NAV_FLOW && !a.flowing && !a.pathNone) {
           rows.push({ name: "flow", value: "no field for its goal", state: "busy" });
         }

@@ -1,82 +1,13 @@
-import { NodeIO, type Node, type Primitive } from "@gltf-transform/core";
-import { InstancedMesh } from "@gltf-transform/extensions";
-import {
-  sampleMotion,
-  type MotionPose,
-  type MotionDocument,
-  type MotionVector,
-} from "@takten/animation/motion";
-import { affine3D, type Affine3D } from "@takten/math";
+import { NodeIO, type Primitive } from "@gltf-transform/core";
+import { sampleMotion, type MotionDocument, type MotionVector } from "@takten/animation/motion";
+import type { Affine3D } from "@takten/math";
+import { instances, positions, skinPose, type TextureCache } from "../gltfGeometry";
 import { inspectMotion } from "../motion";
 import { extensions } from "../profile";
 import { fitFrame, tileSize } from "./frame";
 import { sheet } from "./image";
 import type { MotionStripOptions } from "./index";
-import { rasterize, readPaint, type Draw, type TextureCache } from "./raster";
-
-function inverseBind(m: number[]): Affine3D {
-  return {
-    m00: m[0]!,
-    m01: m[4]!,
-    m02: m[8]!,
-    m03: m[12]!,
-    m10: m[1]!,
-    m11: m[5]!,
-    m12: m[9]!,
-    m13: m[13]!,
-    m20: m[2]!,
-    m21: m[6]!,
-    m22: m[10]!,
-    m23: m[14]!,
-  };
-}
-
-function skinPose(node: Node, names: Map<Node, string>, pose: MotionPose) {
-  const skin = node.getSkin();
-  if (!skin) return;
-  const inverse = skin.getInverseBindMatrices();
-  return skin.listJoints().map((joint, index) => {
-    const matrix = pose.world[names.get(joint)!]!;
-    return inverse
-      ? affine3D.multiply(affine3D.identity(), matrix, inverseBind(inverse.getElement(index, [])))
-      : matrix;
-  });
-}
-
-function* instances(node: Node, world: Affine3D) {
-  const instanced = node.getExtension<InstancedMesh>(InstancedMesh.EXTENSION_NAME);
-  if (!instanced) {
-    yield world;
-    return;
-  }
-  const translation = instanced.getAttribute("TRANSLATION"),
-    rotation = instanced.getAttribute("ROTATION"),
-    scale = instanced.getAttribute("SCALE");
-  const count = instanced.listAttributes()[0]!.getCount();
-  for (let i = 0; i < count; i++) {
-    const [x, y, z] = translation?.getElement(i, [0, 0, 0] as MotionVector) ?? [0, 0, 0];
-    const [scaleX, scaleY, scaleZ] = scale?.getElement(i, [1, 1, 1] as MotionVector) ?? [1, 1, 1];
-    const [qx, qy, qz, qw] = rotation?.getElement(i, [0, 0, 0, 1] as [
-      number,
-      number,
-      number,
-      number,
-    ]) ?? [0, 0, 0, 1];
-    const matrix = affine3D.fromTRS(affine3D.identity(), {
-      x,
-      y,
-      z,
-      scaleX,
-      scaleY,
-      scaleZ,
-      qx,
-      qy,
-      qz,
-      qw,
-    });
-    yield affine3D.multiply(matrix, world, matrix);
-  }
-}
+import { rasterize, readPaint, type Draw } from "./raster";
 
 function frontFace(m: Affine3D, doubleSided: boolean): Draw["frontFace"] {
   if (doubleSided) return "both";
@@ -86,58 +17,6 @@ function frontFace(m: Affine3D, doubleSided: boolean): Draw["frontFace"] {
     m.m01 * (m.m12 * m.m20 - m.m10 * m.m22) +
     m.m02 * (m.m10 * m.m21 - m.m11 * m.m20);
   return determinant < 0 ? "cw" : "ccw";
-}
-
-function positions(
-  primitive: Primitive,
-  world: Affine3D,
-  skin: Affine3D[] | undefined,
-  weights: number[] | undefined,
-) {
-  const attr = primitive.getAttribute("POSITION")!;
-  const morphs = primitive.listTargets().map((target) => target.getAttribute("POSITION"));
-  const slots = primitive.getAttribute("JOINTS_0"),
-    influences = primitive.getAttribute("WEIGHTS_0");
-  const points = new Float64Array(attr.getCount() * 3);
-  const local = { x: 0, y: 0, z: 0 },
-    point = { ...local };
-  const value: MotionVector = [0, 0, 0],
-    delta: MotionVector = [0, 0, 0],
-    joints: number[] = [],
-    factors: number[] = [];
-  for (let i = 0; i < attr.getCount(); i++) {
-    attr.getElement(i, value);
-    for (let j = 0; j < morphs.length; j++) {
-      const weight = weights?.[j],
-        morph = morphs[j];
-      if (!morph || !weight) continue;
-      morph.getElement(i, delta);
-      value[0] += delta[0] * weight;
-      value[1] += delta[1] * weight;
-      value[2] += delta[2] * weight;
-    }
-    local.x = value[0];
-    local.y = value[1];
-    local.z = value[2];
-    if (!skin) {
-      affine3D.transformPoint(point, world, local);
-      points[i * 3] = point.x;
-      points[i * 3 + 1] = point.y;
-      points[i * 3 + 2] = point.z;
-      continue;
-    }
-    slots!.getElement(i, joints);
-    influences!.getElement(i, factors);
-    for (let j = 0; j < 4; j++) {
-      const weight = factors[j]!;
-      if (!weight) continue;
-      affine3D.transformPoint(point, skin[joints[j]!]!, local);
-      points[i * 3] = points[i * 3]! + weight * point.x;
-      points[i * 3 + 1] = points[i * 3 + 1]! + weight * point.y;
-      points[i * 3 + 2] = points[i * 3 + 2]! + weight * point.z;
-    }
-  }
-  return points;
 }
 
 async function sampleRow(glb: Uint8Array, clip: string, { times, scene }: MotionStripOptions) {
@@ -176,7 +55,7 @@ async function sampleRow(glb: Uint8Array, clip: string, { times, scene }: Motion
     for (const [node, id] of names) {
       const mesh = node.getMesh();
       if (!mesh || !inspection.targets[id]!.scenes.includes(selected)) continue;
-      const skin = skinPose(node, names, pose);
+      const skin = skinPose(node, (joint) => pose.world[names.get(joint)!]!);
       for (const primitive of mesh.listPrimitives()) {
         if (!paints.has(primitive)) paints.set(primitive, await readPaint(primitive, textures));
         const paint = paints.get(primitive)!;

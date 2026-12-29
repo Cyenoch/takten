@@ -17,6 +17,8 @@ export type StartConfig = Omit<StartScreenOptions, "language" | "texts"> & {
 export interface Start {
   readonly texts: StartScreenOptions["texts"];
   readonly show: (state: StartState) => void;
+  /** Defaults to true. Log-only hosts cannot ask the player to retry or skip a file. */
+  readonly interactive?: boolean;
   /** Starts the game from the beginning. Missing where the host cannot. */
   readonly restart?: () => void;
   /** Until this is called, every error that reaches nobody ends the start. */

@@ -6,7 +6,10 @@ import {
   meshNavigation,
   navigationPlugin,
   Navigation,
+  NavigationGrid,
   NavAgent,
+  NavLink,
+  NavObstacle,
   setDestination,
 } from "@takten/navigation";
 import { Collider2D, physics2dPlugin, ShapeKind } from "@takten/physics2d";
@@ -15,6 +18,49 @@ import { transformPlugin, addTransform, Transform2D } from "@takten/transform";
 import { perceptionPlugin, perceptionStats, Senses, makeNoise } from "./index";
 
 const physics = () => physics2dPlugin({ backend: box2dForTests(), settings: { gravityY: 0 } });
+
+test("a map edit hidden by carving preserves paid hearing work across warm and cold restores", () => {
+  function create() {
+    const app = buildTestApp(
+      createApp({ rollback: true })
+        .use(transformPlugin)
+        .use(physics())
+        .use(navigationPlugin({ backend: gridNavigation({ cols: 3, rows: 1, cellSize: 1 }) }))
+        .use(perceptionPlugin({ hearing: 1, maxSearch: 2 })),
+    );
+    const { world } = app;
+    const listener = world.spawn();
+    addTransform(world, listener, { x: 1.1, y: 0.5 });
+    world.add(listener, Senses, { sightRange: 0, hearAlongPaths: true });
+    const obstacle = world.spawn();
+    addTransform(world, obstacle, { x: 2.5, y: 0.5 });
+    world.add(obstacle, NavObstacle, { carve: true, radius: 0.15 });
+    app.schedule.addSystem("update", "bell", () => {
+      if (app.stepIndex === 0) makeNoise(world, 0.9, 0.5, 0.25);
+    });
+    return { app, world, listener };
+  }
+  const warm = create();
+  warm.app.step();
+  expect(perceptionStats(warm.world)).toMatchObject({ expanded: 1, count: 1 });
+  const nav = warm.app.get(Navigation);
+  const version = nav.version;
+  warm.app.get(NavigationGrid).grid.setWalkable(2, 0, false);
+  const snap = warm.world.snapshot();
+  const cold = create();
+  cold.world.restore(snap);
+  const finish = ({ app, world, listener }: ReturnType<typeof create>) => {
+    app.step();
+    expect(app.get(Navigation).version).toBe(version);
+    expect(perceptionStats(world)).toMatchObject({ expanded: 1, count: 0, searchLimit: 0 });
+    expect(world.get(listener, Senses)).toMatchObject({ evidence: "noise", lastStep: 0 });
+    return world.stateHash();
+  };
+  const hash = finish(cold);
+  expect(finish(warm)).toBe(hash);
+  warm.world.restore(snap);
+  expect(finish(warm)).toBe(hash);
+});
 
 test("sixteen guards share eight rays fairly across 32 hidden targets and pending sight can expire", () => {
   const app = buildTestApp(
@@ -132,6 +178,18 @@ for (const mode of ["grid", "mesh"]) {
       const original = finish();
       world.restore(checkpoint);
       expect(perceptionStats(world).repeated).toBe(1);
+      expect(finish()).toEqual(original);
+      world.restore(checkpoint);
+      // An inspection between edits can retire the workspace even when the same map comes back.
+      const version = nav.version;
+      nav.areas.set(1, { layers: 0 });
+      expect(nav.version).not.toBe(version);
+      const closed = world.snapshot();
+      nav.areas.set(1, { layers: 1 });
+      expect(nav.version).toBe(version);
+      expect(finish()).toEqual(original);
+      world.restore(closed);
+      nav.areas.set(1, { layers: 1 });
       expect(finish()).toEqual(original);
       const low = nav.beginReachability(15, 15, 185, 15, 171);
       expect(low.advance(512)).toBe(false);
@@ -331,6 +389,38 @@ test("a sealed wall cannot delay direct hearing or monopolize path expansions", 
     }
   }
   expect(samples).toEqual([0, 0, 30, 30, 60, 60]);
+});
+
+test("one-way links across a wall leave enough work for a nearby sound", () => {
+  const backend = gridNavigation({ cols: 70, rows: 1, cellSize: 1, areaOf: (x) => x !== 65 });
+  const app = buildTestApp(
+    createApp()
+      .use(transformPlugin)
+      .use(physics())
+      .use(navigationPlugin({ backend }))
+      .use(perceptionPlugin({ hearing: 8 })),
+  );
+  const { world } = app;
+  const listener = world.spawn();
+  addTransform(world, listener, { x: 66.5, y: 0.5 });
+  world.add(listener, Senses, { sightRange: 0, memory: 2, hearAlongPaths: true });
+  for (let i = 0; i < 4; i++) {
+    world.add(world.spawn(), NavLink, {
+      startX: 66.5 + i,
+      startY: 0.5,
+      endX: 59.5 - 6 * i,
+      endY: 0.5,
+      travelCost: 0,
+      bidirectional: false,
+    });
+  }
+  app.schedule.addSystem("update", "bell", () => {
+    makeNoise(world, 64.5, 0.5, 2);
+    makeNoise(world, 69.5, 0.5, 3);
+  });
+  app.step();
+  expect(world.get(listener, Senses)).toMatchObject({ evidence: "noise", lastX: 69.5 });
+  expect(perceptionStats(world).expanded).toBeLessThanOrEqual(8);
 });
 
 for (const secondNoise of [false, true]) {

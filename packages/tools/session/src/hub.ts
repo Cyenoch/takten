@@ -435,7 +435,7 @@ export class SessionHub {
       documents: Object.fromEntries(session.documents),
       data: Object.fromEntries(session.data),
       history: session.history.map((entry) => historyItem(entry, this.timeOf(entry))),
-      status: this.status(source),
+      status: this.status(source, this.documents.draftStatus(this.assets)),
     });
     this.clients.set(source, send);
     if (kind === "user") this.editors.set(connectionId, source);
@@ -532,10 +532,14 @@ export class SessionHub {
     return { code: "INTERNAL", message, issues: [] };
   }
 
-  private status(source: Source): SessionStatus {
+  private status(
+    source: Source,
+    drafts: ReturnType<ProjectDocuments["draftStatus"]>,
+  ): SessionStatus {
     const { session, state } = this.documents;
     return {
       ...state,
+      ...drafts,
       ...this.documents.undoStatus(source),
       busy: session.openTransaction,
     };
@@ -567,9 +571,10 @@ export class SessionHub {
         ? this.documents.catalog.sources
         : undefined;
     const entry = event.entry ? historyItem(event.entry, this.timeOf(event.entry)) : null;
+    const drafts = this.documents.draftStatus(this.assets);
     for (const [client, send] of this.clients) {
       const { kind, source } = event;
-      const status = this.status(client);
+      const status = this.status(client, drafts);
       send({
         type: "changed",
         kind,
@@ -583,9 +588,10 @@ export class SessionHub {
     }
   }
 
-  private broadcastStatus(): void {
+  broadcastStatus(): void {
+    const drafts = this.documents.draftStatus(this.assets);
     for (const [client, send] of this.clients) {
-      send({ type: "status", status: this.status(client) });
+      send({ type: "status", status: this.status(client, drafts) });
     }
   }
 }

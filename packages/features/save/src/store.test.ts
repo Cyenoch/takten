@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createWorld, defineComponent, f64 } from "@takten/ecs";
 import { PlatformError } from "@takten/platform";
+import { createSandboxStorage } from "@takten/platform/sandbox";
 import { Cause, Deferred, Effect, Exit, Fiber, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
@@ -247,6 +248,17 @@ describe("slots", () => {
 });
 
 describe("crashes", () => {
+  function stopAtSlot(memory: ReturnType<typeof memoryStorage>, slot: string) {
+    const storage: SaveHost["storage"] = {
+      ...memory.storage,
+      set(key, value) {
+        if (key.includes(`/${slot}/`)) memory.budget = 0;
+        return memory.storage.set(key, value);
+      },
+    };
+    return open({ storage }, "ann", { now: () => 1, onError: () => {} });
+  }
+
   /** Kills `action` at its first, second, ... write until it gets through, and checks what is there each time. */
   async function killAtEveryWrite(
     prepare: (host: SaveHost) => Promise<unknown>,
@@ -287,6 +299,180 @@ describe("crashes", () => {
     expect(kills).toBeGreaterThan(4);
     expect([...seen].sort()).toEqual(["empty", "ok"]);
   });
+
+  test("an interrupted slot index can be recovered before the next payload needs its space", async () => {
+    const Page = defineSave("page", 1, Schema.Struct({ text: Schema.String }), { history: 0 });
+    const memory = memoryStorage();
+    const writer = stopAtSlot(memory, "region-a");
+    await runSave(writer.save(Page, "player", { text: "a".repeat(140) }));
+    const batch = writer.write((tx) => {
+      tx.save(Page, "region-a", { text: "a" });
+      tx.save(Page, "region-b", { text: "b" });
+    });
+    await expect(runSave(batch)).rejects.toThrow("killed");
+    await writer.dispose();
+
+    const storage = createSandboxStorage({
+      initial: Object.fromEntries(memory.texts),
+      maxItemBytes: 360,
+      maxTotalBytes: 1250,
+    });
+    const reader = open({ storage, lock: "none" });
+    expect(await runSave(reader.load(Page, "player"))).toMatchObject({
+      value: { text: "a".repeat(140) },
+    });
+    for (const text of ["b".repeat(140), "c".repeat(140)]) {
+      await runSave(reader.save(Page, "player", { text }));
+      expect(await runSave(reader.load(Page, "player"))).toMatchObject({ value: { text } });
+    }
+    expect((await runSave(reader.list(Page))).map(({ slot }) => slot)).toEqual(["player"]);
+    await runSave(reader.deleteAll());
+    await reader.dispose();
+    expect([...storage.entries().keys()].filter((key) => key.includes("/ann/"))).toEqual([]);
+  });
+
+  test("a store without key listing retains occupied and inaccessible slots when reclaiming space", async () => {
+    const memory = memoryStorage("atomic");
+    const writer = stopAtSlot(memory, "Zone-1");
+    await runSave(writer.save(Run, "zone-1", { coins: 42 }));
+    const batch = writer.write((tx) => {
+      for (const slot of ["partial", "blocked", "Zone-1", "unused-a", "unused-b", "unused-c"]) {
+        tx.save(Run, slot, { coins: 0 });
+      }
+    });
+    await expect(runSave(batch)).rejects.toThrow("killed");
+    await writer.dispose();
+    expect(payloads(memory.texts, "partial")).toHaveLength(1);
+    expect(payloads(memory.texts, "blocked")).toHaveLength(1);
+
+    memory.budget = Infinity;
+    memory.maxKeyBytes = 570;
+    const errors: unknown[] = [];
+    let inaccessible = true;
+    const reader = open(
+      {
+        lock: (_name, task) => task(),
+        storage: {
+          get: (key) =>
+            inaccessible && key.includes("/blocked/")
+              ? Effect.fail(new PlatformError({ detail: "ENAMETOOLONG" }))
+              : memory.storage.get(key.toLowerCase()),
+          set: (key, value) => memory.storage.set(key.toLowerCase(), value),
+          remove: (key) => memory.storage.remove(key.toLowerCase()),
+        },
+      },
+      "ann",
+      { onError: (error) => errors.push(error) },
+    );
+    await runSave(reader.save(Run, "other", { coins: 1 }));
+    expect(errors.map(String)).toEqual([expect.stringContaining("ENAMETOOLONG")]);
+    expect(await runSave(reader.load(Run, "zone-1"))).toMatchObject({ value: { coins: 42 } });
+    expect(payloads(memory.texts, "partial")).toHaveLength(1);
+    inaccessible = false;
+    await runSave(reader.deleteAll());
+    expect([...memory.texts.keys()].filter((key) => key.includes("/ann/"))).toEqual([]);
+    await reader.dispose();
+  });
+
+  test("a single remaining directory can shed empty names and the oldest history together", async () => {
+    const Page = defineSave("page", 1, Schema.Struct({ text: Schema.String }));
+    const memory = memoryStorage("atomic");
+    const writer = stopAtSlot(memory, "region-0");
+    for (const label of ["a", "b", "c", "d"]) {
+      await runSave(writer.save(Page, "player", { text: label.repeat(800) }, { label }));
+    }
+    const batch = writer.write((tx) => {
+      for (let i = 0; i < 8; i++) tx.save(Page, `region-${i}`, { text: "r" });
+    });
+    await expect(runSave(batch)).rejects.toThrow("killed");
+    await writer.dispose();
+
+    memory.texts.delete("save/p/ann/dir/0");
+    memory.budget = Infinity;
+    const used = [...memory.texts.values()].reduce((total, value) => total + value.length, 0);
+    memory.capacity = used + 330;
+    const reader = open(memory);
+    await runSave(reader.load(Page, "player"));
+    await runSave(reader.save(Page, "player", { text: "e" }));
+    const history = await runSave(reader.history(Page, "player"));
+    expect(history.map(({ label }) => label)).toEqual(["d", "c"]);
+    await reader.dispose();
+  });
+
+  test("deleting a profile finds interrupted chunks and preserves unrelated keys", async () => {
+    const Blob = defineSave("file/part", 1, Schema.Struct({ text: Schema.String }));
+    const other = {
+      "save/p/ann/s/custom": "preferences",
+      "save/p/ann/s/run/a/0/notes": "notes",
+      "save/p/ann/s/run/a/0/0/extra": "extra",
+      "save/p/ann/s/%FF/a/0/0": "invalid escape",
+      "save/p/ann/s/run/%41/0/0": "noncanonical name",
+      "save/p/ann%2F2/s/run/a/0/0": "second profile",
+    };
+    const sandbox = createSandboxStorage({ initial: other });
+    const storage: SaveHost["storage"] = {
+      get: sandbox.get,
+      set: sandbox.set,
+      remove: sandbox.remove,
+      listKeys: () => Effect.fail(new PlatformError({ detail: "inventory unavailable" })),
+    };
+    const writer = open({ storage }, "ann", { onError: () => {} });
+    await runSave(writer.save(Run, "a", { coins: 1 }));
+    sandbox.injectNextHalfWrite(1);
+    await expect(runSave(writer.save(Blob, "区/2", { text: "x".repeat(310_000) }))).rejects.toThrow(
+      "power loss",
+    );
+    sandbox.clearFaults();
+    const saved = Object.fromEntries(sandbox.entries());
+    await expect(runSave(writer.deleteAll())).rejects.toThrow("inventory unavailable");
+    expect(Object.fromEntries(sandbox.entries())).toEqual(saved);
+    await writer.dispose();
+
+    expect(Object.keys(saved).filter((key) => key.includes("/file%2Fpart/"))).toHaveLength(2);
+    const reopened = createSandboxStorage({ initial: saved });
+    const reader = open({ storage: reopened });
+    expect((await runSave(reader.load(Blob, "区/2"))).status).toBe("empty");
+    await runSave(reader.deleteAll());
+    const remaining = [...reopened.entries()].filter(([key]) => key.startsWith("save/p/"));
+    expect(Object.fromEntries(remaining)).toEqual(other);
+    await reader.dispose();
+  });
+
+  for (const last of [1, 10]) {
+    test(`a shorter save survives export and rebuild after deletion stops at chunk ${last}`, async () => {
+      const Page = defineSave("page", 1, Schema.Struct({ text: Schema.String }));
+      const sandbox = createSandboxStorage();
+      const storage: SaveHost["storage"] = {
+        ...sandbox,
+        // A host can return keys in lexical order, including chunk 10 before chunk 2.
+        listKeys: () => Effect.sync(() => [...sandbox.entries().keys()].sort()),
+        remove: (key) =>
+          key.endsWith(`/main/0/${last}`)
+            ? Effect.fail(new PlatformError({ reason: "io", detail: "deletion interrupted" }))
+            : sandbox.remove(key),
+      };
+      const writer = open({ storage });
+      await runSave(writer.save(Page, "main", { text: "x".repeat(last * 300_000 + 10_000) }));
+      await expect(runSave(writer.deleteAll())).rejects.toThrow("deletion interrupted");
+      await writer.dispose();
+
+      const reader = open({ storage: sandbox });
+      expect((await runSave(reader.load(Page, "main"))).status).toBe("empty");
+      const value = { text: "small" };
+      await runSave(reader.save(Page, "main", value));
+      const exported = await runSave(reader.export(Page, "main"));
+      const copy = open(memoryStorage());
+      await runSave(copy.import(Page, "main", exported));
+      expect(await runSave(copy.load(Page, "main"))).toMatchObject({ status: "ok", value });
+      await copy.dispose();
+
+      expect([...sandbox.entries().keys()].filter((key) => key.includes("/main/"))).toHaveLength(1);
+      for (const mirror of [0, 1]) await runSave(sandbox.set(`save/p/ann/dir/${mirror}`, "{"));
+      await runSave(reader.rebuild([{ kind: Page, slot: "main" }]));
+      expect(await runSave(reader.load(Page, "main"))).toMatchObject({ status: "ok", value });
+      await reader.dispose();
+    });
+  }
 
   for (const failedSet of ["torn", "atomic"] as const) {
     test(`multi-slot commit reopens as a complete transaction after ${failedSet} write failures`, async () => {
@@ -875,6 +1061,173 @@ describe("history", () => {
 });
 
 describe("two writers", () => {
+  test("deleting a profile conflicts with a commit made while listing its keys", async () => {
+    const sandbox = createSandboxStorage();
+    const writer = open({ storage: sandbox, lock: "none" });
+    await runSave(writer.save(Run, "player", { coins: 42 }));
+    const listed = Deferred.makeUnsafe<void>();
+    const resume = Deferred.makeUnsafe<void>();
+    const pause = Effect.andThen(Deferred.succeed(listed, undefined), Deferred.await(resume));
+    const storage: SaveHost["storage"] = {
+      ...sandbox,
+      listKeys: () => Effect.tap(sandbox.listKeys!(), () => pause),
+    };
+    const other = open({ storage, lock: "none" });
+    await runSave(
+      Effect.gen(function* () {
+        const deleting = yield* Effect.forkChild(Effect.result(other.deleteAll()));
+        yield* Deferred.await(listed);
+        yield* writer.save(Run, "player", { coins: 43 });
+        const saved = sandbox.capture();
+        yield* Deferred.succeed(resume, undefined);
+        expect(yield* Fiber.join(deleting)).toMatchObject({ failure: { code: "CONFLICT" } });
+        expect(sandbox.entries()).toEqual(saved.entries);
+      }),
+    );
+    await other.dispose();
+    await writer.dispose();
+    const reader = open({ storage: sandbox });
+    expect(await runSave(reader.load(Run, "player"))).toMatchObject({ value: { coins: 43 } });
+    await runSave(reader.save(Run, "player", { coins: 44 }));
+    await reader.dispose();
+  });
+
+  for (const competing of ["failed update", "committed first slot", "committed second slot"]) {
+    test(`interleaving a ${competing} with an unlocked batch preserves the winner's payloads`, async () => {
+      const memory = memoryStorage();
+      const pause = Deferred.makeUnsafe<void>();
+      const release = Deferred.makeUnsafe<void>();
+      const storage: SaveHost["storage"] = {
+        ...memory.storage,
+        set: (key, value) =>
+          key.includes("/first/")
+            ? Effect.gen(function* () {
+                yield* memory.storage.set(key, value);
+                yield* Deferred.succeed(pause, undefined);
+                yield* Deferred.await(release);
+              })
+            : memory.storage.set(key, value),
+      };
+      const writer = open({ storage, lock: "none" });
+      await runSave(writer.save(Run, "player", { coins: 42 }));
+      const other = open({ storage: memory.storage, lock: "none" });
+      await runSave(
+        Effect.gen(function* () {
+          const batch = writer.write((tx) => {
+            tx.save(Run, "first", { coins: 1 });
+            tx.save(Run, "second", { coins: 2 });
+          });
+          const saving = yield* Effect.forkChild(Effect.result(batch));
+          yield* Deferred.await(pause);
+          expect(payloads(memory.texts, "first")).toHaveLength(1);
+          if (competing === "failed update") {
+            yield* other.load(Run, "player");
+            memory.capacity = [...memory.texts.values()].reduce(
+              (total, text) => total + text.length,
+              0,
+            );
+            expect(yield* Effect.flip(other.save(Run, "player", { coins: 43 }))).toMatchObject({
+              code: "FULL",
+            });
+            memory.capacity = Infinity;
+          } else {
+            const slot = competing === "committed first slot" ? "first" : "second";
+            yield* other.save(Run, slot, { coins: 9 });
+          }
+          yield* Deferred.succeed(release, undefined);
+          const result = yield* Fiber.join(saving);
+          if (competing === "failed update") expect(result._tag).toBe("Success");
+          else expect(result).toMatchObject({ failure: { code: "CONFLICT" } });
+        }),
+      );
+      await writer.dispose();
+      await other.dispose();
+      const reader = open(memory);
+      const values = await Promise.all(
+        ["player", "first", "second"].map(async (slot) => {
+          const result = await runSave(reader.load(Run, slot));
+          return result.status === "ok" ? result.value.coins : result.status;
+        }),
+      );
+      if (competing === "failed update") expect(values).toEqual([42, 1, 2]);
+      else if (competing === "committed first slot") expect(values).toEqual([42, 9, "empty"]);
+      else expect(values).toEqual([42, "empty", 9]);
+      await reader.dispose();
+    });
+  }
+
+  for (const step of [
+    "cancel signature",
+    "resume signature",
+    "delete during signature",
+    "register profile",
+    "trim chunks",
+    "append chunks",
+  ]) {
+    test(`an unlocked save preserves the second instance's commit (${step})`, async () => {
+      const memory = memoryStorage();
+      const Page = defineSave("page", 1, Schema.Struct({ text: Schema.String }));
+      const pauseAfterFirstChunk = step.endsWith("chunks");
+      const writer = open({ storage: memory.storage, lock: "none" });
+      await runSave(writer.save(Run, "player", { coins: 42 }));
+      if (step === "trim chunks") memory.texts.set("save/p/ann/s/page/new/0/0", "{");
+      const paused = Deferred.makeUnsafe<void>();
+      const resume = Deferred.makeUnsafe<void>();
+      const wait = Effect.andThen(Deferred.succeed(paused, undefined), Deferred.await(resume));
+      const storage: SaveHost["storage"] = {
+        ...memory.storage,
+        get: (key) =>
+          step === "register profile" && key === "save/profiles/0"
+            ? Effect.andThen(wait, memory.storage.get(key))
+            : memory.storage.get(key),
+        set: (key, value) =>
+          pauseAfterFirstChunk && key.endsWith("/new/0/0")
+            ? Effect.andThen(memory.storage.set(key, value), wait)
+            : memory.storage.set(key, value),
+      };
+      const other = open(
+        { storage, lock: "none" },
+        "ann",
+        step.endsWith("signature") ? { sign: () => Effect.as(wait, "signed") } : {},
+      );
+      await runSave(
+        Effect.gen(function* () {
+          const text = step === "append chunks" ? "a".repeat(310_000) : "short";
+          const saving = yield* Effect.forkChild(Effect.result(other.save(Page, "new", { text })));
+          yield* Deferred.await(paused);
+          if (step === "delete during signature") yield* writer.deleteAll();
+          else if (pauseAfterFirstChunk) {
+            yield* writer.save(Page, "new", { text: "x".repeat(310_000) });
+          } else yield* writer.save(Run, "player", { coins: 43 });
+          const after = new Map(memory.texts);
+          if (step === "cancel signature") yield* Fiber.interrupt(saving);
+          else {
+            yield* Deferred.succeed(resume, undefined);
+            expect(yield* Fiber.join(saving)).toMatchObject({
+              _tag: "Failure",
+              failure: { code: "CONFLICT" },
+            });
+          }
+          expect(memory.texts).toEqual(after);
+        }),
+      );
+      await other.dispose();
+      await writer.dispose();
+      const reader = open(memory);
+      if (pauseAfterFirstChunk) {
+        expect(await runSave(reader.load(Page, "new"))).toMatchObject({
+          value: { text: "x".repeat(310_000) },
+        });
+      } else {
+        expect(await runSave(reader.load(Run, "player"))).toMatchObject(
+          step === "delete during signature" ? { status: "empty" } : { value: { coins: 43 } },
+        );
+        expect((await runSave(reader.load(Page, "new"))).status).toBe("empty");
+      }
+      await reader.dispose();
+    });
+  }
+
   /** Two tabs: the same texts, but nothing else in common except what the host offers for locking. */
   function tabs(lock: boolean, lifecycle?: SaveHost["lifecycle"]) {
     const memory = memoryStorage();
@@ -1067,6 +1420,55 @@ test("a document in conflict with another tab does not keep the others from bein
 describe("room", () => {
   const Big = defineSave("big", 1, Schema.Struct({ text: Schema.String }));
   const text = "ab🥚".repeat(200_000);
+
+  for (const [initial, slots, capacity] of [
+    ["first save", 5, 1200],
+    ["one mirror", 4, 1613],
+    ["both mirrors", 1, 900],
+  ] as const) {
+    test(`a failed batch leaves space for a smaller save on an opaque host (${initial})`, async () => {
+      const Page = defineSave("page", 1, Schema.Struct({ text: Schema.String }), { history: 0 });
+      const memory = memoryStorage("atomic");
+      const host = { storage: memory.storage, lock: "none" } as const;
+      const writer = open(host, "solo", { now: () => 1 });
+      const width = initial === "one mirror" ? 140 : 1;
+      if (initial !== "first save")
+        await runSave(writer.save(Page, "player", { text: "a".repeat(width) }));
+      if (initial === "one mirror") memory.texts.delete("save/p/solo/dir/0");
+      memory.capacity = capacity;
+      const batch = writer.write((tx) => {
+        for (let i = 0; i < slots; i++) tx.save(Page, `region-${i}`, { text: "r" });
+      });
+      expect((await failure(batch)).code).toBe("FULL");
+      await writer.dispose();
+
+      const reader = open(host, "solo", { now: () => 1 });
+      await runSave(reader.load(Page, "player"));
+      const value = { text: "b".repeat(width) };
+      await runSave(reader.save(Page, "player", value));
+      expect(await runSave(reader.load(Page, "player"))).toMatchObject({ value });
+      await reader.dispose();
+    });
+  }
+
+  test("a host that exposes its per-key limit only on write still accepts updates after a rejected batch", async () => {
+    const memory = memoryStorage();
+    memory.maxKeyBytes = 1024;
+    const writer = open(memory);
+    await runSave(writer.save(Run, "player", { coins: 42 }));
+    for (const prefix of ["a", "b"]) {
+      const batch = writer.write((tx) => {
+        for (let i = 0; i < 14; i++) tx.save(Run, String(i).padStart(10, prefix), { coins: i });
+      });
+      expect((await failure(batch)).code).toBe("TOO_LARGE");
+    }
+    await writer.dispose();
+    const reader = open(memory);
+    await runSave(reader.load(Run, "player"));
+    await runSave(reader.save(Run, "player", { coins: 43 }));
+    expect(await runSave(reader.load(Run, "player"))).toMatchObject({ value: { coins: 43 } });
+    await reader.dispose();
+  });
 
   test("long saves are split into keys every host accepts, never inside a character", async () => {
     const memory = memoryStorage();

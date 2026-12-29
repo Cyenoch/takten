@@ -7,7 +7,16 @@ import type { Viewport } from "@takten/platform";
 import { headlessForTests } from "@takten/platform/testing";
 import { headlessRender } from "@takten/render";
 import { textPlugin } from "@takten/text";
-import { Box, FocusScope, signal, UiApi, uiPlugin, type UiChild, type UiNode } from "@takten/ui";
+import {
+  Box,
+  Follow,
+  FocusScope,
+  signal,
+  UiApi,
+  uiPlugin,
+  type UiChild,
+  type UiNode,
+} from "@takten/ui";
 
 import { Menu, type MenuEntry } from "./menu";
 import { Select, type SelectOption } from "./select";
@@ -32,10 +41,10 @@ function setup(view: () => UiChild, viewport: Partial<Viewport> = {}) {
   };
   ui.mount(view, { safeArea: false });
   frames(2);
-  const key = (code: string) => {
+  const key = (code: string, framesAfter = 3) => {
     platform.input.emit({ type: "keydown", code });
     platform.input.emit({ type: "keyup", code });
-    frames(3);
+    frames(framesAfter);
   };
   const click = (node: UiNode) => {
     const r = ui.rectOf(node);
@@ -91,6 +100,39 @@ function withMenu(items: () => readonly MenuEntry[], trigger: Partial<Rect> = {}
 }
 
 describe("Menu", () => {
+  test.each(["confirm", "navigate then confirm"] as const)(
+    "%s before anchor placement preserves the requested initial item",
+    (input) => {
+      const chosen: string[] = [];
+      const t = setup(() => null);
+      t.ui.mount(() => {
+        const anchor = Follow({ space: "screen", at: { x: 160, y: 190 }, width: 20, height: 20 });
+        Menu({
+          anchor,
+          open: true,
+          onClose() {},
+          initialId: "keep",
+          items: [
+            { id: "remove", label: "Remove", onSelect: () => chosen.push("remove") },
+            { id: "keep", label: "Keep", onSelect: () => chosen.push("keep") },
+          ],
+        });
+        return anchor;
+      });
+      if (input === "navigate then confirm") t.key("ArrowRight", 0);
+      t.key("Enter", 0);
+      expect(labelOf(t.ui.focus.focused)).toBeUndefined();
+      t.frames();
+      expect(chosen).toEqual([]);
+      expect(labelOf(t.ui.focus.focused)).toBe("Keep");
+      t.frames(2);
+      expect(chosen).toEqual([]);
+      expect(labelOf(t.ui.focus.focused)).toBe("Keep");
+      t.key("Enter");
+      expect(chosen).toEqual(["keep"]);
+    },
+  );
+
   test("arrow keys move through it past what is disabled, confirm chooses and gives the focus back", () => {
     const chosen: string[] = [];
     const t = withMenu(() => [

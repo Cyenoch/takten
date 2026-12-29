@@ -17,6 +17,7 @@ import {
   targetTexture,
   Tonemap,
   view2D,
+  type SpatialLightingCost,
 } from "@takten/render";
 import { Sprite as SpriteComp, spritePlugin } from "@takten/sprite";
 import { addTransform, transformPlugin } from "@takten/transform";
@@ -81,6 +82,7 @@ function controlledGl() {
   let queryReady = false;
   const deletedQueries: object[] = [];
   const fakeGl = {
+    canvas: new EventTarget(),
     QUERY_RESULT_AVAILABLE: 0x8867,
     QUERY_RESULT: 0x8866,
     READ_FRAMEBUFFER: 0x8ca8,
@@ -178,6 +180,45 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
             expect(yield* Effect.promise(() => completed)).toBe(3.25);
             expect(idleReport.gpuMs).toBe(3.25);
             expect(timer.deletedQueries).toHaveLength(3);
+
+            timer.ready(false);
+            samples.length = 0;
+            const outstanding = [1, 2].map(() => {
+              render.requestFrameDiagnostic();
+              app.frame(1 / 60);
+              return render.consumeFrameDiagnostic()!;
+            });
+            timer.gl.canvas.dispatchEvent(new Event("webglcontextlost"));
+            expect(outstanding.map((frame) => frame.gpuUnavailable)).toEqual(["loss", "loss"]);
+            mock.renderer.runners.contextChange.emit(timer.gl as never);
+            expect(timer.deletedQueries).toHaveLength(3);
+            expect(samples).toEqual(["pending", "pending", "loss", "loss"]);
+            timer.ready(true);
+            render.requestFrameDiagnostic();
+            app.frame(1 / 60);
+            expect(render.consumeFrameDiagnostic()?.gpuMs).toBe(3.25);
+            expect(timer.deletedQueries).toHaveLength(4);
+
+            timer.ready(false);
+            const waiting = render.requestFrameDiagnostic(undefined, {
+              pixel: { world: "game", camera: 991, x: 2, y: 3 },
+            });
+            app.frame(1 / 60);
+            const missed = waiting.consume()!;
+            expect(missed.pixelError).toContain("not refreshed");
+            samples.length = 0;
+            const cancelled = render.requestFrameDiagnostic();
+            render.onPresented(render.views[0]!, cancelled.cancel);
+            app.frame(1 / 60);
+            expect(cancelled.consume()).toBeUndefined();
+            expect(samples).toEqual([]);
+            expect(missed.gpuUnavailable).toBe("pending");
+            waiting.cancel();
+            expect(missed.gpuUnavailable).toBe("expired");
+            timer.ready(true);
+            app.frame(1 / 60);
+            expect(samples).toEqual(["expired"]);
+            expect(timer.deletedQueries).toHaveLength(6);
           }),
         ),
       );
@@ -215,11 +256,44 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
             yield* Effect.promise(() => Promise.resolve());
             expect(first.gpuMs).toBeGreaterThan(0);
             expect(first.gpuUnavailable).toBeUndefined();
+            const expired = capture();
+            render.expireGpuTiming?.(expired.frame!);
+            const next = capture();
+            yield* Effect.promise(() => Promise.resolve());
+            expect(expired.gpuUnavailable).toBe("expired");
+            expect(expired.gpuMs).toBeUndefined();
+            expect(next.gpuMs).toBeGreaterThan(0);
             const paused = capture();
             render.cancelPendingGpuTimings?.();
             yield* Effect.promise(() => Promise.resolve());
             expect(paused.gpuUnavailable).toBe("interrupted");
             expect(paused.passes.every((pass) => pass.gpuMs === undefined)).toBe(true);
+
+            const events: (number | string | undefined)[] = [];
+            const cancelled = render.requestFrameDiagnostic();
+            const stop = render.onGpuTiming((event) => {
+              events.push(event.gpuMs ?? event.unavailable);
+              if (event.unavailable === "pending") cancelled.cancel();
+            });
+            app.frame(1 / 60);
+            yield* Effect.promise(() => Promise.resolve());
+            stop();
+            expect(events).toEqual(["pending", "expired"]);
+            expect(cancelled.consume()).toBeUndefined();
+            const missing = render.requestFrameDiagnostic(undefined, {
+              pixel: { world: "game", camera: 991, x: 1, y: 2 },
+            });
+            const table = render.requestFrameDiagnostic(undefined, {});
+            app.frame(1 / 60);
+            const failedPixel = missing.consume()!;
+            const shared = table.consume()!;
+            expect(failedPixel.captureError).toBeUndefined();
+            expect(failedPixel.pixelError).toContain("not refreshed");
+            expect(shared.pixelError).toBeUndefined();
+            yield* Effect.promise(() => Promise.resolve());
+            expect(failedPixel.gpuMs).toBeGreaterThan(0);
+            expect(failedPixel.gpuMs).toBe(shared.gpuMs);
+            expect(failedPixel.gpuUnavailable).toBeUndefined();
           }),
         ),
       );
@@ -780,10 +854,15 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
       cpuMs: 0.1,
       gpuMs: undefined,
     }));
+    const first: SpatialLightingCost = {};
+    const second: SpatialLightingCost = {};
     const result = await new Promise<TimestampReadResult>((resolve) =>
       counter.readTimestamps(
         passes,
         [
+          { shadow: first, startSlot: 0, endSlot: 1 },
+          { shadow: first, startSlot: 2, endSlot: 4 },
+          { shadow: second, startSlot: 4, endSlot: 5 },
           { passIndex: 0, startSlot: 0, endSlot: 4 },
           { passIndex: 1, startSlot: 4, endSlot: 5 },
           { passIndex: 1, startSlot: 5, endSlot: 8 },
@@ -802,6 +881,25 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
     );
     // The gap from 5 to 6 ms and the unassigned slot are outside the measured passes.
     expect(result.gpuMs).toBe(9);
+    expect(result.shadowGpuMs?.get(first)).toBe(6);
+    expect(result.shadowGpuMs?.get(second)).toBe(2);
+    expect(first.shadowGpuMs).toBeUndefined();
+  });
+
+  test("a partial WebGPU timestamp range cannot be reported as a complete shadow measurement", () => {
+    const { device, counter } = makeTimestampCounter({});
+    counter.beginTimestamps();
+    const encoder = device.createCommandEncoder();
+    for (let i = 0; i < 135; i++) encoder.beginRenderPass({ colorAttachments: [] }).end();
+    counter.finishTimestamps();
+    const results: TimestampReadResult[] = [];
+    counter.readTimestamps(
+      [],
+      [{ shadow: {}, startSlot: 0, endSlot: counter.currentTimestampSlot() }],
+      (result) => results.push(result),
+    );
+    counter.stop();
+    expect(results).toEqual([{ unavailable: "incomplete" }]);
   });
 
   test("throwing drawFrame during diagnostic capture with collectStats active disarms timestamps for subsequent steady-state frames", async () => {
@@ -1335,6 +1433,9 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
       }),
       samples: 1,
       Target: WebGLRenderTarget,
+      createOptics() {
+        throw new Error("unexpected optical pass");
+      },
       createSurface() {
         throw new Error("unexpected spatial prepass");
       },

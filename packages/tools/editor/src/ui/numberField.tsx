@@ -65,6 +65,11 @@ export interface Drag<T> {
   bail(): void;
 }
 
+/** An immediate change to a local control. Cancelling restores the value at pointer-down. */
+export function dragValue<T>(value: T, update: (next: T) => void): Drag<T> {
+  return { update, commit() {}, bail: () => update(value) };
+}
+
 interface WantedLock {
   readonly token: number;
   readonly element: HTMLElement;
@@ -302,18 +307,18 @@ function fittedNumber(value: number, scale: number, room: Room): string {
 function useRoom() {
   const [room, setRoom] = useState<Room | null>(null);
   const ref = useCallback((element: HTMLElement) => {
-    const measure = () => {
+    const observer = new ResizeObserver(([entry]) => {
       const style = getComputedStyle(element);
       const padding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
-      const width = element.clientWidth - padding;
+      // Native inputs can report clientWidth without their padding. Measure the content box directly.
+      const width = entry!.contentRect.width;
       const font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
       setRoom((was) =>
         was?.width === width && was.padding === padding && was.font === font
           ? was
           : { width, padding, font },
       );
-    };
-    const observer = new ResizeObserver(measure);
+    });
     observer.observe(element);
     return () => observer.disconnect();
   }, []);

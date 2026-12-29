@@ -1,5 +1,11 @@
 import type { ModelAnimationData } from "@takten/animation";
-import { readModelDescriptor3D } from "@takten/assets";
+import {
+  DataReader,
+  modelParts3D,
+  outfitFlags3D,
+  readModelDescriptor3D,
+  type ModelDescriptor3D,
+} from "@takten/assets";
 import {
   nativeModelHeader,
   nativeVertexStride,
@@ -50,6 +56,8 @@ function readNativePacket(source: Uint8Array) {
       bounds: layout.bounds,
       skinned: layout.skinned,
       extendedUv: layout.extendedUv,
+      foliageHeight: layout.foliageHeight,
+      floatAlpha: layout.floatAlpha,
       data: new DataView(vertices.buffer, vertices.byteOffset, vertices.byteLength),
       indices: new Uint32Array(indices.buffer, indices.byteOffset, layout.triangles * 3),
     };
@@ -82,7 +90,24 @@ function imageBytes({ width, height, mipLevels }: NativeImageData) {
 }
 
 type ModelData = NonNullable<NativeModelHeader["model"]>;
-function checkReferences(model: ModelData, meshes: readonly NativeGeometry[]) {
+function checkReferences(
+  path: string,
+  descriptor: ModelDescriptor3D,
+  model: ModelData,
+  meshes: readonly NativeGeometry[],
+) {
+  const gltf = new DataReader(descriptor.gltf, path);
+  const counts = gltf.optional(
+    "meshes",
+    (list) => list.list().map((mesh) => mesh.at("primitives").list().length),
+    [],
+  );
+  const primitives = gltf.optional(
+    "nodes",
+    (list) =>
+      list.list().map((node) => node.optional("mesh", (field) => counts[field.integer(0)]!, 0)),
+    [],
+  );
   for (const material of model.materials) {
     for (const image of [
       material.texture,
@@ -113,6 +138,19 @@ function checkReferences(model: ModelData, meshes: readonly NativeGeometry[]) {
         mesh.skinned !== (part.skin !== undefined)
       )
         throw new Error(scene.name + ": invalid primitive " + part.primitive);
+      const ranges = modelParts3D(descriptor, part.node, part.sourcePrimitive);
+      if (!mesh.skinned && outfitFlags3D(ranges))
+        throw new Error(
+          `${path} ${scene.name}: outfit primitive ${part.primitive} requires a skin`,
+        );
+      const last = ranges?.at(-1);
+      if (
+        part.sourcePrimitive >= (primitives[part.node] ?? 0) ||
+        (last && last.start + last.count > mesh.indices.length)
+      )
+        throw new Error(
+          `${path} ${scene.name}: invalid sourcePrimitive ${part.sourcePrimitive} for node ${part.node}`,
+        );
       if (part.skin !== undefined) {
         const skin = model.skins[part.skin];
         if (
@@ -139,7 +177,7 @@ export function readNativeModel(path: string, bytes: Uint8Array) {
     )
   )
     throw new Error("native model scenes or clips differ from the descriptor");
-  checkReferences(model, meshes);
+  checkReferences(path, descriptor, model, meshes);
   const images = model.images.map((image) => ({
     ...image,
     pixels: take(imageBytes(image)),

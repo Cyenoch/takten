@@ -2,7 +2,9 @@ import { Assets } from "@takten/assets";
 import { type App, type FrameInfo } from "@takten/core";
 import { NULL_ENTITY, Read, type EntityId, type World } from "@takten/ecs";
 import { logger } from "@takten/log";
+import { affine3D, type Affine3D, type Pose3D } from "@takten/math";
 import {
+  checkedPose3D,
   propagatePresentation3D,
   sampleTransform3D,
   setPresentationBasis3D,
@@ -41,6 +43,37 @@ export interface SceneBinding {
   readonly source: EntityId;
   readonly displayed: EntityId;
   readonly part: string;
+}
+
+/** Authored world transform at a presentation table index, before the display World exists. */
+export function presentationTransform3D(scene: SceneData, index: number): Affine3D {
+  let plan = scene.presentation;
+  if (!plan?.entities[index])
+    throw new Error(`[scene] ${scene.file}: no presentation part ${index}`);
+  const chain: Pose3D[] = [];
+  for (let at = index; at >= 0;) {
+    const link = plan?.links[at];
+    if (link?.kind === "anchor") {
+      // The display root carries a placeholder. Its basis comes from the game source.
+      plan = undefined;
+      at = scene.entities.findIndex((entity) => entity.id === link.source);
+      if (at < 0) throw new Error(`[scene] ${scene.file}: missing anchor "${link.source}"`);
+      continue;
+    }
+    const entity = (plan ?? scene).entities[at]!;
+    const fields = entity.components.Transform3D;
+    // Compiled components already contain every default. Normalize only a copy.
+    if (fields) chain.push(checkedPose3D(entity.id, { ...fields } as Record<keyof Pose3D, number>));
+    at = entity.parent;
+  }
+  const root = chain.pop();
+  if (!root) return affine3D.identity();
+  const world = affine3D.fromTRS(affine3D.identity(), root);
+  const local = affine3D.identity();
+  for (const pose of chain.reverse()) {
+    affine3D.multiply(world, world, affine3D.fromTRS(local, pose));
+  }
+  return world;
 }
 
 export interface SceneEntities<K extends string> {

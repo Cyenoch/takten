@@ -1,8 +1,9 @@
 import type { App } from "@takten/core";
 import type { ReadonlyCursor } from "@takten/ecs";
 import { terrainSource, type Terrain3D } from "@takten/graphics3d";
-import { heightfieldMesh } from "@takten/math";
+import { heightfieldMesh, type Heightfield3D } from "@takten/math";
 
+import { linearColorChannels3D as colorChannel } from "@takten/graphics3d";
 import type { NativeSpatialGpu } from "./spatialGpu";
 import type { NativeModelBounds } from "./spatialModel";
 
@@ -12,6 +13,8 @@ interface Level {
 }
 
 export interface TerrainTile {
+  readonly source: string;
+  readonly field: Heightfield3D;
   readonly levels: readonly Level[];
   readonly bounds: NativeModelBounds;
   readonly band: number;
@@ -20,8 +23,17 @@ export interface TerrainTile {
 
 type Tile = ReadonlyCursor<typeof Terrain3D.schema>;
 
+const linearByte = Uint8Array.from(colorChannel, (value) => Math.round(value * 255));
+
+function linearRgba(rgb: number) {
+  const red = linearByte[rgb >>> 16]!;
+  const green = linearByte[(rgb >>> 8) & 255]!;
+  const blue = linearByte[rgb & 255]!;
+  return red | (green << 8) | (blue << 16) | 0xff000000;
+}
+
 function packLevel(mesh: ReturnType<typeof heightfieldMesh>) {
-  const { positions, normals, uv, morph } = mesh;
+  const { positions, normals, uv, morph, colors } = mesh;
   const stride = morph ? 15 : 9;
   const count = positions.length / 3;
   const floats = new Float32Array(count * stride);
@@ -38,7 +50,7 @@ function packLevel(mesh: ReturnType<typeof heightfieldMesh>) {
     }
     floats[at + 6] = uv[i * 2]!;
     floats[at + 7] = uv[i * 2 + 1]!;
-    words[at + 8] = 0xffffffff;
+    words[at + 8] = colors ? linearRgba(colors[i]!) : 0xffffffff;
   }
   return {
     vertices: new Uint8Array(floats.buffer),
@@ -80,14 +92,22 @@ export class TerrainMeshes {
   get(tile: Tile, frame: number): TerrainTile {
     const { source, x, z, endX, endZ, stride, morphBand: band } = tile;
     const key = `${source}/${x}/${z}/${endX}/${endZ}/${stride}/${band}`;
+    let field: Heightfield3D;
+    try {
+      field = terrainSource(this.app, source);
+    } catch (cause) {
+      // A dangling reference aborts frame sync before the unused-tile sweep.
+      for (const [name, entry] of this.tiles)
+        if (entry.source === source) this.releaseTile(name, entry);
+      throw cause;
+    }
     const cached = this.tiles.get(key);
-    if (cached) {
+    if (cached?.field === field) {
       cached.frame = frame;
       return cached;
     }
     if (!(band >= 0 && band <= 1))
       throw new Error("[graphics3D] invalid Terrain3D.morphBand on " + key);
-    const field = terrainSource(this.app, source);
     let level = heightfieldMesh(
       field,
       x,
@@ -111,17 +131,19 @@ export class TerrainMeshes {
       for (const { mesh } of levels) this.gpu.destroyMesh(mesh);
       throw cause;
     }
-    const result = { frame, bounds, levels, band };
+    const result = { source, field, frame, bounds, levels, band };
+    if (cached) this.releaseTile(key, cached);
     this.tiles.set(key, result);
     return result;
   }
 
+  private releaseTile(key: string, tile: TerrainTile) {
+    this.tiles.delete(key);
+    for (const { mesh } of tile.levels) this.gpu.destroyMesh(mesh);
+  }
+
   releaseUnused(frame?: number) {
-    for (const [key, tile] of this.tiles) {
-      if (tile.frame === frame) continue;
-      for (const { mesh } of tile.levels) this.gpu.destroyMesh(mesh);
-      this.tiles.delete(key);
-    }
+    for (const [key, tile] of this.tiles) if (tile.frame !== frame) this.releaseTile(key, tile);
   }
 }
 

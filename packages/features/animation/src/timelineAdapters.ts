@@ -1,17 +1,23 @@
 import type { AnyComponentDef, AnyDataComponentDef, EntityId, World } from "@takten/ecs";
-import type { AssetsApi } from "@takten/assets";
+import { Assets, type AssetsApi } from "@takten/assets";
+import type { App } from "@takten/core";
 import {
+  AudioMixer,
   DEFAULT_BUSES,
   emitSound,
   type BusId,
   type Buses,
   type EmitSoundOptions,
+  type VoiceId,
 } from "@takten/audio";
 import { isNullEntity } from "@takten/ecs";
 import { refreshTransformTrees, sceneEntity, type SceneInstance } from "@takten/scene/runtime";
 import { GlobalTransform2D, Transform2D } from "@takten/transform";
 
+import type { CompiledSpatialSequence } from "./spatialSequence";
+import { mapSubClipLocalTime, timelineCueSound } from "./timeline";
 import type {
+  CompiledTimelineSubClip,
   TimelineApplyContext,
   TimelineCueEvent,
   TimelineJsonValue,
@@ -233,14 +239,8 @@ function parseCueEmitOptions(
   payload: TimelineJsonValue,
   buses: Buses<string>,
   timeline: string,
-): { readonly sound?: string; readonly emitOptions: EmitSoundOptions } {
-  if (typeof payload === "string") {
-    return { sound: payload, emitOptions: {} };
-  }
-  if (!isPlainRecord(payload)) {
-    return { emitOptions: {} };
-  }
-  const sound = typeof payload["sound"] === "string" ? payload["sound"] : undefined;
+): EmitSoundOptions {
+  if (!isPlainRecord(payload)) return {};
   let bus: BusId | undefined;
   if (typeof payload["bus"] === "string") {
     const busName = payload["bus"];
@@ -259,7 +259,7 @@ function parseCueEmitOptions(
       ? { x: rawAt["x"], y: rawAt["y"] }
       : undefined;
 
-  const emitOptions: EmitSoundOptions = {
+  return {
     ...(bus !== undefined && { bus }),
     ...(typeof payload["volume"] === "number" && { volume: payload["volume"] }),
     ...(typeof payload["pitch"] === "number" && { pitch: payload["pitch"] }),
@@ -268,7 +268,6 @@ function parseCueEmitOptions(
     ...(typeof payload["duration"] === "number" && { duration: payload["duration"] }),
     ...(at !== undefined && { at }),
   };
-  return { ...(sound !== undefined && { sound }), emitOptions };
 }
 
 /**
@@ -286,8 +285,8 @@ export function createAudioCueTimelineAdapter(
 
   return {
     onCue(event: TimelineCueEvent): void {
-      const parsed = parseCueEmitOptions(event.payload, buses, event.timeline);
-      const sound = parsed.sound ?? event.target.id;
+      const emitOptions = parseCueEmitOptions(event.payload, buses, event.timeline);
+      const sound = timelineCueSound(event);
       const handle = resolveSound ? resolveSound(sound) : 0;
 
       if (resolveSound && handle <= 0 && missingSound === "error") {
@@ -297,15 +296,83 @@ export function createAudioCueTimelineAdapter(
       }
 
       if (options.world && handle > 0) {
-        emitSound(options.world, handle, parsed.emitOptions);
+        emitSound(options.world, handle, emitOptions);
       }
 
       options.onCue?.({
         ...event,
         sound,
         handle,
-        emitOptions: parsed.emitOptions,
+        emitOptions,
       });
+    },
+  };
+}
+
+/** Synchronize sustained audio on presentation frames. One-shot cues stay on fixed steps. */
+export function createSpatialAudioPlayer(
+  app: App,
+  options: { readonly priority?: number; readonly fadeIn?: number; readonly fadeOut?: number } = {},
+) {
+  const mixer = app.get(AudioMixer);
+  const assets = app.get(Assets);
+  const { priority = 0, fadeIn = 0, fadeOut = 0 } = options;
+  const voices = new Map<CompiledTimelineSubClip, VoiceId>();
+  let current: CompiledSpatialSequence | undefined;
+  let sounds: readonly CompiledTimelineSubClip[] = [];
+  let restored = app.world.restoreCount;
+
+  function stop() {
+    for (const voice of voices.values()) mixer.stop(voice, fadeOut);
+    voices.clear();
+  }
+  const leaveSeek = app.onTimelineSeek(stop);
+  const leavePhase = app.onExecutionPhaseChange((phase) => {
+    if (phase !== "playing") stop();
+  });
+
+  function update(sequence: CompiledSpatialSequence, step: number) {
+    if (sequence !== current || restored !== app.world.restoreCount) {
+      stop();
+      current = sequence;
+      restored = app.world.restoreCount;
+      sounds = sequence.subclips.filter(({ target }) => target.kind === "audio");
+    }
+    if (app.executionPhase !== "playing" || !mixer.outputReady) return stop();
+    for (const span of sounds) {
+      const end = span.start + span.duration!;
+      const voice = voices.get(span);
+      if (step < span.start || step >= end) {
+        if (voice !== undefined) {
+          mixer.stop(voice, fadeOut);
+          voices.delete(span);
+        }
+        continue;
+      }
+      // A clip can outlast its source. A naturally completed voice must not
+      // re-arm just because the renderer samples the same interval again.
+      if (voice !== undefined) continue;
+      const handle = assets.byPath("sound", span.clip);
+      if (assets.status(handle).state !== "loaded") continue;
+      const id = mixer.play(handle, {
+        from: mapSubClipLocalTime(step, span, undefined) / sequence.stepRate,
+        duration: ((end - step) * span.speed) / sequence.stepRate,
+        pitch: span.speed,
+        priority,
+        volume: fadeIn > 0 ? 0 : 1,
+      });
+      voices.set(span, id);
+      if (fadeIn > 0) mixer.fade(id, 1, fadeIn);
+    }
+  }
+
+  return {
+    update,
+    stop,
+    dispose() {
+      leaveSeek();
+      leavePhase();
+      stop();
     },
   };
 }

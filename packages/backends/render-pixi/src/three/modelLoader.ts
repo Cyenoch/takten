@@ -1,5 +1,14 @@
 import type { ResidencyPolicy } from "@takten/graphics3d";
-import { DataReader, readModelDescriptor3D, type ModelDescriptor3D } from "@takten/assets";
+import {
+  DataReader,
+  modelParts3D,
+  modelPrimitive3D,
+  outfitFlags3D,
+  prepareOutfit3D,
+  readModelDescriptor3D,
+  type ModelDescriptor3D,
+  type ModelPart3D,
+} from "@takten/assets";
 import type { LoadedImage, PlatformApi } from "@takten/platform";
 import type { GpuBackend } from "@takten/render";
 import { Deferred, Effect, Result } from "effect";
@@ -7,6 +16,7 @@ import {
   BufferAttribute,
   BufferGeometry,
   ClampToEdgeWrapping,
+  InstancedMesh,
   LinearFilter,
   LinearMipmapLinearFilter,
   LinearMipmapNearestFilter,
@@ -17,6 +27,7 @@ import {
   NearestMipmapLinearFilter,
   NearestMipmapNearestFilter,
   RepeatWrapping,
+  Skeleton,
   SkinnedMesh,
   Texture,
   type Object3D,
@@ -37,7 +48,12 @@ export type ModelFiles = Pick<
 export interface ModelSource {
   readonly path: string;
   readonly descriptor: ModelDescriptor3D;
-  readonly cloneScene: (index: number) => { root: Object3D; nodes: ReadonlyMap<number, Object3D> };
+  readonly cloneScene: (index: number) => {
+    root: Object3D;
+    nodes: ReadonlyMap<number, Object3D>;
+    skeletons: readonly SampledSkeleton[];
+    outfits: readonly { mesh: Mesh; views: OutfitViews }[];
+  };
   readonly clips: ReadonlyMap<string, AnimationClip>;
   readonly slots: ReadonlyMap<Material, string>;
   readonly bytes: number;
@@ -156,8 +172,48 @@ export function localResources(root: Object3D, resources: Set<Disposable>) {
   });
 }
 
+/** Part membership belongs to a mesh occurrence. Two nodes may share one geometry. */
+export const meshParts = new WeakMap<Mesh, readonly ModelPart3D[]>();
+
+type OutfitViews = ReturnType<typeof outfitViews>;
+
+function outfitViews(
+  source: BufferGeometry,
+  parts: readonly ModelPart3D[],
+  resources: Set<Disposable>,
+) {
+  const count = source.getAttribute("position").count;
+  const indices =
+    source.index?.array ?? (count <= 65535 ? new Uint16Array(count) : new Uint32Array(count));
+  if (!source.index) for (let i = 0; i < count; i++) indices[i] = i;
+  if (!(
+    indices instanceof Uint8Array ||
+    indices instanceof Uint16Array ||
+    indices instanceof Uint32Array
+  ))
+    throw new Error("Model3D.outfit: expected unsigned triangle indices");
+  let bytes = 0;
+  const views = prepareOutfit3D(parts, indices, (selected, visible) => {
+    // A held pick may retain the previous geometry. Only the index and part offsets vary.
+    const geometry = selected === indices ? source : new BufferGeometry();
+    if (geometry !== source) {
+      for (const [name, attribute] of Object.entries(source.attributes))
+        geometry.setAttribute(name, attribute);
+      geometry.morphAttributes = source.morphAttributes;
+      geometry.morphTargetsRelative = source.morphTargetsRelative;
+      geometry.setIndex(new BufferAttribute(selected, 1));
+      bytes += selected.byteLength;
+    }
+    resources.add(geometry);
+    return { geometry, parts: visible };
+  })!;
+  return { ...views, bytes };
+}
+
 function collectSource(model: GLTF, descriptor: ModelDescriptor3D, resources: Set<Disposable>) {
   const slots = new Map<Material, string>();
+  const outfits = new Map<Mesh, OutfitViews>();
+  const prepared = new Map<readonly ModelPart3D[], OutfitViews>();
   for (const [object, reference] of model.parser.associations) {
     if (!(object instanceof Material)) continue;
     resources.add(object);
@@ -169,6 +225,28 @@ function collectSource(model: GLTF, descriptor: ModelDescriptor3D, resources: Se
     localResources(scene, resources);
     scene.traverse((node) => {
       if (!(node instanceof Mesh)) return;
+      const { associations } = model.parser;
+      for (let at: Object3D | null = node; at; at = at.parent) {
+        const id = associations.get(at)?.nodes;
+        if (id === undefined) continue;
+        const primitive = modelPrimitive3D(
+          descriptor,
+          id,
+          associations.get(node)?.primitives,
+          node instanceof InstancedMesh ? node.parent?.children.indexOf(node) : undefined,
+        );
+        const ranges = modelParts3D(descriptor, id, primitive);
+        if (ranges && outfitFlags3D(ranges)) {
+          const views = prepared.get(ranges) ?? outfitViews(node.geometry, ranges, resources);
+          prepared.set(ranges, views);
+          outfits.set(node, views);
+          const initial = views.select(0);
+          node.geometry = initial.geometry;
+          if (node.geometry.index?.count === 0) node.layers.disableAll();
+          meshParts.set(node, initial.parts);
+        } else if (ranges) meshParts.set(node, ranges);
+        break;
+      }
       resources.add(node.geometry);
       for (const material of Array.isArray(node.material) ? node.material : [node.material]) {
         resources.add(material);
@@ -179,7 +257,21 @@ function collectSource(model: GLTF, descriptor: ModelDescriptor3D, resources: Se
     });
   }
   for (const object of resources) if (object instanceof Mesh) prepareModelBounds(object);
-  return slots;
+  let indexBytes = 0;
+  for (const views of prepared.values()) indexBytes += views.bytes;
+  return { slots, outfits, indexBytes };
+}
+
+// WebGL calls Skeleton.update for every render pass. The actor owns one pose
+// sample, shared by its color, visibility, shadow and outline draws.
+class SampledSkeleton extends Skeleton {
+  dirty = true;
+
+  override update() {
+    if (!this.dirty) return;
+    super.update();
+    this.dirty = false;
+  }
 }
 
 async function parseModel(
@@ -207,24 +299,46 @@ async function parseModel(
     ? { ...descriptor.gltf, scene: 0, scenes: [{ nodes: [...unique] }] }
     : descriptor.gltf;
   const model = await loader.parseAsync(JSON.stringify(input), "");
-  const slots = collectSource(model, descriptor, resources);
+  const { slots, outfits: sourceOutfits, indexBytes } = collectSource(model, descriptor, resources);
   const { scenes, animations } = model;
   // SkeletonUtils clones in child order. Carry GLTFLoader's actual node associations across the clone.
   function cloneWithNodes(scene: Object3D) {
     const root = clone(scene);
     const nodes = new Map<number, Object3D>();
+    const skeletons = new Map<Skeleton, SampledSkeleton>();
+    const outfits: { mesh: Mesh; views: OutfitViews }[] = [];
     function bind(original: Object3D, copy: Object3D) {
       cloneModelBounds(original, copy);
+      // SkeletonUtils clones a skeleton per mesh, even for a single multi-primitive skin.
+      if (original instanceof SkinnedMesh && copy instanceof SkinnedMesh) {
+        let skeleton = skeletons.get(original.skeleton);
+        if (!skeleton) {
+          skeleton = new SampledSkeleton(copy.skeleton.bones, copy.skeleton.boneInverses);
+          skeletons.set(original.skeleton, skeleton);
+        }
+        copy.skeleton = skeleton;
+      }
+      if (original instanceof Mesh && copy instanceof Mesh) {
+        const parts = meshParts.get(original);
+        if (parts) meshParts.set(copy, parts);
+        const views = sourceOutfits.get(original);
+        if (views) outfits.push({ mesh: copy, views });
+      }
       const index = model.parser.associations.get(original)?.nodes;
       if (index !== undefined) nodes.set(index, copy);
       for (let i = 0; i < original.children.length; i++)
         bind(original.children[i]!, copy.children[i]!);
     }
     bind(scene, root);
-    return { root, nodes };
+    return { root, nodes, skeletons: Array.from(skeletons.values()), outfits };
   }
   if (!combinedScenes)
-    return { cloneScene: (index: number) => cloneWithNodes(scenes[index]!), slots, animations };
+    return {
+      cloneScene: (index: number) => cloneWithNodes(scenes[index]!),
+      slots,
+      animations,
+      indexBytes,
+    };
 
   const combined = model.scene;
   const nodes = new Map<number, Object3D>();
@@ -242,7 +356,7 @@ async function parseModel(
       combined.clear();
     }
   }
-  return { cloneScene, slots, animations };
+  return { cloneScene, slots, animations, indexBytes };
 }
 
 const failure = (part: string) => (cause: unknown) =>
@@ -324,9 +438,11 @@ export class ModelBudget {
     let textureBytes = 0;
     let state: "loading" | "resident" | "released" = "loading";
     return {
-      publish: (resources: ModelSource["resources"], textures: number) =>
+      publish: (resources: ModelSource["resources"], textures: number, indexBytes: number) =>
         this.withBackend((backend) => {
           if (state !== "loading") return geometryBytes;
+          checkBudget("source", indexBytes, this.policy.maxSourceBytes - this.source);
+          checkBudget("staging", indexBytes, this.policy.maxStagingBytes - this.staging);
           const buffers = new Set<object>();
           let required = textures;
           for (const resource of resources) {
@@ -351,6 +467,8 @@ export class ModelBudget {
           }
           this.live.set(geometryBytes, originals);
           this.staging -= bytes;
+          this.source += indexBytes;
+          bytes += indexBytes;
           state = "resident";
           return geometryBytes;
         }),
@@ -461,7 +579,7 @@ export const loadModel = Effect.fn("Render.loadModel")(function* (
     // Parsing has no host I/O. Collect its allocations before an interruption can retire them.
     const model = yield* Effect.tryPromise({
       try: async () => {
-        const { cloneScene, slots, animations } = await parseModel(
+        const { cloneScene, slots, animations, indexBytes } = await parseModel(
           loader,
           descriptor,
           gltf,
@@ -487,20 +605,27 @@ export const loadModel = Effect.fn("Render.loadModel")(function* (
           resources.add(texture);
           if (textureStorage(texture) === texture) textureBytes += bytesOf(texture);
         }
-        return { cloneScene, slots, clips, textureBytes, resources: [...shared, ...textures] };
+        return {
+          cloneScene,
+          slots,
+          clips,
+          textureBytes,
+          indexBytes,
+          resources: [...shared, ...textures],
+        };
       },
       catch: failure(path),
     }).pipe(Effect.uninterruptible);
-    const { textureBytes, ...shared } = model;
+    const { textureBytes, indexBytes, ...shared } = model;
     const geometryBytes = yield* reservation
-      .publish(shared.resources, textureBytes)
+      .publish(shared.resources, textureBytes, indexBytes)
       .pipe(Effect.mapError(failure(path)));
     return {
       path,
       descriptor,
       ...shared,
       geometryBytes,
-      bytes,
+      bytes: bytes + indexBytes,
       dispose,
       references: 1,
     } satisfies ModelSource;

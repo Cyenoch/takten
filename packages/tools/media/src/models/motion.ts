@@ -15,7 +15,7 @@ import {
   type MotionTarget,
   type MotionTrack,
 } from "@takten/animation/motion";
-import { checkInstances, checkProfile, extensions, selectors, validateModelBytes } from "./profile";
+import { checkProfile, extensions, selectors, validateModelBytes } from "./profile";
 
 export type { MotionInspection } from "@takten/animation/motion";
 
@@ -96,8 +96,7 @@ async function openMotion(bytes: Uint8Array, model: string) {
   const { json } = input;
   for (const [i, node] of (json.nodes ?? []).entries())
     if (node.matrix) io.matrices.set(i, node.matrix);
-  checkProfile(json);
-  const checkValues = checkInstances(json);
+  const checkValues = checkProfile(json);
   const scenes = selectors(json.scenes!, "scenes", "scene");
   const names = selectors(json.animations ?? [], "animations", "clip");
   const document = await io.readJSON(input);

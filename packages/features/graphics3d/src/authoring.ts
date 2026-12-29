@@ -8,11 +8,14 @@ import {
   type EntityDomain,
   type JsonObject,
 } from "@takten/scene";
-import { Transform3D } from "@takten/transform";
+import { affine3D, type Affine3D } from "@takten/math";
+import { Transform3D, tryLocalPose3D } from "@takten/transform";
 
 import {
   Cutaway3D,
   Decal3D,
+  maxOutlineWidth,
+  Outline3D,
   SurfaceOverride3D,
   Terrain3D,
   VisibilityRange3D,
@@ -28,6 +31,18 @@ import {
   Primitive3D,
   Surface3D,
 } from "./components";
+import { LightProbeVolume3D, validProbeName } from "./probes";
+import { Foliage3D, FoliageBender3D } from "./foliage";
+import { TerrainSurface3D } from "./terrainSurface";
+import { volumeInverse } from "./volumeFrustum";
+
+export {
+  simulationTerrainKind,
+  terrainKind,
+  terrainOf,
+  type TerrainStroke,
+} from "./terrainCommands";
+export { brushTerrain, createTerrainStroke } from "./terrainBrush";
 
 const texture = { asset: "texture", inSteps: false } as const;
 const share = { min: 0, max: 1, step: 0.01 };
@@ -94,6 +109,67 @@ export const authoring = defineBuiltinAuthoring({
       const entity = entities.get(id);
       return entity?.presentation ?? entity?.components;
     };
+    // Lights and volumes share authored poses, including through mixed anchors.
+    // Walk to the nearest cached ancestor without recursing down long prefab chains.
+    const matrices = new Map<string, Affine3D | undefined>();
+    function authoredWorld(id: string) {
+      const chain = [];
+      let part = entities.get(id);
+      while (part && !matrices.has(part.id)) {
+        chain.push(part);
+        part = part.parent ? entities.get(part.parent) : undefined;
+      }
+      let world = part ? matrices.get(part.id) : affine3D.identity();
+      for (const node of chain.reverse()) {
+        const fields = node.components.Transform3D;
+        if (world && fields) {
+          const pose = tryLocalPose3D(fields);
+          if (pose) {
+            const local = affine3D.fromTRS(affine3D.identity(), pose);
+            world = affine3D.multiply(local, world, local);
+          } else world = undefined;
+        }
+        matrices.set(node.id, world);
+      }
+      return world;
+    }
+    function checkProbeTransform(id: string) {
+      const world = authoredWorld(id);
+      if (!world || volumeInverse(affine3D.identity(), world)) return;
+      // Report a zero scale at its source. Near-singular axes can also arise in a composed basis.
+      let found = false;
+      for (
+        let part = entities.get(id);
+        part;
+        part = part.parent ? entities.get(part.parent) : undefined
+      ) {
+        for (const axis of ["scaleX", "scaleY", "scaleZ"]) {
+          if (part.components.Transform3D?.[axis] !== 0) continue;
+          report(
+            part.id,
+            "Transform3D",
+            axis,
+            "probe volume " + id + " needs a nonsingular transform",
+          );
+          found = true;
+        }
+      }
+      if (!found)
+        report(
+          id,
+          "LightProbeVolume3D",
+          "",
+          "a volume needs an invertible world transform at device precision",
+        );
+    }
+    function checkSpotDirection(id: string, domain: EntityDomain) {
+      // A collapsed parent axis may still leave a rotated child's forward vector intact.
+      const world = authoredWorld(id);
+      if (!world) return;
+      const axis = [world.m02, world.m12, world.m22].map(Math.fround);
+      if (axis.every((value) => value === 0) || !axis.every(Number.isFinite))
+        report(id, "Light3D", "kind", "a spot needs a finite, nonzero world −Z direction", domain);
+    }
     function checkLight(id: string, light: JsonObject, domain: EntityDomain) {
       const invalid = (field: string, message: string) =>
         report(id, "Light3D", field, message, domain);
@@ -103,17 +179,28 @@ export const authoring = defineBuiltinAuthoring({
         if (materialTextureKind(String(light.bakedShadow)) !== "layers")
           invalid("bakedShadow", "expected a .layers.png depth field");
       }
-      if (!light.castShadow) return;
-      const distance = (key: string) =>
+      const value = (key: string) =>
         Math.fround(Number(componentFieldValue(lightType, light, key)));
-      const near = distance("shadowNear");
+      if (light.kind === "spot") {
+        checkSpotDirection(id, domain);
+        const angle = value("angle");
+        if (!(angle > 0 && angle < Math.PI / 2))
+          invalid("angle", "spot angle must be greater than 0 and less than π/2");
+      }
+      const range = value("range");
+      if (light.occlusion === "required") {
+        if (light.kind !== "point" && light.kind !== "spot")
+          invalid("occlusion", "required occlusion needs a point or spot light");
+        else if (!light.castShadow || !(range > 0 && Number.isFinite(range)))
+          invalid("occlusion", "required occlusion needs castShadow and a finite positive range");
+      }
+      if (!light.castShadow) return;
+      const near = value("shadowNear");
       if (light.kind === "directional") {
         if (!(near > 0)) invalid("shadowNear", "shadowNear must be positive");
-        if (!(distance("shadowFar") > near))
-          invalid("shadowFar", "shadowFar must exceed shadowNear");
-        if (!(distance("shadowSize") > 0)) invalid("shadowSize", "shadowSize must be positive");
+        if (!(value("shadowFar") > near)) invalid("shadowFar", "shadowFar must exceed shadowNear");
+        if (!(value("shadowSize") > 0)) invalid("shadowSize", "shadowSize must be positive");
       } else if (light.kind === "point" || light.kind === "spot") {
-        const range = distance("range");
         if (range > 0 && !(near > 0 && near < range))
           invalid("shadowNear", "shadowNear must be positive and below range");
       }
@@ -123,6 +210,40 @@ export const authoring = defineBuiltinAuthoring({
         checkLight(id, entity.components.Light3D, entity.domain ?? "game");
       if (entity.presentation?.Light3D) checkLight(id, entity.presentation.Light3D, "presentation");
       const components = entity.presentation ?? entity.components;
+      const landscape = components.TerrainSurface3D;
+      if (landscape) {
+        const tile = components.Terrain3D;
+        const surface = components.Surface3D;
+        if (materialTextureKind(String(landscape.layers ?? "")) !== "layers")
+          report(id, "TerrainSurface3D", "layers", "expected a .layers.png material stack");
+        if (tile) {
+          if (landscape.slot) report(id, "TerrainSurface3D", "slot", "a terrain tile has no slots");
+          if (
+            !surface?.texture ||
+            surface.shader ||
+            surface.kind === "basic" ||
+            (surface.alphaMode && surface.alphaMode !== "opaque")
+          )
+            report(id, "TerrainSurface3D", "", "expected a textured opaque lit Surface3D");
+        } else if (!components.Model3D || !landscape.slot || landscape.slot === surface?.slot)
+          report(id, "TerrainSurface3D", "slot", "expected a distinct model material slot");
+      }
+      const foliage = components.Foliage3D;
+      if (foliage) {
+        if (!components.Model3D) report(id, "Foliage3D", "slot", "a foliage slot needs Model3D");
+        if (foliage.fadeEnd && Number(foliage.fadeEnd) <= Number(foliage.fadeStart ?? 0))
+          report(id, "Foliage3D", "fadeEnd", "fadeEnd must exceed fadeStart or be zero");
+      }
+      if (components.FoliageBender3D && !entity.components.Transform3D)
+        report(id, "FoliageBender3D", "", "a foliage bender needs Transform3D");
+      const probe = components.LightProbeVolume3D;
+      if (probe) {
+        if (!validProbeName(String(probe.source ?? "")))
+          report(id, "LightProbeVolume3D", "source", "expected a named light probe bake");
+        if (!entity.components.Transform3D)
+          report(id, "LightProbeVolume3D", "", "a volume needs Transform3D");
+        else checkProbeTransform(id);
+      }
       const range = components.VisibilityRange3D;
       if (range) {
         if (range.far && Number(range.far) <= Number(range.near ?? 0))
@@ -157,10 +278,72 @@ export const authoring = defineBuiltinAuthoring({
   },
   components: [
     [
+      TerrainSurface3D,
+      {
+        domain: "presentation",
+        title: { en: "Terrain material", "zh-CN": "地表材质" },
+        fields: {
+          slot,
+          layers: { ...texture, title: { "zh-CN": "材质层" } },
+          tileSize: { min: 1e-6, unit: "m", title: { "zh-CN": "纹理跨度" } },
+          relief: { min: 0, title: { "zh-CN": "凹凸强度" } },
+          blendWidth: { ...share, min: 1e-6, title: { "zh-CN": "过渡宽度" } },
+          strength: { ...share, title: { "zh-CN": "细节强度" } },
+        },
+      },
+    ],
+    [
+      Foliage3D,
+      {
+        domain: "presentation",
+        title: { en: "Foliage", "zh-CN": "植被" },
+        fields: {
+          slot,
+          rootY: { unit: "m", title: { "zh-CN": "根部高度" } },
+          height: { ...length, min: 1e-6, title: { "zh-CN": "完全弯折高度" } },
+          sway: { ...length, title: { "zh-CN": "风摆幅度" } },
+          bend: { ...length, title: { "zh-CN": "接触弯折" } },
+          solidU: { ...share, min: -1, title: { "zh-CN": "固定点 U" } },
+          solidV: { ...share, title: { "zh-CN": "固定点 V" } },
+          fadeStart: { ...length, title: { "zh-CN": "开始淡出距离" } },
+          fadeEnd: { ...length, title: { "zh-CN": "完全淡出距离" } },
+        },
+      },
+    ],
+    [
+      FoliageBender3D,
+      {
+        domain: "presentation",
+        title: { en: "Foliage contact", "zh-CN": "植被接触" },
+        fields: {
+          radius: { ...length, min: 1e-6, title: { "zh-CN": "接触半径" } },
+          strength: { ...share, title: { "zh-CN": "挤压强度" } },
+        },
+      },
+    ],
+    [
+      LightProbeVolume3D,
+      {
+        domain: "presentation",
+        title: { en: "Light probe volume", "zh-CN": "光照探针体积" },
+        fields: {
+          layer,
+          intensity,
+          source: { title: { en: "Probe source", "zh-CN": "探针数据源" } },
+          priority: { title: { "zh-CN": "优先级" } },
+          enabled: { title: { "zh-CN": "启用" } },
+        },
+      },
+    ],
+    [
       VisibilityRange3D,
       {
         domain: "presentation",
+        version: 2,
+        migrations: { 1: (fields) => fields },
         fields: {
+          shadowOnly: { title: { en: "Shadows only", "zh-CN": "仅投射阴影" } },
+          transition: { ...share, title: { en: "Detail transition", "zh-CN": "细节过渡比例" } },
           residence: {
             title: { en: "Refreshes before detail reduction", "zh-CN": "降低细节前的刷新次数" },
           },
@@ -306,14 +489,36 @@ export const authoring = defineBuiltinAuthoring({
       Model3D,
       {
         title: { "zh-CN": "三维模型" },
-        version: 2,
-        migrations: { 1: (fields) => fields },
+        version: 3,
+        migrations: { 1: (fields) => fields, 2: (fields) => fields },
         fields: {
           ...drawable,
           edgeShadow,
           source: { asset: "model3d", inSteps: false, title: { "zh-CN": "模型文件" } },
           scene: { title: { "zh-CN": "模型场景" } },
           skin: { asset: "model3d", inSteps: false, title: { "zh-CN": "兼容蒙皮" } },
+          outfit: { title: { "zh-CN": "装备标记" }, min: 0, max: 0xffffffff },
+        },
+      },
+    ],
+    [
+      Outline3D,
+      {
+        title: { "zh-CN": "交互描边" },
+        fields: {
+          scope: {
+            title: { "zh-CN": "范围" },
+            enumTitles: {
+              self: { "zh-CN": "仅自身" },
+              subtree: { "zh-CN": "包含子实体" },
+            },
+          },
+          part: { title: { "zh-CN": "模型部件" } },
+          color: { color: true },
+          widthPixels: { min: 0, max: maxOutlineWidth, unit: "px", title: { "zh-CN": "线宽" } },
+          opacity,
+          occludedOpacity: { ...share, title: { "zh-CN": "遮挡时不透明度" } },
+          priority: { title: { "zh-CN": "优先级" } },
         },
       },
     ],
@@ -544,6 +749,15 @@ export const authoring = defineBuiltinAuthoring({
             ...castShadow,
             onlyFor: { field: "kind", values: ["directional", "spot", "point"] },
           },
+          occlusion: {
+            group: "shadows",
+            onlyFor: { field: "kind", values: ["point", "spot"] },
+            title: { en: "Occlusion", "zh-CN": "直射光遮挡" },
+            enumTitles: {
+              optional: { en: "Optional", "zh-CN": "允许省略" },
+              required: { en: "Required", "zh-CN": "必须遮挡" },
+            },
+          },
           shadowCascades: {
             group: "shadows",
             onlyFor: directional,
@@ -593,6 +807,15 @@ export const authoring = defineBuiltinAuthoring({
             },
           },
           shadows: { title: { "zh-CN": "阴影" } },
+          shadowCache: { title: { en: "Cache stationary shadows", "zh-CN": "缓存静态阴影" } },
+          localLights: {
+            title: { en: "Local lighting", "zh-CN": "局部照明" },
+            enumTitles: {
+              auto: { en: "Auto", "zh-CN": "自动" },
+              clustered: { en: "Clustered", "zh-CN": "分簇" },
+              direct: { en: "All lights (reference)", "zh-CN": "逐灯对照" },
+            },
+          },
         },
       },
     ],

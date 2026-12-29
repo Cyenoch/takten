@@ -1038,8 +1038,6 @@ export function FloatingNumberLayer<K extends string>(
   numbers.attach(node);
   onCleanup(() => numbers.detach());
   onCleanup(ui.onTimelineRestore(() => numbers.clearTimeline()));
-  let dt = 0;
-  onCleanup(ui.onFrame((seconds) => void (dt = seconds)));
-  onCleanup(ui.onPlace(() => numbers.update(dt, view?.() ?? ui.services.mainView())));
+  onCleanup(ui.onAfterPlace((dt) => numbers.update(dt, view?.() ?? ui.services.mainView())));
   return node;
 }

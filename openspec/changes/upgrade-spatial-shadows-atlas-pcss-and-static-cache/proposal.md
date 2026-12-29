@@ -1,5 +1,7 @@
 # Why
 
+> `deliver-spatial-lighting` owns the stationary local shadow cache. Scope further work here to the atlas, directional cache, receiver bias and PCSS.
+
 While Cascaded Shadow Maps and local spot/point shadow budgets (`add-cascaded-and-local-spatial-shadows`) establish multi-light shadow coverage, four production bottlenecks remain that break mobile compatibility, waste shadow draw calls, and cap shadow realism:
 
 1. **Mobile WebGL2 16-texture-unit ceiling**: Mobile WebGL2 GPUs commonly expose `MAX_TEXTURE_IMAGE_UNITS = 16`. Binding 4 separate directional cascade textures, 4 local spot shadow textures, 1–2 point shadow maps, PBR material maps, IBL, and decals simultaneously exceeds 16 fragment samplers and causes draw failures or silent drops.

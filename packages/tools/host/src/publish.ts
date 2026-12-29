@@ -19,7 +19,9 @@ import type { RenameResult } from "./renames";
 export { mustRename, PublishPathError, type Dir } from "./publishDir";
 
 /*
- * Two ways to publish, one per kind of reader:
+ * Publication modes:
+ *
+ * - `publishNewFile` stages one large artifact and installs it only if the destination is absent.
  *
  * - `publishOutput` replaces one fixed directory (`dist/web`) for readers outside our control (a static host, the
  *   WeChat developer tools). POSIX exchanges it in one `renameat` call; Windows has no directory exchange, so it moves
@@ -188,6 +190,35 @@ const sweepStaging = Effect.fnUntraced(function* (dir: Dir, staging: RegExp, mar
 // ---------------------------------------------------------------------------
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Move one completed artifact into place. Cross-volume copies stay inside private staging. */
+export const publishNewFile = Effect.fn("publishNewFile")(function* (
+  from: string,
+  destination: string,
+  options?: Pick<PublishOptions, "boundaryRoot">,
+) {
+  const file = yield* Effect.try({
+    try: () => lstatSync(from).isFile(),
+    catch: (cause) => new PublishStageError({ from, to: destination, cause }),
+  });
+  if (!file) return yield* new PublishPathError({ path: from, problem: "expected a regular file" });
+  const { parent, leaf, path } = yield* openDestination(destination, {
+    create: true,
+    boundaryRoot: options?.boundaryRoot,
+  });
+  const dir = yield* present(parent, path);
+  const name = `.file-publish-${crypto.randomUUID()}`;
+  yield* Effect.addFinalizer(() => orWarn(removeOwned(dir, name)));
+  const staging = yield* makeOwned(dir, name, "takten file");
+  yield* staging
+    .take(from, NEXT, true)
+    .pipe(Effect.mapError((cause) => new PublishStageError({ from, to: path, cause })));
+  yield* Effect.try({
+    try: () => dir.install(staging, leaf, false),
+    catch: (cause) => new PublishCommitError({ path, cause }),
+  });
+  return path;
+}, Effect.scoped);
 
 export interface PublishOutput {
   /** A directory to publish. */

@@ -16,6 +16,8 @@ import { sampleDrawable3D, sampleSocket3D } from "./pose";
 /** The read-only part of a particle program view used by spatial outputs. */
 export interface ParticleRows3D {
   readonly emitter?: string;
+  /** Stable across compaction. Custom rows without birth IDs can only be inspected in the current capture. */
+  birthId?(row: number): number;
   readonly priority?: "impact" | "secondary" | "ambient";
   readonly count: number;
   worldPosition(row: number): Readonly<Vec3>;
@@ -138,8 +140,14 @@ export interface RibbonPoint3D {
   opacity: number;
 }
 
+export type ParticleLightBinding3D = Extract<ParticleOutput3D, { kind: "light" }> & {
+  readonly particles: ParticleRows3D;
+  readonly bindingId: number;
+};
+
 export type ParticleBinding3D =
-  | (ParticleOutput3D & { readonly particles: ParticleRows3D })
+  | ParticleLightBinding3D
+  | (Exclude<ParticleOutput3D, { kind: "light" }> & { readonly particles: ParticleRows3D })
   | (Ribbon3DOptions & {
       readonly kind: "strip";
       readonly points: readonly RibbonPoint3D[];
@@ -191,6 +199,18 @@ export function sampleParticleMaterial3D(
 }
 
 const outputs = new WeakMap<App, Map<ParticleBinding3D, () => boolean>>();
+const lightBindings = new WeakMap<App, number>();
+
+/** Stable identities are independent of renderer object allocation and reused output slots. */
+export function particleLightIdentity(
+  binding: ParticleLightBinding3D,
+  row: number,
+  ordinal: number,
+) {
+  const { particles, bindingId } = binding;
+  const birth = particles.birthId?.(row);
+  return { entity: birth === undefined ? ordinal : bindingId, birth, emitter: particles.emitter };
+}
 
 function validateOutput(binding: Exclude<ParticleBinding3D, { kind: "light" }>) {
   const label = binding.kind === "strip" ? "strip" : (binding.particles.emitter ?? binding.kind);
@@ -327,7 +347,12 @@ export function bindParticles3D(
 ) {
   return register(
     app,
-    descriptions.map((output) => ({ ...output, particles })),
+    descriptions.map((output) => {
+      if (output.kind !== "light") return { ...output, particles };
+      const bindingId = (lightBindings.get(app) ?? 0) + 1;
+      lightBindings.set(app, bindingId);
+      return { ...output, particles, bindingId };
+    }),
   );
 }
 

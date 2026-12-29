@@ -1,22 +1,39 @@
 import {
   type Camera,
   type Object3D,
+  type Scene,
   DepthTexture,
   type DirectionalLight,
+  PointLight,
+  type SpotLight,
   type Vector2,
+  Matrix4,
   GreaterEqualCompare,
   LessEqualCompare,
   LinearFilter,
   RenderTarget,
   type LightShadow,
 } from "three";
-import { type Node, type NodeFrame, ShadowNode, StandardDrawingPipeline } from "three/webgpu";
+import {
+  type Node,
+  type NodeBuilder,
+  type NodeFrame,
+  NodeMaterial,
+  PointShadowNode,
+  ShadowNode,
+  StandardDrawingPipeline,
+} from "three/webgpu";
 import {
   Fn,
   If,
   PCFShadowFilter,
+  context,
+  diffuseColor,
   float,
+  highpModelViewMatrix,
+  materialAlphaTest,
   mix,
+  normalView,
   normalWorld,
   positionView,
   reference,
@@ -29,10 +46,28 @@ import {
 } from "three/tsl";
 import { CascadedShadow } from "./cascades";
 import { casterFrustums, receiverFrustum } from "./casters";
+import { lightingView } from "./lightingView";
+
+// r188 discards alpha <= alphaTest. A sample exactly on Takten's cutoff must
+// survive, including in the depth override and at a cutoff of 1.
+export function coverageThreshold(cutoff: Node<"float"> = materialAlphaTest) {
+  return diffuseColor.a.equal(cutoff).select(float(-1), cutoff);
+}
 
 // r188 projects shadow passes like any other camera on WebGPU, bypassing
 // LightShadow.getFrustum(). Use the current face and the actual depth convention.
 export class ShadowCulling extends StandardDrawingPipeline {
+  override beginRenderList(list: { scene: Scene }) {
+    super.beginRenderList(list);
+    const material = list.scene.overrideMaterial;
+    if (material instanceof NodeMaterial && "isShadowPassMaterial" in material) {
+      // Build model-to-light before the f32 upload. A narrow shadow camera
+      // can otherwise round a thin, translated blocker off the light axis.
+      material.contextNode ??= context({ modelViewMatrix: highpModelViewMatrix });
+      material.alphaTestNode ??= coverageThreshold();
+    }
+  }
+
   override begin(camera: Camera, context: unknown) {
     super.begin(camera, context);
     casterFrustums.get(camera)?.copy(receiverFrustum(camera));
@@ -66,6 +101,66 @@ export function setupDirectionalShadow(light: DirectionalLight, range: Vector2) 
     shadow.filterNode = Fn(({ depthTexture, shadowCoord, depthLayer }: FilterInputs) =>
       fadeShadow(filter({ depthTexture, shadowCoord, depthLayer, shadow }), fade),
     );
+}
+
+// Three owns the target, comparison sampler, shadow materials and light-space filtering.
+// An explicit update is required even when this camera revisits a light in the same frame.
+class LocalSpotNode extends ShadowNode {
+  declare light: SpotLight;
+
+  setupShadowCoord(builder: NodeBuilder, shadowPosition: Node<"vec4">): Node<"vec3"> {
+    // Fold the camera translation into the projection before the f32 upload.
+    // A narrow cone can be smaller than one world-space coordinate step.
+    const projection = uniform(new Matrix4())
+      .setGroup(renderGroup)
+      .onRenderUpdate(({ camera }, self) =>
+        self.value.multiplyMatrices(this.shadow.matrix, camera!.matrixWorld),
+      );
+    const bias = reference("normalBias", "float", this.shadow).setGroup(renderGroup);
+    const projected = Fn((current) => {
+      // Three shares the shadow graph across receivers. Respect per-material
+      // overrides and volumetric samples when building each receiver.
+      if (
+        (current.material instanceof NodeMaterial && current.material.receivedShadowPositionNode) ||
+        (current.context as { shadowPositionWorld?: Node }).shadowPositionWorld
+      )
+        return shadowPosition;
+      const point = positionView.add(normalView.normalize().mul(bias));
+      return projection.mul(vec4(point, 1));
+    })();
+    // @ts-expect-error r188 omits ShadowNode.setupShadowCoord from its declarations.
+    return super.setupShadowCoord(builder, projected);
+  }
+
+  override needsRefresh() {
+    return this.shadow.needsUpdate;
+  }
+
+  renderShadow({ renderer, scene }: NodeFrame) {
+    lightingView(scene!)!.shadows!.renderGPU(renderer!, scene!, this.light);
+  }
+}
+
+class LocalPointNode extends PointShadowNode {
+  declare light: PointLight;
+
+  override needsRefresh() {
+    return this.shadow.needsUpdate;
+  }
+
+  renderShadow({ renderer, scene }: NodeFrame) {
+    lightingView(scene!)!.shadows!.renderGPU(renderer!, scene!, this.light);
+  }
+}
+
+export function setupLocalShadow(light: PointLight | SpotLight) {
+  const { shadow } = light;
+  shadow.shadowNode ??=
+    light instanceof PointLight
+      ? new LocalPointNode(light, shadow)
+      : new LocalSpotNode(light, shadow);
+  shadow.autoUpdate = false;
+  shadow.needsUpdate = true;
 }
 
 /** ShadowNode owns pass state, caster materials, camera refresh and target disposal. */

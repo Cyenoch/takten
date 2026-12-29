@@ -1,12 +1,16 @@
 import { Read, type ComponentSnapshot, type EntityId, type World } from "@takten/ecs";
 import {
+  detailBlend3D,
   Interior3D,
+  interiorFaces3D as faces,
+  openingBounds3D,
   Opening3D,
   Primitive3D,
   Surface3D,
   VisibilityRange3D,
+  volumeInverse,
 } from "@takten/graphics3d";
-import { affine3D } from "@takten/math";
+import { affine3D, type Affine3D } from "@takten/math";
 import { projectionSpan3D, showsLayer, type View3D } from "@takten/render";
 import { sampleTransform3D, Transform3D } from "@takten/transform";
 import { Box2, Box3, Matrix4, Vector2, Vector3, type Camera, type Frustum, type Mesh } from "three";
@@ -16,6 +20,7 @@ import type { IndoorSky } from "./indoor";
 export type Range = ComponentSnapshot<typeof VisibilityRange3D.schema>;
 export interface DetailHistory {
   readonly exact: boolean;
+  readonly blend?: number;
   readonly age: number;
   readonly revision: number;
   readonly source: object;
@@ -79,36 +84,55 @@ export function selectDetail(
   const distance = bounds.distanceToPoint(camera.position);
   projectedBounds.copy(bounds).applyMatrix4(camera.matrixWorldInverse);
   const pixels = projectedError(view, projectedBounds, error, width, height);
+  if (range.transition > 0) {
+    const blend = detailBlend3D(range, distance, pixels);
+    return { exact: blend > 0, blend, pixels, age: 1 };
+  }
   const margin = previous?.exact ? range.hysteresis : 0;
   const exact =
     distance === 0 ||
-    -projectedBounds.max.z <= view.projection.near ||
     distance < range.minimumDistance * (1 + margin) ||
     pixels > range.tolerance * (1 - margin) ||
     !!(previous?.exact && previous.age < range.residence);
-  return { exact, pixels, age: previous?.exact === exact ? previous.age + 1 : 1 };
+  return { exact, blend: undefined, pixels, age: previous?.exact === exact ? previous.age + 1 : 1 };
 }
 
-const faces = ["left", "right", "bottom", "top", "back", "front"] as const;
 export const unit = new Box3(new Vector3(-0.5, -0.5, -0.5), new Vector3(0.5, 0.5, 0.5));
 function faceBox(index: number, u = 0, v = 0, width = 1, height = 1) {
-  const lo = [u - width / 2, v - height / 2],
-    hi = [u + width / 2, v + height / 2];
-  lo.splice(index >> 1, 0, (index % 2) - 0.5);
-  hi.splice(index >> 1, 0, (index % 2) - 0.5);
-  return new Box3(new Vector3().fromArray(lo), new Vector3().fromArray(hi));
+  const box = new Box3();
+  openingBounds3D(box.min, box.max, index, u, v, width, height);
+  return box;
 }
 
-function roomGeometry(matrix: Matrix4) {
+function setAffine(matrix: Matrix4, m: Readonly<Affine3D>) {
+  return matrix.set(
+    m.m00,
+    m.m01,
+    m.m02,
+    m.m03,
+    m.m10,
+    m.m11,
+    m.m12,
+    m.m13,
+    m.m20,
+    m.m21,
+    m.m22,
+    m.m23,
+    0,
+    0,
+    0,
+    1,
+  );
+}
+
+function roomGeometry(matrix: Matrix4, inverse: Readonly<Affine3D>) {
   const x = new Vector3(),
     y = new Vector3(),
     z = new Vector3();
   matrix.extractBasis(x, y, z);
   return {
     matrix: matrix.clone(),
-    bounds: unit.clone().applyMatrix4(matrix),
-    inverse: matrix.clone().invert(),
-    size: new Vector3(x.length(), y.length(), z.length()),
+    inverse: setAffine(new Matrix4(), inverse),
     center: new Vector3().setFromMatrixPosition(matrix),
     x,
     y,
@@ -122,6 +146,7 @@ export function interiors(world: World) {
   const zones = world.query(Read(Interior3D));
   const openings = world.query(Read(Opening3D));
   const sample = affine3D.identity();
+  const worldToRoom = affine3D.identity();
   const current = new Matrix4();
   // Retain the derived geometry of unchanged sampled transforms across views.
   // Rebuild the ID map on every walk, including after a restore or a removal.
@@ -147,29 +172,13 @@ export function interiors(world: World) {
     zones.each((id, zone) => {
       if (!world.has(id, Transform3D)) return;
       const m = sampleTransform3D(world, id, alpha, sample);
-      current.set(
-        m.m00,
-        m.m01,
-        m.m02,
-        m.m03,
-        m.m10,
-        m.m11,
-        m.m12,
-        m.m13,
-        m.m20,
-        m.m21,
-        m.m22,
-        m.m23,
-        0,
-        0,
-        0,
-        1,
-      );
+      setAffine(current, m);
       const slot = transforms.size;
       let region = geometry[slot];
       if (!region?.matrix.equals(current)) {
-        if (!current.determinant()) return;
-        region = geometry[slot] = roomGeometry(current);
+        // A collapsed or unrepresentable box cannot prove portal occlusion.
+        if (!volumeInverse(worldToRoom, m)) return;
+        region = geometry[slot] = roomGeometry(current, worldToRoom);
       }
       transforms.set(id, region);
       const { matrix, inverse } = region;

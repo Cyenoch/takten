@@ -102,6 +102,7 @@ export {
   type ResolvedEntity,
 } from "./resolve";
 export {
+  buildResolvedScene,
   buildScene,
   compileChanges,
   compilePrefab,

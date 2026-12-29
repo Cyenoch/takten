@@ -19,7 +19,17 @@ import {
 import { authoring as transform } from "@takten/transform/authoring";
 
 import { authoring } from "./authoring";
-import { graphics3D, Model3D, ModelAnimation3D, sampleModelAnimation3D } from "./index";
+import {
+  graphics3D,
+  Model3D,
+  ModelAnimation3D,
+  Outline3D,
+  OutlineSelection3D,
+  replaceTerrainSource,
+  tryTerrainSource,
+  sampleModelAnimation3D,
+  terrainSource,
+} from "./index";
 
 const base = [transformPlugin, assetsPlugin, spritePlugin, cameraPlugin];
 const options = { maxEntities: 8, seed: 1, stepRate: 4, rollback: true, deterministic: true };
@@ -42,6 +52,8 @@ test("graphics and simulation share transform history across registration orders
       expect(config.has("transform3D")).toBe(true);
       expect(app.components.has(Model3D.name)).toBe(storage === "simulation");
       expect(app.presentationComponents.has(Model3D.name)).toBe(true);
+      expect(app.components.has(Outline3D.name)).toBe(storage === "simulation");
+      expect(app.presentationComponents.has(Outline3D.name)).toBe(true);
       const body = app.world.spawn();
       const visual = app.presentation.spawn();
       expect(body).toBe(visual);
@@ -87,6 +99,28 @@ function builder() {
     .use(spritePlugin)
     .use(cameraPlugin);
 }
+
+test("a preview can replace, restore and delete a terrain without changing another app", () => {
+  const ridge = { columns: 1, rows: 1, width: 2, depth: 2, heights: [0, 1, 2, 3] };
+  const painted = { ...ridge, colors: [0x40ad35, 0xffffff, 0xffffff, 0xffffff] };
+  const plugin = graphics3D({ terrain: Object.freeze({ ridge, other: ridge }) });
+  const preview = buildTestApp(builder().use(plugin));
+  const play = buildTestApp(builder().use(plugin));
+  replaceTerrainSource(preview, "ridge", painted);
+  expect(terrainSource(preview, "ridge")).toBe(painted);
+  expect(tryTerrainSource(preview, "ridge")).toBe(painted);
+  expect(terrainSource(play, "ridge")).toBe(ridge);
+  replaceTerrainSource(preview, "ridge", ridge);
+  expect(terrainSource(preview, "ridge")).toBe(ridge);
+  replaceTerrainSource(preview, "ridge", undefined);
+  expect(tryTerrainSource(preview, "ridge")).toBeUndefined();
+  expect(() => terrainSource(preview, "ridge")).toThrow(/Terrain3D.source ridge/);
+  expect(terrainSource(preview, "other")).toBe(ridge);
+  expect(terrainSource(play, "ridge")).toBe(ridge);
+  const blank = buildTestApp(builder().use(graphics3D()));
+  replaceTerrainSource(blank, "new.terrain.json", painted);
+  expect(terrainSource(blank, "new.terrain.json")).toBe(painted);
+});
 
 test("offline discovery and both renderer orders expose the same spatial components", () => {
   const explicit = builder().use(graphics3D()).use(headlessRender());
@@ -303,17 +337,52 @@ test("late loading, repeated views, speed changes and rollback sample two indepe
   expect(pose(0)).toBeUndefined();
 });
 
-test("a snapshot restores both clip selectors and the selected scene", () => {
+test("live outlines inherit along the selected World and follow reparenting and restore", () => {
+  const app = buildTestApp(builder().use(graphics3D()));
+  const world = app.world;
+  const parent = world.spawn();
+  const group = world.spawn();
+  const prop = world.spawn();
+  const other = world.spawn();
+  world.relate(group, ChildOf, parent);
+  world.relate(prop, ChildOf, group);
+  world.add(parent, Outline3D, { scope: "subtree", color: 0x3fae95, priority: 9 });
+  world.add(group, Outline3D, { part: "handle", widthPixels: 2.5 });
+  world.flush();
+  const saved = world.snapshot();
+  const selection = new OutlineSelection3D(world);
+  const active = selection.sync();
+  expect(active.get(group)).toMatchObject({ owner: group, part: "handle", widthPixels: 2.5 });
+  expect(active.get(prop)).toMatchObject({ owner: parent, color: 0x3fae95, occludedOpacity: 0 });
+  expect(active.has(other)).toBe(false);
+  world.set(group, Outline3D, { scope: "subtree" });
+  expect(selection.sync().get(prop)?.owner).toBe(group);
+  world.relate(prop, ChildOf, other);
+  expect(selection.sync().has(prop)).toBe(false);
+  world.restore(saved);
+  expect(selection.sync().get(prop)?.owner).toBe(parent);
+  world.remove(parent, Outline3D);
+  expect(selection.sync().has(prop)).toBe(false);
+  world.set(group, Outline3D, { opacity: 0 });
+  expect(selection.sync().size).toBe(0);
+  world.set(group, Outline3D, { occludedOpacity: 1 });
+  expect(selection.sync().get(group)?.occludedOpacity).toBe(1);
+  world.set(group, Outline3D, { widthPixels: 128 });
+  expect(() => selection.sync()).toThrow(`entity ${group} Outline3D.widthPixels`);
+});
+
+test("a snapshot restores the outfit, clip selectors and selected scene", () => {
   const world = createWorld({ maxEntities: 4, components: [Model3D, ModelAnimation3D] });
   const actor = world.spawn();
-  world.add(actor, Model3D, { source: 12, scene: "主场景" });
+  world.add(actor, Model3D, { source: 12, scene: "主场景", outfit: 0x80000001 });
   world.add(actor, ModelAnimation3D, { clip: "Walk", clip2: "Run", weight: 0.25 });
   world.flush();
   const snapshot = world.snapshot();
-  world.set(actor, Model3D, { scene: "" });
+  world.set(actor, Model3D, { scene: "", outfit: 2 });
   world.set(actor, ModelAnimation3D, { clip: "", clip2: "", weight: 0 });
   world.restore(snapshot);
   expect(world.getField(actor, Model3D, "scene")).toBe("主场景");
+  expect(world.getField(actor, Model3D, "outfit")).toBe(0x80000001);
   expect(world.getField(actor, ModelAnimation3D, "clip")).toBe("Walk");
   expect(world.getField(actor, ModelAnimation3D, "clip2")).toBe("Run");
   expect(world.getField(actor, ModelAnimation3D, "weight")).toBe(0.25);

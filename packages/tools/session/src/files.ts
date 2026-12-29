@@ -26,6 +26,7 @@ import {
   spellingOnDisk,
   writeProjectRegularFileAtomicAsync,
   type FileIdentity,
+  type RegularFileReadMeta,
   type Replaced,
 } from "@takten/tools-host";
 import { Result } from "effect";
@@ -85,7 +86,7 @@ const taken = (file: string) =>
     issues: [{ file, path: "", message: "exists already" }],
   });
 
-const refused = (file: string, message: string) =>
+export const refused = (file: string, message: string) =>
   new CommandError({
     code: "NOT_ALLOWED",
     message: `${file} ${message}`,
@@ -118,6 +119,13 @@ export interface StagedVersion {
 export interface BinarySelection {
   readonly path: string;
   result?: { bytes: Uint8Array; digest: string };
+}
+
+export interface DocumentRead {
+  readonly text: string | null;
+  readonly identity: FileIdentity | null;
+  readonly version?: RegularFileReadMeta["version"];
+  readonly rawSha256?: string;
 }
 
 /** The files of one project, by path relative to its root with forward slashes. Nothing outside is reachable. */
@@ -260,18 +268,21 @@ export class ProjectFiles {
    * Reads `path` via root-pinned `O_NOFOLLOW` descriptor and returns both its decoded text and
    * physical `(dev, ino)` identity (`null` when missing or spelled in different case on disk).
    */
-  readWithIdentity(path: string): {
-    readonly text: string | null;
-    readonly identity: FileIdentity | null;
-  } {
+  readWithIdentity(path: string, previous?: DocumentRead): DocumentRead {
     try {
       const located = this.locate(path);
       if (this.spelledAs(path, located) !== path) {
         return { text: null, identity: null };
       }
-      const res = readRegularFileWithMeta(located, MAX_CODE_FILE_BYTES * 16, path, {
-        boundaryRoot: this.root,
-      });
+      const res = readRegularFileWithMeta(
+        join(this.root, path),
+        MAX_CODE_FILE_BYTES * 16,
+        path,
+        {
+          boundaryRoot: this.root,
+        },
+        previous?.version,
+      );
       if (Result.isFailure(res)) {
         if (res.failure.reason === "not-found") return { text: null, identity: null };
         if (res.failure.reason === "symlink-forbidden") {
@@ -284,9 +295,12 @@ export class ProjectFiles {
         }
         throw new UnreadableError(path, "may not be read");
       }
+      if (res.success === null) return previous!;
       return {
         text: textOf(res.success.bytes),
         identity: res.success.identity,
+        version: res.success.version,
+        rawSha256: sha256Hex(res.success.bytes),
       };
     } catch (error) {
       if (error instanceof UnreadableError) throw error;

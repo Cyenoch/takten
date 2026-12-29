@@ -5,6 +5,7 @@ import {
   RedFormat,
   UnsignedByteType,
   MirroredRepeatWrapping,
+  Matrix3,
   RepeatWrapping,
   LinearFilter,
   LinearMipmapLinearFilter,
@@ -30,11 +31,14 @@ import { WebGLContextLost, type RendererOptions } from "../device";
 import { gpuCaps, webGLReversedDepth } from "../gpuCaps";
 import { spatialDepthGLSL, spatialDepthTexture } from "./depth";
 import { edgeShadowGL } from "./edgeShadow";
-import { surfaceSettings, type DeviceProgram } from "./programs";
+import { outlineGL } from "./outlinesGL";
+import { surfaceSettings, surfaceUV, type DeviceProgram } from "./programs";
 import { captureBeforeTransparency, spatialDevice, type SpatialDevice } from "./device";
 import { surfaceGL } from "./visibilityGL";
+import { shadowPrograms } from "./casterPass";
 import { surfaceProgramsGL } from "./localLightsGL";
 import { reflectionsGL } from "./reflectionsGL";
+import { opticsGL } from "./opticsGL";
 
 declare const ENGINE_SPATIAL_SSR: boolean | undefined;
 
@@ -198,6 +202,10 @@ export function openSpatialGL(
     toneMappingExposure: { value: 1 },
     tkEdges: { value: null as ThreeTexture | null },
     tkEdgeDepth: { value: null as ThreeTexture | null },
+    tkSeeds: { value: null as ThreeTexture | null },
+    tkSelectedDepth: { value: null as ThreeTexture | null },
+    tkSceneDepth: { value: null as ThreeTexture | null },
+    tkPalette: { value: null as ThreeTexture | null },
   };
   const material = new ShaderMaterial({
     uniforms,
@@ -220,35 +228,39 @@ uniform bool dataMap;
 uniform bool associate;
 uniform bool filmic;
 uniform bool linearOut;
-#ifdef TK_EDGE_SHADOW
+#if defined(TK_EDGE_SHADOW) || defined(TK_SELECTION)
 ${spatialDepthGLSL}
+#endif
+#ifdef TK_EDGE_SHADOW
 ${edgeShadowGL}
+#endif
+#ifdef TK_SELECTION
+${outlineGL}
 #endif
 void main() {
   vec4 c = texture2D(source, vUV);
 #ifdef TK_EDGE_SHADOW
   c.rgb *= tkShadowFactor(vUV);
 #endif
-  if (c.a <= 0.0) {
-    gl_FragColor = vec4(0.0);
-    return;
-  }
-  c.rgb /= c.a;
-  float a = clamp(c.a, 0.0, 1.0);
+  c = c.a > 0.0 ? vec4(c.rgb / c.a, c.a) : vec4(0.0);
   if (decode) {
     gl_FragColor = dataMap ? c : sRGBTransferEOTF(c);
     if (associate) gl_FragColor.rgb *= c.a;
-  } else if (linearOut) {
-    c.rgb = filmic ? ACESFilmicToneMapping(c.rgb) : max(c.rgb, 0.0) * toneMappingExposure;
-    gl_FragColor = vec4(c.rgb * a, a);
-  } else {
-    c.rgb = filmic ? ACESFilmicToneMapping(c.rgb) : LinearToneMapping(c.rgb);
-    gl_FragColor = vec4(sRGBTransferOETF(c).rgb * a, a);
+    return;
   }
+  float a = clamp(c.a, 0.0, 1.0);
+  c.rgb = filmic ? ACESFilmicToneMapping(c.rgb)
+                 : linearOut ? max(c.rgb, 0.0) * toneMappingExposure : LinearToneMapping(c.rgb);
+#ifdef TK_SELECTION
+  vec4 mapped = tkOutline(vUV, vec4(c.rgb * a, a));
+  a = mapped.a;
+  c.rgb = a > 0.0 ? mapped.rgb / a : vec3(0.0);
+#endif
+  gl_FragColor = vec4((linearOut ? c.rgb : sRGBTransferOETF(c).rgb) * a, a);
 }`,
   });
   const quad = new FullScreenQuad(material);
-  let edgeMaterial: ShaderMaterial | undefined;
+  const outputMaterials = new Map<number, ShaderMaterial>([[0, material]]);
   const lossListeners = new Set<() => void>();
   // r188's in-place restore leaves old GL disposal listeners on live geometries.
   // Retire that generation before the context becomes usable again.
@@ -278,6 +290,7 @@ void main() {
     Target: WebGLRenderTarget,
     createSurface: () => surfaceGL(renderer()),
     createProgram: createSurfaceGL,
+    createOptics: () => opticsGL(renderer()),
     createFilter: () => new PMREMGenerator(renderer()),
     caps() {
       const maxTextureArrayLayers = context.getParameter(context.MAX_ARRAY_TEXTURE_LAYERS);
@@ -430,11 +443,16 @@ void main() {
       uniforms.associate.value = role === "premultiplied";
       quad.render(renderer());
     },
-    encode(source, options, edges) {
-      if (edges && !edgeMaterial) {
-        edgeMaterial = new ShaderMaterial({
+    encode(source, options, edges, selection) {
+      const key = Number(!!edges) + 2 * Number(!!selection);
+      let output = outputMaterials.get(key);
+      if (!output) {
+        output = new ShaderMaterial({
           uniforms,
-          defines: { TK_EDGE_SHADOW: 1 },
+          defines: {
+            ...(edges && { TK_EDGE_SHADOW: 1 }),
+            ...(selection && { TK_SELECTION: 1 }),
+          },
           vertexShader: material.vertexShader,
           fragmentShader: material.fragmentShader,
           blending: NoBlending,
@@ -442,10 +460,15 @@ void main() {
           depthWrite: false,
           toneMapped: false,
         });
+        outputMaterials.set(key, output);
       }
       uniforms.tkEdges.value = edges?.textures[1] ?? null;
       uniforms.tkEdgeDepth.value = edges?.depthTexture ?? null;
-      quad.material = edges ? edgeMaterial! : material;
+      uniforms.tkSeeds.value = selection?.seeds ?? null;
+      uniforms.tkSelectedDepth.value = selection?.selectedDepth ?? null;
+      uniforms.tkSceneDepth.value = selection?.sceneDepth ?? null;
+      uniforms.tkPalette.value = selection?.palette ?? null;
+      quad.material = output;
       uniforms.source.value = source;
       uniforms.decode.value = false;
       uniforms.filmic.value = options.filmic;
@@ -458,8 +481,7 @@ void main() {
       canvas.removeEventListener("webglcontextlost", lost);
       canvas.removeEventListener("webglcontextrestored", restored);
       quad.dispose();
-      edgeMaterial?.dispose();
-      material.dispose();
+      for (const output of outputMaterials.values()) output.dispose();
       current?.dispose();
       current = undefined;
       if (pixi.gl && !context.isContextLost()) pixi.resetState();
@@ -474,12 +496,13 @@ void main() {
 export function createSurfaceGL(
   shader: DeviceProgram["shader"],
   vertexColors = false,
+  uvChannel = 0,
 ): DeviceProgram {
   const size = new Vector2();
   const tint = new Vector4(1, 1, 1, 1);
   const uniforms: Record<string, IUniform> = {
     tkBaseTint: { value: tint },
-    tkUvTransform: { value: new Vector4(1, 1, 0, 0) },
+    tkUvTransform: { value: new Matrix3() },
     tkCutoff: { value: 0 },
     tkOpaque: { value: false },
     tkEmissionScale: { value: 1 },
@@ -510,7 +533,8 @@ export function createSurfaceGL(
           vertexShader: `#include <common>
 #include <morphtarget_pars_vertex>
 #include <skinning_pars_vertex>
-uniform vec4 tkBaseTint,tkUvTransform;
+uniform vec4 tkBaseTint;
+uniform mat3 tkUvTransform;
 varying vec2 tkUv;
 varying vec4 tkTint;
 varying vec3 localPosition, tkNormal, tkView;
@@ -525,13 +549,14 @@ void main() {
   tkTint = tkBaseTint;
   #ifdef USE_COLOR_ALPHA
     tkTint *= color;
+  #elif defined(USE_COLOR)
+    tkTint.rgb *= color;
   #endif
-  tkUv = uv*tkUvTransform.xy+tkUvTransform.zw;
+  tkUv = (tkUvTransform*vec3(uv,1.0)).xy;
   localPosition = transformed;
   tkNormal = normalMatrix * objectNormal;
-  vec4 p = modelViewMatrix * vec4(transformed, 1.0);
-  tkView = p.xyz;
-  gl_Position = projectionMatrix * p;
+  #include <project_vertex>
+  tkView = mvPosition.xyz;
 }`,
           fragmentShader:
             fragment +
@@ -539,7 +564,9 @@ void main() {
 uniform float tkCutoff;
 uniform bool tkOpaque;
 void main() {
-  vec4 sampleColor = tkSurface() * tkTint;
+  vec4 sampleColor = tkSurface();
+  sampleColor.a = clamp(sampleColor.a, 0.0, 1.0);
+  ${shader.spatial.tint ? "sampleColor.a *= tkTint.a;" : "sampleColor *= tkTint;"}
   if (sampleColor.a < tkCutoff) discard;
   if (tkOpaque) {
     sampleColor.a = 1.0;
@@ -555,18 +582,24 @@ void main() {
         });
   if (material instanceof MeshStandardMaterial) {
     surfaceProgramsGL.add(material);
-    material.customProgramCacheKey = () => shader.sourceHash;
-    material.onBeforeCompile = (stage) => {
+    const coord = uvChannel ? "uv" + uvChannel : "uv";
+    if (uvChannel) material.defines = { ...material.defines, ["USE_UV" + uvChannel]: "" };
+    material.customProgramCacheKey = () => shader.sourceHash + "/" + coord;
+    material.onBeforeCompile = function (stage) {
+      // A single glTF slot can span primitives with and without COLOR_0.
+      // Match ShaderMaterial, WebGPU and the native default on every variant.
+      if (vertexColors) Object.assign(this, { defaultAttributeValues: { color: [1, 1, 1] } });
       Object.assign(stage.uniforms, uniforms);
       stage.vertexShader =
-        `uniform vec4 tkBaseTint,tkUvTransform;
+        `uniform vec4 tkBaseTint;
+        uniform mat3 tkUvTransform;
         varying vec2 tkUv; varying vec4 tkTint;
         varying vec3 localPosition,tkNormal,tkView;
       ` +
         stage.vertexShader.replace(
           "#include <project_vertex>",
           `#include <project_vertex>
-        tkUv=uv*tkUvTransform.xy+tkUvTransform.zw;
+        tkUv=(tkUvTransform*vec3(${coord},1.0)).xy;
         tkTint=tkBaseTint; localPosition=transformed;
         tkNormal=transformedNormal; tkView=mvPosition.xyz;`,
         );
@@ -627,18 +660,14 @@ void main() {
           );
     };
   }
+  shadowPrograms.set(material, { compile: material.onBeforeCompile, spatial: shader.spatial });
   return {
     shader,
     material,
     tint,
     horizon,
-    update(values, map, detail, layers, sampling) {
-      uniforms.tkUvTransform!.value.set(
-        sampling?.uvScaleX ?? 1,
-        sampling?.uvScaleY ?? 1,
-        sampling?.uvOffsetX ?? 0,
-        sampling?.uvOffsetY ?? 0,
-      );
+    update(values, map, detail, layers, sampling, imported) {
+      surfaceUV(uniforms.tkUvTransform!.value, sampling, imported);
       if (material instanceof MeshStandardMaterial)
         uniforms.tkEmissionScale!.value = material.emissiveIntensity;
       uniforms.tkCutoff!.value = material.alphaTest;

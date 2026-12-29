@@ -9,6 +9,7 @@ import { Effect, Layer, Option, type Scope } from "effect";
 import { DownloadError } from "./downloadError";
 import { PlatformError } from "./errors";
 import {
+  MINI_GAME_MAX_ITEM_BYTES,
   Platform,
   type PlatformApi,
   type PlatformClipboard,
@@ -21,7 +22,7 @@ import {
 import { utf8Length } from "./utf8";
 
 /** WeChat mini-game single-key UTF-8 limit (`1 MiB` = `1,048,576 B`). */
-export const WECHAT_MAX_ITEM_BYTES = 1024 * 1024;
+export const WECHAT_MAX_ITEM_BYTES = MINI_GAME_MAX_ITEM_BYTES;
 /** Soft DevTools warning threshold (`800 KiB` = `819,200 B`). */
 export const WECHAT_WARNING_ITEM_BYTES = 800 * 1024;
 /** WeChat mini-game total storage UTF-8 limit (`10 MiB` = `10,485,760 B`). */
@@ -118,6 +119,7 @@ export function createSandboxStorage(options: SandboxStorageOptions = {}): Sandb
     entries() {
       return entries;
     },
+    listKeys: () => Effect.sync(() => [...entries.keys()]),
     get: Effect.fn("SandboxStorage.get")((key: string) =>
       Effect.sync(() => entries.get(key) ?? null),
     ),

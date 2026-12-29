@@ -31,6 +31,7 @@ import type { Machine } from "./machine";
 import { machineModel, sceneKey } from "./modelLibrary";
 import type { ModelBindingData } from "./modelData";
 import type { ModelControl3D } from "./modelIk";
+import type { ModelContact3D, ResolvePartner } from "./modelContacts";
 import {
   ModelPose,
   ModelPoseCapture,
@@ -65,6 +66,7 @@ export const ModelHold = defineComponent(
 );
 
 export type ModelControls = (world: World, entity: EntityId) => readonly ModelControl3D[];
+export type ModelContacts = (world: World, entity: EntityId) => readonly ModelContact3D[];
 
 interface Actor {
   status: "pending" | "solving" | "ready";
@@ -77,13 +79,14 @@ interface Actor {
   share: number;
   previousShare: number;
   controls: readonly ModelControl3D[];
+  contacts: readonly ModelContact3D[];
   count: number;
 }
 
 function compatible(pose: ModelPose, binding: ModelBindingData): boolean {
   return pose.source === binding.source && sceneKey(pose.sceneData) === sceneKey(binding.scene);
 }
-const empty: readonly ModelControl3D[] = [];
+const empty: readonly never[] = [];
 
 export function validateModelOwner(
   app: App,
@@ -118,10 +121,13 @@ export function releaseCapture(world: World, entity: EntityId) {
 
 export class ModelPlayback {
   private readonly actors = new Map<EntityId, Actor>();
+  private readonly presentationInputs = new Map<EntityId, readonly ModelContact3D[]>();
   private machines = new WeakMap<Machine, ModelBindingData | null>();
   private readonly spatial: boolean;
   private readonly drivers;
   private restored = -1;
+  private inputEpoch = -1;
+  private inputRestore = -1;
   private epoch = -1;
   private revision = -1;
   private installed = false;
@@ -132,6 +138,7 @@ export class ModelPlayback {
     private readonly library: AnimationsApi,
     private readonly rebuild: (entity: EntityId) => void,
     private readonly controls?: ModelControls,
+    private readonly contacts?: ModelContacts,
   ) {
     const components = app.world === world ? app.components : app.presentationComponents;
     this.spatial = components.has(Transform3D.name);
@@ -159,6 +166,29 @@ export class ModelPlayback {
     if (this.spatial) world.onAdd(SocketAttachment3D, () => this.install());
   }
 
+  setContacts(entity: EntityId, inputs: readonly ModelContact3D[]) {
+    if (this.world === this.app.world || !this.world.isActive(entity))
+      throw new Error(`[animation] contacts need an active presentation actor, got ${entity}`);
+    if (!inputs.length && !this.presentationInputs.has(entity)) return;
+    if (
+      inputs.length &&
+      !this.world.has(entity, AnimationStateMachine) &&
+      !this.world.has(entity, AnimationPlayer) &&
+      !this.world.has(entity, AnimationOneShot) &&
+      !this.world.has(entity, ModelHold)
+    )
+      throw new Error(`[animation] entity ${entity}: contacts require an animation driver`);
+    this.install();
+    this.refresh();
+    if (inputs.length) {
+      this.presentationInputs.set(entity, inputs);
+      this.inputEpoch = this.app.timelineEpoch;
+      this.inputRestore = this.app.world.restoreCount;
+    } else this.presentationInputs.delete(entity);
+    const actor = this.actors.get(entity);
+    if (actor) actor.status = "pending";
+  }
+
   targets(): ReadonlySet<EntityId> {
     this.refresh();
     // A pose may already be evaluated, or need rebuilding from a restored or edited driver.
@@ -172,6 +202,15 @@ export class ModelPlayback {
   }
 
   private refresh() {
+    if (
+      this.presentationInputs.size &&
+      (this.inputEpoch !== this.app.timelineEpoch ||
+        this.inputRestore !== this.app.world.restoreCount ||
+        this.restored !== this.world.restoreCount)
+    ) {
+      this.presentationInputs.clear();
+      for (const actor of this.actors.values()) actor.status = "pending";
+    }
     if (this.restored === this.world.restoreCount && this.revision === this.library.revision)
       return;
     this.actors.clear();
@@ -202,6 +241,7 @@ export class ModelPlayback {
     const { world } = this;
     if (this.spatial) registerModelPoseSource3D(world, this);
     const forget = (_: World, e: EntityId) => {
+      this.presentationInputs.delete(e);
       this.actors.delete(e);
     };
     world.onDestroy(forget);
@@ -214,11 +254,22 @@ export class ModelPlayback {
     world.onRemove(AnimationStateMachine, release);
     world.onRemove(AnimationOneShot, (_, entity) => {
       const actor = this.actors.get(entity);
-      if (!actor) return;
       // The last shot can expire after this step has already moved the base layers.
-      if (world.has(entity, AnimationPlayer) || world.has(entity, AnimationStateMachine))
-        actor.count = 0;
-      else this.actors.delete(entity);
+      if (
+        world.has(entity, AnimationPlayer) ||
+        world.has(entity, AnimationStateMachine) ||
+        world.has(entity, ModelHold)
+      ) {
+        if (actor) actor.count = 0;
+      } else forget(world, entity);
+    });
+    world.onRemove(ModelHold, (_, entity) => {
+      if (
+        !world.has(entity, AnimationPlayer) &&
+        !world.has(entity, AnimationStateMachine) &&
+        !world.has(entity, AnimationOneShot)
+      )
+        forget(world, entity);
     });
     this.app.onExecutionPhaseChange(() => {
       this.epoch = -1;
@@ -242,6 +293,7 @@ export class ModelPlayback {
       previousShare: 1,
       alpha: 1,
       controls: empty,
+      contacts: empty,
       count: 0,
       display: undefined,
     };
@@ -373,10 +425,15 @@ export class ModelPlayback {
 
   /** Targets may move while the playhead holds, or refer to a later actor's socket. */
   solveControls() {
-    if (!this.controls) return;
+    if (!this.controls && !this.contacts && !this.presentationInputs.size) return;
     this.refresh();
     for (const [entity, actor] of this.actors)
-      if (actor.count && this.world.isActive(entity)) actor.status = "pending";
+      if (
+        actor.count &&
+        (this.controls || this.contacts || this.presentationInputs.has(entity)) &&
+        this.world.isActive(entity)
+      )
+        actor.status = "pending";
     for (const [entity, actor] of this.actors)
       if (actor.status === "pending" && actor.count && this.world.isActive(entity))
         this.evaluate(entity, actor, true);
@@ -385,12 +442,55 @@ export class ModelPlayback {
   private evaluate(entity: EntityId, actor: Actor, controlsOnly = false) {
     actor.status = "solving";
     if (this.controls) actor.controls = this.controls(this.world, entity);
-    if (controlsOnly && !actor.controls.length) {
+    actor.contacts =
+      this.contacts?.(this.world, entity) ?? this.presentationInputs.get(entity) ?? empty;
+    if (controlsOnly && !actor.controls.length && !actor.contacts.length) {
       actor.status = "pending";
       return;
     }
-    actor.fixed.evaluate(actor.layers, 1, actor.controls, this.world, entity, actor.share);
+    actor.fixed.evaluate(
+      actor.layers,
+      1,
+      actor.controls,
+      this.world,
+      entity,
+      actor.share,
+      actor.contacts,
+      actor.contacts.length ? this.partner(entity) : undefined,
+    );
     actor.status = "ready";
+  }
+
+  private contactTransform(entity: EntityId, alpha?: number) {
+    const attached = this.attachment(entity, alpha);
+    if (attached === null)
+      throw new Error(`[animation] contact actor ${entity} has an inactive socket attachment`);
+    return attached ?? this.transform(entity, alpha);
+  }
+
+  private partner(entity: EntityId, alpha?: number): ResolvePartner {
+    return (other, joint, offset) => {
+      const { world } = this;
+      if (other.world !== world)
+        throw new Error(
+          `[animation] contact ${entity}: partner ${other.entity} belongs to another World`,
+        );
+      if (!world.isActive(other.entity))
+        throw new Error(`[animation] contact ${entity}: partner ${other.entity} is inactive`);
+      const node = this.sample(other.entity, alpha)?.byId.get(joint);
+      if (!node)
+        throw new Error(
+          `[animation] contact ${entity}: partner ${other.entity} has no sampled joint "${joint}"`,
+        );
+      const point = affine3D.transformPoint({ x: 0, y: 0, z: 0 }, node.global, offset);
+      if (this.spatial && world.has(other.entity, Transform3D))
+        affine3D.transformPoint(point, this.contactTransform(other.entity, alpha), point);
+      if (this.spatial && world.has(entity, Transform3D)) {
+        const model = this.contactTransform(entity, alpha);
+        affine3D.transformPoint(point, affine3D.invert(model, model), point);
+      }
+      return point;
+    };
   }
 
   sample(entity: EntityId, alpha = 1): ModelPose | undefined {
@@ -411,13 +511,18 @@ export class ModelPlayback {
     if (!actor) return undefined;
     if (actor.status === "solving")
       throw new Error(`[animation] entity ${entity} has a cyclic model control target`);
-    if (actor.status === "pending" && this.controls) this.evaluate(entity, actor);
+    if (
+      actor.status === "pending" &&
+      (this.controls || this.contacts || this.presentationInputs.size)
+    )
+      this.evaluate(entity, actor);
     if (
       alpha === 1 ||
       app.world !== world ||
       app.executionPhase !== "playing" ||
       this.epoch !== app.timelineEpoch ||
-      (!actor.intervals.size &&
+      (!actor.contacts.length &&
+        !actor.intervals.size &&
         actor.previousShare === actor.share &&
         !actor.layers.some(
           (layer) => layer.previousWeight !== undefined && layer.previousWeight !== layer.weight,
@@ -429,7 +534,19 @@ export class ModelPlayback {
     if (actor.alpha !== alpha) {
       const display = (actor.display ??= new ModelPose(actor.fixed.source, actor.fixed.sceneData));
       const share = actor.previousShare + (actor.share - actor.previousShare) * alpha;
-      display.evaluate(actor.layers, alpha, actor.controls, world, entity, share);
+      const status = actor.status;
+      actor.status = "solving";
+      display.evaluate(
+        actor.layers,
+        alpha,
+        actor.controls,
+        world,
+        entity,
+        share,
+        actor.contacts,
+        actor.contacts.length ? this.partner(entity, alpha) : undefined,
+      );
+      actor.status = status;
       actor.alpha = alpha;
     }
     return actor.display;

@@ -255,7 +255,6 @@ test("a scoped play handle keeps its own prefab, table and imported module until
       ),
   );
   const tools = await openTestTools(root);
-  const managed = new Map<string, string>();
   const buffers = new Map<
     string,
     { text: string; version: number; baseHash: string; ownerSessionId: string }
@@ -263,7 +262,6 @@ test("a scoped play handle keeps its own prefab, table and imported module until
   const live = await tools.serveLive({
     port: 0,
     authoring: await loadAuthoring(tools.project),
-    getLiveManagedBuffers: () => managed,
     getLiveSourceBuffers: () => buffers,
   });
   const { client, call, json } = await connectAgent(root);
@@ -284,7 +282,12 @@ test("a scoped play handle keeps its own prefab, table and imported module until
       "user:editor",
     );
     await live.documents.acquireSourceEdit(table, "editor", 1);
-    managed.set(table, "id,dx\nplayer,5\n");
+    buffers.set(table, {
+      text: "id,dx\nplayer,5\n",
+      version: 1,
+      baseHash: sha256Hex("id,dx\nplayer,2\n"),
+      ownerSessionId: "editor",
+    });
     buffers.set(code, {
       text: "export const delta = 7;",
       version: 2,

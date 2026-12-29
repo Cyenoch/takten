@@ -468,6 +468,7 @@ export function spawnValidatedScene(
   options?: SpawnSceneOptions,
 ): SceneInstance {
   const ownership = options?.ownership ?? "scene";
+  world.assertSpawnCapacity(scene.entities.map((entity) => entity.blueprint));
   const ids = scene.entities.map(() => world.spawn());
   const matrices = globalMatrices(scene.entities, initOf, null);
   scene.entities.forEach((entity, index) => {

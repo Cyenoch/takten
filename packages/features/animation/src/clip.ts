@@ -7,7 +7,7 @@ import { Sprite, advanceAnimation, frameAt } from "@takten/sprite";
 import type { TweenOutput } from "@takten/tween";
 
 import type { AnimationEventDef, KeyDoc, SoundTrackDoc, SpriteTrackDoc, Timeline } from "./clipDoc";
-import { Curve, unwrapAngles, wrapKeys, type CurveKey } from "./curve";
+import { Curve, wrapKeys, type CurveKey } from "./curve";
 import type { Blend, ClipData, TrackData } from "./data";
 import type { ModelBindingData } from "./modelData";
 import { validateModelBinding } from "./modelValidation";
@@ -317,8 +317,7 @@ export function curveOf(
     ease: key.ease ?? trackEase,
   }));
   if (loop === "loop") keys = wrapKeys(keys, length);
-  if (shortest) keys = unwrapAngles(keys);
-  return new Curve(keys, blend === "color", TICKS_PER_STEP / stepDt);
+  return new Curve(keys, blend === "color", TICKS_PER_STEP / stepDt, shortest);
 }
 
 function compileTrack(

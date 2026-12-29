@@ -49,9 +49,10 @@ import { Compositor } from "./compositor";
 import { DrawList } from "./drawList";
 import { NormalPass } from "./normals";
 import { graphAttachmentBytes, TargetPool } from "./pool";
-import { PostRenderer, stageColorSpace } from "./post";
+import { PostRenderer } from "./post";
 import { BLOOM_PREFILTER, stageFragment } from "./postShaders";
-import { BLOOM_PREFILTER_WGSL, stageWgsl } from "./postShaders.wgsl";
+import { BLOOM_PREFILTER_WGSL } from "@takten/render/optics";
+import { stageWgsl } from "./postShaders.wgsl";
 import { spatialDevice } from "./three/device";
 import {
   createMockOpenWebGPU,
@@ -1021,7 +1022,7 @@ test("attachment interpretation, samples, levels and layers partition pooled sto
 });
 
 describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> ColorAdjust)", () => {
-  test("preserves HalfFloatType linear HDR > 1.0 radiance into Bloom/ColorAdjust on Tier 2 and falls back to RGBA8 LDR on low tier or no-post", () => {
+  test("display effects receive linear color at the selected precision and release the target when idle", () => {
     withHeadlessDomAdapter(() => {
       // 1. spatialDevice allocates HalfFloatType display when linearOutput && profile.linearHdr, and UnsignedByteType otherwise.
       const encodeCalls: Array<{ linearOutput?: boolean; filmic: boolean; exposure: number }> = [];
@@ -1041,6 +1042,9 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
         renderer: fakeThree,
         pixi: fakeRenderer,
         Target: WebGLRenderTarget,
+        createOptics() {
+          throw new Error("unexpected optical pass");
+        },
         createSurface() {
           throw new Error("unexpected spatial prepass");
         },
@@ -1126,7 +1130,7 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
       expect(publishedDisplayTypes.at(-1)).toBe(UnsignedByteType);
       dev.dispose();
 
-      // 2. Compositor View3D -> Bloom -> ColorAdjust uses linearHdr=true, uInputMode=2 (no pow(2.2)), and single output encode.
+      // Spatial color adjustments consume a linear picture on every tier.
       const app = buildTestApp(
         createApp({ maxEntities: 16 })
           .use(transformPlugin)
@@ -1138,20 +1142,12 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
       const containers = DEFAULT_LAYERS.defs.map(() => new Container());
       const worldRoot = new Container();
       const drawList = new DrawList(app, containers, DEFAULT_LAYERS.defs);
-      const spatialCalls: Array<{ linearHdr?: boolean; format: string; antialias: boolean }> = [];
+      const spatialCalls: Array<{ linear: boolean; format: string; antialias: boolean }> = [];
       const features: RenderFeature[] = [];
-      const postPasses: Array<{ uInputMode?: number }> = [];
-
       const compositorRenderer = {
         name: "webgl",
         view: { texture: Texture.WHITE },
-        render(opts: { container?: { children: Mesh[] }; target?: Texture }) {
-          const mesh = opts.container?.children?.[0];
-          const pv = mesh?.shader?.resources?.passValues as UniformGroup | undefined;
-          if (pv?.uniforms?.uInputMode !== undefined) {
-            postPasses.push({ uInputMode: pv.uniforms.uInputMode as number });
-          }
-        },
+        render() {},
       } as unknown as Renderer;
 
       const compositor = new Compositor(compositorRenderer, {
@@ -1165,9 +1161,9 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
         halfFloat: true,
         antialias: true,
         features: () => features,
-        drawSpatial: (_v, _out, target, linearHdr) => {
+        drawSpatial: (_v, _out, target, linear) => {
           spatialCalls.push({
-            linearHdr,
+            linear,
             format: target.source.format,
             antialias: target.source.antialias,
           });
@@ -1176,7 +1172,7 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
 
       const camEntity = world.spawn();
       world.add(camEntity, Bloom, { threshold: 0.92, knee: 0.45, intensity: 0.42, spread: 0.65 });
-      world.add(camEntity, ColorAdjust, { tonemap: Tonemap.AgX, exposure: 0.05 });
+      world.add(camEntity, ColorAdjust, { tonemap: Tonemap.AgX, exposure: 0.05, saturation: 1.07 });
       const v3d = view3D({
         camera: camEntity,
         viewport: { x: 0, y: 0, width: 320, height: 180 },
@@ -1190,7 +1186,7 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
       compositor.draw(v3d, { target: Texture.WHITE, clear: [0, 0, 0, 1], pixelRatio: 1 });
 
       expect(spatialCalls.at(-1)).toEqual({
-        linearHdr: true,
+        linear: true,
         format: "rgba16float",
         antialias: false,
       });
@@ -1210,51 +1206,25 @@ describe("Spatial Linear HDR -> Pixi Post-FX Contract (world3D -> Bloom -> Color
       compositor.draw(v3d, { target: Texture.WHITE, clear: [0, 0, 0, 1], pixelRatio: 1 });
       expect(spatialCalls.at(-1)?.antialias).toBe(true);
       features.length = 0;
-      // Bloom prefilter MUST run with uInputMode = 2 (already linear HDR, no pow(2.2) decode!).
-      expect(postPasses.some((p) => p.uInputMode === 2)).toBe(true);
-      expect(postPasses.some((p) => p.uInputMode === 1)).toBe(false);
-
-      // Single merged stage (Bloom + ColorAdjust) on 3D linear HDR runs "hdr-out": NO input pow(2.2), single output pow(1/2.2), and bloom alpha clamped to <= 1.0.
-      expect(stageColorSpace(true, 0, 1, true)).toBe("hdr-out");
-      const mergedGl = stageFragment("bloom", ["color"], undefined, "hdr-out");
-      const mergedWgsl = stageWgsl("bloom", ["color"], undefined, "hdr-out");
-      expect(mergedGl).not.toContain("pow(max(s.rgb / a, 0.0), vec3(2.2))");
-      expect(mergedGl).toContain("pow(max(rgb, 0.0), vec3(1.0 / 2.2))");
-      expect(mergedGl).toContain("min(max(c.a, max(glow.r, max(glow.g, glow.b))), 1.0)");
-      expect(mergedWgsl).not.toContain("pow(max(s.rgb / a, vec3<f32>(0.0)), vec3<f32>(2.2))");
-      expect(mergedWgsl).toContain("pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2))");
-      expect(mergedWgsl).toContain("min(max(c.a, max(glow.r, max(glow.g, glow.b))), 1.0)");
-      expect(stageFragment("bloom", ["color"], undefined, "ldr")).toContain(
-        "min(max(c.a, max(glow.r, max(glow.g, glow.b))), 1.0)",
-      );
-      expect(stageWgsl("bloom", ["color"], undefined, "ldr")).toContain(
-        "min(max(c.a, max(glow.r, max(glow.g, glow.b))), 1.0)",
-      );
-
-      // Multi-stage (Bloom+ColorAdjust + Crt) runs stage 0 as "hdr-mid" and stage 1 as "hdr-out".
-      expect(stageColorSpace(true, 0, 2, true)).toBe("hdr-mid");
-      expect(stageColorSpace(true, 1, 2, true)).toBe("hdr-out");
-
-      // Low tier falls back to linearHdr = false and uInputMode = 0.
-      postPasses.length = 0;
       compositor.update(1, "low");
-      compositor.draw(v3d, { target: Texture.WHITE, clear: [0, 0, 0, 1], pixelRatio: 1 });
-      expect(spatialCalls.at(-1)?.linearHdr).toBe(false);
-      expect(postPasses.some((p) => p.uInputMode === 0)).toBe(true);
-
-      // Camera without post passes receives linearHdr = false even on high tier.
-      const plainCam = world.spawn();
-      const plainView = view3D({
-        camera: plainCam,
-        viewport: { x: 0, y: 0, width: 320, height: 180 },
-        clearColor: 0,
-        pose: affine3D.identity(),
-        projection: { kind: "perspective", fovY: Math.PI / 3, near: 0.1, far: 100 },
-      });
-      compositor.update(1, "high");
-      compositor.draw(plainView, { target: Texture.WHITE, clear: [0, 0, 0, 1], pixelRatio: 1 });
+      const out = {
+        target: Texture.WHITE,
+        clear: [0, 0, 0, 1] as [number, number, number, number],
+        pixelRatio: 1,
+      };
+      compositor.draw(v3d, out);
       expect(spatialCalls.at(-1)).toEqual({
-        linearHdr: false,
+        linear: true,
+        format: "rgba8unorm",
+        antialias: false,
+      });
+
+      // Pure scene operations can publish directly after the spatial transfer.
+      world.setField(camEntity, ColorAdjust, "saturation", 1);
+      compositor.update(1, "high");
+      compositor.draw(v3d, out);
+      expect(spatialCalls.at(-1)).toEqual({
+        linear: false,
         format: Texture.WHITE.source.format,
         antialias: Texture.WHITE.source.antialias,
       });

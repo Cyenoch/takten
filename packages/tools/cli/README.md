@@ -25,6 +25,7 @@ Link `@takten/cli` in a consuming project's `devDependencies` (`"@takten/cli": "
 | `takten run [dir] --steps N [--seed S] [--scene target] [--record file \| --synctest D]`                                                                            | Simulates N steps without a screen or input and prints `step N hash xxxxxxxx`. `--synctest` checks rollback, see below.                                                                                                                                                                             |
 | `takten replay <recording \| report \| .takten-repro> [dir] [--scene target] [--source disk\|session] [--expected-revision revision]`                               | Plays a recording and reports the first step whose state differs, or a problem report and its error.                                                                                                                                                                                                |
 | `takten screenshot [dir \| script.ts] [--script file.ts] [--project dir] [--out file.png] [--out-dir dir] [--step N] [--seed S] [--scene target] [--size 1280x720]` | A picture after `N` steps or after running a strongly-typed TypeScript screenshot scenario. Needs nothing on macOS, and an installed Chrome elsewhere.                                                                                                                                              |
+| `takten movie [dir] --sequence <file> --out <file.mp4> [--size WxH] [--fps N] [--seed S]`                                                                           | Exports a spatial timeline and its game audio from a frozen project revision.                                                                                                                                                                                                                       |
 | `takten check [dir] [--target name] [--files-target name] [--cursor id] [--limit N] [--frozen] [--ignore-unused-assets <glob>]`                                     | Everything that can be checked: types, scenes and other files, all of `takten audit`, and whether recordings still play the same. Writes no build.                                                                                                                                                  |
 | `takten apply <edit.json \| -> [dir]`                                                                                                                               | Runs editing commands on scenes and prefabs.                                                                                                                                                                                                                                                        |
 | `takten script <request.json \| -> [dir] --trust-scripts [--source disk\|session] [--expected-revision revision] [--apply]`                                         | Previews a trusted authoring script or commits its reviewed plan.                                                                                                                                                                                                                                   |
@@ -40,7 +41,7 @@ Exit codes: 0 success, 1 the project or the build failed, 2 wrong usage. A repla
 
 ### Selecting a project revision
 
-`dev`, `check`, `audit`, `query`, `run`, `replay` and `screenshot` use the authenticated Editor session's accepted changes when one is open. Otherwise they use saved files. Use `--source disk` to inspect saved files alongside pending edits, or `--source session` to require an open Editor. Add `--expected-revision <revision>` to require the revision from a previous result. A closed session, a changed revision or an unavailable source buffer fails the operation. Resolve the reported files or explicitly select disk.
+`dev`, `check`, `audit`, `query`, `run`, `replay`, `movie` and `screenshot` use the authenticated Editor session's accepted changes when one is open. Otherwise they use saved files. Use `--source disk` to inspect saved files alongside pending edits, or `--source session` to require an open Editor. Add `--expected-revision <revision>` to require the revision from a previous result. A closed session, a changed revision or an unavailable source buffer fails the operation. Resolve the reported files or explicitly select disk.
 
 `takten dev` keeps live reload for plain offline use. Attaching to an Editor or selecting a source or revision pins that preview until the server closes. Start a fresh preview to pick up later edits. Plain offline `check` refreshes local generated types. Attached and explicitly selected checks use a private workspace.
 
@@ -194,6 +195,23 @@ To measure a surface in a displayed 3D view, pass `--step 30 --pick-x 110 --pick
 `audit render` samples consecutive steps from `--steps`. The default headless run reports available estimates. Use `--rendered` for per-camera work, including held targets, and inspect `diagnostic.spatial` for shared geometry and texture bytes counted once across views. `diagnostic.stats.uploadBytes` covers the frame's transfers. Each sample identifies the step, state hash, cameras and evidence for each metric. A frame with `pending: true` still has content queued for later frames, such as text glyphs. A requested budget such as `--max-gpu-ms 16` fails with `actual: null` when the measurement is unavailable. MCP `audit_render` accepts `steps`, `frames`, `rendered` and `maxGpuMs`.
 
 `screenshot --json` includes the displayed step, hash and cameras for each script checkpoint and final image. Each camera identifies its World, viewport, layer mask and optional texture target. A lost device or incomplete model can make the requested frame unavailable.
+
+#### Check a light at a pixel
+
+Use `--lighting` to find the refreshed view in `diagnostic.spatial.views` and its source IDs in `lighting.lights`. Copy its World, camera, optional seat and texture target, and the selected light's domain and entity. Particle lights require the `birth` field from the same binding. A particle row without a birth ID is local to its captured frame. The coordinates are physical pixels from the view's top left. Use the capture's `lighting.width` and `lighting.height` when converting logical positions.
+
+```sh
+takten audit render --project ./game --rendered --steps 30 --seed 16 --lighting --json
+takten audit render --project ./game --rendered --steps 30 --seed 16 --lighting-pixel '{"world":"game","camera":65538,"x":320,"y":160,"light":{"domain":0,"entity":65539}}' --max-light-visibility 0.01 --json
+```
+
+Hold the camera and exposure fixed. A closed door should keep the direct response at the selected point below the limit. Open the door and verify a positive response at the same pixel. The check needs an explicit pixel request and a positive unshadowed control. The camera, light and coordinates must match the request. Headless runs only supply estimates and cannot satisfy GPU or lighting budgets. A dark control, held view or missing measurement fails the requested budget with `actual: null`. A failing sample exits with status 1. The [lighting capture fields](../../render/README.md#inspect-spatial-lighting) include candidate indices, RGB controls, cache work and probe weights.
+
+If a requested camera or pixel is missing, `lightingError` gives the reason. The audit still reports the active backend, frame measurements and costs of the refreshed views. A table-only capture excludes pixels requested by other observers in the same frame.
+
+Add `"shadowMap":true` alongside `"light"` to include 64 × 64 depth previews for a mapped spot or point light. The audit fails if the requested preview is missing. Omit the field for RGB checks alone.
+
+Use `--max-omitted-lights` for local light budget drops, `--max-suppressed-lights` for missing mandatory coverage, `--max-static-shadow-redraws` for local lights that redraw static casters and `--max-light-upload-bytes` for direct table transfers. Each limit applies to the sum across refreshed views at each step. MCP `audit_render` accepts `lighting`, `lightingPixel` as an object and the corresponding `maxLightVisibility`, `maxOmittedLights`, `maxSuppressedLights`, `maxStaticShadowRedraws` and `maxLightUploadBytes` fields.
 
 ### Inspecting 3D physics
 
@@ -677,6 +695,18 @@ game.close();
 - An asset that is missing fails the test. When a scene or prefab changed since `.takten/documents.ts` was written, `createTestGame` regenerates `.takten/documents.ts` and refreshes already-imported document exports in-place so the first test run passes; pass `{ frozen: true }` (or set `TAKTEN_FROZEN=1`) to fail with `StaleDocumentsError` when `.takten/documents.ts` had to be regenerated.
 - In a fresh clone, run `takten types` once before `bun test`. Files named for a platform, such as `share.headless.ts`, are not picked here.
 - To evaluate `.tsx` UI views with compile-time auto-reactivity in `bun test`, configure `[test]\npreload = ["@takten/build/tsx-preload"]` in `bunfig.toml` (included in `takten new` projects).
+
+### Spatial sequence movies
+
+```sh
+takten movie . --sequence assets/sequences/intro.timeline.json --out intro.mp4 --source disk --json
+```
+
+The project must bind the selected timeline to the scene in `spatial.scene` and use `webAudio()`. Install `ffmpeg` with libx264 and AAC, plus `ffprobe`, on PATH. The output is a new file relative to the working directory. The Timeline editor uses the accepted session revision and writes to `.takten/exports/movies/`.
+
+The defaults are `--size 1920x1080 --fps 30 --seed 2026`. Both dimensions must be even and between 2 and 4096. Use an integer frame rate up to 120 and no higher than the game's step rate. A movie can last up to ten minutes at up to 240 simulation steps per second.
+
+The game starts at step zero in isolated storage. The exporter runs every step through the last one before handoff, including steps between output pictures. The MP4 contains H.264 video in BT.709 and 48 kHz stereo AAC. Use `--json` for the selected revision, launch, frame and sample counts, each picture's step and state hash, and each audio source's scheduled step and sample. Interrupting a capture removes its temporary files.
 
 ### Scripted screenshots and `@takten/build/play`
 

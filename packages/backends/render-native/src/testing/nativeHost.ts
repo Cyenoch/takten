@@ -14,6 +14,7 @@ export function makeFakeRenderBindings() {
     idxBytes: number;
     cmds: Uint32Array;
     cmdCount: number;
+    canvas: [number, number];
   }[] = [];
 
   const bindings: NativeHostBindings = {
@@ -28,6 +29,7 @@ export function makeFakeRenderBindings() {
     setTextInput() {},
     clipboardGet: () => 0,
     clipboardSet() {},
+    prepareSpatialPost: () => 0,
     registerShader(_host, id, wgslBytes, flags) {
       shaders.push({ id, wgsl: new TextDecoder().decode(wgslBytes), flags });
       return 0;
@@ -44,7 +46,20 @@ export function makeFakeRenderBindings() {
     destroyTexture(_host, texId) {
       textures.delete(texId);
     },
-    submitFrame(_host, clearR, clearG, clearB, clearA, ubo, vtx, idx, cmds, cmdCount) {
+    submitFrame(
+      _host,
+      clearR,
+      clearG,
+      clearB,
+      clearA,
+      ubo,
+      vtx,
+      idx,
+      cmds,
+      cmdCount,
+      canvasWidth,
+      canvasHeight,
+    ) {
       const uboCopy = ubo.slice();
       const vtxCopy = vtx.slice();
       submits.push({
@@ -56,6 +71,7 @@ export function makeFakeRenderBindings() {
         idxBytes: idx.byteLength,
         cmds: cmds.slice(0, cmdCount * CMD_STRIDE_WORDS),
         cmdCount,
+        canvas: [canvasWidth, canvasHeight],
       });
       return 0;
     },

@@ -19,8 +19,11 @@ import { Effect, FiberSet, Option, SubscriptionRef } from "effect";
 
 import { Effects, type LoadBytes } from "./effects";
 import { DecodedMusic } from "./music";
+import { OfflineAudio, type OfflineMix } from "./offline";
+import type { EffectsContext } from "./context";
 
 export type { EffectsContext } from "./context";
+export { OfflineAudio, OfflineMix, MIX_RATE, type MixOnset } from "./offline";
 export { Effects, type EffectsOptions, type LoadBytes } from "./effects";
 
 const log = logger("audio");
@@ -81,6 +84,32 @@ export function webAudio(options: WebAudioOptions = {}): AudioBackend<never, Ass
             new Error("[audio-webaudio] needs Platform in Context or options.loadBytes"),
           );
         }
+        const mix = Option.getOrUndefined(yield* Effect.serviceOption(OfflineAudio));
+        const makeEffects = (context: EffectsContext) =>
+          Effects.make({
+            name: "audio-webaudio",
+            context,
+            host,
+            assets,
+            loadBytes:
+              platform?.prepareAsset && !options.loadBytes
+                ? (path) => platform.prepareAsset!(path).pipe(Effect.andThen(() => loadBytes(path)))
+                : loadBytes,
+            now: mix ? () => mix.seconds * 1000 : () => performance.now(),
+            ...(mix && {
+              onStart: (id: VoiceId, start: VoiceStart, at: number) => mix.sound(id, start, at),
+            }),
+            ...(options.maxConcurrentDecodes !== undefined && {
+              maxConcurrentDecodes: options.maxConcurrentDecodes,
+            }),
+          });
+        if (mix) {
+          const context = mix.open();
+          const effects = yield* makeEffects(context);
+          const runMusic = yield* FiberSet.makeRuntimePromise();
+          return new WebAudioDevice(context, effects, host.levels, runMusic, { mix });
+        }
+
         const gestures = options.gestures ?? window;
         const page = options.page ?? document;
         let closed = false;
@@ -94,20 +123,7 @@ export function webAudio(options: WebAudioOptions = {}): AudioBackend<never, Ass
               );
             }),
         );
-        const effects = yield* Effects.make({
-          name: "audio-webaudio",
-          context: ctx,
-          host,
-          assets,
-          loadBytes:
-            platform?.prepareAsset && !options.loadBytes
-              ? (path) => platform.prepareAsset!(path).pipe(Effect.andThen(() => loadBytes(path)))
-              : loadBytes,
-          now: () => performance.now(),
-          ...(options.maxConcurrentDecodes !== undefined && {
-            maxConcurrentDecodes: options.maxConcurrentDecodes,
-          }),
-        });
+        const effects = yield* makeEffects(ctx);
         const hiddenRef = yield* SubscriptionRef.make(page.hidden);
         const onlineRef = platform?.online ?? (yield* SubscriptionRef.make(true));
         const signals: RetrySignals = {
@@ -155,25 +171,38 @@ export function webAudio(options: WebAudioOptions = {}): AudioBackend<never, Ass
         });
         syncRunning();
 
-        return new WebAudioDevice(
-          ctx,
+        return new WebAudioDevice(ctx, effects, host.levels, runMusic, {
           page,
-          effects,
-          host.levels,
           signals,
-          runMusic,
-          (suspended) => {
+          setTimelineSuspended(suspended) {
             timelineSuspended = suspended;
             return syncRunning(!suspended);
           },
-        );
+        });
       }),
   };
 }
 
+type Output =
+  | { readonly mix: OfflineMix }
+  | {
+      readonly page: { readonly hidden: boolean };
+      readonly signals: RetrySignals;
+      setTimelineSuspended(suspended: boolean): Promise<boolean>;
+    };
+
 class WebAudioDevice implements AudioDevice {
   get hostSuspended() {
-    return this.page.hidden;
+    return "page" in this.target && this.target.page.hidden;
+  }
+
+  get outputReady() {
+    return !this.hostSuspended && this.ctx.state === "running";
+  }
+
+  setTimelineSuspended(suspended: boolean) {
+    if ("page" in this.target) return this.target.setTimelineSuspended(suspended);
+    return undefined;
   }
 
   get output() {
@@ -183,17 +212,15 @@ class WebAudioDevice implements AudioDevice {
   readonly musicLookahead = 0.2;
 
   constructor(
-    private readonly ctx: AudioContext,
-    private readonly page: { readonly hidden: boolean },
+    private readonly ctx: EffectsContext,
     private readonly effects: Effects,
     private readonly levels: SoundLevels,
-    private readonly signals: RetrySignals,
     private readonly runMusic: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>,
-    readonly setTimelineSuspended: (suspended: boolean) => Promise<boolean>,
+    private readonly target: Output,
   ) {}
 
   prepareSounds(handles: readonly number[]) {
-    return this.effects.prepareSounds(handles, "web", () => !this.page.hidden);
+    return this.effects.prepareSounds(handles, "web", () => !this.hostSuspended);
   }
 
   startVoice(voice: VoiceId, start: VoiceStart): void {
@@ -222,19 +249,23 @@ class WebAudioDevice implements AudioDevice {
   }
 
   openMusic(paths: readonly string[]): Promise<MusicTrack> {
-    return this.runMusic(
+    const { target } = this;
+    const opened = this.runMusic(
       Effect.forEach(
         paths,
-        (path) =>
-          // The assets do not know music, so nobody else tries again.
-          retryDownload(this.effects.decode(path), { signals: this.signals }).pipe(
+        (path) => {
+          const decode = this.effects.decode(path);
+          const load =
+            "mix" in target ? decode : retryDownload(decode, { signals: target.signals });
+          return load.pipe(
             Effect.mapError(
               (cause) =>
                 new Error(`[audio-webaudio] cannot load music "${path}": ${String(cause)}`, {
                   cause,
                 }),
             ),
-          ),
+          );
+        },
         { concurrency: "unbounded" },
       ).pipe(
         Effect.map((buffers) => {
@@ -246,10 +277,13 @@ class WebAudioDevice implements AudioDevice {
             this.effects.busNode(DEFAULT_BUSES.music),
             buffers,
             trims,
+            "mix" in target ? (start) => target.mix.music(paths, start) : undefined,
           );
         }),
       ),
     );
+    if ("mix" in target) target.mix.loading(opened);
+    return opened;
   }
 }
 

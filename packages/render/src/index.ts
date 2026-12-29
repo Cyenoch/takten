@@ -22,6 +22,7 @@ export {
   FRAME_ORDER,
   Render,
   RenderBase,
+  type FrameDiagnosticHandle,
   trackRenderTimeline,
   type RenderApi,
   type RenderVariant,
@@ -58,6 +59,10 @@ export {
   type LifetimeKind,
   type LifetimeSample,
   type ParticleOutputDiagnostic,
+  SpatialSurfaceCapture,
+  type SpatialDecalDiagnostic,
+  type SpatialSurfaceDiagnostic,
+  type SpatialMaterialPath,
   type RenderDiagnosticSummary,
   type RenderFrameDiagnostic,
   type RenderPassRecord,
@@ -70,6 +75,19 @@ export {
   type ViewCost,
 } from "./diagnostics";
 export type { DrawnPart } from "./drawnPart";
+export {
+  DepthOfField,
+  bloomLevels,
+  resolveSpatialAA,
+  spatialAACapabilities,
+  spatialCameraPost,
+  spatialExposure,
+  spatialQualityDiagnostic,
+  type SpatialCameraPost,
+  type SpatialQualityDiagnostic,
+  type SpatialAA,
+  type SpatialAAPolicy,
+} from "./spatialQuality";
 export {
   buildRenderGraph,
   physicalSpecKey,
@@ -106,6 +124,7 @@ export {
   ColorAdjust,
   Crt,
   Pixelate,
+  isSpatialDisplayPass,
   planPost,
   planPostInto,
   POST_EFFECTS,
@@ -173,12 +192,18 @@ export {
   type PrefabPortraitSourceSnapshot,
   type ResolvedPortraitPadding,
 } from "./prefabPortrait";
+export { LightClusters } from "./lightClusters";
+export { LightFrustum } from "./lightFrustum";
+export { spotConeLimit } from "./spotCone";
+export * from "./lightingDiagnostic";
 export {
+  clusteredLightLimits,
   effectLimits,
   pickQuality,
   Quality,
   qualityLevel,
   qualityRenderProfile,
+  requiredShadowLimits,
   spatialAnisotropy,
   spatialLightLimits,
   spatialOcclusionLimits,
@@ -218,6 +243,7 @@ export {
   type ShaderDef,
   type SurfaceProgram,
   type UniformWriter,
+  shoreRippleSlots,
   surfaceHandle,
   type SpatialMaterialValues,
   sampleSpatialMaterial,
@@ -254,6 +280,7 @@ export {
   type View3D,
   type ViewRef,
   type Projection3D,
+  type SpatialCameraSample,
   type SpatialRange,
 } from "./view";
 export {

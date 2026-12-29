@@ -27,6 +27,7 @@ import { Effect, Result, Schema } from "effect";
 import { getRenameAtomicAtOverride } from "./pathPolicyRenameHook";
 import { getPosixOps } from "./publishDir";
 import { AT_FDCWD, renameAtomic, renameAtomicAt } from "./renames";
+import { sameVersion, versionOf, type FileVersion } from "./watch";
 import {
   FileChangedError,
   isRecoveryBackupFileName,
@@ -791,6 +792,7 @@ export interface ReadRegularFileOptions {
 export interface RegularFileReadMeta {
   readonly bytes: Buffer;
   readonly identity: FileIdentity;
+  readonly version: FileVersion;
 }
 
 const POSIX_O_CLOEXEC =
@@ -984,13 +986,28 @@ function openRegularFileFdPosixAt(
  * Opens `absPath` with `O_RDONLY | O_NONBLOCK | O_NOFOLLOW` (and `openat` directory-fd walking from
  * `options.boundaryRoot` on POSIX), verifies `fstat(fd).isFile()` + optional `(dev, ino)` identity
  * on the SAME open descriptor, and enforces `maxBytes` before and after reading.
+ * Passing the last accepted version returns null on a match, after all open and access checks.
  */
+export function readRegularFileWithMeta(
+  absPath: string,
+  maxBytes?: number,
+  reportPath?: string,
+  options?: ReadRegularFileOptions,
+): Result.Result<RegularFileReadMeta, RegularFileReadError>;
+export function readRegularFileWithMeta(
+  absPath: string,
+  maxBytes: number,
+  reportPath: string,
+  options: ReadRegularFileOptions,
+  ifChangedSince: FileVersion | undefined,
+): Result.Result<RegularFileReadMeta | null, RegularFileReadError>;
 export function readRegularFileWithMeta(
   absPath: string,
   maxBytes: number = MAX_CODE_FILE_BYTES,
   reportPath: string = absPath,
   options?: ReadRegularFileOptions,
-): Result.Result<RegularFileReadMeta, RegularFileReadError> {
+  ifChangedSince?: FileVersion,
+): Result.Result<RegularFileReadMeta | null, RegularFileReadError> {
   let fd: number;
   if (options?.boundaryRoot !== undefined && isPosixPlatform) {
     const opened = openRegularFileFdPosixAt(options.boundaryRoot, absPath, reportPath);
@@ -1074,6 +1091,8 @@ export function readRegularFileWithMeta(
         }),
       );
     }
+    const version = versionOf(st);
+    if (ifChangedSince && sameVersion(version, ifChangedSince)) return Result.succeed(null);
     const bytes = readFileSync(fd);
     if (bytes.byteLength > maxBytes) {
       return Result.fail(
@@ -1084,7 +1103,16 @@ export function readRegularFileWithMeta(
         }),
       );
     }
-    return Result.succeed({ bytes, identity: actualIdentity });
+    if (!sameVersion(version, fstatSync(fd, { bigint: true }))) {
+      return Result.fail(
+        new RegularFileReadError({
+          path: reportPath,
+          reason: "identity-changed",
+          detail: "file changed while reading",
+        }),
+      );
+    }
+    return Result.succeed({ bytes, identity: actualIdentity, version });
   } catch (cause) {
     return Result.fail(
       new RegularFileReadError({

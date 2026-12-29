@@ -15,6 +15,7 @@ import { AnimatorContract } from "./layer";
 import { Animations, type MachineHandle } from "./library";
 import type { Machine } from "./machine";
 import type { EnumParamDef, MachineParamsSchema } from "./machineDef";
+import type { ModelContactResult, ModelContact3D } from "./modelContacts";
 import type { ModelControlResult } from "./modelIk";
 import { SocketAttachment3D } from "./modelPlayback";
 import type { ModelSceneData } from "./modelData";
@@ -64,7 +65,17 @@ export interface SampledModelPose {
   readonly byIndex: ReadonlyMap<number, JointPose>;
   readonly sockets: ReadonlyMap<string, Readonly<Affine3D>>;
   readonly results: readonly ModelControlResult[];
+  readonly contacts: readonly ModelContactResult[];
   readonly sampledChannels: number;
+}
+
+/** Supply this actor's constraints before the presentation pose pass. Pass [] to release them. */
+export function setPresentationContacts(
+  target: PresentationAnimationTarget,
+  entity: EntityId,
+  contacts: readonly ModelContact3D[],
+): void {
+  target.animator.models.setContacts(entity, contacts);
 }
 
 /** Borrow the current model-space pose until the next evaluation. Omit alpha for fixed-step gameplay. */

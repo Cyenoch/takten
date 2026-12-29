@@ -166,6 +166,31 @@ const png = await Effect.runPromise(
 
 Closing the Effect `Scope` releases the WebView, ephemeral HTTP server, and project host even if a step or capture fails.
 
+### Export a spatial sequence
+
+```ts
+import { exportMovie, openPlayHost } from "@takten/build/play";
+import { Effect } from "effect";
+
+const movie = await Effect.runPromise(
+  Effect.scoped(
+    Effect.gen(function* () {
+      const host = yield* openPlayHost(import.meta.dir);
+      return yield* exportMovie(host, {
+        file: "assets/sequences/intro.timeline.json",
+        out: "intro.mp4",
+      });
+    }),
+  ),
+);
+```
+
+Use an existing snapshot host to export a frozen editor revision. The movie starts the scene declared by the sequence. Bind the sequence and its current simulation step through `Animations.bindSpatialSequence` and use the Web Audio backend. A changed binding or a mismatched step fails the export.
+
+`MOVIE_DEFAULTS` is also available from the browser entry point `@takten/build/runtime`. Picture `i` displays step `floor(i * stepRate / fps)`. All intervening steps present and play sounds in the same run. The soundtrack covers the full final picture interval. The optional `progress` callback reports preparation, completed pictures, encoding and verification. Interrupt the Effect to cancel and release the WebView and encoder.
+
+The host needs `ffmpeg` with libx264 and AAC, and `ffprobe`. The verified file is installed at a new destination. The result includes the launch, camera and hash evidence for each picture, and source positions in samples at 48 kHz.
+
 ## `@takten/build/tsx-preload`
 
 Add `@takten/build/tsx-preload` to `[test]` in `bunfig.toml` so `bun test` runs `.tsx`/`.jsx` UI views with the same compile-time auto-reactive tracking used by `takten dev` and `takten build`:

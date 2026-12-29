@@ -1,11 +1,15 @@
 import {
   ArrayElementNode,
   type BufferNode,
+  IrradianceNode,
+  type LightingNode,
   type MeshStandardNodeMaterial,
   type Node,
+  type NodeBuilder,
 } from "three/webgpu";
 import {
   buffer,
+  context,
   float,
   Fn,
   If,
@@ -60,27 +64,31 @@ export function installIndoorGPU(material: MeshStandardNodeMaterial, table: Floa
     return visibility;
   });
 
-  // Three accumulates hemisphere and environment terms before the physical model
-  // evaluates its indirect lobes. Keep its material-specific model and AO response.
-  const key = material.customProgramCacheKey;
-  // A preview scene may be prepared while the current scene is still displayed.
-  // Their node graphs must keep separate uniforms even with identical shader code.
-  material.customProgramCacheKey = () => key.call(material) + "/indoor/" + rows.id;
-  const setup = material.setupLightingModel;
-  material.setupLightingModel = () => {
-    const model = setup.call(material);
-    const indirect = model.indirect;
-    model.indirect = (builder) => {
-      const sky = transmission().toVar();
-      const { irradiance, radiance } = builder.context as {
-        irradiance: Node<"vec3">;
-        radiance: Node<"vec3">;
-      };
-      irradiance.mulAssign(sky);
-      radiance.mulAssign(sky);
-      (model.clearcoatRadiance as Node<"vec3"> | null)?.mulAssign(sky);
-      indirect.call(model, builder);
-    };
-    return model;
+  const indoor = { tkSky: transmission() };
+  material.contextNode = material.contextNode
+    ? context(material.contextNode, indoor)
+    : context(indoor);
+}
+
+/** Called by the scene's LightsNode before the physical material evaluates its indirect lobes. */
+export function setupIndoorLightsGPU(
+  builder: NodeBuilder,
+  nodes: LightingNode[],
+  setup: (lights: LightingNode[]) => void,
+) {
+  const { tkSky, irradiance, radiance, lightingModel } = builder.context as {
+    tkSky?: Node<"float">;
+    irradiance: Node<"vec3">;
+    radiance: Node<"vec3">;
+    lightingModel: { clearcoatRadiance?: Node<"vec3"> };
   };
+  if (!tkSky) return setup(nodes);
+  // The material light map or probe already accounts for its local occluders.
+  const baked = nodes.find((node) => node instanceof IrradianceNode);
+  setup(baked ? nodes.filter((node) => node !== baked) : nodes);
+  const sky = tkSky.toVar();
+  irradiance.mulAssign(sky);
+  radiance.mulAssign(sky);
+  lightingModel.clearcoatRadiance?.mulAssign(sky);
+  baked?.build(builder);
 }

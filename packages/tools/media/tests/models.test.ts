@@ -189,8 +189,20 @@ test("both scenes can target the same second joint and public aliases avoid auth
   validateModelSelection3D(path, model, { scene: "scene_1", clip: "Move" });
 });
 
+function roots(json: GLTF.IGLTF, data: Buffer[]) {
+  const plant = json.meshes![0]!.primitives[0]!;
+  const heights = json.accessors!.length;
+  json.accessors!.push({ bufferView: 9, componentType: 5126, type: "SCALAR", count: 3 });
+  plant.attributes = { ...plant.attributes, _TAKTEN_FOLIAGE: heights };
+  data[9]!.writeFloatLE(0.75, 8);
+}
+
 test("dev imports a complete generation with rigid props and an animated neighbor", async () => {
-  const { assets, project: opened, root } = await project("props", plugin, { [source]: fixture() });
+  const {
+    assets,
+    project: opened,
+    root,
+  } = await project("props", plugin, { [source]: fixture(roots) });
   expect(assets.kinds(opened).get("model3d")).toEqual([path]);
   const blob = await assets.read(opened, path);
   const model = readModelDescriptor3D(path, await blob!.json());
@@ -234,6 +246,8 @@ test("dev imports a complete generation with rigid props and an animated neighbo
   expect(resources["2.jpg"]).toEqual(new Uint8Array(jpg));
   const io = new NodeIO().registerExtensions(ALL_EXTENSIONS);
   const doc = await io.readJSON({ json, resources });
+  const plant = doc.getRoot().listMeshes()[0]!.listPrimitives()[0]!;
+  expect(plant.getAttribute("_TAKTEN_FOLIAGE")!.getArray()).toEqual(new Float32Array([0, 0, 0.75]));
   const batch = doc.getRoot().listNodes()[0]!.getExtension<InstancedMesh>(instance)!;
   expect(batch.getAttribute("TRANSLATION")!.getCount()).toBe(3);
   expect(batch.getAttribute("TRANSLATION")!.getElement<number[]>(2, [])).toEqual([4, 0, 0]);
@@ -258,6 +272,13 @@ test("invalid sources fail at the indexed binding before publishing", async () =
     await expect(assets.readImport(opened, path)).rejects.toThrow(where);
   }
   await reject((json) => (json.accessors![0]!.count = 4), /props\.glb.*accessors\/0/);
+  await reject((json) => {
+    json.meshes![0]!.primitives[0]!.attributes._TAKTEN_FOLIAGE = 4;
+  }, /primitives\[0\].*_TAKTEN_FOLIAGE.*FLOAT SCALAR/);
+  await reject((json, data) => {
+    roots(json, data);
+    data[9]!.writeFloatLE(-0.2, 4);
+  }, /primitives\[0\].*_TAKTEN_FOLIAGE\[1\].*nonnegative/);
   await reject(
     (json) => json.extensionsUsed!.push("KHR_materials_transmission"),
     /extensionsUsed\[5\].*KHR_materials_transmission/,
@@ -433,7 +454,7 @@ test("external image and buffer URIs fail without a request", async () => {
   }
 });
 
-test("a cached model still checks the effective material and both clip selectors during a build", async () => {
+test("a cached model still checks the part, material and both clips during a build", async () => {
   const game = `import { assetsPlugin } from "@takten/assets";
 import { createApp } from "@takten/core";
 import { graphics3D } from "@takten/graphics3d";
@@ -450,12 +471,13 @@ import { authoring as transform } from "@takten/transform/authoring";
 import { authoring as camera } from "@takten/camera/authoring";
 import { authoring as graphics } from "@takten/graphics3d/authoring";
 export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).use(transform,camera,graphics);`;
-  const stage = (slot: string, clip2: string) =>
+  const stage = (slot: string, clip2: string, part = "handle", skin?: string) =>
     JSON.stringify({
       entities: {
         prop: {
           Transform3D: {},
-          Model3D: { source: path },
+          Model3D: { source: path, skin },
+          Outline3D: { part },
           Surface3D: { slot, alphaMode: "blend" },
           ModelAnimation3D: { clip: "clip_0", clip2 },
         },
@@ -463,7 +485,14 @@ export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).u
     });
   const file = "scenes/main.scene";
   const { build, run, root } = await project("override", plugin, {
-    [source]: fixture(),
+    [source]: fixture((json) => {
+      json.meshes![0]!.primitives[0]!.extras = {
+        taktenParts: [{ part: "handle", start: 0, count: 3 }],
+      };
+    }),
+    "assets/skin.glb": fixture((json) => {
+      json.meshes![0]!.primitives[0]!.extras = { taktenPart: "strap" };
+    }),
     "src/main.ts": game,
     "src/authoring.ts": authoring,
     [file]: stage("material_1", ""),
@@ -471,6 +500,12 @@ export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).u
   const release = await Effect.runPromise(build.stage("web", join(root, "web")));
   expect(release.problems).toEqual([]);
   expect(release.modules.join("\n")).not.toMatch(/gltf-validator|@gltf-transform/);
+  await Bun.write(join(root, file), stage("material_1", "", "strap", "skin.glb"));
+  await run("web");
+  await Bun.write(join(root, file), stage("material_1", "", "handle", "skin.glb"));
+  await expect(run("web")).rejects.toThrow(/main\.scene.*prop.*Outline3D.part.*handle/);
+  await Bun.write(join(root, file), stage("material_1", "", "missing"));
+  await expect(run("web")).rejects.toThrow(/main\.scene.*prop.*Outline3D.part.*missing/);
   await Bun.write(join(root, file), stage("Paint", ""));
   await expect(run("web")).rejects.toThrow(/main\.scene.*prop.*Surface3D.*Paint/);
   await Bun.write(join(root, file), stage("material_1", "Invalid"));

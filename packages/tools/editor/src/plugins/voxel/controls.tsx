@@ -1,7 +1,7 @@
 import * as stylex from "@stylexjs/stylex";
 import { maxVoxelAxis, type VoxelAxis, type VoxelPoint } from "@takten/voxel";
 import { t } from "../../client/api";
-import { Button, AxisField, FieldLabel, FieldRow, NumberField, Select } from "../../ui";
+import { Button, AxisField, dragValue, FieldLabel, FieldRow, NumberField, Select } from "../../ui";
 import { color, radius, size, space } from "../../ui/tokens.stylex";
 
 import { axes, dimensions, point } from "./model";
@@ -51,10 +51,6 @@ export const styles = stylex.create({
     boxShadow: `inset 0 0 0 1px ${color.outline}`,
   }),
 });
-
-export function dragValue<T>(value: T, update: (next: T) => void) {
-  return { update, commit() {}, bail: () => update(value) };
-}
 
 export function NumberControl({
   label,

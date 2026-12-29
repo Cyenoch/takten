@@ -13,6 +13,7 @@ import {
   refreshTransform3D,
   reparent3D,
   sampleTransform3D,
+  setPreviewOffsets3D,
   Transform2D,
   Transform3D,
   StaticTransform3D,
@@ -22,6 +23,69 @@ import {
 } from "./index";
 
 const quarter = { qz: Math.SQRT1_2, qw: Math.SQRT1_2 };
+
+test.each(["simulation", "presentation"] as const)(
+  "edit preview translations follow the nearest branch with %s storage",
+  (storage) => {
+    const app = buildTestApp(
+      createApp({ maxEntities: 8, presentationEntities: 8 })
+        .use(transform3D({ storage }))
+        .includePresentationComponentsInPreview(),
+    );
+    const { world } = app;
+    const root = world.spawn();
+    addTransform3D(world, root, { ...quarter, x: 3, y: 2, scaleX: 2 });
+    const group = world.spawn();
+    world.relate(group, ChildOf, root);
+    const child = world.spawn();
+    world.relate(child, ChildOf, group);
+    addTransform3D(world, child, { x: 1 });
+    const before = world.snapshot();
+    const offsets = new Map([[root, { x: 2, y: 0.75, z: -1 }]]);
+    setPreviewOffsets3D(app, offsets);
+    const out = affine3D.identity();
+    for (const alpha of [0, 0.5, 1]) {
+      expect(sampleTransform3D(world, child, alpha, out)).toBe(out);
+      expect(out.m03).toBeCloseTo(5);
+      expect(out.m13).toBeCloseTo(4.75);
+      expect(out.m23).toBe(-1);
+    }
+    expect(currentTransform3D(world, child).m13).toBeCloseTo(4);
+    offsets.set(child, { x: 0, y: 0, z: 0 });
+    setPreviewOffsets3D(app, offsets);
+    expect(sampleTransform3D(world, child, 1).m13).toBeCloseTo(4);
+    expect(world.snapshot()).toEqual(before);
+    world.restore(before);
+    expect(sampleTransform3D(world, root, 1).m13).toBe(2);
+  },
+);
+
+test("preview offsets translate the interpolated display without changing other branches or Play", () => {
+  const app = buildTestApp(
+    createApp({ maxEntities: 8 })
+      .use(transform3D())
+      .system("update", "move", ({ world }) => () => {
+        world.set(root, Transform3D, { x: 8 });
+        world.set(other, Transform3D, { x: 4 });
+      })
+      .includePresentationComponentsInPreview(),
+  );
+  const { world } = app;
+  const root = world.spawn();
+  const other = world.spawn();
+  addTransform3D(world, root);
+  addTransform3D(world, other);
+  app.step();
+  expect(sampleTransform3D(world, root, 0.5).m03).toBe(4);
+  const offsets = new Map([[root, { x: 1, y: 0, z: 0 }]]);
+  setPreviewOffsets3D(app, offsets);
+  expect(sampleTransform3D(world, root, 0.5).m03).toBe(5);
+  expect(sampleTransform3D(world, other, 0.5).m03).toBe(2);
+  setPreviewOffsets3D(app);
+  expect(sampleTransform3D(world, root, 0.5).m03).toBe(4);
+  const play = buildTestApp(createApp({ maxEntities: 8 }).use(transform3D()));
+  expect(() => setPreviewOffsets3D(play, offsets)).toThrow(/editor preview/);
+});
 
 test("a deferred transform satisfies spatial requirements and a same-tick reload preserves interpolation", () => {
   const config = createApp({ maxEntities: 8, defaultPlugins: [transform3D()] });

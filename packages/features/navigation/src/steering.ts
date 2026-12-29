@@ -1,4 +1,11 @@
-import { NULL_ENTITY, entitySlot, isNullEntity, type Cursor, type EntityId } from "@takten/ecs";
+import {
+  NULL_ENTITY,
+  entitySlot,
+  isNullEntity,
+  type Cursor,
+  type EntityId,
+  type World,
+} from "@takten/ecs";
 import type { App } from "@takten/core";
 import { easeVelocity } from "./velocity";
 import { detHypot, type Vec2 } from "@takten/math";
@@ -21,7 +28,9 @@ import {
   NavWaypointReached,
 } from "./components";
 import {
+  NavigationCache,
   NavigationInternals,
+  type NavigationDevice,
   type FlowGoal,
   type FlowTarget,
   type PathBuffer,
@@ -107,13 +116,14 @@ export function createSteering(
     link: 0,
     exitX: 0,
     exitY: 0,
+    exitFloor: 0,
     partial: false,
     node: -1,
     nodes: 0,
     whole: false,
   };
   const point: Vec2 = { x: 0, y: 0 };
-  const goal = { x: 0, y: 0, layers: 0, radius: 0 };
+  const goal = { x: 0, y: 0, floor: 0, layers: 0, radius: 0 };
 
   const isDue = () => a.searchAt !== 0 && a.searchAt <= step;
   const searchBy = (e: EntityId, when: number, why: SearchReason) => {
@@ -131,22 +141,23 @@ export function createSteering(
   const search = (e: EntityId, x: number, y: number): boolean => {
     if (a.searchAt === 0 || a.searchAt > step) a.searchAt = step;
     if (!searching.hasNodes || !isNullEntity(searching.agent)) return false;
-    searching.begin(e, x, y, a.goalX, a.goalY, a.layers, a.radius, a.partial);
+    searching.begin(e, x, y, a);
     return goOn(e);
   };
 
   /** Goes on with the search of an agent, which is the one at hand. False when it has to wait for the next step. */
   const goOn = (e: EntityId): boolean => {
     const { path } = searching;
-    const { fromX, fromY, toX, toY, layers, radius } = searching.current;
+    const { fromX, fromY, floor, toX, toY, goalFloor, layers, radius } = searching.current;
     const found = searching.advance();
     if (found === undefined) return false;
     searches++;
     a.pathNone = !found;
     a.pathPartial = found && path.partial;
-    a.pathStart = device.regionAt(fromX, fromY, layers, radius);
+    a.pathStart = device.regionAt(fromX, fromY, layers, radius, floor);
     a.pathGoalX = toX;
     a.pathGoalY = toY;
+    a.pathGoalFloor = goalFloor;
     a.searchAt = 0;
     a.flowing = false;
     a.pathLayers = layers;
@@ -159,6 +170,12 @@ export function createSteering(
   };
 
   const forgetPath = () => {
+    // Keep the departure of a crossing in progress, as flow agents do.
+    if (!a.pathNone && !isNullEntity(a.link)) {
+      a.endX = cornerX(a, a.corner - 2);
+      a.endY = cornerY(a, a.corner - 2);
+      a.endFloor = a.floor;
+    }
     a.pathNone = true;
     a.pathStart = -1;
     a.flowing = false;
@@ -166,53 +183,78 @@ export function createSteering(
     a.cornerCount = 0;
   };
 
+  const wayClosed = (e: EntityId) => {
+    // The next search may have to wait. Stop following the invalid route immediately.
+    forgetPath();
+    searchBy(e, step, "way closed");
+  };
+
+  const sameBody = (layers = a.pathLayers, radius = a.pathRadius) =>
+    layers === a.layers && radius === a.radius;
+
   /** After the map has changed: searches at once when the way is closed, and later when a shorter one may have opened. */
   const checkPath = (e: EntityId) => {
     const { goalX, goalY, layers, radius } = a;
     const later = step + 1 + (entitySlot(e) % SPREAD);
+    const onLink = !isNullEntity(a.link);
+    const startFloor = onLink ? a.linkFloor : a.floor;
+    const opened = changes.openedFrom(startFloor, layers, radius);
     if (a.pathNone) {
-      if (a.pathStart >= 0 && changes.opened) searchBy(e, later, "maybe a shorter way");
+      if (a.pathStart >= 0 && opened) searchBy(e, later, "maybe a shorter way");
       return;
     }
-    const onLink = !isNullEntity(a.link);
     const startX = onLink ? a.linkX : t.x;
     const startY = onLink ? a.linkY : t.y;
     let cost = 0;
     let length = 0;
     let links = 0;
     let touched = false;
-    for (let pass = changes.opened ? 1 : 0; pass < 2; pass++) {
+    for (let pass = opened ? 1 : 0; pass < 2; pass++) {
       // Only agents whose path leads through a change look at its cost, unless something has opened.
       let x = startX;
       let y = startY;
+      let floor = startFloor;
       for (let i = a.corner; i <= a.cornerCount; i++) {
         const nx = cornerX(a, i);
         const ny = cornerY(a, i);
-        const crosses = changes.crosses(x, y, nx, ny, radius);
+        const nextFloor = cornerFloor(a, i);
+        const link = linkTo(a, i);
+        const crosses = isNullEntity(link)
+          ? changes.crosses(x, y, nx, ny, radius, floor)
+          : changes.crosses(x, y, x, y, radius, floor) ||
+            changes.crosses(nx, ny, nx, ny, radius, nextFloor);
         touched ||= crosses;
         if (pass === 1) {
-          const way = detHypot(nx - x, ny - y);
-          const link = linkTo(a, i);
           if (isNullEntity(link)) {
-            const leg = device.legCost(x, y, nx, ny, layers, radius);
-            if (crosses && leg === Infinity) return searchBy(e, step, "way closed");
+            const leg = device.legCost(x, y, nx, ny, layers, radius, floor);
+            if (crosses && leg === Infinity) return wayClosed(e);
             cost += leg;
-            length += way;
+            length += detHypot(nx - x, ny - y);
           } else {
-            if (crosses) return searchBy(e, step, "way closed");
-            links += world.getField(link, NavLink, "enterCost");
-            links += world.getField(link, NavLink, "travelCost") * way;
+            const current = crossing(device, a, link, x, y, floor, nx, ny, nextFloor);
+            if (!current) return wayClosed(e);
+            links += current.cost;
           }
         }
         x = nx;
         y = ny;
+        floor = nextFloor;
       }
       if (!touched) break;
     }
     const dearer = touched && cost > length * (1 + 1e-6);
-    const closer = a.pathPartial
-      ? changes.opened
-      : changes.mayShorten(startX, startY, goalX, goalY, cost + links + a.pathLeft, radius);
+    const closer =
+      opened &&
+      (a.pathPartial ||
+        changes.mayShorten(
+          startX,
+          startY,
+          goalX,
+          goalY,
+          cost + links + a.pathLeft,
+          layers,
+          radius,
+        ));
     if (dearer || closer) searchBy(e, later, dearer ? "way costs more" : "maybe a shorter way");
   };
 
@@ -225,7 +267,13 @@ export function createSteering(
       const agent = agents.seek(i);
       if (!isDue() || a.status === NAV_IDLE || a.status === NAV_ARRIVED) continue;
       if (!isNullEntity(a.link)) continue;
-      if (agent === last) lastIndex = i;
+      if (
+        agent === last &&
+        a.floor === searching.current.floor &&
+        a.goalFloor === searching.current.goalFloor &&
+        sameBody(searching.current.layers, searching.current.radius)
+      )
+        lastIndex = i;
       else queue.push({ agent, index: i, since: a.searchAt });
     }
     if (lastIndex >= 0) {
@@ -235,7 +283,7 @@ export function createSteering(
     queue.sort((p, q) => p.since - q.since || p.agent - q.agent);
     for (const { agent, index } of queue) {
       agents.seek(index);
-      const region = device.regionAt(t.x, t.y, a.layers, a.radius);
+      const region = device.regionAt(t.x, t.y, a.layers, a.radius, a.floor);
       if (region >= 0 && !search(agent, t.x, t.y)) return;
     }
   };
@@ -245,24 +293,30 @@ export function createSteering(
     if (a.mode !== NAV_FLOW) return undefined;
     goal.x = a.goalX;
     goal.y = a.goalY;
+    goal.floor = a.goalFloor;
     goal.layers = a.layers;
     goal.radius = a.radius;
     return flows.goalOf(goal);
   };
 
   const isStale = (e: EntityId, x: number, y: number, region: number): boolean => {
+    if ((!a.pathNone || a.pathStart >= 0) && !sameBody()) {
+      forgetPath();
+      return stale(e, "other layers or radius");
+    }
+    if (a.goalFloor !== a.pathGoalFloor || (!a.pathNone && a.floor !== cornerFloor(a, a.corner))) {
+      forgetPath();
+      return stale(e, "goal moved");
+    }
     if (isDue()) return true;
     if (a.pathNone && a.pathStart !== region) {
       return stale(e, a.pathStart < 0 ? "new goal" : "new start without a path");
-    }
-    if (a.pathLayers !== a.layers || a.pathRadius !== a.radius) {
-      return stale(e, "other layers or radius");
     }
     const moved = detHypot(a.goalX - a.pathGoalX, a.goalY - a.pathGoalY);
     if (moved === 0) return false;
     const distance = detHypot(a.goalX - x, a.goalY - y);
     if (!a.pathNone && !a.pathPartial && onLastLeg(a)) {
-      const straight = device.legCost(x, y, a.goalX, a.goalY, a.layers, a.radius);
+      const straight = device.legCost(x, y, a.goalX, a.goalY, a.layers, a.radius, a.floor);
       if (straight === Infinity) return stale(e, "goal moved");
       a.endX = a.goalX;
       a.endY = a.goalY;
@@ -287,11 +341,11 @@ export function createSteering(
       if (x !== cx || y !== cy) {
         const nx = cornerX(a, i + 1);
         const ny = cornerY(a, i + 1);
-        const direct = device.trace(x, y, nx, ny, layers, radius);
+        const direct = device.trace(x, y, nx, ny, layers, radius, a.floor);
         if (direct === Infinity) return;
         const around =
-          device.legCost(x, y, cx, cy, layers, radius) +
-          device.legCost(cx, cy, nx, ny, layers, radius);
+          device.legCost(x, y, cx, cy, layers, radius, a.floor) +
+          device.legCost(cx, cy, nx, ny, layers, radius, a.floor);
         if (direct > around * (1 + 1e-9)) return;
       }
       a.corner = i + 1;
@@ -299,6 +353,7 @@ export function createSteering(
       ev.agent = e;
       ev.x = cx;
       ev.y = cy;
+      ev.floor = a.floor;
     }
   };
 
@@ -326,7 +381,7 @@ export function createSteering(
     // Something may have pushed the agent off its path.
     if (
       !searched &&
-      (atCut || (checks && device.legCost(x, y, tx, ty, layers, radius) === Infinity))
+      (atCut || (checks && device.legCost(x, y, tx, ty, layers, radius, a.floor) === Infinity))
     ) {
       stale(e, atCut ? "end of the remembered path" : "pushed off the path");
       if (!search(e, x, y) || a.pathNone) return false;
@@ -339,41 +394,43 @@ export function createSteering(
     aim.link = link;
     aim.exitX = cornerX(a, a.corner + 1);
     aim.exitY = cornerY(a, a.corner + 1);
+    aim.exitFloor = cornerFloor(a, a.corner + 1);
     return true;
   };
 
   /** Whether an agent that follows a flow field just goes on to the point it walked to in the last step. */
   const keepsFlow = (e: EntityId, x: number, y: number): boolean => {
     const { goalX, goalY, layers, radius, endX, endY } = a;
-    if (!a.flowing || a.pathLayers !== layers || a.pathRadius !== radius) return false;
+    if (!a.flowing || !sameBody() || a.goalFloor !== a.pathGoalFloor || a.endFloor !== a.floor)
+      return false;
     if ((step + entitySlot(e)) % CHECK_EVERY === 0) return false;
     const moved = detHypot(goalX - a.pathGoalX, goalY - a.pathGoalY);
     if (moved > 0) {
       const distance = detHypot(goalX - x, goalY - y);
       if (moved > FIELD_DRIFT * distance) return false;
-      if (endX === a.pathGoalX && endY === a.pathGoalY) {
+      if (a.floor === a.goalFloor && endX === a.pathGoalX && endY === a.pathGoalY) {
         // It sees the goal, and nothing is shorter than a straight line over normal ground.
-        if (device.legCost(x, y, goalX, goalY, layers, radius) > distance * (1 + 1e-9))
+        if (device.legCost(x, y, goalX, goalY, layers, radius, a.floor) > distance * (1 + 1e-9))
           return false;
         a.endX = a.pathGoalX = goalX;
         a.endY = a.pathGoalY = goalY;
         return true;
       }
     }
-    if (mapChanged && changes.crosses(x, y, endX, endY, radius)) return false;
+    if (mapChanged && changes.crosses(x, y, endX, endY, radius, a.floor)) return false;
     if (isOnCourse(x, y)) return true;
     // Pushed aside. Close to the point it may be past it.
     const left = detHypot(endX - x, endY - y);
     if (left <= CHECK_EVERY * a.speed * app.stepDt) return false;
-    return device.legCost(x, y, endX, endY, layers, radius) < Infinity;
+    return device.legCost(x, y, endX, endY, layers, radius, a.floor) < Infinity;
   };
 
   /** Finds out where a field leads: null when there is no way, undefined when none has got here yet. */
   const aimByField = (shared: FlowGoal, x: number, y: number): FlowGoal | null | undefined => {
     aim.node = a.flowNode;
-    const known = flows.next(shared, x, y, false, aim);
+    const known = flows.next(shared, x, y, a.floor, false, aim);
     if (known !== undefined) return known;
-    if (flows.seesStraight(x, y, shared)) {
+    if (flows.seesStraight(x, y, a.floor, shared)) {
       aim.x = a.goalX;
       aim.y = a.goalY;
       aim.link = 0;
@@ -381,7 +438,7 @@ export function createSteering(
       return shared;
     }
     // With a path of its own, it can wait until a field gets to it by itself.
-    return a.pathNone ? flows.next(shared, x, y, true, aim) : undefined;
+    return a.pathNone ? flows.next(shared, x, y, a.floor, true, aim) : undefined;
   };
 
   /** Finds out where to walk next from a spot on the map. False when there is no way, or it `waits`. */
@@ -405,17 +462,25 @@ export function createSteering(
         a.flowing = aim.link === 0;
         a.endX = aim.x;
         a.endY = aim.y;
+        a.endFloor = a.floor;
         a.pathGoalX = to.x;
         a.pathGoalY = to.y;
+        a.pathGoalFloor = to.floor;
         a.pathLayers = a.layers;
         a.pathRadius = a.radius;
         return true;
       }
-      if (to === undefined && a.pathNone && !isDue()) {
+      // A borrowed field may never reach this floor. Once an exact search
+      // has answered, use its result until the start, goal or map changes.
+      if (to === undefined && a.pathNone && a.pathStart < 0 && !isDue()) {
         if (a.searchAt === 0) a.searchAt = step + PATIENCE;
         const { endX, endY, layers, radius } = a;
-        const goesOn = a.flowing && (x !== endX || y !== endY);
-        if (goesOn && device.legCost(x, y, endX, endY, layers, radius) < Infinity) {
+        const goesOn =
+          a.flowing &&
+          a.goalFloor === a.pathGoalFloor &&
+          a.floor === a.endFloor &&
+          (x !== endX || y !== endY);
+        if (goesOn && device.legCost(x, y, endX, endY, layers, radius, a.floor) < Infinity) {
           aim.x = endX;
           aim.y = endY;
           aim.link = 0;
@@ -434,7 +499,7 @@ export function createSteering(
 
   const seesGoal = (x: number, y: number): boolean =>
     (x === a.goalX && y === a.goalY) ||
-    device.trace(x, y, a.goalX, a.goalY, a.layers, 0) < Infinity;
+    device.trace(x, y, a.goalX, a.goalY, a.layers, 0, a.floor) < Infinity;
 
   const isGone = (link: EntityId) => !world.has(link, NavLink);
 
@@ -444,6 +509,7 @@ export function createSteering(
     a.link = link;
     a.linkX = exitX;
     a.linkY = exitY;
+    a.linkFloor = aim.exitFloor;
     a.linkManual = world.getField(link, NavLink, "manual");
     // On a path, the next point is the far end of the link.
     if (!a.pathNone) a.corner += 2;
@@ -452,6 +518,7 @@ export function createSteering(
     ev.link = link;
     ev.x = exitX;
     ev.y = exitY;
+    ev.floor = aim.exitFloor;
   };
 
   /**
@@ -466,7 +533,7 @@ export function createSteering(
   let steerLeft = 0;
   let steerDt = 0;
   const drift = (vx: number, vy: number) => {
-    device.slide(steerX, steerY, vx * steerDt, vy * steerDt, a.layers, a.radius, point);
+    device.slide(steerX, steerY, vx * steerDt, vy * steerDt, a.layers, a.radius, point, a.floor);
     steerX = point.x;
     steerY = point.y;
   };
@@ -478,6 +545,7 @@ export function createSteering(
       steerY + vy * steerDt,
       a.layers,
       a.radius,
+      a.floor,
       hit,
     ) === Infinity;
   /** Walks straight towards a point; whether it gets there. */
@@ -503,19 +571,26 @@ export function createSteering(
     let status = NAV_MOVING;
     const eases = a.acceleration > 0 || a.turnRate > 0 || a.slowRadius > 0;
 
-    if (!isNullEntity(a.link) && isGone(a.link)) {
-      a.link = NULL_ENTITY;
-      searchBy(e, step, "way closed");
+    if (!isNullEntity(a.link) && (mapChanged || !sameBody() || isGone(a.link))) {
+      if (!activeCrossing(device, a)) {
+        a.link = NULL_ENTITY;
+        wayClosed(e);
+      }
     }
     for (let leg = 0; leg < MAX_LEGS; leg++) {
       if (!isNullEntity(a.link)) {
         status = NAV_LINK;
         if (a.linkManual || !walkTo(a.linkX, a.linkY)) break;
+        a.floor = a.linkFloor;
         a.link = NULL_ENTITY;
       }
       status = NAV_MOVING;
       const stop = a.status === NAV_ARRIVED ? a.stopDistance * RESUME : a.stopDistance;
-      const near = detHypot(a.goalX - steerX, a.goalY - steerY) <= stop;
+      if (a.floor >= device.floors || a.goalFloor >= device.floors) {
+        status = NAV_UNREACHABLE;
+        break;
+      }
+      const near = a.floor === a.goalFloor && detHypot(a.goalX - steerX, a.goalY - steerY) <= stop;
       if (near && seesGoal(steerX, steerY)) {
         status = NAV_ARRIVED;
         a.searchAt = 0;
@@ -530,10 +605,10 @@ export function createSteering(
         }
         break;
       }
-      const region = device.regionAt(steerX, steerY, a.layers, a.radius);
+      const region = device.regionAt(steerX, steerY, a.layers, a.radius, a.floor);
       if (region < 0) {
         // Off the map: back to it the shortest way.
-        if (!device.closest(steerX, steerY, a.layers, a.radius, point)) {
+        if (!device.closest(steerX, steerY, a.layers, a.radius, point, a.floor)) {
           status = NAV_UNREACHABLE;
           break;
         }
@@ -541,15 +616,16 @@ export function createSteering(
         continue;
       }
       if (!aimAtGoal(e, steerX, steerY, region)) {
-        // While it waits, what it knew last counts.
-        if (!waits || (a.pathNone && a.status === NAV_UNREACHABLE)) status = NAV_UNREACHABLE;
+        // A discarded path has no start. Only a completed failure can still mean unreachable.
+        if (!waits || (a.pathNone && a.pathStart >= 0 && a.status === NAV_UNREACHABLE))
+          status = NAV_UNREACHABLE;
         if (waits && !isDue()) waiting++;
         break;
       }
       if (aim.partial) {
         status = NAV_UNREACHABLE;
         // A goal where nobody can walk, like a chest, is reached from beside it.
-        const offMap = device.regionAt(a.goalX, a.goalY, a.layers, a.radius) < 0;
+        const offMap = device.regionAt(a.goalX, a.goalY, a.layers, a.radius, a.goalFloor) < 0;
         if (near && offMap && onLastLeg(a)) {
           status = NAV_ARRIVED;
           break;
@@ -567,7 +643,7 @@ export function createSteering(
       if (eases) {
         const dx = aim.x - steerX;
         const dy = aim.y - steerY;
-        const atGoal = aim.x === a.goalX && aim.y === a.goalY;
+        const atGoal = a.floor === a.goalFloor && aim.x === a.goalX && aim.y === a.goalY;
         ease(dx, dy, aim.link !== 0, atGoal || (aim.partial && onLastLeg(a)), dt);
         const { x: vx, y: vy } = point;
         const pushed = avoidance.solve(e, vx, vy, a.speed, dt, meetsWall, point);
@@ -619,7 +695,16 @@ export function createSteering(
     steerDt = dt;
     if (avoidance.yields(e)) {
       if (avoidance.solve(e, 0, 0, a.speed, dt, meetsWall, point)) {
-        device.slide(steerX, steerY, point.x * dt, point.y * dt, a.layers, a.radius, point);
+        device.slide(
+          steerX,
+          steerY,
+          point.x * dt,
+          point.y * dt,
+          a.layers,
+          a.radius,
+          point,
+          a.floor,
+        );
         steerX = point.x;
         steerY = point.y;
       }
@@ -661,9 +746,10 @@ export function createSteering(
       if (a.mode !== NAV_FLOW || a.status === NAV_IDLE) continue;
       goal.x = a.goalX;
       goal.y = a.goalY;
+      goal.floor = a.goalFloor;
       goal.layers = a.layers;
       goal.radius = a.radius;
-      flows.add(e, a.status !== NAV_ARRIVED, goal, t.x, t.y);
+      flows.add(e, a.status !== NAV_ARRIVED, goal, t.x, t.y, a.floor);
     }
     flows.share();
     serveQueue();
@@ -706,11 +792,13 @@ function storePath(a: AgentCursor, path: PathBuffer): void {
   for (let i = 0; i < end; i++) {
     a.cornerX.set(i, path.x[i] as number);
     a.cornerY.set(i, path.y[i] as number);
+    a.cornerFloor.set(i, path.floor[i]!);
     a.cornerLink.set(i, path.link[i] as EntityId);
   }
   a.cornerCount = end;
   a.endX = path.x[end] as number;
   a.endY = path.y[end] as number;
+  a.endFloor = path.floor[end]!;
   a.pathCut = end < path.length - 1;
   a.pathLeft = 0;
   for (let i = end + 1; i < path.length; i++) a.pathLeft += path.cost[i] as number;
@@ -731,4 +819,55 @@ function cornerY(a: AgentCursor, i: number): number {
 
 function linkTo(a: AgentCursor, i: number): EntityId {
   return i < a.cornerCount ? a.cornerLink.get(i) : NULL_ENTITY;
+}
+
+function cornerFloor(a: AgentCursor, i: number): number {
+  return i < a.cornerCount ? a.cornerFloor.get(i) : a.endFloor;
+}
+
+/** Both landings must still be attached in the direction the agent chose. */
+function crossing(
+  device: NavigationDevice,
+  a: AgentCursor,
+  link: EntityId,
+  x: number,
+  y: number,
+  floor: number,
+  toX: number,
+  toY: number,
+  toFloor: number,
+) {
+  return device
+    .linksFor(a.layers, a.radius)
+    .find(
+      (l) =>
+        l.link.entity === link &&
+        l.fromFloor === floor &&
+        l.toFloor === toFloor &&
+        l.fromX === x &&
+        l.fromY === y &&
+        l.toX === toX &&
+        l.toY === toY,
+    );
+}
+
+function activeCrossing(device: NavigationDevice, a: AgentCursor) {
+  const x = a.pathNone ? a.endX : cornerX(a, a.corner - 2);
+  const y = a.pathNone ? a.endY : cornerY(a, a.corner - 2);
+  return crossing(device, a, a.link, x, y, a.floor, a.linkX, a.linkY, a.linkFloor);
+}
+
+/**
+ * Commits the floor of a manual crossing. A cancelled or detached crossing returns
+ * false. The game owns the transform and can place it at the exit on success.
+ */
+export function completeLink(world: World, e: EntityId): boolean {
+  const device = world.getResource(NavigationCache);
+  device.refresh();
+  return world.mutate(e, NavAgent, (a) => {
+    if (isNullEntity(a.link) || !a.linkManual || !activeCrossing(device, a)) return false;
+    a.floor = a.linkFloor;
+    a.link = NULL_ENTITY;
+    return true;
+  });
 }

@@ -313,8 +313,6 @@ export interface Start {
   /** Default: as fast as it is now. */
   readonly velocity?: number | undefined;
   readonly run?: Run | undefined;
-  /** Hold the initial sample through the current frame's `stepTransitions` pass. */
-  readonly skipStepOnce?: boolean | undefined;
 }
 
 /** Sends a painted property to a new target. It replaces what the property was doing. */
@@ -354,7 +352,6 @@ export function send(
     old.originSpring = motion.spring;
     old.to = to;
     old.reversed = false;
-    if (start.skipStepOnce) old.skipStepOnce = true;
     handle.retarget(to as number, motion.spring);
     return old;
   }
@@ -409,7 +406,7 @@ export function send(
     paused: false,
     speed: 1,
     reversed: false,
-    skipStepOnce: start.skipStepOnce ?? false,
+    skipStepOnce: false,
     poolTime: 0,
     poseStep: -1,
     linkedTrack: undefined,

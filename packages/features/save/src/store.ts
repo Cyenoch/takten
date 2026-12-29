@@ -5,6 +5,8 @@ import { withSameDefaults } from "./defaults";
 import {
   DualRecord,
   exclusively,
+  prepareRecord,
+  withStorageLock,
   type Copies,
   type Directory,
   type Entry,
@@ -32,7 +34,7 @@ import {
 import { isObject, same } from "./json";
 import type { SaveKind } from "./kind";
 import type { Input, Output, Schema, SparseInput } from "./parse";
-import { readChunks, removeChunks, writeChunks, type Compression } from "./payload";
+import { readChunks, removeChunks, splitChunks, writeChunks, type Compression } from "./payload";
 import { CHANGED_TEXT, type SaveChange } from "./repair";
 import {
   cleanDetails,
@@ -256,7 +258,17 @@ export function isFull(error: unknown): boolean {
 const entriesOf = (slot: SlotRecord | undefined): Entry[] =>
   slot ? [...(slot.current ? [slot.current] : []), ...slot.history, ...slot.damaged] : [];
 
+const referencedEntries = (copies: Copies<Directory>, key: string) =>
+  [copies.newest.content[key], copies.older?.content[key]].flatMap(entriesOf);
+
 const EMPTY_SLOT: SlotRecord = { top: 0, history: [], damaged: [] };
+const isReservation = (slot: SlotRecord) => slot.top === 0 && same(slot, EMPTY_SLOT);
+
+interface PreparedPayload {
+  readonly key: string;
+  readonly at: number;
+  readonly chunks: readonly string[];
+}
 
 const profileList = (host: SaveHost) =>
   new DualRecord<readonly string[]>(host.storage, PROFILES, "profile list", []);
@@ -293,7 +305,8 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
   if (profile === "") throw new Error("[save] a profile needs a name");
 
   const root = `save/p/${encodeURIComponent(profile)}`;
-  const directory = new DualRecord<Directory>(host.storage, `${root}/dir`, profile, {});
+  const { storage } = host;
+  const directory = new DualRecord<Directory>(storage, `${root}/dir`, profile, {});
   const seen = new Map<string, Seen>();
   const docs = new Set<Pending>();
   const runBg = yield* FiberSet.makeRuntime();
@@ -315,29 +328,66 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
     return `${encodeURIComponent(kind.name)}/${encodeURIComponent(slot)}`;
   };
 
-  const payloadKey = (kind: Pick<KindMeta, "name">, slot: string, at: number): string =>
-    `${root}/s/${keyOf(kind, slot)}/${at}`;
+  const payloadPrefix = `${root}/s/`;
+  const payloadKey = (slotKey: string, at: number): string => `${payloadPrefix}${slotKey}/${at}`;
+
+  /** Shared storage can also contain unrelated keys under the same prefix. */
+  const profileChunks = (keys: readonly string[]) => {
+    const chunks: { key: string; index: number }[] = [];
+    for (const key of keys) {
+      if (!key.startsWith(payloadPrefix)) continue;
+      const [kind, slot, payload, chunk] = key.slice(payloadPrefix.length).split("/");
+      if (!kind || !slot) continue;
+      const at = Number(payload);
+      const index = Number(chunk);
+      if (!Number.isSafeInteger(at) || at < 0 || !Number.isSafeInteger(index) || index < 0)
+        continue;
+      try {
+        const slotKey = keyOf({ name: decodeURIComponent(kind) }, decodeURIComponent(slot));
+        if (key === `${payloadKey(slotKey, at)}/${index}`) chunks.push({ key, index });
+      } catch (error) {
+        if (!(error instanceof URIError)) throw error;
+      }
+    }
+    // Like removeChunks, leave a contiguous prefix of each payload after any interruption.
+    return chunks.sort((a, b) => b.index - a.index);
+  };
 
   const seenOf = (kind: KindMeta, slot: string): Seen => seen.get(keyOf(kind, slot)) ?? UNSEEN;
 
   const docsOf = (kind: Pick<KindMeta, "name">, slot: string): Pending[] =>
     [...docs].filter((doc) => doc.kind.name === kind.name && doc.slot === slot);
 
-  const readDirectory = directory.read().pipe(
-    Effect.flatMap((copies) => {
-      const { newest, sibling } = copies;
-      if (newest.mirrored !== false || sibling === "intact") return Effect.succeed(copies);
-      const initialDirectory = newest.key.endsWith("/0") && newest.generation === 0;
-      if (sibling === "missing" && initialDirectory) return Effect.succeed(copies);
-      return Effect.fail(
-        saveError(
-          "CORRUPT",
-          profile,
-          `the sibling of legacy directory ${newest.key} is ${sibling}`,
-        ),
+  const readCopies = (previous?: Copies<Directory>) =>
+    directory.read(previous).pipe(
+      Effect.flatMap((copies) => {
+        const { newest, sibling } = copies;
+        if (newest.mirrored !== false || sibling === "intact") return Effect.succeed(copies);
+        const initialDirectory = newest.key.endsWith("/0") && newest.generation === 0;
+        if (sibling === "missing" && initialDirectory) return Effect.succeed(copies);
+        return Effect.fail(
+          saveError(
+            "CORRUPT",
+            profile,
+            `the sibling of legacy directory ${newest.key} is ${sibling}`,
+          ),
+        );
+      }),
+    );
+
+  const readDirectory = readCopies();
+
+  const confirmDirectory = Effect.fnUntraced(function* (previous: Copies<Directory>) {
+    const live = yield* readCopies(previous);
+    if (live.newest.text !== previous.newest.text) {
+      return yield* saveError(
+        "CONFLICT",
+        profile,
+        "the directory changed while preparing the save",
       );
-    }),
-  );
+    }
+    return live;
+  });
 
   const slotOf = (
     kind: KindMeta,
@@ -345,17 +395,17 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
   ): Effect.Effect<SlotRecord | undefined, SaveError | PlatformError> =>
     readDirectory.pipe(Effect.map((copies) => copies.newest.content[keyOf(kind, slot)]));
 
-  const run = <T>(
-    task: Effect.Effect<T, SaveError | PlatformError>,
-  ): Effect.Effect<T, SaveError | PlatformError> =>
-    exclusively(
-      host,
+  type StoreOperation<T> = Effect.Effect<T, SaveError | PlatformError>;
+  const withStore = <T>(task: (locked: boolean) => StoreOperation<T>): StoreOperation<T> =>
+    withStorageLock(host, (locked) =>
       Effect.suspend(() => {
         // Checked when its turn comes: what was waiting behind `deleteAll` must not store anything again.
         if (closed) return Effect.fail(saveError("CLOSED", profile, "the store was closed"));
-        return task;
+        return task(locked);
       }),
     );
+
+  const run = <T>(task: StoreOperation<T>): StoreOperation<T> => withStore(() => task);
 
   const cancelAutosaveSync = (): void => {
     const pending = autosaveFiber;
@@ -382,6 +432,16 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
     for (const doc of docs) doc.discard();
     docs.clear();
   };
+
+  const reportFailure = (error: unknown): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      try {
+        options.onError(error);
+        return Effect.void;
+      } catch (reporterError) {
+        return Effect.failCause(Cause.combine(Cause.die(error), Cause.die(reporterError)));
+      }
+    });
 
   const signText = (json: string): Effect.Effect<string | undefined> => {
     const { sign } = options;
@@ -433,8 +493,8 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
   > =>
     Effect.gen(function* () {
       if (entry.unreadable) return {};
-      const key = payloadKey(kind, slot, entry.at);
-      const raw = yield* readChunks(host.storage, key, entry.chunks);
+      const key = payloadKey(keyOf(kind, slot), entry.at);
+      const raw = yield* readChunks(storage, key, entry.chunks);
       const text = raw === undefined ? undefined : yield* expand(raw, where(kind, slot));
       const sealed = text === undefined ? undefined : unseal(text);
       const content = readBody(sealed?.body);
@@ -603,6 +663,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
 
   const changeProfiles = (
     change: (names: readonly string[]) => readonly string[],
+    expected?: Copies<Directory>,
   ): Effect.Effect<void, SaveError | PlatformError> =>
     Effect.gen(function* () {
       const profiles = profileList(host);
@@ -611,6 +672,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
         const list = got.success;
         const names = change(list.newest.content);
         if (!same(names, list.newest.content)) {
+          if (expected) yield* confirmDirectory(expected);
           const published = yield* profiles.write(list, names);
           if (published.status === "degraded") return yield* published.error;
         } else if (
@@ -625,17 +687,18 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
       if (!(error instanceof SaveError && error.code === "CORRUPT")) return yield* error;
       // It only names the profiles, so it must not keep anybody from saving.
       options.onError(error);
+      if (expected) yield* confirmDirectory(expected);
       const published = yield* profiles.replace(change([]), 1);
       if (published.status === "degraded") return yield* published.error;
     });
 
-  const registerProfile = (): Effect.Effect<void, SaveError | PlatformError> =>
-    changeProfiles((names) => (names.includes(profile) ? names : [...names, profile]));
+  const registerProfile = (expected?: Copies<Directory>): StoreOperation<void> =>
+    changeProfiles((names) => (names.includes(profile) ? names : [...names, profile]), expected);
 
   const sweep = (key: string, top: number): Effect.Effect<void, PlatformError> =>
     Effect.gen(function* () {
       for (let at = 0; at <= top; at++) {
-        yield* removeChunks(host.storage, `${root}/s/${key}/${at}`);
+        yield* removeChunks(storage, payloadKey(key, at));
       }
     });
 
@@ -652,20 +715,19 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
           continue;
         }
         const needed = new Set(entriesOf(slot).map((entry) => entry.at));
-        const known = [before.newest.content[key], before.older?.content[key]];
-        for (const at of new Set(known.flatMap(entriesOf).map((entry) => entry.at))) {
-          if (!needed.has(at)) yield* removeChunks(host.storage, `${root}/s/${key}/${at}`);
+        for (const at of new Set(referencedEntries(before, key).map((entry) => entry.at))) {
+          if (!needed.has(at)) yield* removeChunks(storage, payloadKey(key, at));
         }
       }
     });
 
-  const applyChange = (
+  const prepareChange = (
     { kind, slot, content, restore, damaged, rewinds, anew, forget, from, rebase }: Change,
     key: string,
     previous: SlotRecord,
     rev: number,
     before: Copies<Directory>,
-    written: string[],
+    payloads: PreparedPayload[],
   ): Effect.Effect<SlotRecord, SaveError | PlatformError> =>
     Effect.gen(function* () {
       const { current } = previous;
@@ -699,16 +761,12 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
         return { ...rest, history: history.slice(0, kind.history), damaged: originals };
       }
 
-      const used = new Set(
-        [record, before.newest.content[key], before.older?.content[key]]
-          .flatMap(entriesOf)
-          .map((entry) => entry.at),
-      );
+      const used = new Set(referencedEntries(before, key).map((entry) => entry.at));
       let at = record.salvageFloor ?? 0;
       while (
         used.has(at) ||
         (record.salvageFloor !== undefined &&
-          (yield* host.storage.get(`${payloadKey(kind, slot, at)}/0`)) !== null)
+          (yield* storage.get(`${payloadKey(key, at)}/0`)) !== null)
       )
         at++;
       const body: SaveBody = { ...content, save: kind.name, rev };
@@ -719,9 +777,20 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
       const { compression } = options;
       const { text, hash } = seal(json, yield* signText(json));
       const stored = compression ? `${compression.name}:${compression.compress(text)}` : text;
-      const payload = payloadKey(kind, slot, at);
-      written.push(payload);
-      const chunks = yield* writeChunks(host.storage, payload, stored);
+      const chunks = splitChunks(stored);
+      let size = 0;
+      for (const chunk of chunks) {
+        const bytes = utf8Length(chunk);
+        if (storage.maxItemBytes !== undefined && bytes > storage.maxItemBytes) {
+          return yield* saveError(
+            "TOO_LARGE",
+            where(kind, slot),
+            "a payload chunk exceeds the host's single-key size limit",
+          );
+        }
+        size += bytes;
+      }
+      payloads.push({ key, at, chunks });
       const [latest] = record.history;
       const spaced =
         rebase !== undefined ||
@@ -733,19 +802,56 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
       return {
         ...record,
         top: Math.max(record.top, at + 1),
-        current: { ...meta, at, chunks, size: utf8Length(stored), hash },
+        current: { ...meta, at, chunks: chunks.length, size, hash },
         history: history.slice(0, kind.history),
         damaged: originals,
       };
     });
 
+  const writeFailure = (cause: SaveError | PlatformError): SaveError | PlatformError => {
+    if (cause instanceof SaveError) return cause;
+    if (isItemTooLarge(cause)) {
+      return saveError(
+        "TOO_LARGE",
+        profile,
+        "a storage entry exceeded the host's single-key size limit",
+        cause,
+      );
+    }
+    if (isFull(cause))
+      return saveError("FULL", profile, "the storage of this device is full", cause);
+    return cause;
+  };
+
+  /** Only the directory changes here. A reservation never proves ownership of a payload. */
+  const compactSlots = Effect.fnUntraced(function* (old: Directory) {
+    let compact: Record<string, SlotRecord> | undefined;
+    let occupied = false;
+    for (const [key, slot] of Object.entries(old)) {
+      if (!isReservation(slot)) continue;
+      if (!storage.listKeys) {
+        // Opaque stores need the name until the last chunk (chunk zero) is gone.
+        const first = yield* Effect.result(storage.get(`${payloadKey(key, 0)}/0`));
+        if (first._tag === "Failure") yield* reportFailure(first.failure);
+        if (first._tag === "Failure" || first.success !== null) {
+          occupied = true;
+          continue;
+        }
+      }
+      compact ??= { ...old };
+      delete compact[key];
+    }
+    return { compact, occupied };
+  });
+
   const attempt = (
     changes: readonly Change[],
+    locked: boolean,
   ): Effect.Effect<PlatformError | undefined, SaveError | PlatformError> =>
     Effect.gen(function* () {
       const before = yield* readDirectory;
       let copies = before;
-      const old = copies.newest.content;
+      const old = before.newest.content;
       const keys = changes.map(({ kind, slot }) => keyOf(kind, slot));
       if (new Set(keys).size < keys.length) {
         throw new Error(`[save] one write changes the same slot twice: ${keys.join(", ")}`);
@@ -762,48 +868,93 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
         }
       }
 
-      yield* registerProfile();
-      const unknown = keys.filter((key, i) => !old[key] && changes[i]?.content);
-      if (unknown.length > 0) {
-        // Known before anything is stored in them, so that `deleteAll` finds what a crash leaves behind.
-        const added = Object.fromEntries(unknown.map((key) => [key, EMPTY_SLOT]));
-        const indexed = yield* directory.write(copies, { ...old, ...added });
+      const { compact, occupied } = yield* compactSlots(old);
+      const next = { ...(compact ?? old) };
+      // A partially written batch can still belong to another handle. Defer compaction
+      // until publication unless we hold the lock or must register new destinations.
+      let index = locked || !occupied ? compact : undefined;
+      if (!storage.listKeys) {
+        for (const [i, key] of keys.entries()) {
+          if (next[key] || !changes[i]?.content) continue;
+          index ??= compact ?? { ...old };
+          index[key] = EMPTY_SLOT;
+        }
+      }
+      const rev = before.newest.generation + (index ? 2 : 1);
+      const payloads: PreparedPayload[] = [];
+      for (const [i, change] of changes.entries()) {
+        const key = keys[i] as string;
+        next[key] = yield* prepareChange(
+          change,
+          key,
+          next[key] ?? EMPTY_SLOT,
+          rev,
+          before,
+          payloads,
+        );
+      }
+      const target = prepareRecord(rev, next);
+      if (storage.maxItemBytes !== undefined && utf8Length(target.text) > storage.maxItemBytes) {
+        return yield* saveError(
+          "TOO_LARGE",
+          profile,
+          "the directory exceeds the host's single-key size limit",
+        );
+      }
+
+      yield* registerProfile(locked ? undefined : before);
+      if (!locked) copies = yield* confirmDirectory(before);
+      if (index) {
+        const indexed = yield* directory.write(copies, index);
         if (indexed.status === "degraded") return yield* indexed.error;
         copies = indexed.copies;
       }
 
-      const rev = copies.newest.generation + 1;
-      const next: Record<string, SlotRecord> = { ...copies.newest.content };
-      const written: string[] = [];
-      const cleanupWritten = Effect.forEach(
-        written,
-        (key) => removeChunks(host.storage, key).pipe(Effect.ignore),
-        { discard: true },
-      );
+      let written = 0;
+      const markWritten = () => {
+        written++;
+      };
+      const cleanupWritten = Effect.gen(function* () {
+        if (written === 0) return;
+        const live = locked ? copies : yield* readCopies(copies);
+        yield* Effect.validate(
+          payloads.slice(0, written),
+          ({ key, at }) => {
+            if (referencedEntries(live, key).some((entry) => entry.at === at)) return Effect.void;
+            return removeChunks(storage, payloadKey(key, at));
+          },
+          { discard: true },
+        ).pipe(
+          Effect.mapError((errors) =>
+            errors.length === 1
+              ? errors[0]
+              : new AggregateError(errors, "Failed to remove uncommitted save chunks"),
+          ),
+        );
+      }).pipe(Effect.catch(reportFailure));
 
       // Phase 1: write payload chunks (each native write settles uninterruptibly; interruption between chunks
       // cleans up all uncommitted chunks before releasing the lock).
-      const prepared = yield* Effect.result(
-        Effect.gen(function* () {
-          for (const [i, change] of changes.entries()) {
-            const key = keys[i] as string;
-            const slot = next[key] ?? EMPTY_SLOT;
-            next[key] = yield* applyChange(change, key, slot, rev, before, written);
-          }
-        }).pipe(Effect.onInterrupt(() => cleanupWritten)),
+      yield* Effect.gen(function* () {
+        const confirm = locked ? Effect.succeed(copies) : confirmDirectory(copies);
+        for (const { key, at, chunks } of payloads) {
+          yield* writeChunks(storage, payloadKey(key, at), chunks, markWritten, confirm);
+        }
+        if (payloads.length) copies = yield* confirm;
+      }).pipe(
+        Effect.mapError(writeFailure),
+        Effect.onError(() => cleanupWritten),
       );
-      if (prepared._tag === "Failure") {
-        yield* cleanupWritten;
-        return yield* prepared.failure;
-      }
 
       // The first directory write commits the change. A failed mirror must not discard its payloads or retry it.
       const committed = yield* Effect.uninterruptible(
         Effect.gen(function* () {
-          const result = yield* Effect.result(directory.write(copies, next));
+          const result = yield* Effect.result(directory.publish(target, copies.newest.key));
           if (result._tag === "Failure") {
-            const error = result.failure;
-            if (isFull(error) || isItemTooLarge(error)) yield* cleanupWritten;
+            const error = writeFailure(result.failure);
+            if (error instanceof SaveError) {
+              return yield* Effect.fail(error).pipe(Effect.onError(() => cleanupWritten));
+            }
             return yield* error;
           }
           changes.forEach((change, i) => {
@@ -841,10 +992,12 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
    * none left or even the shrunk directory cannot fit. Live chunks are ONLY removed after the shrunk directory commits
    * so a persistent quota failure can never leave dangling directory pointers.
    */
-  const dropOldest = (): Effect.Effect<boolean, SaveError | PlatformError> =>
+  const dropOldest = (locked: boolean): Effect.Effect<boolean, SaveError | PlatformError> =>
     Effect.gen(function* () {
       const copies = yield* readDirectory;
-      let { content } = copies.newest;
+      const old = copies.newest.content;
+      const { compact } = yield* compactSlots(old);
+      let content: Directory = compact ?? old;
       const toRemove: string[] = [];
       for (;;) {
         let oldest: { readonly key: string; readonly entry: Entry } | undefined;
@@ -859,12 +1012,13 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
         const slot = content[key] as SlotRecord;
         content = { ...content, [key]: { ...slot, history: slot.history.slice(0, -1) } };
         if (!entriesOf(slot).some((e) => e !== entry && e.at === entry.at)) {
-          toRemove.push(`${root}/s/${key}/${entry.at}`);
+          toRemove.push(payloadKey(key, entry.at));
         }
-        const wrote = yield* Effect.result(directory.write(copies, content));
+        const live = locked ? copies : yield* confirmDirectory(copies);
+        const wrote = yield* Effect.result(directory.write(live, content));
         if (wrote._tag === "Success") {
           if (wrote.success.status === "degraded") return yield* wrote.success.error;
-          for (const stale of toRemove) yield* removeChunks(host.storage, stale);
+          for (const stale of toRemove) yield* removeChunks(storage, stale);
           return true;
         }
         if (!isFull(wrote.failure)) return yield* wrote.failure;
@@ -895,49 +1049,26 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
     });
 
   /** A task that writes, with typed `FULL` / `TOO_LARGE` errors on every host. */
-  const writing = <T>(
-    task: Effect.Effect<T, SaveError | PlatformError>,
-  ): Effect.Effect<T, SaveError | PlatformError> =>
-    run(
-      task.pipe(
-        Effect.catch((cause): Effect.Effect<never, SaveError | PlatformError> => {
-          if (cause instanceof SaveError) return Effect.fail(cause);
-          if (isItemTooLarge(cause)) {
-            return Effect.fail(
-              saveError(
-                "TOO_LARGE",
-                profile,
-                "a storage entry exceeded the host's single-key size limit",
-                cause,
-              ),
-            );
-          }
-          if (isFull(cause)) {
-            return Effect.fail(
-              saveError("FULL", profile, "the storage of this device is full", cause),
-            );
-          }
-          return Effect.fail(cause);
-        }),
-      ),
-    );
+  const writing = <T>(task: (locked: boolean) => StoreOperation<T>): StoreOperation<T> =>
+    withStore((locked) => task(locked).pipe(Effect.mapError(writeFailure)));
 
   const commit = (
     build: () => Effect.Effect<readonly Change[], SaveError | PlatformError>,
   ): Effect.Effect<void, SaveError | PlatformError> =>
-    writing(
+    writing((locked) =>
       Effect.gen(function* () {
         const built = yield* build();
         if (built.length === 0) return;
         const changes = [...built, ...(yield* starts(built))];
         for (;;) {
-          const result = yield* Effect.result(attempt(changes));
+          const result = yield* Effect.result(attempt(changes, locked));
           if (result._tag === "Success") {
             if (result.success) return yield* result.success;
             return;
           }
-          const cause = result.failure;
-          if (!isFull(cause) || !(yield* dropOldest())) return yield* cause;
+          const error = writeFailure(result.failure);
+          if (!(error instanceof SaveError) || error.code !== "FULL") return yield* error;
+          if (!(yield* dropOldest(locked))) return yield* error;
         }
       }),
     );
@@ -996,19 +1127,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
       if (closed) return;
-      yield* store.close().pipe(
-        Effect.catch((error) =>
-          Effect.suspend(() => {
-            try {
-              options.onError(error);
-              return Effect.void;
-            } catch (reporterError) {
-              return Effect.failCause(Cause.combine(Cause.die(error), Cause.die(reporterError)));
-            }
-          }),
-        ),
-        Effect.ensuring(Effect.sync(end)),
-      );
+      yield* store.close().pipe(Effect.catch(reportFailure), Effect.ensuring(Effect.sync(end)));
     }),
   );
 
@@ -1216,7 +1335,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
             rev === undefined ? record?.current : entriesOf(record).find((e) => e.rev === rev);
           const place = where(kind, slot);
           if (!entry) return yield* saveError("EMPTY", place, "there is nothing to export");
-          const raw = yield* readChunks(host.storage, payloadKey(kind, slot, entry.at));
+          const raw = yield* readChunks(storage, payloadKey(keyOf(kind, slot), entry.at));
           if (raw === undefined)
             return yield* saveError("CORRUPT", place, "the stored text is gone");
           return (yield* expand(raw, place)) ?? raw;
@@ -1261,21 +1380,29 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
       end();
     }),
     deleteAll: Effect.fn("SaveStore.deleteAll")(function* () {
-      yield* run(
+      yield* withStore((locked) =>
         Effect.gen(function* () {
           deletingAll = true;
           yield* stopAutosave();
-          const copies = yield* readDirectory;
+          const before = yield* readDirectory;
+          const chunks = storage.listKeys ? profileChunks(yield* storage.listKeys()) : undefined;
+          const copies = chunks && !locked ? yield* confirmDirectory(before) : before;
           const slots = copies.newest.content;
-          const emptied = Object.fromEntries(
-            Object.entries(slots).map(([key, { top }]) => [key, { ...EMPTY_SLOT, top }]),
-          );
-          // Both copies, so that neither brings anything back; they still say where to look if this is interrupted.
+          const emptied = chunks
+            ? {}
+            : Object.fromEntries(
+                Object.entries(slots).map(([key, { top }]) => [key, { ...EMPTY_SLOT, top }]),
+              );
+          // Clear both mirrors. Opaque hosts retain the names until the last chunk is gone.
           if (copies.newest.generation > 0) {
             const published = yield* directory.write(copies, emptied);
             if (published.status === "degraded") return yield* published.error;
           }
-          for (const [key, { top }] of Object.entries(slots)) yield* sweep(key, top);
+          if (chunks) {
+            for (const { key } of chunks) yield* Effect.uninterruptible(storage.remove(key));
+          } else {
+            for (const [key, { top }] of Object.entries(slots)) yield* sweep(key, top);
+          }
           yield* directory.remove();
           yield* changeProfiles((names) => names.filter((name) => name !== profile));
           end();
@@ -1289,7 +1416,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
       );
     }),
     rebuild: Effect.fn("SaveStore.rebuild")(function* (slots) {
-      yield* writing(
+      yield* writing(() =>
         Effect.gen(function* () {
           const directoryResult = yield* Effect.result(directory.read());
           if (directoryResult._tag === "Failure") {
@@ -1311,8 +1438,8 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
             const previous = before?.newest.content[slotKey];
             const scanLimit = Math.max(MAX_PAYLOADS, previous?.top ?? 0);
             for (let at = 0; at < scanLimit; at++) {
-              const key = payloadKey(kind, slot, at);
-              const raw = yield* readChunks(host.storage, key);
+              const key = payloadKey(slotKey, at);
+              const raw = yield* readChunks(storage, key);
               if (raw === undefined) continue;
               top = at + 1;
               const expanded = yield* expand(raw, where(kind, slot)).pipe(
@@ -1323,7 +1450,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
               const sealed = unseal(expanded ?? "");
               const body = readBody(sealed?.body);
               let chunks = 0;
-              while ((yield* host.storage.get(`${key}/${chunks}`)) !== null) chunks++;
+              while ((yield* storage.get(`${key}/${chunks}`)) !== null) chunks++;
               const location = { at, chunks, size: utf8Length(raw), hash: sealed?.hash ?? 0 };
               const envelope = sealed?.intact ? sealed.body : undefined;
               const intact = sealed?.intact && body?.save === kind.name ? body : undefined;

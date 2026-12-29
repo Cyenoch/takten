@@ -1,16 +1,24 @@
-import type { DeterministicRng, EntityId } from "@takten/ecs";
+import { defineRuntimeResource, type DeterministicRng, type EntityId } from "@takten/ecs";
 import type { App, AppBuilder, Capabilities } from "@takten/core";
 import type { Vec2 } from "@takten/math";
 
 import type { NavAreas } from "./areas";
-import type { Block, MapBlocks } from "./blocks";
+import type { Block, ConnectedLink, MapBlocks } from "./blocks";
 import { Navigation, NavigationInternals, type NavigationInternalsValue } from "./layer";
 import type { NavigationStats } from "./steering";
 import type { NavSurroundings } from "./surroundings";
 
 export { Navigation, NavigationInternals, type NavigationInternalsValue };
 
+/** The same device backs movement, manual crossing checks and queries after restore. */
+export const NavigationCache = defineRuntimeResource<"NavigationCache", NavigationDevice>(
+  "NavigationCache",
+  { onRestore: (device) => device.invalidate() },
+);
+
 export interface NavFilter {
+  /** Horizontal queries stay on this zero-based floor. Default: 0. */
+  readonly floor?: number;
   /** Bits of the area and link layers that may be used. Default: 1. */
   readonly layers?: number;
   /** Body radius to keep clear of walls. Default: 0. */
@@ -18,6 +26,8 @@ export interface NavFilter {
 }
 
 export interface NavPathOptions extends NavFilter {
+  /** Destination floor. Defaults to the starting floor. */
+  readonly goalFloor?: number;
   /** Without a way to the goal, return the path to the closest point there is a way to. Default: false. */
   readonly partial?: boolean;
   /** No path costs more than this, in world units of normal ground. A `partial` one ends where it is used up. */
@@ -25,6 +35,8 @@ export interface NavPathOptions extends NavFilter {
 }
 
 export interface NavPoint extends Vec2 {
+  /** Floor occupied after this leg. */
+  readonly floor: number;
   /** The `NavLink` that leads to this point from the one before, or null when it is walked to. */
   readonly link: EntityId | null;
 }
@@ -64,6 +76,7 @@ export interface NavigationApi {
     y1: number,
     maxCost: number,
     workspace?: object,
+    floors?: Pick<NavPathOptions, "floor" | "goalFloor">,
   ): PathSearch & { reaches(x: number, y: number): boolean };
   findPath(
     x0: number,
@@ -80,7 +93,7 @@ export interface NavigationApi {
    * The area of the ground at a position, with what obstacles make of it; 0 where there is none. `areas` tells its cost.
    * A mesh has ground only as far as bodies of `radius` get.
    */
-  areaAt(x: number, y: number, radius?: number): number;
+  areaAt(x: number, y: number, radius?: number, floor?: number): number;
   /** The closest walkable point, or null when the map has none. */
   closestPoint(x: number, y: number, filter?: NavFilter): Vec2 | null;
   /** A random walkable point, every spot being equally likely. Pass `world.rng` in the simulation. */
@@ -98,12 +111,17 @@ export interface TraceHit {
 export class PathBuffer {
   readonly x: number[] = [];
   readonly y: number[] = [];
+  readonly floor: number[] = [];
   readonly cost: number[] = [];
   readonly link: number[] = [];
   partial = false;
 
   get length(): number {
     return this.x.length;
+  }
+
+  get totalCost(): number {
+    return this.cost.reduce((sum, cost) => sum + cost, 0);
   }
 
   clear(): void {
@@ -114,13 +132,15 @@ export class PathBuffer {
   truncate(length: number): void {
     this.x.length = length;
     this.y.length = length;
+    this.floor.length = length;
     this.cost.length = length;
     this.link.length = length;
   }
 
-  push(x: number, y: number, cost: number, link = 0): void {
+  push(x: number, y: number, cost: number, link = 0, floor = 0): void {
     this.x.push(x);
     this.y.push(y);
+    this.floor.push(floor);
     this.cost.push(cost);
     this.link.push(link);
   }
@@ -143,6 +163,7 @@ export interface PathSearch {
 export interface FlowGoal {
   readonly x: number;
   readonly y: number;
+  readonly floor: number;
   readonly layers: number;
   readonly radius: number;
 }
@@ -163,6 +184,7 @@ export interface FlowTarget {
   link: number;
   exitX: number;
   exitY: number;
+  exitFloor: number;
   /**
    * Set it to what the agent's last call returned, or -1; any whole number. A mesh changes direction only for a cheaper way, so an
    * agent never turns back and forth.
@@ -181,6 +203,7 @@ export type FlowAnswer = true | null | undefined;
  * outside as long as `refresh` notices every change.
  */
 export interface NavigationDevice {
+  readonly floors: number;
   readonly version: number;
   /** Where the map changed. */
   readonly blocks: MapBlocks;
@@ -199,9 +222,11 @@ export interface NavigationDevice {
   /** The map or the areas were edited or restored: the next `refresh` must look at all of it. */
   invalidate(): void;
   /** Area at a position, whoever may walk there. */
-  areaAt(x: number, y: number, radius: number): number;
+  areaAt(x: number, y: number, radius: number, floor: number): number;
   /** Number of the cell at a position, or -1 where an agent with these layers may not be. */
-  regionAt(x: number, y: number, layers: number, radius: number): number;
+  regionAt(x: number, y: number, layers: number, radius: number, floor: number): number;
+  /** Directed links whose two attached cells and layers allow this body. */
+  linksFor(layers: number, radius: number): readonly ConnectedLink[];
   /** Cost of walking in a straight line, or Infinity (and `hit`, if given) when it leaves the map. */
   trace(
     x0: number,
@@ -210,6 +235,7 @@ export interface NavigationDevice {
     y1: number,
     layers: number,
     radius: number,
+    floor: number,
     hit?: TraceHit,
   ): number;
   /**
@@ -223,6 +249,7 @@ export interface NavigationDevice {
     y1: number,
     layers: number,
     radius: number,
+    floor: number,
     hit?: TraceHit,
   ): number;
   /** Moves a body, sliding along the edge of the map. */
@@ -234,9 +261,10 @@ export interface NavigationDevice {
     layers: number,
     radius: number,
     out: Vec2,
+    floor: number,
   ): void;
-  closest(x: number, y: number, layers: number, radius: number, out: Vec2): boolean;
-  random(rng: DeterministicRng, layers: number, radius: number, out: Vec2): boolean;
+  closest(x: number, y: number, layers: number, radius: number, out: Vec2, floor: number): boolean;
+  random(rng: DeterministicRng, layers: number, radius: number, out: Vec2, floor: number): boolean;
   search(
     x0: number,
     y0: number,
@@ -263,7 +291,14 @@ export interface NavigationDevice {
    * Next point on the way to a goal that many agents share, from the first `limit` nodes around the goal. The
    * answer does not depend on how many of them are known already.
    */
-  flowTarget(x: number, y: number, goal: KeyedGoal, limit: number, out: FlowTarget): FlowAnswer;
+  flowTarget(
+    x: number,
+    y: number,
+    goal: KeyedGoal,
+    limit: number,
+    out: FlowTarget,
+    floor: number,
+  ): FlowAnswer;
   /**
    * Only where a whole field is cheap to bring up to date after small changes of the map: searches the first `limit` nodes,
    * or all if there are fewer, and returns how many.

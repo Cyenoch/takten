@@ -313,6 +313,33 @@ After physics, `animation.animate` blends the pose, removes extracted movement, 
 
 Read `modelSocketOf(app, actor, "grip")` after animation for a world-space transform, or a model-space transform when the actor lacks `Transform3D`. Pass a final interpolation fraction for display. `modelPoseOf` borrows the current sample until the next evaluation. To hold a separate drawable with its own material and offset, call `bindModelSocket(app, item, { world: app.world, entity: actor }, "grip")`. The binding checks both entities, their World, the socket and the parent chain before writing `SocketAttachment3D`. In scene data, use the component's `actor` entity reference and `socket` name. Its `Transform3D` supplies the local offset. Keep it free of spatial parents. `modelAttachmentOf(app, item)` returns `null` for a broken link and the renderer hides it. Call `bindModelSocket` again to rebind. Restoring a snapshot restores the playheads, interrupted actions and captured poses. Derived poses rebuild from those values.
 
+### Contact targets and inspection
+
+Supply `animationPlugin({ modelContacts: (world, actor) => contacts })` from restorable state for simulation actors. For a presentation actor, call `setPresentationContacts(presentationAnimation(app), actor, contacts)` in `FRAME_ORDER.poseInput` and pass `[]` on release. The presentation input lasts until replacement, driver removal, actor destruction or a timeline reset. Only the animation player or state machine drives the model. Pose controls run first, then contacts in array order, then sockets. Captures store the underlying blend so an interruption applies the current adjustment once.
+
+```ts
+const weight = contactWeight(beat, approach, landing, lift, release);
+setPresentationContacts(presentationAnimation(app), actor, [
+  {
+    id: "left sole",
+    kind: "plant",
+    start: "hip.L",
+    middle: "knee.L",
+    joint: "ankle.L",
+    marker: "toe.L",
+    offset: { x: 0, y: -0.03, z: -0.08 },
+    plane: contactPlane(actorToWorld, support),
+    lock: anchorInModelSpace,
+    tilt: 0.4,
+    weight,
+  },
+]);
+```
+
+All positions and distances use model units. A marker identifies a descendant, with its offset in marker space. `contactPlane` converts a world point and outward normal through the full actor transform. A plane query can instead sample the model-space probe and return `undefined` over a gap. A plant projects the anchor onto this surface and retains the authored foot roll. Store the anchor relative to the support and transform it to current model space on each sample. With no lock, `stride` scales reach from the hip along a direction. `followers` transfer the same rigid correction to separate skin joints. A pin fits a two-bone chain to a point, a displacement or a joint. A target with `actor: { world, entity }` resolves that partner's joint at the same sample time, including socket attachments. Keep dependencies acyclic and in the same World.
+
+A warp translates or rotates a joint around the selected point without changing extracted travel. A clearance probe measures distance to a plane and optionally turns a joint around a model-space axis up to a limit in radians. Read `modelPoseOf(app, actor)?.contacts` after posing, or pass contacts as the third argument to `ModelPose.preview` for standalone local sampling. Each borrowed result reports the final position, requested target, influence, residual distance and remaining penetration of the declared probe. Partial influence can leave a residual. Check `reachable` for chain limits, unresolved support or blocked turns. Mesh collision and movement still belong to the game's geometry and physics systems.
+
 ### Presentation playback
 
 With `createApp({ presentationEntities })`, a prefab spawned into `app.presentation` can use the same `AnimationPlayer`, `AnimationStateMachine` and named `AnimationPart` components. Pass `presentationAnimation(app)` to animation controls such as `play`, `seek` and `machineParameters`. Load the clips before playing and flush queued prefab components before calling those controls.
@@ -376,6 +403,87 @@ const player = createUnifiedTimelinePlayer(compiled, {
 player.seek(0.5, { scrub: true }); // Deterministic visual/component sampling with zero markers or cues
 player.advance(1 / 60); // Exact timestamp-ordered markers/cues with epoch-guarded re-entrancy
 ```
+
+### Spatial sequences
+
+Give a `.timeline.json` a `spatial` section to direct a scene on the game's fixed-step clock. Register `animationKinds({ registry })` in the authoring entry and `animationPlugin({ readText: platform.fetchText })` in the game. The build validates each timeline and loads a main-package path named in game code before the first step.
+
+```json
+{
+  "duration": 180,
+  "spatial": {
+    "scene": { "id": "arrival" },
+    "stepRate": 60,
+    "shots": [{ "time": 0, "id": "walk", "camera": "follow" }]
+  },
+  "tracks": [
+    { "target": { "kind": "camera3d", "id": "follow", "property": "x" }, "keys": { "0": 1 } },
+    { "target": { "kind": "camera3d", "id": "follow", "property": "y" }, "keys": { "0": 2 } },
+    {
+      "target": { "kind": "camera3d", "id": "follow", "property": "z" },
+      "ease": "bezier",
+      "keys": { "0": 8, "180": 4 }
+    },
+    { "target": { "kind": "camera3d", "id": "follow", "property": "targetX" }, "keys": { "0": 0 } },
+    { "target": { "kind": "camera3d", "id": "follow", "property": "targetY" }, "keys": { "0": 1 } },
+    { "target": { "kind": "camera3d", "id": "follow", "property": "targetZ" }, "keys": { "0": 0 } },
+    {
+      "target": { "kind": "camera3d", "id": "follow", "property": "track" },
+      "keys": { "0": "guest" }
+    },
+    {
+      "target": { "kind": "camera3d", "id": "follow", "property": "focalLength" },
+      "keys": { "0": 35 }
+    },
+    {
+      "target": { "kind": "camera3d", "id": "follow", "property": "aperture" },
+      "keys": { "0": 2.8 }
+    }
+  ],
+  "markers": [{ "time": 95, "name": "open" }],
+  "cues": [{ "time": 95, "target": { "kind": "audio", "id": "door.wav", "property": "play" } }],
+  "subclips": [
+    {
+      "target": { "kind": "actor", "id": "guest", "property": "action" },
+      "clip": "Wave",
+      "start": 60,
+      "duration": 60
+    },
+    {
+      "target": { "kind": "subtitle", "id": "guest", "property": "line" },
+      "clip": "arrival.hello",
+      "start": 65,
+      "duration": 45
+    }
+  ]
+}
+```
+
+- `scene` is a layout path or a scene definition with optional parameters. Each cut names a shot and a reusable camera. The first cut is at step zero. Every cut includes its first step. A sequence of 180 steps displays steps 0 through 179. A final curve key at 180 can set the endpoint.
+- Eye and target coordinates use metres. A discrete `track` selects a subject and turns target coordinates into offsets. An empty string returns to absolute aim. Pass a resolver in the same coordinate system and, optionally, a stage transform as the third argument of `cameraAt`.
+- Choose either `focalLength` in millimetres or `fovY` in degrees. `sensorHeight` defaults to 24 mm. The result includes a vertical angle in radians for `Camera3D`. An `aperture` in f-stops enables depth of field. Focus follows the aim point unless a `focusDistance` track sets the depth in metres. `maxBlurRadius` defaults to eight physical pixels.
+- Use `clipAt(kind, id, property, step)` for actions, subtitle keys and audio spans. They end at the first excluded step. The source position in steps is `clipIn + (step - start) * speed`. Use `valueAt` for actor or prop channels such as position and visibility. The game supplies live bindings, movement constraints, localized text and action controllers.
+- Keep the playhead in an Arena field. At scene entry, register it with the animation library for inspection and export. Read the accepted version on each step or frame. During normal forward playback, pass the events of each visited step to gameplay and the audio adapter once. Equal-time markers precede cues. A restore reads the restored cursor. A skip settles gameplay and releases voices. Sampling a display frame dispatches no events.
+
+```ts
+const animations = app.get(Animations);
+const handle = animations.timeline("arrival.timeline.json");
+context.onCleanup(
+  animations.bindSpatialSequence(handle, () => (state.playing ? state.step : undefined)),
+);
+
+// In a presentation frame, after the timeline loads.
+const sequence = animations.spatialSequenceOf(handle);
+const shot = sequence.cameraAt(state.step, resolveGuest);
+setCameraShot3D(app.presentation, camera, shot); // from @takten/camera
+const caption = sequence.clipAt("subtitle", "guest", "line", state.step)?.clip;
+```
+
+For a sustained sound, use a subclip with an audio target and a sound asset path in `clip`. At scene entry, create one `createSpatialAudioPlayer(app, { priority, fadeIn, fadeOut })` and register `context.onCleanup(player.dispose)`. Fades use seconds. Call `player.update(sequence, step)` from the audio frame and `player.stop()` on early exit. After a seek or audio unlock the player joins the active intervals at their current source positions. For single sounds use `createAudioCueTimelineAdapter` in the forward step. The adapter and editor use `timelineCueSound(cue)` to resolve a string payload, a payload's `sound` or the target ID, in that order.
+
+A preview or movie passes `sequence.spatial.scene` to the game, then calls `assertSpatialPlayhead(app, file, sequence.stepRate)` at startup and at each displayed picture. It checks the bound asset path, the App's fixed rate and the cursor against `app.stepIndex`. Store gait phase, aim blends and other accumulated motion inputs alongside the simulation clock so a restored state produces the same pose on a zero-time redraw.
+
+Use `validateSpatialSequence` and `compileTimelineData` from `@takten/animation/documents` for authoring. `replaceTimeline(path, data)` updates a single App under the same handle. `spatialPlayhead()` reports the bound file and current step, or `undefined` outside playback. For an isolated sample call `compileSpatialSequence` on the validated document. The same curve and event compiler handles ordinary timelines and spatial sequences.
 
 ## State machines
 

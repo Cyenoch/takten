@@ -25,6 +25,13 @@ import {
 import type { DrawnPart } from "./drawnPart";
 import type { RenderFeature } from "./graph";
 import type { Layers } from "./layers";
+import {
+  captureLightingPixel,
+  lightingPixelError,
+  sameLightingPixel,
+  sameLightingView,
+  type SpatialLightingRequest,
+} from "./lightingDiagnostic";
 import type { ModelSurface, ModelSurfaceOptions } from "./modelSurface";
 import type { QualityTier } from "./quality";
 import {
@@ -147,10 +154,74 @@ export interface VariantRequest {
   readonly variants: readonly RenderVariant[];
 }
 
+/** A single observer's claim on the next submitted frame. */
+export interface FrameDiagnosticHandle {
+  consume(): RenderFrameDiagnostic | undefined;
+  cancel(): void;
+}
+
+interface Observer extends FrameDiagnosticHandle {
+  readonly submissions?: FrameSubmissions;
+  readonly lighting?: SpatialLightingRequest;
+}
+
+interface CaptureBatch {
+  readonly observers: Set<Observer>;
+  pixel?: SpatialLightingRequest["pixel"];
+  report?: RenderFrameDiagnostic;
+  captureError?: string;
+  frame?: number;
+  step?: number;
+  game?: App["world"];
+}
+
+/** Views, light tables and timestamps belong to the frame. A replay belongs to a pixel request. */
+function observerReport(
+  batch: CaptureBatch,
+  request?: SpatialLightingRequest,
+): RenderFrameDiagnostic {
+  const report = batch.report!;
+  const pixel = request?.pixel;
+  const pixelError = pixel && lightingPixelError(pixel, report, batch.pixel);
+  const { spatial } = report;
+  const hidePixel = !pixel || !!pixelError;
+  const filter =
+    hidePixel &&
+    spatial &&
+    spatial.views.some((view) => (request ? view.lighting?.pixel : view.lighting));
+  if (!batch.captureError && !pixelError && !filter) return report;
+  return {
+    ...report,
+    ...(batch.captureError && { captureError: batch.captureError }),
+    ...(pixelError && { pixelError }),
+    ...(filter && {
+      spatial: {
+        ...spatial,
+        views: spatial.views.map((view) => {
+          const { lighting, ...details } = view;
+          if (!request) return details;
+          if (!lighting?.pixel) return view;
+          const { pixel: _, ...tables } = lighting;
+          return { ...details, lighting: tables };
+        }),
+      },
+    }),
+    // Timing may complete after this observer has consumed its view of the frame.
+    get gpuMs() {
+      return report.gpuMs;
+    },
+    get gpuUnavailable() {
+      return report.gpuUnavailable;
+    },
+  };
+}
+
 export interface RenderApi {
   readonly spatial: SpatialRender;
   /** What it draws with. Known once built, and can change later when a WebGPU device is lost. */
   readonly backend: GpuBackend | "none";
+  /** The renderer that owns captured frames, which can host a different GPU API. */
+  readonly diagnosticBackend: RenderFrameDiagnostic["backend"];
   readonly layers: Layers;
   readonly size: RenderSize;
   /** The canvas pixel ratio requested before the cap and any view budget. */
@@ -171,7 +242,9 @@ export interface RenderApi {
   /** Commit presentation state once, only if this candidate actually reaches its destination. */
   onPresented(view: View, commit: () => void): void;
   readonly debug: DebugDraw;
-  /** The tier in use: picked for the device until `setQuality` overrides it. */
+  /** The mode selected by the player, including automatic device selection. */
+  readonly requestedQuality: QualityTier | "auto";
+  /** The effective tier on the current device. */
   readonly quality: QualityTier;
   /** Persistent allocations deducted before the backend admits per-frame particle outputs. */
   readonly effectUsage: { drawables: number; triangles: number; trailPoints: number };
@@ -230,9 +303,12 @@ export interface RenderApi {
   readonly lastFrameOffscreenWrites: number;
   /** Whether the active backend supports asynchronous GPU frame timing queries. */
   readonly gpuTimingSupported: boolean;
-  /** Arms on-demand diagnostic capture for the next frame (zero steady-state overhead when disarmed). */
-  requestFrameDiagnostic(submissions?: FrameSubmissions): void;
-  /** Returns and clears the most recently captured frame diagnostic, or `undefined` if none is ready. */
+  /** Capture the next frame. Keep the handle for independent consumption or cancellation. */
+  requestFrameDiagnostic(
+    submissions?: FrameSubmissions,
+    lighting?: SpatialLightingRequest,
+  ): FrameDiagnosticHandle;
+  /** Consume the latest observer's report when there is only one reader. */
   consumeFrameDiagnostic(): RenderFrameDiagnostic | undefined;
   /** Subscribes to physical allocation create/retire/release/loss events (captures stacks only while subscribed). */
   traceResources(listener: (entry: LifetimeSample) => void): () => void;
@@ -321,6 +397,9 @@ const isValidScreenTransform = (m: Readonly<Mat2d>): boolean =>
 export abstract class RenderBase implements RenderApi {
   readonly spatial: SpatialRender = { kind: "disabled" };
   backend: GpuBackend | "none" = "none";
+  get diagnosticBackend(): RenderFrameDiagnostic["backend"] {
+    return this.backend;
+  }
   readonly layers: Layers;
   readonly debug = new DebugDraw();
   readonly stats: RenderStats = emptyStats();
@@ -330,8 +409,9 @@ export abstract class RenderBase implements RenderApi {
   private _lastFrameOffscreenWrites = 0;
   private lastFrameResources: RenderResources | undefined;
   private collectors = 0;
-  private diagnosticRequest: { submissions?: FrameSubmissions } | undefined;
-  private frameDiagnostic: RenderFrameDiagnostic | undefined;
+  private diagnosticRequest?: CaptureBatch;
+  private submitting?: CaptureBatch;
+  private frameDiagnostic?: FrameDiagnosticHandle;
   protected clearColor = 0x000000;
   /** What the device can handle; backends set it once they know. */
   protected deviceQuality: QualityTier = "low";
@@ -409,6 +489,10 @@ export abstract class RenderBase implements RenderApi {
     return this.cameraTargets;
   }
 
+  get requestedQuality(): QualityTier | "auto" {
+    return this.chosenQuality ?? "auto";
+  }
+
   get quality(): QualityTier {
     return this.chosenQuality ?? this.deviceQuality;
   }
@@ -462,7 +546,12 @@ export abstract class RenderBase implements RenderApi {
     }
   }
 
-  protected beginRenderFrameMetrics(frame = 0): void {
+  protected beginRenderFrameMetrics(frame = 0, app?: App): void {
+    if (this.diagnosticRequest && app) {
+      this.diagnosticRequest.frame = frame;
+      this.diagnosticRequest.step = app.stepIndex;
+      this.diagnosticRequest.game = app.world;
+    }
     this._lastFramePresents = 0;
     this._lastFrameOffscreenWrites = 0;
     this.lastFrameResources = undefined;
@@ -623,15 +712,47 @@ export abstract class RenderBase implements RenderApi {
     };
   }
 
-  requestFrameDiagnostic(submissions?: FrameSubmissions): void {
-    const request = (this.diagnosticRequest ??= {});
-    if (submissions) request.submissions = submissions;
+  requestFrameDiagnostic(
+    submissions?: FrameSubmissions,
+    lighting?: SpatialLightingRequest,
+  ): FrameDiagnosticHandle {
+    const batch: CaptureBatch = (this.diagnosticRequest ??= { observers: new Set<Observer>() });
+    const pixel = lighting?.pixel && captureLightingPixel(lighting.pixel);
+    let consumed = false;
+    const observer: Observer = {
+      submissions,
+      lighting: lighting && { pixel },
+      consume: () => {
+        const report = batch.report;
+        if (!report || consumed || !batch.observers.has(observer)) return;
+        consumed = true;
+        if (this.frameDiagnostic === observer) this.frameDiagnostic = undefined;
+        return observerReport(batch, observer.lighting);
+      },
+      cancel: () => {
+        if (!batch.observers.delete(observer)) return;
+        if (this.frameDiagnostic === observer) {
+          this.frameDiagnostic = undefined;
+          for (const other of batch.observers) this.frameDiagnostic = other;
+        }
+        if (batch.observers.size) return;
+        if (this.diagnosticRequest === batch) this.diagnosticRequest = undefined;
+        this.releaseCaptureTiming(batch);
+      },
+    };
+    batch.observers.add(observer);
+    return observer;
   }
 
   consumeFrameDiagnostic(): RenderFrameDiagnostic | undefined {
-    const diag = this.frameDiagnostic;
-    this.frameDiagnostic = undefined;
-    return diag;
+    return this.frameDiagnostic?.consume();
+  }
+
+  private releaseCaptureTiming(batch: CaptureBatch): void {
+    const report = batch.report;
+    const frame = batch.frame ?? report?.frame;
+    if (report && frame !== undefined && this.gpuTimings.owns(frame, report))
+      this.expireGpuTiming(frame);
   }
 
   protected get diagnosticArmed(): boolean {
@@ -639,13 +760,91 @@ export abstract class RenderBase implements RenderApi {
   }
 
   protected consumeDiagnosticRequest() {
-    const request = this.diagnosticRequest;
+    const batch = this.diagnosticRequest;
+    this.submitting = batch;
     this.diagnosticRequest = undefined;
-    return request;
+    if (!batch) return;
+    this.frameDiagnostic = undefined;
+    let submissions: FrameSubmissions | undefined;
+    let lighting: SpatialLightingRequest | undefined;
+    // Share the tables. The first pixel owns the replay, and other observers check the result.
+    for (const observer of batch.observers) {
+      if (observer.submissions) submissions = observer.submissions;
+      if (observer.lighting && !lighting?.pixel) lighting = observer.lighting;
+    }
+    const pixel = lighting?.pixel;
+    batch.pixel = pixel;
+    // Publication callbacks may withdraw one or all observers while the backend submits.
+    return {
+      submissions,
+      get active() {
+        return batch.observers.size > 0;
+      },
+      lighting: pixel
+        ? {
+            get pixel() {
+              for (const observer of batch.observers) {
+                const other = observer.lighting?.pixel;
+                if (other && sameLightingPixel(other, pixel)) return pixel;
+              }
+              return undefined;
+            },
+          }
+        : lighting,
+    };
   }
 
   protected setFrameDiagnostic(diagnostic: RenderFrameDiagnostic | undefined): void {
-    this.frameDiagnostic = diagnostic;
+    this.frameDiagnostic = undefined;
+    const batch = this.submitting;
+    if (!diagnostic || !batch) return;
+    this.submitting = undefined;
+    batch.report = diagnostic;
+    if (!batch.observers.size) {
+      this.releaseCaptureTiming(batch);
+      return;
+    }
+    batch.captureError = this.submissionError(batch, diagnostic);
+    for (const observer of batch.observers) this.frameDiagnostic = observer;
+  }
+
+  private submissionError(
+    batch: CaptureBatch,
+    diagnostic: RenderFrameDiagnostic,
+  ): string | undefined {
+    if (diagnostic.backend !== this.diagnosticBackend)
+      return "Diagnostic backend differs from the active renderer";
+    if (
+      diagnostic.deviceGeneration !== undefined &&
+      diagnostic.deviceGeneration !== this.deviceGeneration
+    )
+      return "Diagnostic belongs to a different device generation";
+    if (batch.frame === undefined) return;
+    if (
+      diagnostic.frame !== batch.frame ||
+      diagnostic.step !== batch.step ||
+      diagnostic.deviceGeneration !== this.deviceGeneration
+    )
+      return "Diagnostic belongs to a different frame, step or device generation";
+    for (const row of diagnostic.spatial?.views ?? []) {
+      if (!row.refreshed) continue;
+      const views =
+        row.target === undefined ? this.displayedViews : [this.displayedTarget(row.target)];
+      if (
+        !views.some(
+          (view) =>
+            view?.kind === "3d" &&
+            sameLightingView(row, {
+              camera: view.camera,
+              seat: view.seat,
+              target: row.target,
+              world: view.cameraWorld && view.cameraWorld !== batch.game ? "presentation" : "game",
+            }),
+        )
+      )
+        return "Diagnostic camera differs from the displayed view";
+    }
+    return;
   }
 
   drawnParts(): readonly DrawnPart[] {

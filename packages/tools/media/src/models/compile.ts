@@ -1,9 +1,10 @@
 import { Logger, NodeIO, VertexLayout, type JSONDocument, type Node } from "@gltf-transform/core";
 import { imageSize, readModelDescriptor3D } from "@takten/assets";
+import type { ModelLevel } from "@takten/build/model-level";
 
 import { animationData, type AnimationInputs } from "./animationData";
+import { compileOutfits } from "./outfit";
 import {
-  checkInstances,
   checkProfile,
   extensions,
   selectors,
@@ -32,8 +33,7 @@ export async function openModel(bytes: Uint8Array) {
     .setLogger(new Logger(Logger.Verbosity.ERROR));
   const input = await io.binaryToJSON(bytes);
   const source = input.json;
-  checkProfile(source);
-  const checkValues = checkInstances(source);
+  const checkValues = checkProfile(source);
   const scenes = selectors(source.scenes!, "scenes", "scene");
   const materials = selectors(source.materials ?? [], "materials", "material");
   const names = selectors(source.animations ?? [], "animations", "clip");
@@ -50,16 +50,41 @@ export async function openModel(bytes: Uint8Array) {
   return { io, document, root, scenes, defaultScene, names, materials };
 }
 
-export async function compileModel(path: string, bytes: Uint8Array, animation?: AnimationInputs) {
-  const { io, document, root, scenes, defaultScene, names, materials } = await openModel(bytes);
+/** Produce one ordinary GLB for a selected look, retaining the rig and all animation channels. */
+export async function bakeSkinnedOutfit3D(bytes: Uint8Array, outfit: number) {
+  const { io, document } = await openModel(bytes);
+  compileOutfits(document, outfit);
+  const result = await io.writeBinary(document);
+  await validateModelBytes(result);
+  return result;
+}
+
+export async function compileModel(
+  path: string,
+  bytes: Uint8Array,
+  animation?: AnimationInputs,
+  level?: ModelLevel,
+) {
+  const source = await openModel(bytes);
+  const { io, names } = source;
+  compileOutfits(source.document);
+  // Assign selectors before extracting a scene, including aliases of unnamed slots.
+  source.root.listScenes().forEach((scene, i) => scene.setName(source.scenes[i]!));
+  source.root.listMaterials().forEach((material, i) => material.setName(source.materials[i]!));
+  const { document, bindings } = level
+    ? await (await import("./simplify")).simplifyModel(source.document, level)
+    : { document: source.document };
+  const root = document.getRoot();
+  const scenes = root.listScenes().map((scene) => scene.getName());
+  const defaultScene = level?.scene ?? source.defaultScene;
+  const materials = root.listMaterials().map((material) => material.getName());
   const modelAnimation = animation && animationData(root, scenes, defaultScene, names, animation);
   const nodeNames = root.listNodes().map((node, index) => {
     const display = node.getName();
-    node.setName("node_" + index);
+    node.setName("node_" + (bindings?.get(node) ?? index));
     return display;
   });
   const members = root.listScenes().map((scene, i) => {
-    scene.setName(scenes[i]!);
     const nodes = new Set<Node>();
     scene.traverse((node) => nodes.add(node));
     for (const node of nodes) {
@@ -75,7 +100,6 @@ export async function compileModel(path: string, bytes: Uint8Array, animation?: 
     }
     return nodes;
   });
-  root.listMaterials().forEach((material, index) => material.setName(materials[index]!));
   const clips = root.listAnimations().map((animation, i) => {
     const name = names[i]!;
     animation.setName(name);

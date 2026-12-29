@@ -44,12 +44,38 @@ export const Model3D = defineComponent("Model3D", {
   source: u32(0),
   /** Optional replacement geometry with the same ordered rest skeleton as the controller source. */
   skin: u32(0),
+  /** Equipment flags on the displayed skin. Zero selects the default outfit. */
+  outfit: u32(0),
   /** Scene selector. An empty string selects the model's default scene. */
   scene: shortString(MODEL_SELECTOR_BYTES),
   /** Merge visible opaque and cutout parts into a thin exterior shadow. */
   edgeShadow: bool(false),
   ...drawable,
 });
+
+export const maxOutlineWidth = 127;
+
+/** Outline the displayed opaque and cutout surfaces of a primitive, model or ChildOf subtree. */
+export const Outline3D = defineComponent(
+  "Outline3D",
+  {
+    /** Apply to this entity alone or include descendants in the same World. */
+    scope: enumField(["self", "subtree"]),
+    /** Named part in the displayed model. Empty selects the whole drawable. */
+    part: shortString(MODEL_SELECTOR_BYTES),
+    /** Display color in sRGB. */
+    color: u32(0xffe066),
+    /** Width in physical pixels of each view. Zero disables selection. */
+    widthPixels: f32(4),
+    /** Opacity in front of the scene. */
+    opacity: f32(1),
+    /** Opacity behind opaque surfaces. Zero hides occluded lines. */
+    occludedOpacity: f32(),
+    /** Higher wins when two silhouettes are equally near the same pixel. */
+    priority: i32(),
+  },
+  { storage: "sparse", capacity: 256 },
+);
 
 /** Material for a primitive or a local replacement for one material slot on a model. */
 export const Surface3D = defineComponent("Surface3D", {
@@ -173,8 +199,10 @@ export const Light3D = defineComponent("Light3D", {
   angle: f32(1.0471975512),
   /** Fraction of the cone that fades to its edge. */
   penumbra: f32(0),
-  /** Bounded spots cast from medium quality. Bounded points use six faces on high only. */
+  /** Optional local shadows start at medium for spots and high for points. */
   castShadow: bool(false),
+  /** Required local lights need a finite range and suppress direct light without valid occlusion. */
+  occlusion: enumField(["optional", "required"]),
   /** Directional maps. Zero selects the quality tier, one uses the light's own volume. */
   shadowCascades: u8(0),
   /** Interpolate from uniform to logarithmic view-depth splits. */
@@ -199,6 +227,10 @@ export const Environment3D = defineComponent("Environment3D", {
   exposure: f32(1),
   toneMapping: enumField(["neutral", "aces"]),
   shadows: bool(true),
+  /** Reuse unchanged depth for stationary shadow casters. Disable to redraw every pass. */
+  shadowCache: bool(true),
+  /** Auto uses the compact tier budget. Direct evaluates the expanded light list without binning. */
+  localLights: enumField(["auto", "clustered", "direct"]),
   /** Screen-space occlusion of indirect diffuse and specular light, from 0 (off) to 1. */
   aoStrength: f32(0),
   /** World-space search radius for indirect occlusion. */
@@ -242,6 +274,10 @@ export const VisibilityRange3D = defineComponent("VisibilityRange3D", {
   hysteresis: f32(0.1),
   /** Successful refreshes before lowering detail. */
   residence: u32(0),
+  /** Fraction of the error or distance threshold used to cross-fade rigid opaque and masked levels. */
+  transition: f32(0),
+  /** Exclude this drawable from camera color, depth and picking while keeping eligible shadows. */
+  shadowOnly: bool(),
   /** Independent shadow reach. Zero disables the cutoff. */
   shadowFar: f32(0),
 });
@@ -259,11 +295,13 @@ export const Interior3D = defineComponent("Interior3D", {
   skyVisibility: f32(1),
 });
 
+export const interiorFaces3D = ["left", "right", "bottom", "top", "back", "front"] as const;
+
 /** A rectangular opening on a unit interior face. A null destination leads outside. */
 export const Opening3D = defineComponent("Opening3D", {
   from: eid(),
   to: eid(),
-  face: enumField(["left", "right", "bottom", "top", "back", "front"]),
+  face: enumField(interiorFaces3D),
   /** Coordinates on the two remaining axes in XYZ order, relative to the zone center. */
   u: f32(0),
   v: f32(0),

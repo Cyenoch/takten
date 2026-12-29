@@ -5,6 +5,7 @@ import {
   NoBlending,
   ShaderChunk,
   ShaderMaterial,
+  type Vector4,
   type WebGLRenderer,
   type WebGLRenderTarget,
 } from "three";
@@ -12,6 +13,7 @@ import { FullScreenQuad } from "three/addons/postprocessing/Pass.js";
 import { VisibilityUniforms, type SurfaceBackend } from "./surface";
 import type { ViewInputs } from "./viewMaterials";
 import { spatialDepthGLSL } from "./depth";
+import { outlineFloodGL } from "./outlinesGL";
 
 const encode = `
 vec2 tkOct(vec3 n) {
@@ -20,15 +22,16 @@ vec2 tkOct(vec3 n) {
   return n.xy*0.5+0.5;
 }`;
 
-function geometry(source: Material, caster: boolean, edge?: boolean) {
+function geometry(source: Material, caster: boolean, edge?: boolean, seed?: Vector4) {
   const material = source.clone();
-  const key = source.customProgramCacheKey() + "/surface/" + caster + "/" + edge;
+  const key =
+    source.customProgramCacheKey() + "/surface/" + caster + "/" + (seed ? "outline" : edge);
   material.customProgramCacheKey = () => key;
   material.onBeforeRender = source.onBeforeRender;
   // The geometry pass cuts off before direct lighting and needs no light block.
   material.defines = { ...material.defines, TK_SURFACE_PASS: 1 };
   if (material instanceof ShaderMaterial && source instanceof ShaderMaterial)
-    material.uniforms = source.uniforms;
+    material.uniforms = seed ? { ...source.uniforms } : source.uniforms;
   material.onBeforeCompile = function (shader, renderer) {
     // Coverage callbacks resolve per-view uniforms by the original material's identity.
     source.onBeforeCompile(shader, renderer);
@@ -46,7 +49,7 @@ function geometry(source: Material, caster: boolean, edge?: boolean) {
           ? "#include <specularmap_fragment>"
           : "#include <normal_fragment_begin>";
       fragment = fragment.slice(0, fragment.indexOf(end));
-      if (!lit) {
+      if (!lit && !seed) {
         shader.vertexShader =
           "varying vec3 tkP;\n" +
           shader.vertexShader.replace(
@@ -55,6 +58,12 @@ function geometry(source: Material, caster: boolean, edge?: boolean) {
           );
         fragment = "varying vec3 tkP;\n" + fragment;
       }
+    }
+    if (seed) {
+      shader.uniforms.tkSeed = { value: seed };
+      shader.fragmentShader =
+        "precision highp float;\nuniform vec4 tkSeed;\n" + fragment + "\ngl_FragColor=tkSeed;\n}";
+      return;
     }
     const normal = lit ? "normal" : custom ? "tkNormal" : "cross(dFdx(tkP),dFdy(tkP))";
     const roughness = lit
@@ -305,6 +314,7 @@ void main() {
 export function surfaceGL(renderer: WebGLRenderer): SurfaceBackend<WebGLRenderTarget> {
   return {
     material: geometry,
+    flood: () => outlineFloodGL(renderer),
     visibility(surface) {
       const inputs = new VisibilityUniforms();
       const inverse = new Matrix4(),

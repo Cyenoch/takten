@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { ENGINE_ROOT, type Project } from "@takten/tools-host";
 import sharp from "sharp";
 
-import { type BundleOptions, compileNativeAot, gameEntry, NO_BUILD_ID } from "./bundle";
+import { compileNativeAot, gameEntry, NO_BUILD_ID, type ReleaseInputs } from "./bundle";
 import { generatedEntry } from "./engineResolver";
 import { buildMark, markedFile } from "./output";
 import type { PublishedAssets } from "./runtime/assetPaths";
@@ -34,10 +34,7 @@ export interface NativeBuildManifest {
   readonly libraries: readonly NativeLibraryManifestEntry[];
 }
 
-export interface NativePackageOptions extends Pick<
-  BundleOptions,
-  "files" | "imports" | "transform3D" | "graphics3D"
-> {
+export interface NativePackageOptions extends ReleaseInputs {
   readonly batchModules?: ReadonlyMap<string, string>;
   readonly wasm?: ReadonlyMap<string, Uint8Array>;
   readonly buildId?: string;
@@ -432,13 +429,9 @@ export async function stageNativePackage(
       : undefined);
 
   const compiled = await compileNativeAot(project, entryPath, {
+    ...options,
     outfile: executableOut,
     buildId,
-    ...(options.files && { files: options.files }),
-    ...(options.wasm && { wasm: options.wasm }),
-    ...(options.imports && { imports: options.imports }),
-    ...(options.transform3D !== undefined && { transform3D: options.transform3D }),
-    ...(options.graphics3D !== undefined && { graphics3D: options.graphics3D }),
     ...(options.batchModules !== undefined && { modules: options.batchModules }),
     ...(entrySource !== undefined && { entrySource }),
   });

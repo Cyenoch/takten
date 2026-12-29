@@ -140,7 +140,7 @@ async function mergeDerivedDataKinds(
 ): Promise<readonly DataKind[]> {
   const { i18n, tables } = project.config;
   const merged = hasModelTools(project)
-    ? (await import("@takten/voxel/authoring")).modelDataKinds(authored, { registry, events })
+    ? (await import("./modelLevel")).modelDataKinds(authored, { registry, events })
     : [...authored];
   if (hasCollisionTools(project)) merged.push((await import("./collision")).collisionKind);
   if (i18n) {
@@ -217,7 +217,7 @@ export function editorAuthoringSource(
   const models = hasModelTools(project);
   const lines = [
     buildAuthoringEntrySource(hasAuthoringFile ? file : undefined, discovered),
-    ...(models ? ['import { modelDataKinds } from "@takten/voxel/authoring";'] : []),
+    ...(models ? ['import { modelDataKinds } from "@takten/build/model-level";'] : []),
     ...(hasCollisionTools(project)
       ? ['import { collisionKind } from "@takten/build/collision";']
       : []),

@@ -1,14 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { createApp } from "@takten/core";
+import { createApp, type App } from "@takten/core";
+import { affine3D } from "@takten/math";
 import { buildTestApp } from "@takten/core/testing";
 import { PlatformError } from "@takten/platform";
 import { Effect } from "effect";
 
 import {
   DEFAULT_LAYERS,
+  FrameSubmissions,
   emptyRenderResources,
+  PhysicalResourceLedger,
   Render,
   RenderBase,
+  view3D,
   headlessRender,
   summarizeRenderDiagnostic,
   type RenderFrameDiagnostic,
@@ -24,13 +28,186 @@ class ProbeRender extends RenderBase {
     return Effect.fail(new PlatformError({ detail: "not implemented" }));
   }
 
-  simulateFrame(produce: () => RenderFrameDiagnostic): void {
-    if (!this.consumeDiagnosticRequest()) return;
-    this.setFrameDiagnostic(produce());
+  simulateFrame(
+    produce: (request: {
+      submissions?: FrameSubmissions;
+      lighting?: import("./lightingDiagnostic").SpatialLightingRequest;
+    }) => RenderFrameDiagnostic,
+  ): void {
+    const request = this.consumeDiagnosticRequest();
+    if (request) this.setFrameDiagnostic(produce(request));
+  }
+
+  submit(app: App, frame: number, report: RenderFrameDiagnostic) {
+    this.beginRenderFrameMetrics(frame, app);
+    this.publishCanvas();
+    this.simulateFrame(() => report);
   }
 }
 
 describe("RenderFrameDiagnostic contract & summarizeRenderDiagnostic", () => {
+  test("a capture checks the frame, displayed game camera, step and device at submission", () => {
+    const app = buildTestApp(createApp());
+    const render = new ProbeRender(DEFAULT_LAYERS, { width: 80, height: 60, pixelRatio: 1 });
+    render.backend = "webgl2";
+    const camera = app.world.spawn();
+    render.setViews([
+      view3D({
+        camera,
+        cameraWorld: app.world,
+        seat: 1,
+        pose: affine3D.identity(),
+        viewport: { x: 0, y: 0, width: 80, height: 60 },
+        projection: { kind: "orthographic", height: 8, near: 1, far: 30 },
+        clearColor: 0,
+      }),
+    ]);
+    const row = {
+      world: "game" as const,
+      camera,
+      seat: 1,
+      draws: 1,
+      instances: 0,
+      refreshed: true,
+    };
+    const spatial = {
+      geometryBytes: 0,
+      textureBytes: 0,
+      targetBytes: 0,
+      instances: 0,
+      views: [row],
+    };
+    const report = {
+      backend: "webgl2" as const,
+      tier: "high" as const,
+      frame: 3,
+      step: app.stepIndex,
+      deviceGeneration: render.deviceGeneration,
+      stats: emptyStats(),
+      passes: [],
+      batchBreaks: [],
+      spatial,
+    };
+    const submit = (sample: RenderFrameDiagnostic) => {
+      const capture = render.requestFrameDiagnostic();
+      render.submit(app, 3, sample);
+      return capture.consume()!;
+    };
+    expect(submit(report).captureError).toBeUndefined();
+    for (const change of [
+      { frame: 2 },
+      { step: app.stepIndex + 1 },
+      { deviceGeneration: 1 },
+      { backend: "webgpu" as const },
+    ]) {
+      expect(submit({ ...report, ...change }).captureError).toBeDefined();
+    }
+    for (const change of [{ world: "presentation" as const }, { seat: 2 }, { target: 8 }]) {
+      expect(
+        submit({ ...report, spatial: { ...spatial, views: [{ ...row, ...change }] } }).captureError,
+      ).toContain("camera");
+    }
+  });
+  test("each observer owns a single frame, preserves the requested pixel and releases only its own work", () => {
+    const render = new ProbeRender(DEFAULT_LAYERS, { width: 320, height: 180, pixelRatio: 1 });
+    const submissions = new FrameSubmissions(buildTestApp(createApp()).world);
+    const pixel = {
+      camera: 5,
+      world: "game" as const,
+      x: 260,
+      y: 90,
+      light: { domain: 0, entity: 8 },
+    };
+    const capture = render.requestFrameDiagnostic(undefined, { pixel });
+    const same = render.requestFrameDiagnostic(undefined, { pixel: { ...pixel, seat: 0 } });
+    const frameOnly = render.requestFrameDiagnostic();
+    const auto = render.requestFrameDiagnostic(undefined, {
+      pixel: { ...pixel, light: undefined },
+    });
+    pixel.light.entity = 9;
+    pixel.x = 320;
+    render.requestFrameDiagnostic(submissions, { pixel });
+    const frame = {
+      backend: "none",
+      tier: "low",
+      stats: emptyStats(),
+      passes: [],
+      batchBreaks: [],
+      spatial: {
+        geometryBytes: 0,
+        textureBytes: 0,
+        targetBytes: 0,
+        instances: 1,
+        views: [
+          {
+            world: "game",
+            camera: 5,
+            refreshed: true,
+            instances: 1,
+            draws: 1,
+            lighting: {
+              width: 320,
+              height: 180,
+              projection: { kind: "orthographic", near: 1, far: 20, height: 5 },
+              lights: [],
+              shadows: [],
+              probes: [],
+              cost: {},
+              pixel: {
+                x: 260,
+                y: 90,
+                light: { domain: 0, entity: 8 },
+                status: "measured",
+                encoding: "linear",
+                color: [0, 0, 0],
+              },
+            },
+          },
+        ],
+      },
+    } as const;
+    render.simulateFrame((request) => {
+      expect(request.submissions).toBe(submissions);
+      expect(request.lighting?.pixel).toMatchObject({ x: 260, light: { entity: 8 } });
+      return frame;
+    });
+    const conflict = render.consumeFrameDiagnostic()!;
+    expect(conflict.pixelError).toContain("differs");
+    expect(conflict.captureError).toBeUndefined();
+    expect(conflict.spatial?.views[0]?.lighting).not.toHaveProperty("pixel");
+    expect(frameOnly.consume()?.spatial?.views[0]).not.toHaveProperty("lighting");
+    expect(same.consume()).toBe(frame);
+    expect(auto.consume()?.pixelError).toBeDefined();
+    render.requestFrameDiagnostic();
+    render.simulateFrame(() => ({ ...frame }));
+    expect(capture.consume()).toBe(frame);
+    expect(capture.consume()).toBeUndefined();
+    const discard = render.requestFrameDiagnostic(undefined, { pixel });
+    render.requestFrameDiagnostic(submissions);
+    discard.cancel();
+    render.simulateFrame((request) => {
+      expect(request.submissions).toBe(submissions);
+      expect(request.lighting).toBeUndefined();
+      return frame;
+    });
+  });
+  test("the tracked peak counts simultaneous allocations across classes and resets with the frame and device", () => {
+    const ledger = new PhysicalResourceLedger();
+    const target = ledger.create({ resourceClass: "target", owner: "depth", bytes: 128 });
+    ledger.retire(target);
+    const rows = ledger.create({ resourceClass: "buffer", owner: "lights", bytes: 16 });
+    ledger.release(target);
+    ledger.create({ resourceClass: "texture", owner: "probes", bytes: 64 });
+    expect(ledger.snapshot().estimatedPeakBytes).toBe(144);
+    ledger.setFrame(1);
+    ledger.release(rows);
+    expect(ledger.snapshot().estimatedPeakBytes).toBe(80);
+    ledger.loseGeneration();
+    ledger.create({ resourceClass: "buffer", owner: "lights", bytes: 8 });
+    expect(ledger.snapshot().estimatedPeakBytes).toBe(8);
+    expect(emptyRenderResources().estimatedPeakBytes).toBeUndefined();
+  });
+
   test("steady-state frames do not arm or allocate diagnostics unless requested", () => {
     const render = new ProbeRender(DEFAULT_LAYERS, { width: 320, height: 180, pixelRatio: 1 });
     let built = 0;
@@ -206,6 +383,14 @@ describe("RenderFrameDiagnostic contract & summarizeRenderDiagnostic", () => {
     });
     expect(missing.totalGpuMs).toBeUndefined();
     expect(missing.timing.gpu).toBe("unavailable");
+    const aggregateOnly = summarizeRenderDiagnostic({
+      ...diag,
+      backend: "webgl2",
+      gpuMs: 1.5,
+      passes: diag.passes.map((pass) => ({ ...pass, gpuMs: undefined })),
+    });
+    expect(aggregateOnly.totalGpuMs).toBe(1.5);
+    expect(aggregateOnly.timing.gpu).toBe("unavailable");
     expect(parsed.topBatchBreaks).toEqual([
       { reason: "shader_change", count: 3 },
       { reason: "blend_mode", count: 1 },

@@ -26,6 +26,7 @@ import {
   type MachineData,
   type SkinData,
   type SkinSetData,
+  type TimelineData,
 } from "./data";
 import { Animations, TextServiceKey, makeShelfLoader, type TextEffectReader } from "./layer";
 import { clipsOf, loadDefinedMachine, loadMachine, loopModeOfState, type Machine } from "./machine";
@@ -46,7 +47,25 @@ import { AXES } from "./rootMotion";
 import { loadSkin, type Skin } from "./skinData";
 import { loadSkinSet, SkinSet, type LoadedSkinSet } from "./skinSet";
 
+import {
+  compileSpatialSequence,
+  isSpatialSequence,
+  type CompiledSpatialSequence,
+} from "./spatialSequence";
+import { compileTimeline, timelineCueSound, type CompiledTimeline } from "./timeline";
+
 export { Animations };
+
+/** Preview and export start at scene step zero and advance one sequence step per App step. */
+export function assertSpatialPlayhead(app: App, file: string, stepRate: number): void {
+  const expected = `[animation] ${file} at App step ${app.stepIndex}`;
+  if (app.stepDt !== 1 / stepRate)
+    throw new Error(`${expected}: expected ${stepRate} Hz, got ${1 / app.stepDt} Hz`);
+  const playhead = app.tryGet(Animations)?.spatialPlayhead();
+  if (!playhead) throw new Error(`${expected}: no spatial sequence bound by this scene`);
+  if (playhead.file !== file || playhead.step !== app.stepIndex)
+    throw new Error(`${expected}: scene is playing ${playhead.file} at step ${playhead.step}`);
+}
 
 declare const PARAMETERS: unique symbol;
 /** Handle of a state machine that remembers its parameters for the compiler. */
@@ -65,7 +84,7 @@ type ParametersOf<N extends string> = N extends keyof MachineParameterMap
   : ParameterDocs;
 
 /**
- * Clips, state machines and skins by name. A name is a file path, or whatever the game passed to a `define`
+ * Clips, state machines, timelines and skins by name. A name is a file path, or whatever the game passed to a `define`
  * function. Handles depend only on the name, so they are safe in components.
  */
 export interface AnimationsApi {
@@ -74,6 +93,14 @@ export interface AnimationsApi {
    * `assets.whenLoaded([handle])` before playing one that needs a subpackage, or whose path is put together at runtime.
    */
   clip(name: string): number;
+  /** Timelines, including spatial sequences, use the same asset lifetime as clips. */
+  timeline(name: string): number;
+  timelineOf(handle: number): CompiledTimeline;
+  /** Advertise the scene's primary sequence and Arena-backed cursor to inspection and capture. */
+  bindSpatialSequence(handle: number, step: () => number | undefined): () => void;
+  spatialPlayhead(): { readonly file: string; readonly step: number } | undefined;
+  spatialSequenceOf(handle: number): CompiledSpatialSequence;
+  replaceTimeline(name: string, data: TimelineData): number;
   /** The path of a file or a named `defineMachine` gives a handle that knows its parameters. */
   machine<M extends AnyDefinedMachine>(machine: M): MachineHandle<MachineParamsOf<M>>;
   machine<N extends string>(name: N): MachineHandle<ParametersOf<N>>;
@@ -406,6 +433,32 @@ export function createAnimations(
     true,
     (name, machine) => loadedMachines.set(name, machine),
   );
+  const timelines = new Shelf<CompiledTimeline | CompiledSpatialSequence>(
+    "timeline",
+    "timeline",
+    assets,
+    (data, name) => {
+      const { doc } = data as TimelineData;
+      if (!isSpatialSequence(doc)) return compileTimeline(doc, name);
+      if (1 / doc.spatial.stepRate !== stepDt)
+        throw new Error(
+          `[animation] ${name}: spatial.stepRate ${doc.spatial.stepRate} does not match the App (${1 / stepDt} Hz)`,
+        );
+      const sequence = compileSpatialSequence(doc, name);
+      if (context.hasPlugin("audio")) {
+        for (const event of sequence.events) {
+          if (event.kind === "cue" && event.target.kind === "audio")
+            assets.byPath("sound", timelineCueSound(event));
+        }
+        for (const { target, clip } of sequence.subclips) {
+          if (target.kind === "audio") assets.byPath("sound", clip);
+        }
+      }
+      return sequence;
+    },
+    readText,
+    true,
+  );
   const skins = new Shelf<Skin>(
     "skin",
     "skin",
@@ -423,6 +476,7 @@ export function createAnimations(
     readText,
     true,
   );
+  let playing: { handle: number; step: () => number | undefined; release: () => void } | undefined;
   let revision = 0;
   const replacing = createReplacing(world, (handle) => clips.get(handle));
   const presentation = app.hasPresentation
@@ -567,10 +621,49 @@ export function createAnimations(
 
   return {
     release() {
-      for (const shelf of [clips, machines, skins, skinSets]) shelf.release();
+      playing?.release();
+      playing = undefined;
+      for (const shelf of [clips, machines, skins, skinSets, timelines]) shelf.release();
     },
     api: {
       clip: (name) => clips.handle(name),
+      timeline: (name) => timelines.handle(name),
+      timelineOf: (handle) => timelines.get(handle),
+      bindSpatialSequence(handle, step) {
+        if (playing) throw new Error("[animation] a spatial sequence is already bound");
+        const binding = { handle, step, release: assets.retain([handle]) };
+        playing = binding;
+        return () => {
+          if (playing !== binding) return;
+          playing = undefined;
+          binding.release();
+        };
+      },
+      spatialPlayhead() {
+        if (!playing) return;
+        const step = playing.step();
+        if (step === undefined) return;
+        const sequence = timelines.get(playing.handle);
+        if (
+          !sequence.spatial ||
+          !Number.isSafeInteger(step) ||
+          step < 0 ||
+          step >= sequence.duration
+        )
+          throw new Error(`[animation] ${sequence.file}: invalid spatial playhead at step ${step}`);
+        return { file: sequence.file, step };
+      },
+      spatialSequenceOf(handle) {
+        const timeline = timelines.get(handle);
+        if (!("stepRate" in timeline))
+          throw new Error(`[animation] ${timeline.file}: expected a spatial sequence`);
+        return timeline;
+      },
+      replaceTimeline(name, data) {
+        const handle = timelines.replace(name, data);
+        revision++;
+        return handle;
+      },
       machine: ((nameOrDef: string | AnyDefinedMachine) =>
         typeof nameOrDef === "string"
           ? machines.handle(nameOrDef)

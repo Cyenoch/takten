@@ -63,6 +63,8 @@ interface Look {
 export interface SharedSettleOptions {
   /** Keep previous holder visible while fading out in coordination with incoming target. */
   readonly crossfade?: boolean;
+  /** Restore ownership without starting a flight across a timeline seek. */
+  readonly immediate?: boolean;
 }
 
 function wrapAngle(rad: number): number {
@@ -177,9 +179,8 @@ export class SharedElements {
   readonly flying = new Set<UiNode>();
   /** In the tree, oldest first. */
   private readonly holders = new Map<string, UiNode[]>();
-  private readonly shown = new Map<string, UiNode>();
-  /** Shown ones that went away since the last frame. */
-  private readonly gone = new Map<string, Look>();
+  /** The saved pose expires with its source, even if disposal interrupts a handoff. */
+  private readonly shown = new Map<string, { readonly node: UiNode; origin?: Look }>();
   private readonly changed = new Set<string>();
   private readonly crossfades = new Map<
     UiNode,
@@ -199,7 +200,10 @@ export class SharedElements {
 
   /** Drops remembered exit looks from a superseded timeline position before the next seek settle. */
   clearGone(): void {
-    this.gone.clear();
+    for (const id of this.changed) {
+      const source = this.shown.get(id);
+      if (source) source.origin = undefined;
+    }
   }
 
   entered(node: UiNode, id: string): void {
@@ -208,8 +212,9 @@ export class SharedElements {
   }
 
   left(node: UiNode, id: string): void {
-    if (this.shown.get(id) === node && node.styled && !node.lifetime?.discarded) {
-      this.gone.set(id, lookOf(node));
+    const source = this.shown.get(id);
+    if (source?.node === node && node.styled && !node.lifetime?.discarded) {
+      source.origin = lookOf(node);
     }
     this.cleanupCrossfadeForSource(node, true);
     this.cleanupCrossfadeForTarget(node);
@@ -223,12 +228,11 @@ export class SharedElements {
   /** A child may already have left and supplied an origin for the next frame. */
   discardView(lifetime: ViewLifetime): void {
     for (const id of this.changed) {
-      if (this.shown.get(id)?.lifetime !== lifetime) continue;
-      this.gone.delete(id);
+      if (this.shown.get(id)?.node.lifetime !== lifetime) continue;
       this.changed.delete(id);
       const next = this.holders.get(id)?.at(-1);
       if (next) {
-        this.shown.set(id, next);
+        this.shown.set(id, { node: next });
         setConcealed(next, false);
       } else {
         this.shown.delete(id);
@@ -236,65 +240,108 @@ export class SharedElements {
     }
   }
 
-  /** Call it when everything has its place. */
+  /** Resolve the new holders after layout and before drawing. */
   settle(options?: SharedSettleOptions): void {
-    if (this.changed.size === 0) return;
-    for (const id of this.changed) {
-      const before = this.shown.get(id);
-      const now = this.holders.get(id)?.at(-1);
-      if (now === before) continue;
-      // Without a successor it goes the way its `exit` says.
-      if (!now) {
-        if (before) {
-          this.cleanupCrossfadeForTarget(before);
-          this.cleanupCrossfadeForSource(before, true);
-          setConcealed(before, false);
-          this.land(before);
+    for (const id of this.changed) this.settleHolder(id, options);
+  }
+
+  /** Apply parent flights and their dependent anchors from the root down, in either departure order. */
+  private settleParent(node: UiNode, options?: SharedSettleOptions): void {
+    if (node.parent) this.settleParent(node.parent, options);
+    const id = node.sharedId;
+    if (id !== undefined && this.changed.has(id) && this.holders.get(id)?.at(-1) === node) {
+      this.settleHolder(id, options);
+    }
+    if (node.follow && node.ui.followers.has(node)) node.ui.alignFollower(node);
+  }
+
+  private settleHolder(id: string, options?: SharedSettleOptions): void {
+    const holders = this.holders.get(id);
+    const now = holders?.at(-1);
+    // A callback may have mounted a replacement that needs layout before a flight can begin.
+    if (now && !now.styled) return;
+    const source = this.shown.get(id);
+    const before = source?.node;
+    // Intermediate holders mounted in one update never become the visible source.
+    if (holders && holders.length > 1) {
+      for (const holder of holders) {
+        if (holder !== now && holder !== before && !this.crossfadeTargets.has(holder)) {
+          setConcealed(holder, true);
         }
-        this.shown.delete(id);
-        continue;
       }
-      if (this.crossfadeTargets.has(now)) this.cleanupCrossfadeForSource(now, false);
-      if (before) this.cleanupCrossfadeForTarget(before);
-      const from = this.gone.get(id) ?? (before && lookOf(before));
-      const useCrossfade =
-        options?.crossfade ??
-        (now.crossfade ||
-          (typeof now.resolved.transition === "object" && now.resolved.transition.crossfade) ||
-          before?.crossfade ||
-          false);
-      const canCrossfade = Boolean(
-        useCrossfade && before && !before.disposed && before.parent !== null,
-      );
+      if (this.holders.get(id) !== holders) return;
+    }
+    if (now === before || !now) {
+      this.changed.delete(id);
+      if (now === before) {
+        if (source?.origin) {
+          source.origin = undefined;
+          setConcealed(source.node, false);
+        }
+        return;
+      }
+      // Without a successor it goes the way its `exit` says.
       if (before) {
-        setConcealed(before, !canCrossfade);
+        this.cleanupCrossfadeForTarget(before);
+        this.cleanupCrossfadeForSource(before, true);
+        setConcealed(before, false);
         this.land(before);
       }
-      setConcealed(now, false);
-      this.shown.set(id, now);
-      if (from) {
-        const flew = this.fly(now, from, canCrossfade);
-        if (canCrossfade && before) {
-          if (flew) {
-            const { transition = "spring" } = now.resolved;
-            const motion = resolveTransition(transition, now.theme.current());
-            const sourceTargetOpacity = before.targets.opacity;
-            const fadeTrack = send(before, "opacity", 0, motion, {
-              from: from.opacity,
-              skipStepOnce: true,
-            });
-            this.crossfades.set(now, { source: before, id, sourceTargetOpacity, fadeTrack });
-            this.crossfadeTargets.set(before, now);
-          } else {
-            setConcealed(before, true);
-          }
+      this.shown.delete(id);
+      return;
+    }
+    if (this.crossfadeTargets.has(now)) this.cleanupCrossfadeForSource(now, false);
+    if (before) this.cleanupCrossfadeForTarget(before);
+    const from = options?.immediate || !source ? undefined : (source.origin ?? lookOf(source.node));
+    const useCrossfade =
+      options?.crossfade ??
+      (now.crossfade ||
+        (typeof now.resolved.transition === "object" && now.resolved.transition.crossfade) ||
+        before?.crossfade ||
+        false);
+    const canCrossfade = Boolean(
+      from && useCrossfade && before && !before.disposed && before.parent !== null,
+    );
+    if (before) {
+      setConcealed(before, !canCrossfade);
+      this.land(before);
+    }
+    // Cancelling the old control can move a parent or replace the destination altogether.
+    if (from && now.parent && !now.ui.hasPendingStyleOrLayout)
+      this.settleParent(now.parent, options);
+    const latest = this.holders.get(id)?.at(-1);
+    if (latest !== now) {
+      setConcealed(now, true);
+      if (before && latest === before) setConcealed(before, false);
+      return;
+    }
+    // A release callback can dispose the source and transfer ownership to this same destination.
+    if (this.shown.get(id) !== source) return;
+    if (source && from && now.ui.hasPendingStyleOrLayout) {
+      // Keep the source pose while the frame applies styles changed by cancellation.
+      source.origin = from;
+      return;
+    }
+    this.changed.delete(id);
+    setConcealed(now, false);
+    this.shown.set(id, { node: now });
+    if (from) {
+      const flew = this.fly(now, from, canCrossfade);
+      if (canCrossfade && before) {
+        if (flew) {
+          const { transition = "spring" } = now.resolved;
+          const motion = resolveTransition(transition, now.theme.current());
+          const sourceTargetOpacity = before.targets.opacity;
+          const fadeTrack = send(before, "opacity", 0, motion, {
+            from: from.opacity,
+          });
+          this.crossfades.set(now, { source: before, id, sourceTargetOpacity, fadeTrack });
+          this.crossfadeTargets.set(before, now);
+        } else {
+          setConcealed(before, true);
         }
-      } else if (canCrossfade && before) {
-        setConcealed(before, true);
       }
     }
-    this.changed.clear();
-    this.gone.clear();
   }
 
   /** Call it when everything has moved. */
@@ -371,7 +418,7 @@ export class SharedElements {
         source.paint.opacity = sourceTargetOpacity;
         markPaint(source);
       }
-      if (this.shown.get(id) !== source) setConcealed(source, true);
+      if (this.shown.get(id)?.node !== source) setConcealed(source, true);
     }
   }
 
@@ -507,7 +554,6 @@ export class SharedElements {
         send(node, PATH[i]!, targets[PATH[i]!], motion, {
           from: path[i],
           velocity: from.velocity[i],
-          skipStepOnce: true,
         });
       }
     } else {
@@ -538,7 +584,6 @@ export class SharedElements {
         send(node, PATH[i]!, targets[PATH[i]!], motion, {
           from: path[i],
           velocity: from.velocity[i],
-          skipStepOnce: true,
         });
       }
     }
@@ -551,52 +596,46 @@ export class SharedElements {
       targets.radiusBottomRight,
       targets.radiusBottomLeft,
     );
-    send(node, "radius", toRTL, motion, { from: from.radiusTopLeft, skipStepOnce: true });
-    send(node, "radiusTopLeft", toRTL, motion, { from: from.radiusTopLeft, skipStepOnce: true });
-    send(node, "radiusTopRight", toRTR, motion, { from: from.radiusTopRight, skipStepOnce: true });
+    send(node, "radius", toRTL, motion, { from: from.radiusTopLeft });
+    send(node, "radiusTopLeft", toRTL, motion, { from: from.radiusTopLeft });
+    send(node, "radiusTopRight", toRTR, motion, { from: from.radiusTopRight });
     send(node, "radiusBottomRight", toRBR, motion, {
       from: from.radiusBottomRight,
-      skipStepOnce: true,
     });
     send(node, "radiusBottomLeft", toRBL, motion, {
       from: from.radiusBottomLeft,
-      skipStepOnce: true,
     });
     send(node, "borderWidth", targets.borderWidth, motion, {
       from: from.borderTopWidth,
-      skipStepOnce: true,
     });
     send(node, "borderTopWidth", targets.borderTopWidth, motion, {
       from: from.borderTopWidth,
-      skipStepOnce: true,
     });
     send(node, "borderRightWidth", targets.borderRightWidth, motion, {
       from: from.borderRightWidth,
-      skipStepOnce: true,
     });
     send(node, "borderBottomWidth", targets.borderBottomWidth, motion, {
       from: from.borderBottomWidth,
-      skipStepOnce: true,
     });
     send(node, "borderLeftWidth", targets.borderLeftWidth, motion, {
       from: from.borderLeftWidth,
-      skipStepOnce: true,
     });
     send(node, "background", targets.background, motion, {
       from: from.background,
-      skipStepOnce: true,
     });
     send(node, "borderColor", targets.borderColor, motion, {
       from: from.borderColor,
-      skipStepOnce: true,
     });
     const existingOpacity = trackOf(node, "opacity");
-    if (!existingOpacity?.run) {
+    if (!existingOpacity?.run && node.sources.animated?.opacity === undefined) {
       this.flightOpacityTarget.set(node, targets.opacity);
       send(node, "opacity", targets.opacity, motion, {
         from: fadeFromZero ? 0 : from.opacity,
-        skipStepOnce: true,
       });
+    }
+    if (!FLIGHT_TRACKS.some((key) => trackOf(node, key))) {
+      this.land(node);
+      return false;
     }
     this.flying.add(node);
     markPaint(parent);

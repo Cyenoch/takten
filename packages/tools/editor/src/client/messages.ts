@@ -11,8 +11,9 @@ import { particles, particlesCommands } from "./messages/particles";
 import { vfx } from "./messages/vfx";
 import { paths, pathsCommands } from "./messages/paths";
 import { performance } from "./messages/performance";
-import { play, playCommands } from "./messages/play";
+import { editorLocale, play, playCommands } from "./messages/play";
 import { services } from "./messages/services";
+import { terrain } from "./messages/terrain";
 import { tilemap, tilemapCommands } from "./messages/tilemap";
 import { voxel } from "./messages/voxel";
 import { wfc, wfcCommands } from "./messages/wfc";
@@ -239,6 +240,8 @@ export const t = {
   },
   viewport: {
     title: "Viewport",
+    perspective: editorLocale === "zh-CN" ? "透视" : "Perspective",
+    orthographic: editorLocale === "zh-CN" ? "正交" : "Orthographic",
     select: "Select",
     move: "Move",
     rotate: "Rotate",
@@ -457,6 +460,7 @@ export const t = {
       service: (name: string) => `Service · ${name}`,
     },
   },
+  terrain,
   tilemap,
   voxel,
   wfc,
@@ -507,6 +511,7 @@ export const t = {
     ...assetsCommands,
     ...particlesCommands,
     "vfx.edit": vfx.edit,
+    "terrain.stroke": terrain.stroke,
     ...pathsCommands,
     ...playCommands,
     ...tilemapCommands,

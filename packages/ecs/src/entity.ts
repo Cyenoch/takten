@@ -135,6 +135,31 @@ export class EntityIndex {
     return this.header[HDR_ALIVE_COUNT] as number;
   }
 
+  assertSpawnCapacity(count: number): void {
+    const required = this.aliveCount + (this.header[HDR_RETIRED] as number) + count;
+    if (required > this.maxEntities) throw this.capacityError(required);
+  }
+
+  private capacityError(required: number): EcsError {
+    const retired = this.header[HDR_RETIRED] as number;
+    return new EcsError(
+      "CAPACITY_EXCEEDED",
+      retired === 0
+        ? `Entity capacity (${this.maxEntities}) exceeded while spawning`
+        : `Entity capacity (${this.maxEntities}) exceeded while spawning: ${retired} slot(s) are retired after ${GEN_MASK} entities each`,
+      {
+        capacity: {
+          kind: "entities",
+          name: "entities",
+          required,
+          available: this.maxEntities,
+          capacity: this.maxEntities,
+          unit: "count",
+        },
+      },
+    );
+  }
+
   spawn(): EntityId {
     let slot: number;
     const freeTop = this.header[HDR_FREE_TOP] as number;
@@ -145,25 +170,7 @@ export class EntityIndex {
       this.header[HDR_FREE_TOP] = nextTop;
     } else {
       slot = this.header[HDR_NEXT_FRESH] as number;
-      if (slot > this.maxEntities) {
-        const retired = this.header[HDR_RETIRED] as number;
-        throw new EcsError(
-          "CAPACITY_EXCEEDED",
-          retired === 0
-            ? `Entity capacity (${this.maxEntities}) exceeded while spawning`
-            : `Entity capacity (${this.maxEntities}) exceeded while spawning: ${retired} slot(s) are retired after ${GEN_MASK} entities each`,
-          {
-            capacity: {
-              kind: "entities",
-              name: "entities",
-              required: this.maxEntities + 1,
-              available: this.maxEntities,
-              capacity: this.maxEntities,
-              unit: "count",
-            },
-          },
-        );
-      }
+      if (slot > this.maxEntities) throw this.capacityError(this.maxEntities + 1);
       this.header[HDR_NEXT_FRESH] = slot + 1;
     }
 

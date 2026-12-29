@@ -1,3 +1,5 @@
+> `deliver-spatial-lighting` owns cluster selection and irradiance probes on all three renderers. The rectangular area light remains a separate proposal.
+
 ## 1. Clustered Forward+ Local Light Culling
 
 - [ ] 1.1 Implement logarithmic-depth `16x9x24` frustum cluster culling in `packages/backends/render-pixi/src/three/` with zero-allocation CPU projected-bounds cluster assignment (`tkLightData`, `tkClusterGrid`, `tkLightIndices`) for WebGL2 and compute-shader cluster assignment (`storage` + `atomicAdd`) for WebGPU.

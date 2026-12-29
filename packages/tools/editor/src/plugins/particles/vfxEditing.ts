@@ -10,6 +10,7 @@ import {
 import type { VfxChange } from "@takten/animation/authoring";
 import { freeName } from "@takten/commands";
 import type { EditorService } from "../../client/api";
+import { documentRevision } from "../../client/documentRevision";
 import { vfx } from "../../client/messages/vfx";
 import type { TimelineKey, TimelineRow } from "../../ui/timeline";
 
@@ -50,7 +51,7 @@ export function rowsOf(doc: VfxDoc, expanded: ReadonlySet<string>): EffectRow[] 
       id: rowId(layer),
       layer,
       times: [layer.start],
-      interval: vfxDuration({ ...doc, layers: [layer] }) - layer.start,
+      spans: [{ start: layer.start, end: vfxDuration({ ...doc, layers: [layer] }) }],
       summary: summary && expanded.has(layer.id),
     });
     if (!expanded.has(layer.id)) continue;
@@ -226,17 +227,10 @@ async function commitRevision(
   command: Parameters<EditorService["sendAll"]>[1][number],
   validate?: () => void,
 ) {
-  const current = () =>
-    editor.connection.state.status.revision === revision &&
-    Object.is(editor.connection.state.data.get(file), base);
   try {
-    if (!current()) throw new Error(vfx.conflict);
     validate?.();
     // Reserve the edit before a save or undo can overtake the revision lookup.
-    const expected = editor.connection.request({ type: "list" }).then((listing) => {
-      if (!current()) throw new Error(vfx.conflict);
-      return listing.revision;
-    });
+    const expected = documentRevision(editor, file, base, revision, vfx.conflict);
     return await editor.sendAll("vfx.edit", [command], expected);
   } catch (error) {
     editor.report(error);

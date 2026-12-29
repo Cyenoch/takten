@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { findSession } from "@takten/session";
 import { Effect, FileSystem, Layer, Path, Stdio, Terminal } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import { TestConsole } from "effect/testing";
@@ -111,6 +112,10 @@ test("openEditor returns { url, token, stop } without #token, and createEditorCo
       expect(lines).toContain(`demo-game: ${opened.url}#${opened.token}`);
     }
     expect(launches).toEqual([undefined, projectDir]);
+    const stopped = opened.stop!();
+    await opened.stop!();
+    expect((await findSession(projectDir))?.url).toBeUndefined();
+    await stopped;
   } finally {
     await opened.stop?.();
     await cliEnv.dispose();

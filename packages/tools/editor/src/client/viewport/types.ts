@@ -2,11 +2,24 @@ import type { EntityId } from "@takten/ecs";
 import type { App } from "@takten/core";
 import type { Mat2d, Rect, Vec2 } from "@takten/math";
 import type { DebugDraw } from "@takten/render";
+import type { ResolvedDocument } from "@takten/scene";
 import type { ComponentType as ReactComponent } from "react";
 
 import type { EditorService } from "../editor";
 import type { IconSource } from "../../ui";
 import type { Box } from "./align";
+
+/**
+ * Called synchronously after brush previews, before each 3D edit draw. Read current
+ * poses from app.world. A world-space translation applies to a branch until a closer
+ * offset (including zero) overrides it. Omitted offsets expire on the next draw.
+ */
+export type ViewportOffsets3D = (preview: {
+  readonly app: App;
+  readonly document: ResolvedDocument;
+  readonly entities: ReadonlyMap<string, EntityId>;
+  offset(id: string, x: number, y: number, z: number): void;
+}) => void;
 
 /** A world on the screen: that of the edit view, or a game that is paused. */
 export interface ShownWorld {

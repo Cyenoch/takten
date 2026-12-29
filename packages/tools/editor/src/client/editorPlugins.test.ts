@@ -3,10 +3,14 @@ import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:te
 import { dirname, join } from "node:path";
 import { VisualEffects, visualEffectsPlugin } from "@takten/animation/vfx";
 import { Assets, assetsPlugin } from "@takten/assets";
+import { cameraPlugin } from "@takten/camera";
 import { createApp, buildApp } from "@takten/core";
+import { graphics3D, terrainSource } from "@takten/graphics3d";
+import { terrainKind } from "@takten/graphics3d/authoring";
 import { particleLook, Particles, particlesPlugin } from "@takten/particles";
 import { headlessForTests } from "@takten/platform/testing";
 import { headlessRender } from "@takten/render";
+import { spritePlugin } from "@takten/sprite";
 import { transformPlugin } from "@takten/transform";
 import { ComponentRegistry } from "@takten/scene";
 import type { ClientState, SessionClient } from "@takten/session/client";
@@ -43,6 +47,7 @@ import type { ServiceClient } from "./service";
 import { Store } from "./store";
 import type { createConsolePlugin as CreateConsolePluginType } from "./console/plugin";
 import type { EditCamera } from "./viewport/camera";
+import { AppDataFiles } from "./viewport/dataFiles";
 import type { createViewportPlugin as CreateViewportPluginType } from "./viewport/plugin";
 
 interface CompiledEditorModules {
@@ -102,7 +107,7 @@ function makeStorage(): Storage {
   };
 }
 
-function makeEditor(): EditorService {
+function makeEditor(overrides?: Partial<EditableProject>): EditorService {
   const connection = new Store<ClientState>({
     connection: "open",
     source: "user:test",
@@ -147,6 +152,7 @@ function makeEditor(): EditorService {
       inputs: [],
       configure: () => Effect.die("unused"),
     },
+    ...overrides,
   };
 
   const service = {
@@ -204,6 +210,80 @@ afterEach(() => {
 });
 
 describe("browser editor Effect PluginHost & ScopedRegistry", () => {
+  test("the project's spatial display policy has one owner and ends with its plugin scope", () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const editor = makeEditor();
+        const preview = () => {};
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* editor.viewportOffsets3D(preview, "ground");
+            expect(editor.extensions.state.offsets3D?.apply).toBe(preview);
+            const second = yield* Effect.exit(editor.viewportOffsets3D(preview, "other"));
+            expect(Exit.isFailure(second)).toBe(true);
+          }),
+        );
+        expect(editor.extensions.state.offsets3D).toBeUndefined();
+      }),
+    ));
+
+  test("the viewport publishes terrain files by asset name and Play uses its own captured revision", () =>
+    Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const editor = makeEditor({
+            dataKinds: [terrainKind],
+            commands: new Set(["terrain.stroke"]),
+          });
+          const host = Context.get(yield* Layer.build(PluginHost.layer), PluginHost);
+          const log = new mods.ConsoleLog();
+          yield* host.loadAll([
+            {
+              plugin: definePlugin({
+                name: "editor-service",
+                provides: [mods.EditorServiceKey],
+                layer: () => Layer.succeed(mods.EditorServiceKey, editor),
+              }),
+            },
+            { plugin: mods.createPlayServicePlugin(log) },
+            { plugin: mods.createViewportPlugin(log) },
+          ]);
+          const source = "terrain/ridge.terrain.json";
+          const file = editor.assetFileOf(source);
+          const grid = { rows: 1, columns: 1, width: 2, depth: 2, heights: [1, 0, 0, 0] };
+          const painted = { ...grid, colors: [0xff0000, 0xffffff, 0xffffff, 0xffffff] };
+          const { status } = editor.connection.state;
+          const saved = { status, data: new Map([[file, grid]]) };
+          const draft = {
+            status: { ...status, unsaved: [file] },
+            data: new Map([[file, painted]]),
+          };
+          const platform = headlessForTests({}, yield* Effect.scope);
+          const game = () =>
+            createApp({ maxEntities: 8, presentationEntities: 8 })
+              .use(transformPlugin)
+              .use(assetsPlugin)
+              .use(spritePlugin)
+              .use(cameraPlugin)
+              .use(graphics3D())
+              .use(headlessRender({ platform }));
+          const edit = yield* buildApp(game().includePresentationComponentsInPreview());
+          const files = new AppDataFiles(editor, edit, true);
+          files.sync(saved);
+          expect(terrainSource(edit, source)).toEqual(grid);
+          files.sync(draft);
+          expect(terrainSource(edit, source)).toEqual(painted);
+          const { plugin } = mods.createPlaySubpackageDataFiles(editor, platform, {}, draft);
+          const play = yield* buildApp(game().use(plugin));
+          files.sync(saved);
+          expect(terrainSource(edit, source)).toEqual(grid);
+          files.sync({ status, data: new Map() });
+          expect(() => terrainSource(edit, source)).toThrow(source);
+          expect(terrainSource(play, source)).toEqual(painted);
+        }),
+      ),
+    ));
+
   test("bundles startEditor and all built-in plugins with unique names", () => {
     expect(typeof mods.startEditor).toBe("function");
     const names = mods.plugins.map((plugin) => plugin.name);

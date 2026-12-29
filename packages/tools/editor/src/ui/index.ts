@@ -54,7 +54,7 @@ export {
   type NoticeSummaryLabels,
   type ParsedNotice,
 } from "./notices";
-export { AxisField, NumberField, type Drag } from "./numberField";
+export { AxisField, NumberField, dragValue, type Drag } from "./numberField";
 export { Choice, Picker, type PickerItem, type PickerTab } from "./picker";
 export {
   clampThumbnailZoom,

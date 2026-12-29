@@ -22,24 +22,36 @@ type Body = Omit<Mind, "board">;
  * and nothing is in between. Fails once it stands as close as it can get. With `yields` it then steps aside for others,
  * which navigation only lets agents do that have arrived.
  */
-export function walk(mind: Body, x: number, y: number, reach: number, yields = false): Status {
+export function walk(
+  mind: Body,
+  x: number,
+  y: number,
+  reach: number,
+  yields = false,
+  floor?: number,
+): Status {
   const { app, world, entity, elapsed } = mind;
   mind.claim("walk");
-  const get = (field: "status" | "goalX" | "goalY" | "vx" | "vy" | "layers" | "radius") =>
-    world.getField(entity, NavAgent, field);
+  const get = (
+    field: "status" | "goalX" | "goalY" | "goalFloor" | "floor" | "vx" | "vy" | "layers" | "radius",
+  ) => world.getField(entity, NavAgent, field);
   const status = get("status");
+  const here = get("floor");
+  const goalFloor = floor ?? here;
   // In the middle of a link it can neither stop nor be anywhere.
   if (status !== NAV_LINK) {
-    const arrived = status === NAV_ARRIVED && get("goalX") === x && get("goalY") === y;
+    const sameGoal = get("goalFloor") === goalFloor && get("goalX") === x && get("goalY") === y;
+    const arrived = status === NAV_ARRIVED && sameGoal;
     const isNear = (): boolean => {
       const atX = world.getField(entity, Transform2D, "x");
       const atY = world.getField(entity, Transform2D, "y");
       if (detHypot(x - atX, y - atY) > reach) return false;
-      const body = { layers: get("layers"), radius: get("radius") };
+      const body = { layers: get("layers"), radius: get("radius"), floor: here };
       return app.get(Navigation).lineOfSight(atX, atY, x, y, body);
     };
-    const stuck = elapsed > 0 && status === NAV_UNREACHABLE && get("vx") === 0 && get("vy") === 0;
-    if (arrived || (reach > 0 && isNear())) {
+    const stuck =
+      sameGoal && elapsed > 0 && status === NAV_UNREACHABLE && get("vx") === 0 && get("vy") === 0;
+    if (here === goalFloor && (arrived || (reach > 0 && isNear()))) {
       if (!yields) stopAgent(world, entity);
       else if (status !== NAV_ARRIVED) {
         const { x: hereX, y: hereY } = world.get(entity, Transform2D);
@@ -52,7 +64,7 @@ export function walk(mind: Body, x: number, y: number, reach: number, yields = f
       return "failure";
     }
   }
-  setDestination(world, entity, x, y);
+  setDestination(world, entity, x, y, goalFloor);
   return "running";
 }
 
@@ -63,22 +75,24 @@ export function stopWalking(mind: Body): void {
   if (world.getField(entity, NavAgent, "status") !== NAV_LINK) stopAgent(world, entity);
   else {
     const x = world.getField(entity, NavAgent, "linkX");
-    setDestination(world, entity, x, world.getField(entity, NavAgent, "linkY"));
+    const y = world.getField(entity, NavAgent, "linkY");
+    setDestination(world, entity, x, y, world.getField(entity, NavAgent, "linkFloor"));
   }
 }
 
 /**
  * An action that walks an entity with a `NavAgent` to a place, which may move: `walkTo(lastSeen)`, or with the keys it
- * reads `walkTo<{ home: Point }>(({ board }) => board.get("home"))`. Fails without a place or a way to it.
+ * reads `walkTo<{ home: Point }>(({ board }) => board.get("home"))`. Supply a grid floor for a destination
+ * on another storey. Fails without a place or a way to it.
  */
 export function walkTo<B extends BoardDocs>(
-  place: (mind: Mind<B>) => Point | undefined,
+  place: (mind: Mind<B>) => (Point & { readonly floor?: number }) | undefined,
 ): Action<B, { readonly reach: number }> {
   return {
     params: { reach: 0 },
     tick(mind, { reach }) {
       const to = place(mind);
-      if (to) return walk(mind, to.x, to.y, reach);
+      if (to) return walk(mind, to.x, to.y, reach, false, to.floor);
       if (mind.elapsed > 0) stopWalking(mind);
       return "failure";
     },

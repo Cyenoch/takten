@@ -10,8 +10,11 @@ import {
   type ClipDoc,
 } from "@takten/animation/documents";
 import { scanAssets, type AssetsService, type LoadedAuthoring } from "@takten/build";
+import { modelLevelKind, type ModelLevel } from "@takten/build/model-level";
+import { CommandError } from "@takten/commands";
 import { resolveInput } from "@takten/media/model-tools";
 import type { LiveSession } from "@takten/session";
+import { ProblemError } from "@takten/tools-host";
 
 /** Resolve unsaved geometry and its action library in one accepted edit session.
  * Only registered models are accessible. A new voxel can already be placed before its first save. */
@@ -23,14 +26,21 @@ export async function modelGeneration(
 ) {
   const { project, authoring, documents } = session;
   const folder = relative(project.root, project.assetsDir).replaceAll("\\", "/");
-  const { input, linked, machines } = await documents.inspect(undefined, (_, __, { data }) => {
+  const selection = documents.inspectData((data) => {
+    const file = folder + "/" + path;
+    const level = path.endsWith(modelLevelKind.suffix)
+      ? (data.get(file) as ModelLevel | undefined)
+      : undefined;
+    const source = level?.source ?? path;
     const known = path.endsWith(".voxel")
-      ? data.has(folder + "/" + path)
-      : /\.glb$/i.test(path) && scanAssets(project).some((asset) => asset.path === path);
+      ? data.has(file)
+      : /\.glb$/i.test(source) && scanAssets(project).some((asset) => asset.path === source);
     if (!known || !authoring.dataKinds.some((kind) => kind.suffix === ".voxel")) {
       throw new Error(`[models] Unknown editable model: ${path}`);
     }
-    const input = resolveInput(realpathSync(project.root), folder, data, path);
+    const input = resolveInput(realpathSync(project.root), folder, data, source);
+    if (level && input.motion)
+      throw new Error(`[models] ${path}: source "${source}" has an action document`);
     const linked = new Map<string, ClipDoc>();
     const docs = new Map<string, MachineDoc>();
     for (const [file, doc] of data) {
@@ -50,14 +60,24 @@ export async function modelGeneration(
       )
         machines[name] = machine;
     }
-    return { input, linked, machines };
+    return { input, level, linked, machines };
+  }, signal);
+  const { input, level, linked, machines } = await selection.catch((cause: unknown) => {
+    if (!(cause instanceof CommandError)) throw cause;
+    // The model route publishes one problem. Keep the full reason alongside its first location.
+    const { code, message, issues } = cause;
+    throw new ProblemError(message, [{ ...issues[0], severity: "error", code, message }], {
+      cause,
+    });
   });
   signal.throwIfAborted();
-  const { file } = await assets.convert(path, new Blob([new Uint8Array(input.bytes)]), {
+  const content = new Blob([level ? modelLevelKind.serialize(level) : new Uint8Array(input.bytes)]);
+  const { file } = await assets.convert(path, content, {
     project,
     target: "dev",
     readModelAnimation: linked.size > 0 || Object.keys(machines).length > 0,
     signal,
+    ...(level && { readModelSource: async () => input.bytes }),
     ...(input.motion && { motion: input.motion }),
   });
   signal.throwIfAborted();
@@ -74,6 +94,7 @@ export async function modelGeneration(
     ]),
   );
   return {
+    ...(input.motionFile && { motionFile: input.motionFile }),
     descriptor: await file.content.text(),
     parts: Object.fromEntries(
       (file.siblings ?? []).map(({ path, bytes }) => [

@@ -226,6 +226,10 @@ export interface UndoStatus {
 
 /** What a client has to know besides the documents; sent in full with each change. */
 export interface SessionStatus extends DocumentsState, UndoStatus {
+  /** Project-relative file to active source draft revision. The draft text stays with its owner. */
+  readonly sourceDrafts?: Readonly<Record<string, string>>;
+  /** Registered asset paths referenced by each active draft. */
+  readonly sourceDraftAssets?: Readonly<Record<string, readonly string[]>>;
   /** Who is in the middle of a transaction; other edits are refused until it ends. */
   readonly busy: { readonly source: Source; readonly label: string } | null;
 }

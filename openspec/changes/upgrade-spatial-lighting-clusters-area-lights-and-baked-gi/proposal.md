@@ -1,5 +1,7 @@
 # Why
 
+> `deliver-spatial-lighting` owns cluster selection and irradiance probes on all three renderers. The rectangular area light remains a separate proposal.
+
 Takten's 3D direct and indirect lighting pipeline hits three practical limits in rich scenes with many local fixtures, architectural lighting, and multi-room indirect illumination:
 
 1. **Tight global local-light cap and O(N) per-fragment light loops (`packages/backends/render-pixi/src/three/scene.ts:1635`)**: The renderer caps all active `PointLight` and `SpotLight` entities per view to `4 / 8 / 16` (`low / medium / high`) and shades every fragment against every active light in the view regardless of distance. Scenes with streetlamps, interior sconces, torches, or combat muzzle flashes silently drop lights (`omittedLights`) while paying full fragment cost even where only 1–2 lights intersect a surface.

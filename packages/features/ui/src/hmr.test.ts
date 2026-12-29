@@ -424,7 +424,7 @@ describe("mountHot metadata registry and truthful swapModule reporting", () => {
     expect(ui.focus.visible).toBe(true);
     expect(scrollV1.scroll.y()).toBe(90);
 
-    // Swap to V2 that even declares autoFocus on item-0 -> saved focusId "item-2" and scroll y=90 must win.
+    // Saved focus and scroll take precedence over both kinds of construction-time requests.
     const MenuV2 = (props?: { readonly title?: string }) => {
       const selected = hotSignal("item-0", { name: "selected" });
       return Column({ width: 240, height: 220 }, [
@@ -445,6 +445,9 @@ describe("mountHot metadata registry and truthful swapModule reporting", () => {
                 {
                   focusId: `item-${i}`,
                   autoFocus: i === 0,
+                  ref(node) {
+                    if (i === 5) ui.focus.set(node);
+                  },
                   width: 180,
                   height: 36,
                   onPress: () => selected.set(`item-${i}`),

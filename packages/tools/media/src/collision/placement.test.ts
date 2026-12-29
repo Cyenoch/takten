@@ -208,6 +208,14 @@ for (const mode of ["reviewed", "save all"]) {
   });
 }
 
+const activeDraft = (text: string) => ({
+  text,
+  dirty: true,
+  docId: "doc_1",
+  ownerSessionId: "editor",
+  version: 1,
+});
+
 test("save all rolls back a new prefab when its registry update loses a name to a draft", async () => {
   await using root = await temporaryFolder("collision-save-");
   const path = join(root.path, prefab);
@@ -216,7 +224,9 @@ test("save all rolls back a new prefab when its registry update loses a name to 
     root.path,
     {
       getLiveManagedBuffers: () =>
-        new Map([[other, recipeText(competing && existsSync(path) ? "renamed" : "other")]]),
+        new Map([
+          [other, activeDraft(recipeText(competing && existsSync(path) ? "renamed" : "other"))],
+        ]),
     },
     lateHead,
   );
@@ -249,7 +259,7 @@ test.each(["source", "save all"])(
       getLiveManagedBuffers() {
         const text = recipeText(claimed ? "claimed" : "head");
         claimed = true;
-        return new Map([[file, text]]);
+        return new Map([[file, activeDraft(text)]]);
       },
     });
     if (mode === "save all") {
@@ -457,7 +467,7 @@ test("save all rechecks a same-name hull refresh after external child removal", 
     {
       getLiveManagedBuffers() {
         if (draft === undefined) return new Map();
-        const buffers = new Map([[prefab, draft]]);
+        const buffers = new Map([[prefab, activeDraft(draft)]]);
         draft = empty;
         return buffers;
       },

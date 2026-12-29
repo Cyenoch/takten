@@ -7,7 +7,7 @@ import {
 import type { NativeSceneData, NativeSkinData } from "@takten/assets/native-model";
 import type { ModelPose3D, ModelSample3D } from "@takten/graphics3d";
 import { affine3D, type Affine3D, type Vec3 } from "@takten/math";
-import type { NativeModelInstance, NativeModelPart } from "./spatialModel";
+import type { NativeModelInstance, NativeModelPart, NativeOutfit } from "./spatialModel";
 
 function writeBone(target: Float32Array, i: number, matrix: Readonly<Affine3D>) {
   const offset = i * 12;
@@ -105,6 +105,7 @@ export function createModelInstance(
   scene: NativeSceneData,
   skins: readonly NativeSkinData[],
   rest: readonly NativeModelPart[],
+  outfits: readonly NativeOutfit[],
   bindings: ReturnType<typeof sceneBindings>,
   release: () => void,
 ): NativeModelInstance {
@@ -146,18 +147,31 @@ export function createModelInstance(
     return pose;
   }
 
-  let disposed = false;
+  const flags = outfits.reduce((mask, piece) => mask | piece.flags, 0);
+  let equipped = 0;
+  let state: "rest" | "posed" | "disposed" = "rest";
   return {
     parts,
-    sample(input) {
-      if (disposed) throw new Error(path + ": model instance already disposed");
+    sample(input, outfit = 0) {
+      if (state === "disposed") throw new Error(path + ": model instance already disposed");
+      if (outfit !== equipped) {
+        const unknown = (outfit & ~flags) >>> 0;
+        if (unknown)
+          throw new Error(
+            `${path} Model3D.outfit: unknown flags ${unknown} in scene "${scene.name}"`,
+          );
+        for (const piece of outfits) Object.assign(parts[piece.index]!, piece.select(outfit));
+        equipped = outfit;
+      }
       if (!input || ("clip" in input && !input.clip)) {
+        if (state === "rest") return false;
         for (let i = 0; i < parts.length; i++) {
           const part = parts[i]!;
           if (part.palette) part.palette.set(rest[i]!.palette!);
           else Object.assign(part.transform, rest[i]!.transform);
         }
-        return;
+        state = "rest";
+        return true;
       }
       const pose = sample(input);
       for (const [id, palette] of palettes) {
@@ -176,10 +190,12 @@ export function createModelInstance(
         if (instanceTransform) affine3D.multiply(target, matrix, instanceTransform);
         else Object.assign(target, matrix);
       }
+      state = "posed";
+      return true;
     },
     dispose() {
-      if (disposed) return;
-      disposed = true;
+      if (state === "disposed") return;
+      state = "disposed";
       release();
     },
   };

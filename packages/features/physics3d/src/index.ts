@@ -3,6 +3,7 @@ export * from "./contract";
 export * from "./geometry";
 export * from "./layer";
 export * from "./queries";
+export * from "./spatialHit";
 export {
   CharacterMotor3D,
   createMotorScratch3D,

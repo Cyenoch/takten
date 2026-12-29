@@ -46,12 +46,17 @@ export function installIndoorGL(
   material.customProgramCacheKey = () => key + "/indoor";
   material.onBeforeCompile = function (shader, renderer) {
     compile.call(this, shader, renderer);
+    // The unlit prepass has no room buffer. Even an unused std140 block requires a binding.
+    if (shader.defines?.TK_SURFACE_PASS) return;
     shader.fragmentShader =
       declarations +
       shader.fragmentShader.replace(
         "#include <lights_fragment_end>",
         `float tkIndoorVisibility = tkSkyVisibility(vec4(-vViewPosition + nonPerturbedNormal * ${surfaceOffset}, 1.0));
        irradiance *= tkIndoorVisibility;
+       #ifdef USE_LIGHTMAP
+         irradiance += lightMapIrradiance * (1.0 - tkIndoorVisibility);
+       #endif
        radiance *= tkIndoorVisibility;
        clearcoatRadiance *= tkIndoorVisibility;
        #include <lights_fragment_end>`,

@@ -113,6 +113,9 @@
     "packages/features/sprite": {
       "component": "@takten/sprite"
     },
+    "packages/features/story": {
+      "component": "@takten/story"
+    },
     "packages/features/tables": {
       "component": "@takten/tables"
     },

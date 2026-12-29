@@ -135,6 +135,9 @@ export class AppDataFiles {
         if (!player) return;
         const animation = JSON.parse(payload) as AnimationData;
         switch (animation.kind) {
+          case "timeline":
+            player.replaceTimeline(path, animation);
+            break;
           case "clip":
             player.replaceClip(path, animation);
             break;

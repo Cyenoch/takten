@@ -1,5 +1,16 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DataKind, DataRoot } from "@takten/commands";
@@ -32,6 +43,14 @@ afterAll(() => {
 });
 
 const hashSha256 = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+
+const buffer = (text: string, dirty = true, version = 1) => ({
+  text,
+  dirty,
+  version,
+  ownerSessionId: "editor",
+  docId: "doc_1",
+});
 
 const MESSAGES_KIND: DataKind = {
   suffix: ".messages",
@@ -90,6 +109,176 @@ describe("ManagedEditOwner pure state machine", () => {
 });
 
 describe("ProjectDocuments ManagedEditOwner + saveManagedSource", () => {
+  test.each(["preview", "snapshot"])(
+    "%s rejects a newly arrived document before accepting the selection",
+    async (mode) => {
+      const root = join(tempDir, "added-" + mode);
+      mkdirSync(root);
+      const file = "new.messages";
+      const path = join(root, file);
+      let add = true;
+      const docs = await ProjectDocuments.open(
+        { root, assetsDir: join(root, "assets") },
+        { registry: new ComponentRegistry(), dataKinds: [MESSAGES_KIND] },
+        () => undefined,
+        {
+          getLiveManagedBuffers: () => {
+            if (add) {
+              add = false;
+              writeFileSync(path, '{"title":"new"}');
+            }
+            return new Map();
+          },
+        },
+      );
+      const preview = () => docs.inspectData((data) => data.get(file));
+      await expect(mode === "preview" ? preview() : docs.snapshot()).rejects.toMatchObject({
+        code: "FILE_CHANGED",
+        issues: [{ file }],
+      });
+      expect(await preview()).toEqual({ title: "new" });
+    },
+  );
+
+  test("a preview validates disk membership after reading its model", async () => {
+    const root = join(tempDir, "model-selection");
+    mkdirSync(root);
+    const file = "late.messages";
+    const path = join(root, file);
+    const docs = await ProjectDocuments.open(
+      { root, assetsDir: join(root, "assets") },
+      { registry: new ComponentRegistry(), dataKinds: [MESSAGES_KIND] },
+      () => undefined,
+    );
+    await expect(
+      docs.inspectData(() => {
+        writeFileSync(path, '{"title":"new"}', { mode: 0 });
+      }),
+    ).rejects.toMatchObject({ code: "FILE_CHANGED", issues: [{ file }] });
+    const preview = () => docs.inspectData((data) => data.get(file));
+    await expect(preview()).rejects.toThrow(/late.messages/);
+    chmodSync(path, 0o600);
+    expect(await preview()).toEqual({ title: "new" });
+  });
+
+  test("unchanged size and mtime do not mask a rewrite, replacement or loss of access", async () => {
+    const root = join(tempDir, "versions");
+    mkdirSync(root);
+    const file = "live.messages";
+    const path = join(root, file);
+    const write = (target: string, value: string) => {
+      writeFileSync(target, JSON.stringify({ value }));
+      utimesSync(target, 1, 1);
+    };
+    write(path, "a");
+    const docs = await ProjectDocuments.open(
+      { root, assetsDir: join(root, "assets") },
+      { registry: new ComponentRegistry(), dataKinds: [MESSAGES_KIND] },
+      () => undefined,
+    );
+    const preview = () => docs.inspectData((data) => data.get(file));
+    expect(await preview()).toEqual({ value: "a" });
+    write(path, "b");
+    expect(await preview()).toEqual({ value: "b" });
+    write(path + ".tmp", "c");
+    renameSync(path + ".tmp", path);
+    expect(await preview()).toEqual({ value: "c" });
+    chmodSync(path, 0);
+    await expect(preview()).rejects.toThrow(/live.messages/);
+    chmodSync(path, 0o600);
+    expect(await preview()).toEqual({ value: "c" });
+    renameSync(path, path + ".tmp");
+    symlinkSync(path + ".tmp", path);
+    await expect(preview()).rejects.toThrow(/live.messages/);
+    unlinkSync(path);
+    expect(await preview()).toBeUndefined();
+  });
+
+  test("data previews follow source handoff, disk changes and conflicting visual edits", async () => {
+    const root = join(tempDir, "data-preview");
+    mkdirSync(root);
+    const file = "game.messages";
+    const path = join(root, file);
+    writeFileSync(path, '{"title":"saved"}');
+    const managed = new Map<string, ReturnType<typeof buffer>>();
+    const docs = await ProjectDocuments.open(
+      { root, assetsDir: join(root, "assets") },
+      { registry: new ComponentRegistry(), dataKinds: [MESSAGES_KIND] },
+      () => undefined,
+      { getLiveManagedBuffers: () => managed },
+    );
+    const preview = () => docs.inspectData((data) => data.get(file));
+    await docs.acquireSourceEdit(file, "editor", 1);
+    await expect(preview()).rejects.toThrow(/game.messages.*unavailable/);
+    managed.set(file, buffer('{"title":"draft"}'));
+    expect(await preview()).toEqual({ title: "draft" });
+    managed.set(file, buffer('{"title":"saved"}', false, 2));
+    writeFileSync(path, '{"title":"newer"}');
+    expect(await preview()).toEqual({ title: "newer" });
+    expect((await docs.snapshot()).files).not.toHaveProperty(file);
+    unlinkSync(path);
+    expect(await preview()).toBeUndefined();
+    await expect(docs.readFile(file)).rejects.toMatchObject({ code: "DOCUMENT_NOT_FOUND" });
+    expect((await docs.snapshot()).files).not.toHaveProperty(file);
+    expect(docs.getManagedOwner(file).mode).toBe("source");
+    writeFileSync(path, '{"title":"saved"}');
+    managed.clear();
+    await docs.handoffSourceEdit(file);
+    expect(await preview()).toEqual({ title: "saved" });
+    writeFileSync(path, '{"title":"external"}');
+    expect(await preview()).toEqual({ title: "external" });
+    await docs.run("data.set", { file, path: ["title"], value: "visual" }, "user:a");
+    expect(await preview()).toEqual({ title: "visual" });
+    writeFileSync(path, '{"title":"conflict"}');
+    await expect(preview()).rejects.toMatchObject({ code: "CONFLICT" });
+  });
+
+  test("data previews reject disk changes during source selection", async () => {
+    const root = join(tempDir, "changed-during-preview");
+    mkdirSync(root);
+    const file = "game.messages";
+    const path = join(root, file);
+    writeFileSync(path, '{"title":"saved"}');
+    const docs = await ProjectDocuments.open(
+      { root, assetsDir: join(root, "assets") },
+      { registry: new ComponentRegistry(), dataKinds: [MESSAGES_KIND] },
+      () => undefined,
+      {
+        getLiveManagedBuffers: () => {
+          writeFileSync(path, '{"title":"changed"}');
+          return new Map();
+        },
+      },
+    );
+    const preview = () => docs.inspectData((data) => data.get(file));
+    await expect(preview()).rejects.toMatchObject({ code: "FILE_CHANGED" });
+    expect(await preview()).toEqual({ title: "changed" });
+  });
+
+  test.each(["script.ts", "managed.messages"])(
+    "a preview rejects a raw base change to %s while selecting the model",
+    async (file) => {
+      const root = join(tempDir, "source-base-" + file);
+      mkdirSync(root);
+      const path = join(root, file);
+      const saved = '{"title":"saved"}';
+      writeFileSync(path, saved);
+      const source = { ...buffer('{"title":"draft"}'), baseHash: hashSha256(saved) };
+      const docs = await ProjectDocuments.open(
+        { root, assetsDir: join(root, "assets") },
+        { registry: new ComponentRegistry(), dataKinds: [MESSAGES_KIND] },
+        () => undefined,
+        { getLiveSourceBuffers: () => new Map([[file, source]]) },
+      );
+      await expect(
+        docs.inspectData(() => writeFileSync(path, "\ufeff" + saved)),
+      ).rejects.toMatchObject({
+        code: "CONFLICT",
+        issues: [{ file }],
+      });
+    },
+  );
+
   test("snapshots resolve source text and reject absent, invalid or externally changed drafts", async () => {
     const root = join(tempDir, "snapshot");
     mkdirSync(root);
@@ -97,7 +286,7 @@ describe("ProjectDocuments ManagedEditOwner + saveManagedSource", () => {
     const code = "game.ts";
     writeFileSync(join(root, file), '{"entities":{}}');
     writeFileSync(join(root, code), "let x=0");
-    const managed = new Map<string, string>();
+    const managed = new Map<string, ReturnType<typeof buffer>>();
     const source = new Map([
       [
         code,
@@ -114,11 +303,11 @@ describe("ProjectDocuments ManagedEditOwner + saveManagedSource", () => {
     expect(before.files[code]).toBe("let x=1");
     await docs.acquireSourceEdit(file, "editor", 1);
     await expect(docs.snapshot()).rejects.toThrow(/game.scene.*unavailable/);
-    managed.set(file, "invalid");
+    managed.set(file, buffer("invalid"));
     await expect(docs.snapshot()).rejects.toThrow(/game.scene/);
-    managed.set(file, '{"entities":{"accepted":{}}}');
+    managed.set(file, buffer('{"entities":{"accepted":{}}}'));
     const captured = await docs.snapshot();
-    expect(captured.files[file]).toBe(managed.get(file)!);
+    expect(captured.files[file]).toBe(managed.get(file)!.text);
     expect(await docs.readFile(file, captured.revision)).toMatchObject({
       content: { entities: { accepted: {} } },
     });

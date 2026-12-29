@@ -26,6 +26,7 @@ import { logLayer } from "@takten/log/effect";
 import { Clock, Context, Effect, Exit, Fiber, Layer, Scope, Stream, SubscriptionRef } from "effect";
 import type * as TsAsync from "typescript/async";
 
+import { MAX_CODE_FILE_BYTES } from "../pathPolicy";
 import {
   ProjectLsp,
   resolveTscExecutable,
@@ -1449,6 +1450,111 @@ test("cancelling a component query has the compiler release its snapshot while t
   expect(outcome.pidAfter).toBe(outcome.pidBefore);
   expect(outcome.vital.definition).toMatchObject({ file: "src/components.ts", line: 27 });
 });
+
+async function diskScanFixture(name: string, source = "export const hp = 100;\n") {
+  const projectRoot = join(tempDir, name);
+  mkdirSync(join(projectRoot, "tables"), { recursive: true });
+  writeFileSync(join(projectRoot, "tables/units.csv"), "id,hp\nhero,100\n");
+  writeFileSync(join(projectRoot, "main.ts"), source);
+  writeFileSync(join(projectRoot, "tsconfig.json"), '{"include":["main.ts"]}\n');
+  const { executable: tsc } = await Effect.runPromise(resolveTscExecutable(projectRoot));
+  const executable = join(projectRoot, "record-tsc.sh");
+  const record = join(projectRoot, "api.pid");
+  writeFileSync(
+    executable,
+    [
+      "#!/bin/sh",
+      'case " $* " in',
+      `  *" --api "*) echo "$$" > ${Bun.$.escape(record)} ;;`,
+      "esac",
+      `exec ${Bun.$.escape(tsc)} "$@"`,
+    ].join("\n") + "\n",
+    { mode: 0o755 },
+  );
+  return {
+    options: { projectRoot, executable, enableContentMapper: true },
+    diskPid: () => Number(readFileSync(record, "utf8").trim()),
+  };
+}
+
+test("a disk scan accepts a single source file whose encoded AST exceeds 64 MiB", async () => {
+  const source = `export const samples: number[] = [${"-1,0,".repeat(417_500)}];\n`;
+  expect(Buffer.byteLength(source)).toBeLessThan(MAX_CODE_FILE_BYTES);
+  const { options } = await diskScanFixture("large-grid", source);
+  const snapshot = await runWithLsp(
+    options,
+    Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+  );
+  expect(snapshot.status).toBe("complete");
+  expect(snapshot.fileHashes["main.ts"]).toBeDefined();
+  expect(snapshot.tablesCoverage.units?.rows).toBe("complete");
+});
+
+test("a disk request timeout is reported as a timeout and the next scan uses a fresh compiler", async () => {
+  const { options, diskPid } = await diskScanFixture("timeout-disk");
+  await runWithLsp(
+    { ...options, lookupDeadlineMs: 1_000 },
+    Effect.gen(function* () {
+      const lsp = yield* ProjectLsp;
+      expect((yield* lsp.scanCodeReferences()).status).toBe("complete");
+      const interactive = yield* lsp.currentPid();
+      const pid = diskPid();
+      expect(pid).toBeGreaterThan(0);
+      stopTsc(pid);
+      const failure = yield* Effect.result(lsp.scanCodeReferences());
+      expect(failure._tag).toBe("Failure");
+      if (failure._tag === "Failure") expect(failure.failure._tag).toBe("LspTimeoutError");
+      expect(isAlive(pid)).toBe(false);
+      expect((yield* lsp.scanCodeReferences()).status).toBe("complete");
+      expect(diskPid()).not.toBe(pid);
+      expect(yield* lsp.currentPid()).toBe(interactive);
+    }),
+  );
+});
+
+test.each(["background", "manual"] as const)(
+  "closing a project during a %s disk rescan ends the compiler without publishing a scan failure",
+  async (mode) => {
+    const { options, diskPid } = await diskScanFixture(`close-disk-${mode}`);
+
+    const scope = Effect.runSync(Scope.make());
+    const layer = ProjectLsp.layer({ ...options, referenceScanDebounceMs: 0 });
+    const lsp = Context.get(
+      await Effect.runPromise(Layer.buildWithScope(layer, scope)),
+      ProjectLsp,
+    );
+    try {
+      const first = await Effect.runPromise(lsp.scanCodeReferences());
+      expect(first.status).toBe("complete");
+      const pid = diskPid();
+      expect(pid).toBeGreaterThan(0);
+      // A manual rescan also belongs to the project, even if its compiler never answers.
+      if (mode === "manual") stopTsc(pid);
+      const manual = mode === "manual" ? Effect.runFork(lsp.scanCodeReferences()) : undefined;
+      const previous = manual
+        ? first
+        : await Effect.runPromise(lsp.withSyncBatch(SubscriptionRef.get(lsp.codeReferences)));
+      const unavailable = await Effect.runPromise(
+        lsp.codeReferenceStream.pipe(
+          Stream.filter((snapshot) => snapshot.publicationSeq !== previous.publicationSeq),
+          Stream.tap((snapshot) =>
+            snapshot.activity === "scanning" ? Scope.close(scope, Exit.void) : Effect.void,
+          ),
+          Stream.takeUntil((snapshot) => snapshot.epoch > first.epoch),
+          Stream.filter((snapshot) => snapshot.status === "unavailable"),
+          Stream.runCollect,
+        ),
+      );
+      expect(unavailable.map((snapshot) => snapshot.epoch)).toEqual([first.epoch + 1]);
+      expect(isAlive(pid)).toBe(false);
+      if (manual)
+        expect(Exit.hasInterrupts(await Effect.runPromise(Fiber.await(manual)))).toBe(true);
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  },
+  10_000,
+);
 
 test("closing the LSP while tsc is stopped (SIGSTOP) mid-query ends promptly, ends tsc, and leaves no API socket", async () => {
   const pipes: string[] = [];

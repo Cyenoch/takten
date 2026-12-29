@@ -24,7 +24,7 @@ import {
   readLiveDiskSnapshotForCommit,
   revalidateCommitCriticalSection,
 } from "./commitGuards";
-import { conflictOf, everyFile, readDisk, takeOver } from "./diskSync";
+import { conflictOf, diskTexts, everyFile, readDisk, takeOver } from "./diskSync";
 import {
   changedMeanwhile,
   DISK,
@@ -278,7 +278,7 @@ async function commitDocumentPlan(
   guard: SaveCommitGuard,
   journal?: SaveJournal,
 ): Promise<void> {
-  const applied = new Map([...ctx.records.values()].map((r) => [r.diskPath, r.text]));
+  const applied = diskTexts(ctx);
   if (plan.removedTargets.length) {
     if (ctx.prepareCodeGuard) await ctx.prepareCodeGuard();
     const decision = checkTargetsRemovable(
@@ -422,10 +422,7 @@ export async function saveManagedSourceCore(
   );
 
   if (hasTargetKinds) {
-    const frozenAppliedDisk = new Map<string, string | null>();
-    for (const rec of ctx.records.values()) {
-      frozenAppliedDisk.set(rec.diskPath, rec.text);
-    }
+    const frozenAppliedDisk = diskTexts(ctx);
     const plan = planSafeSave({
       diskSnapshot: ctx.saved(),
       pendingWrites,
@@ -551,10 +548,7 @@ export async function deleteManagedFilesCore(
   );
   assertNoLiveUncommittedReferences(ctx, pendingWrites, sorted);
 
-  const frozenAppliedDisk = new Map<string, string | null>();
-  for (const rec of ctx.records.values()) {
-    frozenAppliedDisk.set(rec.diskPath, rec.text);
-  }
+  const frozenAppliedDisk = diskTexts(ctx);
   const plan = planSafeSave({
     diskSnapshot: ctx.saved(),
     pendingWrites,
@@ -676,7 +670,7 @@ export async function writeSingleManagedFile(
 
 /**
  * Executes a pre-validated multi-step save plan inside the write lock, advancing `appliedDisk`
- * (frozen from the exact `this.records` used to build `plan`) after each step and re-checking
+ * (frozen from the current path owners used to build `plan`) after each step and re-checking
  * source hashes + all potential referencing files against `appliedDisk` immediately before the
  * atomic swap of any step that removes keys/rows.
  */

@@ -145,6 +145,9 @@ function createMockWebGL2(options: { parallelPolls?: number; headlessNoFbo?: boo
     deleteProgram: (prog: unknown) => {
       deletedPrograms.push(prog);
     },
+    isProgram(prog: unknown) {
+      return prog === state.program || !deletedPrograms.includes(prog);
+    },
     getProgramParameter(_prog: unknown, pname: number) {
       if (pname === COMPLETION_STATUS_KHR) {
         calls.push("pollCompletion");
@@ -232,6 +235,7 @@ function createMockWebGL2(options: { parallelPolls?: number; headlessNoFbo?: boo
       state.colorMask = [r, g, b, a];
     },
     useProgram: (prog: unknown) => {
+      if (prog && !gl.isProgram(prog)) throw new Error("Cannot bind a deleted GL program");
       state.program = prog;
     },
     drawArrays: (mode: number, first: number, count: number) => {
@@ -408,6 +412,26 @@ test("WebGL2 warmup polls KHR_parallel_shader_compile non-blockingly, runs 1x1 d
     warmup.dispose();
     drawable.geometry.destroy(true);
     drawable.shader.destroy();
+  });
+});
+
+test("warmup releases a pending-deletion program when it loses its last binding", async () => {
+  await withHeadlessDomAdapter(async () => {
+    for (const parallelPolls of [undefined, 0]) {
+      const mock = createMockWebGL2({ parallelPolls });
+      const warmup = createWebGL2Warmup(mock.renderer, mock.gl);
+      const drawable = makeDrawable();
+      const current = mock.gl.getParameter(mock.gl.CURRENT_PROGRAM);
+      mock.gl.deleteProgram(current);
+      expect(mock.gl.isProgram(current)).toBe(true);
+      await warmup.compile(drawable);
+      expect(mock.gl.isProgram(current)).toBe(false);
+      expect(mock.state.program).toBeNull();
+      expect(mock.drawObservations).toHaveLength(1);
+      warmup.dispose();
+      drawable.geometry.destroy(true);
+      drawable.shader.destroy();
+    }
   });
 });
 

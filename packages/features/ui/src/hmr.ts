@@ -318,22 +318,18 @@ function isNodeInMount(
   return isOwnedBy(node, mountOwner) || (viewNode !== undefined && isInside(node, viewNode));
 }
 
-function clearMountAutoFocusPending(
+function clearMountPending(
   ui: Ui,
   mountOwner: ViewLifetime | undefined,
   viewNode: UiNode | undefined,
   focus: FocusController,
 ): void {
-  const clearTree = (node: UiNode): void => {
-    if (node.autoFocus) focus.clearPending(node);
-    for (let i = 0; i < node.children.length; i++) clearTree(node.children[i]!);
-  };
-  if (viewNode) clearTree(viewNode);
+  if (viewNode) focus.clearPending(viewNode);
   const overlays = ui.root.children[1];
   if (!overlays || !mountOwner) return;
   for (let i = 0; i < overlays.children.length; i++) {
     const child = overlays.children[i]!;
-    if (isOwnedBy(child, mountOwner)) clearTree(child);
+    if (isOwnedBy(child, mountOwner)) focus.clearPending(child);
   }
 }
 
@@ -423,7 +419,7 @@ function scheduleFocusRestore(
     if (savedFocus.focusId !== undefined && !entry.ui.focus.focused) {
       const target = entry.ui.focus.byId(savedFocus.focusId);
       if (target) {
-        clearMountAutoFocusPending(entry.ui, mountOwner, viewNode, entry.ui.focus);
+        clearMountPending(entry.ui, mountOwner, viewNode, entry.ui.focus);
         entry.ui.focus.restoreFocus(target, savedFocus.visible);
       } else {
         entry.ui.focus.visible = savedFocus.visible;
@@ -437,7 +433,7 @@ function scheduleFocusRestore(
         if (!channel || channel.focus.focused) continue;
         const target = channel.focus.byId(seatSnap.focusId);
         if (target) {
-          clearMountAutoFocusPending(entry.ui, mountOwner, viewNode, channel.focus);
+          clearMountPending(entry.ui, mountOwner, viewNode, channel.focus);
           channel.focus.restoreFocus(target, seatSnap.visible);
         } else {
           channel.focus.visible = seatSnap.visible;

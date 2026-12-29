@@ -19,12 +19,15 @@ import { runTest } from "@takten/core/testing";
 import {
   Cutaway3D,
   Decal3D,
+  Foliage3D,
+  setFoliageWind3D,
   VisibilityRange3D,
   graphics3D,
   defaultResidency,
   Light3D,
   Model3D,
   ModelAnimation3D,
+  Outline3D,
   Primitive3D,
   registerModelPoseSource3D,
   sampleModelPose3D,
@@ -75,6 +78,7 @@ import {
   NearestFilter,
   NoColorSpace,
   RepeatWrapping,
+  ShaderLib,
   SkinnedMesh,
   SRGBColorSpace,
   type Camera,
@@ -84,6 +88,7 @@ import {
 } from "three";
 
 import { modelDescriptor, modelInstance, registerModels, type ModelInstance } from "./models";
+import { meshParts } from "./modelLoader";
 import { createSurfaceGL } from "./deviceGL";
 import { SpatialFrame } from "./frame";
 import { SpatialPicker } from "./pick";
@@ -205,7 +210,7 @@ function fixture() {
   const bytes = new Uint8Array(padded.buffer, 8, data.length * 4);
   let closed = 0;
   const files = {
-    fetchText: () => Effect.succeed(JSON.stringify(descriptor)),
+    fetchText: (file = path) => Effect.succeed(JSON.stringify(descriptor).replaceAll(path, file)),
     fetchBytes: () => Effect.succeed(bytes),
     loadImage: () =>
       Effect.succeed({
@@ -215,6 +220,52 @@ function fixture() {
       }),
   };
   return { files, descriptor, closed: () => closed };
+}
+
+function rigidFixture() {
+  const model = fixture();
+  Object.assign(model.descriptor.gltf, {
+    nodes: [{ name: "body", mesh: 0 }, { name: "joint" }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+    animations: [],
+    skins: [],
+  });
+  model.descriptor.clips = [];
+  return model;
+}
+
+function outfitFixture() {
+  const model = fixture();
+  const { gltf } = model.descriptor;
+  const buffer = gltf.buffers[0]!;
+  const indices = new Uint16Array([0, 1, 2, 0, 2, 1]);
+  const bufferView = gltf.bufferViews.length;
+  gltf.bufferViews.push({
+    buffer: 0,
+    byteOffset: buffer.byteLength,
+    byteLength: indices.byteLength,
+  });
+  buffer.byteLength += indices.byteLength;
+  const index = gltf.accessors.length;
+  gltf.accessors.push({ bufferView, componentType: 5123, count: indices.length, type: "SCALAR" });
+  Object.assign(gltf.meshes[0]!.primitives[0]!, {
+    indices: index,
+    extras: {
+      taktenParts: [
+        { part: "shirt", start: 0, count: 3, coveredBy: 1 },
+        { part: "coat", start: 3, count: 3, requires: 1 },
+      ],
+    },
+  });
+  const original = model.files.fetchBytes;
+  model.files.fetchBytes = () =>
+    Effect.map(original(), (bytes) => {
+      const data = new Uint8Array(buffer.byteLength);
+      data.set(bytes);
+      data.set(new Uint8Array(indices.buffer), bytes.byteLength);
+      return data;
+    });
+  return model;
 }
 
 const setup = Effect.fnUntraced(function* (files: Parameters<typeof registerModels>[1]) {
@@ -280,6 +331,36 @@ test("a private image supplies two samplers and survives until the last actor de
     }),
   ));
 
+test("parts and repeated passes share one bone texture update per sampled actor", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { descriptor, files } = fixture();
+      const { primitives } = descriptor.gltf.meshes[0]!;
+      primitives.push({ ...primitives[0]! });
+      const { assets, handle, loader } = yield* setup(files);
+      const actor = modelInstance(assets, handle, "")!;
+      const [a, b] = actor.root.getObjectByName("body")!.children as SkinnedMesh[];
+      a!.skeleton.computeBoneTexture();
+      const sample = (seconds: number) => {
+        actor.sample({ clip: "Move", seconds, clip2: "", seconds2: 0, weight: 0 });
+        actor.root.updateMatrixWorld(true);
+        a!.skeleton.update();
+        const texture = a!.skeleton.boneTexture!;
+        const before = texture.version;
+        b!.skeleton.update();
+        a!.skeleton.update();
+        expect(b!.skeleton.boneTexture).toBe(texture);
+        expect(texture.version).toBe(before);
+        expect(a!.skeleton.boneMatrices![12]).toBeCloseTo(seconds * 4);
+        return before;
+      };
+      const first = sample(0.25);
+      expect(sample(0.75)).toBeGreaterThan(first);
+      actor.dispose();
+      loader.release();
+    }),
+  ));
+
 const drain = Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
 
 const surfaceScene = Effect.fnUntraced(function* (
@@ -337,9 +418,10 @@ test.each(["primitive", "model"])(
   (kind) =>
     runTest(
       Effect.gen(function* () {
-        const { app, world, assets, scene, materials, source } = yield* surfaceScene(
-          fixture().files,
-        );
+        const model = fixture();
+        const attributes = model.descriptor.gltf.meshes[0]!.primitives[0]!.attributes;
+        Object.assign(attributes, { COLOR_0: attributes.POSITION });
+        const { app, world, assets, scene, materials, source } = yield* surfaceScene(model.files);
         expect(app.components.has(Terrain3D.name)).toBe(false);
         yield* assets.whenLoaded([source]);
         const shader = {
@@ -369,7 +451,9 @@ test.each(["primitive", "model"])(
         });
         materials.bind({ world: "game", entity }, shader).commit();
         scene.beginFrame(1, [crowdView]);
-        expect(scene.prepareView(crowdView).programs.map((p) => p.shader)).toEqual([shader]);
+        const programs = scene.prepareView(crowdView).programs;
+        expect(programs.map((p) => p.shader)).toEqual([shader]);
+        expect(programs[0]!.material.vertexColors).toBe(kind === "model");
       }),
     ),
 );
@@ -434,6 +518,160 @@ test("weighted rigid triangles launch a particle along the posed face normal", (
       app.frame(0);
       expect(rows.worldPosition(0).x - birth.x).toBeCloseTo(0.1);
       expect(rows.worldPosition(0).z).toBeCloseTo(birth.z);
+    }),
+  ));
+
+test.each(["webgl2", "webgpu"] as const)(
+  "a live %s outfit reuses its posed mesh while held surfaces keep their own faces",
+  (backend) =>
+    runTest(
+      Effect.gen(function* () {
+        const { files } = outfitFixture();
+        const { app, world, scene, assets, source } = yield* surfaceScene(
+          files,
+          defaultResidency,
+          backend,
+        );
+        const actor = world.spawn();
+        addTransform3D(world, actor);
+        world.add(actor, Model3D, { source, castShadow: true });
+        world.add(actor, ModelAnimation3D, { clip: "Move" });
+        const camera = world.spawn();
+        addTransform3D(world, camera, { z: 5 });
+        world.add(camera, Camera3D);
+        world.flush();
+        app.stepN(2);
+        app.frame(0);
+        yield* assets.whenLoaded([source]);
+        const other = modelInstance(assets, source, "Main")!;
+        const view = app.get(Render).views.find((v) => v.kind === "3d")!;
+        const show = (outfit: number) => {
+          world.setField(actor, Model3D, "outfit", outfit);
+          scene.beginFrame(0.5);
+          return scene.prepareView(view).scene.getObjectByName("body") as SkinnedMesh;
+        };
+        const mesh = show(0);
+        const shirt = mesh.geometry;
+        const skeleton = mesh.skeleton;
+        const held = scene.modelSurface(world, actor, { alpha: 0.5, weights: [1] });
+        const location = held.attach(0, 0, 0.5);
+        const resident = scene.measure().geometryBytes;
+        expect(meshParts.get(mesh)).toEqual([{ part: "shirt", start: 0, count: 3 }]);
+        expect(held.at(location).normal.z).toBe(1);
+        expect(show(1)).toBe(mesh);
+        const coat = mesh.geometry;
+        expect(coat).not.toBe(shirt);
+        expect(coat.getAttribute("position")).toBe(shirt.getAttribute("position"));
+        expect(coat.getAttribute("skinWeight")).toBe(shirt.getAttribute("skinWeight"));
+        expect(Array.from(shirt.index!.array)).toEqual([0, 1, 2]);
+        expect(Array.from(coat.index!.array)).toEqual([0, 2, 1]);
+        expect(mesh.skeleton).toBe(skeleton);
+        expect(mesh.castShadow).toBe(true);
+        expect(mesh.getVertexPosition(0, new Vector3()).x).toBeCloseTo(1.5);
+        expect(meshParts.get(mesh)).toEqual([{ part: "coat", start: 0, count: 3 }]);
+        const current = scene.modelSurface(world, actor, { alpha: 0.5, weights: [1] });
+        expect(current.detach(0, 0, 0.5).normal.z).toBe(-1);
+        expect(() => current.at(location)).toThrow("stale");
+        expect(held.at(location).normal.z).toBe(1);
+        expect((other.root.getObjectByName("body") as Mesh).geometry).toBe(shirt);
+        for (let i = 0; i < 16; i++) expect(show(i % 2).geometry).toBe(i % 2 ? coat : shirt);
+        expect(scene.measure().geometryBytes).toBe(resident);
+        expect(() => show(2)).toThrow("Model3D.outfit");
+        other.dispose();
+      }),
+    ),
+);
+
+test("covering a complete outfit primitive keeps the sibling visible and its palette shared", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor } = fixture();
+      const { primitives } = descriptor.gltf.meshes[0]!;
+      primitives.push(
+        Object.assign({}, primitives[0]!, {
+          extras: { taktenParts: [{ part: "pack", start: 0, count: 3, requires: 2 }] },
+        }),
+      );
+      const { app, world, scene, assets, source } = yield* surfaceScene(files);
+      const actor = world.spawn();
+      addTransform3D(world, actor);
+      world.add(actor, Model3D, { source, castShadow: true });
+      const camera = world.spawn();
+      addTransform3D(world, camera, { z: 4 });
+      world.add(camera, Camera3D);
+      world.flush();
+      app.frame(0);
+      yield* assets.whenLoaded([source]);
+      const view = app.get(Render).views.find((v) => v.kind === "3d")!;
+      const show = (outfit: number) => {
+        world.setField(actor, Model3D, "outfit", outfit);
+        scene.beginFrame(1);
+        return scene.prepareView(view).scene.getObjectByName("body")!.children as SkinnedMesh[];
+      };
+      const [body, pack] = show(0);
+      expect(body!.layers.mask).toBe(1);
+      expect(pack!.layers.mask).toBe(0);
+      expect(pack!.castShadow).toBe(false);
+      expect(meshParts.get(pack!)).toEqual([]);
+      const before = scene.modelSurface(world, actor, { alpha: 1, weights: [1] });
+      expect(show(2)[1]).toBe(pack!);
+      expect(body!.skeleton).toBe(pack!.skeleton);
+      expect(pack!.castShadow).toBe(true);
+      expect(pack!.layers.mask).toBe(1);
+      const after = scene.modelSurface(world, actor, { alpha: 1, weights: [0, 1] });
+      expect(after.attach(0, 0, 0).primitive).toBe(1);
+      expect(before.attach(0, 0, 0).primitive).toBe(0);
+      expect(show(0)[1]!.layers.mask).toBe(0);
+    }),
+  ));
+
+test("an outfit's vertex and index allocations retire after the last held view", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, closed, descriptor } = outfitFixture();
+      const { assets, handle, loader } = yield* setup(files);
+      expect(assets.retainedBytes()).toBe(
+        descriptor.gltf.buffers[0]!.byteLength + descriptor.imageBytes + 12,
+      );
+      const actor = modelInstance(assets, handle, "Main")!;
+      const geometries = Array.from(actor.geometryBytes.keys());
+      const bytes = [...actor.geometryBytes.values()].reduce((sum, size) => sum + size, 0);
+      // The fixture shares POSITION with its morph target. Two index views share the three vertices.
+      expect(bytes).toBe(3 * (3 * 4 + 4 * 4 + 4) + 2 * 3 * 2);
+      expect(geometries).toHaveLength(2);
+      let disposed = 0;
+      for (const geometry of geometries) geometry.addEventListener("dispose", () => disposed++);
+      const detach = actor.retain();
+      actor.dispose();
+      loader.release();
+      expect(disposed).toBe(0);
+      detach();
+      expect(disposed).toBe(geometries.length);
+      expect(closed()).toBe(1);
+    }),
+  ));
+
+test("a one-byte outfit reservation miss releases the candidate's source and staging storage", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor, closed } = outfitFixture();
+      yield* captureErrors();
+      const total = descriptor.gltf.buffers[0]!.byteLength + descriptor.imageBytes + 12;
+      const { assets, source } = yield* surfaceScene(files, {
+        ...defaultResidency,
+        maxSourceBytes: total * 2 - 1,
+        maxStagingBytes: total,
+      });
+      yield* assets.whenLoaded([source]);
+      const other = assets.asset("model3d", "spare.glb");
+      const failure = yield* Effect.flip(assets.whenLoaded([other]));
+      expect(failure.message).toContain("source requires 12 bytes, available 11");
+      expect(closed()).toBe(1);
+      assets.release([source]);
+      assets.advance(0);
+      assets.advance(0);
+      yield* assets.whenLoaded([other]);
+      expect(assets.retainedBytes()).toBe(total);
     }),
   ));
 
@@ -564,11 +802,15 @@ test("a swap checks current entity selectors at publication and retires a held p
       expect(errors()).toContain(`actor.glb world entity ${actor} material`);
 
       app.world.set(actor, Surface3D, { slot: "New" });
+      app.presentation.set(entity, Model3D, { source: 0, skin: handle, scene: "Detached" });
+      const skin = assets.declare("model3d", "costume.glb");
+      app.world.add(app.world.spawn(), Model3D, { source: handle, skin, visible: false });
       assets.reload("model3d", path);
       yield* drain;
       expect(original.current()).toBe(true);
       assets.advance(0);
       expect(original.current()).toBe(false);
+      expect(assets.status(skin).state).toBe("released");
       expect(modelDescriptor(assets, handle)?.materials).toEqual(["New"]);
       original.dispose();
       expect(closed()).toBe(2);
@@ -1064,7 +1306,7 @@ test.each([false, true])(
     runTest(
       Effect.gen(function* () {
         const errors = yield* captureErrors();
-        const { files, closed, descriptor } = fixture();
+        const { files, closed, descriptor } = outfitFixture();
         descriptor.nodeNames[1] = "joint";
         descriptor.scenes.push("Backdrop");
         descriptor.nodeNames.push("extra");
@@ -1187,6 +1429,7 @@ test.each([false, true])(
                   samples.push([
                     mesh.getVertexPosition(0, new Vector3()).x,
                     mesh.morphTargetInfluences![0]!,
+                    mesh.geometry.index!.getX(1),
                   ]);
               });
             },
@@ -1250,6 +1493,7 @@ test.each([false, true])(
         expect(errors()).toContain("missing posed node 1");
         expect(closed()).toBe(1);
         seek(app, actor, 0.75, { sampleNow: true });
+        world.setField(actor, Model3D, "outfit", 1);
         const posed = spatial.modelSurface(world, actor, { alpha: 0, slot: "Shell" });
         expect(posed.detach(0, 0, 0.5).position.x).toBeCloseTo(3.875);
         spatial.beginFrame(0);
@@ -1260,11 +1504,12 @@ test.each([false, true])(
           expect(result.kind).toBe("miss");
         }
         expect(samples).toEqual([
-          [3, 0.75],
-          [1.5, 0.375],
+          [3, 0.75, 2],
+          [1.5, 0.375, 1],
         ]);
         world.restore(snapshot);
         spatial.beginFrame(0);
+        expect(body.geometry.index!.getX(1)).toBe(1);
         expect(body.getVertexPosition(0, new Vector3()).x).toBeCloseTo(2);
         descriptor.gltf.scenes[0]!.nodes = [0, 1];
         descriptor.gltf.scenes[1]!.nodes = [2];
@@ -1305,6 +1550,12 @@ test.each([false, true])(
           expect(layers.readLayer(actor, "upper", status)).toBe(true);
           const before = { ...status };
           const checkpoint = world.snapshot();
+          world.setField(actor, Model3D, "outfit", 1);
+          spatial.beginFrame(1);
+          expect(publish(live!)).toBe(replacement);
+          expect(modelSocketOf(app, actor, "tool").m03).toBeCloseTo(1);
+          expect(layers.readLayer(actor, "upper", status)).toBe(true);
+          expect(status).toEqual(before);
           const skinPath = "alternate.glb";
           descriptor.resources = descriptor.resources.map(({ uri }) => ({
             uri,
@@ -1361,6 +1612,91 @@ const crowdView = view3D({
   pose: { ...affine3D.identity(), m23: 5 },
   projection: { kind: "orthographic", height: 2, near: 0.1, far: 10 },
 });
+
+test("a selected part belongs to one live occurrence and cannot bind a missing replacement", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { descriptor, files } = rigidFixture();
+      const node = descriptor.gltf.nodes[0]!;
+      Object.assign(node, { extras: { taktenPart: "handle" } });
+      const { world, scene, assets, source } = yield* surfaceScene(files);
+      yield* assets.whenLoaded([source]);
+      const first = world.spawn();
+      const second = world.spawn();
+      for (const id of [first, second]) {
+        addTransform3D(world, id, { x: id === first ? -1 : 0.5 });
+        world.add(id, Model3D, { source });
+      }
+      world.add(second, Outline3D, { part: "handle" });
+      scene.beginFrame(1, [crowdView]);
+      const view = scene.prepareView(crowdView);
+      expect(view.outlines?.draws).toHaveLength(1);
+      expect(view.outlines?.draws[0]?.mesh.matrixWorld.elements[12]).toBeCloseTo(0.5);
+      expect(scene.batchStats().map((batch) => batch.instances)).toEqual([2]);
+      expect(scene.prepareView({ ...crowdView, layerMask: 0 }).outlines).toBeUndefined();
+      const errors = yield* captureErrors();
+      Object.assign(node, { extras: { taktenPart: "different" } });
+      assets.reload("model3d", path);
+      yield* drain;
+      assets.advance(0);
+      expect(errors()).toContain(`actor.glb world entity ${second} Outline3D.part`);
+      scene.beginFrame(1, [crowdView]);
+      expect(scene.prepareView(crowdView).outlines?.draws).toHaveLength(1);
+      world.set(second, Outline3D, { part: "unknown" });
+      expect(() => {
+        scene.beginFrame(1, [crowdView]);
+        scene.prepareView(crowdView);
+      }).toThrow(/actor.glb.*Outline3D.part.*unknown/);
+    }),
+  ));
+
+test("an imported instance group keeps separate part names on shared geometry", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { descriptor, files } = rigidFixture();
+      const extension = "EXT_mesh_gpu_instancing";
+      Object.assign(descriptor.gltf, {
+        extensionsUsed: [extension],
+        nodes: [
+          {
+            name: "body",
+            mesh: 0,
+            extras: { taktenPart: "panel" },
+            extensions: { [extension]: { attributes: { TRANSLATION: 0 } } },
+          },
+          { name: "joint" },
+        ],
+        meshes: [
+          {
+            primitives: [
+              { attributes: { POSITION: 0 }, material: 0 },
+              { attributes: { POSITION: 0 }, extras: { taktenPart: "latch" } },
+            ],
+          },
+        ],
+      });
+      const { world, scene, assets, source } = yield* surfaceScene(files);
+      yield* assets.whenLoaded([source]);
+      const id = world.spawn();
+      addTransform3D(world, id);
+      world.add(id, Model3D, { source });
+      world.add(id, Outline3D, { part: "latch" });
+      const selection = () => {
+        scene.beginFrame(1, [crowdView]);
+        const draws = scene.prepareView(crowdView).outlines?.draws;
+        expect(draws).toHaveLength(1);
+        return draws![0]!.mesh as InstancedMesh;
+      };
+      const latch = selection();
+      expect(latch.count).toBe(3);
+      expect((latch.material as MeshStandardMaterial).map).toBeNull();
+      world.set(id, Outline3D, { part: "panel" });
+      const panel = selection();
+      expect(panel.count).toBe(3);
+      expect((panel.material as MeshStandardMaterial).map).toBeDefined();
+      expect(panel.geometry).toBe(latch.geometry);
+    }),
+  ));
 
 test("a transparent single-mesh model reports one hierarchy fallback per view", () =>
   runTest(
@@ -1465,6 +1801,19 @@ test("ranged model batches follow each part across camera, cutaway and shadow ch
         [second, 0],
         [second, 8],
       ]);
+      world.setField(first, VisibilityRange3D, "shadowOnly", true);
+      scene.beginFrame(1);
+      const split = render(0, true);
+      expect(split).toHaveLength(2);
+      expect(split.find((batch) => batch.layers.isEnabled(0))?.userData.entities).toEqual([
+        second,
+        second,
+      ]);
+      expect(split.find((batch) => !batch.layers.isEnabled(0))?.userData.entities).toEqual([
+        first,
+        first,
+      ]);
+      world.setField(first, VisibilityRange3D, "shadowOnly", false);
       world.add(first, Cutaway3D, { group: 1 });
       scene.beginFrame(1);
       expect(positions(0)).toEqual([
@@ -1685,11 +2034,102 @@ test("32 actors retain private skeletons over 100 visibility changes and honor b
     }),
   ));
 
+test("clearing and rebinding the last model actors frees their shared source after one unused frame", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, closed } = fixture();
+      const { app, scene, assets, source } = yield* surfaceScene(files);
+      yield* assets.whenLoaded([source]);
+      const world = app.presentation;
+      const floor = world.spawn();
+      const roof = world.spawn();
+      for (const id of [floor, roof]) {
+        addTransform3D(world, id);
+        world.add(id, Model3D, { source });
+      }
+      scene.beginFrame(1, [crowdView]);
+      expect(scene.measure().skeletons).toBe(2);
+
+      const next = assets.declare("model3d", "next.glb");
+      world.setField(floor, Model3D, "source", next);
+      world.set(roof, Model3D, { source: 0, visible: false });
+      assets.release([source]);
+      assets.advance(0);
+      scene.beginFrame(1, [crowdView]);
+      assets.advance(0);
+      expect(assets.status(source).state).toBe("released");
+      expect(closed()).toBe(1);
+      yield* assets.whenLoaded([next]);
+      scene.beginFrame(1, [crowdView]);
+      expect(scene.measure().skeletons).toBe(1);
+    }),
+  ));
+
+test.each(["skin", "base"])(
+  "a shared %s survives one dormant model clearing its source and retires on the last rebind",
+  (kind) =>
+    runTest(
+      Effect.gen(function* () {
+        const { files, closed } = kind === "skin" ? fixture() : rigidFixture();
+        const { app, scene, assets, source: displayed } = yield* surfaceScene(files);
+        yield* assets.whenLoaded([displayed]);
+        const world = app.presentation;
+        const source = assets.declare("model3d", "primary.glb");
+        const first = world.spawn();
+        const last = world.spawn();
+        for (const id of [first, last]) {
+          addTransform3D(world, id);
+          world.add(id, Model3D, { source, skin: kind === "skin" ? displayed : 0 });
+          if (kind === "base")
+            world.add(id, VisibilityRange3D, { base: displayed, deviation: 0.01 });
+        }
+        const draw = () => {
+          assets.advance(0);
+          scene.beginFrame(1, [crowdView]);
+          scene.prepareView(crowdView);
+          scene.endFrame();
+        };
+        draw();
+        if (kind === "skin") scene.modelSurface(world, first, { alpha: 1 });
+        world.setField(first, Model3D, "visible", false);
+        draw();
+        expect(scene.measure().dormantActors).toBe(1);
+
+        world.setField(first, Model3D, "source", 0);
+        assets.release([displayed]);
+        draw();
+        expect(scene.measure().dormantActors).toBe(0);
+        if (kind === "skin")
+          expect(() => scene.modelSurface(world, first, { alpha: 1 })).toThrow("model not loaded");
+        world.setField(last, Model3D, "visible", false);
+        draw();
+        expect(assets.status(displayed).state).toBe("loaded");
+        expect(scene.measure().dormantActors).toBe(1);
+
+        const next = assets.declare("model3d", "next.glb");
+        if (kind === "skin") world.setField(last, Model3D, "skin", next);
+        else world.setField(last, VisibilityRange3D, "base", next);
+        assets.release([displayed]);
+        draw();
+        draw();
+        expect(assets.status(displayed).state).toBe("released");
+        expect(assets.status(next).state).toBe("released");
+        expect(closed()).toBe(1);
+      }),
+    ),
+);
+
 test("dormant count, private bytes and age retire the least recently seen full identities", () =>
   runTest(
     Effect.gen(function* () {
-      for (const limits of [{ maxDormantActors: 1 }, { maxDormantBytes: 0 }, { idleFrames: 1 }]) {
-        const { world, scene, assets, source } = yield* surfaceScene(fixture().files, {
+      for (const limits of [
+        { maxDormantActors: 0 },
+        { maxDormantActors: 1 },
+        { maxDormantBytes: 0 },
+        { idleFrames: 1 },
+      ]) {
+        const { files, closed } = fixture();
+        const { world, scene, assets, source } = yield* surfaceScene(files, {
           ...defaultResidency,
           ...limits,
         });
@@ -1700,6 +2140,7 @@ test("dormant count, private bytes and age retire the least recently seen full i
           world.add(id, Model3D, { source });
           return id;
         });
+        scene.modelSurface(world, ids[0]!, { alpha: 1 });
         scene.beginFrame(1);
         const roots = scene.prepareView(crowdView).scene.children;
         const originals = ids.map(
@@ -1710,14 +2151,46 @@ test("dormant count, private bytes and age retire the least recently seen full i
                 .getObjectByName("body") as SkinnedMesh
             ).skeleton,
         );
-        scene.beginFrame(1, []);
         if (limits.idleFrames) {
-          expect(scene.measure().dormantActors).toBe(2);
           scene.beginFrame(1, []);
+          expect(scene.measure().dormantActors).toBe(2);
         }
+        assets.release([source]);
+        assets.advance(0);
+        scene.beginFrame(1, []);
+        assets.advance(0);
+        scene.beginFrame(1, []);
+        const retained = limits.maxDormantActors === 1;
         expect(originals[0]!.boneTexture).toBeNull();
-        expect(!!originals[1]!.boneTexture).toBe(limits.maxDormantActors === 1);
+        expect(!!originals[1]!.boneTexture).toBe(retained);
+        expect(assets.status(source).state).toBe(retained ? "loaded" : "released");
+        expect(closed()).toBe(retained ? 0 : 1);
       }
+    }),
+  ));
+
+test("a replaced generation does not evict another model from the last dormant slot", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, closed } = fixture();
+      const { scene, world, assets, source } = yield* surfaceScene(files, {
+        ...defaultResidency,
+        maxDormantActors: 1,
+      });
+      const other = assets.asset("model3d", "other.glb");
+      yield* assets.whenLoaded([source, other]);
+      for (const handle of [source, other]) {
+        const id = world.spawn();
+        addTransform3D(world, id);
+        world.add(id, Model3D, { source: handle });
+      }
+      scene.beginFrame(1, [crowdView]);
+      assets.reload("model3d", "other.glb");
+      yield* drain;
+      assets.advance(0);
+      scene.beginFrame(1, []);
+      expect(closed()).toBe(1);
+      expect(scene.measure().dormantActors).toBe(1);
     }),
   ));
 
@@ -1759,21 +2232,18 @@ test("two model sources share one admission budget and a destroyed pending actor
 test("view preparation resumes shared transfers and publishes only the surviving actors", () =>
   runTest(
     Effect.gen(function* () {
-      const { files, descriptor } = fixture();
-      const { world, scene, assets, source } = yield* surfaceScene(
-        {
-          ...files,
-          fetchText: (file: string) =>
-            Effect.succeed(JSON.stringify(descriptor).replaceAll(path, file)),
-        },
-        { ...defaultResidency, uploadBytesPerFrame: 160 },
-      );
+      const { app, world, scene, assets, source } = yield* surfaceScene(fixture().files, {
+        ...defaultResidency,
+        uploadBytesPerFrame: 160,
+      });
       const handles = [
         source,
-        ...["a", "b", "c", "d"].map((name) => assets.asset("model3d", name + ".glb")),
+        ...["a", "b", "c", "c", "d", "e", "f"].map((name) =>
+          assets.asset("model3d", name + ".glb"),
+        ),
       ];
       yield* assets.whenLoaded(handles);
-      const ids = [...handles, handles[3]!].map((handle) => {
+      const ids = handles.map((handle) => {
         const id = world.spawn();
         addTransform3D(world, id);
         world.add(id, Model3D, { source: handle });
@@ -1790,14 +2260,27 @@ test("view preparation resumes shared transfers and publishes only the surviving
       scene.beginFrame(1, [crowdView], "startup");
       expect(scene.pending).toBe(true);
       expect(visible()).toEqual(ids.slice(0, 2));
+      const removed = ids[2]!;
+      const hidden = ids[5]!;
+      const filtered = ids[6]!;
+      const rebound = ids[7]!;
+      const absent = [removed, hidden, filtered];
+      const retiring = [...absent, rebound].map((id) => world.getField(id, Model3D, "source"));
       yield* Effect.promise(() => {
         const pending = scene.stagePending(() => true);
-        world.destroyImmediate(ids[2]!);
+        world.destroyImmediate(removed);
+        world.setField(hidden, Model3D, "visible", false);
+        app.get(Render).setEntityVisibilityFilter!((id) => id !== filtered);
+        world.setField(rebound, Model3D, "source", source);
+        assets.release(retiring);
+        assets.advance(0);
         return pending;
       });
       scene.beginFrame(1, [crowdView], "startup");
       expect(scene.pending).toBe(false);
-      expect(visible()).toEqual(ids.filter((id) => id !== ids[2]));
+      expect(visible()).toEqual(ids.filter((id) => !absent.includes(id)));
+      assets.advance(0);
+      for (const handle of retiring) expect(assets.status(handle).state).toBe("released");
     }),
   ));
 
@@ -1945,17 +2428,115 @@ test.each(["startup", "current"] as const)(
     ),
 );
 
+test("a rebound refinement releases its base and exact source after the last view leaves", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, closed } = rigidFixture();
+      const { app, scene, assets, source: base } = yield* surfaceScene(files);
+      const exact = assets.asset("model3d", "detail.glb");
+      yield* assets.whenLoaded([base, exact]);
+      const world = app.presentation;
+      const first = world.spawn();
+      const last = world.spawn();
+      for (const id of [first, last]) {
+        addTransform3D(world, id);
+        world.add(id, Model3D, { source: exact });
+        world.add(id, VisibilityRange3D, { base, deviation: 0.1 });
+      }
+      const draw = () => {
+        assets.advance(0);
+        scene.beginFrame(1, [crowdView]);
+        scene.prepareView(crowdView);
+        const levels = scene.selection.levels.map((level) => level.displayed);
+        scene.prepareView(crowdView, 7, 16, 8);
+        scene.endFrame();
+        return levels;
+      };
+      expect(draw()).toEqual([exact, exact]);
+      expect(scene.selection.levels.map((level) => level.displayed)).toEqual([base, base]);
+      world.destroyImmediate(first);
+      assets.release([base, exact]);
+      expect(draw()).toEqual([exact]);
+      expect(draw()).toEqual([exact]);
+      expect(closed()).toBe(0);
+
+      world.setField(last, Model3D, "source", assets.declare("model3d", "next.glb"));
+      world.remove(last, VisibilityRange3D);
+      assets.release([base, exact]);
+      assets.advance(0);
+      scene.beginFrame(1, [crowdView]);
+      assets.advance(0);
+      expect(assets.status(base).state).toBe("released");
+      expect(assets.status(exact).state).toBe("released");
+      expect(closed()).toBe(2);
+    }),
+  ));
+
+test("a planted model shares complementary detail coverage and wind with both shadow passes", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { app, scene, assets, source: base } = yield* surfaceScene(rigidFixture().files);
+      const source = assets.asset("model3d", "near.glb");
+      yield* assets.whenLoaded([source, base]);
+      const world = app.presentation;
+      const id = world.spawn();
+      addTransform3D(world, id);
+      world.add(id, Model3D, { source, castShadow: true });
+      world.add(id, Foliage3D, { slot: "Shell", sway: 0.25 });
+      world.add(id, VisibilityRange3D, { base, deviation: 0.05, tolerance: 2, transition: 0.5 });
+      setFoliageWind3D(app, { directionX: 1, directionZ: 0, speed: 2, gust: 1, time: 5 });
+      const render = (height: number) => {
+        scene.beginFrame(1, [crowdView]);
+        const result = scene.prepareView(crowdView, undefined, height * 2, height);
+        const meshes: Mesh[] = [];
+        result.scene.traverseVisible((node) => {
+          if (node instanceof Mesh && node.layers.test(result.camera.layers)) meshes.push(node);
+        });
+        return meshes;
+      };
+      const sample = (material: Mesh["customDepthMaterial"], shader: typeof ShaderLib.standard) => {
+        const stage = { ...shader, uniforms: { ...shader.uniforms } };
+        material!.onBeforeCompile(
+          stage as Parameters<NonNullable<typeof material>["onBeforeCompile"]>[0],
+          {} as never,
+        );
+        return stage.uniforms;
+      };
+      const transition = render(64);
+      expect(transition).toHaveLength(2);
+      const coverage = transition
+        .map((mesh) => {
+          const color = sample(mesh.material as MeshStandardMaterial, ShaderLib.standard);
+          const depth = sample(mesh.customDepthMaterial, ShaderLib.depth);
+          const distance = sample(mesh.customDistanceMaterial, ShaderLib.distance);
+          for (const uniforms of [color, depth, distance]) {
+            expect(uniforms.tkWind!.value.toArray()).toEqual([1, 0, 3, 5]);
+            expect(uniforms.tkLodCoverage!.value.x).toBe(color.tkLodCoverage!.value.x);
+          }
+          return color.tkLodCoverage!.value.x as number;
+        })
+        .sort((a, b) => a - b);
+      expect(coverage[0]).toBeCloseTo(-0.648);
+      expect(coverage[1]).toBeCloseTo(0.648);
+      const fine = render(128);
+      expect(fine).toHaveLength(1);
+      expect(scene.selection.levels[0]?.displayed).toBe(source);
+      expect(render(24)).toHaveLength(1);
+      expect(scene.selection.levels[0]?.displayed).toBe(base);
+      world.remove(id, Foliage3D);
+      const ordinary = render(24)[0]!;
+      expect(
+        sample(ordinary.material as MeshStandardMaterial, ShaderLib.standard).tkWind,
+      ).toBeUndefined();
+      world.add(id, Foliage3D, { slot: "Removed" });
+      expect(() => render(24)).toThrow(/entity .*Foliage3D.slot.*Removed.*actor.glb/);
+    }),
+  ));
+
 test("a deferred model refines only the requesting view, retaining the resident batch", () =>
   runTest(
     Effect.gen(function* () {
-      const { files, descriptor } = fixture();
-      Object.assign(descriptor.gltf, {
-        nodes: [{ name: "body", mesh: 0 }, { name: "joint" }],
-        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
-        animations: [],
-        skins: [],
-      });
-      descriptor.clips = [];
+      const { files } = rigidFixture();
       const gate = yield* Deferred.make<void>();
       const {
         app,
@@ -1967,7 +2548,7 @@ test("a deferred model refines only the requesting view, retaining the resident 
         fetchText: (file: string) =>
           Effect.gen(function* () {
             if (file !== path) yield* Deferred.await(gate);
-            return JSON.stringify(descriptor).replaceAll(path, file);
+            return yield* files.fetchText(file);
           }),
       });
       const source = assets.declare("model3d", "detail.glb");
@@ -2033,6 +2614,15 @@ test("a deferred model refines only the requesting view, retaining the resident 
       const low = show(128, base, true);
       expect(assets.status(source).state).toBe("pending");
       expect(scene.selection.levels[0]?.excessPx).toBeCloseTo(1.2);
+      show(64, base);
+      scene.endFrame();
+      expect(assets.status(source).state).toBe("pending");
+      scene.beginFrame(1, [crowdView]);
+      show(64, base);
+      scene.endFrame();
+      expect(assets.status(source).state).toBe("released");
+      scene.beginFrame(1, [crowdView]);
+      show(128, base);
       yield* Deferred.succeed(gate, undefined);
       yield* assets.whenLoaded([source]);
       scene.beginFrame(1, [crowdView]);
@@ -2896,7 +3486,9 @@ test("ranged models follow edits, restore and slot reuse across camera and frame
       expect(visible(primary)).toEqual([front]);
       expect(scene.selection.testedChunks).toBe(1);
 
-      // Every placement column can match the previous occupant of the slot.
+      w.setField(side, VisibilityRange3D, "shadowOnly", true);
+      scene.beginFrame(1, views);
+      expect(visible(secondary)).toEqual([]);
       w.destroyImmediate(side);
       const other = w.spawn();
       expect(entitySlot(other)).toBe(entitySlot(side));

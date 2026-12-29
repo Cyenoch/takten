@@ -18,7 +18,12 @@ import { IkChain2D, solveChain } from "./ik";
 import { JiggleBone2D, createJiggle } from "./jiggle";
 import { provideAnimation } from "./layer";
 import { Animations, createAnimations, type AnimationLibraryOptions } from "./library";
-import { ModelHold, SocketAttachment3D, type ModelControls } from "./modelPlayback";
+import {
+  ModelHold,
+  SocketAttachment3D,
+  type ModelControls,
+  type ModelContacts,
+} from "./modelPlayback";
 import { ModelPoseCapture } from "./modelPose";
 import { RootMotion3D } from "./modelRoot";
 import { AnimationPart } from "./parts";
@@ -52,6 +57,8 @@ const COMPONENTS = [
 export interface AnimationPluginOptions extends AnimationLibraryOptions {
   /** Pure read of model-space reach and aim inputs from restorable game state. */
   readonly modelControls?: ModelControls;
+  /** Model-space contacts derived from restorable simulation state. */
+  readonly modelContacts?: ModelContacts;
   /** Clock for authored playback on the presentation World. Defaults to real time. */
   readonly presentationClock?: "real" | "scaled";
   readonly onPresentationMarker?: (marker: AnimationMarker) => void;
@@ -92,6 +99,7 @@ export function animationPlugin(options: AnimationPluginOptions = {}): Plugin {
             app.stepDt,
             () => app.tryGet(Tweens),
             options.modelControls,
+            options.modelContacts,
           ),
           presentation: app.hasPresentation
             ? new Animator(
@@ -101,6 +109,7 @@ export function animationPlugin(options: AnimationPluginOptions = {}): Plugin {
                 app.stepDt,
                 () => undefined,
                 options.modelControls,
+                undefined,
                 true,
                 options.onPresentationMarker,
               )

@@ -152,16 +152,22 @@ export function batchDrawables({ limits }: Renderer, target: Texture): Drawable[
 
 /** GpuBatchAdaptor starts with normal blending, then applies the spatial sprite's overwrite. */
 export function spatialBatchDrawables(
-  { limits }: Renderer,
+  renderer: Renderer,
   target: Texture,
   backdrop?: Texture,
 ): Drawable[] {
   const geometry = batchGeometry();
-  const shader = shadersFor(limits.maxBatchableTextures)[0][0];
+  const [shader, merging] = shadersFor(renderer.limits.maxBatchableTextures)[0];
   const overwrite = State.for2d();
   overwrite.blendMode = "none";
   const normal = { geometry, shader, state: State.for2d(), target };
-  const drawables = [normal, { ...normal, state: overwrite }];
+  const drawables: Drawable[] = [];
+  // An opaque canvas always merges. A transparent one can also merge after
+  // an opaque clear. batchDrawables already covers the merging normal blend.
+  const canvas = target === renderer.view.texture;
+  if (!canvas || renderer.background.alpha !== 1)
+    drawables.push(normal, { ...normal, state: overwrite });
+  if (canvas) drawables.push({ ...normal, shader: merging, state: overwrite });
   if (backdrop && backdrop !== target) drawables.push({ ...normal, target: backdrop });
   return drawables;
 }

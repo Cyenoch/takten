@@ -6,6 +6,7 @@ import {
   type DataKind,
   type DataRoot,
 } from "@takten/commands";
+import { isTargetPath } from "@takten/render";
 import {
   documentKind,
   entitiesOf,
@@ -87,7 +88,14 @@ function usesIn(registry: ComponentRegistry, document: SourceDocument): readonly
   const documents = new Map([["", document]]);
   eachReference({ documents, data: new Map(), registry, kindOf: () => undefined }, (reference) => {
     // A prefab that is not there is an error of the document.
-    if (reference.kind === "asset") uses.push(...usesAt(reference.path, reference.written));
+    if (reference.kind !== "asset") return;
+    if (isTargetPath(reference.written)) {
+      const [component, field] = reference.use.field.split(".");
+      const type = registry.get(component!)?.fields.get(field!);
+      const item = type?.kind === "list" ? type.item : type;
+      if (item?.kind === "asset" && item.asset === "texture") return;
+    }
+    uses.push(...usesAt(reference.path, reference.written));
   });
   return uses;
 }

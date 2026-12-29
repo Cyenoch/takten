@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { Effect, Layer, Scope } from "effect";
+import { Effect, Fiber, Layer, Scope } from "effect";
 
 import {
   createNativeInputDecodeState,
@@ -336,6 +336,81 @@ describe("decodeNativeEvents", () => {
 });
 
 describe("nativePlatform", () => {
+  test.each(["interrupt", 404, 503] as const)("fetchBytes cancels on %s", async (outcome) => {
+    const received = Promise.withResolvers<AbortSignal>();
+    const response = Promise.withResolvers<Response>();
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        received.resolve(request.signal);
+        return response.promise;
+      },
+    });
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const platform = yield* Platform;
+          const download = yield* Effect.forkChild(platform.fetchBytes(server.url.href));
+          const signal = yield* Effect.promise(() => received.promise);
+          expect(signal.aborted).toBe(false);
+          if (outcome === "interrupt") {
+            yield* Fiber.interrupt(download);
+          } else {
+            const body = new ReadableStream({
+              start(controller) {
+                controller.enqueue(Uint8Array.of(1));
+              },
+            });
+            response.resolve(
+              new Response(body, { status: outcome, headers: { "content-length": "4" } }),
+            );
+            expect(yield* Effect.flip(Fiber.join(download))).toMatchObject({
+              _tag: "DownloadError",
+              problem: "server",
+              passing: outcome === 503,
+              detail: expect.stringContaining(`: ${outcome}`),
+            });
+          }
+          // Check promptly since Bun may eventually close an abandoned response on its own.
+          yield* Effect.promise(() =>
+            expect.poll(() => server.pendingRequests, { interval: 5, timeout: 250 }).toBe(0),
+          );
+          expect(signal.aborted).toBe(true);
+        }).pipe(
+          Effect.provide(nativePlatform({ bindings: makeFakeBindings().bindings })),
+          Effect.timeout("2 seconds"),
+        ),
+      );
+    } finally {
+      response.resolve(new Response());
+      await server.stop(true);
+    }
+  });
+
+  test("fetchBytes keeps a permanent HTTP error even if the error body is corrupt", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () =>
+        new Response("invalid gzip", { status: 404, headers: { "content-encoding": "gzip" } }),
+    });
+    try {
+      const error = await Effect.runPromise(
+        Platform.use((platform) => Effect.flip(platform.fetchBytes(server.url.href))).pipe(
+          Effect.provide(nativePlatform({ bindings: makeFakeBindings().bindings })),
+        ),
+      );
+      expect(error).toMatchObject({
+        problem: "server",
+        passing: false,
+        detail: expect.stringContaining(": 404"),
+      });
+    } finally {
+      await server.stop(true);
+    }
+  });
+
   test("instantiates the embedded WASM module afresh for each load, without disk access", async () => {
     const bytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
     const module = new WebAssembly.Module(bytes);
@@ -447,6 +522,17 @@ describe("nativePlatform", () => {
       { type: "keydown", code: "KeyW" },
       { type: "keyup", code: "KeyW" },
     ]);
+  });
+
+  test("rejects stale injected host bindings before opening a window", async () => {
+    const older = TAKTEN_NATIVE_ABI_VERSION - 1;
+    const fake = makeFakeBindings({ abiVersion: () => older });
+    const exit = await Effect.runPromiseExit(
+      Effect.scoped(Layer.build(nativePlatform({ bindings: fake.bindings }))),
+    );
+    expect(exit._tag).toBe("Failure");
+    expect(String(exit)).toContain(`expected ${TAKTEN_NATIVE_ABI_VERSION}, got ${older}`);
+    expect(fake.calls).toEqual([]);
   });
 
   test("fails explicitly with host diagnostic when tn_init returns null", async () => {
@@ -591,7 +677,7 @@ describe("bun:ffi <-> libtakten_native contract", () => {
   test.skipIf(!nativeLibPath)(
     "dlopens real libtakten_native, verifies tn_abi_version(), and round-trips ABI guards",
     () => {
-      const bindings = openNativeBindings(nativeLibPath!);
+      using bindings = openNativeBindings(nativeLibPath!);
       expect(bindings.abiVersion?.()).toBe(TAKTEN_NATIVE_ABI_VERSION);
 
       // Verify real FFI marshalling for all pointer/typed-array/scalar signatures with null host
@@ -601,9 +687,25 @@ describe("bun:ffi <-> libtakten_native contract", () => {
       expect(bindings.setRelativeMouseMode(0, true)).toBe(false);
       expect(bindings.registerShader(0, 1, new Uint8Array([65]), 0)).toBe(-1);
       expect(bindings.prepareSpatial!(0, 1, new Uint8Array([65]), 1)).toBe(-1);
+      expect(bindings.prepareSpatialPost!(0, 1, new Uint8Array([65]))).toBe(-1);
+      expect(bindings.uploadSpatialProbes!(0, 1, new Float32Array(4))).toBe(-1);
+      expect(bindings.destroySpatialProbes!(0, 1)).toBeUndefined();
+      expect(bindings.spatialTargetBytes!(0, new Float64Array(3))).toBe(-1);
+      expect(bindings.spatialShadowStats!(0, 0, new Uint32Array(17))).toBe(-1);
+      expect(bindings.readbackSpatialLighting!(0, 0, 0, 0, 0, new Float32Array(9))).toBe(-1);
+      expect(bindings.readbackSpatialLighting!(0, 0, 0xffffffff, 0, 0, new Float32Array(14))).toBe(
+        -1,
+      );
+      expect(bindings.readbackSpatialLighting!(0, 0, 0xffffffff, 0, 0, new Float32Array(17))).toBe(
+        -1,
+      );
+      expect(() => bindings.readbackSpatialLighting!(0, 0, 0, 0, 0, new Float32Array(8))).toThrow(
+        RangeError,
+      );
       expect(
         bindings.uploadSpatialMesh!(0, 1, new Uint8Array(3 * 36), new Uint32Array([0, 1, 2]), 0),
       ).toBe(-1);
+      expect(bindings.uploadSpatialIndices!(0, 2, 1, new Uint32Array([0, 1, 2]))).toBe(-1);
       expect(bindings.destroySpatialMesh!(0, 1)).toBeUndefined();
       expect(bindings.disposeSpatial!(0)).toBeUndefined();
       expect(bindings.uploadTexture(0, 2, new Uint8Array(4), 1, 1, true)).toBe(-1);
@@ -643,6 +745,8 @@ describe("bun:ffi <-> libtakten_native contract", () => {
           new Uint8Array(0),
           new Uint32Array(0),
           0,
+          640,
+          360,
         ),
       ).toBe(-1);
       expect(bindings.readbackRgba(0, new Uint8Array(0), new Uint32Array(2))).toBe(-1);

@@ -36,6 +36,7 @@ import type { WebGPURenderer } from "three/webgpu";
 import type { ContactShadows, PixiRenderOptions } from "../backend";
 import { bytesOf } from "./measure";
 import { spatialDepthTexture } from "./depth";
+import type { OutlineFlood } from "./outlines";
 
 export interface ViewOcclusion {
   readonly contact?: ContactShadows & { readonly light: DirectionalLight };
@@ -98,8 +99,9 @@ export interface VisibilityPass<T extends RenderTarget> {
 }
 
 export interface SurfaceBackend<T extends RenderTarget> {
-  material(source: Material, caster: boolean, edge?: boolean): Material;
+  material(source: Material, caster: boolean, edge?: boolean, seed?: Vector4): Material;
   visibility(surface: SurfaceTargets<T>): VisibilityPass<T>;
+  flood(first: Texture): OutlineFlood;
 }
 
 /** All attachments use native pixel coordinates. RG is an octahedral view normal,
@@ -194,6 +196,7 @@ export class SurfaceGeometry<T extends RenderTarget> {
     { version: number; materials: Material[]; dispose(): void }
   >();
   private readonly skip = new Material();
+  private flood?: OutlineFlood;
 
   constructor(private readonly backend: SurfaceBackend<T>) {
     this.skip.visible = false;
@@ -208,7 +211,16 @@ export class SurfaceGeometry<T extends RenderTarget> {
     pass.render(surface, camera, settings);
   }
 
-  private variant(source: Material, caster: boolean, edge?: boolean) {
+  jump(input: Texture, step: number) {
+    this.flood ??= this.backend.flood(input);
+    this.flood.draw(input, step);
+  }
+
+  outlineMaterial(source: Material, rank: number) {
+    return this.variant(source, false, undefined, rank);
+  }
+
+  private variant(source: Material, caster: boolean, edge?: boolean, rank = 0) {
     if (!source.visible || source.transparent || !source.depthWrite) return this.skip;
     let item = this.variants.get(source);
     if (item && item.version !== source.version) {
@@ -225,8 +237,14 @@ export class SurfaceGeometry<T extends RenderTarget> {
       this.variants.set(source, (item = { version: source.version, materials: [], dispose }));
     }
     // Both masked and unmasked geometry must write to the second attachment.
-    const slot = Number(caster) + (edge === undefined ? 0 : edge ? 4 : 2);
-    const material = (item.materials[slot] ??= this.backend.material(source, caster, edge));
+    const slot = rank ? 5 + rank : Number(caster) + (edge === undefined ? 0 : edge ? 4 : 2);
+    let material = item.materials[slot];
+    if (!material) {
+      const seed = rank
+        ? new Vector4(127, 127, rank & 255, rank >> 8).divideScalar(255)
+        : undefined;
+      material = item.materials[slot] = this.backend.material(source, caster, edge, seed);
+    }
     material.blending = NoBlending;
     material.opacity = source.opacity;
     material.alphaTest = source.alphaTest;
@@ -372,6 +390,7 @@ export class SurfaceGeometry<T extends RenderTarget> {
   dispose() {
     for (const item of this.variants.values()) item.dispose();
     this.skip.dispose();
+    this.flood?.dispose();
     for (const pass of this.passes.values()) pass.dispose();
   }
 }

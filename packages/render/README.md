@@ -83,7 +83,11 @@ Entities whose picture no view shows are not drawn. They come back 32 px before 
 
 `const stop = render.collectStats()` makes `render.stats` count draw calls, vertices, passes, uploads, texture memory, and what was drawn and left out, until `stop()` is called. Without a collector nothing is counted.
 
-For a single frame, call `render.requestFrameDiagnostic()` before drawing and `render.consumeFrameDiagnostic()` afterwards. Pixi reports live particles once in `planar.particles`. A rejected particle mesh adds one to `stats.culled` and its live quad count to `planar.culledParticles`.
+Call `const capture = render.requestFrameDiagnostic()` before drawing, then `capture.consume()` to read that submission once. Use `capture.cancel()` to withdraw a request or release its claim on a pending timing query. Cancellation during presentation also skips a pending replay when its last observer leaves. `render.consumeFrameDiagnostic()` consumes the latest observer's report when there is only one reader.
+
+Concurrent observers share frame measurements. The first active pixel request at submission selects the control draws. Identical requests share that pixel and its readback. A table capture excludes other observers' pixels. Check `diagnostic.captureError` for a mismatched frame and `diagnostic.pixelError` for a missing or conflicting pixel. A pixel error preserves the frame timing, light tables and measured budgets.
+
+Use `render.diagnosticBackend` to identify the renderer that owns the report. `render.backend` identifies its GPU API. Pixi reports live particles once in `planar.particles`. A rejected particle mesh adds one to `stats.culled` and its live quad count to `planar.culledParticles`.
 
 Each entry in `planar.views` identifies the camera, its world and any output texture. `particlesInView` and `particlesOutsideView` compare projected quad bounds with that viewport for world meshes accepted by the renderer and camera mask. A quad outside the viewport can still share a submission with a visible neighbor. Ribbons can keep drawing after their last particle dies. Screen layers draw once after the cameras.
 
@@ -91,9 +95,41 @@ Spatial diagnostics count a bound CPU particle source once in `spatial.particleO
 
 `spatial.views` reports the change in backend draws, submitted triangles and shared opaque captures per view. The frame includes additional work outside views. `stats.indirectDraws` is included in `stats.draws`. Direct vertices count submitted indices or vertices multiplied by instances. Views with indirect GPU arguments omit triangles and coverage. Geometry bytes count resident geometry buffers once across views. Texture and target bytes are estimates.
 
-`estimatedParticleCoveragePx` sums viewport-clipped projected bounding rectangles in logical square pixels, including overlap. Planar coverage uses each quad and spatial coverage uses each mesh or instance batch. The diagnostic summary labels timing as measured, partial or unavailable for shared passes. CPU milliseconds come from `performance.now()` around pass recording. GPU milliseconds come from completed WebGPU timestamp queries. Partial totals include only measured passes. Missing GPU time stays undefined. A shared draw or pass has no measured per-layer timing.
+`estimatedParticleCoveragePx` sums viewport-clipped projected bounding rectangles in logical square pixels, including overlap. Planar coverage uses each quad and spatial coverage uses each mesh or instance batch. The diagnostic summary labels timing as measured, partial or unavailable for shared passes. CPU milliseconds come from `performance.now()` around pass recording. WebGPU reports completed render-pass timestamps. WebGL2 can provide a whole-frame timer query when the disjoint timer extension is available. Partial totals include only measured passes. Missing GPU time stays undefined. A shared draw or pass has no measured per-layer timing.
 
 `render.drawnParts()` lists what the last frame drew, back to front, with matrix, bounds and a hit test; `drawnPartsOf(entity)` also finds what is out of view. They are worked out when asked.
+
+### Inspect spatial lighting
+
+Pass `{}` as the second argument to `render.requestFrameDiagnostic(undefined, {})` to collect the next frame's lighting tables. Read `diagnostic.spatial.views` after drawing. Each refreshed view has its own camera, World, seat, optional texture target and physical raster size. A held target has no new lighting work. Use the recorded step, frame and device generation when comparing samples.
+
+For a single source, copy the camera and light IDs from the captured view. Use physical pixel coordinates relative to its top left. Include the seat and target when addressing a split view or a camera texture.
+
+```ts
+import { settleSpatialLighting } from "@takten/render";
+
+const capture = render.requestFrameDiagnostic(undefined, {
+  pixel: {
+    world: "game",
+    camera: 65538,
+    x: 320,
+    y: 160,
+    light: { domain: 0, entity: 65539 },
+  },
+});
+// After the next display frame, even when play is paused
+const diagnostic = capture.consume();
+if (diagnostic?.captureError) throw new Error(diagnostic.captureError);
+if (diagnostic?.pixelError) throw new Error(diagnostic.pixelError);
+if (diagnostic) await settleSpatialLighting(diagnostic);
+const sample = diagnostic?.spatial?.views.find((view) => view.lighting?.pixel)?.lighting?.pixel;
+```
+
+- `lighting.lights` records the decision for each source and its shadow policy. An `invalid-direction` decision identifies a light whose sampled transform collapsed its direction. Domain 0 identifies the game World, 1 the presentation World and 2 particle lights. A particle address includes the light binding number in `entity` and the logical particle ID in `birth`. The sequence of light bindings starts over with each App. A custom source can expose `birthId(row)` to identify live particles across compaction. Rows without this method support automatic selection in the current capture only. `lightingCandidates(lighting, column, row, slice?)` returns indices into that list for a top-down tile, including local lights evaluated outside the cluster masks. Tile and depth indices start at zero. `pixel.region` uses the geometric reference depth when available. Membership only establishes eligibility.
+- A measured pixel contains the linear color before tone mapping. Views with editor overlays use a clean replay for the baseline so all three samples exclude helpers. Controls disable the selected lamp and, when available, bypass its shadow, with all other admitted lights held fixed. `contribution` is the RGB difference from the lamp-off control. `visibleFraction` divides its luminance by the shadow-off difference's luminance. A nonpositive denominator leaves this fraction unavailable. Only a pixel request incurs control renders and readback.
+- On WebGL2 and WebGPU, `pixel.shadowMap: true` requests a 64 × 64 preview of each depth face of the selected mapped spot or point light. The returned `pixel.shadowMap.faces` contains one or six top-down, row-major grayscale arrays. Point faces appear in +X, −X, +Y, −Y, +Z, −Z order. Near is 255 and far or clear is 0. These samples show the projected depth before shadow filtering. Use `visibleFraction` for the response of the selected pixel.
+- `lighting.probes` lists volume decisions and valid probe counts. A volume with a singular sampled transform reports `degenerate` and contributes no irradiance until its transform is valid again. `pixel.reference` describes the receiver geometry, direction, sky visibility and probe corner weights where available. Web backends intersect the camera ray with displayed meshes. Masked or blended surfaces, displacement and mapped normals can make the shaded fragment differ. Use the measured color controls to test actual light transport.
+- `lighting.shadows` records the projection size, static and dynamic work, draw counts and reasons for rebuilding. Caster counts deduplicate entity IDs within each World across mesh parts and shadow faces. `lighting.cost` separates CPU table construction, uploaded bytes and resident storage. Probe bytes cover the persistent coefficient and visibility tables. WebGPU can time local shadow render passes with timestamp queries. Depth copies, forward shading and probe evaluation have no separate timer. Missing timings stay undefined. `diagnostic.gpuMs` measures the WebGL2 frame or the union of timed WebGPU render passes. `lighting.cost.compilations` counts the programs compiled during that view. `stats.programsCompiled` counts frame compilations and `resources.estimatedPeakBytes` is the largest simultaneous byte estimate for tracked physical resources during that frame.
 
 ## Debug drawing
 
@@ -113,7 +149,7 @@ render.debug.rect(8, 8, 100, 20, { screen: true, fill: true, alpha: 0.5 });
 
 ## Post effects
 
-Effects are components on the camera's entity, so every camera has its own: `Pixelate`, `ChromaticAberration`, `Bloom`, `ColorAdjust`, `Vignette`, `Crt`, `PostShader`.
+Each camera owns its `Pixelate`, `ChromaticAberration`, `Bloom`, `ColorAdjust`, `Vignette`, `Crt` and `PostShader` components. A perspective `Camera3D` also supports `DepthOfField`.
 
 ```ts
 world.add(camera, Bloom, { threshold: 0.8 });
@@ -121,10 +157,18 @@ world.add(camera, ColorAdjust, { contrast: 1.1, lut: assets.texture("dusk.png") 
 world.setField(camera, Bloom, "enabled", false);
 ```
 
-- They run by `order`. Below `minQuality` an effect is skipped; effects whose settings change nothing cost nothing.
-- Colour effects join the full-screen draw of the effect before them: bloom, colours and vignette together are one draw plus the small blur passes of bloom.
+Planar cameras run effects by `order`. Colour operations share the preceding full-screen draw. Spatial cameras resolve the following steps separately.
+
+1. `DepthOfField` samples this camera's opaque depth. Set `focusDistance` in forward metres, `aperture` as an f-number, `sensorHeight` in millimetres and `maxBlurRadius` in physical view pixels. Focal length follows the vertical field of view. A zero radius, an orthographic projection or a tier below `minQuality` skips the lens. Multisampled views share an admitted single-sample depth pass with other surface effects.
+2. Bloom thresholds premultiplied scene light before exposure. An LDR view skips thresholds at or above one. The camera multiplies the environment exposure by `2 ** ColorAdjust.exposure` and runs one tone curve. Choose either environment ACES or a `ColorAdjust.tonemap` curve.
+3. Display effects run by `order` on premultiplied linear colour. `ColorAdjust` applies tint, contrast, saturation and an optional LUT. Use an untrimmed horizontal strip of **n** blue slices, each **n × n** texels, with red increasing across and green increasing down. Lookup interpolates in sRGB coordinates and mixes with the source in linear light. A loading table leaves the other adjustments active. Vignette and colour preserve coverage.
+4. The camera encodes sRGB once. Set renderer `aa` to `"auto"` for hardware multisampling when available on the view, otherwise FXAA on low and SMAA 1x on medium and high. Explicit `"fxaa"` and `"smaa"` run even on a multisampled view. `"off"` is the default. A selector receives the displayed view and destination texture handle. Filtering precedes screen UI and uses only the current frame.
+
+Request a frame diagnostic and inspect `spatial.views[i].quality` for the refreshed view's sample count, HDR status, AA request and result, and reasons for skipped effects. A held target retains its previous picture.
+
+- Below `minQuality` an effect is skipped. Idle settings incur no draw.
 - An effect that is turned on later is compiled in that frame, unless it was on the camera with `enabled: false` when the game started or `await render.prepare()` ran last. Call that behind your own loading screens, after `whenLoaded`.
-- `render.quality` is picked for the device (phones: low). `render.setQuality("medium")` overrides it, `"auto"` goes back.
+- `render.quality` gives the effective tier. `render.requestedQuality` starts at `"auto"` and follows `render.setQuality("medium")` or another explicit choice. Pass `"auto"` to resume device selection.
 - `render.setMaxPixelRatio(1.25)` caps canvas resolution immediately and through later resizes. The effective ratio still follows the requested ratio and any split-screen budget. Pixi starts with the cap from `pixiRender({ maxPixelRatio })`, which defaults to `2`.
 
 ## Materials and shaders
@@ -202,6 +246,8 @@ Each impact contains a unit direction in the shell’s local frame and its own e
 | `uTime`, `uSize`, `screenUv`                   | Supplied seconds, physical dimensions of this view and top-left normalized coordinates within the view                                         |
 | `source(p)`                                    | Completed opaque color in premultiplied linear light, clamped to this view                                                                     |
 | `depthGap`                                     | Nonnegative view-axis separation from the opaque surface behind this fragment in world units                                                   |
+| `sourceGap(p)`                                 | Signed view-axis distance from this fragment to opaque depth at top-left UV p. Negative samples are closer to the camera.                      |
+| `surfaceTint`                                  | Linear material RGB times vertex RGB. An unlit shader reading it owns RGB composition. The host still applies opacity.                         |
 | `horizonVisibility`                            | Forward-depth visibility from 1 to 0 across this view's horizon interval, or 1 with no range. Multiply premultiplied color and alpha together. |
 | `map(p)`                                       | Local coordinates with the selected axis wraps on the texture handle supplied as `map` beside `time`, sampled as straight linear color         |
 | `detail(p)`                                    | Straight linear color from a second image, repeated on both axes at the coordinates supplied by the shader                                     |
@@ -242,7 +288,7 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
 
 `mapSize(level: i32)` returns this region's integer mip dimensions as `vec2<f32>`, halving each axis with floor division down to one. `uvFootprint(dx, dy, mapSize(0), limit)` takes two normalized UV gradients, base dimensions and an anisotropy limit as `f32`. Its `vec3<f32>` holds the major and minor footprint axes in texels and the estimated mip scale `max(minor, major / max(1, limit))`. For the corresponding LOD use `log2(max(1.0, footprint.z))`.
 
-Set `sourceAlpha` to match the returned linear RGBA. For built-in surfaces, billboards and particle outputs, the encoding applies to the tint after sRGB decoding. A premultiplied tint already includes its opacity. The renderer applies the texture's own coverage once, independently of tint opacity. A managed program receives straight color from `map` and chooses the encoding of its return value. Its tint and opacity modulate that result.
+Set `sourceAlpha` to match the returned linear RGBA. For built-in surfaces, billboards and particle outputs, the encoding applies to the tint after sRGB decoding. A premultiplied tint already includes its opacity. The renderer applies the texture's own coverage once, independently of tint opacity. A managed program receives straight color from `map` and chooses the encoding of its return value. The host applies opacity and, by default, the material and vertex tint. An unlit program reading `surfaceTint` combines RGB itself.
 
 Blended surfaces, billboard images, particle outputs and spatial effect sources share `normal`, `add`, `multiply`, `screen`, `erase` and `subtract`. Multiply and subtract take a fresh single-sample copy for each individual draw. Use a single visible face or a single-pass plane for these modes. Resident compute outputs require the CPU variant for destination reads. The renderer depth-tests the surface against solids, blends without writing depth and applies the camera output transform once. Visible surfaces reading color or depth share one single-sample opaque pass per refreshed view. The HUD follows the camera post pass. Inspect `diagnostic.spatial.views[i].captures` for the count. A named target read by `map` or `detail` must be written by an earlier view.
 

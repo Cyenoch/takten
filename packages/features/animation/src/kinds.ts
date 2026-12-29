@@ -26,6 +26,8 @@ import { normalizeMachine, serializeMachine, type MachineDoc } from "./machineDo
 import { normalizeSkin, serializeSkin, type SkinDoc } from "./skinDoc";
 import { normalizeSkinSet, serializeSkinSet, type SkinSetDoc } from "./skinSetDoc";
 
+import { serializeTimeline, validateTimeline } from "./editing/timelineDoc";
+import { TIMELINE_SUFFIX, timelineCueSource, type TimelineDoc } from "./timeline";
 import { editVfx, validateVfxEdit } from "./vfx/commands";
 import { readComposition } from "./vfx/document";
 import { readVfxLibrary, VFX_LIBRARY_SUFFIX, vfxAssets, type VfxLibrary } from "./vfx/library";
@@ -113,6 +115,23 @@ function assetsOfClip(data: DataRoot, { registry }: AnimationSchema): DataAsset[
   return [...named, ...fades];
 }
 
+function timelineAssets(data: DataRoot): DataAsset[] {
+  const { spatial, cues, subclips } = data as TimelineDoc;
+  const files: DataAsset[] = [];
+  if (typeof spatial?.scene === "string")
+    files.push({ path: ["spatial", "scene"], asset: spatial.scene, projectFile: "scene" });
+  for (const [i, cue] of (cues ?? []).entries()) {
+    if (cue.target.kind !== "audio") continue;
+    const { path, sound } = timelineCueSource(cue);
+    files.push({ path: ["cues", String(i), ...path], asset: sound });
+  }
+  for (const [i, { target, clip }] of (subclips ?? []).entries()) {
+    if (target.kind === "audio" || (target.kind === "subclip" && clip.endsWith(TIMELINE_SUFFIX)))
+      files.push({ path: ["subclips", String(i), "clip"], asset: clip });
+  }
+  return files;
+}
+
 interface VfxContract {
   readonly shaders?: Readonly<Record<string, "planar" | "spatial" | "shared">>;
   readonly parameters?: Readonly<Record<string, VfxField["type"]>>;
@@ -189,6 +208,12 @@ export function animationKinds(
       normalize: (raw, file) => normalizeSkinSet(raw, file) as unknown as DataRoot,
       serialize: (data) => serializeSkinSet(data as unknown as SkinSetDoc, "the skin set"),
       assets: (data) => findAssets(data, ([, , field]) => field === "texture" || field === "skin"),
+    },
+    {
+      suffix: TIMELINE_SUFFIX,
+      normalize: (raw, file) => validateTimeline(raw, file) as DataRoot,
+      serialize: (data) => serializeTimeline(data as TimelineDoc),
+      assets: timelineAssets,
     },
     schema.vfx
       ? {

@@ -43,6 +43,8 @@ export interface ProgramView {
   readonly count: number;
   readonly admitted: number;
   readonly dropped: number;
+  /** Logical birth, independent of the current compacted row. */
+  birthId(row: number): number;
   value(attribute: string, row: number): number | Vec3;
   worldPosition(row: number): Vec3;
   /** Particle velocity rotated and scaled by its current local anchor, excluding translation. */
@@ -110,6 +112,10 @@ class Emitter implements ProgramView {
 
   event(row: number) {
     return this.origins[row];
+  }
+
+  birthId(row: number) {
+    return this.value("id", row) as number;
   }
 
   value(name: string, row: number) {

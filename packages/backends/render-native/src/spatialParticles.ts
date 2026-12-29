@@ -1,18 +1,14 @@
 import type { App } from "@takten/core";
 import {
   particleBindings3D,
+  ParticleBudget3D,
+  particleSourceRow,
   sampleParticleMaterial3D,
   sampleParticlePoint3D,
   type ParticleBinding3D,
 } from "@takten/graphics3d";
 import { affine3D, detCos, detSin, type Affine3D } from "@takten/math";
-import {
-  blendModes,
-  effectLimits,
-  showsLayer,
-  type SurfaceProgram,
-  type View3D,
-} from "@takten/render";
+import { blendModes, showsLayer, type SurfaceProgram, type View3D } from "@takten/render";
 
 import type { NativeRender } from "./backend";
 import type { SpatialDraws } from "./spatialDraws";
@@ -27,14 +23,7 @@ type Binding = Exclude<ParticleBinding3D, { kind: "light" }>;
 type Solid = Extract<Binding, { kind: "mesh" | "quad" | "billboard" }>;
 type Beam = Extract<Binding, { kind: "beam" }>;
 const identity = affine3D.identity();
-const priority = { impact: 0, secondary: 1, ambient: 2 };
-function rank(binding: ParticleBinding3D) {
-  return priority[
-    binding.kind === "strip" ? "secondary" : (binding.particles.priority ?? "secondary")
-  ];
-}
-
-function beamTransform(app: App, alpha: number, binding: Beam, row: number, view: View3D) {
+function sampleBeam(app: App, alpha: number, binding: Beam, row: number) {
   const { particles } = binding;
   const point = (input: Beam["from"]) => {
     if (input === undefined) return particles.worldPosition(row);
@@ -50,8 +39,13 @@ function beamTransform(app: App, alpha: number, binding: Beam, row: number, view
     z = b.z - a.z;
   const length = Math.sqrt(x * x + y * y + z * z);
   if (!length) return;
+  return { row, a, b, x, y, z, length, width: scalar(particles, row, binding.width) };
+}
+
+type BeamSample = NonNullable<ReturnType<typeof sampleBeam>>;
+
+function beamTransform({ a, b, x, y, z, length, width }: BeamSample, view: View3D) {
   const side = across(view, a, b);
-  const width = scalar(particles, row, binding.width);
   return {
     m00: x,
     m10: y,
@@ -142,17 +136,13 @@ function sharesMaterial(
   );
 }
 
-function cell(binding: Solid, row: number, cols: number, rows: number) {
-  const frame = scalar(binding.particles, row, binding.flipbookFrame ?? 0);
-  return Math.min(cols * rows - 1, Math.max(0, Math.floor(frame)));
-}
-
 function appearance(
   render: NativeRender,
   binding: Binding,
   row: number,
   color = 0xffffff,
   opacity = 1,
+  particleCount = 1,
 ) {
   const sample = sampleParticleMaterial3D(binding, row);
   const solid =
@@ -164,7 +154,10 @@ function appearance(
     (binding.flipbookCols ?? 1) === 1 &&
     (binding.flipbookRows ?? 1) === 1;
   const surface: SpatialMaterial = {
-    kind: "lit" in binding && binding.lit ? "standard" : "basic",
+    particleCount,
+    kind: (sample ? sample.shader.lighting === "pbr" : "lit" in binding && binding.lit)
+      ? "standard"
+      : "basic",
     side: binding.kind === "mesh" ? "front" : "double",
     color,
     opacity,
@@ -175,22 +168,16 @@ function appearance(
     alphaMode: solid ? "opaque" : "blend",
   };
   const image = render.spatialImage(binding.texture ?? 0);
-  if (binding.kind === "mesh" && (binding.flipbookCols || binding.flipbookRows)) {
+  if (binding.kind === "mesh" || binding.kind === "quad" || binding.kind === "billboard") {
     const { flipbookCols: cols = 1, flipbookRows: rows = 1 } = binding;
-    const tile = cell(binding, row, cols, rows);
-    return {
-      ...withImage(
-        {
-          ...surface,
-          uvScaleX: 1 / cols,
-          uvScaleY: 1 / rows,
-          uvOffsetX: (tile % cols) / cols,
-          uvOffsetY: (rows - 1 - Math.floor(tile / cols)) / rows,
-        },
-        image,
-      ),
-      order: binding.order,
-    };
+    if (cols > 1 || rows > 1) {
+      const frame =
+        binding.kind === "mesh"
+          ? Math.max(0, scalar(binding.particles, row, binding.flipbookFrame ?? 0))
+          : -1;
+      const sheet = { cols, rows, frame, blend: !!binding.flipbookBlend };
+      return { ...withImage({ ...surface, sheet }, image), order: binding.order };
+    }
   }
   return { ...withImage(surface, image), order: binding.order };
 }
@@ -203,7 +190,13 @@ interface Quad {
 
 /** Apply effect budgets once, then orient, clip and sort the admitted rows per camera. */
 export class SpatialParticles {
-  private readonly active: { binding: Binding; count: number; total: number }[] = [];
+  private readonly budget = new ParticleBudget3D();
+  private readonly active: {
+    binding: Binding;
+    count: number;
+    total: number;
+    beams?: BeamSample[];
+  }[] = [];
   private readonly programs = new WeakSet<SurfaceProgram>();
   private geometry?: ParticleGeometry;
   private readonly quads: Quad[] = [];
@@ -233,19 +226,14 @@ export class SpatialParticles {
     this.geometry = undefined;
   }
 
-  update(render: NativeRender, lamps: Lamp[]) {
+  update(lamps: Lamp[], alpha: number, measure: boolean) {
     this.active.length = 0;
-    const limits = effectLimits[render.quality];
-    let triangles = Math.max(0, limits.triangles - render.effectUsage.triangles);
-    let points = Math.max(0, limits.trailPoints - render.effectUsage.trailPoints);
-    let draws = Math.max(0, limits.drawables - render.effectUsage.drawables);
     let lights = 0;
-    const outputs = Array.from(particleBindings3D(this.app)).sort((a, b) => rank(a) - rank(b));
-    for (const binding of outputs) {
+    for (const binding of this.budget.begin(this.app, measure)) {
       const total = binding.kind === "strip" ? binding.points.length : binding.particles.count;
       if (!total) continue;
       if (binding.kind === "light") {
-        const count = Math.min(total, binding.limit, limits.lights - lights);
+        const count = this.budget.light(binding);
         const { particles } = binding;
         for (let row = 0; row < count; row++) {
           const p = particles.worldPosition(row);
@@ -253,6 +241,8 @@ export class SpatialParticles {
             kind: "point",
             domain: 2,
             entity: lights++,
+            binding,
+            particleRow: row,
             priority: 0,
             layer: binding.layer ?? 0,
             pose: { ...identity, m03: p.x, m13: p.y, m23: p.z },
@@ -263,38 +253,41 @@ export class SpatialParticles {
         }
         continue;
       }
-      if (!draws || !triangles) continue;
-      this.prepareBinding(binding);
       if (binding.kind === "ribbon" || binding.kind === "strip") {
-        const count = Math.min(total, points, Math.floor(triangles / 2) + 1);
-        if (count < 2) continue;
-        points -= count;
-        triangles -= 2 * (count - 1);
-        draws--;
+        const count = this.budget.trail(binding, total);
+        if (!count) continue;
+        this.prepareBinding(binding);
+        this.budget.submitTrail(2 * (count - 1));
         this.active.push({ binding, count, total });
         continue;
       }
       const batch = packsQuads(binding) || (binding.kind === "mesh" && sharesMaterial(binding));
-      const share = binding.kind === "beam" ? 1 : (binding.drawableShare ?? 1);
       const cost =
         this.primitives.triangles[binding.kind === "mesh" ? (binding.shape ?? "box") : "plane"];
-      const limit = batch
-        ? total
-        : Math.min(draws, Math.max(1, Math.floor(limits.drawables * share)));
-      const count = Math.min(total, limit, Math.floor(triangles / cost));
-      if (!count) continue;
-      triangles -= count * cost;
-      draws -= batch ? 1 : count;
-      this.active.push({ binding, count, total });
+      this.budget.geometry(binding, batch, cost, (count) => {
+        this.prepareBinding(binding);
+        if (binding.kind !== "beam") {
+          this.active.push({ binding, count, total });
+          return count;
+        }
+        const beams: BeamSample[] = [];
+        for (let i = 0; i < count; i++) {
+          const beam = sampleBeam(this.app, alpha, binding, particleSourceRow(i, count, total));
+          if (beam) beams.push(beam);
+        }
+        if (beams.length) this.active.push({ binding, count: beams.length, total, beams });
+        return beams.length;
+      });
     }
+    return measure ? this.budget.report() : undefined;
   }
 
-  draw(render: NativeRender, projection: Visibility, draws: SpatialDraws, alpha: number) {
+  draw(render: NativeRender, projection: Visibility, draws: SpatialDraws) {
     if (!this.active.length) return 0;
     let drawn = 0;
     const { quads, primitives } = this;
     const geometry = (this.geometry ??= new ParticleGeometry());
-    for (const { binding, count, total } of this.active) {
+    for (const { binding, count, total, beams } of this.active) {
       if (!showsLayer(projection.view, binding.layer ?? 0)) continue;
       if (binding.kind === "ribbon" || binding.kind === "strip") {
         geometry.ribbon(binding, projection.view, total - count, total);
@@ -313,12 +306,11 @@ export class SpatialParticles {
           ? appearance(render, binding, 0, binding.color, binding.opacity)
           : undefined;
       for (let slot = 0; slot < count; slot++) {
-        const row = count === total ? slot : Math.floor(((slot + 0.5) * total) / count);
+        const row = beams ? beams[slot]!.row : particleSourceRow(slot, count, total);
         const matrix =
           binding.kind === "beam"
-            ? beamTransform(this.app, alpha, binding, row, projection.view)
+            ? beamTransform(beams![slot]!, projection.view)
             : solidTransform(binding, row, projection.view);
-        if (!matrix) continue;
         const margin = binding.kind === "beam" ? 0 : binding.displacement;
         if (
           !projection.visible(worldBounds(matrix, shape === "plane" ? unitPlane : unitBox, margin))
@@ -349,14 +341,17 @@ export class SpatialParticles {
           matrix,
           scalar(particles, row, binding.color ?? 0xffffff),
           scalar(particles, row, binding.opacity ?? 1),
-          cell(binding, row, cols, rows),
-          cols,
-          rows,
+          cols > 1 || rows > 1 ? scalar(particles, row, binding.flipbookFrame ?? 0) : undefined,
         );
       }
       const mesh = geometry.upload(this.gpu, projection);
       if (mesh !== undefined)
-        draws.add(mesh, identity, appearance(render, binding, 0), projection.depth);
+        draws.add(
+          mesh,
+          identity,
+          appearance(render, binding, 0, 0xffffff, 1, quads.length),
+          projection.depth,
+        );
     }
     return drawn;
   }

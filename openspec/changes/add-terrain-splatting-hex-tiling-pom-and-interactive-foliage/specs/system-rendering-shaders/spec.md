@@ -55,3 +55,18 @@ POM shaders MUST clamp tangent-space view ray slopes, bound loop iterations stri
 
 - **WHEN** a `Foliage3D` instanced batch casts shadows while swaying in `WindField3D`
 - **THEN** the shadow depth shader evaluates the exact same deterministic vertex wind and actor-bend displacement so blade shadows stay anchored to blade tips
+
+### Requirement: Shared wind and coverage across spatial passes
+
+WebGL2, browser WebGPU and native SHALL apply the same wind, local anchor, interaction field and distance response to the selected model material after placing each occurrence. The field SHALL track the displayed camera in world space and expire with its owner. A rigid level transition SHALL preserve complementary opaque and cutout coverage through depth, color, outline and shadow passes. Renderers with displayed picking SHALL use the same coverage and origin for the selected pixel.
+
+#### Scenario: Restore and move between views
+
+- **WHEN** a bender crosses a field texel boundary, the view pans, another camera renders, and a saved scene is restored
+- **THEN** the wake remains at the world-space contact until it recovers, the other view samples its own region and the restored scene inherits no stale compression
+- **AND** roots, rigid atlas samples and unaffected material slots remain fixed
+
+#### Scenario: A masked plant is picked in a held image
+
+- **WHEN** a view holds the old picture while the wind and geometric detail change in a live view
+- **THEN** the held pick uses the displayed displacement, cutout and transition and the live view uses the new values

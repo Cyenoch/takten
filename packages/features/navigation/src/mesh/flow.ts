@@ -166,6 +166,7 @@ export class FlowField {
     if (link !== undefined) {
       out.exitX = link.toX;
       out.exitY = link.toY;
+      out.exitFloor = 0;
     }
     return true;
   }

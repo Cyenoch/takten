@@ -375,7 +375,18 @@ export class EditView implements Viewport {
         ) {
           const { SpatialView } = yield* Effect.promise(() => import("./spatialView"));
           const opened = view;
-          view.spatial = new SpatialView(opened, render, container, () => opened.markDirty(false));
+          let brush;
+          if (editor.hasCommand("terrain.stroke")) {
+            const { TerrainBrush } = yield* Effect.promise(() => import("./terrainBrush"));
+            brush = new TerrainBrush(opened, container);
+          }
+          view.spatial = new SpatialView(
+            opened,
+            render,
+            container,
+            () => opened.markDirty(false),
+            brush,
+          );
         }
         view.start(platform);
         if (openingHidden) {
@@ -658,7 +669,7 @@ export class EditView implements Viewport {
   handleEscape(): boolean {
     return handleViewportEscape({
       editor: this.editor,
-      cancelGesture: () => this.cancelGesture(),
+      cancelGesture: () => this.cancelGesture() || this.spatial?.terrain?.exit() === true,
       clearValues: () => this.values.set({ shown: null }),
     });
   }
@@ -713,7 +724,7 @@ export class EditView implements Viewport {
   }
 
   async screenshot(): Promise<string> {
-    this.app.frame(0);
+    this.drawFrame();
     return runEditorPromise(this.render.screenshot());
   }
 
@@ -861,6 +872,11 @@ export class EditView implements Viewport {
     this.frameRequest = requestAnimationFrame(tick);
   }
 
+  private drawFrame() {
+    this.spatial?.syncGesture(this.posed ?? this.spawned, this.instance?.entities);
+    this.app.frame(0);
+  }
+
   private frame(initial = false): void {
     try {
       this.camera.advance();
@@ -869,8 +885,7 @@ export class EditView implements Viewport {
       this.sync();
       if (!this.shouldDraw()) return;
       this.dirty = false;
-      this.spatial?.syncGesture();
-      this.app.frame(0);
+      this.drawFrame();
       this.problem.set({ frame: null });
       const fit = this.toFrame;
       this.toFrame = false;

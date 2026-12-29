@@ -68,7 +68,13 @@ import type { Side } from "./layout/model";
 import type { RunEdits } from "./play/edits";
 import { Workspace } from "./layout/workspace";
 import type { EditView } from "./viewport/editView";
-import type { EntityBounds, EntityOutline, ViewportHandles, ViewportTool } from "./viewport/types";
+import type {
+  EntityBounds,
+  EntityOutline,
+  ViewportHandles,
+  ViewportOffsets3D,
+  ViewportTool,
+} from "./viewport/types";
 import type {
   UiStyleWritebackAdapter,
   UiStyleWritebackResult,
@@ -333,6 +339,7 @@ export interface Extensions {
   readonly actions: readonly Action[];
   readonly tools: readonly ViewportTool[];
   readonly handles: readonly ViewportHandles[];
+  readonly offsets3D?: { readonly owner: string; readonly apply: ViewportOffsets3D };
   readonly bounds: readonly EntityBounds[];
   readonly outlines: readonly EntityOutline[];
   readonly icons: readonly EntityIcon[];
@@ -487,6 +494,7 @@ export class EditorService {
   private readonly handlesRegistry = new ScopedRegistry<number, ViewportHandles>(
     "viewport handles",
   );
+  private offsetsRegistry?: ScopedRegistry<string, NonNullable<Extensions["offsets3D"]>>;
   private readonly boundsRegistry = new ScopedRegistry<number, EntityBounds>("entity bounds");
   private readonly outlinesRegistry = new ScopedRegistry<number, EntityOutline>("entity outline");
   private readonly iconsRegistry = new ScopedRegistry<number, EntityIcon>("entity icon");
@@ -918,6 +926,22 @@ export class EditorService {
     owner = "editor",
   ): Effect.Effect<void, never, Scope.Scope> {
     return this.addEntry("handles", this.handlesRegistry, handles, owner);
+  }
+
+  /** One project policy owns the 3D edit viewport's display translations. */
+  viewportOffsets3D(
+    apply: ViewportOffsets3D,
+    owner = "editor",
+  ): Effect.Effect<void, DuplicateRegistrationError | EditorRegistrationError, Scope.Scope> {
+    if (typeof apply !== "function")
+      return registrationFail("viewportOffsets3D", owner, "expected a synchronous function");
+    return Effect.gen({ self: this }, function* () {
+      const registry = (this.offsetsRegistry ??= new ScopedRegistry("3D viewport offsets"));
+      const sync = () => this.extensions.set({ offsets3D: registry.get("viewport") });
+      yield* Effect.addFinalizer(() => Effect.sync(sync));
+      yield* registry.add("viewport", { owner, apply }, owner);
+      sync();
+    });
   }
 
   /** If an entity has several of these components, the one that was added first counts. */
@@ -1701,11 +1725,11 @@ export class EditorService {
     };
   }
 
-  /** Like `runAll`, but always to the documents, for values that are not those on the screen. */
+  /** Always targets the documents. A pending revision can resolve to null to cancel a reserved edit. */
   async sendAll(
     label: string,
     commands: readonly CommandCall[],
-    expectedRevision?: string | Promise<string>,
+    expectedRevision?: string | Promise<string | null>,
   ): Promise<boolean> {
     const [only] = commands;
     if (!only) return true;
@@ -1719,8 +1743,19 @@ export class EditorService {
       });
       if (typeof expectedRevision === "string")
         return this.attempt(this.connection.request(edit(expectedRevision)));
-      const work = this.connection.requestOrdered(async () => edit(await expectedRevision));
-      return this.attempt(Promise.all([expectedRevision, work]));
+      const cancelled = new Error("Edit cancelled");
+      const work = this.connection.requestOrdered(async () => {
+        const revision = await expectedRevision;
+        if (revision === null) throw cancelled;
+        return edit(revision);
+      });
+      try {
+        await Promise.all([expectedRevision, work]);
+        return true;
+      } catch (error) {
+        if (error !== cancelled) this.report(error);
+        return false;
+      }
     }
     // A step of one command is named like it; any other label needs a group.
     if (commands.length === 1 && only.name === label) {

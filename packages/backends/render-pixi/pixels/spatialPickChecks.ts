@@ -102,6 +102,7 @@ async function coverage() {
     world.set(mask, Surface3D, {
       texture: assets.texture("frame"),
       alphaMode: "mask",
+      opacity: 0.5,
       color: 0xff0000,
     });
     const front = plane(0.75, 2);
@@ -119,7 +120,7 @@ async function coverage() {
     for (const x of [64, 51, 77, 24, 120, 128]) values.push(await pick(x));
     const expected = [rear, mask, tie, twin, "miss", "miss"];
     check(
-      "hole, mask, transparent tie, batched twin and half-open viewport",
+      "hole, mask at the alpha cutoff, transparent tie, batched twin and half-open viewport",
       values.every((v, i) => v === expected[i]),
       { values, expected },
     );

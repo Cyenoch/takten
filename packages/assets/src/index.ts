@@ -97,11 +97,16 @@ export { DataError, DataReader, type DataPath } from "./dataReader";
 export { imageSize, type ImageSize } from "./imageSize";
 export {
   MODEL_SELECTOR_BYTES,
+  modelParts3D,
+  modelPrimitive3D,
+  readModelPartRanges3D,
+  type ModelPart3D,
   readModelDescriptor3D,
   validateModelSelection3D,
   type ModelDescriptor3D,
   type ModelSelection3D,
 } from "./model3d";
+export { fitsOutfitBatch3D, outfitFlags3D, prepareOutfit3D, selectOutfit3D } from "./outfit";
 export {
   AssetLoadError,
   prepareScoped,

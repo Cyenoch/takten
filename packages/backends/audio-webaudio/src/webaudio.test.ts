@@ -62,6 +62,7 @@ test("before the first gesture one-shots are dropped and loops wait; a gesture u
   await runTest(
     Effect.gen(function* () {
       const { assets, start, ctx, device, ended, tap } = yield* setup();
+      expect(device.outputReady).toBeFalse();
       assets.asset("sound", "hit.mp3");
       yield* assets.whenLoaded();
       device.startVoice(voice(1), start(false));
@@ -70,6 +71,7 @@ test("before the first gesture one-shots are dropped and loops wait; a gesture u
       expect(ctx.sources).toHaveLength(1);
 
       tap();
+      expect(device.outputReady).toBeTrue();
       expect(ctx.state).toBe("running");
       device.startVoice(voice(3), start(false));
       expect(ctx.sources).toHaveLength(2);

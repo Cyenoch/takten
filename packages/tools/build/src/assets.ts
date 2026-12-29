@@ -39,7 +39,7 @@ import {
   overrideExcludedDirs,
   resolveAssetsForTarget,
 } from "./overrides";
-import { diskMotions, hasModelTools } from "./modelSources";
+import { diskMotions, hasModelTools, levelSourceReader } from "./modelSources";
 import { siblingSource, type PublishedAssets } from "./runtime/assetPaths";
 import { compressedPath } from "./runtime/compressedTextures";
 import { contentHash, remoteName } from "./runtime/remoteFiles";
@@ -69,6 +69,8 @@ export interface AssetContext {
   readonly i18n?: CompiledProjectI18n;
   /** The selected action document and whether a game clip consumes the decoded curves. */
   readonly motion?: MotionDocument;
+  /** Target-selected, frozen model inputs shared by a recipe and its exact placement. */
+  readonly readModelSource?: (path: string) => Promise<Uint8Array>;
   readonly readModelAnimation?: boolean;
   readonly signal?: AbortSignal;
 }
@@ -79,6 +81,8 @@ export interface ImportedFile {
   readonly content: Blob;
   /** Game animation data from exactly the bytes used to create this descriptor. */
   readonly modelAnimation?: ModelAnimationData;
+  /** The exact logical GLB used to generate a display level. */
+  readonly levelSource?: string;
   /** Private outputs at `<logical source>.parts/<revision>/<file>`, already converted. */
   readonly siblings?: readonly { readonly path: string; readonly bytes: Uint8Array }[];
   /** What the game has to load, if the platform adds something to the name itself. */
@@ -494,10 +498,21 @@ function createAssetsService(): AssetsServiceShape {
   ): Promise<{ file: ImportedFile; changes: AssetChange[] }> => {
     let file: ImportedFile = { name: path, content: original };
     const changes: AssetChange[] = [];
-    const voxel = extensionOf(path) === "voxel";
+    const recipe = /\.(?:voxel|lod)$/i.test(path);
     for (const [by, { kind, extensions, convert: runConvert }] of importers.entries()) {
       if (!runConvert || !extensions.includes(extensionOf(file.name))) continue;
-      if (voxel && kind !== "model3d") continue;
+      if (recipe && kind !== "model3d") continue;
+      if (extensionOf(path) === "lod" && !context.readModelSource) {
+        const { project, target } = context;
+        const all = scanAssets(project);
+        const inputs = target === "dev" ? all : resolveAssetsForTarget(project, target, all);
+        const files = new Map(inputs.map(({ path, file }) => [path, file]));
+        const motions = await diskMotions(project, files);
+        context = {
+          ...context,
+          readModelSource: levelSourceReader(files, motions, (file) => Bun.file(file).bytes()),
+        };
+      }
       const next = await runConvert(
         { path: file.name, content: file.content },
         kind === "model3d" && context.target === "native"
@@ -525,9 +540,9 @@ function createAssetsService(): AssetsServiceShape {
       };
       if (kind === "model3d") break;
     }
-    if (voxel && !changes.length) {
+    if (recipe && !changes.length) {
       throw new Error(
-        `[assets] ${path}: enable @takten/media/models in takten.json to import .voxel files`,
+        `[assets] ${path}: enable @takten/media/models in takten.json to import .${extensionOf(path)} files`,
       );
     }
     if (file.siblings?.length) {
@@ -605,7 +620,7 @@ function createAssetsService(): AssetsServiceShape {
   };
 
   const modelExtensions = () => {
-    const extensions = new Set(["voxel"]);
+    const extensions = new Set(["voxel", "lod"]);
     for (const [, importer] of importers.entries()) {
       if (importer.kind === "model3d")
         for (const extension of importer.extensions) extensions.add(extension);

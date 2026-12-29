@@ -10,6 +10,10 @@
       "types": "./src/shaders/materials.ts",
       "default": "./src/shaders/materials.ts"
     },
+    "./model-level": {
+      "types": "./src/modelLevel.ts",
+      "default": "./src/modelLevel.ts"
+    },
     "./collision": {
       "types": "./src/collision.ts",
       "default": "./src/collision.ts"
@@ -92,6 +96,7 @@
     "@babel/parser": "7.29.17",
     "@babel/traverse": "7.29.17",
     "@takten/atlas": "workspace:*",
+    "@takten/audio-webaudio": "workspace:*",
     "@takten/ecs": "workspace:*",
     "@takten/animation": "workspace:*",
     "@takten/api-client": "workspace:*",

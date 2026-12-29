@@ -2,7 +2,8 @@ import type { ParticleBinding3D, ParticleRows3D, RibbonPoint3D } from "@takten/g
 import type { Affine3D, Vec3 } from "@takten/math";
 import type { View3D } from "@takten/render";
 
-import { colorChannel, type NativeSpatialGpu } from "./spatialGpu";
+import { linearColorChannels3D as colorChannel } from "@takten/graphics3d";
+import type { NativeSpatialGpu } from "./spatialGpu";
 import type { Visibility } from "./spatialVisibility";
 
 export function scalar(rows: ParticleRows3D, row: number, key: number | string) {
@@ -124,17 +125,8 @@ export class ParticleGeometry {
     indices[this.elements++] = start + 3;
   }
 
-  quad(
-    m: Readonly<Affine3D>,
-    rgb: number,
-    opacity: number,
-    frame: number,
-    cols: number,
-    rows: number,
-  ) {
+  quad(m: Readonly<Affine3D>, rgb: number, opacity: number, frame?: number) {
     this.join(this.written);
-    const column = frame % cols;
-    const line = Math.floor(frame / cols);
     for (let i = 0; i < 4; i++) {
       const u = i & 1,
         v = i >>> 1;
@@ -144,8 +136,9 @@ export class ParticleGeometry {
         m.m03 + m.m00 * x + m.m01 * y,
         m.m13 + m.m10 * x + m.m11 * y,
         m.m23 + m.m20 * x + m.m21 * y,
-        (column + u) / cols,
-        (rows - line - 1 + v) / rows,
+        // Sheet quads supply a fractional frame and a corner in the two UV words.
+        frame ?? u,
+        frame === undefined ? v : i,
         rgb,
         opacity,
         m.m02,

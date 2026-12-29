@@ -846,6 +846,34 @@ export class World {
 
   // ---- Entity lifecycle ----
 
+  /** Checks the slots and sparse rows for one new entity per blueprint without reserving them. */
+  assertSpawnCapacity(blueprints: readonly BlueprintDef[]): void {
+    this.assertUsable();
+    this.entityIndex.assertSpawnCapacity(blueprints.length);
+    const rows = new Map<SparseStore, { count: number; lastPart: number }>();
+    let overflow: { store: SparseStore; name: string } | undefined;
+    for (let part = 0; part < blueprints.length; part++) {
+      const blueprint = blueprints[part]!;
+      for (const { def } of blueprint.entries) {
+        const store = this.storesByDefId[def.id];
+        if (store?.kind !== "sparse") continue;
+        let batch = rows.get(store);
+        if (!batch) {
+          batch = { count: 0, lastPart: -1 };
+          rows.set(store, batch);
+        }
+        if (batch.lastPart === part) continue;
+        batch.lastPart = part;
+        batch.count++;
+        if (!overflow && store.count + batch.count > store.capacity) {
+          overflow = { store, name: blueprint.name };
+        }
+      }
+    }
+    // Name the first part that would fail, but report the capacity for the whole batch.
+    if (overflow) overflow.store.nextRow(rows.get(overflow.store)!.count, overflow.name);
+  }
+
   spawn(): EntityId {
     this.assertUsable();
     return this.entityIndex.spawn();

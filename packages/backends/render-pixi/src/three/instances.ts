@@ -1,4 +1,5 @@
 import type { EntityId, World } from "@takten/ecs";
+import type { FoliageProfile3D } from "@takten/graphics3d";
 import {
   DoubleSide,
   BufferGeometry,
@@ -23,13 +24,21 @@ import { ParticleBatch, type ParticleRow } from "./particleBatch";
 import type { ProgramBinding } from "./programs";
 import { bindLitMaps, type SurfaceBinding } from "./materials";
 import type { TerrainDraw } from "./terrain";
+import { bindFoliageMesh, foliageMeshes, restoreFoliageBounds } from "./landscape";
 
 export interface Drawable {
+  readonly foliage?: FoliageProfile3D;
+  readonly detailCoverage?: number;
+  /** Keep stationary casters independent of moving instances in the same view. */
+  staticCaster?: boolean;
   mark?: import("./cutaway").Mark;
   readonly edgeShadow?: boolean;
+  /** Original occurrences behind an instanced color draw. */
+  readonly members?: readonly Member[];
   readonly root: Object3D;
   readonly layer: number;
   readonly surface: SurfaceBinding | ProgramBinding | undefined;
+  readonly grounds?: readonly { mesh: Mesh; surface: ProgramBinding }[];
   readonly billboard?: { width: number; height: number; angle?: number };
   readonly beamAxis?: Vector3;
   readonly targets?: readonly Mesh[];
@@ -41,7 +50,7 @@ export type BatchSource = Drawable &
   ({ readonly root: Mesh } | { readonly parts: readonly { mesh: Mesh }[] });
 
 interface Member {
-  readonly matrix?: Float32Array;
+  readonly matrix?: readonly number[];
   readonly world?: World;
   readonly entity: EntityId;
   readonly mesh: Mesh;
@@ -72,7 +81,41 @@ export function hasShear(matrix: Matrix4): boolean {
   return Math.abs(x.dot(y)) > 1e-6 || Math.abs(x.dot(z)) > 1e-6 || Math.abs(y.dot(z)) > 1e-6;
 }
 
-function writeInstances(batch: InstancedMesh, members: Member[]): void {
+const cellSize = 32;
+
+function litReceiver(mesh: Mesh) {
+  return (
+    mesh.material instanceof MeshStandardMaterial || "isMeshStandardNodeMaterial" in mesh.material
+  );
+}
+
+function cellKey(key: string, mesh: Mesh, matrix: readonly number[] = mesh.matrixWorld.elements) {
+  if (!litReceiver(mesh)) return key;
+  return (
+    key +
+    "/cell/" +
+    Math.round(matrix[12]! / cellSize) +
+    "/" +
+    Math.round(matrix[13]! / cellSize) +
+    "/" +
+    Math.round(matrix[14]! / cellSize)
+  );
+}
+
+function writeInstances(batch: InstancedMesh, members: Member[], relative: boolean): void {
+  // Keep the common translation in Three's double-precision model matrix.
+  // A 32 m cell keeps nearby float32 instance offsets within 1 µm of their source.
+  const anchor = members[0]!;
+  const origin = batch.position;
+  const m = anchor.matrix ?? anchor.mesh.matrixWorld.elements;
+  if (relative) {
+    origin.set(
+      Math.round(m[12]! / cellSize) * cellSize,
+      Math.round(m[13]! / cellSize) * cellSize,
+      Math.round(m[14]! / cellSize) * cellSize,
+    );
+    batch.updateMatrixWorld(true);
+  }
   const attribute = batch.instanceMatrix;
   const entities: EntityId[] = batch.userData.entities;
   entities.length = members.length;
@@ -111,13 +154,22 @@ function writeInstances(batch: InstancedMesh, members: Member[]): void {
     }
     const values = matrix ?? mesh.matrixWorld.elements;
     const start = index * 16;
-    for (let j = 0; j < 16; j++) {
-      if (attribute.array[start + j] === Math.fround(values[j]!)) continue;
-      if (matrix) attribute.array.set(matrix, start);
-      else batch.setMatrixAt(index, mesh.matrixWorld);
+    const tx = Math.fround(values[12]! - origin.x);
+    const ty = Math.fround(values[13]! - origin.y);
+    const tz = Math.fround(values[14]! - origin.z);
+    let changed =
+      attribute.array[start + 12] !== tx ||
+      attribute.array[start + 13] !== ty ||
+      attribute.array[start + 14] !== tz;
+    for (let j = 0; j < 12 && !changed; j++)
+      changed = attribute.array[start + j] !== Math.fround(values[j]!);
+    if (changed) {
+      attribute.array.set(values, start);
+      attribute.array[start + 12] = tx;
+      attribute.array[start + 13] = ty;
+      attribute.array[start + 14] = tz;
       first = Math.min(first, index);
       last = index;
-      break;
     }
   }
   if (last !== -1) {
@@ -170,11 +222,13 @@ function observeSubmissions(mesh: Mesh, submitted: () => void) {
 function fallback(mesh: Mesh, draw: Drawable) {
   if (mesh instanceof SkinnedMesh) return "skinning";
   if (mesh instanceof InstancedMesh) return "imported instances";
+  if (draw.detailCoverage) return "detail transition";
   if (mesh.morphTargetInfluences) return "morph targets";
   if (Array.isArray(mesh.material)) return "material groups";
   if (destinationMode.has(mesh.material)) return "destination copy";
   if (draw.surface && "program" in draw.surface && mesh.material === draw.surface.material)
     return "custom program";
+  if (draw.grounds?.some((ground) => ground.mesh === mesh)) return "custom program";
   if (
     mesh.material.transparent &&
     mesh.material.side === DoubleSide &&
@@ -205,6 +259,7 @@ function compatibility(mesh: Mesh, draw: Drawable, mark: Drawable["mark"]) {
       : mesh.material.id;
   return [
     mark && JSON.stringify(mark),
+    draw.foliage && foliageMeshes.get(mesh)?.profile.key,
     mesh.geometry.id,
     material,
     // A built-in replacement can withhold the entire model while its maps are
@@ -215,6 +270,7 @@ function compatibility(mesh: Mesh, draw: Drawable, mark: Drawable["mark"]) {
     draw.layer,
     mesh.layers.mask,
     mesh.castShadow,
+    mesh.castShadow && draw.staticCaster,
     mesh.receiveShadow,
     draw.edgeShadow,
   ].join("/");
@@ -237,13 +293,15 @@ export class Instances {
   private readonly separate: { draw: Drawable; mesh: Mesh; reason: string; submitted: number }[] =
     [];
   private frame = 0;
+  private relative = false;
   private view?: BatchView;
   constructor(
     private readonly scene: Scene,
     private readonly ledger?: PhysicalResourceLedger,
   ) {}
 
-  beginFrame(frame: number, view?: BatchView) {
+  beginFrame(frame: number, view?: BatchView, probes = false) {
+    this.relative = probes;
     this.view = view;
     this.frame = frame;
     this.groups.clear();
@@ -268,7 +326,7 @@ export class Instances {
       // Match Frustum.intersectsObject for a rigid mesh without object-local bounds.
       if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
       const bounds = mesh.geometry.boundingSphere!.clone().applyMatrix4(mesh.matrixWorld);
-      const matrix = new Float32Array(mesh.matrixWorld.elements);
+      const matrix = mesh.matrixWorld.elements.slice();
       parts.push({ entity, mesh, draw, world: draw.root.userData.world, bounds, matrix });
     }
     return parts;
@@ -302,6 +360,7 @@ export class Instances {
   }
 
   private addMesh(entity: EntityId, draw: Drawable, mesh: Mesh): void {
+    if (mesh.geometry.index?.count === 0) return;
     if (!Array.isArray(mesh.material) && mesh.material.transparent) {
       this.individual.add(draw);
       if (draw.root !== mesh)
@@ -328,6 +387,7 @@ export class Instances {
   }
 
   private group(key: string, member: Member) {
+    if (this.relative) key = cellKey(key, member.mesh, member.matrix);
     let group = this.groups.get(key);
     if (!group) this.groups.set(key, (group = []));
     group.push(member);
@@ -365,7 +425,7 @@ export class Instances {
         const blended = Array.isArray(mesh.material)
           ? mesh.material.some((m) => m.transparent && m.visible)
           : mesh.material.transparent && mesh.material.visible;
-        if (!blended || !inView(mesh)) return;
+        if (!blended || !mesh.layers.test(camera.layers) || !inView(mesh)) return;
         additiveOnly = false;
         const { entity, world } = root.userData;
         const reason =
@@ -447,7 +507,8 @@ export class Instances {
         continue;
       }
       const domain = !world ? "particle/" : world === game ? "game/" : "presentation/";
-      const key = domain + compatibility(mesh, draw, draw.mark);
+      let key = domain + compatibility(mesh, draw, draw.mark);
+      if (this.relative) key = cellKey(key, mesh);
       if (key !== last) {
         const index = runs.get(key) ?? 0;
         runs.set(key, index + 1);
@@ -568,7 +629,10 @@ export class Instances {
         });
       batch.lastFrame = this.frame;
       batch.submitted = 0;
-      writeInstances(instance, members);
+      const plant = draw.foliage && foliageMeshes.get(mesh);
+      if (plant) restoreFoliageBounds(instance);
+      writeInstances(instance, members, this.relative && litReceiver(mesh));
+      if (plant) bindFoliageMesh(instance, plant.profile);
       batch.uploads = batch.initialized
         ? (attribute.updateRanges[0]?.count ?? 0) * 4
         : attribute.array.byteLength;
@@ -584,9 +648,12 @@ export class Instances {
       instance.renderOrder = mesh.renderOrder;
       instance.visible = true;
       draws.push({
+        foliage: draw.foliage,
+        staticCaster: draw.staticCaster,
         mark: draw.mark,
         edgeShadow: draw.edgeShadow,
         root: instance,
+        members,
         layer: draw.layer,
         surface,
       });

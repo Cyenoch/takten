@@ -8,6 +8,7 @@ import {
   f64,
   fixedArray,
   u32,
+  u16,
   u8,
   type EntityId,
   type World,
@@ -50,8 +51,11 @@ export const NavAgent = defineComponent(
     turnRate: f32(0),
     /** It slows down over this distance before `stopDistance`, to a tenth of its speed. */
     slowRadius: f32(0),
+    /** Zero-based grid floor. Walking never changes it without a crossing. */
+    floor: u16(0),
     goalX: f64(0),
     goalY: f64(0),
+    goalFloor: u16(0),
     /** Bits of the area and link layers it may use. */
     layers: u32(1),
     /** `NAV_PATH` or `NAV_FLOW`. */
@@ -76,11 +80,13 @@ export const NavAgent = defineComponent(
     link: eid(),
     linkX: f64(0),
     linkY: f64(0),
+    linkFloor: u16(0),
     linkManual: bool(false),
 
     /** Path points before the end. `cornerLink` is the link that leads to a point. @internal */
     cornerX: fixedArray(f64(0), MAX_CORNERS),
     cornerY: fixedArray(f64(0), MAX_CORNERS),
+    cornerFloor: fixedArray(u16(0), MAX_CORNERS),
     cornerLink: fixedArray(eid(), MAX_CORNERS),
     cornerCount: u8(0),
     /** Point it is walking to; `cornerCount` means the end. @internal */
@@ -91,6 +97,7 @@ export const NavAgent = defineComponent(
     pathCut: bool(false),
     endX: f64(0),
     endY: f64(0),
+    endFloor: u16(0),
     /** There is no path: the last search found none, or there was no search. @internal */
     pathNone: bool(true),
     /** Cost from (endX, endY) to the goal, for a path that was cut. @internal */
@@ -101,6 +108,7 @@ export const NavAgent = defineComponent(
     pathStart: f64(-1),
     pathGoalX: f64(0),
     pathGoalY: f64(0),
+    pathGoalFloor: u16(0),
     pathLayers: u32(0),
     pathRadius: f64(0),
     /** Mesh point it is walking to in `NAV_FLOW` mode. @internal */
@@ -136,6 +144,8 @@ export const NavAvoidance = defineComponent(
 export const NavObstacle = defineComponent(
   "NavObstacle",
   {
+    /** Floor that this shape carves and on which agents avoid it. */
+    floor: u16(0),
     /** Of a circle: only without `points`. */
     radius: f64(0),
     /** Outline of `pointCount` points, x and y in turn; 0 for a circle. */
@@ -165,8 +175,12 @@ export const NavLink = defineComponent(
     /** Local to its transform, or world coordinates without one. */
     startX: f64(0),
     startY: f64(0),
+    /** Grid floor at the start of the crossing. */
+    startFloor: u16(0),
     endX: f64(0),
     endY: f64(0),
+    /** Grid floor at the end of the crossing. */
+    endFloor: u16(0),
     bidirectional: bool(true),
     enabled: bool(true),
     layers: u32(1),
@@ -175,7 +189,7 @@ export const NavLink = defineComponent(
     travelCost: f64(1),
     /** Its ends connect to the closest point of the map within this distance. */
     snap: f64(16),
-    /** Agents wait with the status `NAV_LINK` until the game has moved them and calls `completeLink`. */
+    /** Agents wait with the status `NAV_LINK` until the game calls `completeLink` and moves them. */
     manual: bool(false),
   },
   { storage: "sparse", capacity: 256 },
@@ -206,41 +220,57 @@ export const NavPathChanged = defineEvent(
 /** An agent in `NAV_PATH` mode has passed a point where its path bends, or no longer needs to go there. */
 export const NavWaypointReached = defineEvent(
   "NavWaypointReached",
-  () => ({ agent: NULL_ENTITY, x: 0, y: 0 }),
+  () => ({ agent: NULL_ENTITY, x: 0, y: 0, floor: 0 }),
   (ev) => {
     ev.agent = NULL_ENTITY;
     ev.x = 0;
     ev.y = 0;
+    ev.floor = 0;
   },
 );
 
 /** An agent starts crossing a link, towards (x, y). */
 export const NavLinkEntered = defineEvent(
   "NavLinkEntered",
-  () => ({ agent: NULL_ENTITY, link: NULL_ENTITY, x: 0, y: 0 }),
+  () => ({ agent: NULL_ENTITY, link: NULL_ENTITY, x: 0, y: 0, floor: 0 }),
   (ev) => {
     ev.agent = NULL_ENTITY;
     ev.link = NULL_ENTITY;
     ev.x = 0;
     ev.y = 0;
+    ev.floor = 0;
   },
 );
 
-/** Sends an agent to a world position. Cheap to call every step for a moving target. */
-export function setDestination(world: World, e: EntityId, x: number, y: number): void {
+/** Sends an agent to a world position, on its current floor unless another is specified. */
+export function setDestination(
+  world: World,
+  e: EntityId,
+  x: number,
+  y: number,
+  floor?: number,
+): void {
+  if (floor !== undefined && (!Number.isInteger(floor) || floor < 0 || floor > 65535)) {
+    throw new Error(`[navigation] invalid destination floor ${floor} for agent ${e}`);
+  }
   world.mutate(e, NavAgent, (a) => {
     a.goalX = x;
     a.goalY = y;
+    a.goalFloor = floor ?? a.floor;
     if (a.status === NAV_IDLE || a.status === NAV_ARRIVED) a.status = NAV_MOVING;
   });
 }
 
 /** Stops an agent where it is, also in the middle of a link. With `NavAvoidance` it still gives way to one that is jammed. */
 export function stopAgent(world: World, e: EntityId): void {
-  world.set(e, NavAgent, { status: NAV_IDLE, link: NULL_ENTITY, vx: 0, vy: 0 });
-}
-
-/** Ends crossing a `manual` link; the agent walks on from where it is now. */
-export function completeLink(world: World, e: EntityId): void {
-  world.set(e, NavAgent, { link: NULL_ENTITY });
+  world.set(e, NavAgent, {
+    status: NAV_IDLE,
+    link: NULL_ENTITY,
+    vx: 0,
+    vy: 0,
+    searchAt: 0,
+    pathNone: true,
+    pathStart: -1,
+    flowing: false,
+  });
 }

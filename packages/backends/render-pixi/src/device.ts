@@ -59,6 +59,11 @@ export function createWebGL2Warmup(
   const isUnavailable = (): boolean =>
     disposed || !renderer.shader || (typeof gl.isContextLost === "function" && gl.isContextLost());
 
+  const restoreProgram = (previous: WebGLProgram | null) => {
+    // A program flagged for deletion remains current until warmup binds another one.
+    gl.useProgram?.(previous && gl.isProgram(previous) ? previous : null);
+  };
+
   const ensureWarmupUbo = (minBytes: number): WebGLBuffer | null => {
     if (typeof gl.createBuffer !== "function") return null;
     if (!ubo) {
@@ -262,7 +267,7 @@ export function createWebGL2Warmup(
     try {
       renderer.shader.bind({ glProgram: program } as Shader, true);
     } finally {
-      gl.useProgram?.(prevProg);
+      restoreProgram(prevProg);
       renderer.shader?.resetState?.();
       const restore = (k: keyof typeof own, orig: unknown) => {
         if (own[k]) glRecord[k] = orig;
@@ -408,7 +413,7 @@ export function createWebGL2Warmup(
       if (uboGenericBound) {
         gl.bindBuffer?.(gl.UNIFORM_BUFFER, prevUniformBuf as WebGLBuffer | null);
       }
-      gl.useProgram(prevProg);
+      restoreProgram(prevProg);
       gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
       if (prevVp && prevVp.length === 4) {
         gl.viewport(
@@ -475,7 +480,7 @@ export function createWebGL2Warmup(
         try {
           renderer.shader.bind(what.shader, true);
         } finally {
-          gl.useProgram?.(prevProg);
+          restoreProgram(prevProg);
           renderer.shader?.resetState?.();
         }
         drawOneByOne(what);

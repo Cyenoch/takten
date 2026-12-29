@@ -5,6 +5,7 @@ import {
   f64,
   bool,
   u32,
+  u16,
   type Cursor,
   type EntityId,
 } from "@takten/ecs";
@@ -17,14 +18,17 @@ export const NavAgentSearch = defineBinaryResource("NavAgentSearch", {
   nodes: u32(0),
   fromX: f64(0),
   fromY: f64(0),
+  floor: u16(0),
   toX: f64(0),
   toY: f64(0),
+  goalFloor: u16(0),
   radius: f64(0),
   layers: u32(0),
   partial: bool(false),
 });
 
 type SearchCursor = Cursor<(typeof NavAgentSearch)["schema"]>;
+const idle = { floor: 0, goalX: 0, goalY: 0, goalFloor: 0, radius: 0, layers: 0, partial: false };
 
 /**
  * Path searches of agents, one after another. One that needs more nodes than a step has left goes on in the next one. What
@@ -64,23 +68,17 @@ export class AgentSearch {
     return this.current.agent;
   }
 
-  begin(
-    agent: EntityId,
-    fromX: number,
-    fromY: number,
-    toX: number,
-    toY: number,
-    layers: number,
-    radius: number,
-    partial: boolean,
-  ): void {
+  begin(agent: EntityId, fromX: number, fromY: number, order: typeof idle): void {
+    const { floor, goalX: toX, goalY: toY, goalFloor, layers, radius, partial } = order;
     Object.assign(this.current, {
       agent,
       nodes: 0,
       fromX,
       fromY,
+      floor,
       toX,
       toY,
+      goalFloor,
       radius,
       layers,
       partial,
@@ -92,11 +90,23 @@ export class AgentSearch {
   /** Goes on with the search. Undefined when the nodes of this step do not suffice, else whether there is a `path`. */
   advance(): boolean | undefined {
     const { current, budget } = this;
-    const { agent, nodes, fromX, fromY, toX, toY, radius, layers, partial } = current;
-    const sought = [agent, fromX, fromY, toX, toY, radius, layers, partial ? 1 : 0];
+    const { agent, nodes, fromX, fromY, floor, toX, toY, goalFloor, radius, layers, partial } =
+      current;
+    const sought = [
+      agent,
+      fromX,
+      fromY,
+      floor,
+      toX,
+      toY,
+      goalFloor,
+      radius,
+      layers,
+      partial ? 1 : 0,
+    ];
     let { run } = this;
     if (run?.nodes !== nodes || run.lost || sought.some((v, i) => v !== this.runs[i])) {
-      const options = { layers, radius, partial, maxCost: Infinity };
+      const options = { layers, radius, partial, maxCost: Infinity, floor, goalFloor };
       run = this.device.beginSearch(fromX, fromY, toX, toY, options, this.path);
       this.runs = sought;
       this.repeated += this.paid;
@@ -111,6 +121,6 @@ export class AgentSearch {
 
   /** Nobody needs it any more. */
   drop(): void {
-    this.begin(NULL_ENTITY, 0, 0, 0, 0, 0, 0, false);
+    this.begin(NULL_ENTITY, 0, 0, idle);
   }
 }

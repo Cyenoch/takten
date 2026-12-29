@@ -32,6 +32,7 @@
   "packages/features/save": "0.1.0-alpha.5",
   "packages/features/shapes": "0.1.0-alpha.3",
   "packages/features/sprite": "0.1.0-alpha.2",
+  "packages/features/story": "0.1.0-alpha.1",
   "packages/features/tables": "0.1.0-alpha.2",
   "packages/features/text": "0.1.0-alpha.4",
   "packages/features/tilemap": "0.1.0-alpha.6",

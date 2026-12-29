@@ -1,9 +1,88 @@
 import { test, expect } from "bun:test";
+import { createApp } from "@takten/core";
+import { buildTestApp } from "@takten/core/testing";
+import {
+  Interior3D,
+  Opening3D,
+  Primitive3D,
+  Surface3D,
+  VisibilityRange3D,
+} from "@takten/graphics3d";
 import { affine3D } from "@takten/math";
 import { NULL_ENTITY } from "@takten/ecs";
 import { project3D, view3D } from "@takten/render";
-import { Box3, Matrix4, OrthographicCamera, PerspectiveCamera, Vector3 } from "three";
-import { selectDetail, worldError, type DetailHistory } from "./visibility";
+import { addTransform3D, ChildOf, transform3D, transformPlugin } from "@takten/transform";
+import {
+  Box3,
+  BoxGeometry,
+  Frustum,
+  Matrix4,
+  Mesh,
+  OrthographicCamera,
+  PerspectiveCamera,
+  Vector3,
+} from "three";
+import { IndoorSky } from "./indoor";
+import { interiors, selectDetail, worldError, type DetailHistory } from "./visibility";
+
+test("a collapsing room cannot hide a receiver until its displayed box recovers", () => {
+  const world = buildTestApp(
+    createApp({ maxEntities: 8, presentationEntities: 8 })
+      .use(transformPlugin)
+      .use(transform3D({ storage: "presentation" }))
+      .presentationComponent(Interior3D, Opening3D, Primitive3D, Surface3D, VisibilityRange3D),
+  ).presentation;
+  const view = view3D({
+    pose: affine3D.identity(),
+    viewport: { x: 0, y: 0, width: 100, height: 100 },
+    projection: { kind: "perspective", fovY: Math.PI / 2, near: 0.1, far: 10 },
+    clearColor: 0,
+  });
+  const camera = new PerspectiveCamera(90, 1, 0.1, 10);
+  const frustum = new Frustum().setFromProjectionMatrix(camera.projectionMatrix);
+  const sky = new IndoorSky();
+  const walk = interiors(world);
+  const parent = world.spawn();
+  addTransform3D(world, parent);
+  const zone = world.spawn();
+  world.relate(zone, ChildOf, parent);
+  // One opaque box covers every face throughout the animation.
+  const wall = world.spawn();
+  world.add(wall, Primitive3D);
+  const mesh = new Mesh(new BoxGeometry());
+  mesh.scale.setScalar(2);
+  mesh.position.z = -4;
+  mesh.updateMatrixWorld();
+  const walls = new Map([[wall, mesh]]);
+  world.add(zone, Interior3D, {
+    left: wall,
+    right: wall,
+    bottom: wall,
+    top: wall,
+    back: wall,
+    front: wall,
+    skyVisibility: 0.2,
+  });
+  const receiver = new Box3(new Vector3(0, -0.1, -4.1), new Vector3(0, 0.1, -3.9));
+  // A thin orthogonal basis is usable until its inverse overflows the device table.
+  for (const [scaleX, qz, valid] of [
+    [1, 0.5, true],
+    [1e-15, 0.5, false],
+    [-1, 0.5, true],
+    [0, 0.5, false],
+    [1e-15, 0, true],
+    [1e-39, 0, false],
+    [1, 0, true],
+  ] as const) {
+    addTransform3D(world, parent, { scaleX });
+    addTransform3D(world, zone, { z: -4, qz, qw: Math.sqrt(1 - qz * qz) });
+    sky.beginView("high");
+    const hidden = walk(1, view, camera, frustum, sky, walls, () => false);
+    sky.pack(camera);
+    expect(hidden(zone, receiver)).toBe(valid);
+    expect(sky.table[0]).toBe(Number(valid));
+  }
+});
 
 test("error bounds include nonuniform scale and shear along combined axes", () => {
   const scale = new Matrix4().makeScale(-2, 4, 0.25);
@@ -31,6 +110,8 @@ test("hard distance and error thresholds override residence while coarsening req
     tolerance: 1,
     hysteresis: 0.1,
     residence: 2,
+    transition: 0,
+    shadowOnly: false,
     near: 0,
     far: 0,
     shadowFar: 0,
@@ -87,4 +168,20 @@ test("hard distance and error thresholds override residence while coarsening req
     false,
     true,
   ]);
+  // An off-axis canopy straddles the near plane. Only the perspective projection is singular.
+  box.min.set(7, -1, -12);
+  box.max.set(8, 1, 1);
+  previous = undefined;
+  expect(zoom(13)).toBe(false);
+  policy.transition = 0.5;
+  const side = {
+    ...view,
+    projection: { kind: "orthographic" as const, height: 40 / 3, near: 0.1, far: 100 },
+  };
+  expect(
+    selectDetail(side, ortho, box, policy.deviation, policy, previous, 200, 100).blend,
+  ).toBeCloseTo(0.5);
+  expect(selectDetail(view, camera, box, policy.deviation, policy, previous, 200, 100).blend).toBe(
+    1,
+  );
 });

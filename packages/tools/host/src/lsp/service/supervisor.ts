@@ -13,6 +13,7 @@ import {
   FiberMap,
   Option,
   Predicate,
+  RcRef,
   Ref,
   Result,
   Scope,
@@ -26,16 +27,12 @@ import {
   warmupCustomConfigSnapshot,
   type ControlledConfigError,
 } from "../../contentMapper/controlledConfig";
-import {
-  acquireDiskSnapshotSession,
-  type DiskSnapshotError,
-  type DiskSnapshotSession,
-} from "../../contentMapper/diskScanner";
 import { isContentMappedFile, isTsLspFile, type LspDocumentTable } from "../documents";
 import { discoverDiskSnapshotTsconfigs } from "../references";
-import { startLspTransport, type LspTransport } from "../transport";
+import { startLspTransport, TSC_SHUTDOWN_GRACE, type LspTransport } from "../transport";
 import {
   acquireApiPipeBridge,
+  acquireDiskApi,
   acquireTsApiSession,
   type ManagedTsApiSession,
   type TsApiModules,
@@ -142,14 +139,23 @@ export interface LspSupervisor {
   readonly currentPid: () => Effect.Effect<number | null>;
 }
 
-const mapDiskError = (error: DiskSnapshotError | LspExecutableError) =>
-  error._tag === "LspExecutableError"
-    ? error
-    : new LspProtocolError({
-        method: "diskScanner",
-        code: -32603,
-        detail: error.message,
-      });
+const diskFailure = (
+  error: unknown,
+  method = "diskScanner",
+): Cause.Cause<LspProtocolError | LspTimeoutError> => {
+  // Async disposal can fail as well. Keep the original operation first for the HTTP error mapping.
+  if (error instanceof SuppressedError) {
+    return Cause.combine(diskFailure(error.suppressed), diskFailure(error.error, "release"));
+  }
+  if (error instanceof LspTimeoutError) return Cause.fail(error);
+  return Cause.fail(
+    new LspProtocolError({
+      method,
+      code: -32603,
+      detail: error instanceof Error ? error.message : String(error),
+    }),
+  );
+};
 
 export const createLspSupervisor = Effect.fnUntraced(function* (
   options: CreateSupervisorOptions,
@@ -195,10 +201,13 @@ export const createLspSupervisor = Effect.fnUntraced(function* (
     mode: "disabled",
   });
   const contentDiagRefreshHandle = yield* FiberHandle.make<void, never>();
-  let diskSnapshotSession: {
-    readonly session: DiskSnapshotSession;
-    readonly scope: Scope.Closeable;
-  } | null = null;
+  // Register the reusable compiler before any scan so the project interrupts its users first.
+  const diskSession = yield* RcRef.make({
+    acquire: Effect.flatMap(Effect.fromResult(tsApiResult), (tsApi) =>
+      acquireDiskApi(tsApi, projectRoot, resolved.executable, lookupDeadlineMs),
+    ),
+    idleTimeToLive: Duration.infinity,
+  });
 
   const isLspSyncedFile = (file: string): boolean =>
     isTsLspFile(file) || (controlledMapperActive && isContentMappedFile(file));
@@ -697,53 +706,58 @@ export const createLspSupervisor = Effect.fnUntraced(function* (
   const withIsolatedDiskSnapshot = <A>(
     run: (snapshot: TsSnapshot, tsApi: TsApiModules, signal: AbortSignal) => Promise<A>,
   ): Effect.Effect<A, LspError> =>
-    Effect.gen(function* () {
-      let current = diskSnapshotSession;
-      if (current === null) {
-        const childScope = yield* Scope.fork(lspScope);
-        const created = yield* acquireDiskSnapshotSession({
-          projectRoot,
-          executable: resolved.executable,
-        }).pipe(
-          Scope.provide(childScope),
-          Effect.mapError(mapDiskError),
-          Effect.onError((cause) =>
-            Scope.close(childScope, Exit.failCause(cause)).pipe(Effect.ignore),
-          ),
-        );
-        current = { session: created, scope: childScope };
-        diskSnapshotSession = current;
-      }
-      const diskTsconfigs = discoverDiskSnapshotTsconfigs(projectRoot);
-      const controller = new AbortController();
-      return yield* current.session
-        .withSnapshot(diskTsconfigs, (snapshot, diskTsApi) =>
-          Effect.tryPromise({
-            try: () => run(snapshot, diskTsApi, controller.signal),
-            catch: (error) =>
-              new LspProtocolError({
-                method: "diskScanner",
-                code: -32603,
-                detail: error instanceof Error ? error.message : String(error),
-              }),
-          }),
-        )
-        .pipe(
-          Effect.onInterrupt(() => Effect.sync(() => controller.abort())),
-          Effect.mapError((error) =>
-            error._tag === "LspProtocolError" ? error : mapDiskError(error),
-          ),
-          Effect.onError((cause) =>
-            Effect.gen(function* () {
-              if (Cause.hasInterruptsOnly(cause)) return;
-              if (diskSnapshotSession === current) {
-                diskSnapshotSession = null;
-              }
-              yield* Scope.close(current.scope, Exit.failCause(cause)).pipe(Effect.ignore);
-            }),
-          ),
-        );
-    });
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { api, compiler, tsApi } = yield* RcRef.get(diskSession);
+        const openProjects = discoverDiskSnapshotTsconfigs(projectRoot);
+        if (openProjects.length === 0) {
+          return yield* Effect.failCause(diskFailure("No tsconfig for disk snapshot"));
+        }
+        const scan = async (signal: AbortSignal) => {
+          await using snapshot = await api.createSnapshot({ openProjects });
+          signal.throwIfAborted();
+          return await run(snapshot, tsApi, signal);
+        };
+        return yield* Effect.callback<A, LspProtocolError | LspTimeoutError>((resume, signal) => {
+          const done = scan(signal).then(
+            (value) => resume(Effect.succeed(value)),
+            (error) => {
+              if (!signal.aborted) return resume(Effect.failCause(diskFailure(error)));
+              if (error !== signal.reason) return diskFailure(error);
+            },
+          );
+          // A superseded scan may return its session for reuse. On shutdown, or if tsc stalls
+          // opening, reading or releasing a snapshot, stop it to settle all pending requests.
+          const drain = Effect.promise(() => done);
+          const stop = compiler
+            .kill()
+            .pipe(
+              Effect.andThen(RcRef.invalidate(diskSession)),
+              Effect.andThen(drain),
+              Effect.asVoid,
+            );
+          return Effect.gen(function* () {
+            if (lspScope.state._tag === "Closed") return yield* stop;
+            const failure = yield* drain.pipe(
+              Effect.timeoutOrElse({ duration: TSC_SHUTDOWN_GRACE, orElse: () => stop }),
+            );
+            if (failure) {
+              log.warn("disk compiler failed while cancelling a scan: {error}", {
+                error: Cause.pretty(failure),
+              });
+              yield* RcRef.invalidate(diskSession);
+            }
+          });
+        }).pipe(Effect.raceFirst(Effect.flatMap(Deferred.await(compiler.givenUp), Effect.fail)));
+      }),
+    ).pipe(
+      Effect.onError((cause) =>
+        Cause.hasInterruptsOnly(cause) ? Effect.void : RcRef.invalidate(diskSession),
+      ),
+      // Manual rescans and overlay scans share the project's lifetime with background scans.
+      Effect.forkIn(lspScope),
+      (acquire) => Effect.acquireUseRelease(acquire, Fiber.join, Fiber.interrupt),
+    );
 
   const applyControlledConfig = Effect.fnUntraced(function* (): Effect.fn.Return<
     AppliedControlledConfig,

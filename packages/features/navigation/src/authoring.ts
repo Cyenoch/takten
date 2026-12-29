@@ -21,6 +21,7 @@ import {
 
 const distance = { min: 0, unit: "px" };
 const state = { state: true } as const;
+const floor = { advanced: true, title: { "zh-CN": "楼层", en: "Floor" } } as const;
 /** Layers of ground, links and avoidance, named by the project. */
 const layers = { names: "navigation", bits: true } as const;
 /** Only agents in flow mode read it. */
@@ -125,8 +126,11 @@ export const authoring = defineBuiltinAuthoring({
     [
       NavAgent,
       {
+        version: 2,
+        migrations: { 1: (fields) => fields },
         title: { "zh-CN": "寻路角色" },
         fields: {
+          floor,
           speed: { min: 0, unit: "px/s", title: { "zh-CN": "移动速度" } },
           radius: { ...distance, title: { "zh-CN": "半径" } },
           stopDistance: { ...distance, title: { "zh-CN": "到达距离" } },
@@ -155,6 +159,7 @@ export const authoring = defineBuiltinAuthoring({
           },
           goalX: { unit: "px", advanced: true, title: { "zh-CN": "目的地 X" } },
           goalY: { unit: "px", advanced: true, title: { "zh-CN": "目的地 Y" } },
+          goalFloor: { advanced: true, title: { "zh-CN": "目的地楼层", en: "Goal floor" } },
           status: {
             enum: {
               idle: NAV_IDLE,
@@ -179,9 +184,11 @@ export const authoring = defineBuiltinAuthoring({
           driven: { ...state, title: { "zh-CN": "由物理移动" } },
           linkX: { ...state, title: { "zh-CN": "导航链接终点 X" } },
           linkY: { ...state, title: { "zh-CN": "导航链接终点 Y" } },
+          linkFloor: { ...state, title: { "zh-CN": "导航链接终点楼层", en: "Link exit floor" } },
           linkManual: { ...state, title: { "zh-CN": "由游戏控制通过" } },
           cornerX: { ...state, title: { "zh-CN": "各路径点 X" } },
           cornerY: { ...state, title: { "zh-CN": "各路径点 Y" } },
+          cornerFloor: { ...state, title: { "zh-CN": "各路径点楼层", en: "Waypoint floors" } },
           cornerLink: { ...state, title: { "zh-CN": "各路径点的导航链接" } },
           cornerCount: { ...state, title: { "zh-CN": "路径点数" } },
           corner: { ...state, title: { "zh-CN": "正在前往的路径点" } },
@@ -189,12 +196,17 @@ export const authoring = defineBuiltinAuthoring({
           pathCut: { ...state, title: { "zh-CN": "路径过长被截断" } },
           endX: { ...state, title: { "zh-CN": "路径终点 X" } },
           endY: { ...state, title: { "zh-CN": "路径终点 Y" } },
+          endFloor: { ...state, title: { "zh-CN": "路径终点楼层", en: "Path end floor" } },
           pathNone: { ...state, title: { "zh-CN": "没有路径" } },
           pathLeft: { ...state, title: { "zh-CN": "截断后剩余代价" } },
           searchAt: { ...state, title: { "zh-CN": "下次寻路的步数" } },
           pathStart: { ...state, title: { "zh-CN": "上次寻路起点格" } },
           pathGoalX: { ...state, title: { "zh-CN": "上次寻路目的地 X" } },
           pathGoalY: { ...state, title: { "zh-CN": "上次寻路目的地 Y" } },
+          pathGoalFloor: {
+            ...state,
+            title: { "zh-CN": "上次寻路目的地楼层", en: "Last goal floor" },
+          },
           pathLayers: { ...state, title: { "zh-CN": "上次寻路可走的层" } },
           pathRadius: { ...state, title: { "zh-CN": "上次寻路半径" } },
           flowNode: { ...state, ...flowOnly, title: { "zh-CN": "正在前往的流场点" } },
@@ -223,10 +235,11 @@ export const authoring = defineBuiltinAuthoring({
     [
       NavObstacle,
       {
-        version: 2,
-        migrations: { 1: migrateListCounts },
+        version: 3,
+        migrations: { 1: migrateListCounts, 2: (fields) => fields },
         title: { "zh-CN": "导航障碍物" },
         fields: {
+          floor,
           radius: {
             ...distance,
             // A polygon has its points and no radius.
@@ -257,12 +270,16 @@ export const authoring = defineBuiltinAuthoring({
     [
       NavLink,
       {
+        version: 2,
+        migrations: { 1: (fields) => fields },
         title: { "zh-CN": "导航链接" },
         fields: {
           startX: { unit: "px", title: { "zh-CN": "起点 X" } },
           startY: { unit: "px", title: { "zh-CN": "起点 Y" } },
+          startFloor: { title: { "zh-CN": "起点楼层", en: "Start floor" } },
           endX: { unit: "px", title: { "zh-CN": "终点 X" } },
           endY: { unit: "px", title: { "zh-CN": "终点 Y" } },
+          endFloor: { title: { "zh-CN": "终点楼层", en: "End floor" } },
           bidirectional: { title: { "zh-CN": "双向通行" } },
           layers: { ...layers, title: { "zh-CN": "所在层" } },
           enterCost: { min: 0, title: { "zh-CN": "进入代价" } },

@@ -1,7 +1,14 @@
 import type { PointerInputEvent } from "@takten/platform";
 
 import { contains, hitTest, reacts, toLocal } from "./geometry";
-import { markStyle, type UiNode, type UiPointerEvent, type ViewLifetime } from "./node";
+import {
+  isConcealed,
+  isInside,
+  markStyle,
+  type UiNode,
+  type UiPointerEvent,
+  type ViewLifetime,
+} from "./node";
 import { batch } from "@takten/signals";
 import type { Ui } from "./ui";
 
@@ -12,10 +19,12 @@ const SECONDARY = 2;
 
 interface Press {
   readonly id: number;
+  /** Release handlers can still cancel the activation before it reaches the button. */
+  phase: "held" | "releasing" | "cancelled";
   readonly pointerType: PointerInputEvent["pointerType"];
   readonly target: UiNode;
-  /** The target and what it was in, which hears of the end of the press also if the target is gone by then. */
-  readonly path: readonly UiNode[];
+  /** A released listener leaves its slot empty so reentrant dispatch keeps its position. */
+  readonly path: (UiNode | undefined)[];
   /** Number of entries from `path` that have entered `"down"` dispatch so reentrant cancel skips unvisited ancestors. */
   downCount: number;
   readonly startX: number;
@@ -27,7 +36,7 @@ interface Press {
   pressable: UiNode | undefined;
   mayActivate: boolean;
   captured: UiNode | undefined;
-  longPress: { readonly node: UiNode; readonly stop: () => void } | undefined;
+  longPress: { readonly node: UiNode; readonly at: number } | undefined;
 }
 
 function setPressed(node: UiNode, pressed: boolean, mayActivate = true): void {
@@ -65,7 +74,7 @@ function fillPath(target: UiNode | undefined, out: UiNode[]): void {
 /** Mouse, touch and pen. Every finger has a press of its own. */
 export class PointerController {
   private readonly presses = new Map<number, Press>();
-  /** Pointers whose press only closed something; nobody gets the rest of it. */
+  /** Pointers the UI consumed through dismissal or cancellation, until physical release. */
   private readonly spent = new Set<number>();
   private hovered: UiNode[] = [];
   /** Keys or a pad were used last: a resting mouse hovers nothing until it moves again. */
@@ -122,7 +131,7 @@ export class PointerController {
         if (e.type !== "pointermove") this.spent.delete(e.id);
         return true;
       }
-      if (!press) {
+      if (press?.phase !== "held") {
         if (e.type === "pointermove" && e.buttons === 0) {
           this.updateHover();
           // Hover is where the mouse last was, so only the mouse moves the focus with it.
@@ -145,8 +154,26 @@ export class PointerController {
   cancelAll(): void {
     this.spent.clear();
     batch(() => {
-      for (const press of this.presses.values()) this.end(press, false);
+      for (const press of this.presses.values()) {
+        if (press.phase === "held") this.end(press, false);
+      }
     });
+  }
+
+  /** A target lost on the long-press deadline must release its gesture before it can fire. */
+  updateLongPresses(): void {
+    if (this.presses.size === 0) return;
+    for (const press of this.presses.values()) {
+      const hold = press.longPress;
+      if (!hold || hold.at > this.ui.time) continue;
+      batch(() => {
+        // onPressEnd can cancel the hold, including by unmounting its view.
+        this.letGo(press);
+        if (!press.longPress) return;
+        press.longPress = undefined;
+        hold.node.on.onLongPress?.(press.x, press.y);
+      });
+    }
   }
 
   /** Things can move under a resting mouse. */
@@ -182,15 +209,18 @@ export class PointerController {
     const epoch = this.suspendEpoch;
     for (let i = 0; i < leftCount; i++) {
       setHovered(left[i]!, false);
-      if (this.aborted(epoch)) {
+      if (this.aborted(epoch) || this.hovered !== path) {
         left.length = 0;
         return;
       }
     }
     left.length = 0;
-    for (let i = 0; i < path.length; i++) {
-      setHovered(path[i]!, true);
-      if (this.aborted(epoch)) return;
+    for (let i = 0; i < path.length;) {
+      const node = path[i]!;
+      setHovered(node, true);
+      if (this.aborted(epoch) || this.hovered !== path) return;
+      // A handler can remove itself and its descendants from the front of the active path.
+      i = path[i] === node ? i + 1 : 0;
     }
   }
 
@@ -206,21 +236,41 @@ export class PointerController {
     if (at >= 0) this.hovered.splice(at, 1);
     setHovered(node, false);
     for (const press of this.presses.values()) {
-      if (press.longPress?.node === node) this.cancelLongPress(press);
+      if (press.phase !== "held") continue;
+      if (press.longPress?.node === node) press.longPress = undefined;
       if (press.pressable === node) press.pressable = undefined;
-      if (press.captured ? press.captured !== node : !press.path.includes(node)) continue;
+      if (press.captured && press.captured !== node) continue;
+      const index = press.path.indexOf(node);
+      if (index < 0) continue;
       press.captured = undefined;
-      // Disabled while a finger was on it.
-      this.cancel(press, node);
+      this.cancel(press, index);
     }
     setPressed(node, false);
+  }
+
+  /** A capture may have transferred the gesture to an ancestor outside the hidden subtree. */
+  releaseSubtree(root: UiNode): void {
+    for (const press of this.presses.values()) {
+      if (!isInside(press.captured ?? press.target, root)) continue;
+      if (press.phase === "held") {
+        this.spent.add(press.id);
+        this.end(press, false);
+      } else if (press.phase === "releasing") {
+        press.phase = "cancelled";
+        this.letGo(press);
+      }
+    }
+    while (this.hovered[0] && isInside(this.hovered[0], root)) {
+      setHovered(this.hovered.shift()!, false);
+    }
   }
 
   /** Drop the old press path but keep its eventual release out of the next scene. */
   discardView(lifetime: ViewLifetime): void {
     for (const press of this.presses.values()) {
-      if (press.target.lifetime !== lifetime) continue;
-      this.cancelLongPress(press);
+      if (press.phase !== "held" || press.target.lifetime !== lifetime) continue;
+      press.phase = "cancelled";
+      press.longPress = undefined;
       this.presses.delete(press.id);
       this.spent.add(press.id);
     }
@@ -258,7 +308,7 @@ export class PointerController {
       this.leaveHover();
       if (this.aborted(epoch)) return false;
     }
-    if (target.disposed) {
+    if (target.disposed || isConcealed(target)) {
       this.spent.add(e.id);
       return true;
     }
@@ -266,6 +316,7 @@ export class PointerController {
     fillPath(target, path);
     const press: Press = {
       id: e.id,
+      phase: "held",
       pointerType: e.pointerType,
       target,
       path,
@@ -296,17 +347,7 @@ export class PointerController {
       holdable?.on.onLongPress?.(x, y);
       return true;
     }
-    if (holdable) {
-      const held = holdable;
-      const stop = ui.after(LONG_PRESS_SECONDS, () => {
-        // onPressEnd can cancel the hold, including by unmounting its view.
-        this.letGo(press);
-        if (!press.longPress) return;
-        press.longPress = undefined;
-        held.on.onLongPress?.(press.x, press.y);
-      });
-      press.longPress = { node: held, stop };
-    }
+    if (holdable) press.longPress = { node: holdable, at: ui.time + LONG_PRESS_SECONDS };
     if (press.pressable) {
       press.mayActivate = press.pressable.on.canPress?.() !== false;
       if (this.aborted(epoch)) return false;
@@ -335,7 +376,7 @@ export class PointerController {
   private move(press: Press): void {
     const epoch = this.suspendEpoch;
     const distance = Math.max(Math.abs(press.x - press.startX), Math.abs(press.y - press.startY));
-    if (distance > DRAG_SLOP) this.cancelLongPress(press);
+    if (distance > DRAG_SLOP) press.longPress = undefined;
     this.dispatch(press, "move");
     if (this.aborted(epoch)) return;
     const { pressable } = press;
@@ -348,23 +389,29 @@ export class PointerController {
   }
 
   private end(press: Press, released: boolean): void {
-    this.presses.delete(press.id);
-    this.cancelLongPress(press);
+    press.longPress = undefined;
     const { pressable } = press;
     const epoch = this.suspendEpoch;
-    const pressed = released && pressable?.pressed;
-    this.dispatch(press, released ? "up" : "cancel");
-    if (press.pressable) setPressed(press.pressable, false);
+    const pressed = pressable?.pressed;
+    press.phase = released ? "releasing" : "cancelled";
+    try {
+      this.dispatch(press, released ? "up" : "cancel");
+      if (released && press.pressable) setPressed(press.pressable, false);
+      else this.letGo(press);
+    } finally {
+      if (this.presses.get(press.id) === press) this.presses.delete(press.id);
+    }
     if (
       pressed &&
-      !this.suspended &&
-      this.suspendEpoch === epoch &&
+      press.phase === "releasing" &&
+      !this.aborted(epoch) &&
       press.pressable === pressable &&
       !pressable.disabled
     ) {
       this.ui.press(pressable, press.mayActivate);
     }
-    if (press.pointerType === "mouse" && !this.suspended && this.suspendEpoch === epoch) {
+    // Concealment can run midway through placement. Hover the final geometry after all followers move.
+    if (press.pointerType === "mouse" && !this.spent.has(press.id) && !this.aborted(epoch)) {
       this.updateHover();
     }
   }
@@ -373,11 +420,6 @@ export class PointerController {
     const { pressable } = press;
     press.pressable = undefined;
     if (pressable) setPressed(pressable, false);
-  }
-
-  private cancelLongPress(press: Press): void {
-    press.longPress?.stop();
-    press.longPress = undefined;
   }
 
   private dispatch(press: Press, type: UiPointerEvent["type"]): void {
@@ -409,9 +451,9 @@ export class PointerController {
         stop: () => void (stopped = true),
         capture: () => {
           stopped = true;
-          if (press.captured === current) return;
+          if (press.phase === "cancelled" || press.captured === current) return;
           press.captured = current;
-          this.cancelLongPress(press);
+          press.longPress = undefined;
           this.letGo(press);
           this.cancelOthers(press, current);
         },
@@ -424,20 +466,28 @@ export class PointerController {
     const limit =
       type === "cancel" ? Math.min(press.downCount, press.path.length) : press.path.length;
     for (let i = 0; i < limit; i++) {
-      if (stopped) return;
-      if (type !== "cancel" && (this.suspended || this.suspendEpoch !== epoch)) return;
+      if (stopped || (type !== "cancel" && this.aborted(epoch))) return;
+      // An earlier handler can hide the target and end this gesture synchronously.
+      if (press.phase === "cancelled" && (type === "down" || type === "move")) return;
       if (type === "down") press.downCount = i + 1;
-      deliver(press.path[i]!);
-      if (type !== "cancel" && (this.suspended || this.suspendEpoch !== epoch)) return;
+      const current = press.path[i];
+      if (!current) continue;
+      if (type === "up" && press.phase === "cancelled") this.cancel(press, i);
+      else deliver(current);
     }
   }
 
   /** Nodes that were following the press learn that it is no longer theirs. */
   private cancelOthers(press: Press, owner: UiNode): void {
-    for (const node of press.path) if (node !== owner) this.cancel(press, node);
+    for (let i = 0; i < press.path.length; i++) {
+      if (press.path[i] !== owner) this.cancel(press, i);
+    }
   }
 
-  private cancel(press: Press, current: UiNode): void {
+  private cancel(press: Press, index: number): void {
+    const current = press.path[index];
+    if (!current) return;
+    press.path[index] = undefined;
     if (current.disposed) return;
     current.on.onPointerCancel?.({
       type: "cancel",

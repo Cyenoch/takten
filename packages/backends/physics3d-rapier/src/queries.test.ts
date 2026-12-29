@@ -7,6 +7,7 @@ import { createHitHistory, firstCapsuleHit } from "@takten/net";
 import {
   CharacterController3D,
   createHitBuffer3D,
+  spatialHitFromCast3D,
   CharacterMotor3D,
   driveMotor3D,
   claimMotor3D,
@@ -295,10 +296,30 @@ test("casts report the committed child surface and clear reusable misses across 
     app.step();
     expect(physics.rayFirst(origin, right, 5, hit)).toBeTrue();
     expect(hit.surface).toBe(31);
+    const kept = spatialHitFromCast3D(hit);
     expect(physics.rayFirst(origin, right, 1, hit)).toBeFalse();
     expect(hit.surface).toBe(0);
+    expect(spatialHitFromCast3D(hit)).toBeUndefined();
     app.world.restore(saved);
-    expect(physics.sweep(sphere, { ...origin, x: 3 }, right, 1)[0]?.surface).toBe(65535);
+    const inside = { ...origin, x: 3 };
+    const overlap = physics.sweep(sphere, inside, right, 1)[0]!;
+    expect(overlap.surface).toBe(65535);
+    expect(physics.sweepFirst(sphere, inside, right, 1, hit)).toBeTrue();
+    expect(spatialHitFromCast3D(hit)).toEqual(spatialHitFromCast3D(overlap));
+    expect(spatialHitFromCast3D(hit)).toEqual({
+      initialOverlap: true,
+      part: id,
+      material: 65535,
+      distance: 0,
+    });
+    expect(kept).toEqual({
+      initialOverlap: false,
+      part: id,
+      material: 31,
+      distance: 2.5,
+      point: { x: 2.5, y: 0, z: 0 },
+      normal: { x: -1, y: 0, z: 0 },
+    });
   }));
 
 test("the capsule keeps its skin while walking and snaps down to a lower floor", () =>

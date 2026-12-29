@@ -457,19 +457,21 @@ export function sense(
     y: work.startY.get(slot),
     z: work.startZ.get(slot),
   });
+  function replay(slot: number, noise: Vec3) {
+    const start = startAt(slot);
+    const run = view.search(noise, start, work.cost.get(slot), slots[slot]!);
+    if (!run.validSince(work.version.get(slot))) return;
+    repeated += run.advance(work.paid.get(slot), start).used;
+    return run;
+  }
   function restore() {
     repeated = 0;
     for (const [slot, state] of slots.entries()) {
       state.run = undefined;
-      const paid = work.paid.get(slot);
-      if (!paid) continue;
+      if (!work.paid.get(slot)) continue;
       // Each listener owns only its oldest queued noise.
       const i = work.listener.indexOf(work.owner.get(slot));
-      const start = startAt(slot);
-      const run = view.search(noiseAt(i), start, work.cost.get(slot), state);
-      if (!run.validSince(work.version.get(slot))) continue;
-      repeated += run.advance(paid, start).used;
-      state.run = run;
+      state.run = replay(slot, noiseAt(i));
     }
   }
   function capture(step: number) {
@@ -549,9 +551,13 @@ export function sense(
     const state = slots[slot]!;
     const endpoint = startAt(slot);
     let moved = current.x !== endpoint.x || current.y !== endpoint.y || current.z !== endpoint.z;
+    const version = work.version.get(slot);
+    if (state.run && !state.run.validSince(version)) state.run = undefined;
+    // The same map can return after a restore or an intervening inspection discarded the workspace.
+    if (!state.run && work.paid.get(slot) && view.version() === version)
+      state.run = replay(slot, noise);
     if (
       !state.run ||
-      !state.run.validSince(work.version.get(slot)) ||
       range !== work.cost.get(slot) ||
       (moved && !view.canExtend(endpoint, current))
     ) {
@@ -568,7 +574,6 @@ export function sense(
       Math.min(limits.hearing - work.expanded, limits.maxSearch - spent),
       current,
     );
-    work.version.set(slot, view.version());
     work.paid.set(slot, work.paid.get(slot) + used);
     work.spent.set(slot, spent + used);
     work.expanded += used;
@@ -584,7 +589,7 @@ export function sense(
     if (heard === false) {
       state.run = undefined;
       work.paid.set(slot, 0);
-    }
+    } else work.version.set(slot, view.version());
     return "pending";
   }
   function sampleNoise(id: EntityId, i: number) {

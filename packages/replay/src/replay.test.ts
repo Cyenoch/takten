@@ -469,6 +469,50 @@ test("sparse input changes survive a round trip and require valid offsets and le
   expect(() => recordingFromBytes(bytes)).toThrow(/delta run exceeds input/);
 });
 
+test("a live sequence can restore a world and sandbox together and continue without a recording", () => {
+  const app = game();
+  let marker = "opening";
+  app.sandbox.register({
+    id: "dialogue",
+    capture: () => marker,
+    restore: (value: string) => {
+      marker = value;
+    },
+    inspect: () => marker,
+  });
+  const checkpoints = new ReplayCheckpoints({
+    sameBeginning: true,
+    recentWindowSteps: 60,
+    archiveIntervalSteps: 60,
+  });
+  expect(checkpoints.restoreAtOrBefore(app, 0)).toBeNull();
+  checkpoints.record(app);
+  app.stepN(60);
+  marker = "close-up";
+  checkpoints.record(app);
+  app.stepN(10);
+  const expected = app.world.stateHash();
+  app.stepN(60);
+  marker = "exit";
+  checkpoints.record(app);
+  const other = game();
+  expect(checkpoints.restoreAtOrBefore(other, 60)).toBeNull();
+  expect(other.stepIndex).toBe(0);
+  expect(checkpoints.restoreAtOrBefore(app, 119)).toBe(60);
+  expect(marker).toBe("close-up");
+  app.stepN(10);
+  expect(app.world.stateHash()).toBe(expected);
+  expect(checkpoints.restoreAtOrBefore(app, 130)).toBe(130);
+  expect(marker).toBe("exit");
+  checkpoints.dropAfter(0);
+  expect(checkpoints.restoreAtOrBefore(app, 130)).toBe(0);
+  expect(marker).toBe("opening");
+  checkpoints.clear();
+  app.step();
+  expect(checkpoints.restoreAtOrBefore(app, 0)).toBeNull();
+  expect(app.stepIndex).toBe(1);
+});
+
 test("a rolling recorder releases checkpoints before the retained inputs", () => {
   const recorder = createRecorder({ ...same, keepSteps: 50 });
   const app = game({ recorder });

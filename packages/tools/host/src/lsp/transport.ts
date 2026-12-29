@@ -1,13 +1,20 @@
+import { constants as bufferConstants } from "node:buffer";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { logger } from "@takten/log";
 import { Deferred, Duration, Effect, Scope } from "effect";
 
-import { createJsonRpcFrameReader, encodeJsonRpcFrame } from "./framing";
+import {
+  createJsonRpcFrameReader,
+  DEFAULT_MAX_RPC_BODY_BYTES,
+  encodeJsonRpcFrame,
+} from "./framing";
 import { LspClosedError, LspProtocolError, LspSpawnError } from "./types";
 
 const log = logger("lsp");
+
+export const TSC_SHUTDOWN_GRACE = Duration.millis(500);
 
 export interface LspTransportOptions {
   readonly executable: string;
@@ -93,16 +100,17 @@ export function safeWriteSink(
 }
 
 /**
- * Spawns `tsc --lsp --stdio` and binds its lifetime to the enclosing Effect `Scope`.
+ * Spawns `tsc --lsp --stdio` or `tsc --api --async` in the enclosing Effect `Scope`.
  *
- * Speaks LSP JSON-RPC 2.0 directly over stdio using `Content-Length` byte framing. Closing the scope sends `shutdown`
- * and `exit`, closes stdin, and kills the process if it does not exit promptly so no orphan compiler processes remain.
+ * Speaks JSON-RPC 2.0 over stdio using `Content-Length` byte framing. Closing the scope sends the LSP shutdown
+ * messages for a language server, closes stdin, and kills the process if it does not exit promptly.
  * tsc gets a temporary folder of its own, removed after it exited, so pipes that a killed tsc could not remove go too.
  */
 export const startLspTransport = Effect.fn("ProjectLsp.startTransport")(function* (
   options: LspTransportOptions,
 ): Effect.fn.Return<LspTransport, LspSpawnError, Scope.Scope> {
   const args = options.args ?? ["--lsp", "--stdio"];
+  const isApi = args.includes("--api");
   const exited = yield* Deferred.make<number | null>();
   const givenUp = yield* Deferred.make<LspClosedError>();
   /** The requests that somebody waits for an answer to. */
@@ -163,8 +171,10 @@ export const startLspTransport = Effect.fn("ProjectLsp.startTransport")(function
       Effect.gen(function* () {
         if (!closed) {
           closed = true;
-          writeFrame("request shutdown", { id: nextId++, method: "shutdown" });
-          writeFrame("notification exit", { method: "exit" });
+          if (!isApi) {
+            writeFrame("request shutdown", { id: nextId++, method: "shutdown" });
+            writeFrame("notification exit", { method: "exit" });
+          }
           try {
             catchSinkError(child.stdin.end(), () => undefined);
           } catch {
@@ -173,7 +183,7 @@ export const startLspTransport = Effect.fn("ProjectLsp.startTransport")(function
           failPending("scope closed");
         }
         const finished = yield* Effect.promise(() => child.exited).pipe(
-          Effect.timeoutOption(Duration.millis(500)),
+          Effect.timeoutOption(TSC_SHUTDOWN_GRACE),
         );
         if (finished._tag === "None") {
           child.kill("SIGKILL");
@@ -213,6 +223,8 @@ export const startLspTransport = Effect.fn("ProjectLsp.startTransport")(function
     const reader = proc.stdout.getReader();
     const feed = createJsonRpcFrameReader({
       abortOnError: false,
+      // Like the SDK, decode an entire base64 AST as one string. Batch paging cannot split it.
+      maxBodyBytes: isApi ? bufferConstants.MAX_STRING_LENGTH : DEFAULT_MAX_RPC_BODY_BYTES,
       onError: (reason, detail) => {
         log.warn("LSP framing error from tsc ({reason}): {detail}", { reason, detail });
         if (reason === "header-too-large" || reason === "frame-too-large") {

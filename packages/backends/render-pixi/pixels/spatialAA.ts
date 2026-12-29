@@ -1,7 +1,7 @@
 import { Camera2D, Camera3D } from "@takten/camera";
 import { Primitive3D, Surface3D } from "@takten/graphics3d";
 import { BlendMode, ColorAdjust, RenderTarget2D, targetTexture } from "@takten/render";
-import { addTransform3D } from "@takten/transform";
+import { addTransform3D, Transform3D } from "@takten/transform";
 import { Effect } from "effect";
 
 import type { PixiRender, SpatialAA } from "../src";
@@ -40,7 +40,14 @@ async function diagonal(antialias: boolean) {
       const diagnostic = render.consumeFrameDiagnostic()!;
       const passes = diagnostic.passes.map((p) => p.id);
       const { samples, intermediateBytes } = diagnostic.resources!.views[0]!;
-      return { samples, intermediateBytes, passes, compiled: diagnostic.stats.programsCompiled };
+      const quality = diagnostic.spatial!.views[0]!.quality!;
+      return {
+        samples,
+        intermediateBytes,
+        passes,
+        compiled: diagnostic.stats.programsCompiled,
+        quality,
+      };
     };
     render.setQuality("high");
     await Effect.runPromise(render.prepare());
@@ -49,7 +56,7 @@ async function diagonal(antialias: boolean) {
     if (antialias) {
       check(
         "auto leaves a 4x view on the direct path",
-        first.samples === 4 && first.passes.join() === "world3D,ui",
+        first.samples === 4 && first.quality.aa === "msaa" && first.passes.join() === "world3D,ui",
         first,
       );
       const reader = world.spawn();
@@ -67,8 +74,10 @@ async function diagonal(antialias: boolean) {
       check(
         "auto follows destination readers in both directions on the first changed frame",
         single.samples === 1 &&
+          single.quality.aa === "smaa" &&
           single.passes.join() === "world3D,smaaEdges,smaaWeights,smaaBlend,ui" &&
           restored.samples === 4 &&
+          restored.quality.aa === "msaa" &&
           restored.passes.join() === first.passes.join() &&
           initial.png === (await s.pixels()).png,
         { single, restored },
@@ -79,6 +88,7 @@ async function diagonal(antialias: boolean) {
         check(
           forced + " can be forced with hardware MSAA",
           cost.samples === 4 &&
+            cost.quality.aa === forced &&
             cost.passes.includes(forced === "fxaa" ? "fxaa" : "smaaBlend") &&
             cost.intermediateBytes - first.intermediateBytes ===
               width * height * (forced === "fxaa" ? 4 : 10),
@@ -112,7 +122,7 @@ async function diagonal(antialias: boolean) {
     const plainEdges = level(plain.all());
     check(
       "off removes the passes and restores the binary edges",
-      plainEdges === 0 && off.passes.join() === "world3D,ui",
+      plainEdges === 0 && off.quality.aa === "off" && off.passes.join() === "world3D,ui",
       { off, plainEdges },
     );
     check(
@@ -133,13 +143,40 @@ async function diagonal(antialias: boolean) {
       const chain = tier === "low" ? "fxaa" : "smaaEdges,smaaWeights,smaaBlend";
       check(
         tier + " filters display color before UI with no frame history",
-        cost.passes.join() === "world3D,postStage0," + chain + ",ui" &&
+        cost.quality.requestedAA === "auto" &&
+          cost.quality.tier === tier &&
+          cost.quality.aa === (tier === "low" ? "fxaa" : "smaa") &&
+          cost.passes.join() === "world3D,postStage0," + chain + ",ui" &&
           filtered > 100 &&
           again.compiled === 0 &&
           (await s.pixels()).png === image.png,
         { cost, filtered, again },
       );
       shots["spatial-aa-" + tier] = image.png;
+      const positions = new Set<string>();
+      const coverage = [];
+      for (const offset of [0.25, 0.5, 0.75, 1]) {
+        world.setField(camera, Transform3D, "x", (2 * offset) / height);
+        app.frame(0);
+        const moved = await s.pixels();
+        positions.add(moved.png);
+        coverage.push(level(moved.all()));
+        if (offset === 0.5) shots["spatial-aa-moving-" + tier] = moved.png;
+      }
+      world.setField(camera, Transform3D, "x", 4);
+      app.frame(0);
+      const cut = await s.pixels();
+      const empty = cut.at(64, 48);
+      world.setField(camera, Transform3D, "x", 0);
+      app.frame(0);
+      check(
+        tier + " smooths moving edges and returns to the same pose without a trail after a cut",
+        positions.size > 1 &&
+          coverage.every((count) => count > 100) &&
+          empty.every((channel) => channel === 0) &&
+          (await s.pixels()).png === image.png,
+        { positions: positions.size, coverage, empty },
+      );
     }
     world.remove(camera, ColorAdjust);
     // A UI backdrop switches the view from the canvas to a single-sample RGBA texture.

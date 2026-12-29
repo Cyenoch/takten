@@ -18,6 +18,7 @@ import {
   Model3D,
   ModelAnimation3D,
   Primitive3D,
+  replaceTerrainSource,
   Surface3D,
   Terrain3D,
   SurfaceField,
@@ -1317,11 +1318,12 @@ async function cutawayDecalReceivers() {
 async function terrainMorph() {
   const heights = new Float32Array(17 * 17);
   heights[8 * 17 + 8] = 1;
+  const ridge = { width: 16, depth: 16, columns: 16, rows: 16, heights };
   const s = await makeApp(256, 128, {
     graphics3D: "presentation",
     presentationEntities: 16,
     terrain: {
-      ridge: { width: 16, depth: 16, columns: 16, rows: 16, heights },
+      ridge,
       slope: {
         width: 32,
         depth: 16,
@@ -1429,7 +1431,74 @@ async function terrainMorph() {
       counter.stop();
     }
 
+    // In linear light, sRGB #80c0ff multiplied by #808040 rounds to #3d5f40.
+    world.setField(peak, Surface3D, "color", 0x3d5f40);
+    s.frame();
+    const reference = (await s.pixels()).at(128, 64);
+    world.setField(peak, Surface3D, "color", 0x80c0ff);
+    const colors = new Uint32Array(heights.length).fill(0x808040);
+    replaceTerrainSource(s.app, "ridge", { ...ridge, colors });
+    s.frame();
+    const painted = (await s.pixels()).at(128, 64);
+    check("terrain paint preserves managed PBR lighting", close([painted], [reference]), {
+      painted,
+      reference,
+    });
+
+    const white = s.assets.texture("white");
+    await Effect.runPromise(s.assets.whenLoaded([white]));
+    world.set(peak, Surface3D, { shader: surfaceHandle(TEST_PATTERN), texture: white });
+    render.spatial.bindUniforms({ world: "presentation", entity: peak }, TEST_PATTERN).commit({});
+    s.frame();
+    const unlit = (await s.pixels()).at(128, 64);
+    replaceTerrainSource(s.app, "ridge", { ...ridge, heights: new Float32Array(heights.length) });
+    s.frame();
+    const lowered = await pick(s, 128, 64);
+    replaceTerrainSource(s.app, "ridge", ridge);
+    s.frame();
+    const restored = (await s.pixels()).at(128, 64);
+    const raised = await pick(s, 128, 64);
+    check(
+      "terrain edits update managed unlit color, depth and displayed picks",
+      close(
+        [unlit, restored],
+        [
+          [61, 95, 64],
+          [128, 192, 255],
+        ],
+      ) &&
+        lowered.kind === "hit" &&
+        lowered.entity === plane &&
+        raised.kind === "hit" &&
+        raised.entity === peak,
+      { unlit, restored, lowered: lowered.kind, raised: raised.kind },
+    );
+
     world.remove(plane, Primitive3D);
+    // Warm both index windows, then repaint just the middle of the same tile.
+    async function terrainPixel(height: number) {
+      world.setField(camera, Camera3D, "height", height);
+      s.frame();
+      return (await s.pixels()).at(128, 64);
+    }
+    replaceTerrainSource(s.app, "ridge", { ...ridge, colors });
+    const beforeNear = await terrainPixel(4);
+    const beforeFar = await terrainPixel(16);
+    const green = colors.slice();
+    for (let x = 4; x <= 12; x++) green.fill(0x00ff00, x * 17 + 4, x * 17 + 13);
+    replaceTerrainSource(s.app, "ridge", { ...ridge, colors: green });
+    const afterNear = await terrainPixel(4);
+    const afterFar = await terrainPixel(16);
+    const higher = heights.slice();
+    higher[8 * 17 + 8] = 2;
+    replaceTerrainSource(s.app, "ridge", { ...ridge, heights: higher, colors: green });
+    const afterRaise = await terrainPixel(4);
+    check(
+      "terrain repaints both warm levels and retains the tint while sculpting",
+      close([beforeNear, beforeFar], [unlit, unlit]) &&
+        close([afterNear, afterFar, afterRaise], Array(3).fill([0, 192, 0])),
+      { beforeNear, beforeFar, afterNear, afterFar, afterRaise },
+    );
     world.setField(peak, Terrain3D, "visible", false);
     world.setField(camera, Camera3D, "clearColor", 0xff00ff);
     // A fixed, decimated tile meets the moving one along a sloped,

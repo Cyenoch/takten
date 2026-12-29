@@ -121,7 +121,19 @@ export async function decalViews() {
         order: 8 + i,
       });
     }
+    render.requestFrameDiagnostic();
     const fallback = await sample("fallback");
+    const views = render.consumeFrameDiagnostic()!.spatial!.views;
+    const firstSeat = views.find((view) => view.seat === 0)?.surfaces;
+    const secondSeat = views.find((view) => view.seat === 1)?.surfaces;
+    check(
+      "only the second seat reports the seven unlit normal fallbacks",
+      firstSeat?.decals.length === 4 &&
+        !!secondSeat?.materials.includes("unlit") &&
+        secondSeat.decals.filter((row) => row.status === "color" && row.reason === "unlit")
+          .length === 7,
+      { firstSeat, secondSeat },
+    );
     check(
       "an explicit color fallback shares the effective sampler slot",
       close(fallback, colors),
@@ -278,12 +290,25 @@ export async function decalReceivers() {
       normalMap: level,
       fallback: "color",
     });
+    render.requestFrameDiagnostic();
     const automatic = await sample("limited", count);
+    const submitted = render.consumeFrameDiagnostic()!.spatial!.views[0]!.surfaces;
     world.destroyImmediate(overlap);
     const optional = marks.slice(count - 1 - (2 * count - slots), -1);
     for (const id of optional) world.setField(id, Decal3D, "normalMap", 0);
     const explicit = await sample("explicit", count);
     const last = marks.at(-1)!;
+    check(
+      "submitted material, protected normal and per-projector slot loss match the receiver",
+      !!submitted?.materials.includes("lit") &&
+        submitted.decals.some((row) => row.entity === last && row.status === "normal") &&
+        [...optional, overlap].every((entity) =>
+          submitted.decals.some(
+            (row) => row.entity === entity && row.status === "color" && row.reason === "slots",
+          ),
+        ),
+      { submitted, optional, overlap, last },
+    );
     world.setField(last, Decal3D, "normalMap", 0);
     const flat = await sample("flat", count);
     check(

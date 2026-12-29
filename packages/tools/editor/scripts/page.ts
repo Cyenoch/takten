@@ -179,7 +179,7 @@ export class Page implements Disposable {
     await this.press("Enter");
   }
 
-  async drag(from: Spot, to: Spot): Promise<void> {
+  async drag(from: Spot, to: Spot, beforeRelease?: () => Promise<void>): Promise<void> {
     const steps = 10;
     await this.mouse("mouseMoved", from);
     await this.mouse("mousePressed", from, { button: "left", clickCount: 1 });
@@ -192,7 +192,11 @@ export class Page implements Disposable {
     await Bun.sleep(60);
     await this.mouse("mouseMoved", to, { button: "left", buttons: 1 });
     await Bun.sleep(60);
-    await this.mouse("mouseReleased", to, { button: "left", clickCount: 1 });
+    try {
+      await beforeRelease?.();
+    } finally {
+      await this.mouse("mouseReleased", to, { button: "left", clickCount: 1 });
+    }
   }
 
   /** For example `Meta+Shift+z`. */

@@ -45,6 +45,12 @@ export type PlayEdits = Store<{
   readonly ops?: readonly InitialEntityOp[];
 }>;
 
+/** Clear both kinds of pending edits as part of the caller's handoff. */
+export function stageClearEdits(edits: PlayEdits) {
+  const { list, ops } = edits.state;
+  return list.length || ops?.length ? edits.stage({ list: [], ops: [] }) : undefined;
+}
+
 /** The last value of every field. One that was rewound only counts where there is no other. */
 export function latestEdits(list: readonly PlayEdit[]): readonly PlayEdit[] {
   const fields = new Map<string, PlayEdit>();
@@ -120,6 +126,7 @@ export interface RunEditsOptions {
 
 /** Sets values in a running game, and keeps what was set. */
 export class RunEdits {
+  private readonly detached: RunEditsOptions;
   private done: readonly Gesture[] = [];
   private undone: readonly Gesture[] = [];
   private _scope: EditScopeMode = "retroactive-initial";
@@ -131,6 +138,7 @@ export class RunEdits {
   }
 
   constructor(private options: RunEditsOptions) {
+    this.detached = { ...options, readOnlyReason: () => "The play session is inactive" };
     const { edits, timeline } = options;
     edits.set({
       list: edits.state.list.map((edit) => ({ ...edit, step: -1 })),
@@ -139,11 +147,18 @@ export class RunEdits {
     timeline.onRewind = (step) => this.rewind(step);
   }
 
-  /** Publish a prepared run's edits to the store shared by writeback and reload persistence. */
-  publishTo(edits: PlayEdits): void {
-    const { list, ops } = this.options.edits.state;
-    this.options = { ...this.options, edits };
-    edits.set({ list, ops: ops ?? [] });
+  /** The list and entity operations belong to this run for its entire lifetime. */
+  get snapshot(): PlayEdits["state"] {
+    return this.options.edits.state;
+  }
+
+  /** Late inspector gestures belong to this run. Restore its access only if the handoff fails. */
+  detach(): () => void {
+    const previous = this.options;
+    this.options = this.detached;
+    return () => {
+      this.options = previous;
+    };
   }
 
   private requireInitialStep(): void {
@@ -264,15 +279,17 @@ export class RunEdits {
   }
 
   set(values: readonly FieldValues[], scopeOverride?: PlayEditScope): void {
-    const lock = this.options.readOnlyReason?.();
-    if (lock) throw new Error(lock);
-    const drag = this.drag(scopeOverride);
-    drag.update(values);
-    drag.commit();
+    const edit = this.beginGesture("set", scopeOverride);
+    edit.update(values);
+    edit.commit();
   }
 
   /** One step to undo, however many values it goes through. */
   drag(scopeOverride?: PlayEditScope) {
+    return this.beginGesture("drag", scopeOverride);
+  }
+
+  private beginGesture(kind: "set" | "drag", scopeOverride?: PlayEditScope) {
     const lock = this.options.readOnlyReason?.();
     if (lock) throw new Error(lock);
     const id = crypto.randomUUID();
@@ -290,13 +307,10 @@ export class RunEdits {
       scope === this.scope &&
       !this.options.readOnlyReason?.() &&
       gesture.every(({ target }) => world.isAlive(target));
-    const apply = () => {
-      this.write(gesture.map(({ edit, target }) => ({ edit, target, value: edit.value })));
-      this.list([...this.without(gesture), ...gesture.map(({ edit }) => edit)]);
-    };
     let staged = false;
     return {
       update: (values: readonly FieldValues[]) => {
+        if (this.options === this.detached) return;
         const updateLock = this.options.readOnlyReason?.();
         if (updateLock) throw new Error(updateLock);
         if (staged && this.preview?.gesture !== gesture) return;
@@ -317,19 +331,18 @@ export class RunEdits {
           }
         }
         gesture = next;
-        apply();
+        if (kind === "drag") this.publish(this.apply(gesture));
       },
       commit: () => {
+        if (this.options === this.detached) return;
         if (staged) {
           if (this.preview?.gesture !== gesture) return;
           this.preview = undefined;
           if (!valid()) return;
-          apply();
         }
         if (gesture.length === 0) return;
-        this.done = [...this.done, gesture];
-        this.undone = [];
-        this.options.changed();
+        const list = staged || kind === "set" ? this.apply(gesture) : this.options.edits.state.list;
+        this.commit(gesture, list);
       },
       bail: () => {
         if (staged) {
@@ -337,7 +350,7 @@ export class RunEdits {
           return;
         }
         if (this.options.readOnlyReason?.() != null) return;
-        this.takeBack(gesture);
+        this.publish(this.takeBack(gesture));
       },
     };
   }
@@ -346,21 +359,29 @@ export class RunEdits {
     if (this.options.readOnlyReason?.() != null) return;
     const gesture = this.done.at(-1);
     if (!gesture || !this.canUndo) return;
-    this.takeBack(gesture);
+    const list = this.takeBack(gesture);
     this.done = this.done.slice(0, -1);
     this.undone = [...this.undone, gesture];
-    this.options.changed();
+    this.publish(list);
   }
 
   redo(): void {
     if (this.options.readOnlyReason?.() != null) return;
     const gesture = this.undone.at(-1);
     if (!gesture || !this.canRedo) return;
-    this.write(gesture.map(({ edit, target }) => ({ edit, target, value: edit.value })));
-    this.list([...this.options.edits.state.list, ...gesture.map(({ edit }) => edit)]);
+    const list = this.apply(gesture);
+    this.commit(gesture, list, this.undone.slice(0, -1));
+  }
+
+  /** Subscribers can immediately undo the published change or make another one. */
+  private commit(
+    gesture: Gesture,
+    list: readonly PlayEdit[],
+    undone: readonly Gesture[] = [],
+  ): void {
     this.done = [...this.done, gesture];
-    this.undone = this.undone.slice(0, -1);
-    this.options.changed();
+    this.undone = undone;
+    this.publish(list);
   }
 
   private resolveScope(entity: string, scopeOverride?: PlayEditScope): PlayEditScope {
@@ -446,9 +467,14 @@ export class RunEdits {
     );
   }
 
-  private takeBack(gesture: Gesture): void {
+  private apply(gesture: Gesture): readonly PlayEdit[] {
+    this.write(gesture.map(({ edit, target }) => ({ edit, target, value: edit.value })));
+    return [...this.without(gesture), ...gesture.map(({ edit }) => edit)];
+  }
+
+  private takeBack(gesture: Gesture): readonly PlayEdit[] {
     this.write(gesture.map(({ edit, target, before }) => ({ edit, target, value: before })));
-    this.list(this.without(gesture));
+    return this.without(gesture);
   }
 
   private without(gesture: Gesture): readonly PlayEdit[] {
@@ -456,7 +482,7 @@ export class RunEdits {
     return this.options.edits.state.list.filter((edit) => edit.gesture !== id);
   }
 
-  private list(list: readonly PlayEdit[]): void {
+  private publish(list: readonly PlayEdit[]): void {
     this.options.edits.set({ list });
     this.options.changed();
   }

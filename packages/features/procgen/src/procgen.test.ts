@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { createRng } from "@takten/math";
+import { affine3D, createRng, heightfieldAt } from "@takten/math";
 
 import { hashValue, ISLAND, outputHashes, ROADS, sliced, TEMPLATES } from "../bench/outputs";
 import {
@@ -31,6 +31,7 @@ import {
   roomId,
   roomsAndCorridors,
   scatterPoints,
+  scatterSurface,
   shuffleBag,
   waveFunctionCollapse,
   weightedTable,
@@ -111,6 +112,38 @@ test("scattered points of neighbouring areas fit together and keep their distanc
   });
   const sorted = (points: readonly CellAt[]) => points.map((p) => `${p.x} ${p.y}`).sort();
   expect(sorted(parts)).toEqual(sorted(all));
+});
+
+test("surface density, world cells and exact triangle normals survive a rebake", () => {
+  const surface = { columns: 1, rows: 1, width: 8, depth: 8, heights: [0, 0, 0, 4] };
+  const area = { x: -6, y: -6, width: 12, height: 12 };
+  const options = {
+    surface,
+    seed: 430,
+    spacing: 0.4,
+    minDistance: 0.24,
+    scale: [0.5, 1.5] as const,
+  };
+  const scatter = scatterSurface(options);
+  const whole = scatter(area);
+  expect(whole.length).toBeGreaterThan(100);
+  expect(whole).toEqual(scatterSurface(options)(area));
+  const north = scatter({ ...area, height: 6 });
+  const south = scatter({ ...area, y: 0, height: 6 });
+  expect(whole).toEqual([...north, ...south]);
+  const raised = scatterSurface({
+    ...options,
+    density: (_x, y, _z, slope) => Number(y > 0 && slope > 0.1),
+  })(area);
+  expect(raised).toEqual(whole.filter(({ y }) => y > 0));
+  const tilted = affine3D.fromTRS(affine3D.identity(), raised[0]!);
+  expect(tilted.m01 / tilted.m11).toBeCloseTo(-0.5, 12);
+  expect(tilted.m21 / tilted.m11).toBeCloseTo(-0.5, 12);
+  expect(whole.every(({ x, y, z }) => heightfieldAt(surface, x, z) === y)).toBe(true);
+  const sparse = scatterSurface({ ...options, density: () => 0.2 })(area);
+  expect(sparse.length).toBeGreaterThan(0);
+  expect(sparse.length).toBeLessThan(whole.length);
+  expect(sparse).toEqual(whole.filter((p) => sparse.some((q) => p.x === q.x && p.z === q.z)));
 });
 
 test("a table follows its weights; a bag deals every item exactly as often as it holds it", () => {

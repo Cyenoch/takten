@@ -14,13 +14,20 @@ import {
   type View3D,
 } from "@takten/render";
 import type { PixiRender } from "@takten/render-pixi";
-import { addTransform3D, currentTransform3D, GlobalTransform3D } from "@takten/transform";
+import type { ResolvedDocument } from "@takten/scene";
+import {
+  addTransform3D,
+  applyPreviewOffset3D,
+  currentTransform3D,
+  GlobalTransform3D,
+} from "@takten/transform";
 import {
   AmbientLight,
   Box3,
   Box3Helper,
   DirectionalLight,
   Group,
+  InstancedMesh,
   Light,
   LineBasicMaterial,
   LineSegments,
@@ -45,8 +52,10 @@ import { colliderPose, jointAnchor, type Anchor } from "./physicsGesture";
 import { PhysicsShapes, ink, reviewMesh } from "./physicsShapes";
 import { CLICK_RANGE } from "./select";
 import { SpatialGesture } from "./spatialGesture";
+import { SpatialOffsets } from "./spatialOffsets";
 import { SpatialSelection } from "./spatialPick";
 import type { Space } from "./spatialTransform";
+import type { TerrainBrush } from "./terrainBrush";
 
 type Mode = "2d" | "3d" | "camera" | "model";
 type Projection = "perspective" | "orthographic";
@@ -56,6 +65,7 @@ type Inspection = {
   space: Space;
   anchor: Anchor;
   editShape: boolean;
+  terrainAvailable: boolean;
   camera: string | null;
   shot?: CameraShot3D;
 };
@@ -109,25 +119,36 @@ function controls(
   const events = new AbortController();
   const { signal } = events;
   const selection = new SpatialSelection(view.editor);
+  const terrain = view.spatial?.terrain;
   let pressed: PointerEvent | undefined;
   let mod = false;
   const cancel = () => {
     pressed = undefined;
     selection.cancel();
     const hadDrag = gesture.cancel();
+    const hadStroke = terrain?.cancel();
     orbit.enabled = true;
     redraw();
-    return hadDrag;
+    return hadDrag || !!hadStroke;
   };
   element.addEventListener(
     "pointerdown",
     (event) => {
-      if (gesture.dragging) {
+      if (gesture.dragging || terrain?.pointer !== undefined) {
         event.stopImmediatePropagation();
         return;
       }
       selection.cancel();
       view.focus();
+      if (terrain?.enabled && view.spatial && event.isPrimary && event.button === 0) {
+        pressed = undefined;
+        if (event.altKey) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (terrain.start(event.pointerId, view.spatial.point(event))) orbit.enabled = false;
+        redraw();
+        return;
+      }
       pressed = event.button === 0 && event.isPrimary ? event : undefined;
     },
     { capture: true, signal },
@@ -135,12 +156,37 @@ function controls(
   element.addEventListener(
     "pointermove",
     (event) => {
+      if (terrain?.enabled && view.spatial) {
+        if (terrain.pointer !== undefined && terrain.pointer !== event.pointerId) {
+          event.stopImmediatePropagation();
+          return;
+        }
+        if (terrain.pointer === event.pointerId || (event.isPrimary && event.buttons === 0)) {
+          terrain.move(view.spatial.point(event));
+          event.stopImmediatePropagation();
+          redraw();
+          return;
+        }
+        terrain.leave();
+      }
       mod = event.metaKey || event.ctrlKey;
       if (
         pressed &&
         Math.hypot(event.clientX - pressed.clientX, event.clientY - pressed.clientY) >= CLICK_RANGE
       )
         pressed = undefined;
+    },
+    { capture: true, signal },
+  );
+  element.addEventListener("pointerleave", () => terrain?.leave(), { signal });
+  element.addEventListener(
+    "pointerup",
+    (event) => {
+      if (!view.spatial || terrain?.pointer !== event.pointerId) return;
+      event.stopImmediatePropagation();
+      orbit.enabled = true;
+      void view.editor.attempt(terrain.end(view.spatial.point(event)).finally(redraw));
+      redraw();
     },
     { capture: true, signal },
   );
@@ -198,8 +244,8 @@ function controls(
   );
   element.addEventListener(
     "lostpointercapture",
-    () => {
-      if (gesture.dragging || pressed) cancel();
+    (event) => {
+      if (gesture.dragging || pressed || terrain?.pointer === event.pointerId) cancel();
     },
     { signal },
   );
@@ -237,6 +283,7 @@ export class SpatialView {
     space: "world",
     anchor: "a",
     editShape: false,
+    terrainAvailable: false,
     camera: null,
   });
   readonly model = new Store<{
@@ -266,6 +313,8 @@ export class SpatialView {
   private camera: InspectionCamera = new PerspectiveCamera(fov, 1, clip.near, clip.far);
   moves = 0;
   private active: ReturnType<typeof controls> | undefined;
+  private offsets?: SpatialOffsets;
+  private offsetError?: string;
   private preview: { entity: EntityId; handle: number } | undefined;
   cameraView: View3D | undefined;
 
@@ -274,6 +323,7 @@ export class SpatialView {
     readonly render: PixiRender,
     private readonly element: HTMLElement,
     readonly redraw: () => void,
+    readonly terrain?: TerrainBrush,
   ) {}
 
   get planar() {
@@ -310,6 +360,8 @@ export class SpatialView {
 
   setMode(mode: Mode) {
     this.view.cancelGesture();
+    if (mode !== "3d") this.terrain?.exit();
+    if (mode === "2d" || mode === "model") this.clearOffsets();
     this.disconnect();
     this.settings.set({ mode });
     this.moves++;
@@ -318,9 +370,10 @@ export class SpatialView {
   }
 
   private disconnect() {
+    this.terrain?.clear();
     this.audition?.abort();
     this.audition = undefined;
-    this.settings.set({ shot: undefined });
+    this.settings.set({ shot: undefined, terrainAvailable: false });
     this.review?.dispose();
     if (!this.active) return;
     this.target.copy(this.active.orbit.target);
@@ -423,8 +476,10 @@ export class SpatialView {
   }
 
   running() {
-    if (this.view.editor.running.state.resolved) this.disconnect();
-    else this.connect();
+    if (this.view.editor.running.state.resolved) {
+      this.clearOffsets();
+      this.disconnect();
+    } else this.connect();
   }
 
   switchProjection() {
@@ -478,7 +533,9 @@ export class SpatialView {
         return;
       }
       const { world } = this.view.app;
-      const origin = affine3D.decompose(currentTransform3D(world, owner));
+      const origin = affine3D.decompose(
+        applyPreviewOffset3D(world, owner, currentTransform3D(world, owner)),
+      );
       for (const { child, outline } of meshes) {
         const entity = child ? this.view.entity(child) : undefined;
         const pose =
@@ -551,7 +608,7 @@ export class SpatialView {
   }
 
   frame(ids: readonly string[]) {
-    if (!this.active || this.active.gesture.dragging) return;
+    if (!this.active || this.active.gesture.dragging || this.terrain?.pointer !== undefined) return;
     const bounds = new Box3();
     const { world } = this.view.app;
     const include = (entity: EntityId) => {
@@ -560,7 +617,7 @@ export class SpatialView {
       if (physical) bounds.union(physical);
       if (root) bounds.expandByObject(root);
       else if (!physical && world.has(entity, GlobalTransform3D)) {
-        const m = world.get(entity, GlobalTransform3D);
+        const m = applyPreviewOffset3D(world, entity, world.get(entity, GlobalTransform3D));
         bounds.expandByPoint(new Vector3(m.m03, m.m13, m.m23));
       }
     };
@@ -596,10 +653,36 @@ export class SpatialView {
     this.redraw();
   }
 
-  syncGesture() {
+  private clearOffsets() {
+    this.offsets?.clear();
+    this.offsets = undefined;
+    this.offsetError = undefined;
+  }
+
+  syncGesture(document: ResolvedDocument | null, entities?: ReadonlyMap<string, EntityId>) {
     const active = this.active;
+    active?.gesture.cancelInvalid();
+    this.terrain?.sync();
+    const { app, editor } = this.view;
+    const provider = editor.extensions.state.offsets3D;
+    const { mode } = this.settings.state;
+    const inspecting = mode === "3d" || mode === "camera";
+    if (provider && document && entities && inspecting && !editor.running.state.resolved) {
+      const offsets = (this.offsets ??= new SpatialOffsets(app));
+      try {
+        offsets.sync(document, entities, provider.apply);
+        this.offsetError = undefined;
+      } catch (cause) {
+        const message = `${provider.owner} viewportOffsets3D (${document.file}): ${String(cause)}`;
+        if (this.offsetError !== message) editor.report(new Error(message, { cause }));
+        this.offsetError = message;
+      }
+    } else if (this.offsets) this.clearOffsets();
     if (!active) return;
-    if (!active.gesture.dragging) active.transform.setSpace(this.settings.state.space);
+    if (!active.gesture.dragging) {
+      active.orbit.enabled = this.terrain?.pointer === undefined;
+      active.transform.setSpace(this.settings.state.space);
+    }
     active.gesture.attach(this.preview ? undefined : this.view.editor.ui.state.selection[0]);
   }
 
@@ -687,7 +770,27 @@ export class SpatialView {
     const [id] = editor.ui.state.selection;
     const entity = id ? view.entity(id) : undefined;
     const selected = entity !== undefined ? this.roots.get(entity) : undefined;
-    if (selected && id && view.shapes.isEligible(id)) {
+    if (this.terrain && this.settings.state.mode === "3d") {
+      // Batched instances retain their individual mesh as an invisible placement.
+      const surface =
+        selected instanceof Mesh &&
+        ((selected.visible && selected.layers.isEnabled(0)) ||
+          scene.children.some(
+            (item) =>
+              item instanceof InstancedMesh &&
+              item.visible &&
+              item.layers.isEnabled(0) &&
+              item.userData.world === world &&
+              item.userData.entities?.includes(entity),
+          ))
+          ? selected
+          : undefined;
+      const terrainAvailable = this.terrain.show(surface, cameraView);
+      this.settings.set({ terrainAvailable });
+      if (terrainAvailable) this.terrain.draw(active.group);
+      else this.terrain.exit();
+    }
+    if (selected && id && view.shapes.isEligible(id) && !this.terrain?.enabled) {
       this.outline.box.setFromObject(selected);
       active.group.add(this.outline);
     } else this.outline.removeFromParent();
@@ -707,7 +810,7 @@ export class SpatialView {
     const doc = editor.document;
     let count = 0;
     this.physicsBounds.clear();
-    if (doc.kind === "ok") {
+    if (doc.kind === "ok" && !this.terrain?.enabled) {
       for (const { id, components } of doc.resolved.entities.values()) {
         if (!this.view.shapes.isVisible(id)) continue;
         const entity = this.view.entity(id);
@@ -736,12 +839,17 @@ export class SpatialView {
           if (outline) this.physicsBounds.set(entity, new Box3().setFromObject(outline));
           at.copy(pose);
         } else if (components.Transform3D) {
-          const m = app.world.get(entity, GlobalTransform3D);
+          const m = applyPreviewOffset3D(
+            app.world,
+            entity,
+            app.world.get(entity, GlobalTransform3D),
+          );
           at.set(m.m03, m.m13, m.m23);
         } else continue;
         if (
           components.Model3D ||
           components.Primitive3D ||
+          components.Terrain3D ||
           components.Billboard3D ||
           !this.view.shapes.isEligible(id)
         )
@@ -802,7 +910,9 @@ export class SpatialView {
   }
 
   closeDocument() {
+    this.clearOffsets();
     this.cancel();
+    this.terrain?.exit();
     this.roots.clear();
     if (this.preview) {
       this.view.app.get(Assets).release([this.preview.handle]);
@@ -827,11 +937,18 @@ export class SpatialView {
     const { spatial } = this.render;
     if (doc.kind !== "ok" || spatial.kind !== "rendered") return;
     for (const { id, components } of doc.resolved.entities.values()) {
-      const { Model3D: model, ModelAnimation3D: animation, Surface3D: surface } = components;
+      const {
+        Model3D: model,
+        ModelAnimation3D: animation,
+        Surface3D: surface,
+        Outline3D: outline,
+      } = components;
       if (!model) continue;
       const entity = this.view.entity(id);
       if (entity === undefined || !app.world.has(entity, Model3D)) continue;
-      const handle = app.world.getField(entity, Model3D, "source");
+      const handle =
+        app.world.getField(entity, Model3D, "skin") ||
+        app.world.getField(entity, Model3D, "source");
       if (!handle) continue;
       const descriptor = spatial.model(handle);
       if (!descriptor) continue;
@@ -841,6 +958,7 @@ export class SpatialView {
         validateModelSelection3D(location, descriptor, {
           scene,
           clip: String(animation?.clip ?? ""),
+          part: outline?.scope === "subtree" ? undefined : String(outline?.part ?? ""),
           material: surface ? String(surface.slot ?? "") : undefined,
           blend: surface?.alphaMode === "blend",
         });

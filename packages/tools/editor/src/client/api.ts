@@ -42,6 +42,7 @@ export { isCodeEditableExtension } from "./code/store";
 export { issuePlace, issueReason } from "./issues";
 export { PluginErrorBoundary, type PluginErrorBoundaryProps } from "./errorBoundary";
 export { UserError } from "./userError";
+export { documentRevision } from "./documentRevision";
 export type { EntityIcon } from "./entityIcon";
 export { dragFiles, takeOutsideFiles, useFileDrop, type OutsideFiles } from "./assets/drag";
 export { canPlace, createFile, newFile, placeFiles } from "./assets/files";
@@ -97,6 +98,8 @@ export type { Pose, PoseValues } from "./pose";
 export { PlayServiceKey, type PlayService } from "./play/plugin";
 export type { PlayRun } from "./play/run";
 export { useSettledPlay } from "./play/settled";
+export { openSequencePreview, type SequencePreview } from "./play/sequencePreview";
+export type { SequencePicture, SequenceContact } from "./play/sequencePicture";
 export { PendingKeys, pendingKeysFor } from "./pending";
 export { Store, useStore, type Observable } from "./store";
 export { EditCamera } from "./viewport/camera";
@@ -130,6 +133,7 @@ export type {
   Viewport,
   ViewportHandles,
   ViewportInteraction,
+  ViewportOffsets3D,
   ViewportPointer,
   ViewportTool,
 } from "./viewport/types";

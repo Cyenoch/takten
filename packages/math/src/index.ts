@@ -1,5 +1,16 @@
 export * from "./detMath";
-export { heightfieldMesh, type Heightfield3D } from "./heightfield";
+export {
+  editHeightfield,
+  heightfieldAt,
+  heightfieldChangeBounds,
+  heightfieldMesh,
+  heightfieldPeak,
+  heightfieldRayDistance,
+  heightfieldWorldY,
+  updateHeightfieldMesh,
+  type Heightfield3D,
+  type HeightfieldBuffers,
+} from "./heightfield";
 export * from "./locomotion";
 export { createRng } from "./rng";
 export * as v2 from "./vec2";

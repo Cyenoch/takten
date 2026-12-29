@@ -41,6 +41,7 @@ import {
   sceneEntitiesFor,
   presentationOf,
   presentationPart,
+  presentationTransform3D,
   sourceOfPresentation,
   requestSceneChange,
   markPersistent,
@@ -155,6 +156,44 @@ function host(rendered = true, prefab: typeof compiled = compiled) {
   provideScenes(app, [build(room), build(empty)]);
   return { app, component };
 }
+
+test("authored display transforms match a fresh scene through visual parents and game anchors", () => {
+  const documents = documentsFor({
+    [room]: {
+      entities: {
+        root: { Transform3D: { x: 3, scaleY: 2, qx: 1, qw: 1 } },
+        group: { parent: "root" },
+        mount: { parent: "group", Transform3D: { y: 2 }, ...color(3) },
+        visual: { domain: "presentation", parent: "mount", Transform3D: { z: 4, scaleX: -3 } },
+        child: { domain: "presentation", parent: "visual", Transform3D: { x: 5 } },
+        free: {
+          domain: "presentation",
+          Transform3D: { y: -1.25, qy: 0.5, qw: 0.8660254037844385 },
+        },
+      },
+    },
+  });
+  const scene = buildScene(room, { documents, registry });
+  const before = JSON.stringify(scene);
+  const poses = scene.presentation!.entities.map((_, index) =>
+    presentationTransform3D(scene, index),
+  );
+  expect(JSON.stringify(scene)).toBe(before);
+  const app = buildTestApp(
+    createApp({ maxEntities: 8, presentationEntities: 8 })
+      .use(scenesPlugin)
+      .use(transform3D())
+      .component(Tint),
+  );
+  provideScenes(app, [scene]);
+  const visit = enterScene(app, room);
+  app.frame(0);
+  for (const [index, { id }] of scene.presentation!.entities.entries()) {
+    const part = presentationPart(app, visit, id)!;
+    expect(poses[index]).toEqual(sampleTransform3D(app.presentation, part, 1));
+  }
+});
+
 test("reconcile static, persistent and caller displays by visit and full generation across recorded switches and restore", () => {
   const { app } = host();
   const { world, presentation } = app;

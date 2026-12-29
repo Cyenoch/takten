@@ -25,6 +25,7 @@ const PLUGINS: ReadonlyMap<string, string> = new Map([
   ["skinSet", ANIMATION],
   ["sound", "audioPlugin of @takten/audio"],
   ["stateMachine", ANIMATION],
+  ["timeline", ANIMATION],
   ["texture", RENDER],
   ["tilemap", TILEMAP],
   ["tileset", TILEMAP],

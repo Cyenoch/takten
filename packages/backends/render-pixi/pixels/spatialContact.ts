@@ -1,10 +1,17 @@
 import { Camera2D, Camera3D } from "@takten/camera";
-import { Cutaway3D, Environment3D, Light3D, Primitive3D, Surface3D } from "@takten/graphics3d";
+import {
+  Cutaway3D,
+  Environment3D,
+  Interior3D,
+  Light3D,
+  Primitive3D,
+  Surface3D,
+} from "@takten/graphics3d";
 import { addTransform3D } from "@takten/transform";
 import { Effect } from "effect";
 import { Mesh, MeshBasicMaterial, PlaneGeometry } from "three";
 import type { PixiRender } from "../src";
-import { check, shots } from "./report";
+import { check, close, shots } from "./report";
 import { makeApp } from "./scene";
 
 const width = 257;
@@ -14,6 +21,7 @@ export async function spatialContact() {
   let enabled = true;
   const s = await makeApp(width, height, {
     graphics3D: true,
+    presentationEntities: 4,
     aa: "auto",
     contactShadows: () => (enabled ? { maxDistance: 0.5, thickness: 0.09 } : false),
   });
@@ -285,7 +293,19 @@ export async function spatialContact() {
 
     world.set(sun, Light3D, { intensity: 2, castShadow: true });
     world.set(eye, Environment3D, { aoStrength: 1 });
+    world.set(prop, Primitive3D, { edgeShadow: true });
+    const marked = await sample("marked");
+    const room = app.presentation.spawn();
+    addTransform3D(app.presentation, room, { scaleX: 5, scaleY: 4, scaleZ: 2 });
+    app.presentation.add(room, Interior3D, { skyVisibility: 0.5 });
+    // Match the outdoor irradiance so the same crease and silhouette must survive indoors.
+    world.set(ambient, Light3D, { intensity: 1.6 });
     const beforeLoss = await sample("before-loss");
+    check(
+      "indoor lighting preserves contact shadows, ambient occlusion and the marked edge",
+      marked.values[0]! < all.values[0]! && close([beforeLoss.values], [marked.values]),
+      { outdoor: marked.values, indoor: beforeLoss.values },
+    );
     await s.loseGpu();
     await Effect.runPromise(render.prepare("startup"));
     const restored = await sample("after-loss");

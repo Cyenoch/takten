@@ -626,6 +626,72 @@ describe("progress is stored", () => {
 });
 
 describe("R-4: SandboxStorage + Saves Context.Service synchronous CoW checkpoints & fault recovery", () => {
+  test("rejected batches leave room to update a saved slot after reopening the profile", async () => {
+    const { headlessPlatform } = await import("@takten/platform/headless");
+    const { createSandboxStorage, withSandboxPlatform } = await import("@takten/platform/sandbox");
+    const { Saves, savesLayer } = await import("./index");
+    const Page = defineSave("page", 1, Schema.Struct({ n: Schema.Int }));
+    const storage = createSandboxStorage({ maxItemBytes: 1024 });
+    const mutations: string[] = [];
+
+    await runSave(
+      Effect.gen(function* () {
+        const saves = yield* Saves;
+        const writer = yield* saves.openProfile("solo");
+        yield* writer.save(Page, "player", { n: 42 });
+        const saved = storage.capture();
+        mutations.length = 0;
+        for (const region of ["region-a", "region-b"]) {
+          const batch = writer.write((tx) => {
+            tx.save(Page, "player", { n: 0 });
+            for (let i = 0; i < 7; i++) tx.save(Page, `${region}-${i}`, { n: i });
+          });
+          expect(yield* Effect.flip(batch)).toMatchObject({ code: "TOO_LARGE" });
+          expect(storage.entries()).toEqual(saved.entries);
+        }
+        const oversizedPayload = writer.write((tx) => {
+          tx.save(Page, "player", { n: 0 });
+          tx.save(Progress, "inventory", { wins: 1, items: ["区".repeat(400)] });
+        });
+        expect(yield* Effect.flip(oversizedPayload)).toMatchObject({ code: "TOO_LARGE" });
+        expect(mutations).toEqual([]);
+        expect(storage.entries()).toEqual(saved.entries);
+        yield* writer.close();
+
+        const reader = yield* saves.openProfile("solo");
+        expect((yield* reader.list(Page)).map(({ slot }) => slot)).toEqual(["player"]);
+        expect(yield* reader.load(Page, "player")).toMatchObject({
+          status: "ok",
+          value: { n: 42 },
+        });
+        yield* reader.save(Page, "player", { n: 43 });
+        expect(yield* reader.load(Page, "player")).toMatchObject({
+          status: "ok",
+          value: { n: 43 },
+        });
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(savesLayer({ sandbox: true })),
+        Effect.provide(
+          withSandboxPlatform({
+            storage: {
+              ...storage,
+              set(key, value) {
+                mutations.push(key);
+                return storage.set(key, value);
+              },
+              remove(key) {
+                mutations.push(key);
+                return storage.remove(key);
+              },
+            },
+          }),
+        ),
+        Effect.provide(headlessPlatform()),
+      ),
+    );
+  });
+
   test("a save that the Saves service cannot write on its own is logged when the game does not listen", async () => {
     const { buildApp, createApp } = await import("@takten/core");
     const { configureLogging, ringSink } = await import("@takten/log");

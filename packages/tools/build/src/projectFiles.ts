@@ -6,7 +6,8 @@ export const isEffectAsset = (file: string) =>
   /\.(?:vfx|vfxlib|particle|curve|gradient)\.json$/.test(file);
 
 export const isAnimationAsset = (file: string) =>
-  isEffectAsset(file) || /\.(?:(?:clip|machine|skin|skinset)\.json|voxel|glb)$/i.test(file);
+  isEffectAsset(file) ||
+  /\.(?:(?:clip|machine|skin|skinset|timeline)\.json|voxel|glb|lod)$/i.test(file);
 
 function skipsDirectory(name: string): boolean {
   return name.startsWith(".") || name === "node_modules" || name === "dist";
@@ -42,7 +43,7 @@ export function isSharedAdminSource(path: string): boolean {
 /** Project files matching `suffix`, excluding links, generated files, and unreadable child directories. */
 export function listProjectFiles(
   root: string,
-  suffix = /\.(?:json|csv|scene|prefab|messages|voxel)$/,
+  suffix = /\.(?:json|csv|scene|prefab|messages|voxel|lod)$/,
   onUnreadable: (problems: readonly Problem[]) => void = failUnreadable,
   capture?: {
     onDirectory(path: string): void;

@@ -8,6 +8,16 @@ export const spatialLightLimits = {
   high: { lights: 16, localShadows: 4, spotSize: 1024, pointSize: 512, cascades: 4 },
 } as const;
 
+/** Local light capacity for both clustered shading and its all-lights reference. */
+export const clusteredLightLimits = { low: 4, medium: 64, high: 256 } as const;
+
+/** Required occluders have first claim on the same local shadow slots. */
+export const requiredShadowLimits = {
+  low: { localShadows: 1, spotSize: 256, pointSize: 128 },
+  medium: { localShadows: 2, spotSize: 512, pointSize: 256 },
+  high: { localShadows: 4, spotSize: 1024, pointSize: 512 },
+} as const;
+
 /** Contact taps per ray and GTAO steps per side of each half-resolution slice. */
 export const spatialOcclusionLimits = {
   low: { taps: 0, slices: 0, steps: 0 },
@@ -82,13 +92,13 @@ export function pickQuality(caps: GpuCaps): QualityTier {
 
 /** Resolved color/precision profile for a quality tier given hardware half-float capability. */
 export interface QualityRenderProfile {
-  /** Target format for scene/post buffers (`rgba16float` only in Tier 2 with half-float support). */
+  /** Precision of scene and post buffers, including linear spatial highlights before grading. */
   readonly hdrFormat: "rgba8unorm" | "rgba16float";
   /** Target format for Bloom mip chain (Tier 0 forces `rgba8unorm` even when half-float exists). */
   readonly bloomFormat: "rgba8unorm" | "rgba16float";
   /** Target format for 2D light buffer (Tier 0 forces `rgba8unorm` even when half-float exists). */
   readonly lightFormat: "rgba8unorm" | "rgba16float";
-  /** True on Tier 2 (`high`) with half-float targets: runs linear HDR + single Linear->sRGB encode. */
+  /** True when the full scene can retain linear HDR until the display transfer. */
   readonly linearHdr: boolean;
   /** True when 8-bit LDR targets need +-0.5/255 dithering to suppress banding. */
   readonly dither: boolean;
@@ -98,6 +108,7 @@ export interface QualityRenderProfile {
 export function qualityRenderProfile(
   tier: QualityTier,
   halfFloatTargets: boolean,
+  view: "2d" | "3d" = "2d",
 ): QualityRenderProfile {
   if (tier === "low" || !halfFloatTargets) {
     return {
@@ -108,7 +119,9 @@ export function qualityRenderProfile(
       dither: true,
     };
   }
-  if (tier === "medium") {
+  // Spatial lighting and Bloom add radiance before the camera applies exposure.
+  // An 8-bit intermediate would clamp highlights even with a half-float Bloom chain.
+  if (tier === "medium" && view === "2d") {
     return {
       hdrFormat: "rgba8unorm",
       bloomFormat: "rgba16float",

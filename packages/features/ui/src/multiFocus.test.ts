@@ -13,6 +13,7 @@ import {
   Box,
   Column,
   FocusScope,
+  Follow,
   MultiFocusManager,
   Row,
   Scroll,
@@ -114,6 +115,113 @@ function setup(
 }
 
 describe("MultiFocusManager", () => {
+  test("focus requested during construction follows each seat and preserves its scroll", () => {
+    const t = setup();
+    const shown = signal(true);
+    const scopes: UiNode[] = [];
+    const lists: ScrollNode[] = [];
+    t.ui.mount(() =>
+      [0, 1].map((slot) => {
+        // Request order differs from tree order when the channel claims its controls.
+        const last = Box({ height: 30, shrink: 0, focusable: true, autoFocus: true });
+        return (scopes[slot] = Box(
+          { width: 300, height: 100 },
+          (lists[slot] = Scroll({ height: 80 }, [
+            Box({ height: 200, shrink: 0, focusable: true }),
+            Box({
+              height: 30,
+              shrink: 0,
+              focusable: true,
+              focusId: "chosen" + slot,
+              ref: (node) => t.ui.focus.set(node, false),
+            }),
+            () => (shown() ? last : null),
+          ])),
+        ));
+      }),
+    );
+    const seats = ([0, 1] as const).map((playerSlot) =>
+      t.ui.multiFocus.register({ playerSlot, scope: scopes[playerSlot]! }),
+    );
+    t.frames(3);
+    expect(t.ui.focus.focused?.id).toBeUndefined();
+    expect(seats.map((seat) => seat.focus.focused?.focusId)).toEqual(["chosen0", "chosen1"]);
+    expect(lists.map((list) => list.scroll.y())).toEqual([0, 0]);
+    // Recycling the retained row must not replay its initial request on either seat.
+    shown.set(false);
+    t.frames();
+    shown.set(true);
+    t.frames(3);
+    expect(seats.map((seat) => seat.focus.focused?.focusId)).toEqual(["chosen0", "chosen1"]);
+    expect(lists.map((list) => list.scroll.y())).toEqual([0, 0]);
+  });
+
+  test("a concealed seat ends its own confirmation and ignores input until a fresh press", () => {
+    let visible = true;
+    let left!: UiNode;
+    let right!: UiNode;
+    const events: string[] = [];
+    const action = (id: string) =>
+      Box({
+        focusId: id,
+        width: 60,
+        height: 40,
+        onPress: () => events.push(id),
+        onPressEnd: () => events.push(`${id} end`),
+      });
+    const t = setup(() => [
+      Follow(
+        { space: "screen", at: () => (visible ? { x: 120, y: 100 } : undefined) },
+        (left = Box(
+          {
+            onBack() {
+              events.push("back");
+              return true;
+            },
+            onShoulder() {
+              events.push("shoulder");
+              return true;
+            },
+          },
+          action("left"),
+        )),
+      ),
+      (right = Box({}, action("right"))),
+    ]);
+    const seat = t.ui.multiFocus.register({
+      playerSlot: 0,
+      scope: left,
+      navigation: WASD_KEYS,
+      shortcuts: { inspect: { keys: ["KeyR"], onPress: () => void events.push("inspect") } },
+    });
+    const other = t.ui.multiFocus.register({ playerSlot: 1, scope: right, navigation: ARROW_KEYS });
+    t.frames();
+    t.platform.input.emit({ type: "keydown", code: "Enter" });
+    t.platform.input.setGamepads([pad(0, 0)]);
+    t.frames();
+    expect(events).toEqual(["right", "left"]);
+    visible = false;
+    t.frames(3);
+    expect(seat.focus.byId("left")).toBeUndefined();
+    expect(seat.focus.focused).toBeUndefined();
+    expect(seat.focus.shortcutBinding("inspect")).toBeUndefined();
+    expect(other.focus.focused?.pressed).toBe(true);
+    t.key("KeyF");
+    t.key("KeyR");
+    t.key("KeyQ");
+    t.platform.input.setGamepads([pad(0, 0, 5)]);
+    t.frames();
+    visible = true;
+    t.frames(3);
+    expect(seat.focus.shortcutBinding("inspect")?.keys).toEqual(["KeyR"]);
+    expect(events).toEqual(["right", "left", "left end"]);
+    t.platform.input.setGamepads([pad(0)]);
+    t.frames();
+    t.platform.input.emit({ type: "keyup", code: "Enter" });
+    t.key("KeyF");
+    expect(events).toEqual(["right", "left", "left end", "right end", "left", "left end"]);
+  });
+
   test("a seat's Start shortcut opens a visible global focus scope after another seat uses the mouse", () => {
     let left!: UiNode;
     let right!: UiNode;
@@ -444,33 +552,40 @@ describe("MultiFocusManager", () => {
     expect(presses).toBe(1);
   });
 
-  test("closing a scope with the pointer does not arm an unseen confirmation", () => {
-    const open = signal(false);
-    let confirmed = 0;
-    const t = setup(() =>
-      FocusScope({}, () => [
-        Box({
-          autoFocus: true,
-          onPress: () => {
-            confirmed++;
-          },
-        }),
-        Box({ focusable: true }),
-        Show(open, () =>
-          FocusScope({}, () => Box({ width: 80, height: 50, onPress: () => open.set(false) })),
-        ),
-      ]),
-    );
-    t.key("ArrowDown");
-    open.set(true);
-    t.frames();
-    t.pointer("down", 20, 20, 1, "mouse");
-    t.pointer("up", 20, 20, 1, "mouse");
-    expect(open.peek()).toBe(false);
-    t.frames();
-    t.key("Enter");
-    expect(confirmed).toBe(0);
-  });
+  test.each(["pending", "settled"] as const)(
+    "closing a scope with the pointer does not arm a %s choice",
+    (state) => {
+      const open = signal(state === "pending");
+      let confirmed = 0;
+      const t = setup(() =>
+        FocusScope({}, () => [
+          Box({
+            autoFocus: true,
+            onPress: () => {
+              confirmed++;
+            },
+          }),
+          Box({ focusable: true }),
+          Show(open, () =>
+            FocusScope({}, () => Box({ width: 80, height: 50, onPress: () => open.set(false) })),
+          ),
+        ]),
+      );
+      if (state === "settled") {
+        t.key("ArrowDown");
+        open.set(true);
+        t.frames();
+      }
+      t.pointer("down", 20, 20, 1, "mouse");
+      t.pointer("up", 20, 20, 1, "mouse");
+      expect(open.peek()).toBe(false);
+      t.frames();
+      t.key("Enter");
+      expect(confirmed).toBe(0);
+      t.key("Enter");
+      expect(confirmed).toBe(1);
+    },
+  );
 
   test("a nested overlay receives pointer presses while its base scope is inactive", () => {
     let base!: UiNode;

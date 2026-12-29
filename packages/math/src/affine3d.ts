@@ -93,6 +93,22 @@ export function transformPoint(
   return out;
 }
 
+/** Transform a surface normal with the inverse transpose and normalize it in world space. */
+export function transformNormal(
+  out: Vec3,
+  inverse: Readonly<Affine3D>,
+  { x, y, z }: Readonly<Vec3>,
+): Vec3 {
+  const nx = inverse.m00 * x + inverse.m10 * y + inverse.m20 * z;
+  const ny = inverse.m01 * x + inverse.m11 * y + inverse.m21 * z;
+  const nz = inverse.m02 * x + inverse.m12 * y + inverse.m22 * z;
+  const length = Math.sqrt(nx * nx + ny * ny + nz * nz);
+  out.x = nx / length;
+  out.y = ny / length;
+  out.z = nz / length;
+  return out;
+}
+
 /** out = a × b. Either operand can be the destination. */
 export function multiply(out: Affine3D, a: Readonly<Affine3D>, b: Readonly<Affine3D>): Affine3D {
   const { m00, m01, m02, m03, m10, m11, m12, m13, m20, m21, m22, m23 } = b;
@@ -124,23 +140,42 @@ function length(x: number, y: number, z: number): number {
   return Math.sqrt(x * x + y * y + z * z);
 }
 
-/** Signed volume of a nonsingular basis. A negative value reverses winding. */
-export function determinant(m: Readonly<Affine3D>): number {
+function usableDeterminant(m: Readonly<Affine3D>): number | undefined {
   const det =
     m.m00 * (m.m11 * m.m22 - m.m12 * m.m21) +
     m.m01 * (m.m12 * m.m20 - m.m10 * m.m22) +
     m.m02 * (m.m10 * m.m21 - m.m11 * m.m20);
   const volume =
     length(m.m00, m.m10, m.m20) * length(m.m01, m.m11, m.m21) * length(m.m02, m.m12, m.m22);
-  if (!Number.isFinite(det) || Math.abs(det) <= 1e-12 * volume) {
-    throw new Error("Singular or degenerate affine basis");
-  }
+  if (!Number.isFinite(det) || Math.abs(det) <= 1e-12 * volume) return;
+  return det;
+}
+
+/** Test a basis with the same relative tolerance as inversion and decomposition. */
+export function isInvertible(m: Readonly<Affine3D>): boolean {
+  return usableDeterminant(m) !== undefined;
+}
+
+/** Signed volume of a nonsingular basis. A negative value reverses winding. */
+export function determinant(m: Readonly<Affine3D>): number {
+  const det = usableDeterminant(m);
+  if (det === undefined) throw new Error("Singular or degenerate affine basis");
   return det;
 }
 
 export function invert(out: Affine3D, m: Readonly<Affine3D>): Affine3D {
+  return writeInverse(out, m, determinant(m));
+}
+
+/** Return undefined for a degenerate basis, leaving the destination intact. */
+export function tryInvert(out: Affine3D, m: Readonly<Affine3D>): Affine3D | undefined {
+  const det = usableDeterminant(m);
+  if (det === undefined) return;
+  return writeInverse(out, m, det);
+}
+
+function writeInverse(out: Affine3D, m: Readonly<Affine3D>, det: number): Affine3D {
   const { m00, m01, m02, m03, m10, m11, m12, m13, m20, m21, m22, m23 } = m;
-  const det = determinant(m);
   out.m00 = (m11 * m22 - m12 * m21) / det;
   out.m01 = (m02 * m21 - m01 * m22) / det;
   out.m02 = (m01 * m12 - m02 * m11) / det;

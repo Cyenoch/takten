@@ -47,7 +47,14 @@ export class GridGates {
   private readonly straight = new Int32Array(4 * SIDE * SIDE + 1);
   private readonly diagonal = new Int32Array(4 * SIDE * SIDE + 1);
 
-  constructor(private readonly view: GridView) {}
+  private readonly offset: number;
+
+  constructor(
+    private readonly view: GridView,
+    readonly floor: number,
+  ) {
+    this.offset = floor * view.planeSize;
+  }
 
   /** Takes in the map with this number. */
   follow(map: number, costs: Float64Array): void {
@@ -63,6 +70,7 @@ export class GridGates {
     }
     linkEnds.clear();
     for (const cell of new Set(view.links.flatMap((l) => [l.from, l.to]))) {
+      if (cell < this.offset || cell >= this.offset + view.planeSize) continue;
       const block = this.blockOf(cell);
       const ends = linkEnds.get(block);
       if (ends === undefined) linkEnds.set(block, [cell]);
@@ -72,7 +80,7 @@ export class GridGates {
 
   blockOf(cell: number): number {
     const col = cell % this.cols;
-    const row = (cell - col) / this.cols;
+    const row = (cell - this.offset - col) / this.cols;
     return Math.floor(row / SIDE) * this.perRow + Math.floor(col / SIDE);
   }
 
@@ -102,7 +110,7 @@ export class GridGates {
     const top = this.topOf(block);
     const right = Math.min(left + SIDE, cols);
     for (let row = top; row < Math.min(top + SIDE, rows); row++) {
-      out.fill(value, row * cols + left, row * cols + right);
+      out.fill(value, this.offset + row * cols + left, this.offset + row * cols + right);
     }
   }
 
@@ -155,7 +163,7 @@ export class GridGates {
   /** Place of a cell in the arrays of a block. */
   private placeOf(cell: number, block: number): number {
     const col = cell % this.cols;
-    const row = (cell - col) / this.cols;
+    const row = (cell - this.offset - col) / this.cols;
     return (row - this.topOf(block) + 1) * WIDE + col - this.leftOf(block) + 1;
   }
 
@@ -192,7 +200,8 @@ export class GridGates {
       for (let c = 0; c < WIDE; c++) {
         const col = left + c;
         if (col < 0 || col >= cols) continue;
-        if ((costs[cells[row * cols + col] as number] as number) > 0) open[r * WIDE + c] = 1;
+        if ((costs[cells[this.offset + row * cols + col] as number] as number) > 0)
+          open[r * WIDE + c] = 1;
       }
     }
     for (const corner of [0, WIDE - 1, WIDE * (WIDE - 1), WIDE * WIDE - 1]) open[corner] = 0;
@@ -200,7 +209,7 @@ export class GridGates {
 
   private build(index: number, links: readonly number[]): Block {
     const { open, cols } = this;
-    const first = this.topOf(index) * cols + this.leftOf(index);
+    const first = this.offset + this.topOf(index) * cols + this.leftOf(index);
     const cellAt = (place: number) =>
       first + (Math.floor(place / WIDE) - 1) * cols + (place % WIDE) - 1;
     const places: number[] = [];

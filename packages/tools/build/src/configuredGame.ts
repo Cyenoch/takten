@@ -43,11 +43,12 @@ export interface ConfiguredGame {
   readonly startupSubpackages?: readonly string[];
   readonly particles?: { readonly files: boolean; readonly recipes: ReadonlyMap<string, string> };
   readonly graphics3D?: true;
+  readonly fxaa?: true;
+  readonly smaa?: true;
   /** Read from the same target-specific module that provided configure. */
   readonly entry?: NonNullable<Seen["entry"]>;
   readonly pixiRender: readonly (CodePlace & {
     readonly backend: string;
-    readonly aa?: string;
     readonly ssr?: boolean;
   })[];
   readonly defineShader: readonly (CodePlace & {
@@ -94,7 +95,6 @@ const note = {
   pixiRender: (options) => ({
     backend: String(options?.backend ?? "webgl2"),
     ...(options?.ssr && { ssr: true }),
-    ...(options?.aa && { aa: typeof options.aa === "function" ? "auto" : String(options.aa) }),
   }),
   defineShader: (def) => ({ name: String(def.name), hasWgsl: def.wgsl !== undefined }),
   wechatServices: services,
@@ -231,6 +231,8 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
         }),
       ),
       graphics3D: Schema.optionalKey(Schema.Boolean),
+      fxaa: Schema.optionalKey(Schema.Literal(true)),
+      smaa: Schema.optionalKey(Schema.Literal(true)),
       entry: Schema.optionalKey(
         Schema.Struct({
           launch: Schema.Union([
@@ -256,7 +258,6 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
         Schema.Struct({
           ...call,
           backend: Schema.String,
-          aa: Schema.optionalKey(Schema.String),
           ssr: Schema.optionalKey(Schema.Boolean),
         }),
       ),
@@ -587,6 +588,8 @@ export { game, seen };`;
     ...(seen.geometry3D && { geometry3D: seen.geometry3D }),
     ...(seen.transform3D && { transform3D: true }),
     ...(seen.graphics3D && { graphics3D: true }),
+    ...(seen.fxaa && { fxaa: true }),
+    ...(seen.smaa && { smaa: true }),
     ...(seen.animation && { animation: true }),
     ...(seen.visualEffects && { visualEffects: seen.visualEffects }),
     ...(seen.includedEffects && { includedEffects: seen.includedEffects }),

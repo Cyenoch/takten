@@ -183,6 +183,7 @@ function restoreFocusController(
   if (target.focusId !== undefined) {
     const node = focus.byId(target.focusId);
     if (node) {
+      focus.clearPending();
       focus.restoreFocus(node, target.visible);
       return true;
     }
@@ -190,7 +191,9 @@ function restoreFocusController(
     if (blurMissing) focus.restoreFocus(undefined, target.visible);
     return false;
   }
-  focus.restoreFocus(undefined, target.visible);
+  // An empty snapshot cancels queued focus. A missing ID above still allows the new view's default.
+  focus.visible = target.visible;
+  focus.blur();
   return true;
 }
 

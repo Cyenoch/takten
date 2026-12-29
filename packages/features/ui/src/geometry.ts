@@ -147,11 +147,6 @@ function fromParentInto(node: UiNode, px: number, py: number, out: Vec2): boolea
   return true;
 }
 
-function fromParent(node: UiNode, p: Readonly<Vec2>): Vec2 | undefined {
-  const out = { x: 0, y: 0 };
-  return fromParentInto(node, p.x, p.y, out) ? out : undefined;
-}
-
 function toLocalInto(node: UiNode, x: number, y: number, out: Vec2): boolean {
   if (node.parent) {
     if (!toLocalInto(node.parent, x, y, out)) return false;
@@ -192,8 +187,9 @@ export function screenScale(node: UiNode): number {
 
 /** A point of the screen, in UI units, as a position inside the node. */
 export function toLocal(node: UiNode, x: number, y: number): Vec2 {
-  const outer = node.parent ? toLocal(node.parent, x, y) : { x, y };
-  return fromParent(node, outer) ?? { x: Number.NaN, y: Number.NaN };
+  const out = { x, y };
+  if (!toLocalInto(node, x, y, out)) out.x = out.y = Number.NaN;
+  return out;
 }
 
 function boundsOf(corners: readonly Vec2[]): Rect {

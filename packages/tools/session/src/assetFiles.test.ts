@@ -314,6 +314,48 @@ const setBlend = (asset: string, value?: number): SessionRequest => ({
 });
 const BLOB = "assets/blob.png";
 
+test("draft notifications expose only registered asset references and survive incomplete input", async () => {
+  await Bun.write(at(CLIP), clip({ icon: "slime.png" }));
+  let text = clip({ icon: "blob.png", from: { [root]: 0, "missing.png": 1 } });
+  let version = 2;
+  const docs = await ProjectDocuments.open(
+    { root, assetsDir: at("assets") },
+    authoring,
+    () => undefined,
+    {
+      getLiveManagedBuffers: () =>
+        new Map([[CLIP, { text, dirty: true, version, ownerSessionId: "writer", docId: "doc_1" }]]),
+    },
+  );
+  await docs.acquireSourceEdit(CLIP, "writer", 2);
+  const live = new SessionHub(
+    docs,
+    (error) => {
+      throw error;
+    },
+    ["slime.png", "blob.png"],
+  );
+  const statuses: SessionStatus[] = [];
+  const observer = live.connect(
+    (event) => {
+      if (event.type === "hello" || event.type === "status") statuses.push(event.status);
+    },
+    { kind: "user", id: null },
+  );
+  try {
+    expect(statuses[0]?.sourceDraftAssets).toEqual({ [CLIP]: ["blob.png"] });
+    expect(JSON.stringify(statuses[0])).not.toContain(root);
+    text = "{";
+    docs.advanceSourceEditVersion(CLIP, "writer", ++version);
+    live.broadcastStatus();
+    expect(statuses.at(-1)?.sourceDraftAssets).toBeUndefined();
+    expect(statuses.at(-1)?.sourceDrafts?.[CLIP]).toBeDefined();
+  } finally {
+    observer.close();
+    live.dispose();
+  }
+});
+
 async function openWith(
   files: Readonly<Record<string, string>>,
   formats: readonly DataKind[] = authoring.dataKinds,
@@ -673,6 +715,38 @@ test("outside edit to an unrelated field during/after a rename merges cleanly (S
   expect(await send({ type: "save" })).toBeNull();
   expect(JSON.parse(read(CLIP) ?? "")).toEqual({ icon: "slime.png", length: 2, tag: "b" });
   expect(documents.state).toEqual({ unsaved: [], conflicts: [], diskProblems: [] });
+});
+
+test.each([
+  [ROOM, HALL],
+  [HALL, ROOM],
+])("renaming %s to a deleted %s remains replayable, editable and undoable", async (from, to) => {
+  const author = "user:move";
+  await openWith({ [from]: scene({ kept: {} }), [to]: scene({ removed: {} }) });
+  await documents.deleteManagedFiles([to]);
+  const request = {
+    type: "edit",
+    idempotencyKey: "reuse",
+    expectedRevision: (await documents.snapshot()).revision,
+    label: "move",
+    commands: [{ name: "asset.rename", input: { from, to } }],
+  } as const;
+  const plan = await documents.edit({ ...request, type: "preview" }, author);
+  const receipt = await documents.edit(request, author);
+  expect(receipt).toMatchObject({ operation: plan.operation, moved: [{ from, to }] });
+  expect(await documents.edit(request, author)).toEqual({ ...receipt, replay: true });
+  await documents.inspectData(() => undefined);
+  await documents.undo(author);
+  expect(await documents.readFile(from)).toMatchObject({ content: { entities: { kept: {} } } });
+  await documents.redo(author);
+  expect(await documents.readFile(to)).toMatchObject({ content: { entities: { kept: {} } } });
+  await documents.run("entity.create", { file: to, entity: "added" }, author);
+  await documents.saveReviewed({
+    type: "save",
+    files: [to],
+    expectedRevision: (await documents.snapshot()).revision,
+  });
+  expect(JSON.parse(read(to)!).entities).toEqual({ kept: {}, added: {} });
 });
 
 test("path reuse after rename+undo then outside recreate does not invent a conflict (Sol P2)", async () => {

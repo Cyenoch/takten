@@ -896,8 +896,12 @@ export async function spatialLenses() {
           last !== undefined &&
           last.draws > 0 &&
           (tier === "low"
-            ? last.captures === 0 && !!last.skippedSceneInputs?.length
-            : last.captures === 1 && !last.skippedSceneInputs),
+            ? last.captures === 0 &&
+              !!last.skippedSceneInputs?.length &&
+              !last.surfaces?.materials.includes("managedUnlit")
+            : last.captures === 1 &&
+              !last.skippedSceneInputs &&
+              !!last.surfaces?.materials.includes("managedUnlit")),
         cameras,
       );
     }

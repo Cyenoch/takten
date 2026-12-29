@@ -385,12 +385,6 @@ export class MultiFocusManager {
     this.byScope.set(scope, entry);
     this.ui.updateFocusChannels(scope);
 
-    let autoFocusTarget: UiNode | undefined;
-    for (const node of walk(scope)) {
-      if (node !== scope && node.autoFocus && !node.disposed) autoFocusTarget = node;
-    }
-    if (autoFocusTarget) entry.focus.focusWhenReady(autoFocusTarget);
-
     if (scope.owner && !scope.owner.disposed) {
       entry.disposeOwnerHook = createScope((dispose) => {
         onCleanup(() => {

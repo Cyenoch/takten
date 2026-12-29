@@ -46,6 +46,7 @@ export class DecodedMusic implements MusicTrack {
     output: AudioNode,
     buffers: readonly AudioBuffer[],
     trims: readonly (SoundTrim | undefined)[],
+    private readonly onStart?: (options: MusicStart) => void,
   ) {
     this.ctx = ctx;
     this.output = output;
@@ -95,6 +96,7 @@ export class DecodedMusic implements MusicTrack {
     };
     this.playing = playing;
     playing.sources = this.spawnSources(playing, startAt, 0);
+    this.onStart?.(options);
   }
 
   private spawnSources(

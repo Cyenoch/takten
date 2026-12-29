@@ -344,6 +344,7 @@ export function headlessPlatform(options: HeadlessOptions = {}): Layer.Layer<Pla
           },
         },
         storage: {
+          listKeys: () => Effect.sync(() => [...stored.keys()]),
           get: Effect.fn("Platform.storage.get")((key: string) =>
             Effect.sync(() => stored.get(key) ?? null),
           ),

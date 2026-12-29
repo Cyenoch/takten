@@ -10,6 +10,7 @@ import {
   applyDataOps,
   defineCommand,
   emptyInput,
+  getData,
   parseData,
   projectCommands,
   replayLog,
@@ -92,6 +93,38 @@ const failure = (fn: () => unknown): CommandError => {
   throw new Error("expected a CommandError");
 };
 
+test("a data batch edits paths in order without mutating shared inputs or inserted values", () => {
+  const samples = Object.freeze([1, 2, 3]);
+  const file = "layers.grid.json";
+  const original = Object.freeze({ left: samples, right: samples });
+  const data = new Map<string, DataRoot>([[file, original]]);
+  const inserted = Object.freeze({ top: samples });
+  const patched = applyDataOps(data, [
+    { file, path: ["left", "1"], after: 9 },
+    { file, path: ["left", "2"], after: 4 },
+    { file, path: ["left", "1"], after: 8 },
+    { file, path: ["__proto__"], after: inserted },
+    { file, path: ["__proto__", "top", "0"], after: 7 },
+    { file: CAVE, path: [], after: samples },
+    { file: CAVE, path: ["2"], after: 6 },
+  ]);
+  const layer = patched.get(file);
+  expect(getData(layer, ["left"])).toEqual([1, 8, 4]);
+  expect(getData(layer, ["right"])).toBe(samples);
+  expect(getData(layer, ["__proto__", "top"])).toEqual([7, 2, 3]);
+  expect(patched.get(CAVE)).toEqual([1, 2, 6]);
+  expect(data.get(file)).toBe(original);
+  expect(data.has(CAVE)).toBeFalse();
+  expect(inserted.top).toEqual([1, 2, 3]);
+  expect(() =>
+    applyDataOps(patched, [
+      { file, path: ["left", "0"], after: 11 },
+      { file, path: ["left", "1"] },
+    ]),
+  ).toThrow("layers.grid.json has nothing at left > 1");
+  expect(getData(layer, ["left"])).toEqual([1, 8, 4]);
+});
+
 test("two people edit different rows of one chunk, and undo takes back only their own", () => {
   const session = open();
   let client = session.data;
@@ -119,6 +152,44 @@ test("two people edit different rows of one chunk, and undo takes back only thei
   session.undo("user:a");
   session.undo("user:b");
   expect([...session.data]).toEqual([...start]);
+});
+
+test("undo names the first later writer of the row or its containing list, even after restoration", () => {
+  const session = open();
+  const changeRows = (value: string[]) => ({ file: CAVE, path: ["chunks", "0,0"], value });
+  const first = session.run("data.set", changeRows([".#", "#."]), "user:a")!;
+  expect(first.ops).toHaveLength(2);
+  session.run("data.set", row("0,0", 1, ".."), "user:b");
+  session.run("data.set", changeRows([".#", "..", ".."]), "user:c");
+  session.run("data.set", changeRows([".#", "#."]), "user:d");
+  const current = session.data;
+  const conflict = failure(() => session.undoStep(first.id, "user:a"));
+  expect(conflict.code).toBe("CONFLICT");
+  // The first conflicting row is row 0. Only the list edits overlap it.
+  expect(conflict.issues[0]).toMatchObject({
+    file: CAVE,
+    path: "/chunks/0,0/0",
+    message: expect.stringContaining("user:c"),
+  });
+  expect(session.data).toBe(current);
+  session.undo("user:d");
+  session.undo("user:c");
+  expect(failure(() => session.undo("user:a")).message).toContain("user:b");
+});
+
+test("undo of a batch that added lists detects later changes inside them", () => {
+  const session = open();
+  const add = (key: string) => ({
+    name: "data.set",
+    input: { file: CAVE, path: ["chunks", key], value: ["..", ".."] },
+  });
+  session.runBatch([add("a/b"), add("a~1b")], "user:a");
+  session.run("data.set", row("a~1b", 0, "#."), "user:b");
+  const conflict = failure(() => session.undo("user:a"));
+  expect(conflict.issues[0]).toMatchObject({ path: "/chunks/a~01b" });
+  session.undo("user:b");
+  session.undo("user:a");
+  expect(rows(session)).toEqual(cave.chunks);
 });
 
 test("an edit in something that is gone again cannot be redone", () => {

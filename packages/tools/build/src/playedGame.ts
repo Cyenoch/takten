@@ -1,4 +1,5 @@
 import { bytesToBase64 } from "@takten/replay";
+import type { SpatialLightingRequest } from "@takten/render";
 import type { SceneSelection } from "@takten/scene/runtime";
 import { mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
@@ -8,6 +9,7 @@ import sharp from "sharp";
 
 import { buildDevPage } from "./devPage";
 import type { DisplayedFrame } from "./runtime/capturedCameras";
+import type { MovieSound, MovieTiming } from "./runtime/movie";
 import type { PlayAnswer, PlayCalls, PlayInput, PlayState, UiClickTarget } from "./runtime/play";
 import type { EntityQuery } from "./runtime/seeEntities";
 import { resolveScreenshotOutPath } from "./screenshotScript";
@@ -195,6 +197,7 @@ export class PlayedGame {
   static open(
     host: ToolHost | DevServerServices,
     { seed, scene, width, height, outDir }: PlayOptions,
+    movie?: MovieTiming,
   ): Effect.Effect<{ readonly game: PlayedGame; readonly state: PlayState }, unknown, Scope.Scope> {
     return Effect.gen(function* () {
       const services = yield* resolveDevServerServices(host);
@@ -232,10 +235,12 @@ export class PlayedGame {
         { width, height },
         outDir,
       );
-      const query = seed === undefined ? "" : `&seed=${seed}`;
+      const query = new URLSearchParams();
+      if (seed !== undefined) query.set("seed", String(seed));
+      if (movie) query.set("movie", JSON.stringify(movie));
       const state = yield* Effect.tryPromise({
         try: async () => {
-          await view.navigate(new URL(`${root}/?play${query}`, server.url).href);
+          await view.navigate(new URL(`${root}/?play&${query}`, server.url).href);
           await game.ready();
           return game.frames({}, 0);
         },
@@ -422,6 +427,19 @@ export class PlayedGame {
     return captured;
   }
 
+  /** Advance every presentation step, settling sound and glyphs before picture readback. */
+  async movieStep(step: number) {
+    return this.withLog(await this.call<PlayState>("movieStep", [step]));
+  }
+
+  movieSound() {
+    return this.call<MovieSound>("movieSound", []);
+  }
+
+  async moviePcm(offset: number) {
+    return Buffer.from(await this.call<string>("moviePcm", [offset]), "base64");
+  }
+
   /** A png. */
   async picture(): Promise<Uint8Array> {
     return (await this.capture()).bytes;
@@ -443,6 +461,16 @@ export class PlayedGame {
       ? Buffer.from(canvas.png.slice("data:image/png;base64,".length), "base64")
       : await (await this.view.screenshot()).bytes();
     const { width, height } = canvas?.rect ?? this.size;
+    if (
+      canvas &&
+      canvas.rect.x === 0 &&
+      canvas.rect.y === 0 &&
+      width === this.size.width &&
+      height === this.size.height
+    ) {
+      const pixels = await sharp(image).metadata();
+      if (pixels.width === width && pixels.height === height) return { ...frame, bytes: image };
+    }
     const output = sharp(image).resize(width, height, { fit: "fill" });
     if (canvas) {
       const { x, y } = canvas.rect;
@@ -458,12 +486,20 @@ export class PlayedGame {
   }
 
   /** Capture a renderer diagnostic, optionally advancing the run by one display frame. */
-  async measure(advance: boolean) {
-    const { cameras, pending, diagnostic, ...state } = await this.call<
+  async measure(advance: boolean, lighting?: SpatialLightingRequest) {
+    const { cameras, backend, deviceGeneration, pending, diagnostic, ...state } = await this.call<
       Awaited<ReturnType<PlayCalls["measure"]>>
-    >("measure", [advance]);
+    >("measure", lighting ? [advance, lighting] : [advance]);
     await this.withLog(state);
-    return { step: state.step, hash: state.hash, cameras, pending, diagnostic };
+    return {
+      step: state.step,
+      hash: state.hash,
+      cameras,
+      backend,
+      deviceGeneration,
+      pending,
+      diagnostic,
+    };
   }
 
   private async withLog(state: PlayState): Promise<PlayState> {

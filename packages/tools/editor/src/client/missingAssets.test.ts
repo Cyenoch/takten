@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { defineComponent, fixedArray, u32 } from "@takten/ecs";
 import type { DataKind, DataRoot } from "@takten/commands";
+import { authoring as render } from "@takten/render/authoring";
 import { ComponentRegistry } from "@takten/scene";
 import { authoring as sprite } from "@takten/sprite/authoring";
 import { authoring as transform } from "@takten/transform/authoring";
@@ -13,6 +14,29 @@ const FILE = "room.scene";
 const assets = new Set(["barrel.png"]);
 const placesIn = (document: Parameters<typeof missingAssets>[2]) =>
   missingAssets(registry, FILE, document, assets).map(({ path }) => path);
+
+test("a camera target and texture readers need no disk file, while ordinary files still do", () => {
+  const types = new ComponentRegistry({ names: { layer: ["actors"] } })
+    .use(transform, render, sprite)
+    .register(defineComponent("Feed", { images: fixedArray(u32(0), 2), file: u32(0) }), {
+      fields: {
+        images: { asset: "texture", inSteps: false },
+        file: { asset: "font", inSteps: false },
+      },
+    });
+  const target = "target:portrait";
+  const document = {
+    entities: {
+      portrait: { RenderTarget2D: { texture: target } },
+      preview: { Sprite: { texture: target } },
+      panel: { Feed: { images: { "01": target, "02": "gone.png" }, file: target } },
+    },
+  };
+  expect(missingAssets(types, FILE, document, assets).map(({ path }) => path)).toEqual([
+    "/entities/panel/Feed/images/02",
+    "/entities/panel/Feed/file",
+  ]);
+});
 
 test("a file that is gone is reported where the document names it, also in an instance", () => {
   const barrel = { Sprite: { texture: "barrel.png" } };

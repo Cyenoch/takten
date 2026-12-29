@@ -1,7 +1,9 @@
 import {
+  isSpatialDisplayPass,
   planPost,
   postChain,
   qualityRenderProfile,
+  resolveSpatialAA,
   worldOfCamera,
   type QualityTier,
   type RenderGraphBuilder,
@@ -22,7 +24,7 @@ import type { PostRenderer } from "./post";
 import type { Drawable } from "./device";
 import { FullscreenPass } from "./pass";
 import type { TargetPool } from "./pool";
-import { AREA, SEARCH } from "./smaaTables";
+import { AREA, SEARCH } from "@takten/render/aa";
 
 // The game build derives both flags from the configured renderer.
 declare const ENGINE_FXAA: boolean | undefined;
@@ -109,8 +111,8 @@ export class SpatialFilter {
   }
 
   select(mode: SpatialAA, tier: QualityTier, samples: number): AAMode | undefined {
-    if (mode === "off" || (mode === "auto" && samples > 1)) return;
-    const selected = mode === "auto" ? (tier === "low" ? "fxaa" : "smaa") : mode;
+    const selected = resolveSpatialAA(mode, tier, samples);
+    if (!selected) return;
     if ((typeof ENGINE_FXAA === "undefined" || ENGINE_FXAA) && selected === "fxaa") {
       this.fast ??= fxaa();
       return selected;
@@ -142,8 +144,10 @@ export class SpatialFilter {
     if (!mode) return;
     const size = { width: 1, height: 1 };
     const { app, halfFloat } = this.options;
-    const chain = postChain(worldOfCamera(view, app.world), view.camera, tier);
-    const profile = qualityRenderProfile(tier, halfFloat);
+    const chain = postChain(worldOfCamera(view, app.world), view.camera, tier).filter(
+      isSpatialDisplayPass,
+    );
+    const profile = qualityRenderProfile(tier, halfFloat, view.kind);
     const rgba = this.pool.get("aa.rgba", size);
     const gpu = this.renderer.name === "webgpu";
     let output: Texture = this.renderer.view.texture;
@@ -181,7 +185,7 @@ export class SpatialFilter {
         profile.dither && halfFloat
           ? this.pool.get("aa.display", { ...size, format: "rgba16float" })
           : rgba;
-      drawables.push(...this.post.drawables(planPost(chain), display, tier, profile.linearHdr));
+      drawables.push(...this.post.drawables(planPost(chain), display, tier, true));
     }
     if (backdrop) drawables.push(this.backdropCopy.into(output));
     if (gpu) {

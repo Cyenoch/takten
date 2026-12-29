@@ -267,7 +267,7 @@ function validate(camera: EntityId, rig: Rig) {
     fail("offset", "nonzero");
 }
 
-function lookAt(pivot: Vec3, offset: Vec3, prior?: View3D): Affine3D {
+export function lookAt(pivot: Vec3, offset: Vec3, prior?: View3D): Affine3D {
   const length = Math.hypot(offset.x, offset.y, offset.z);
   const x = offset.x / length,
     y = offset.y / length,

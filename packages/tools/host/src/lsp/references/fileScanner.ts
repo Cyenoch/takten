@@ -1,5 +1,6 @@
 import type {
   TsApiModules,
+  TsAsExpression,
   TsCallExpression,
   TsChecker,
   TsElementAccessExpression,
@@ -9,6 +10,8 @@ import type {
   TsPropertyAccessExpression,
   TsSymbol,
   TsType,
+  TsTypeAssertion,
+  TsTypeNode,
 } from "../tsApi";
 import type { CodeLocation, CodeRefConfidence, CodeRefTarget, UnknownCodeReason } from "../types";
 import {
@@ -19,13 +22,16 @@ import {
   TABLES_KEYED_METHODS,
   TABLES_METHODS,
   TABLES_SAFE_METHODS,
+  enclosingChoice,
   ensureTableMeta,
   isConstTypeNode,
   isDeclarationName,
   isInTypePosition,
   makeLocator,
+  staticMemberName,
   stripDisplayAssertions,
   unwrapOuterParensAndSatisfies,
+  valueBranches,
   type CheckerState,
   type LoadedFile,
   type SnapshotMetadata,
@@ -93,24 +99,23 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
   const {
     isObviouslyPrimitiveType,
     followAlias,
+    valueSymbols,
+    moduleValues,
     isTableRefType,
+    isExportedVariableDecl,
     unwrapNullableType,
     isI18nType,
     isTextApiType,
     isTablesServiceType,
-    resolveLoadedTableNameFromType,
-    resolveLoadedTableName,
-    resolveTableNameFromRefExpr,
-    resolveRowTableNameFromType,
+    projectedTables,
+    tableOrigins,
+    resolveLoadedTables,
+    resolveTableSources,
+    resolveRowTables,
     isSetMessageSymbol,
     resolveServiceHolderInfo,
   } = classifiers;
-  const {
-    isConstBindingDecl,
-    isExportedVariableDecl,
-    proveClosedValues,
-    extractDisplayCandidates,
-  } = provenance;
+  const { isConstBindingDecl, proveClosedValues, extractDisplayCandidates } = provenance;
 
   checkAborted();
   const { sf, display, project } = loaded;
@@ -144,6 +149,48 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
     });
   };
 
+  const consumedTableRefArgs = new Set<TsNode>();
+  const isConsumedTableRef = async (node: TsNode) => {
+    const value = enclosingChoice(node, ast);
+    if (consumedTableRefArgs.has(value)) return true;
+    if (!(await classifiers.isTableArgument(loaded, value))) return false;
+    consumedTableRefArgs.add(value);
+    return true;
+  };
+
+  const reportTableValue = async (target: TsSymbol, node: TsNode) => {
+    const ids = state.tableIdsSymbols.get(target);
+    if (ids) {
+      for (const table of ids) {
+        addUnknown(
+          "table-rows",
+          "collection-access",
+          `Table ID list for "${table}" is read directly`,
+          node,
+          table,
+        );
+      }
+    } else if (state.tableRefSymbols.has(target)) {
+      if (await isConsumedTableRef(node)) return;
+      const table = state.tableRefSymbols.get(target)?.name;
+      addUnknown(
+        "table-rows",
+        "table-escape",
+        `Table descriptor${table ? ` "${table}"` : ""} escapes direct Tables API call`,
+        node,
+        table,
+      );
+    }
+  };
+
+  const reportModuleUse = async (target: TsSymbol, node: TsNode) => {
+    for (const value of await moduleValues(checker, target, node))
+      await reportTableValue(value, node);
+  };
+
+  // Only suppress contextual guesses for ambiguous reads. A known descriptor can
+  // intentionally depend on another table's ID type as well as its own keys.
+  const ambiguousKeys = new Set<TsNode>();
   const analyzeKeyArg = async (arg: TsExpression, spec: TargetSpec): Promise<void> => {
     const { start, end, loc } = locOf(arg);
     const knownKeys: ReadonlySet<string> =
@@ -216,12 +263,19 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
 
   // Single-pass AST node collection
   const calls: TsCallExpression[] = [];
-  const propAccesses: TsPropertyAccessExpression[] = [];
-  const elemAccesses: TsElementAccessExpression[] = [];
+  const members: (TsPropertyAccessExpression | TsElementAccessExpression)[] = [];
   const bindingPatterns: TsObjectBindingPattern[] = [];
   const identifiers: TsNode[] = [];
-  const assertions: TsNode[] = [];
-  const bareLiterals: TsExpression[] = [];
+  const assertions: (TsAsExpression | TsTypeAssertion)[] = [];
+  const knownAllStrings = new Set<string>(index.knownMessageKeys);
+  for (const meta of index.knownTables.values()) {
+    for (const id of meta.rowIds) knownAllStrings.add(id);
+  }
+
+  const candidateLiterals: { lit: import("typescript/ast").StringLiteralLikeNode; key: TsNode }[] =
+    [];
+  const keyCalls = new Set<TsCallExpression>();
+  const declaredKeys = new Map<import("typescript/ast").ArrayLiteralExpression, string>();
   const newExprs: import("typescript/ast").NewExpression[] = [];
   const instanceExprCandidates: TsExpression[] = [];
 
@@ -238,24 +292,48 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
       node.kind === ast.SyntaxKind.ThisKeyword
     ) {
       instanceExprCandidates.push(node as TsExpression);
-    } else if (ast.isPropertyAccessExpression(node)) {
-      propAccesses.push(node);
-    } else if (ast.isElementAccessExpression(node)) {
-      elemAccesses.push(node);
+    } else if (ast.isPropertyAccessExpression(node) || ast.isElementAccessExpression(node)) {
+      // Visit a receiver before its column, including mixed dot/index chains.
+      node.forEachChild(collect);
+      members.push(node);
+      return;
     } else if (ast.isObjectBindingPattern(node)) {
       bindingPatterns.push(node);
     } else if (ast.isIdentifier(node)) {
       identifiers.push(node);
     } else if (ast.isAsExpression(node) || ast.isTypeAssertion(node)) {
       if (!isConstTypeNode(node.type, ast)) assertions.push(node);
-    } else if (ast.isStringLiteral(node) || ast.isNoSubstitutionTemplateLiteral(node)) {
-      bareLiterals.push(node);
+    } else if (ast.isArrayLiteralExpression(node)) {
+      const table = state.declaredKeyLists.get(node);
+      if (table) declaredKeys.set(node, table);
+    } else if (ast.isStringLiteralLikeNode(node) && knownAllStrings.has(node.text)) {
+      if (isInTypePosition(node, ast) || isDeclarationName(node, ast)) return;
+      const parent = node.parent;
+      if (
+        (ast.isAsExpression(parent) || ast.isTypeAssertion(parent)) &&
+        !isConstTypeNode(parent.type, ast)
+      )
+        return;
+      let key: TsNode = node;
+      while (
+        ast.isParenthesizedExpression(key.parent) ||
+        valueBranches(key.parent, ast)?.includes(key)
+      ) {
+        key = key.parent;
+      }
+      candidateLiterals.push({ lit: node, key });
+      if (ast.isCallExpression(key.parent)) keyCalls.add(key.parent);
     }
     node.forEachChild(collect);
   };
   sf.forEachChild(collect);
+  for (const [list, table] of declaredKeys) {
+    for (const key of list.elements) {
+      checkAborted();
+      await analyzeKeyArg(key, { kind: "table-row", table });
+    }
+  }
 
-  const consumedTableRefArgs = new Set<TsNode>();
   const consumedCalleeNodes = new Set<TsNode>();
   const consumedByIdExprs = new Set<TsNode>();
   for (const newExpr of newExprs) {
@@ -274,9 +352,13 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
     }
     batchTypeNodeSet.add(call);
   }
-  for (const propAccess of propAccesses) batchTypeNodeSet.add(propAccess.expression);
-  for (const elemAccess of elemAccesses) batchTypeNodeSet.add(elemAccess.expression);
-  for (const pattern of bindingPatterns) batchTypeNodeSet.add(pattern);
+  for (const member of members) batchTypeNodeSet.add(member.expression);
+  for (const pattern of bindingPatterns) {
+    batchTypeNodeSet.add(pattern);
+    if (ast.isVariableDeclaration(pattern.parent) && pattern.parent.initializer) {
+      batchTypeNodeSet.add(pattern.parent.initializer);
+    }
+  }
   for (const instExpr of instanceExprCandidates) batchTypeNodeSet.add(instExpr);
 
   const batchTypeNodes = [...batchTypeNodeSet];
@@ -295,11 +377,25 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
     return t;
   };
 
+  const rowReads = new Map<TsNode, string | null>();
+  const markUnknownCollection = (node: TsNode) => {
+    const outer = unwrapOuterParensAndSatisfies(node, ast);
+    const member = outer.parent;
+    if (
+      (ast.isPropertyAccessExpression(member) || ast.isElementAccessExpression(member)) &&
+      member.expression === outer
+    ) {
+      rowReads.set(member, null);
+      if (ast.isElementAccessExpression(member)) ambiguousKeys.add(member.argumentExpression);
+    }
+  };
+
   const handleByIdResult = async (byIdExpr: TsNode, table: string): Promise<void> => {
     const outer = unwrapOuterParensAndSatisfies(byIdExpr, ast);
     const parent = outer.parent;
     if (parent && ast.isPropertyAccessExpression(parent) && parent.expression === outer) {
       consumedByIdExprs.add(parent);
+      rowReads.set(parent, table);
       const { start, end, loc } = locOf(parent.name);
       recordSite(
         { kind: "table-row", table, key: parent.name.text },
@@ -313,6 +409,7 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
     }
     if (parent && ast.isElementAccessExpression(parent) && parent.expression === outer) {
       consumedByIdExprs.add(parent);
+      rowReads.set(parent, table);
       await analyzeKeyArg(parent.argumentExpression, { kind: "table-row", table });
       return;
     }
@@ -325,6 +422,61 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
     );
   };
 
+  // A read's actual source takes precedence over a structurally compatible row type.
+  const rowTableAt = async (node: TsNode, type: TsType | undefined) => {
+    if (rowReads.has(node)) return rowReads.get(node);
+    const owners = await resolveRowTables(checker, type);
+    if (!owners) return undefined;
+    const tables = new Set<string>();
+    for (const origin of await tableOrigins(checker, node)) {
+      if (!("kind" in origin)) continue;
+      if (rowReads.has(origin)) {
+        const table = rowReads.get(origin);
+        if (!table) return null;
+        tables.add(table);
+      } else {
+        if (ast.isPropertyAccessExpression(origin) || ast.isElementAccessExpression(origin)) {
+          const source = await projectedTables(checker, origin.expression);
+          if (source) {
+            if (!source.complete) return null;
+            for (const name of source.tables) tables.add(name);
+            continue;
+          }
+        }
+        const inferred =
+          origin === node ? owners : await resolveRowTables(checker, await getTypeOfNode(origin));
+        for (const table of inferred ?? owners) tables.add(table);
+      }
+    }
+    if (tables.size === 1) return tables.values().next().value;
+    for (const table of tables) {
+      addUnknown(
+        "table-columns",
+        "dynamic-property",
+        "Row type belongs to multiple tables",
+        node,
+        table,
+      );
+    }
+    return null;
+  };
+
+  const loadedTableAt = async (node: TsNode, type: TsType | undefined) => {
+    const owners = await resolveLoadedTables(checker, type, node);
+    if (!owners?.tables.length) return undefined;
+    if (owners.complete && owners.tables.length === 1) return owners.tables[0];
+    for (const table of owners.tables) {
+      addUnknown(
+        "table-rows",
+        "table-escape",
+        `Loaded table selection may read "${table}"`,
+        node,
+        table,
+      );
+    }
+    return null;
+  };
+
   // Stage 1: Analyze CallExpressions
   const unconsumedDirectCallees: TsNode[] = [];
   for (const call of calls) {
@@ -333,12 +485,7 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
     while (ast.isParenthesizedExpression(callee)) callee = callee.expression;
 
     if (ast.isPropertyAccessExpression(callee) || ast.isElementAccessExpression(callee)) {
-      const methodName = ast.isPropertyAccessExpression(callee)
-        ? callee.name.text
-        : ast.isStringLiteral(callee.argumentExpression) ||
-            ast.isNoSubstitutionTemplateLiteral(callee.argumentExpression)
-          ? callee.argumentExpression.text
-          : null;
+      const methodName = staticMemberName(callee, ast);
       if (methodName !== null) {
         const recvType = await getTypeOfNode(callee.expression);
 
@@ -367,14 +514,51 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
           const refArg = call.arguments[0];
           if (refArg) {
             consumedTableRefArgs.add(refArg);
-            const table = await resolveTableNameFromRefExpr(checker, refArg);
-            if (!table) {
+            const sources = await resolveTableSources(checker, refArg);
+            const tables = [...new Set(sources?.map((source) => source.name))];
+            const table = tables.length === 1 ? tables[0] : undefined;
+            if (TABLES_KEYED_METHODS.has(methodName)) {
+              if (methodName !== "has") rowReads.set(call, table ?? null);
+              if (sources && !table && call.arguments[1]) ambiguousKeys.add(call.arguments[1]);
+            } else if (!table) {
+              markUnknownCollection(call);
+            }
+            if (!sources) {
               addUnknown(
                 "table-rows",
                 "table-escape",
                 `tables.${methodName}() called with dynamic or unresolved table descriptor`,
                 refArg,
               );
+              continue;
+            }
+            // Main status checks validate the full key set. Subpackage status only
+            // checks the binding, and generated descriptors follow CSV changes.
+            for (const source of sources) {
+              if (
+                !source.dynamicKeys ||
+                (methodName === "isLoaded" && source.dynamicKeys === "subpackage")
+              )
+                continue;
+              addUnknown(
+                "table-rows",
+                "collection-access",
+                `Table "${source.name}" requires an unresolved key list`,
+                refArg,
+                source.name,
+              );
+            }
+            if (methodName === "isLoaded") continue;
+            if (!table) {
+              for (const candidate of tables) {
+                addUnknown(
+                  "table-rows",
+                  "table-escape",
+                  `tables.${methodName}() may use "${candidate}"`,
+                  refArg,
+                  candidate,
+                );
+              }
               continue;
             }
             if (TABLES_KEYED_METHODS.has(methodName)) {
@@ -389,6 +573,22 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
               } else {
                 const keyArg = call.arguments[1];
                 if (keyArg) await analyzeKeyArg(keyArg, { kind: "table-row", table });
+              }
+            } else if (methodName === "load") {
+              // Only a yielded effect exposes the loaded instance to the escape checks below.
+              const parent = enclosingChoice(call, ast).parent;
+              if (
+                !ast.isYieldExpression(parent) &&
+                !ast.isExpressionStatement(parent) &&
+                !ast.isVoidExpression(parent)
+              ) {
+                addUnknown(
+                  "table-rows",
+                  "table-escape",
+                  `Load of "${table}" escapes direct consumption`,
+                  call,
+                  table,
+                );
               }
             } else if (methodName === "byId") {
               await handleByIdResult(call, table);
@@ -424,10 +624,17 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
         }
 
         if (TABLES_KEYED_METHODS.has(methodName) || TABLES_COLLECTION_METHODS.has(methodName)) {
-          const loadedTable = await resolveLoadedTableName(checker, recvType, callee.expression);
+          const loadedTable = await loadedTableAt(callee.expression, recvType);
+          if (loadedTable === null) {
+            consumedCalleeNodes.add(callee);
+            rowReads.set(call, null);
+            if (call.arguments[0]) ambiguousKeys.add(call.arguments[0]);
+            continue;
+          }
           if (loadedTable) {
             consumedCalleeNodes.add(callee);
             if (TABLES_KEYED_METHODS.has(methodName)) {
+              if (methodName !== "has") rowReads.set(call, loadedTable);
               if (call.arguments.length > 1) {
                 addUnknown(
                   "table-rows",
@@ -455,6 +662,20 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
       }
     }
 
+    // A detached or projected method can retain one branch's signature. Its escape is
+    // checked separately, and neither its result nor its argument identifies a unique table.
+    if (
+      call.arguments.length &&
+      (keyCalls.has(call) || (await resolveRowTables(checker, await getTypeOfNode(call))))
+    ) {
+      const sources = await projectedTables(checker, call.expression);
+      if (sources && (!sources.complete || sources.tables.length > 1)) {
+        rowReads.set(call, null);
+        for (const argument of call.arguments) ambiguousKeys.add(argument);
+        continue;
+      }
+    }
+
     if (ast.isIdentifier(callee) || ast.isPropertyAccessExpression(callee)) {
       unconsumedDirectCallees.push(callee);
     }
@@ -478,230 +699,153 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
     }
   }
 
-  // Stage 2: Analyze PropertyAccessExpressions
-  const nsPropCandidates: TsPropertyAccessExpression[] = [];
-  for (const propAccess of propAccesses) {
+  // Stage 2: Resolve reads and escapes in receiver order.
+  const valueAccesses: TsNode[] = calls.filter(
+    (call) => call.expression.kind === ast.SyntaxKind.ImportKeyword,
+  );
+  for (const member of members) {
     checkAborted();
-    const propName = propAccess.name.text;
-    const recvType = await getTypeOfNode(propAccess.expression);
-
-    if (!consumedCalleeNodes.has(propAccess)) {
-      if (I18N_SENSITIVE_PROPS.has(propName) && (await isI18nType(checker, recvType))) {
-        addUnknown(
-          "messages",
-          "method-escape",
-          `i18n.${propName} is unbound or escapes direct invocation`,
-          propAccess,
-        );
+    if (consumedCalleeNodes.has(member) || consumedByIdExprs.has(member)) continue;
+    const indexed = ast.isElementAccessExpression(member);
+    const name = staticMemberName(member, ast);
+    const recvType = await getTypeOfNode(member.expression);
+    if (
+      (indexed || (name && I18N_SENSITIVE_PROPS.has(name))) &&
+      (await isI18nType(checker, recvType))
+    ) {
+      addUnknown(
+        "messages",
+        "method-escape",
+        indexed
+          ? "Computed or unbound element access on i18n instance"
+          : `i18n.${name} is unbound or escapes direct invocation`,
+        member,
+      );
+      continue;
+    }
+    if ((indexed || name === "message") && (await isTextApiType(checker, recvType))) {
+      addUnknown(
+        "messages",
+        "method-escape",
+        indexed
+          ? "Computed or unbound element access on TextApi instance"
+          : "TextApi.message is unbound or escapes direct invocation",
+        member,
+      );
+      continue;
+    }
+    if (
+      (indexed || (name && TABLES_METHODS.has(name) && !TABLES_SAFE_METHODS.has(name))) &&
+      (await isTablesServiceType(checker, recvType))
+    ) {
+      addUnknown(
+        "table-rows",
+        "method-escape",
+        indexed
+          ? "Computed or unbound element access on Tables service"
+          : `tables.${name} is unbound or escapes direct invocation`,
+        member,
+      );
+      continue;
+    }
+    if (name === null || LOADED_TABLE_SENSITIVE_PROPS.has(name)) {
+      const table = await loadedTableAt(member.expression, recvType);
+      if (table === null) {
+        markUnknownCollection(member);
         continue;
       }
-      if (propName === "message" && (await isTextApiType(checker, recvType))) {
-        addUnknown(
-          "messages",
-          "method-escape",
-          "TextApi.message is unbound or escapes direct invocation",
-          propAccess,
-        );
-        continue;
-      }
-      if (
-        TABLES_METHODS.has(propName) &&
-        !TABLES_SAFE_METHODS.has(propName) &&
-        (await isTablesServiceType(checker, recvType))
-      ) {
-        addUnknown(
-          "table-rows",
-          "method-escape",
-          `tables.${propName} is unbound or escapes direct invocation`,
-          propAccess,
-        );
-        continue;
-      }
-      if (LOADED_TABLE_SENSITIVE_PROPS.has(propName)) {
-        const loadedTable = await resolveLoadedTableName(checker, recvType, propAccess.expression);
-        if (loadedTable) {
-          if (propName === "byId") {
-            await handleByIdResult(propAccess, loadedTable);
-          } else if (TABLES_COLLECTION_METHODS.has(propName)) {
-            addUnknown(
-              "table-rows",
-              "collection-access",
-              `loaded.${propName} reads the entire "${loadedTable}" row collection`,
-              propAccess,
-              loadedTable,
-            );
-          } else if (TABLES_KEYED_METHODS.has(propName)) {
-            addUnknown(
-              "table-rows",
-              "method-escape",
-              `loaded.${propName} for "${loadedTable}" is unbound or escapes direct invocation`,
-              propAccess,
-              loadedTable,
-            );
-          }
-          continue;
+      if (table) {
+        if (name === "byId") {
+          await handleByIdResult(member, table);
+        } else if (name && TABLES_COLLECTION_METHODS.has(name)) {
+          addUnknown(
+            "table-rows",
+            "collection-access",
+            `loaded.${name} reads the entire "${table}" row collection`,
+            member,
+            table,
+          );
+        } else {
+          addUnknown(
+            "table-rows",
+            "method-escape",
+            name
+              ? `loaded.${name} for "${table}" is unbound or escapes direct invocation`
+              : `Computed or unbound element access on LoadedTable "${table}"`,
+            member,
+            table,
+          );
         }
+        continue;
       }
     }
 
-    if (consumedByIdExprs.has(propAccess)) continue;
-
-    const rowTable = await resolveRowTableNameFromType(checker, recvType);
+    const rowTable = await rowTableAt(member.expression, recvType);
     if (rowTable) {
-      const meta = ensureTableMeta(index.knownTables, rowTable);
-      const nonNullRecv = recvType
-        ? ((await checker.getNonNullableType(recvType)) ?? recvType)
-        : undefined;
-      const propSym = nonNullRecv
-        ? await checker.getPropertyOfType(nonNullRecv, propName)
-        : undefined;
-      if (meta.columns.has(propName) || propSym) {
-        const { start, end, loc } = locOf(propAccess.name);
-        recordSite(
-          { kind: "table-column", table: rowTable, column: propName },
-          "confirmed",
-          display,
-          start,
-          end,
-          loc,
-        );
+      if (indexed) {
+        await analyzeKeyArg(member.argumentExpression, { kind: "table-column", table: rowTable });
+      } else {
+        const column = member.name.text;
+        const meta = ensureTableMeta(index.knownTables, rowTable);
+        const nonNull = await checker.getNonNullableType(recvType);
+        if (meta.columns.has(column) || (await checker.getPropertyOfType(nonNull, column))) {
+          const { start, end, loc } = locOf(member.name);
+          recordSite(
+            { kind: "table-column", table: rowTable, column },
+            "confirmed",
+            display,
+            start,
+            end,
+            loc,
+          );
+        }
       }
       continue;
     }
 
-    if (
-      !consumedCalleeNodes.has(propAccess) &&
-      !consumedTableRefArgs.has(propAccess) &&
-      !consumedTableRefArgs.has(unwrapOuterParensAndSatisfies(propAccess, ast)) &&
-      !isObviouslyPrimitiveType(recvType) &&
-      !isInTypePosition(propAccess, ast)
-    ) {
-      nsPropCandidates.push(propAccess);
+    if (name !== null) {
+      if (
+        !consumedTableRefArgs.has(unwrapOuterParensAndSatisfies(member, ast)) &&
+        !isObviouslyPrimitiveType(recvType) &&
+        !isInTypePosition(member, ast)
+      )
+        valueAccesses.push(member);
+    } else {
+      const receiver = await recvType.getSymbol();
+      if (receiver && receiver.flags & asyncApi.SymbolFlags.Module) {
+        const setMessage = await checker.getMemberInModuleExports(receiver, "setMessage");
+        if (setMessage && (await isSetMessageSymbol(checker, setMessage))) {
+          addUnknown(
+            "messages",
+            "method-escape",
+            "Computed or unbound element access on module exporting setMessage",
+            member,
+          );
+        }
+        await reportModuleUse(receiver, member.expression);
+      }
     }
   }
 
-  if (nsPropCandidates.length > 0) {
-    const propSyms = await checker.getSymbolAtLocation(nsPropCandidates);
-    for (let i = 0; i < nsPropCandidates.length; i++) {
+  // Stage 3: Dot access, literal indexing and import() can all select or expose the same export.
+  if (valueAccesses.length) {
+    const targets = await valueSymbols(checker, valueAccesses);
+    for (const [i, target] of targets.entries()) {
       checkAborted();
-      const propAccess = nsPropCandidates[i]!;
-      const propSym = propSyms[i];
-      if (!propSym) continue;
-      const propTarget = (await followAlias(checker, propSym)) ?? propSym;
-      if (await isSetMessageSymbol(checker, propTarget)) {
+      if (!target) continue;
+      const node = valueAccesses[i]!;
+      if (await isSetMessageSymbol(checker, target)) {
         addUnknown(
           "messages",
           "method-escape",
           "setMessage is unbound or escapes direct invocation",
-          propAccess,
+          node,
         );
-        continue;
+      } else if (target.flags & asyncApi.SymbolFlags.Module) {
+        await reportModuleUse(target, node);
+      } else {
+        await reportTableValue(target, node);
       }
-      const idsTable = state.tableIdsSymbols.get(propTarget);
-      if (idsTable) {
-        addUnknown(
-          "table-rows",
-          "collection-access",
-          `Table ID list for "${idsTable}" is read directly`,
-          propAccess,
-          idsTable,
-        );
-        continue;
-      }
-      const refTable = state.tableRefSymbols.get(propTarget);
-      if (refTable) {
-        addUnknown(
-          "table-rows",
-          "table-escape",
-          `Table descriptor "${refTable}" escapes direct Tables API call`,
-          propAccess,
-          refTable,
-        );
-      }
-    }
-  }
-
-  // Stage 3: Analyze ElementAccessExpressions
-  for (const elemAccess of elemAccesses) {
-    checkAborted();
-    if (consumedCalleeNodes.has(elemAccess) || consumedByIdExprs.has(elemAccess)) continue;
-    const recvType = await getTypeOfNode(elemAccess.expression);
-
-    if (await isI18nType(checker, recvType)) {
-      addUnknown(
-        "messages",
-        "method-escape",
-        "Computed or unbound element access on i18n instance",
-        elemAccess,
-      );
-      continue;
-    }
-    if (await isTextApiType(checker, recvType)) {
-      addUnknown(
-        "messages",
-        "method-escape",
-        "Computed or unbound element access on TextApi instance",
-        elemAccess,
-      );
-      continue;
-    }
-    if (await isTablesServiceType(checker, recvType)) {
-      addUnknown(
-        "table-rows",
-        "method-escape",
-        "Computed or unbound element access on Tables service",
-        elemAccess,
-      );
-      continue;
-    }
-    const loadedTable = await resolveLoadedTableName(checker, recvType, elemAccess.expression);
-    if (loadedTable) {
-      addUnknown(
-        "table-rows",
-        "method-escape",
-        `Computed or unbound element access on LoadedTable "${loadedTable}"`,
-        elemAccess,
-        loadedTable,
-      );
-      continue;
-    }
-
-    const recvSym = await checker.getSymbolAtLocation(elemAccess.expression);
-    const recvTarget = recvSym ? await followAlias(checker, recvSym) : null;
-    if (recvTarget && (recvTarget.flags & asyncApi.SymbolFlags.Module) !== 0) {
-      const setMsgMember = await checker.getMemberInModuleExports(recvTarget, "setMessage");
-      if (setMsgMember && (await isSetMessageSymbol(checker, setMsgMember))) {
-        addUnknown(
-          "messages",
-          "method-escape",
-          "Computed or unbound element access on module exporting setMessage",
-          elemAccess,
-        );
-        continue;
-      }
-      const exportsMap = await recvTarget.getExports();
-      for (const expSym of exportsMap.values()) {
-        const expTarget = (await followAlias(checker, expSym)) ?? expSym;
-        const refTable = state.tableRefSymbols.get(expTarget);
-        const idsTable = state.tableIdsSymbols.get(expTarget);
-        if (refTable || idsTable) {
-          addUnknown(
-            "table-rows",
-            "table-escape",
-            `Computed or unbound element access on module exporting table "${refTable ?? idsTable}"`,
-            elemAccess,
-            refTable ?? idsTable,
-          );
-        }
-      }
-    }
-
-    const rowTable = await resolveRowTableNameFromType(checker, recvType);
-    if (rowTable) {
-      await analyzeKeyArg(elemAccess.argumentExpression, {
-        kind: "table-column",
-        table: rowTable,
-      });
     }
   }
 
@@ -714,12 +858,15 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
     const isI18n = await isI18nType(checker, targetType);
     const isText = !isI18n && (await isTextApiType(checker, targetType));
     const isTables = !isI18n && !isText && (await isTablesServiceType(checker, targetType));
+    const source = ast.isVariableDeclaration(pattern.parent)
+      ? (pattern.parent.initializer ?? pattern)
+      : pattern;
     const loadedTable =
-      !isI18n && !isText && !isTables ? await resolveLoadedTableName(checker, targetType) : null;
-    const rowTable =
-      !isI18n && !isText && !isTables && !loadedTable
-        ? await resolveRowTableNameFromType(checker, targetType)
+      !isI18n && !isText && !isTables
+        ? await loadedTableAt(source, await getTypeOfNode(source))
         : null;
+    const rowTable =
+      !isI18n && !isText && !isTables && !loadedTable ? await rowTableAt(source, targetType) : null;
 
     if (!isI18n && !isText && !isTables && !loadedTable && !rowTable) continue;
 
@@ -913,7 +1060,7 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
   }
 
   const memberInstanceCandidates: TsExpression[] = [];
-  for (const member of [...propAccesses, ...elemAccesses]) {
+  for (const member of members) {
     if (isInTypePosition(member, ast)) continue;
     if (consumedCalleeNodes.has(member) || consumedByIdExprs.has(member)) continue;
     const outer = unwrapOuterParensAndSatisfies(member, ast);
@@ -957,29 +1104,18 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
   }
 
   if (filteredIdentifiers.length > 0) {
-    const idSyms = await checker.getSymbolAtLocation(filteredIdentifiers);
-    const uniqueRawSyms = new Set<TsSymbol>();
-    for (const s of idSyms) {
-      if (s) uniqueRawSyms.add(s);
-    }
-    const targetBySym = new Map<TsSymbol, TsSymbol>();
-    await Promise.all(
-      [...uniqueRawSyms].map(async (sym) => {
-        const target = (await followAlias(checker, sym)) ?? sym;
-        targetBySym.set(sym, target);
-      }),
-    );
-
-    type IdSymKind = "setMessage" | "tableIds" | "tableRef" | "instance" | "maybeNarrowed" | "none";
+    const idSyms = await valueSymbols(checker, filteredIdentifiers);
+    type IdSymKind = "setMessage" | "tableValue" | "module" | "instance" | "maybeNarrowed" | "none";
     const symKindByTarget = new Map<TsSymbol, IdSymKind>();
     const targetsNeedingType: TsSymbol[] = [];
-    for (const target of new Set(targetBySym.values())) {
+    for (const target of new Set(idSyms)) {
+      if (!target) continue;
       if (await isSetMessageSymbol(checker, target)) {
         symKindByTarget.set(target, "setMessage");
-      } else if (state.tableIdsSymbols.has(target)) {
-        symKindByTarget.set(target, "tableIds");
-      } else if (state.tableRefSymbols.has(target)) {
-        symKindByTarget.set(target, "tableRef");
+      } else if (state.tableIdsSymbols.has(target) || state.tableRefSymbols.has(target)) {
+        symKindByTarget.set(target, "tableValue");
+      } else if (target.flags & asyncApi.SymbolFlags.Module) {
+        symKindByTarget.set(target, "module");
       } else if ((target.flags & asyncApi.SymbolFlags.Class) !== 0) {
         symKindByTarget.set(target, "none");
       } else {
@@ -1007,14 +1143,14 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
             return;
           }
           if (await isTableRefType(checker, symType)) {
-            symKindByTarget.set(target, "tableRef");
+            symKindByTarget.set(target, "maybeNarrowed");
             return;
           }
           if (
             (await isI18nType(checker, symType)) ||
             (await isTextApiType(checker, symType)) ||
             (await isTablesServiceType(checker, symType)) ||
-            Boolean(await resolveLoadedTableNameFromType(checker, symType)) ||
+            Boolean((await resolveLoadedTables(checker, symType))?.tables.length) ||
             Boolean(await resolveServiceHolderInfo(checker, symType))
           ) {
             symKindByTarget.set(target, "instance");
@@ -1035,9 +1171,8 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
     for (let i = 0; i < filteredIdentifiers.length; i++) {
       checkAborted();
       const idNode = filteredIdentifiers[i]!;
-      const sym = idSyms[i];
-      if (!sym) continue;
-      const target = targetBySym.get(sym) ?? sym;
+      const target = idSyms[i];
+      if (!target) continue;
       const kind = symKindByTarget.get(target) ?? "maybeNarrowed";
       if (kind === "none") continue;
 
@@ -1065,44 +1200,31 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
         continue;
       }
 
-      if (kind === "tableIds") {
-        const idsTable = state.tableIdsSymbols.get(target)!;
-        addUnknown(
-          "table-rows",
-          "collection-access",
-          `Table ID list for "${idsTable}" is read directly`,
-          idNode,
-          idsTable,
-        );
+      if ((kind === "module" || kind === "tableValue") && ast.isExportAssignment(outerParent))
+        continue;
+      if (kind === "tableValue") {
+        await reportTableValue(target, idNode);
         continue;
       }
-
-      if (kind === "tableRef") {
-        const refTable =
-          state.tableRefSymbols.get(target) ??
-          (await resolveTableNameFromRefExpr(checker, idNode)) ??
-          undefined;
-        addUnknown(
-          "table-rows",
-          "table-escape",
-          `Table descriptor${refTable ? ` "${refTable}"` : ""} escapes direct Tables API call`,
-          idNode,
-          refTable,
-        );
+      if (kind === "module") {
+        await reportModuleUse(target, idNode);
         continue;
       }
 
       if (kind === "maybeNarrowed") {
         const idType = await getTypeOfNode(idNode);
         if (idType && (await isTableRefType(checker, idType))) {
-          const table = (await resolveTableNameFromRefExpr(checker, idNode)) ?? undefined;
-          addUnknown(
-            "table-rows",
-            "table-escape",
-            `Table descriptor${table ? ` "${table}"` : ""} escapes direct Tables API call`,
-            idNode,
-            table,
-          );
+          if (await isConsumedTableRef(idNode)) continue;
+          const sources = await resolveTableSources(checker, idNode);
+          for (const table of new Set(sources?.map((s) => s.name) ?? [undefined])) {
+            addUnknown(
+              "table-rows",
+              "table-escape",
+              `Table descriptor${table ? ` "${table}"` : ""} escapes direct Tables API call`,
+              idNode,
+              table,
+            );
+          }
           continue;
         }
       }
@@ -1111,119 +1233,121 @@ export async function scanSingleFile(loaded: LoadedFile, env: FileScanEnv): Prom
     }
   }
 
-  // Stage 6: Top-level explicit type assertions
-  const classifyTypeForTarget = async (
-    type: TsType | undefined,
-  ): Promise<
-    { readonly kind: "message" } | { readonly kind: "table-row"; readonly table: string } | null
-  > => {
-    if (!type || asyncApi.isErrorType(type)) return null;
-    const alias = await type.getAliasSymbol();
-    if (alias) {
-      const table = state.rowIdAliasSymbols.get(alias);
-      if (table) return { kind: "table-row", table };
-      if (state.messageKeyAliasSymbols.has(alias)) return { kind: "message" };
+  // The checker can collapse two ID unions with identical sets of literals. Only
+  // consult the original annotation when the type no longer carries the aliases.
+  const contextualAnnotation = async (value: TsNode) => {
+    const parent = value.parent;
+    if (ast.isVariableOrPropertyDeclaration(parent) || ast.isArrowFunction(parent))
+      return parent.type;
+    if (ast.isReturnStatement(parent)) {
+      return ast.findAncestor(parent, ast.isFunctionLikeDeclaration)?.type;
     }
-    if (asyncApi.isIndexType(type)) {
-      const target = await type.getTarget();
-      const targetSym = await target.getSymbol();
-      if (targetSym && state.messageParamsMapSymbols.has(targetSym)) {
-        return { kind: "message" };
+    if (ast.isCallExpression(parent)) {
+      const signature = await checker.getResolvedSignature(parent);
+      const declaration = await signature.declaration?.resolve();
+      if (declaration && ast.isSignatureDeclaration(declaration)) {
+        const position = parent.arguments.findIndex((arg) => arg === value);
+        return declaration.parameters[position]?.type;
       }
     }
-    if (asyncApi.isUnionType(type)) {
-      const members = await type.getTypes();
-      if (members) {
-        for (const member of members) {
-          if ((member.flags & (asyncApi.TypeFlags.Undefined | asyncApi.TypeFlags.Null)) !== 0) {
-            continue;
+    return undefined;
+  };
+  const literalTargets = async (type: TsType | undefined, site: TsNode) => {
+    const tables = new Set<string>();
+    let message = false;
+    const addSymbol = (symbol: TsSymbol | undefined) => {
+      if (!symbol) return false;
+      const owners = state.rowIdAliasSymbols.get(symbol);
+      if (owners) {
+        for (const table of owners) tables.add(table);
+        return true;
+      }
+      if (!state.messageKeyAliasSymbols.has(symbol)) return false;
+      message = true;
+      return true;
+    };
+    const inspectAnnotation = async (node: TsTypeNode): Promise<void> => {
+      if (ast.isParenthesizedTypeNode(node)) return inspectAnnotation(node.type);
+      if (ast.isUnionTypeNode(node)) {
+        for (const member of node.types) await inspectAnnotation(member);
+      } else if (ast.isTypeReferenceNode(node)) {
+        const symbol = await checker.getSymbolAtLocation(node.typeName);
+        if (symbol) addSymbol((await followAlias(checker, symbol)) ?? symbol);
+      }
+    };
+    if (ast.isTypeNode(site)) await inspectAnnotation(site);
+    const visit = async (part: TsType): Promise<void> => {
+      if (asyncApi.isErrorType(part)) return;
+      const alias = await part.getAliasSymbol();
+      if (addSymbol(alias)) return;
+      if (asyncApi.isIndexType(part)) {
+        const target = await (await part.getTarget()).getSymbol();
+        if (target && state.messageParamsMapSymbols.has(target)) message = true;
+      } else if (asyncApi.isUnionType(part)) {
+        const origin = await part.getOrigin();
+        if (!origin) {
+          const declaration = alias?.declarations[0];
+          if (declaration && ast.isTypeAliasDeclaration.Handle(declaration)) {
+            const node = await declaration.resolve();
+            if (node) await inspectAnnotation(node.type);
+          } else if (part === type && !ast.isTypeNode(site)) {
+            const annotation = await contextualAnnotation(site);
+            if (annotation) await inspectAnnotation(annotation);
           }
-          const sub = await classifyTypeForTarget(member);
-          if (sub) return sub;
         }
+        const source = origin && asyncApi.isUnionType(origin) ? origin : part;
+        for (const member of await source.getTypes()) await visit(member);
       }
-    }
-    return null;
+    };
+    if (type) await visit(type);
+    return { message, tables };
   };
 
+  // Stage 6: Top-level explicit type assertions
   for (const assertion of assertions) {
     checkAborted();
-    let classified:
-      { readonly kind: "message" } | { readonly kind: "table-row"; readonly table: string } | null =
-      null;
-    if (
-      (ast.isAsExpression(assertion) || ast.isTypeAssertion(assertion)) &&
-      ast.isTypeReferenceNode(assertion.type)
-    ) {
-      const typeNameSym = await checker.getSymbolAtLocation(assertion.type.typeName);
-      if (typeNameSym) {
-        const target = (await followAlias(checker, typeNameSym)) ?? typeNameSym;
-        const table = state.rowIdAliasSymbols.get(target);
-        if (table) classified = { kind: "table-row", table };
-        else if (state.messageKeyAliasSymbols.has(target)) classified = { kind: "message" };
-      }
-    }
-    if (!classified) {
-      const assertedType = await checker.getTypeAtLocation(assertion);
-      classified = await classifyTypeForTarget(assertedType);
-    }
-    if (!classified) continue;
-    if (classified.kind === "message") {
+    const { message, tables } = await literalTargets(
+      await getTypeOfNode(assertion),
+      assertion.type,
+    );
+    if (message) {
       addUnknown(
         "messages",
         "type-assertion",
         "Explicit type assertion to MessageKey/MessageKeyFor prevents closed coverage",
         assertion,
       );
-    } else {
+    }
+    for (const table of tables) {
       addUnknown(
         "table-rows",
         "type-assertion",
-        `Explicit type assertion to table "${classified.table}" ID prevents closed coverage`,
+        `Explicit type assertion to table "${table}" ID prevents closed coverage`,
         assertion,
-        classified.table,
+        table,
       );
     }
   }
 
-  // Stage 7: O(1) pre-screened bare contextual-typed string literals
-  const knownAllStrings = new Set<string>(index.knownMessageKeys);
-  for (const meta of index.knownTables.values()) {
-    for (const id of meta.rowIds) knownAllStrings.add(id);
-  }
-
-  if (knownAllStrings.size > 0) {
-    const candidateLiterals: TsExpression[] = [];
-    for (const lit of bareLiterals) {
-      if (!ast.isStringLiteral(lit) && !ast.isNoSubstitutionTemplateLiteral(lit)) continue;
-      if (!knownAllStrings.has(lit.text)) continue;
-      if (isInTypePosition(lit, ast) || isDeclarationName(lit, ast)) continue;
-      const parent = lit.parent;
-      if (
-        parent &&
-        ((ast.isAsExpression(parent) && !isConstTypeNode(parent.type, ast)) ||
-          (ast.isTypeAssertion(parent) && !isConstTypeNode(parent.type, ast)))
-      ) {
-        continue;
-      }
-      candidateLiterals.push(lit);
-    }
-
-    const processLiteral = async (lit: TsExpression): Promise<void> => {
-      if (!ast.isStringLiteral(lit) && !ast.isNoSubstitutionTemplateLiteral(lit)) return;
-      const ctxType = await checker.getContextualType(lit);
-      const classified = await classifyTypeForTarget(ctxType);
-      if (!classified) return;
+  // Stage 7: Contextual ID and message literals
+  if (candidateLiterals.length > 0) {
+    const processLiteral = async ({
+      lit,
+      key,
+    }: (typeof candidateLiterals)[number]): Promise<void> => {
+      if (ambiguousKeys.has(key)) return;
+      const { message, tables } = await literalTargets(await checker.getContextualType(lit), key);
+      if (!message && !tables.size) return;
       const { start, end, loc } = locOf(lit);
-      if (classified.kind === "message" && index.knownMessageKeys.has(lit.text)) {
-        recordSite({ kind: "message", key: lit.text }, "confirmed", display, start, end, loc);
-      } else if (
-        classified.kind === "table-row" &&
-        index.knownTables.get(classified.table)?.rowIds.has(lit.text)
-      ) {
+      const confidence = tables.size + Number(message) === 1 ? "confirmed" : "possible";
+      if (message && index.knownMessageKeys.has(lit.text)) {
+        recordSite({ kind: "message", key: lit.text }, confidence, display, start, end, loc);
+      }
+      for (const table of tables) {
+        if (!index.knownTables.get(table)?.rowIds.has(lit.text)) continue;
         recordSite(
-          { kind: "table-row", table: classified.table, key: lit.text },
-          "confirmed",
+          { kind: "table-row", table, key: lit.text },
+          confidence,
           display,
           start,
           end,

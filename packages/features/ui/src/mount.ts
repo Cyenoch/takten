@@ -95,21 +95,24 @@ function enter(node: UiNode, parent: UiNode, index: number): void {
     if (leaving && n.styled) endExit(n);
     else n.styled = false;
     markStyle(n);
-    if (n.sharedId !== undefined) ui.shared.entered(n, n.sharedId);
-    if (n.autoFocus && !n.disposed) {
-      const channel = ui.attachedMultiFocus?.channelForNode(n);
-      if (channel) {
-        ui.focus.clearPending(n);
-        channel.focus.focusWhenReady(n);
-      }
+    if (n.follow) {
+      // A retained node can re-enter with a stale pose while its exit is still painting.
+      n.concealed = true;
+      n.follow.aligned = -1;
+      ui.followers.add(n);
     }
+    if (n.sharedId !== undefined) ui.shared.entered(n, n.sharedId);
   }
 }
 
 /** Takes a node out of layout and input. It stays in the picture until its exit transition is over. */
 function leave(node: UiNode): void {
   const { ui } = node;
+  ui.focus.forgetSubtree(node);
+  const multi = ui.attachedMultiFocus;
+  if (multi) for (const channel of multi.channels()) channel.focus.forgetSubtree(node);
   for (const n of walk(node)) {
+    if (n.follow) ui.followers.delete(n);
     ui.pointer.release(n);
     ui.releaseFocusNode(n);
     if (n.sharedId !== undefined) ui.shared.left(n, n.sharedId);

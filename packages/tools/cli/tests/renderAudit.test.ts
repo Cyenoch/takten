@@ -2,7 +2,12 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { emptyStats, summarizeRenderDiagnostic, type RenderFrameDiagnostic } from "@takten/render";
+import {
+  emptyStats,
+  summarizeRenderDiagnostic,
+  type RenderFrameDiagnostic,
+  type SpatialShadowDiagnostic,
+} from "@takten/render";
 
 import { evaluateRenderBudgets, resolveScenePath } from "../src/renderAudit";
 import { cliIn, configure, connectAgent, SCENE } from "./testbed";
@@ -67,6 +72,22 @@ function makeSampleDiagnostic(): RenderFrameDiagnostic {
 }
 
 describe("evaluateRenderBudgets", () => {
+  test("a partial pass sum cannot satisfy a frame budget, a whole-frame GPU timer can", () => {
+    const base = makeSampleDiagnostic();
+    expect(
+      evaluateRenderBudgets(summarizeRenderDiagnostic(base), { maxGpuMs: 2 }, base).violations,
+    ).toMatchObject([{ metric: "gpuMs", actual: null }]);
+    const timed: RenderFrameDiagnostic = {
+      ...base,
+      backend: "webgl2",
+      gpuMs: 1.5,
+      passes: base.passes.map((pass) => ({ ...pass, gpuMs: undefined })),
+    };
+    expect(
+      evaluateRenderBudgets(summarizeRenderDiagnostic(timed), { maxGpuMs: 1 }, timed).violations,
+    ).toMatchObject([{ metric: "gpuMs", actual: 1.5 }]);
+  });
+
   test("passes when all metrics are within specified budgets", () => {
     const summary = summarizeRenderDiagnostic(makeSampleDiagnostic());
     // picture target: 640 * 360 * 8 = 1_843_200 bytes; 3 batch breaks; 1 over-16 fallback
@@ -143,6 +164,114 @@ describe("evaluateRenderBudgets", () => {
         /maxOver16Fallbacks/,
       );
     }
+  });
+
+  test("lighting checks use refreshed views and a measured shadow control at every step", () => {
+    const base = makeSampleDiagnostic();
+    const view = { camera: 3, world: "game", refreshed: true, instances: 1, draws: 1 } as const;
+    const lighting = {
+      width: 320,
+      height: 180,
+      projection: { kind: "orthographic", near: 1, far: 20, height: 5 },
+      lights: [
+        { domain: 0, entity: 2, kind: "point", priority: 0, decision: "budget" },
+        { domain: 0, entity: 3, kind: "spot", priority: 0, decision: "occlusion" },
+        { domain: 0, entity: 4, kind: "spot", priority: 0, decision: "layer" },
+        { domain: 0, entity: 7, kind: "spot", priority: 0, decision: "admitted", shadow: "mapped" },
+        {
+          domain: 0,
+          entity: 8,
+          kind: "directional",
+          priority: 0,
+          decision: "admitted",
+          shadow: "mapped",
+        },
+      ],
+      shadows: [
+        { domain: 0, entity: 7, size: 512, faces: 1, static: "reused", dynamic: "redrawn" },
+      ],
+      probes: [],
+      cost: { uploadBytes: 128 },
+      pixel: {
+        x: 4,
+        y: 2,
+        status: "measured",
+        encoding: "linear",
+        color: [0, 0, 0],
+        visibleFraction: 0.2,
+      },
+    } as const;
+    const diagnostic: RenderFrameDiagnostic = {
+      ...base,
+      spatial: {
+        instances: 1,
+        geometryBytes: 8,
+        textureBytes: 0,
+        targetBytes: 128,
+        views: [
+          { ...view, lighting },
+          { ...view, target: 4, refreshed: false },
+        ],
+      },
+    };
+    const summary = summarizeRenderDiagnostic(diagnostic);
+    const budgets = {
+      maxOmittedLights: 0,
+      maxSuppressedLights: 0,
+      maxStaticShadowRedraws: 0,
+      maxLightUploadBytes: 128,
+      maxLightVisibility: 0.01,
+    };
+    const selected = { world: "game" as const, camera: 3, x: 4, y: 2 };
+    const conflict = { ...diagnostic, gpuMs: 0.8, pixelError: "Another pixel owns this replay" };
+    expect(
+      evaluateRenderBudgets(
+        summarizeRenderDiagnostic(conflict),
+        {
+          maxGpuMs: 1,
+          maxLightUploadBytes: 0,
+          maxStaticShadowRedraws: 0,
+          maxLightVisibility: 1,
+        },
+        conflict,
+        selected,
+      ).violations,
+    ).toMatchObject([
+      { metric: "lightUploadBytes", actual: 128 },
+      { metric: "lightVisibility", actual: null },
+    ]);
+    expect(evaluateRenderBudgets(summary, budgets, diagnostic, selected).violations).toMatchObject([
+      { budget: "maxOmittedLights", actual: 1 },
+      { budget: "maxSuppressedLights", actual: 1 },
+      { budget: "maxLightVisibility", actual: 0.2 },
+    ]);
+    for (const point of [undefined, { ...selected, x: 5 }, { ...selected, seat: 2 }]) {
+      expect(
+        evaluateRenderBudgets(summary, { maxLightVisibility: 1 }, diagnostic, point).violations,
+      ).toMatchObject([{ actual: null }]);
+    }
+    const missing = evaluateRenderBudgets(summary, budgets, base);
+    expect(missing.violations.map(({ actual }) => actual)).toEqual([null, null, null, null, null]);
+    const redraws = (shadows: SpatialShadowDiagnostic[]) =>
+      evaluateRenderBudgets(
+        summary,
+        { maxStaticShadowRedraws: 0 },
+        {
+          ...diagnostic,
+          spatial: {
+            ...diagnostic.spatial!,
+            views: [{ ...view, lighting: { ...lighting, shadows } }],
+          },
+        },
+      );
+    expect(redraws([]).violations).toMatchObject([{ actual: null }]);
+    const map = lighting.shadows[0];
+    expect(redraws([{ ...map, static: "redrawn" }]).violations).toMatchObject([{ actual: 1 }]);
+    expect(redraws([{ ...map, static: "uncached", staticCasters: 0 }]).ok).toBe(true);
+    expect(redraws([map, { ...map, entity: 8, static: "uncached" }]).ok).toBe(true);
+    expect(() => evaluateRenderBudgets(summary, { maxLightVisibility: 1.1 })).toThrow(
+      /maxLightVisibility/,
+    );
   });
 });
 
@@ -271,6 +400,133 @@ export const configure = (options: AppOptions) =>
 }
 
 describe("takten audit render (CLI)", () => {
+  test("a headless service cannot submit an unrelated WebGL capture as measured lighting or GPU time", async () => {
+    const project = await newProject("stale-frame");
+    await writeDiagnosticProbeMain(project);
+    const path = join(project, "src/main.ts");
+    const stale = {
+      backend: "webgl2",
+      gpuMs: 0.01,
+      step: 2,
+      frame: 1,
+      deviceGeneration: 1,
+      spatial: {
+        geometryBytes: 0,
+        textureBytes: 0,
+        targetBytes: 0,
+        instances: 0,
+        views: [
+          {
+            world: "game",
+            camera: 4,
+            refreshed: true,
+            draws: 1,
+            instances: 0,
+            lighting: {
+              width: 500,
+              height: 300,
+              projection: { kind: "orthographic", near: 0.1, far: 30, height: 8 },
+              lights: [],
+              shadows: [],
+              probes: [],
+              cost: {},
+              pixel: {
+                x: 320,
+                y: 160,
+                status: "measured",
+                color: [0, 0, 0],
+                encoding: "linear",
+                visibleFraction: 0,
+              },
+            },
+          },
+        ],
+      },
+    };
+    await Bun.write(
+      path,
+      (await Bun.file(path).text()).replace(
+        'backend: "none",',
+        "..." + JSON.stringify(stale) + ",",
+      ),
+    );
+    const pixel = { world: "game", camera: 4, x: 320, y: 160 };
+    const result = await engine(
+      "audit",
+      "render",
+      "--project",
+      project,
+      "--steps",
+      "8",
+      "--lighting-pixel",
+      JSON.stringify(pixel),
+      "--max-gpu-ms",
+      "2",
+      "--max-draws",
+      "10",
+      "--max-light-visibility",
+      "0.01",
+      "--json",
+    );
+    expect(result.code).toBe(1);
+    const report = JSON.parse(result.stdout);
+    expect(report.evidence).toMatchObject({
+      lighting: "unavailable",
+      gpuMs: "unavailable",
+      draws: "estimated",
+    });
+    expect(report.violations).toMatchObject([
+      { metric: "gpuMs", actual: null },
+      { metric: "lightVisibility", actual: null },
+    ]);
+    const { client, json } = await connectAgent(project);
+    try {
+      const mcp = await json("audit_render", {
+        steps: 8,
+        lightingPixel: pixel,
+        maxGpuMs: 2,
+        maxDraws: 10,
+        maxLightVisibility: 0.01,
+      });
+      expect(mcp.violations).toEqual(report.violations);
+    } finally {
+      await client.close();
+    }
+  });
+  test("headless lighting budgets fail closed and pixel coordinates use the strict CLI and MCP schema", async () => {
+    const project = await newProject("lighting-budget");
+    const args = ["audit", "render", "--project", project, "--json"];
+    const result = await engine(
+      ...args,
+      "--max-static-shadow-redraws",
+      "0",
+      "--max-light-visibility",
+      "0.01",
+    );
+    expect(result.code).toBe(1);
+    const report = JSON.parse(result.stdout);
+    expect(report.evidence, result.stdout).toMatchObject({ lighting: "unavailable" });
+    expect(report.violations).toMatchObject([
+      { budget: "maxStaticShadowRedraws", actual: null },
+      { budget: "maxLightVisibility", actual: null },
+    ]);
+    const pixel = { camera: 12, world: "game", x: -1, y: 0 };
+    const invalid = await engine(...args, "--lighting-pixel", JSON.stringify(pixel));
+    expect(invalid.code).not.toBe(0);
+    expect(invalid.stderr + invalid.stdout).toContain("x");
+    const { client, call, json } = await connectAgent(project);
+    try {
+      expect((await call("audit_render", { lightingPixel: pixel })).failed).toBe(true);
+      const audit = await json("audit_render", {
+        maxStaticShadowRedraws: 0,
+        maxLightVisibility: 0.01,
+      });
+      expect(audit.violations).toEqual(report.violations);
+    } finally {
+      await client.close();
+    }
+  });
+
   test("CLI and MCP reject a GPU time budget at every unmeasured step", async () => {
     const project = await newProject("gpu-time");
     const result = await engine(
@@ -342,7 +598,7 @@ describe("takten audit render (CLI)", () => {
     await Bun.write(join(project, altScene), JSON.stringify({ entities: {} }));
 
     const defaultRes = await engine("audit", "render", "--project", project, "--json");
-    expect(defaultRes.code).toBe(0);
+    expect(defaultRes.code, defaultRes.stderr || defaultRes.stdout).toBe(0);
     expect(defaultRes.stderr).toBe("");
     const defaultBody = JSON.parse(defaultRes.stdout);
     expect(defaultBody).toMatchObject({

@@ -136,6 +136,8 @@ export interface SoundProof {
 export interface AudioDevice {
   prepareSounds?(handles: readonly number[]): Preparation<readonly SoundProof[]>;
   readonly output: AudioOutput;
+  /** Whether a one-shot can start now, including any gesture required by the host. */
+  readonly outputReady?: boolean;
   /** Host visibility or audio interruption can pause playback while App frames continue. */
   readonly hostSuspended?: boolean;
   /** Applies output-specific limits before tracking the logical playback rate. */

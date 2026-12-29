@@ -6,6 +6,7 @@ import {
   type ShaderDef,
 } from "@takten/render";
 
+import { DISPLAY_READERS_WGSL, LUT_WGSL, TONE_WGSL } from "@takten/render/optics";
 import { paramUniformName } from "./customUniforms";
 import { globalParamUniformName } from "./globalUbo";
 import type { StageColorSpace } from "./postShaders";
@@ -115,102 +116,44 @@ fn read(uv: vec2<f32>) -> vec4<f32> {
   return vec4<f32>(rgb, min(max(c.a, max(glow.r, max(glow.g, glow.b))), 1.0));
 }`;
 
-const READERS: Record<Exclude<Reader, "shader" | "bloom">, string> = {
-  pixelate: `
-fn read(uv: vec2<f32>) -> vec4<f32> {
-  let blocks = passValues.uSize / passValues.uPixelSize;
-  return source((floor(uv * blocks) + 0.5) / blocks);
-}`,
-  aberration: `
-fn read(uv: vec2<f32>) -> vec4<f32> {
-  let size = passValues.uSize;
-  let offset = (uv - 0.5) * passValues.uAberration / (0.5 * length(size)) * vec2<f32>(size.y / size.x, 1.0);
-  let c = source(uv);
-  return vec4<f32>(source(uv + offset).r, c.g, source(uv - offset).b, c.a);
-}`,
-  crt: `
-fn read(uv: vec2<f32>) -> vec4<f32> {
-  let crt = passValues.uCrt;
-  var p = uv * 2.0 - 1.0;
-  p = p * (1.0 + crt.x * p.yx * p.yx);
-  if (max(abs(p.x), abs(p.y)) > 1.0) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-  let at = p * 0.5 + 0.5;
-  let c = source(at);
-  let line = 0.5 + 0.5 * cos(at.y * passValues.uSize.y / crt.z * 6.2831853);
-  let column = floor(at.x * passValues.uSize.x) % 3.0;
-  let mask = vec3<f32>(f32(column == 0.0), f32(column == 1.0), f32(column == 2.0));
-  return vec4<f32>(c.rgb * (1.0 - crt.y * line) * mix(vec3<f32>(1.0), 0.4 + 1.2 * mask, crt.w), c.a);
-}`,
-};
+const SPATIAL_SRGB = `
+fn tkDecode(c: vec3f) -> vec3f {
+  return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
+}
+fn tkEncode(color: vec3f) -> vec3f {
+  let c = saturate(color);
+  return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, 12.92 * c, c <= vec3f(0.0031308));
+}`;
 
-const colorWgsl = (linear: boolean): string => `
-fn lutAt(uv: vec2<f32>) -> vec3<f32> {
-  return textureSampleLevel(uLut, uLutSampler, passValues.uLutFrame.xy + uv * passValues.uLutFrame.zw, 0.0).rgb;
+const colorWgsl = (linear: boolean, spatial: boolean): string => `
+${LUT_WGSL}
+fn lut(c: vec3f) -> vec3f {
+  let frame = passValues.uLutFrame;
+  return tkLut(uLut, c, i32(passValues.uLutInfo.x), vec2i(frame.xy), vec2i(frame.zw), vec2i(passValues.uLutStep));
 }
-fn lut(c: vec3<f32>) -> vec3<f32> {
-  let n = passValues.uLutInfo.x;
-  let p = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * (n - 1.0);
-  let slice = min(floor(p.b), n - 2.0);
-  let uv = (p.rg + 0.5) / vec2<f32>(n * n, n);
-  let low = lutAt(uv + vec2<f32>(slice / n, 0.0));
-  let high = lutAt(uv + vec2<f32>((slice + 1.0) / n, 0.0));
-  return mix(low, high, p.b - slice);
-}
-fn filmic(x: vec3<f32>) -> vec3<f32> {
-  let c = x * 2.0;
-  return (c * (0.22 * c + 0.03) + 0.002) / (c * (0.22 * c + 0.3) + 0.06) - 1.0 / 30.0;
-}
-fn agx(x: vec3<f32>) -> vec3<f32> {
-  var c = mat3x3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
-                      0.0784335999999992, 0.878468636469772, 0.0784336,
-                      0.0792237451477643, 0.0791661274605434, 0.879142973793104) * x;
-  c = clamp((log2(max(c, vec3<f32>(1e-8))) + 12.47393) / 16.5, vec3<f32>(0.0), vec3<f32>(1.0));
-  let c2 = c * c;
-  let c4 = c2 * c2;
-  c = 15.5 * c4 * c2 - 40.14 * c4 * c + 31.96 * c4 - 6.868 * c2 * c + 0.4298 * c2 + 0.1191 * c - 0.00232;
-  return mat3x3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438,
-                     -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
-                     -0.0990297440797205, -0.0989611768448433, 1.15107367264116) * c;
-}
-fn linearSrgb(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)); }
-fn encodedSrgb(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)); }
+${spatial ? "" : TONE_WGSL}
 fn color(rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
   let grade = passValues.uGrade;
   var c = rgb * grade.x * passValues.uGradeTint;
   ${
-    linear
-      ? `if (grade.w == 1.0) {
-    c = c * (1.0 + c / 16.0) / (1.0 + c);
-  } else if (grade.w == 2.0) {
-    c *= 0.6;
-    c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
-  } else if (grade.w == 3.0) {
-    c = max(filmic(c) / filmic(vec3<f32>(4.0)), vec3<f32>(0.0));
-  } else if (grade.w == 4.0) {
-    c = linearSrgb(agx(c));
-  }`
-      : `if (grade.w == 1.0) {
-    c = linearSrgb(c);
-    c = encodedSrgb(c * (1.0 + c / 16.0) / (1.0 + c));
-  } else if (grade.w == 2.0) {
-    c = linearSrgb(c) * 0.6;
-    c = encodedSrgb(clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0)));
-  } else if (grade.w == 3.0) {
-    c = encodedSrgb(max(filmic(linearSrgb(c)) / filmic(vec3<f32>(4.0)), vec3<f32>(0.0)));
-  } else if (grade.w == 4.0) {
-    c = max(agx(linearSrgb(c)), vec3<f32>(0.0));
-  }`
+    spatial
+      ? ""
+      : linear
+        ? "c = tkTone(c, grade.w);"
+        : "if (grade.w > 0.0) { c = pow(tkTone(pow(max(c, vec3f(0.0)), vec3f(2.2)), grade.w), vec3f(1.0 / 2.2)); }"
   }
-  c = ${linear ? "(c - 0.21763764) * grade.y + 0.21763764" : "(c - 0.5) * grade.y + 0.5"};
-  c = max(mix(vec3<f32>(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722))), c, grade.z), vec3<f32>(0.0));
-  ${
-    linear
-      ? `if (passValues.uLutInfo.x > 0.0) {
-    let encoded = encodedSrgb(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)));
-    let graded = linearSrgb(lut(encoded));
+  let pivot = ${spatial ? "0.21404114" : linear ? "0.21763764" : "0.5"};
+  c = (c - pivot) * grade.y + pivot;
+  c = max(mix(vec3f(dot(c, vec3f(0.2126, 0.7152, 0.0722))), c, grade.z), vec3f(0.0));
+  if (passValues.uLutInfo.x > 0.0) {
+    ${
+      spatial
+        ? "let graded = tkDecode(lut(tkEncode(c)));"
+        : linear
+          ? "let graded = pow(lut(pow(saturate(c), vec3f(1.0 / 2.2))), vec3f(2.2));"
+          : "let graded = lut(c);"
+    }
     c = mix(c, graded, passValues.uLutInfo.y);
-  }`
-      : `if (passValues.uLutInfo.x > 0.0) { c = mix(c, lut(c), passValues.uLutInfo.y); }`
   }
   return c;
 }`;
@@ -219,6 +162,7 @@ const VIGNETTE_WGSL = `
 fn vignette(c: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
   let d = length(uv - 0.5) / 0.70710678;
   let v = passValues.uVignette;
+  if (passValues.uVignetteRadius >= 1.0) { return c; }
   return mix(c, v.rgb, smoothstep(passValues.uVignetteRadius, 1.0, d) * v.a);
 }`;
 
@@ -230,8 +174,10 @@ export function stageWgsl(
   colorSpace: StageColorSpace = "ldr",
 ): string {
   const linear = colorSpace !== "ldr";
+  const spatial = colorSpace === "spatial-mid" || colorSpace === "spatial-out";
   const decodeInput = colorSpace === "hdr-in" || colorSpace === "hdr-io";
-  const encodeOutput = colorSpace === "hdr-out" || colorSpace === "hdr-io";
+  const encodeOutput =
+    colorSpace === "hdr-out" || colorSpace === "hdr-io" || colorSpace === "spatial-out";
   const paramField = paramUniformName(custom);
   const params =
     reader === "shader" && custom
@@ -259,7 +205,7 @@ ${globals?.assign ?? ""}
       : reader === "bloom"
         ? bloomReaderWgsl(linear)
         : reader
-          ? READERS[reader as Exclude<Reader, "shader" | "bloom">]
+          ? DISPLAY_READERS_WGSL[reader as Exclude<Reader, "shader" | "bloom">]
           : "fn read(uv: vec2<f32>) -> vec4<f32> { return source(uv); }";
   const sourceFn = decodeInput
     ? `fn source(uv: vec2<f32>) -> vec4<f32> {
@@ -269,18 +215,22 @@ ${globals?.assign ?? ""}
 }`
     : "fn source(uv: vec2<f32>) -> vec4<f32> { return textureSampleLevel(uTexture, uTextureSampler, uv, 0.0); }";
   const calls = colors.map((kind) => `  rgb = ${kind}(rgb, in.vUv);`).join("\n");
-  const encodeLine = encodeOutput
-    ? "  rgb = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));\n"
-    : "";
+  const encodeLine =
+    colorSpace === "spatial-out"
+      ? "  rgb = tkEncode(rgb);\n"
+      : encodeOutput
+        ? "  rgb = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));\n"
+        : "";
   const ditherBlock = `  if (passValues.uDither > 0.0) {
     let noise = fract(52.9829189 * fract(dot(in.position.xy, vec2<f32>(0.06711056, 0.00583715))));
     rgb = clamp(rgb + (noise - 0.5) * passValues.uDither, vec3<f32>(0.0), vec3<f32>(1.0));
   }`;
   const colorCode = colors
-    .map((kind) => (kind === "color" ? colorWgsl(linear) : VIGNETTE_WGSL))
+    .map((kind) => (kind === "color" ? colorWgsl(linear, spatial) : VIGNETTE_WGSL))
     .join("\n");
   return `
 ${globals?.block ?? ""}
+${spatial ? SPATIAL_SRGB : ""}
 ${sourceFn}
 ${read}
 ${colorCode}
@@ -291,51 +241,6 @@ ${calls ? `${calls}\n` : ""}${encodeLine}${ditherBlock}
   ${calls || encodeOutput ? "return vec4<f32>(rgb * c.a, c.a);" : "if (passValues.uDither > 0.0) { return vec4<f32>(rgb * c.a, c.a); }\n  return c;"}
 }`;
 }
-
-const TAP = `
-fn tap(uv: vec2<f32>) -> vec4<f32> { return textureSampleLevel(uTexture, uTextureSampler, uv, 0.0); }`;
-
-export const BLOOM_PREFILTER_WGSL = `${TAP}
-fn bright(uv: vec2<f32>) -> vec3<f32> {
-  let s = tap(uv);
-  var c: vec3<f32>;
-  if (passValues.uInputMode > 1.5) {
-    c = min(s.rgb, vec3<f32>(64.0));
-  } else if (passValues.uInputMode > 0.5) {
-    let a = max(s.a, 1e-4);
-    c = min(pow(max(s.rgb / a, vec3<f32>(0.0)), vec3<f32>(2.2)) * s.a, vec3<f32>(64.0));
-  } else {
-    c = min(s.rgb, vec3<f32>(8.0));
-  }
-  let level = max(c.r, max(c.g, c.b));
-  let t = passValues.uThreshold;
-  return c * smoothstep(t.x - t.y, t.x + t.y + 1e-4, level);
-}
-@fragment fn mainFragment(in: PassOut) -> @location(0) vec4<f32> {
-  let o = vec4<f32>(passValues.uTexel, -passValues.uTexel) * 0.5;
-  let sum = bright(in.vUv + o.xy) + bright(in.vUv + o.zy) + bright(in.vUv + o.xw) + bright(in.vUv + o.zw);
-  return vec4<f32>(sum * 0.25, 1.0);
-}`;
-
-export const BLOOM_DOWN_WGSL = `${TAP}
-@fragment fn mainFragment(in: PassOut) -> @location(0) vec4<f32> {
-  let o = passValues.uTexel * 0.5;
-  var c = tap(in.vUv) * 4.0;
-  c += tap(in.vUv + vec2<f32>(-o.x, -o.y)) + tap(in.vUv + vec2<f32>(o.x, -o.y));
-  c += tap(in.vUv + vec2<f32>(-o.x, o.y)) + tap(in.vUv + vec2<f32>(o.x, o.y));
-  return c / 8.0;
-}`;
-
-export const BLOOM_UP_WGSL = `${TAP}
-@fragment fn mainFragment(in: PassOut) -> @location(0) vec4<f32> {
-  let o = passValues.uTexel;
-  var c = tap(in.vUv) * 4.0;
-  c += (tap(in.vUv + vec2<f32>(o.x, 0.0)) + tap(in.vUv - vec2<f32>(o.x, 0.0)) +
-        tap(in.vUv + vec2<f32>(0.0, o.y)) + tap(in.vUv - vec2<f32>(0.0, o.y))) * 2.0;
-  c += tap(in.vUv + o) + tap(in.vUv - o) +
-       tap(in.vUv + vec2<f32>(o.x, -o.y)) + tap(in.vUv + vec2<f32>(-o.x, o.y));
-  return c / 16.0 * passValues.uGain;
-}`;
 
 export const PIXEL_PICTURE_WGSL = `
 @fragment fn mainFragment(in: PassOut) -> @location(0) vec4<f32> {

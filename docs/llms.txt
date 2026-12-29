@@ -35,6 +35,7 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 - [table.row.insert](commands/table.row.insert.md): Inserts a new table row before/after an anchor row (or at the end) with initial column values.
 - [table.row.move](commands/table.row.move.md): Moves a table row before or after another row by updating row order weights.
 - [table.row.rename](commands/table.row.rename.md): Renames a table row primary key and atomically updates all cross-table col.ref references in the session.
+- [terrain.stroke](commands/terrain.stroke.md): Sculpts or paints one stroke in terrain-local metres.
 - [vfx.edit](commands/vfx.edit.md): Edits one composition or library atomically.
 
 ## Components of @takten/ai
@@ -88,16 +89,21 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 - [Decal3D](components/Decal3D.md): A box projecting toward local −Z onto opaque receivers on selected layers.
 - [Environment3D](components/Environment3D.md): Attach to a Camera3D to select image-based lighting and output for that view.
 - [Fog3D](components/Fog3D.md): Camera atmosphere.
+- [Foliage3D](components/Foliage3D.md): Animate plants in one material slot of a displayed model.
+- [FoliageBender3D](components/FoliageBender3D.md): Displace nearby plants away from this actor's displayed position.
 - [Interior3D](components/Interior3D.md): Interior of a transformed unit box.
 - [Light3D](components/Light3D.md): A light on one render layer.
+- [LightProbeVolume3D](components/LightProbeVolume3D.md): A baked indirect diffuse field centered on the displayed Transform3D.
 - [Model3D](components/Model3D.md): One instance of a model scene at the entity's Transform3D.
 - [ModelAnimation3D](components/ModelAnimation3D.md): Absolute playback controls for a Model3D.
 - [Opening3D](components/Opening3D.md): A rectangular opening on a unit interior face.
+- [Outline3D](components/Outline3D.md): Outline the displayed opaque and cutout surfaces of a primitive, model or ChildOf subtree.
 - [Primitive3D](components/Primitive3D.md): A unit solid or XY plane at the entity's Transform3D.
 - [Sky3D](components/Sky3D.md): Camera background independent of Environment3D.image lighting.
 - [Surface3D](components/Surface3D.md): Material for a primitive or a local replacement for one material slot on a model.
 - [SurfaceOverride3D](components/SurfaceOverride3D.md): Modify selected fields of the inherited material without replacing its maps or alpha mode.
 - [Terrain3D](components/Terrain3D.md): A tile of a named centered heightfield.
+- [TerrainSurface3D](components/TerrainSurface3D.md): Blend a repeating material stack over the painted base of a heightfield or a model slot.
 - [VisibilityRange3D](components/VisibilityRange3D.md): Presentation-only membership and detail policy.
 
 ## Components of @takten/light2d
@@ -206,6 +212,7 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 - [ChromaticAberration](components/ChromaticAberration.md): Splits the colours towards the edges of the picture.
 - [ColorAdjust](components/ColorAdjust.md)
 - [Crt](components/Crt.md): Curved glass, scan lines and a shadow mask.
+- [DepthOfField](components/DepthOfField.md): Attach to a perspective Camera3D to blur objects nearer or farther than its focus plane.
 - [Material](components/Material.md): Changes how the entity's `Sprite` is drawn.
 - [Pixelate](components/Pixelate.md): Draws the camera's picture in blocks.
 - [PostShader](components/PostShader.md): A custom full-screen shader, see `ShaderDef`.

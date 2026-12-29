@@ -20,10 +20,11 @@ export class GridSteps {
   eachBeside(cell: number, visit: (cell: number) => void): void {
     const { cols, rows } = this.view;
     const col = cell % cols;
-    const row = (cell - col) / cols;
+    const row = ((cell - col) / cols) % rows;
+    const base = cell - row * cols - col;
     for (let r = Math.max(row - 1, 0); r <= Math.min(row + 1, rows - 1); r++) {
       for (let c = Math.max(col - 1, 0); c <= Math.min(col + 1, cols - 1); c++) {
-        if (r !== row || c !== col) visit(r * cols + c);
+        if (r !== row || c !== col) visit(base + r * cols + c);
       }
     }
   }
@@ -50,7 +51,7 @@ export class GridSteps {
     this.eachStep(cell, (n, cost) => visit(n, cost, -1));
     for (const i of this.view.linksFrom.get(cell) ?? []) {
       const l = this.view.links[i] as GridLink;
-      if (this.isOpen(l)) visit(l.to, l.cost, i);
+      if (this.isOpen(l)) visit(l.to, l.stepCost, i);
     }
   }
 }

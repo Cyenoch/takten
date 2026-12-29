@@ -3,9 +3,12 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AREA, SEARCH } from "@takten/render/aa";
 import { loadProject, ProblemError } from "@takten/tools-host";
 
 import { bundleCode, compileNativeAot } from "./bundle";
+import { configureGame } from "./configuredGame";
+import { rendererModules } from "./renderChoice";
 import {
   adHocSignMacApp,
   macosInfoPlist,
@@ -81,6 +84,48 @@ test("native build rejects pixi.js imported transitively with importing module p
   });
   expect(existsSync(outfile)).toBe(false);
 });
+
+test("native configuration packages the requested spatial filters before opening a device", async () => {
+  for (const [policy, fxaa, smaa] of [
+    ['"off"', false, false],
+    ['"fxaa"', true, false],
+    ['"smaa"', false, true],
+    ['() => "auto"', true, true],
+  ] as const) {
+    const project = await createMinimalProject({
+      "src/main.ts": `import { createApp } from "@takten/core";
+import { assetsPlugin } from "@takten/assets";
+import { transformPlugin } from "@takten/transform";
+import { spritePlugin } from "@takten/sprite";
+import { cameraPlugin } from "@takten/camera";
+import { graphics3D } from "@takten/graphics3d";
+import { nativeRender } from "@takten/render-native";
+import { Effect } from "effect";
+export const inputs = [];
+export const configure = options => Effect.sync(() => createApp(options)
+  .use(assetsPlugin).use(transformPlugin).use(spritePlugin).use(cameraPlugin)
+  .use(graphics3D()).use(nativeRender({ aa: ${policy} })));\n`,
+    });
+    const configured = await configureGame(project, "native", () => async (path) => {
+      throw new Error(`unexpected asset ${path}`);
+    });
+    expect(configured.failure).toBeUndefined();
+    const modules = rendererModules(configured);
+    expect(modules).toMatchObject({ graphics3D: true, fxaa, smaa });
+    const bundle = await bundleCode(
+      project,
+      "native",
+      `export * from ${JSON.stringify(project.entry)};`,
+      modules,
+    );
+    const code = (await Promise.all(bundle.files.map((file) => file.text()))).join("\n");
+    expect(code.includes("fn endOfSpan(")).toBe(fxaa);
+    expect(code.includes("2014-2015, NVIDIA CORPORATION")).toBe(fxaa);
+    expect(code.includes("fn diagonalWeights(")).toBe(smaa);
+    expect(code.includes(AREA)).toBe(smaa);
+    expect(code.includes(SEARCH)).toBe(smaa);
+  }
+}, 30_000);
 
 test("native build rejects DOM-only backends with accurate importer path", async () => {
   for (const specifier of [
@@ -221,8 +266,12 @@ test("packageNative emits manifest, assets, and ad-hoc signed macOS .app bundle"
       declare const ENGINE_SPATIAL_SCENE: boolean;
       declare const ENGINE_GRAPHICS3D: boolean;
       declare const ENGINE_WEBGPU: boolean;
-      export const shader = ENGINE_SPATIAL_SCENE && ENGINE_GRAPHICS3D && ENGINE_WEBGPU
-        ? "spatial-wgsl" : "flat";
+      declare const ENGINE_SPATIAL_AA: boolean;
+      declare const ENGINE_FXAA: boolean;
+      declare const ENGINE_SMAA: boolean;
+      const spatial = ENGINE_SPATIAL_SCENE && ENGINE_GRAPHICS3D && ENGINE_WEBGPU;
+      const filters = ENGINE_SPATIAL_AA && ENGINE_FXAA && ENGINE_SMAA;
+      export const shader = spatial && filters ? "spatial-wgsl-auto" : "flat";
     `,
   });
   const outDir = await makeTempDir("takten-native-pkg-");
@@ -259,6 +308,8 @@ test("packageNative emits manifest, assets, and ad-hoc signed macOS .app bundle"
     {
       buildId: "fedcba9876543210",
       graphics3D: true,
+      fxaa: true,
+      smaa: true,
       hostLibPath,
       runtimeLibPaths: [runtimeLibPath],
       entryPath: project.entry,
@@ -288,7 +339,7 @@ test("packageNative emits manifest, assets, and ad-hoc signed macOS .app bundle"
   expect(packaged.manifest).toEqual(manifest);
   const launch = Bun.spawnSync([join(outDir, manifest.executable)]);
   expect(launch.exitCode, launch.stderr.toString()).toBe(0);
-  expect(launch.stdout.toString().trim()).toBe("spatial-wgsl");
+  expect(launch.stdout.toString().trim()).toBe("spatial-wgsl-auto");
 
   if (process.platform === "darwin") {
     expect(manifest.bundle).toBe("NativeTestApp.app");

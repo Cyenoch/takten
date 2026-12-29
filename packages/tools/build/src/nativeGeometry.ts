@@ -52,6 +52,8 @@ export function packGeometry(
   const position = geometry.getAttribute("position");
   const normal = geometry.getAttribute("normal");
   const color = geometry.getAttribute("color");
+  const floatAlpha = color?.itemSize === 4 && color.array.BYTES_PER_ELEMENT > 1;
+  const foliageHeight = geometry.getAttribute("_takten_foliage");
   const joints = geometry.getAttribute("skinIndex");
   const weights = geometry.getAttribute("skinWeight");
   const base = uvBinding(geometry, map ?? surface?.normalMap);
@@ -67,6 +69,8 @@ export function packGeometry(
     triangles: (geometry.index?.count ?? position.count) / 3,
     skinned,
     extendedUv: !extra.every(sameUv),
+    foliageHeight: !!foliageHeight,
+    ...(floatAlpha && { floatAlpha: true as const }),
   };
   const stride = nativeVertexStride(layout);
   const vertices = new Uint8Array(stride * position.count);
@@ -106,7 +110,10 @@ export function packGeometry(
     }
     if (layout.extendedUv)
       for (let k = 0; k < extra.length; k++)
-        extra[k]!.write(floats, start + stride / 4 - 6 + k * 2, i);
+        extra[k]!.write(floats, start + (skinned ? 13 : 9) + k * 2, i);
+    const end = start + stride / 4;
+    if (floatAlpha) floats[end - 1] = color.getW(i);
+    if (foliageHeight) floats[end - 1 - Number(floatAlpha)] = foliageHeight.getX(i);
   }
   const indices = new Uint32Array(layout.triangles * 3);
   for (let i = 0; i < indices.length; i++) indices[i] = geometry.index?.getX(i) ?? i;

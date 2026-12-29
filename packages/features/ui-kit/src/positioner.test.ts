@@ -10,6 +10,7 @@ import { textPlugin } from "@takten/text";
 import {
   Box,
   Column,
+  Follow,
   Overlay,
   Row,
   Scroll,
@@ -294,6 +295,48 @@ describe("Positioner", () => {
     t.frames(2);
     expect(open()).toBe(false);
     expect(tip.state.hidden()).toBe(true);
+  });
+
+  test("a popup on a lost anchor rejects confirmation and places its replacement on that frame", () => {
+    const open = signal<"closed" | "lost" | "next">("closed");
+    let presses = 0;
+    let shortcuts = 0;
+    let next!: Popup;
+    const t = setup(() => {
+      const missing = Follow({ space: "screen", at: undefined, width: 40, height: 30 });
+      const anchor = Box({ position: "absolute", left: 420, top: 100, width: 40, height: 30 });
+      Popover(
+        {
+          anchor: missing,
+          open: () => open() === "lost",
+          onClose: () => open.set("next"),
+          ref(panel) {
+            panel.ui.focus.bindShortcuts({
+              accept: {
+                keys: ["Enter", "KeyF"],
+                gamepadButtons: [0],
+                navigation: "yield",
+                onPress: () => void shortcuts++,
+              },
+            });
+          },
+        },
+        () => Box({ width: 60, height: 30, autoFocus: true, onPress: () => presses++ }),
+      );
+      next = popup(() => anchor, { open: () => open() === "next" });
+      return [missing, anchor];
+    });
+    open.set("lost");
+    for (const code of ["Enter", "KeyF"]) {
+      t.platform.input.emit({ type: "keydown", code });
+      t.platform.input.emit({ type: "keyup", code });
+    }
+    t.platform.input.setGamepads([pad(0, 0)]);
+    t.frames();
+    expect(presses).toBe(0);
+    expect(shortcuts).toBe(0);
+    expect(open()).toBe("next");
+    expect(t.ui.rectOf(next.node).x).toBe(420);
   });
 
   test("its side stays while its anchor drifts and both sides fit", () => {

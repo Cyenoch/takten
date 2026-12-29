@@ -7,16 +7,24 @@ import {
   dataEqual,
   EditSession,
   FILE_COMMANDS,
+  parseData,
   type ChangeEvent,
   type ContentTargetGuard,
   type DataRoot,
+  type DataSet,
   type FileMove,
   type HistoryEntry,
   type PreparedStep,
   type ProjectDisk,
   type Source,
 } from "@takten/commands";
-import type { ComponentRegistry, JsonValue, ResolvedDocument, SourceDocument } from "@takten/scene";
+import {
+  DocumentError,
+  type ComponentRegistry,
+  type JsonValue,
+  type ResolvedDocument,
+  type SourceDocument,
+} from "@takten/scene";
 import { sha256Hex, type Project } from "@takten/tools-host";
 import { Effect, Semaphore } from "effect";
 
@@ -51,7 +59,7 @@ import {
   saveManagedSourceCore,
   saveReviewedCore,
 } from "./documents/savePlan";
-import { capture, checkRevision, inspectionSession } from "./documents/snapshot";
+import { capture, checkRevision, inspectionData, inspectionSession } from "./documents/snapshot";
 import {
   DEFAULT_MAX_UNDO_DEPTH,
   DISK,
@@ -93,6 +101,7 @@ import type {
   ProjectSnapshot,
   ReadResult,
   SessionRequest,
+  SessionStatus,
   UndoStatus,
 } from "./protocol";
 import type { ProjectAuthoring } from "./registry";
@@ -150,7 +159,8 @@ export class ProjectDocuments {
     return { ...this.definitions.catalog, sources };
   }
   private nextId: FileId = 1;
-  private readonly records = new Map<FileId, FileRecord>();
+  // Undo can still name a displaced file by ID after its path was reused.
+  private readonly byId = new Map<FileId, FileRecord>();
   private readonly bySession = new Map<string, FileRecord>();
   /** Folders that may not be read. */
   private closed: readonly string[] = [];
@@ -172,7 +182,6 @@ export class ProjectDocuments {
   private readonly sessionDisk: ProjectDisk;
   private readonly codeGuard: CodeReferenceGuard | null;
   private readonly prepareCodeGuard: (() => Promise<void>) | null;
-  private readonly getLiveManagedBuffers: (() => ReadonlyMap<string, string>) | null;
   /** Session path of the file currently being resolved via `resolveConflict`/`resolvePlaces` (exempt from self-conflict block). */
   private resolvingFile: string | null = null;
   private readonly ownership = new ManagedOwnership();
@@ -197,7 +206,6 @@ export class ProjectDocuments {
     this.undoHistory = new UndoHistory(maxUndoDepth);
     this.codeGuard = options?.codeGuard ?? null;
     this.prepareCodeGuard = options?.prepareCodeGuard ?? null;
-    this.getLiveManagedBuffers = options?.getLiveManagedBuffers ?? null;
     const { registry, dataKinds: kinds = [], commands = [] } = authoring;
     this.sessionDisk = {
       ownerOf,
@@ -252,13 +260,13 @@ export class ProjectDocuments {
           },
         ]),
     );
-    this.ctx = this.createContext(options?.getLiveSourceBuffers, targetGuard);
+    this.ctx = this.createContext(options, targetGuard);
     // Before anybody else hears of it and asks for `state`.
     this.session.subscribe((event) => this.follow(event));
   }
 
   private createContext(
-    getLiveSourceBuffers: ProjectDocumentsOptions["getLiveSourceBuffers"],
+    options: ProjectDocumentsOptions | undefined,
     targetGuard: ContentTargetGuard,
   ): DocumentsContext {
     return {
@@ -270,9 +278,9 @@ export class ProjectDocuments {
       targetGuard,
       codeGuard: this.codeGuard,
       prepareCodeGuard: this.prepareCodeGuard,
-      getLiveManagedBuffers: this.getLiveManagedBuffers,
-      getLiveSourceBuffers,
-      records: this.records,
+      getLiveManagedBuffers: options?.getLiveManagedBuffers,
+      getLiveSourceBuffers: options?.getLiveSourceBuffers,
+      byId: this.byId,
       bySession: this.bySession,
       texts: this.texts,
       resolved: this.resolved,
@@ -339,10 +347,7 @@ export class ProjectDocuments {
   ): Promise<ProjectDocuments> {
     const files = await ProjectFiles.open(root);
     const assetsDir = relative(root, assets).replaceAll("\\", "/");
-    const { texts, identities, documents, data, broken, closed } = scanInitialDocuments(
-      files,
-      authoring,
-    );
+    const { reads, documents, data, broken, closed } = scanInitialDocuments(files, authoring);
     const project = new ProjectDocuments(
       files,
       authoring,
@@ -353,14 +358,16 @@ export class ProjectDocuments {
       options,
     );
     project.closed = closed;
-    for (const [file, text] of texts) {
+    for (const [file, read] of reads) {
+      const text = read.text!;
       const content = project.content(file);
       const disk = content ?? unreadable(text);
       const issues = broken.get(file) ?? [];
       project.texts.set(disk, text);
       const record = project.ensureRecord(file);
       record.text = text;
-      record.identity = identities.get(file) ?? null;
+      record.identity = read.identity;
+      record.diskRead = read;
       record.disk = disk;
       record.theirs = disk;
       record.issues = issues;
@@ -417,7 +424,7 @@ export class ProjectDocuments {
   }
 
   private sessionPathOf(diskPath: string): string {
-    const record = [...this.records.values()].find((each) => each.diskPath === diskPath);
+    const record = [...this.bySession.values()].find((each) => each.diskPath === diskPath);
     return record?.sessionPath ?? diskPath;
   }
 
@@ -440,7 +447,7 @@ export class ProjectDocuments {
       externalGen: 0,
       resolvedExternalGen: 0,
     };
-    this.records.set(record.id, record);
+    this.byId.set(record.id, record);
     this.bySession.set(sessionPath, record);
     this.known = null;
     return record;
@@ -450,13 +457,13 @@ export class ProjectDocuments {
   private resolveRecord(path: string): FileRecord | undefined {
     const direct = this.bySession.get(path);
     if (direct) return direct;
-    for (const record of this.records.values()) {
+    for (const record of this.bySession.values()) {
       if (record.diskPath === path) return record;
     }
     const { sameName } = this.project;
     const name = sameName(path);
     const spelled = safeSpelling(this.project, path);
-    for (const record of this.records.values()) {
+    for (const record of this.bySession.values()) {
       if (this.content(record.sessionPath) === undefined && record.text === null) continue;
       if (sameName(record.diskPath) !== name && sameName(record.sessionPath) !== name) continue;
       if (
@@ -474,18 +481,31 @@ export class ProjectDocuments {
     return this.session.documents.get(file) ?? this.session.data.get(file);
   }
 
-  private capture({
-    refresh = true,
-    ...options
-  }: Parameters<typeof capture>[4] & { refresh?: boolean } = {}) {
+  private prepareInspection(refresh = true) {
     this.assertNoTransaction();
     if (refresh) {
-      const changed = readDisk(this.ctx, everyFile(this.ctx));
+      const changed = readDisk(this.ctx, everyFile(this.ctx), "inspect");
       takeOver(this.ctx, changed);
       if (changed.size) for (const listener of this.listeners) listener();
     }
+  }
+
+  private capture({
+    refresh,
+    ...options
+  }: Parameters<typeof capture>[4] & { refresh?: boolean } = {}) {
+    this.prepareInspection(refresh);
     const generation = `${this.incarnation}:${this.undoStatus(DISK).revision}:${this.ownership.revision}`;
     return capture(this.ctx, this.source, generation, this.sourceLockedFiles(), options);
+  }
+
+  /** @internal Read accepted edits synchronously under the document lock for a live preview. */
+  inspectData<T>(read: (data: DataSet) => T, signal?: AbortSignal): Promise<T> {
+    return this.inSession(() => {
+      signal?.throwIfAborted();
+      this.prepareInspection();
+      return inspectionData(this.ctx, this.sourceLockedFiles(), read);
+    });
   }
 
   inspect<T>(
@@ -630,7 +650,7 @@ export class ProjectDocuments {
       if (back) for (const id of back.keys()) touchedIds.add(id);
     }
     for (const id of touchedIds) {
-      const record = this.records.get(id);
+      const record = this.byId.get(id);
       if (record) {
         this.undoHistory.applyTurn(
           {
@@ -702,6 +722,47 @@ export class ProjectDocuments {
   /** Returns all managed files currently locked in `source` edit mode. */
   sourceLockedFiles(): ReadonlyMap<string, Extract<ManagedEditOwner, { readonly mode: "source" }>> {
     return this.ownership.sourceLockedFiles();
+  }
+
+  /** Only accepted, managed edits can affect the other editors' previews. */
+  draftStatus(
+    assets: readonly string[],
+  ): Pick<SessionStatus, "sourceDrafts" | "sourceDraftAssets"> {
+    const locked = this.sourceLockedFiles();
+    if (!locked.size) return {};
+    const drafts: [string, string][] = [];
+    const references: [string, string[]][] = [];
+    for (const [file, buffer] of this.ctx.getLiveManagedBuffers?.() ?? []) {
+      const owner = locked.get(file);
+      if (
+        !buffer.dirty ||
+        owner?.ownerSessionId !== buffer.ownerSessionId ||
+        owner.docVersion !== buffer.version ||
+        !this.bySession.has(file)
+      )
+        continue;
+      drafts.push([file, buffer.docId + ":" + buffer.version]);
+      const kind = kindOf(this.authoring, file);
+      if (!kind?.assets) continue;
+      try {
+        const paths = new Set<string>();
+        for (const { asset, projectFile } of kind.assets(parseData(kind, buffer.text, file))) {
+          if (
+            !projectFile &&
+            (assets.includes(asset) || this.session.data.has(this.assetsDir + "/" + asset))
+          )
+            paths.add(asset);
+        }
+        if (paths.size) references.push([file, [...paths]]);
+      } catch (error) {
+        // A half-written document has a revision, but no accepted references yet.
+        if (!(error instanceof DocumentError)) throw error;
+      }
+    }
+    return {
+      ...(drafts.length && { sourceDrafts: Object.fromEntries(drafts) }),
+      ...(references.length && { sourceDraftAssets: Object.fromEntries(references) }),
+    };
   }
 
   /** Synchronizes visual ownership for all non-source-locked tracked documents. */
@@ -1181,7 +1242,7 @@ export class ProjectDocuments {
 
   /** The versions on disk that are valid. */
   private saved() {
-    const valid = [...this.records.values()].filter(({ issues }) => issues.length === 0);
+    const valid = [...this.bySession.values()].filter(({ issues }) => issues.length === 0);
     const of = <T>(isData: boolean) =>
       new Map(
         valid.flatMap(({ sessionPath, disk }) =>
@@ -1209,7 +1270,7 @@ export class ProjectDocuments {
   private rename(moves: readonly FileMove[], diskMoves: readonly FileMove[]): void {
     const after = new Map(moves.map(({ from, to }) => [from, to]));
     const diskAfter = new Map(diskMoves.map(({ from, to }) => [from, to]));
-    for (const record of this.records.values()) {
+    for (const record of this.bySession.values()) {
       const nextDiskPath = diskAfter.get(record.diskPath);
       if (nextDiskPath !== undefined) record.diskPath = nextDiskPath;
     }

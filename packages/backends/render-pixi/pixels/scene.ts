@@ -44,6 +44,7 @@ export interface SceneOptions {
   readonly particleCompute?: boolean;
   readonly graphics3D?: boolean | "presentation";
   readonly terrain?: Readonly<Record<string, Heightfield3D>>;
+  readonly terrainMaterial?: import("@takten/render").SurfaceProgram;
   readonly maxEntities?: number;
   readonly presentationEntities?: number;
   /** Default: `BACKEND`. */
@@ -73,8 +74,8 @@ export interface SceneOptions {
 /** Files the runner serves: the build's output and shader files. */
 const file = (path: string) => `/files/${path}`;
 
-async function fetched(response: Promise<Response>, path: string): Promise<Response> {
-  const r = await response;
+export async function fetchFile(path: string): Promise<Response> {
+  const r = await fetch(file(path));
   if (!r.ok) throw new Error(`[pixels] ${path}: ${r.status}`);
   return r;
 }
@@ -178,12 +179,12 @@ export async function makeApp(width: number, height: number, options: SceneOptio
       }),
     fetchBytes: (path: string) =>
       Effect.tryPromise({
-        try: async () => (await fetched(fetch(file(path)), path)).bytes(),
+        try: async () => (await fetchFile(path)).bytes(),
         catch: (cause) => downloadError("network", String(cause), { cause }),
       }),
     fetchText: (path: string) =>
       Effect.tryPromise({
-        try: async () => (await fetched(fetch(file(path)), path)).text(),
+        try: async () => (await fetchFile(path)).text(),
         catch: (cause) => downloadError("network", String(cause), { cause }),
       }),
     loadWasm: (path: string, imports: WebAssembly.Imports) =>
@@ -228,6 +229,7 @@ export async function makeApp(width: number, height: number, options: SceneOptio
       graphics3D({
         storage: options.graphics3D === true ? "simulation" : "presentation",
         terrain: options.terrain,
+        terrainMaterial: options.terrainMaterial,
       }),
     );
   builder
@@ -348,8 +350,13 @@ export function deviceChecks(
       await restored;
     },
     /** Average colour of the 3x3 pixels around a point of the last frame, 0 to 255. */
-    async pixels() {
-      const png = await Effect.runPromise(app.get(Render).screenshot());
+    async pixels(source: "screenshot" | "display" = "screenshot") {
+      // Read in the drawing task when the first submitted frame itself is under test.
+      // Render.screenshot() intentionally replays that frame.
+      const png =
+        source === "display"
+          ? getCanvas().toDataURL("image/png")
+          : await Effect.runPromise(app.get(Render).screenshot());
       const img = new Image();
       img.src = png;
       await img.decode();

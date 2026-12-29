@@ -10,6 +10,7 @@ use std::num::NonZeroU64;
 
 use sdl3::video::Window;
 use wgpu::rwh::HasDisplayHandle;
+use wgpu::util::{TextureBlitter, TextureBlitterBuilder};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent, BlendFactor,
@@ -50,6 +51,9 @@ pub const CMD_SET_RENDER_TARGET: u32 = 6;
 pub const CMD_BEGIN_SPATIAL: u32 = 7;
 pub const CMD_DRAW_SPATIAL: u32 = 8;
 pub const CMD_END_SPATIAL: u32 = 9;
+pub const CMD_LOCAL_SHADOWS: u32 = 10;
+pub const CMD_SPATIAL_PROBES: u32 = 11;
+pub const CMD_HOLD_SPATIAL: u32 = 12;
 
 const VERTEX_STRIDE_STD: u64 = 48;
 const VERTEX_STRIDE_UI_SDF: u64 = 120;
@@ -90,7 +94,39 @@ struct CustomOut {
   out.position = vec4<f32>(p, 0.0, 1.0);
   return out;
 }
+@vertex fn postVertex(@builtin(vertex_index) index: u32) -> CustomOut {
+  let uv = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+  let p = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+  return CustomOut(vec4f(p, 0.0, 1.0), uv, vec4f(1.0), uv, vec4f(0.0));
+}
 "#;
+
+// A held texture is sampled without redrawing its camera. Only this explicit
+// prefix keeps its depth alive. It must not introduce a swapchain clear pass.
+struct HeldCameras<'a>(&'a [[u32; 6]]);
+
+impl<'a> HeldCameras<'a> {
+    fn split(commands: &'a [[u32; 6]]) -> Result<(Self, &'a [[u32; 6]]), String> {
+        let mut count = 0;
+        for &[kind, camera, _, a, b, c] in commands {
+            if kind != CMD_HOLD_SPATIAL {
+                break;
+            }
+            if camera == 0 || [a, b, c] != [0; 3] {
+                return Err(format!("invalid held spatial camera at command {count}"));
+            }
+            count += 1;
+        }
+        let (held, draws) = commands.split_at(count);
+        Ok((Self(held), draws))
+    }
+
+    fn contains(&self, camera: u32, generation: u32) -> bool {
+        self.0
+            .iter()
+            .any(|row| row[1] == camera && row[2] == generation)
+    }
+}
 
 /// Decoded 6-word frame command from `tn_submit_frame`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +165,18 @@ pub enum DrawCmd {
         w: u32,
         h: u32,
     },
+    LocalShadows {
+        byte_offset: u32,
+        faces: u32,
+        point_faces: u32,
+        point_size: u32,
+        camera: u32,
+        generation: u32,
+        force_full: bool,
+    },
+    SpatialProbes {
+        id: u32,
+    },
     DrawSpatial {
         mesh: u32,
         first: u32,
@@ -136,7 +184,12 @@ pub enum DrawCmd {
         material_offset: u32,
         flags: u32,
     },
-    EndSpatial,
+    EndSpatial {
+        palette: u32,
+        styles: u32,
+        spans: u32,
+        jump: u32,
+    },
     SetRenderTarget {
         tex_id: u32,
         clear_rgba: u32,
@@ -192,7 +245,53 @@ pub fn decode_cmd(words: [u32; 6]) -> Result<DrawCmd, String> {
             material_offset: words[4],
             flags: words[5],
         }),
-        CMD_END_SPATIAL => Ok(DrawCmd::EndSpatial),
+        CMD_END_SPATIAL => {
+            let [_, palette, styles, spans, jump, reserved] = words;
+            if words[1..] != [0; 5]
+                && (palette == 0
+                    || !(1..=65535).contains(&styles)
+                    || spans < styles
+                    || !jump.is_power_of_two()
+                    || jump > 64
+                    || reserved != 0)
+            {
+                return Err(format!("invalid spatial outline table at row {palette}"));
+            }
+            Ok(DrawCmd::EndSpatial {
+                palette,
+                styles,
+                spans,
+                jump,
+            })
+        }
+        CMD_LOCAL_SHADOWS => {
+            let faces = words[2] & 0x7fff_ffff;
+            let point_faces = words[3] & 0xffff;
+            let point_size = words[3] >> 16;
+            if !(1..=24).contains(&faces)
+                || point_faces > faces
+                || !point_faces.is_multiple_of(6)
+                || point_faces / 6 + (faces - point_faces) > 4
+                || !matches!(point_size, 128 | 256 | 512)
+                || words[4] == 0
+            {
+                return Err(format!(
+                    "camera {}: invalid local shadow budget of {faces} faces, {point_faces} point faces at {point_size}px",
+                    words[4]
+                ));
+            }
+            Ok(DrawCmd::LocalShadows {
+                byte_offset: words[1],
+                faces,
+                point_faces,
+                point_size,
+                camera: words[4],
+                generation: words[5],
+                force_full: words[2] >> 31 != 0,
+            })
+        }
+        CMD_SPATIAL_PROBES => Ok(DrawCmd::SpatialProbes { id: words[1] }),
+        CMD_HOLD_SPATIAL => Err("held cameras must precede render commands".into()),
         other => Err(format!("unknown frame command kind: {other}")),
     }
 }
@@ -225,6 +324,14 @@ pub fn clamp_viewport(
     let vw = (w as f32).min((target_w as f32) - vx).max(1.0);
     let vh = (h as f32).min((target_h as f32) - vy).max(1.0);
     Some((vx, vy, vw, vh))
+}
+
+/// ABI success codes. A skipped swapchain can still publish texture targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Submission {
+    Presented = 0,
+    OffscreenOnly = 2,
 }
 
 /// Selects which render passes are encoded for a given command submission.
@@ -358,7 +465,7 @@ pub fn plan_render_passes(cmds: &[DrawCmd], default_clear: Color) -> Vec<PassSpe
                     pass.cmd_start = i;
                     pass.clear = None;
                 }
-                DrawCmd::EndSpatial => {
+                DrawCmd::EndSpatial { .. } => {
                     pass.cmd_end = i + 1;
                     passes.push(*pass);
                     pass.cmd_start = i + 1;
@@ -459,6 +566,7 @@ pub(crate) enum TextureSource {
 }
 
 struct TextureEntry {
+    revision: u64,
     texture: Texture,
     view: wgpu::TextureView,
     bind_group: BindGroup,
@@ -466,6 +574,13 @@ struct TextureEntry {
     height: u32,
     linear: bool,
     source: TextureSource,
+}
+
+impl TextureEntry {
+    fn mark_written(&mut self, revision: &mut u64) {
+        *revision += 1;
+        self.revision = *revision;
+    }
 }
 
 fn select_present_mode(caps: &SurfaceCapabilities, requested: u32) -> PresentMode {
@@ -483,7 +598,13 @@ struct PipelineEntry {
     is_custom: bool,
 }
 
+struct ScaledCanvas {
+    view: wgpu::TextureView,
+    blitter: TextureBlitter,
+}
+
 pub struct GpuState {
+    resource_revision: u64,
     textures: HashMap<u32, TextureEntry>,
     spatial: Option<spatial::Spatial>,
     pipelines: HashMap<u32, PipelineEntry>,
@@ -505,7 +626,8 @@ pub struct GpuState {
     last_cmds: Vec<DrawCmd>,
     last_vtx_len: u64,
     last_idx_len: u64,
-    has_last_frame: bool,
+    last_submission: Option<Submission>,
+    canvas: Option<ScaledCanvas>,
     surface_caps: SurfaceCapabilities,
     surface: Surface<'static>,
     config: SurfaceConfiguration,
@@ -596,6 +718,7 @@ impl GpuState {
             usage: BufferUsages::UNIFORM
                 | BufferUsages::STORAGE
                 | BufferUsages::INDEX
+                | BufferUsages::COPY_SRC
                 | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -705,6 +828,7 @@ impl GpuState {
         });
 
         let mut state = Self {
+            resource_revision: 0,
             textures: HashMap::new(),
             spatial: None,
             pipelines: HashMap::new(),
@@ -726,7 +850,8 @@ impl GpuState {
             last_cmds: Vec::new(),
             last_vtx_len: 0,
             last_idx_len: 0,
-            has_last_frame: false,
+            last_submission: None,
+            canvas: None,
             surface_caps,
             surface,
             config,
@@ -781,6 +906,7 @@ impl GpuState {
         self.textures.insert(
             GLYPH_ATLAS_TEX_ID,
             TextureEntry {
+                revision: 0,
                 texture,
                 view,
                 bind_group,
@@ -853,6 +979,7 @@ impl GpuState {
             usage: BufferUsages::UNIFORM
                 | BufferUsages::STORAGE
                 | BufferUsages::INDEX
+                | BufferUsages::COPY_SRC
                 | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1267,6 +1394,7 @@ impl GpuState {
             self.textures.insert(
                 tex_id,
                 TextureEntry {
+                    revision: 0,
                     texture,
                     view,
                     bind_group,
@@ -1278,7 +1406,11 @@ impl GpuState {
             );
         }
 
-        let entry = self.textures.get(&tex_id).expect("texture entry inserted");
+        let entry = self
+            .textures
+            .get_mut(&tex_id)
+            .expect("texture entry inserted");
+        entry.mark_written(&mut self.resource_revision);
         let mut offset = 0;
         for (mip_level, extent, len) in uploads {
             self.queue.write_texture(
@@ -1321,7 +1453,7 @@ impl GpuState {
     ) -> Result<(), String> {
         let entry = self
             .textures
-            .get(&tex_id)
+            .get_mut(&tex_id)
             .ok_or_else(|| format!("texture {tex_id} not found for region update"))?;
         if width == 0
             || height == 0
@@ -1351,6 +1483,7 @@ impl GpuState {
                 rgba.len()
             ));
         }
+        entry.mark_written(&mut self.resource_revision);
         self.queue.write_texture(
             TexelCopyTextureInfo {
                 texture: &entry.texture,
@@ -1484,9 +1617,11 @@ impl GpuState {
         {
             spatial.forget_texture(tex_id);
         }
+        self.resource_revision += 1;
         self.textures.insert(
             tex_id,
             TextureEntry {
+                revision: self.resource_revision,
                 texture,
                 view,
                 bind_group,
@@ -1605,11 +1740,12 @@ impl GpuState {
                     .as_ref()
                     .ok_or("spatial renderer is not prepared")?;
                 spatial.encode(
+                    &self.device,
                     encoder,
                     pass_view,
                     load,
-                    (current_target_w, current_target_h),
                     spec.cmd_start,
+                    filter,
                 )?;
                 continue;
             }
@@ -1656,8 +1792,10 @@ impl GpuState {
                 match *cmd {
                     DrawCmd::SetRenderTarget { .. } => {}
                     DrawCmd::BeginSpatial { .. }
+                    | DrawCmd::LocalShadows { .. }
+                    | DrawCmd::SpatialProbes { .. }
                     | DrawCmd::DrawSpatial { .. }
-                    | DrawCmd::EndSpatial => {
+                    | DrawCmd::EndSpatial { .. } => {
                         return Err("spatial command outside a spatial view".into());
                     }
                     DrawCmd::ClearScissor => {
@@ -1843,9 +1981,17 @@ impl GpuState {
         idx: &[u8],
         raw_cmds: &[u32],
         cmd_count: u32,
-        pixel_w: u32,
-        pixel_h: u32,
-    ) -> Result<(), String> {
+        window_size: (u32, u32),
+        canvas_size: (u32, u32),
+    ) -> Result<Submission, String> {
+        self.last_submission = None;
+        let (width, height) = canvas_size;
+        let max = self.device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max || height > max {
+            return Err(format!(
+                "invalid canvas {width}x{height}, device limit {max}"
+            ));
+        }
         let words = (cmd_count as usize) * 6;
         if raw_cmds.len() < words {
             return Err(format!(
@@ -1860,25 +2006,121 @@ impl GpuState {
             ));
         }
         // Reuse the replay buffer. Only a successfully submitted frame can be captured.
-        self.has_last_frame = false;
+        let (held, commands) = HeldCameras::split(raw_cmds[..words].as_chunks::<6>().0)?;
         self.last_cmds.clear();
-        self.last_cmds.reserve(cmd_count as usize);
-        for &command in raw_cmds[..words].as_chunks::<6>().0 {
+        self.last_cmds.reserve(commands.len());
+        for &command in commands {
             self.last_cmds.push(decode_cmd(command)?);
         }
+        let result = self.render_frame(clear, ubo, vtx, idx, window_size, canvas_size);
+        if let Some(spatial) = &mut self.spatial {
+            match &result {
+                Ok(_) => spatial.submitted(held),
+                Err(_) => spatial.discard_frame(),
+            }
+        }
+        self.last_submission = result.as_ref().ok().copied();
+        result
+    }
+
+    // Viewports, scissors and UI all use canvas pixels. Resolve the complete
+    // canvas once when its resolution differs from the OS drawable.
+    fn prepare_canvas(&mut self, size: (u32, u32), surface: &Texture) {
+        if size == (surface.width(), surface.height()) {
+            self.canvas = None;
+            return;
+        }
+        let (width, height) = size;
+        if let Some(canvas) = &self.canvas {
+            let texture = canvas.view.texture();
+            if (texture.width(), texture.height()) == size {
+                return;
+            }
+        }
+        let view = self
+            .canvas_texture(width, height, TextureUsages::TEXTURE_BINDING)
+            .create_view(&TextureViewDescriptor::default());
+        if let Some(canvas) = &mut self.canvas {
+            canvas.view = view;
+        } else {
+            let blitter = TextureBlitterBuilder::new(&self.device, self.config.format)
+                .sample_type(wgpu::FilterMode::Linear)
+                .build();
+            self.canvas = Some(ScaledCanvas { view, blitter });
+        }
+    }
+
+    fn canvas_texture(&self, width: u32, height: u32, usage: TextureUsages) -> Texture {
+        self.device.create_texture(&TextureDescriptor {
+            label: Some("presentation canvas"),
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: self.config.format,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC | usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+
+    fn canvas_size(&self) -> (u32, u32) {
+        match &self.canvas {
+            Some(canvas) => (
+                canvas.view.texture().width(),
+                canvas.view.texture().height(),
+            ),
+            None => (self.config.width, self.config.height),
+        }
+    }
+
+    fn render_frame(
+        &mut self,
+        clear: Color,
+        ubo: &[u8],
+        vtx: &[u8],
+        idx: &[u8],
+        (pixel_w, pixel_h): (u32, u32),
+        (width, height): (u32, u32),
+    ) -> Result<Submission, String> {
         let error_scope = self.device.push_error_scope(ErrorFilter::Validation);
-        if !ubo.is_empty() {
+        let frame = self.acquire_surface_with_retry(pixel_w, pixel_h)?;
+        let filter = if frame.is_some() {
+            PassFilter::All
+        } else {
+            PassFilter::OffscreenOnly
+        };
+        let executing = frame.is_some()
+            || self
+                .last_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCmd::SetRenderTarget { tex_id, .. } if *tex_id != 0));
+        if executing && !ubo.is_empty() {
             self.ensure_globals_cap(ubo.len() as u64);
         }
         if let Some(spatial) = &mut self.spatial {
             spatial.prepare_frame(
                 &self.device,
                 &self.queue,
-                &self.globals_buf,
-                &self.textures,
-                &self.last_cmds,
-                ubo,
+                &mut self.textures,
+                &mut self.resource_revision,
+                spatial::Frame {
+                    buffer: &self.globals_buf,
+                    custom: &self.custom_bg,
+                    cmds: &self.last_cmds,
+                    data: ubo,
+                    filter,
+                },
             )?;
+        }
+        // write_buffer allocates staging until the next submit. A fully
+        // occluded window can skip every surface draw for many frames.
+        if !executing {
+            return Ok(Submission::OffscreenOnly);
         }
         if !ubo.is_empty() {
             self.queue.write_buffer(&self.globals_buf, 0, ubo);
@@ -1896,94 +2138,70 @@ impl GpuState {
         self.last_vtx_len = vtx.len() as u64;
         self.last_idx_len = idx.len() as u64;
 
-        let maybe_frame = match self.acquire_surface_with_retry(pixel_w, pixel_h) {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = pollster::block_on(error_scope.pop());
-                return Err(e);
-            }
-        };
-
-        if let Some(frame) = maybe_frame {
-            let frame_w = frame.texture.width();
-            let frame_h = frame.texture.height();
-            let view = frame.texture.create_view(&TextureViewDescriptor::default());
+        // Even when acquisition times out, publish one-shot offscreen bakes.
+        {
+            let surface = frame.as_ref().map(|frame| {
+                self.prepare_canvas((width, height), &frame.texture);
+                frame.texture.create_view(&TextureViewDescriptor::default())
+            });
             let mut encoder = self
                 .device
                 .create_command_encoder(&CommandEncoderDescriptor {
                     label: Some("takten_frame_encoder"),
                 });
-            let encode_res = self.encode_commands(
+            self.encode_commands(
                 &mut encoder,
-                Some(&view),
-                frame_w,
-                frame_h,
+                surface
+                    .as_ref()
+                    .map(|view| self.canvas.as_ref().map_or(view, |canvas| &canvas.view)),
+                width,
+                height,
                 self.last_clear,
                 &self.last_cmds,
                 self.last_vtx_len,
                 self.last_idx_len,
-                PassFilter::All,
-            );
-            if let Err(e) = encode_res {
-                drop(encoder);
-                drop(frame);
-                let _ = pollster::block_on(error_scope.pop());
-                return Err(e);
-            }
-            self.queue.submit(std::iter::once(encoder.finish()));
-            if let Some(err) = pollster::block_on(error_scope.pop()) {
-                drop(frame);
-                return Err(format!("frame validation failed: {err}"));
-            }
-            self.queue.present(frame);
-            self.has_last_frame = true;
-            return Ok(());
-        }
-
-        // Swapchain acquisition was skipped (Outdated/Lost/Timeout/Occluded): still submit
-        // any offscreen RenderTarget passes (e.g. one-shot PrefabPortrait bakes) so they
-        // are never silently dropped.
-        let has_offscreen = self
-            .last_cmds
-            .iter()
-            .any(|c| matches!(c, DrawCmd::SetRenderTarget { tex_id, .. } if *tex_id != 0));
-        if has_offscreen {
-            let mut encoder = self
-                .device
-                .create_command_encoder(&CommandEncoderDescriptor {
-                    label: Some("takten_offscreen_only_encoder"),
-                });
-            let encode_res = self.encode_commands(
-                &mut encoder,
-                None,
-                pixel_w.max(1),
-                pixel_h.max(1),
-                self.last_clear,
-                &self.last_cmds,
-                self.last_vtx_len,
-                self.last_idx_len,
-                PassFilter::OffscreenOnly,
-            );
-            if let Err(e) = encode_res {
-                drop(encoder);
-                let _ = pollster::block_on(error_scope.pop());
-                return Err(e);
+                filter,
+            )?;
+            if let (Some(view), Some(canvas)) = (&surface, &self.canvas) {
+                canvas
+                    .blitter
+                    .copy(&self.device, &mut encoder, &canvas.view, view);
             }
             self.queue.submit(std::iter::once(encoder.finish()));
         }
         if let Some(err) = pollster::block_on(error_scope.pop()) {
-            return Err(format!("offscreen frame validation failed: {err}"));
+            return Err(format!("frame validation failed: {err}"));
         }
-        self.has_last_frame = true;
-        Ok(())
+        if let Some(frame) = frame {
+            self.queue.present(frame);
+            Ok(Submission::Presented)
+        } else {
+            Ok(Submission::OffscreenOnly)
+        }
+    }
+
+    fn map_readback(&self, staging: &Buffer) -> Result<wgpu::BufferView, String> {
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("device poll failed during readback: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("readback map channel failed: {e}"))?
+            .map_err(|e| format!("readback buffer map failed: {e}"))?;
+        slice
+            .get_mapped_range()
+            .map_err(|e| format!("readback get_mapped_range failed: {e}"))
     }
 
     pub fn readback_rgba(&self, out: &mut [u8]) -> Result<(u32, u32), String> {
-        if !self.has_last_frame {
-            return Err("no frame has been submitted yet".to_string());
+        if self.last_submission != Some(Submission::Presented) {
+            return Err("the last frame did not present a surface".to_string());
         }
-        let w = self.config.width.max(1);
-        let h = self.config.height.max(1);
+        let (w, h) = self.canvas_size();
         let unpadded_bpr = w * 4;
         let needed = (unpadded_bpr as usize)
             .checked_mul(h as usize)
@@ -1997,22 +2215,6 @@ impl GpuState {
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bpr = unpadded_bpr.div_ceil(align) * align;
 
-        let target = self.device.create_texture(&TextureDescriptor {
-            label: Some("takten_readback_target"),
-            size: Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: self.config.format,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let view = target.create_view(&TextureViewDescriptor::default());
         let staging = self.device.create_buffer(&BufferDescriptor {
             label: Some("takten_readback_staging"),
             size: padded_bpr as u64 * h as u64,
@@ -2026,26 +2228,34 @@ impl GpuState {
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("takten_readback_encoder"),
             });
-        // Replay only main-surface passes so offscreen RenderTargets (e.g. one-shot PrefabPortrait
-        // bakes) are never re-executed during screenshot readback.
-        if let Err(e) = self.encode_commands(
-            &mut encoder,
-            Some(&view),
-            w,
-            h,
-            self.last_clear,
-            &self.last_cmds,
-            self.last_vtx_len,
-            self.last_idx_len,
-            PassFilter::SurfaceOnly,
-        ) {
-            drop(encoder);
-            let _ = pollster::block_on(error_scope.pop());
-            return Err(e);
-        }
+        // The scaled canvas already holds the submitted image. For a direct
+        // swapchain frame, replay only the surface so one-shot bakes stay frozen.
+        let replay;
+        let target = if let Some(canvas) = &self.canvas {
+            canvas.view.texture()
+        } else {
+            replay = self.canvas_texture(w, h, TextureUsages::empty());
+            let view = replay.create_view(&TextureViewDescriptor::default());
+            if let Err(e) = self.encode_commands(
+                &mut encoder,
+                Some(&view),
+                w,
+                h,
+                self.last_clear,
+                &self.last_cmds,
+                self.last_vtx_len,
+                self.last_idx_len,
+                PassFilter::SurfaceOnly,
+            ) {
+                drop(encoder);
+                let _ = pollster::block_on(error_scope.pop());
+                return Err(e);
+            }
+            &replay
+        };
         encoder.copy_texture_to_buffer(
             TexelCopyTextureInfo {
-                texture: &target,
+                texture: target,
                 mip_level: 0,
                 origin: Origin3d::ZERO,
                 aspect: TextureAspect::All,
@@ -2069,21 +2279,7 @@ impl GpuState {
             return Err(format!("readback validation failed: {err}"));
         }
 
-        let slice = staging.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| format!("device poll failed during readback: {e}"))?;
-        rx.recv()
-            .map_err(|e| format!("readback map channel failed: {e}"))?
-            .map_err(|e| format!("readback buffer map failed: {e}"))?;
-
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|e| format!("readback get_mapped_range failed: {e}"))?;
+        let mapped = self.map_readback(&staging)?;
         let is_bgra = matches!(
             self.config.format,
             TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb
@@ -2110,8 +2306,7 @@ impl GpuState {
     }
 
     pub fn readback_png(&self) -> Result<Vec<u8>, String> {
-        let w = self.config.width.max(1);
-        let h = self.config.height.max(1);
+        let (w, h) = self.canvas_size();
         let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
         let (rw, rh) = self.readback_rgba(&mut rgba)?;
         encode_png_rgba(&rgba, rw, rh)
@@ -2121,6 +2316,52 @@ impl GpuState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_cameras_are_metadata_outside_the_render_pass_stream() {
+        let commands = [[12, 4, 7, 0, 0, 0], [12, 5, 8, 0, 0, 0], [6, 9, 0, 1, 0, 0]];
+        let (held, draws) = HeldCameras::split(&commands).unwrap();
+        assert!(held.contains(4, 7));
+        assert!(held.contains(5, 8));
+        assert!(!held.contains(4, 8));
+        assert_eq!(draws, &commands[2..]);
+        assert!(HeldCameras::split(&[[12, 0, 7, 0, 0, 0]]).is_err());
+        assert!(decode_cmd(commands[0]).is_err());
+    }
+
+    #[test]
+    fn selection_commands_require_a_complete_palette_and_bounded_jump() {
+        assert!(decode_cmd([9, 0, 0, 0, 0, 0]).is_ok());
+        assert!(decode_cmd([9, 64, 3, 12, 64, 0]).is_ok());
+        for invalid in [
+            [9, 0, 1, 1, 1, 0],
+            [9, 64, 2, 1, 1, 0],
+            [9, 64, 1, 1, 5, 0],
+            [9, 64, 1, 1, 128, 0],
+            [9, 64, 1, 1, 1, 1],
+        ] {
+            assert!(decode_cmd(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn spatial_lighting_commands_bound_the_local_depth_arrays() {
+        let shadows = |count, point: u32| decode_cmd([10, 256, count, point | (512 << 16), 72, 2]);
+        assert!(shadows(24, 24).is_ok());
+        assert!(shadows(0x8000_0007, 6).is_ok());
+        assert!(shadows(4, 0).is_ok());
+        assert!(decode_cmd([10, 256, 6, 128 << 16 | 6, 72, 2]).is_ok());
+        assert!(decode_cmd([10, 256, 7, 256 << 16 | 6, 72, 2]).is_ok());
+        assert!(decode_cmd([10, 256, 6, 2048 << 16 | 6, 72, 2]).is_err());
+        assert!(shadows(4, 4).is_err());
+        assert!(shadows(0, 0).is_err());
+        assert!(shadows(1, 2).is_err());
+        assert!(shadows(25, 25).is_err());
+        assert!(shadows(5, 0).is_err());
+        assert!(shadows(23, 22).is_err());
+        assert!(shadows(u32::MAX, 0).is_err());
+        assert!(decode_cmd([11, 19, 0, 0, 0, 0]).is_ok());
+    }
 
     #[test]
     fn decodes_draw_scissor_and_clear_commands() {
@@ -2293,6 +2534,7 @@ mod tests {
             w: 16,
             h: 16,
         };
+        let end = decode_cmd([CMD_END_SPATIAL, 0, 0, 0, 0, 0]).unwrap();
         let hud = DrawCmd::DrawIndexed {
             shader_id: 1,
             tex_id: 0,
@@ -2304,13 +2546,13 @@ mod tests {
             viewport,
             clip,
             begin,
-            DrawCmd::EndSpatial,
+            end,
             begin,
-            DrawCmd::EndSpatial,
+            end,
             hud,
             DrawCmd::ClearScissor,
             begin,
-            DrawCmd::EndSpatial,
+            end,
             hud,
             DrawCmd::SetRenderTarget {
                 tex_id: 5,

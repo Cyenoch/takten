@@ -28,8 +28,8 @@ const SHARE_BEFORE_SCENE = 0.5;
 const canStillCome = ({ passing, problem }: DownloadError) => passing || problem === "storage";
 
 /**
- * The files of a start. A file that does not come is tried again for a minute, like everywhere, but then it waits for
- * `retry` instead of failing. So the start goes on where it was, and nothing above it starts attempts of its own.
+ * After automatic retries, interactive screens can ask the player to retry in place.
+ * A log-only screen reports the failure to the caller instead.
  */
 export class StartFiles {
   private readonly open = new Set<OpenFile>();
@@ -43,6 +43,7 @@ export class StartFiles {
   constructor(
     private readonly signals: StartSignals,
     private readonly onChange: () => void,
+    private readonly blocked?: Deferred.Deferred<never, DownloadError>,
   ) {
     const retry = () => this.retry();
     this.unsubscribe = [signals.lifecycle.onShow(retry), signals.onOnline(retry)];
@@ -81,6 +82,11 @@ export class StartFiles {
               const error = Option.getOrUndefined(failure);
               const problem = error !== undefined ? downloadErrorIn(error) : undefined;
               if (this.over || !problem || !canStillCome(problem)) {
+                return yield* Effect.failCause(exit.cause);
+              }
+              if (this.blocked) {
+                // End the whole start before an enclosing asset loader can retry for another minute.
+                yield* Deferred.fail(this.blocked, problem);
                 return yield* Effect.failCause(exit.cause);
               }
               const waiter = Deferred.makeUnsafe<void>();

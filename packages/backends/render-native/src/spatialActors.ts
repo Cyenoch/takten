@@ -1,16 +1,26 @@
+import { validateModelSelection3D } from "@takten/assets";
 import type { App } from "@takten/core";
 import { entitySlot, Read, type EntityId, type World } from "@takten/ecs";
 import {
   Billboard3D,
   Cutaway3D,
+  detailBlend3D,
+  Foliage3D,
+  foliageProfile3D,
+  type FoliageProfile3D,
+  Decal3D,
   Light3D,
   Model3D,
   ModelAnimation3D,
   modelPoseTargets3D,
+  OutlineSelection3D,
+  type OutlineStyle3D,
   Primitive3D,
   Terrain3D,
+  TerrainSurface3D,
   VisibilityRange3D,
   sampleDrawable3D,
+  sampleFoliage3D,
   sampleModelAnimation3D,
   sampleModelPose3D,
 } from "@takten/graphics3d";
@@ -19,12 +29,17 @@ import { showsLayer, type ViewRef } from "@takten/render";
 import {
   GlobalTransform3D,
   sampleTransform3D,
+  StaticTransform3D,
   Transform3D,
   transform3DRevision,
 } from "@takten/transform";
 
 import type { NativeRender } from "./backend";
 import { clipped, type CutawaySample } from "./spatialCutaway";
+import { CAST_SUN, SHADOW_ONLY, STATIC_CASTER, type NativeBatchBuffer } from "./batch";
+import { plantMaterial, SpatialFoliage } from "./spatialFoliage";
+import type { SpatialDecals } from "./spatialDecals";
+import type { LocalShadows } from "./spatialShadows";
 import { validateLight, type Lamp } from "./spatialLights";
 import type {
   NativeModel,
@@ -54,6 +69,8 @@ interface ModelPlacement {
   readonly transforms: Affine3D[];
   instance?: NativeModelInstance;
   sampleFrame: number;
+  validatedPart?: string;
+  validatedFoliage?: string;
   transform?: Affine3D;
 }
 
@@ -79,6 +96,8 @@ interface Actor {
   edgeShadow: boolean;
   frame: number;
   range?: VisibilityRange;
+  foliage?: FoliageProfile3D;
+  terrainSurface?: ReturnType<NativeSpatialScene["terrainSurface"]>;
   bounds?: Bounds;
   local?: NativeModelBounds | null;
   error: number;
@@ -110,6 +129,15 @@ function place(model: NativeModel, name: string, previous?: ModelPlacement): Mod
   return { model, selector: name, scene, transforms: [], sampleFrame: -1 };
 }
 
+function validateFoliage(placement: ModelPlacement, slot: string, entity: EntityId) {
+  if (slot === placement.validatedFoliage) return;
+  if (!placement.scene.parts.some((part) => !slot || part.slot === slot))
+    throw new Error(
+      `[render-native] entity ${entity} Foliage3D.slot "${slot}" missing in ${placement.model.path} scene "${placement.scene.name}"`,
+    );
+  placement.validatedFoliage = slot;
+}
+
 export function samplePose(
   app: App,
   world: World,
@@ -127,14 +155,20 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
   const registry = presentation ? scene.app.presentationComponents : scene.app.components;
   const indexed = registry.has(VisibilityRange3D.name);
   const ranges = indexed ? world.field(VisibilityRange3D, "base") : undefined;
+  const foliage = indexed ? world.field(Foliage3D, "height") : undefined;
   const transforms = world.field(Transform3D, "x");
+  const outfits = world.field(Model3D, "outfit");
   const animations = world.field(ModelAnimation3D, "playing");
   const primitives = world.query(Read(Primitive3D));
   const models = world.query(Read(Model3D));
+  const outlines = new OutlineSelection3D(world);
   const terrain = indexed ? world.query(Read(Terrain3D)) : undefined;
+  const layered = indexed ? world.field(TerrainSurface3D, "layers") : undefined;
   const billboards = world.query(Read(Billboard3D));
   const lights = world.query(Read(Light3D));
+  const decals = world.query(Read(Decal3D));
   const actors: Actor[] = [];
+  let hasFoliage = false;
   const surfaces: FrameSurfaces = new Map();
   const bySlot: (Actor | undefined)[] = [];
   const loaded = new Map<number, NativeModel | undefined>();
@@ -143,6 +177,7 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
   let pending = new Map<string, Picture>();
   let render: NativeRender;
   let targets: ReadonlySet<EntityId> | undefined;
+  let selected: ReadonlyMap<EntityId, OutlineStyle3D>;
   let bindings: ReturnType<typeof scene.materials.current>;
   const domain = presentation ? "presentation" : undefined;
 
@@ -167,19 +202,22 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
     projection: Visibility,
     previous: WeakMap<ModelShape, Detail> | undefined,
     next: WeakMap<ModelShape, Detail>,
+    blend: number | undefined,
   ) {
     if (!shape.detail) return shape.base;
     const range = actor.range!;
-    const last = previous?.get(shape);
+    const last = blend === undefined ? previous?.get(shape) : undefined;
     const prior =
       last && last.revision === transform3DRevision(world, actor.entity) ? last : undefined;
     const margin = prior ? range.hysteresis : 0;
     const exact =
-      !actor.bounds ||
-      projection.distance === 0 ||
-      projection.distance < range.minimumDistance * (1 + margin) ||
-      projection.projectedError(actor.error) > range.tolerance * (1 - margin) ||
-      (prior && prior.age < range.residence);
+      blend !== undefined
+        ? blend > 0
+        : !actor.bounds ||
+          projection.distance === 0 ||
+          projection.distance < range.minimumDistance * (1 + margin) ||
+          projection.projectedError(actor.error) > range.tolerance * (1 - margin) ||
+          (prior && prior.age < range.residence);
     if (!exact) return shape.base;
 
     // LoaderBinding.get both starts deferred I/O and marks the asset used.
@@ -192,10 +230,11 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
       priorPlacement?.instance?.dispose();
       refined.set(shape, placement);
     }
-    next.set(shape, {
-      age: prior && (!priorPlacement || placement === priorPlacement) ? prior.age + 1 : 1,
-      revision: prior?.revision ?? transform3DRevision(world, actor.entity),
-    });
+    if (blend === undefined)
+      next.set(shape, {
+        age: prior && (!priorPlacement || placement === priorPlacement) ? prior.age + 1 : 1,
+        revision: prior?.revision ?? transform3DRevision(world, actor.entity),
+      });
     return placement;
   }
 
@@ -206,15 +245,17 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
           ? samplePose(scene.app, world, actor.entity, scene.alpha, placement.model)
           : undefined;
       const { transform } = actor;
-      if (pose) {
+      const outfit = outfits.get(actor.entity);
+      let moved = false;
+      if (pose || outfit || (placement.instance && placement.scene.hasOutfits)) {
         const instance = (placement.instance ??= placement.scene.createInstance());
-        instance.sample(pose);
+        moved = instance.sample(pose, outfit);
       } else if (placement.instance) {
         placement.instance.dispose();
         placement.instance = undefined;
         placement.transform = undefined;
       }
-      if (pose || placement.transform !== transform || !actor.bounds) {
+      if (moved || placement.transform !== transform || !actor.bounds) {
         const parts = placement.instance?.parts ?? placement.scene.parts;
         for (let i = 0; i < parts.length; i++) {
           const out = (placement.transforms[i] ??= affine3D.identity());
@@ -226,7 +267,11 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
           actor.shape.kind === "model" &&
           actor.shape.base === placement
         )
-          actor.bounds = poseBounds(parts, placement.transforms, actor.error);
+          actor.bounds = poseBounds(
+            parts,
+            placement.transforms,
+            actor.error + (actor.foliage?.padding ?? 0),
+          );
       }
       placement.sampleFrame = scene.frame;
     }
@@ -243,8 +288,10 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
     bindings = scene.materials.current(world);
     surfaces.clear();
     loaded.clear();
+    hasFoliage = false;
     const columns = indexed ? world.readColumns(VisibilityRange3D) : undefined;
     targets = modelPoseTargets3D(world);
+    selected = outlines.sync();
     const global = presentation ? world.readColumns(GlobalTransform3D) : undefined;
     let seen = 0;
 
@@ -263,6 +310,8 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
         prior.tolerance === columns.tolerance[row] &&
         prior.hysteresis === columns.hysteresis[row] &&
         prior.residence === columns.residence[row] &&
+        prior.transition === columns.transition[row] &&
+        prior.shadowOnly === !!columns.shadowOnly[row] &&
         prior.shadowFar === columns.shadowFar[row]
       )
         return prior;
@@ -278,6 +327,8 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
         (range.far === 0 || range.far > range.near) &&
         range.hysteresis >= 0 &&
         range.hysteresis < 1 &&
+        range.transition >= 0 &&
+        range.transition <= 1 &&
         range.deviation >= 0 &&
         range.tolerance > 0 &&
         range.minimumDistance >= 0 &&
@@ -318,6 +369,7 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
       local: NativeModelBounds | null,
       prior = previousActor(entity),
       range = rangeOf(entity, prior?.range),
+      profile?: FoliageProfile3D,
     ) {
       if (prior?.frame === scene.frame)
         throw new Error("[render-native] entity " + entity + " requires a single spatial drawable");
@@ -338,13 +390,30 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
         actors.push(actor);
         bySlot[entitySlot(entity)] = actor;
       } else if (prior.shape !== shape) release(prior.shape, shape);
-      if (actor.local !== local || actor.transform !== transform || actor.range !== range) {
+      if (
+        actor.local !== local ||
+        actor.transform !== transform ||
+        actor.range !== range ||
+        actor.foliage !== profile
+      ) {
         actor.error = range?.deviation ? scaleBound(transform) * range.deviation : 0;
         actor.local = local;
-        actor.bounds = local ? worldBounds(transform, local, actor.error) : undefined;
+        actor.foliage = profile;
+        actor.bounds = local
+          ? worldBounds(transform, local, actor.error + (profile?.padding ?? 0))
+          : undefined;
       }
       actor.frame = scene.frame;
       actor.shape = shape;
+      if (layered?.has(entity)) {
+        if (shape.kind !== "model" && shape.kind !== "terrain")
+          throw new Error(
+            `[render-native] entity ${entity} TerrainSurface3D requires Terrain3D or Model3D`,
+          );
+        actor.terrainSurface = world.read(entity, TerrainSurface3D, (data) =>
+          scene.terrainSurface(data),
+        );
+      } else actor.terrainSurface = undefined;
       actor.transform = transform;
       actor.range = range;
       actor.layer = data.layer;
@@ -383,7 +452,14 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
         };
       }
       const primary = shape.base;
-      const actor = add(entity, data, shape, primary.scene.bounds, prior, range);
+      const profile = foliage?.has(entity)
+        ? world.read(entity, Foliage3D, (value) => foliageProfile3D(value, prior?.foliage))
+        : undefined;
+      if (profile) {
+        validateFoliage(primary, profile.slot, entity);
+        hasFoliage = true;
+      }
+      const actor = add(entity, data, shape, primary.scene.bounds, prior, range, profile);
       if (actor && !primary.scene.bounds) modelParts(actor, primary);
     }
     primitives.each((entity, data) => {
@@ -405,6 +481,17 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
       const radius = 0.5 * Math.sqrt(width * width + height * height);
       actor.bounds = { x, y, z, dx: radius, dy: radius, dz: radius };
     });
+    decals.each((entity, data) => {
+      if (!data.visible || !render.isEntityVisible(entity, domain)) return;
+      const pose = sampleDrawable3D(world, entity, scene.alpha);
+      if (pose)
+        scene.projectors.push({
+          entity,
+          domain: Number(presentation),
+          data: world.get(entity, Decal3D),
+          pose: { ...pose },
+        });
+    });
     lights.each((entity, data) => {
       if (!render.isEntityVisible(entity, domain)) return;
       const pose =
@@ -412,6 +499,16 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
           ? affine3D.identity()
           : sampleTransform3D(world, entity, scene.alpha);
       validateLight(entity, data, pose);
+      if (data.kind === "spot") {
+        // Camera culling, the projector and direct lighting share the sampled GPU axis.
+        const x = Math.fround(pose.m02),
+          y = Math.fround(pose.m12),
+          z = Math.fround(pose.m22);
+        const length = Math.sqrt(x * x + y * y + z * z) || 1;
+        pose.m02 = x / length;
+        pose.m12 = y / length;
+        pose.m22 = z / length;
+      }
       lamps.push({
         ...world.get(entity, Light3D),
         entity,
@@ -435,8 +532,19 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
     }
   }
 
-  function draw(ref: ViewRef, projection: Visibility, shadow?: Visibility, cuts?: CutawaySample) {
+  function draw(
+    batch: NativeBatchBuffer,
+    ref: ViewRef,
+    projection: Visibility,
+    local: LocalShadows,
+    shadow?: Visibility,
+    cuts?: CutawaySample,
+    decals?: SpatialDecals,
+  ) {
     const { view, width, height } = projection;
+    const plants = hasFoliage
+      ? new SpatialFoliage(batch, sampleFoliage3D(scene.app, view, scene.alpha))
+      : undefined;
     const key = [ref.world, ref.entity, ref.seat, ref.destination, width, height].join("/");
     const previous = history.get(key)?.choices;
     const next = new WeakMap<ModelShape, Detail>();
@@ -444,14 +552,23 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
     for (const actor of actors) {
       if (!showsLayer(view, actor.layer)) continue;
       const { entity, bounds, range, shape, transform } = actor;
-      const color = !bounds || projection.visible(bounds, range);
-      const cast =
-        actor.cast &&
-        !!shadow &&
-        (!bounds ||
-          ((!range?.shadowFar || projection.distance < range.shadowFar) && shadow.visible(bounds)));
-      if (!color && !cast) continue;
+      // Projection also updates distance and depth for the shadow passes.
+      const color = (!bounds || projection.visible(bounds, range)) && !range?.shadowOnly;
+      const eligible =
+        actor.cast && (!bounds || !range?.shadowFar || projection.distance < range.shadowFar);
+      const sun = eligible && shadow && (!bounds || shadow.visible(bounds));
+      const faces = eligible && local.faceCount ? local.mask(bounds) : 0;
+      if (!color && !sun && !faces) continue;
+      let shadowFlags = (sun ? CAST_SUN : 0) | (color ? 0 : SHADOW_ONLY) | (faces << 8);
+      const caster = faces ? entity | (presentation ? 1 << 30 : 0) : 0;
+      if (faces && shape.kind !== "billboard" && world.has(entity, StaticTransform3D))
+        shadowFlags |= STATIC_CASTER;
       if (color) scene.drawn++;
+      const outline = color && selected.size ? selected.get(entity) : undefined;
+      if (shape.kind === "solid" && outline?.part && outline.scope === "self")
+        throw new Error(
+          `[render-native] entity ${entity} Outline3D.part "${outline.part}" requires Model3D`,
+        );
       const cut =
         cuts && world.has(entity, Cutaway3D)
           ? cuts(world.get(entity, Cutaway3D), !!bounds)
@@ -462,32 +579,72 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
           (view.pose.m13 - transform.m13) * view.pose.m12 +
           (view.pose.m23 - transform.m23) * view.pose.m22;
       if (shape.kind === "model") {
-        const placement = color
-          ? selectModel(actor, shape, projection, previous, next)
+        const profile = actor.foliage;
+        const plant = profile && plants?.bind(profile, bounds);
+        let blend: number | undefined;
+        if (color && shape.detail && range?.transition) {
+          blend = bounds
+            ? Math.fround(
+                detailBlend3D(range, projection.distance, projection.projectedError(actor.error)),
+              )
+            : 1;
+        }
+        const active = color
+          ? selectModel(actor, shape, projection, previous, next, blend)
           : shape.base;
-        const parts = modelParts(actor, placement);
-        const overrides = resolveSurface(
-          surfaces,
-          render,
-          world,
-          entity,
-          bindings,
-          placement.scene,
-        );
-        for (let i = 0; i < parts.length; i++) {
-          const part = parts[i]!;
-          const material = clipped(overrides?.[i] ?? part.material, cut);
-          scene.draws.add(
-            part.mesh,
-            placement.transforms[i]!,
-            material,
-            depth,
-            part.palette,
-            cast,
-            actor.receive,
-            !color,
-            actor.edgeShadow,
+        // A missing fine mesh leaves the base completely covered. Both passes
+        // use the same projected error and the same camera's selection.
+        const fraction = active !== shape.base && blend && blend < 1 ? blend : 0;
+        for (let level = 0; level < (fraction ? 2 : 1); level++) {
+          const placement = level === 0 ? active : shape.base;
+          const coverage = level === 0 ? fraction : -fraction;
+          if (profile && placement !== shape.base) validateFoliage(placement, profile.slot, entity);
+          if (
+            outline?.part &&
+            outline.scope === "self" &&
+            outline.part !== placement.validatedPart
+          ) {
+            validateModelSelection3D(placement.model.path, placement.model.descriptor, {
+              scene: placement.scene.name,
+              part: outline.part,
+            });
+            placement.validatedPart = outline.part;
+          }
+          const parts = modelParts(actor, placement);
+          const flags = placement.instance ? shadowFlags & ~STATIC_CASTER : shadowFlags;
+          const overrides = resolveSurface(
+            surfaces,
+            render,
+            world,
+            entity,
+            bindings,
+            actor.terrainSurface,
+            placement.scene,
           );
+          for (let i = 0; i < parts.length; i++) {
+            const part = parts[i]!;
+            if (!part.triangles) continue;
+            let material = clipped(overrides?.[i] ?? part.material, cut);
+            // Generated levels share blended geometry. Submit it once with its original opacity.
+            if (coverage > 0 && material.alphaMode === "blend") continue;
+            if (plant && (!profile.slot || profile.slot === part.slot))
+              material = plantMaterial(plant, material);
+            scene.draws.add(
+              part.mesh,
+              placement.transforms[i]!,
+              color && decals ? decals.apply(material, actor.layer, bounds) : material,
+              depth,
+              part.palette,
+              flags,
+              actor.receive,
+              actor.edgeShadow,
+              caster,
+              outline,
+              part.ranges,
+              presentation,
+              material.alphaMode === "blend" ? 0 : coverage,
+            );
+          }
         }
         continue;
       }
@@ -497,6 +654,7 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
         world,
         entity,
         bindings,
+        actor.terrainSurface,
         undefined,
         shape.kind === "billboard" ? shape.texture : undefined,
       )![0]!;
@@ -520,13 +678,16 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
       scene.draws.add(
         mesh,
         matrix,
-        material,
+        color && decals ? decals.apply(material, actor.layer, bounds) : material,
         depth,
         undefined,
-        cast,
+        shadowFlags,
         actor.receive,
-        !color,
         actor.edgeShadow,
+        caster,
+        shape.kind === "solid" ? outline : undefined,
+        undefined,
+        presentation,
       );
     }
   }
@@ -552,7 +713,15 @@ function bindWorld(scene: NativeSpatialScene, world: World, presentation: boolea
         refined.delete(shape);
       }
     },
-    presented() {
+    submitted(presented: boolean) {
+      // An offscreen-only submission may advance texture LOD, but it cannot
+      // replace the last displayed detail choices of a canvas camera.
+      if (!presented) {
+        for (const [key, picture] of pending)
+          if (picture.destination === undefined) pending.delete(key);
+        for (const [key, picture] of history)
+          if (picture.destination === undefined) pending.set(key, picture);
+      }
       history.clear();
       const old = history;
       history = pending;

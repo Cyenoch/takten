@@ -1,11 +1,14 @@
 import {
   summarizeRenderDiagnostic,
+  captureLightingPixel,
+  lightingPixelError,
+  type FrameDiagnosticHandle,
   type BatchBreakReason,
   type BatchBreakRecord,
   type BatchBreakSummaryEntry,
-  type GpuBackend,
   type RenderDiagnosticSummary,
   type RenderFrameDiagnostic,
+  type SpatialLightingRequest,
 } from "@takten/render";
 
 import { Store } from "../../client/store";
@@ -16,9 +19,20 @@ export const DEFAULT_GPU_READBACK_TIMEOUT_MS = 250;
 
 /** Minimal render diagnostic hook satisfied by `RenderApi` and test/preview bridges. */
 export interface RenderDiagnosticSource {
-  readonly backend: GpuBackend | "none";
-  requestFrameDiagnostic(): void;
-  consumeFrameDiagnostic(): RenderFrameDiagnostic | undefined;
+  readonly diagnosticBackend: RenderFrameDiagnostic["backend"];
+  readonly deviceGeneration: number;
+  requestFrameDiagnostic(
+    submissions?: undefined,
+    lighting?: SpatialLightingRequest,
+  ): FrameDiagnosticHandle;
+}
+
+interface ActiveCapture {
+  readonly handle: FrameDiagnosticHandle;
+  readonly source: RenderDiagnosticSource;
+  readonly pixel: SpatialLightingRequest["pixel"];
+  readonly requestId: number;
+  readonly startedAtMs: number;
 }
 
 export type FrameDebuggerUnavailableReason = "not-running" | "no-renderer" | "headless";
@@ -46,6 +60,8 @@ export interface FrameDebuggerSnapshot {
   readonly capturedAtMs: number;
   readonly step: number | null;
 }
+
+type CapturedFrame = Pick<FrameDebuggerSnapshot, "diagnostic" | "capturedAtMs" | "step">;
 
 export type FrameDebuggerState =
   | { readonly kind: "idle" }
@@ -180,7 +196,7 @@ export function resolveAvailability(
   | { readonly available: false; readonly reason: FrameDebuggerUnavailableReason } {
   if (!runActive) return { available: false, reason: "not-running" };
   if (!source) return { available: false, reason: "no-renderer" };
-  if (source.backend === "none") return { available: false, reason: "headless" };
+  if (source.diagnosticBackend === "none") return { available: false, reason: "headless" };
   return { available: true };
 }
 
@@ -235,7 +251,7 @@ export function buildFrameDebuggerSnapshot(
     reasonCounts: summary.topBatchBreaks,
     uiAttribution,
     capturedAtMs: meta.capturedAtMs,
-    step: meta.step ?? null,
+    step: diagnostic.step ?? meta.step ?? null,
   };
 }
 
@@ -350,9 +366,10 @@ export class FrameDebuggerController {
     this.syncAvailability();
   }
 
-  capture(): void {
+  capture(pixel?: SpatialLightingRequest["pixel"]): void {
     if (this.disposed || !this.active) return;
-    const availability = resolveAvailability(this.host.isActive(), this.host.getSource());
+    const source = this.host.getSource();
+    const availability = resolveAvailability(this.host.isActive(), source);
     if (!availability.available) {
       this.stopPendingSchedule();
       this.dispatch({
@@ -362,10 +379,7 @@ export class FrameDebuggerController {
       });
       return;
     }
-    if (this.state.kind === "capturing") return;
-
-    const source = this.host.getSource();
-    if (!source) return;
+    if (this.state.kind === "capturing" || !source) return;
 
     this.stopPendingSchedule();
     const requestId = ++this.requestSeq;
@@ -373,15 +387,13 @@ export class FrameDebuggerController {
     this.dispatch({ type: "REQUEST_CAPTURE", requestId, startedAtMs: now });
 
     try {
-      // Drain any stale diagnostic left by an earlier cancelled capture before arming the next frame.
-      source.consumeFrameDiagnostic();
-      source.requestFrameDiagnostic();
+      const requested = pixel && captureLightingPixel(pixel);
+      const handle = source.requestFrameDiagnostic(undefined, { pixel: requested });
+      const capture = { source, handle, requestId, startedAtMs: now, pixel: requested };
+      this.nextFrame(capture, () => this.poll(capture));
     } catch (error) {
       this.dispatch({ type: "CAPTURE_FAILED", requestId, message: errorMessage(error) });
-      return;
     }
-
-    this.schedulePoll(requestId, now);
   }
 
   cancelCapture(): void {
@@ -405,76 +417,83 @@ export class FrameDebuggerController {
     return (this.host.nowMs ?? (() => Date.now()))();
   }
 
-  private schedulePoll(requestId: number, startedAtMs: number): void {
-    this.stopPendingSchedule();
+  private nextFrame(capture: ActiveCapture, poll: () => void): void {
+    const { source, handle, requestId } = capture;
     const schedule = this.host.scheduleFrame ?? defaultScheduleFrame;
-    this.cancelScheduled = schedule(() => {
+    const cancel = schedule(() => {
+      if (this.disposed || !this.active || requestId !== this.requestSeq) return;
       this.cancelScheduled = null;
-      this.poll(requestId, startedAtMs);
-    });
-  }
-
-  private poll(requestId: number, startedAtMs: number): void {
-    if (this.disposed || this.requestSeq !== requestId || this.state.kind !== "capturing") {
-      return;
-    }
-
-    const availability = resolveAvailability(this.host.isActive(), this.host.getSource());
-    if (!availability.available) {
-      this.dispatch({
-        type: "CAPTURE_UNAVAILABLE",
-        requestId,
-        reason: availability.reason,
-      });
-      return;
-    }
-
-    const source = this.host.getSource();
-    if (!source) {
-      this.dispatch({
-        type: "CAPTURE_UNAVAILABLE",
-        requestId,
-        reason: "no-renderer",
-      });
-      return;
-    }
-
-    let diagnostic: RenderFrameDiagnostic | undefined;
-    try {
-      diagnostic = source.consumeFrameDiagnostic();
-    } catch (error) {
-      this.dispatch({ type: "CAPTURE_FAILED", requestId, message: errorMessage(error) });
-      return;
-    }
-
-    if (diagnostic !== undefined) {
-      if (diagnostic.backend === "none") {
-        this.dispatch({
-          type: "CAPTURE_UNAVAILABLE",
-          requestId,
-          reason: "headless",
-        });
+      if (
+        this.host.getSource() !== source ||
+        !this.host.isActive() ||
+        source.diagnosticBackend === "none"
+      ) {
+        handle.cancel();
+        this.onRunChanged();
         return;
       }
-      const capturedAtMs = this.now();
-      const step = this.host.getStep();
-      const snapshot = buildFrameDebuggerSnapshot(diagnostic, { capturedAtMs, step });
-      this.dispatch({ type: "CAPTURE_SUCCEEDED", requestId, snapshot });
+      poll();
+    });
+    this.cancelScheduled = () => {
+      cancel();
+      handle.cancel();
+    };
+  }
 
-      // WebGPU `GpuFrameCounter.readTimestamps` resolves `GPUBuffer.mapAsync()` asynchronously
-      // after `PixiRender.frame()` publishes the diagnostic, mutating `pass.gpuMs` in place.
-      if (
-        diagnostic.backend === "webgpu" &&
-        diagnostic.passes.length > 0 &&
-        diagnostic.passes.every((pass) => pass.gpuMs === undefined)
-      ) {
-        this.scheduleGpuWatch(requestId, snapshot, capturedAtMs, step, capturedAtMs);
+  private poll(capture: ActiveCapture, captured?: CapturedFrame): void {
+    const { requestId, source, pixel, handle, startedAtMs } = capture;
+    if (!captured) {
+      let diagnostic: RenderFrameDiagnostic | undefined;
+      try {
+        diagnostic = handle.consume();
+      } catch (error) {
+        handle.cancel();
+        this.dispatch({ type: "CAPTURE_FAILED", requestId, message: errorMessage(error) });
+        return;
       }
-      return;
+      if (diagnostic) {
+        captured = {
+          diagnostic,
+          capturedAtMs: this.now(),
+          step: diagnostic.step ?? this.host.getStep(),
+        };
+      }
     }
 
-    const timeoutMs = this.host.timeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
-    if (this.now() - startedAtMs >= timeoutMs) {
+    if (captured) {
+      const { diagnostic } = captured;
+      const message =
+        diagnostic.captureError ??
+        (diagnostic.backend !== source.diagnosticBackend ||
+        (diagnostic.deviceGeneration !== undefined &&
+          diagnostic.deviceGeneration !== source.deviceGeneration)
+          ? "The captured renderer or device has changed"
+          : pixel && lightingPixelError(pixel, diagnostic));
+      if (message) {
+        handle.cancel();
+        this.dispatch({ type: "CAPTURE_FAILED", requestId, message });
+        return;
+      }
+      if (
+        !pixel ||
+        !diagnostic.spatial?.views.some(({ lighting }) => lighting?.pixel?.status === "pending")
+      ) {
+        const snapshot = buildFrameDebuggerSnapshot(diagnostic, captured);
+        this.dispatch({ type: "CAPTURE_SUCCEEDED", requestId, snapshot });
+        if (
+          diagnostic.gpuUnavailable === "pending" ||
+          (diagnostic.backend === "webgpu" &&
+            diagnostic.gpuUnavailable === undefined &&
+            diagnostic.gpuMs === undefined &&
+            diagnostic.passes.length > 0 &&
+            diagnostic.passes.every((pass) => pass.gpuMs === undefined))
+        )
+          this.nextFrame(capture, () => this.pollGpuTimings(capture, snapshot));
+        return;
+      }
+    }
+    if (this.now() - startedAtMs >= (this.host.timeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS)) {
+      handle.cancel();
       this.dispatch({
         type: "CAPTURE_FAILED",
         requestId,
@@ -482,58 +501,34 @@ export class FrameDebuggerController {
       });
       return;
     }
-
-    this.schedulePoll(requestId, startedAtMs);
+    this.nextFrame(capture, () => this.poll(capture, captured));
   }
 
-  private scheduleGpuWatch(
-    requestId: number,
-    snapshot: FrameDebuggerSnapshot,
-    capturedAtMs: number,
-    step: number | null,
-    watchStartedAtMs: number,
-  ): void {
-    this.stopPendingSchedule();
-    const schedule = this.host.scheduleFrame ?? defaultScheduleFrame;
-    this.cancelScheduled = schedule(() => {
-      this.cancelScheduled = null;
-      this.pollGpuTimings(requestId, snapshot, capturedAtMs, step, watchStartedAtMs);
-    });
-  }
-
-  private pollGpuTimings(
-    requestId: number,
-    snapshot: FrameDebuggerSnapshot,
-    capturedAtMs: number,
-    step: number | null,
-    watchStartedAtMs: number,
-  ): void {
+  private pollGpuTimings(capture: ActiveCapture, snapshot: FrameDebuggerSnapshot): void {
+    const { diagnostic } = snapshot;
+    const gpuTimeoutMs = this.host.gpuReadbackTimeoutMs ?? DEFAULT_GPU_READBACK_TIMEOUT_MS;
+    const timedOut = this.now() - snapshot.capturedAtMs >= gpuTimeoutMs;
+    if (timedOut) capture.handle.cancel();
+    const { gpuMs, gpuUnavailable, passes } = diagnostic;
     if (
-      this.disposed ||
-      !this.active ||
-      this.requestSeq !== requestId ||
-      this.state.kind !== "ready" ||
-      this.state.snapshot !== snapshot
+      timedOut ||
+      gpuMs !== undefined ||
+      (gpuUnavailable && gpuUnavailable !== "pending") ||
+      passes.some((pass) => pass.gpuMs !== undefined)
     ) {
-      return;
-    }
-
-    if (snapshot.diagnostic.passes.some((pass) => pass.gpuMs !== undefined)) {
-      const updated = buildFrameDebuggerSnapshot(snapshot.diagnostic, { capturedAtMs, step });
       this.dispatch({
         type: "REFRESH_GPU_TIMINGS",
         previousSnapshot: snapshot,
-        snapshot: updated,
+        snapshot: buildFrameDebuggerSnapshot(
+          timedOut && gpuUnavailable === "pending"
+            ? { ...structuredClone(diagnostic), gpuUnavailable: "expired" }
+            : diagnostic,
+          snapshot,
+        ),
       });
       return;
     }
-
-    const gpuTimeoutMs = this.host.gpuReadbackTimeoutMs ?? DEFAULT_GPU_READBACK_TIMEOUT_MS;
-    if (this.now() - watchStartedAtMs >= gpuTimeoutMs) {
-      return;
-    }
-
-    this.scheduleGpuWatch(requestId, snapshot, capturedAtMs, step, watchStartedAtMs);
+    this.nextFrame(capture, () => this.pollGpuTimings(capture, snapshot));
   }
 
   private stopPendingSchedule(): void {

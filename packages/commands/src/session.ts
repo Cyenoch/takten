@@ -33,7 +33,6 @@ import {
   knownTableNames,
 } from "./contentRefs";
 import {
-  applyDataOps,
   contentTargetKey,
   dataEqual,
   diffData,
@@ -41,8 +40,8 @@ import {
   findDataKind,
   getData,
   isDataObject,
-  setData,
   shareData,
+  writeDataOps,
   type ContentTarget,
   type DataKind,
   type DataRoot,
@@ -1488,9 +1487,12 @@ export class EditSession {
     // Comparing values is not enough: another source may have changed one away and back on purpose.
     const later = this.entries.filter((e) => e.applied && e.id > entry.id);
     this.assertMovable(moves, later, conflict);
+    const firstWriter = ops.length > 1 && later.length > 0 ? laterWriters(later) : undefined;
     for (const op of ops) {
       const now = { ...op, file: before(op.file) };
-      const other = later.find((e) => e.ops.some((o) => opsOverlap(o, now)));
+      const other = firstWriter
+        ? firstWriter(now)
+        : later.find((e) => e.ops.some((o) => opsOverlap(o, now)));
       const value = this.kindOf(op.file)
         ? getData(current.data.get(op.file), op.path)
         : getAt(current.documents.get(op.file), op.path);
@@ -1687,10 +1689,10 @@ export class EditSession {
       if (now !== from.get(file)) {
         // Somebody changed other parts of the file since; together the two can be invalid.
         const mine = ops.filter((op) => op.file === file);
-        const lost = mine.find((op) => !setData(now, op.path, op.after));
-        if (lost) throw conflict(GONE, [issueAt(lost, GONE)]);
+        const written = writeDataOps(current, mine);
+        if ("failed" in written) throw conflict(GONE, [issueAt(written.failed, GONE)]);
         try {
-          after = this.normalizeData(file, now, applyDataOps(current, mine).get(file));
+          after = this.normalizeData(file, now, written.data.get(file));
         } catch (error) {
           if (!(error instanceof DocumentError)) throw error;
           throw conflict("a later change depends on it", error.issues);
@@ -1891,7 +1893,7 @@ export class EditSession {
       for (const file of changedData) {
         const now = current.data.get(file);
         const next = this.normalizeData(file, now, draft.data.get(file));
-        ops.push(...diffData(file, now, next));
+        for (const op of diffData(file, now, next)) ops.push(op);
         if (next) data.set(file, next);
         else data.delete(file);
       }
@@ -2277,6 +2279,39 @@ export class EditSession {
     );
     if (created.length > 0) throw new DocumentError({ issues: created });
   }
+}
+
+/** Match opsOverlap across a batch without comparing every pair of changed list items. */
+function laterWriters(entries: readonly Entry[]) {
+  interface Write {
+    readonly first: Entry;
+    direct?: Entry;
+    children?: Map<string, Write>;
+  }
+  function record(writes: Map<string, Write>, key: string, entry: Entry) {
+    let write = writes.get(key);
+    if (!write) writes.set(key, (write = { first: entry }));
+    return write;
+  }
+  const files = new Map<string, Write>();
+  for (const entry of entries) {
+    for (const { file, path } of entry.ops) {
+      let write = record(files, file, entry);
+      for (const key of path) write = record((write.children ??= new Map()), key, entry);
+      write.direct ??= entry;
+    }
+  }
+  return ({ file, path }: DocumentOp) => {
+    // Writing an ancestor covers this path. At the path itself, a descendant also counts.
+    let write = files.get(file);
+    let first: Entry | undefined;
+    for (const key of path) {
+      if (!write) return first;
+      if (write.direct && (!first || write.direct.id < first.id)) first = write.direct;
+      write = write.children?.get(key);
+    }
+    return write && (!first || write.first.id < first.id) ? write.first : first;
+  };
 }
 
 function issueAt(op: DocumentOp, message: string): DocumentIssue {

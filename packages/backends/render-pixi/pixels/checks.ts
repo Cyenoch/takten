@@ -43,6 +43,7 @@ import { CanvasSource, Container, Mesh, MeshGeometry, Texture } from "pixi.js";
 import { FloatingNumberLayer, FloatingNumbers, Text as UiText, UiApi, uiPlugin } from "@takten/ui";
 import { Effect } from "effect";
 import { PixiText, pixiText, pixiUi, type PixiRender } from "../src/index";
+import { gpuCaps } from "../src/gpuCaps";
 import type { PublishedAssets } from "@takten/build/runtime";
 
 import { gpuIdle } from "./gpuWork";
@@ -237,11 +238,13 @@ async function post() {
   s.world.set(s.camera, ColorAdjust, { saturation: 1, exposure: -1 });
   s.frame();
   s.frame();
-  check(
-    "colour: one stop down halves the light",
-    Math.abs((await s.pixels()).at(300, 225)[0]! - 128) <= 1,
-    (await s.pixels()).at(300, 225),
-  );
+  const halfLight = (await s.pixels()).at(300, 225);
+  const linear = gpuCaps(s.pixi.renderer()!, "web").halfFloatTargets;
+  const expected = Math.round(255 * 0.5 ** (linear ? 1 / 2.2 : 1));
+  check("colour: one stop down halves the light", Math.abs(halfLight[0]! - expected) <= 1, {
+    halfLight,
+    expected,
+  });
   s.world.remove(s.camera, ColorAdjust);
   s.world.add(s.camera, Vignette, { strength: 1 });
   s.world.add(s.camera, Pixelate, { size: 8 });
@@ -1489,18 +1492,25 @@ async function tonemaps() {
     s.sprite("white", 300, 150, 200, 300, 0, { tint: 0xffffff });
     s.world.add(s.camera, ColorAdjust, { exposure: 1, tonemap: Number(tonemap) });
     await Effect.runPromise(s.assets.whenLoaded());
-    s.frame();
-    s.frame();
-    const p = await s.pixels();
-    const got = [p.at(100, 150), p.at(300, 150)];
-    const want = [0x40, 0xff].map((v) => {
-      const c = Math.round(Math.min(1, curve((v / 255) * 2)) * 255);
-      return [c, c, c];
-    });
-    check(`tonemap ${tonemap}: brightness above 1 follows its curve`, close(got, want), {
-      got,
-      want,
-    });
+    const hdr = gpuCaps(s.pixi.renderer()!, "web").halfFloatTargets;
+    for (const tier of ["medium", "high"] as const) {
+      s.render.setQuality(tier);
+      s.frame();
+      s.frame();
+      const p = await s.pixels();
+      const got = [p.at(100, 150), p.at(300, 150)];
+      // CURVES accepts encoded colors. On a linear HDR target the renderer
+      // doubles the decoded light, equivalent to a 2^(1/2.2) encoded gain.
+      const gain = tier === "high" && hdr ? 2 ** (1 / 2.2) : 2;
+      const want = [0x40, 0xff].map((v) => {
+        const c = Math.round(Math.min(1, curve((v / 255) * gain)) * 255);
+        return [c, c, c];
+      });
+      check(`${tier} tonemap ${tonemap}: brightness above 1 follows its curve`, close(got, want), {
+        got,
+        want,
+      });
+    }
     s.dispose();
   }
 }

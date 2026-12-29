@@ -3,6 +3,7 @@ import {
   type GpuTimingUnavailableReason,
   type RenderPassRecord,
   type RenderStats,
+  type SpatialLightingCost,
   type PhysicalResourceLedger,
 } from "@takten/render";
 import { Texture, type TextureSource, type WebGLRenderer, type WebGPURenderer } from "pixi.js";
@@ -49,6 +50,7 @@ export interface TimestampReadResult {
   readonly disjoint?: boolean;
   readonly unavailable?: GpuTimingUnavailableReason;
   readonly passGpuMs?: ReadonlyMap<number, number>;
+  readonly shadowGpuMs?: ReadonlyMap<Readonly<SpatialLightingCost>, number>;
 }
 
 /**
@@ -74,6 +76,10 @@ export abstract class FrameCounter {
 
   get drawCount(): number {
     return this.draws;
+  }
+
+  get compilationCount(): number {
+    return this.programsCompiled;
   }
 
   get indirectDrawCount(): number {
@@ -186,6 +192,7 @@ const MAX_GL_ASYNC_POLLS = 60;
 
 export class GlFrameCounter extends FrameCounter {
   private readonly gl: WebGL2RenderingContext;
+  private timerCanvas?: WebGLRenderer["canvas"];
   private target: WebGLFramebuffer | null = null;
   /** `undefined` until something is drawn. */
   private drawnInto: WebGLFramebuffer | null | undefined;
@@ -202,7 +209,7 @@ export class GlFrameCounter extends FrameCounter {
     polls: number;
   }[] = [];
 
-  constructor(renderer: WebGLRenderer) {
+  constructor(private readonly renderer: WebGLRenderer) {
     super(renderer);
     const { gl } = renderer;
     this.gl = gl;
@@ -285,6 +292,10 @@ export class GlFrameCounter extends FrameCounter {
       } catch {
         this.timerExt = null;
       }
+      if (this.timerExt) {
+        this.timerCanvas = this.renderer.canvas ?? this.gl.canvas;
+        this.timerCanvas.addEventListener?.("webglcontextlost", this.onLoss);
+      }
     }
     return this.timerExt;
   }
@@ -364,6 +375,16 @@ export class GlFrameCounter extends FrameCounter {
     }
   }
 
+  // The host destroys all queries on loss. Pixi's contextChange runs after restoration,
+  // when deleting even an old query from the same canvas is an INVALID_OPERATION.
+  private readonly onLoss = () => {
+    this.clearAsyncPoll();
+    this.activeQuery = this.endedQuery = null;
+    this.timerExt = null;
+    const pending = this.pendingQueries.splice(0);
+    for (const entry of pending) entry.onComplete({ unavailable: "loss" });
+  };
+
   private scheduleAsyncPoll(): void {
     if (this.stopped || this.pollTimer !== undefined || this.pendingQueries.length === 0) return;
     if (typeof setTimeout !== "function") return;
@@ -413,6 +434,7 @@ export class GlFrameCounter extends FrameCounter {
 
   override stop(): void {
     this.stopped = true;
+    this.timerCanvas?.removeEventListener?.("webglcontextlost", this.onLoss);
     this.cancelAllTimestamps("interrupted");
     super.stop();
   }

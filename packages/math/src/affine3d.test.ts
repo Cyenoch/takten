@@ -41,10 +41,16 @@ test("shear survives inversion but fails TRS decomposition even for a tiny axis"
   m.m01 = 1e-11;
   expect(() => matrix.decompose(m)).toThrow(/shear/);
   const inverse = matrix.invert(matrix.identity(), m);
+  const copy = { ...m };
+  expect(matrix.tryInvert(copy, copy)).toEqual(inverse);
   matrix.multiply(m, inverse, m);
   expect(m.m01).toBeCloseTo(0, 12);
   expect(m.m11).toBeCloseTo(1, 12);
   for (const basis of [from({ scaleX: 0 }), { ...matrix.identity(), m00: 1e-15, m10: 1 }]) {
+    const previous = { ...basis };
+    expect(matrix.tryInvert(basis, basis)).toBeUndefined();
+    expect(basis).toEqual(previous);
+    expect(() => matrix.determinant(basis)).toThrow(/degenerate/);
     expect(() => matrix.invert(matrix.identity(), basis)).toThrow(/degenerate/);
     expect(() => matrix.decompose(basis)).toThrow(/degenerate/);
   }

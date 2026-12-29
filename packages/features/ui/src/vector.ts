@@ -312,10 +312,7 @@ export function Vector(props: VectorProps): UiNode {
     if (previous?.kind === "path" && scaleErrorBucket(node) !== bucket) update();
   };
   if (typeof input === "function" || input.kind === "path") {
-    node.ui.pathRefreshers.add(refresh);
-    onCleanup(() => {
-      node.ui.pathRefreshers.delete(refresh);
-    });
+    onCleanup(node.ui.onAfterPlace(refresh));
   }
   return node;
 }

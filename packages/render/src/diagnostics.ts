@@ -1,6 +1,8 @@
 import type { EntityId, World } from "@takten/ecs";
 import type { GpuBackend } from "./contract";
+import type { SpatialLightingCost, SpatialLightingDiagnostic } from "./lightingDiagnostic";
 import type { QualityTier } from "./quality";
+import type { SpatialQualityDiagnostic } from "./spatialQuality";
 import type { RenderStats } from "./stats";
 
 export type BatchBreakReason =
@@ -65,6 +67,8 @@ export interface ViewCost {
 
 export interface RenderResources {
   readonly deviceGeneration: number;
+  /** Largest simultaneous byte estimate across tracked physical allocations in this frame. */
+  readonly estimatedPeakBytes?: number;
   readonly targets: ResourceCounts;
   readonly framebuffers: ResourceCounts;
   readonly materials: ResourceCounts;
@@ -92,6 +96,7 @@ export interface LifetimeSample {
 export type GpuTimingUnavailableReason =
   | "not_requested"
   | "busy_skipped"
+  | "incomplete"
   | "pending"
   | "unsupported"
   | "disjoint"
@@ -174,6 +179,8 @@ export class PhysicalResourceLedger {
   private nextId = 1;
   private nextStackId = 1;
   private currentFrame = 0;
+  private liveBytes = 0;
+  private peakBytes = 0;
   private readonly live = new Map<number, PhysicalAllocation>();
   private readonly counts: Record<ResourceClass, MutableResourceCounts> = {
     target: { created: 0, released: 0, live: 0, peak: 0, estimatedBytes: 0, retired: 0, lost: 0 },
@@ -220,9 +227,11 @@ export class PhysicalResourceLedger {
 
   setFrame(frame: number): void {
     this.currentFrame = frame;
+    this.peakBytes = this.liveBytes;
   }
 
   setGeneration(generation: number): void {
+    if (this.generation !== generation) this.peakBytes = this.liveBytes;
     this.generation = generation;
   }
 
@@ -270,6 +279,8 @@ export class PhysicalResourceLedger {
     c.live++;
     if (c.live > c.peak) c.peak = c.live;
     c.estimatedBytes += bytes;
+    this.liveBytes += bytes;
+    this.peakBytes = Math.max(this.peakBytes, this.liveBytes);
     if (this.listeners.size > 0) {
       this.emit({
         kind: "create",
@@ -346,6 +357,7 @@ export class PhysicalResourceLedger {
     c.live = Math.max(0, c.live - 1);
     if (wasRetired) c.retired = Math.max(0, c.retired - 1);
     c.estimatedBytes = Math.max(0, c.estimatedBytes - entry.bytes);
+    this.liveBytes -= entry.bytes;
     const readers = entry.readers && entry.readers.size > 0 ? [...entry.readers] : undefined;
     entry.readers?.clear();
     if (this.listeners.size > 0) {
@@ -385,6 +397,7 @@ export class PhysicalResourceLedger {
       c.live = Math.max(0, c.live - 1);
       if (wasRetired) c.retired = Math.max(0, c.retired - 1);
       c.estimatedBytes = Math.max(0, c.estimatedBytes - entry.bytes);
+      this.liveBytes -= entry.bytes;
       const readers = entry.readers && entry.readers.size > 0 ? [...entry.readers] : undefined;
       entry.readers?.clear();
       if (this.listeners.size > 0) {
@@ -403,7 +416,7 @@ export class PhysicalResourceLedger {
       }
       if (entry.stackId !== undefined) this.releaseStackRef(entry.stackId);
     }
-    this.generation = nextGeneration;
+    this.setGeneration(nextGeneration);
   }
 
   snapshot(views: readonly ViewCost[] = []): RenderResources {
@@ -418,6 +431,7 @@ export class PhysicalResourceLedger {
     });
     return {
       deviceGeneration: this.generation,
+      ...(this.peakBytes > 0 && { estimatedPeakBytes: this.peakBytes }),
       targets: clone(this.counts.target),
       framebuffers: clone(this.counts.framebuffer),
       materials: clone(this.counts.material),
@@ -434,14 +448,12 @@ export class PhysicalResourceLedger {
     let lost = 0;
     let live = 0;
     let retired = 0;
-    let liveBytes = 0;
     for (const c of Object.values(this.counts)) {
       created += c.created;
       released += c.released;
       lost += c.lost;
       live += c.live;
       retired += c.retired;
-      liveBytes += c.estimatedBytes;
     }
     const outstandingReaders = new Map<number, readonly string[]>();
     for (const entry of this.live.values()) {
@@ -456,7 +468,7 @@ export class PhysicalResourceLedger {
       lost,
       live,
       retired,
-      liveBytes,
+      liveBytes: this.liveBytes,
       outstandingReaders,
     };
   }
@@ -544,6 +556,14 @@ export class GpuTimingCorrelator {
     return this.pending.size;
   }
 
+  /** A delayed handle must never retire another device's query for the same frame number. */
+  owns(frame: number, report: RenderFrameDiagnostic): boolean {
+    const entry = this.pending.get(frame);
+    return (
+      entry?.report === report && entry.generation === (report.deviceGeneration ?? this.generation)
+    );
+  }
+
   get hasListeners(): boolean {
     return this.listeners.size > 0;
   }
@@ -589,12 +609,11 @@ export class GpuTimingCorrelator {
       readonly disjoint?: boolean;
       readonly unavailable?: GpuTimingUnavailableReason;
       readonly passGpuMs?: ReadonlyMap<number, number>;
+      readonly shadowGpuMs?: ReadonlyMap<Readonly<SpatialLightingCost>, number>;
     },
   ): boolean {
-    if (
-      this.pending.get(frame)?.generation !== deviceGeneration ||
-      deviceGeneration !== this.generation
-    )
+    const entry = this.pending.get(frame);
+    if (entry?.generation !== deviceGeneration || deviceGeneration !== this.generation)
       return false;
     const unavailable = result.disjoint ? "disjoint" : result.unavailable;
     const { gpuMs, passGpuMs } = result;
@@ -602,6 +621,14 @@ export class GpuTimingCorrelator {
     if (unavailable || gpuMs === undefined || !Number.isFinite(gpuMs) || gpuMs < 0) {
       this.finish({ frame, deviceGeneration, unavailable: unavailable ?? "unsupported" });
     } else {
+      if (result.shadowGpuMs) {
+        for (const { lighting } of entry.report?.spatial?.views ?? []) {
+          if (!lighting) continue;
+          const shadowGpuMs = result.shadowGpuMs.get(lighting.cost);
+          if (shadowGpuMs !== undefined && Number.isFinite(shadowGpuMs) && shadowGpuMs >= 0)
+            Object.assign(lighting.cost, { shadowGpuMs });
+        }
+      }
       this.finish({ frame, deviceGeneration, gpuMs, ...(passGpuMs && { passGpuMs }) });
     }
     return true;
@@ -728,6 +755,48 @@ export interface ParticleOutputDiagnostic {
   readonly reason?: "limit" | "lights" | "triangles" | "trailPoints" | "drawables" | "endpoints";
 }
 
+export type SpatialMaterialPath = "unlit" | "lit" | "physical" | "managedLit" | "managedUnlit";
+
+export type SpatialDecalDiagnostic = {
+  readonly world: "game" | "presentation";
+  readonly entity: number;
+} & (
+  | { readonly status: "normal" }
+  | { readonly status: "color"; readonly reason?: "unlit" | "loading" | "slots" | "bytes" }
+  | { readonly status: "skipped"; readonly reason: "loading" | "shader" }
+);
+
+/** Decisions for submitted color surfaces. Projection is evaluated per covered fragment. */
+export interface SpatialSurfaceDiagnostic {
+  readonly materials: readonly SpatialMaterialPath[];
+  readonly decals: readonly SpatialDecalDiagnostic[];
+  readonly particles: number;
+}
+
+/** Record each distinct decision once, even across repeated instances and material slots. */
+export class SpatialSurfaceCapture {
+  private readonly materials = new Set<SpatialMaterialPath>();
+  private readonly decals = new Map<string, SpatialDecalDiagnostic>();
+  particles = 0;
+
+  material(path: SpatialMaterialPath) {
+    this.materials.add(path);
+  }
+
+  decal(row: SpatialDecalDiagnostic) {
+    const reason = row.status === "normal" ? "" : (row.reason ?? "");
+    this.decals.set([row.world, row.entity, row.status, reason].join("/"), row);
+  }
+
+  snapshot(): SpatialSurfaceDiagnostic {
+    return {
+      materials: [...this.materials],
+      decals: [...this.decals.values()],
+      particles: this.particles,
+    };
+  }
+}
+
 /** Optional, frame-local attribution. Keep live identities out of serialized diagnostics. */
 export class FrameSubmissions {
   readonly entities = new Set<EntityId>();
@@ -738,6 +807,13 @@ export class FrameSubmissions {
 }
 
 export interface RenderFrameDiagnostic {
+  /** A mismatched submission cannot supply measurements for this observer. */
+  readonly captureError?: string;
+  /** Only the requested pixel was unavailable or belonged to another observer. */
+  readonly pixelError?: string;
+  /** Renderer frame and displayed simulation step, independent of when a tool consumes it. */
+  readonly frame?: number;
+  readonly step?: number;
   /** Named camera textures remain resident between refreshes, even without a pass. */
   readonly outputs?: readonly {
     readonly targetName: string;
@@ -799,7 +875,12 @@ export interface RenderFrameDiagnostic {
     readonly views: readonly {
       readonly camera: number;
       readonly world: "game" | "presentation";
+      readonly seat?: number;
       readonly target?: number;
+      readonly lighting?: SpatialLightingDiagnostic;
+      /** Work submitted at this refresh. Held outputs have no new camera work. */
+      readonly quality?: SpatialQualityDiagnostic;
+      readonly surfaces?: SpatialSurfaceDiagnostic;
       readonly instances: number;
       readonly draws: number;
       readonly indirectDraws?: number;
@@ -830,10 +911,10 @@ export interface RenderFrameDiagnostic {
       readonly refreshed: boolean;
     }[];
   };
-  readonly backend: GpuBackend | "none";
+  readonly backend: GpuBackend | "native" | "none";
   readonly tier: QualityTier;
   readonly deviceGeneration?: number;
-  /** WebGPU measures the union of timestamped render passes, which can overlap. */
+  /** WebGL measures the whole frame. WebGPU measures the union of timestamped render passes. */
   readonly gpuMs?: number;
   readonly gpuUnavailable?: GpuTimingUnavailableReason;
   readonly stats: RenderStats;
@@ -849,7 +930,7 @@ export interface BatchBreakSummaryEntry {
 }
 
 export interface RenderDiagnosticSummary {
-  readonly backend: GpuBackend | "none";
+  readonly backend: RenderFrameDiagnostic["backend"];
   readonly tier: QualityTier;
   readonly draws: number;
   readonly vertices: number;
@@ -962,7 +1043,9 @@ export function summarizeRenderDiagnostic(diag: RenderFrameDiagnostic): RenderDi
   // Individual pass durations can overlap. Only the frame measurement accounts for this.
   const { gpuMs } = diag;
   const measuredGpuMs =
-    gpuMs !== undefined && Number.isFinite(gpuMs) && gpuMs >= 0 ? gpuMs : gpuSum;
+    diag.backend !== "none" && gpuMs !== undefined && Number.isFinite(gpuMs) && gpuMs >= 0
+      ? gpuMs
+      : undefined;
   const spatialBytes = finiteNonNegative(diag.spatial?.targetBytes ?? 0);
   let totalTargetBytes = spatialBytes;
   let aliasedTargetBytes = 0;
@@ -982,7 +1065,7 @@ export function summarizeRenderDiagnostic(diag: RenderFrameDiagnostic): RenderDi
     vertices: finiteNonNegative(diag.stats.vertices),
     passes: diag.passes.length,
     totalCpuMs,
-    totalGpuMs: provenance(gpuSamples) === "unavailable" ? undefined : measuredGpuMs,
+    totalGpuMs: measuredGpuMs ?? (provenance(gpuSamples) === "unavailable" ? undefined : gpuSum),
     timing: { scope: "shared-passes", cpu: provenance(cpuSamples), gpu: provenance(gpuSamples) },
     topBatchBreaks,
     over16FloatFallbacks: [...over16FloatFallbacks],

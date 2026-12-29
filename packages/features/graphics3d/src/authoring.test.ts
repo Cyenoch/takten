@@ -21,6 +21,32 @@ const registry = new ComponentRegistry({ names: { layer: ["actors"] } }).use(
 const file = "stage.scene";
 const entity = "stage/hero/body";
 
+test("room shells opt into shadow-only selection without changing authored ranges", () => {
+  const load = (fields: object, version: number) => {
+    const part = {
+      domain: "presentation",
+      Transform3D: {},
+      Primitive3D: {},
+      VisibilityRange3D: fields,
+    };
+    const source = { versions: { VisibilityRange3D: version }, entities: { roof: part } };
+    const doc = parseDocument(JSON.stringify(source), file, registry);
+    return buildScene(file, { registry, documents: new Map([[file, doc]]) }).presentation!
+      .entities[0]!.components.VisibilityRange3D;
+  };
+  expect(load({ far: 5, shadowFar: 12 }, 1)).toMatchObject({
+    far: 5,
+    shadowFar: 12,
+    shadowOnly: false,
+    transition: 0,
+  });
+  expect(load({ shadowOnly: true, transition: 0.25 }, 2)).toMatchObject({
+    shadowOnly: true,
+    transition: 0.25,
+  });
+  expect(() => load({ transition: 1.01 }, 2)).toThrow(/transition/);
+});
+
 test("saved directional lights keep their fitted volume while new lights follow the tier", () => {
   const type = registry.get("Light3D")!;
   expect(type.fields.get("shadowCascades")?.default).toBe(0);
@@ -69,6 +95,31 @@ function buildLight(fields: object) {
   return buildScene(file, { registry, documents: new Map([[file, doc]]) });
 }
 
+test("landscape slots and brushes survive authoring beside an independent water material", () => {
+  const ground = { slot: "path", layers: "earth.layers.png" };
+  const build = (properties: object) => {
+    const content = {
+      domain: "presentation",
+      Transform3D: {},
+      Model3D: { source: "park.glb" },
+      Surface3D: { slot: "water" },
+      TerrainSurface3D: ground,
+      Foliage3D: { slot: "reeds" },
+      ...properties,
+    };
+    const doc = parseDocument(JSON.stringify({ entities: { park: content } }), file, registry);
+    return buildScene(file, { registry, documents: new Map([[file, doc]]) }).presentation!
+      .entities[0]!.components;
+  };
+  expect(build({})).toMatchObject({
+    TerrainSurface3D: { slot: "path", layers: { asset: "texture", path: "earth.layers.png" } },
+    Foliage3D: { slot: "reeds" },
+  });
+  expect(() => build({ TerrainSurface3D: { ...ground, layers: "bad.png" } })).toThrow(/layers/);
+  expect(() => build({ TerrainSurface3D: { ...ground, slot: "water" } })).toThrow(/slot/);
+  expect(() => build({ Foliage3D: { fadeStart: 4, fadeEnd: 4 } })).toThrow(/fadeEnd/);
+});
+
 test("a baked sun resolves its linear depth field independently of live shadow allocation", () => {
   const light = { kind: "directional", bakedShadow: "sun.layers.png", bakedTexelSize: 0.25 };
   expect(buildLight(light).entities[0]!.components["Light3D"]).toMatchObject({
@@ -90,6 +141,55 @@ test("local shadow controls are available on spots and points without directiona
     expect(fieldApplies(type, "lowShadow", { kind })).toBe(false);
   }
   expect(fieldApplies(type, "castShadow", { kind: "hemisphere" })).toBe(false);
+});
+
+test("only bounded local shadow casters can require direct visibility", () => {
+  const type = registry.get("Light3D")!;
+  for (const kind of ["point", "spot"]) {
+    const local = { kind, range: 4, castShadow: true, occlusion: "required" };
+    expect(fieldApplies(type, "occlusion", local)).toBe(true);
+    expect(() => buildLight(local)).not.toThrow();
+    expect(() => buildLight({ ...local, range: 0 })).toThrow(/occlusion/);
+    expect(() => buildLight({ ...local, castShadow: false })).toThrow(/occlusion/);
+  }
+  const spot = { kind: "spot", range: 4, castShadow: true, occlusion: "required" };
+  for (const angle of [0, Math.PI / 2, Math.PI / 2 - 1e-9]) {
+    expect(() => buildLight({ ...spot, angle })).toThrow(/angle/);
+  }
+  expect(() => buildLight({ ...spot, angle: Math.PI / 2 - 1e-6 })).not.toThrow();
+  expect(fieldApplies(type, "occlusion", { kind: "directional" })).toBe(false);
+  expect(() =>
+    buildLight({ kind: "directional", castShadow: true, occlusion: "required" }),
+  ).toThrow(/occlusion/);
+});
+
+test("spot lights require a representable world direction through the anchor chain", () => {
+  const spot = { kind: "spot" };
+  const entities = {
+    pole: { Transform3D: { scaleZ: 0 } },
+    lamp: {
+      parent: "pole",
+      Transform3D: {},
+      presentation: { components: { Light3D: spot } },
+    },
+    sideways: {
+      parent: "pole",
+      domain: "presentation",
+      Transform3D: { qx: 1, qy: 0, qz: 1, qw: 0 },
+      Light3D: spot,
+    },
+    local: { Transform3D: { scaleZ: 0 }, Light3D: spot },
+    tiny: { Transform3D: { scaleZ: 1e-49 }, Light3D: spot },
+    mirror: { Transform3D: { scaleX: 0, scaleZ: -1 }, Light3D: spot },
+    point: { parent: "pole", Transform3D: {}, Light3D: { kind: "point" } },
+  };
+  const doc = parseDocument(JSON.stringify({ entities }), file, registry);
+  const result = resolveDocument(new Map([[file, doc]]), registry, file);
+  expect(result.diagnostics.map((issue) => issue.path)).toEqual([
+    "/entities/lamp/presentation/components/Light3D/kind",
+    "/entities/local/Light3D/kind",
+    "/entities/tiny/Light3D/kind",
+  ]);
 });
 
 test("shadow volumes validate active planes with their effective component defaults", () => {

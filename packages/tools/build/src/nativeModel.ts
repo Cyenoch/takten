@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import type { ModelAnimationData } from "@takten/animation";
 import type { DataReader } from "@takten/assets";
 import {
+  NATIVE_MODEL_FORMAT,
   NATIVE_PRIMITIVES,
   primitiveShapes,
   type NativeImageData,
@@ -33,7 +34,7 @@ import {
 } from "three";
 import type { ImportedFile } from "./assets";
 import { bakeFingerprint, cachedBake, engineSourceInputs } from "./bakes";
-import { openModelGeometry } from "./modelGeometry";
+import { modelBindings, openModelGeometry } from "./modelGeometry";
 import { nativeBounds, packGeometry, type PackedGeometry } from "./nativeGeometry";
 import { nativeMipmaps } from "./nativeMipmaps";
 
@@ -43,7 +44,7 @@ function pack(
   payloads: ArrayBufferView[] = [],
 ): Uint8Array<ArrayBuffer> {
   const header: NativeModelHeader = {
-    format: "takten.native-model/1",
+    format: NATIVE_MODEL_FORMAT,
     meshes: meshes.map(({ layout }) => layout),
     ...(model && { model }),
   };
@@ -179,13 +180,7 @@ async function packModel(path: string, file: ImportedFile, animation: ModelAnima
   };
   const { scene, parser } = await loader.parseAsync(JSON.stringify(input), "");
   scene.updateMatrixWorld(true);
-  const nodeIndex = (obj: Object3D): number => {
-    for (let current: Object3D | null = obj; current; current = current.parent) {
-      const node = parser.associations.get(current)?.nodes;
-      if (node !== undefined) return node;
-    }
-    throw new Error("missing glTF node for " + obj.name);
-  };
+  const { nodeIndex, primitiveIndex } = modelBindings(descriptor, parser);
   const objects = new Map(scene.children.map((obj) => [nodeIndex(obj), obj]));
   // The shared compiler splits glTF indices by sampler and color role before delivery.
   const textureIds = new Map<number, number>();
@@ -232,6 +227,7 @@ async function packModel(path: string, file: ImportedFile, animation: ModelAnima
     function visit(mesh: Object3D) {
       if (!(mesh instanceof Mesh)) return;
       const node = nodeIndex(mesh);
+      const sourcePrimitive = primitiveIndex(mesh, node);
       if (mesh.morphTargetInfluences?.length)
         throw new Error("nodes[" + node + "]: native meshes require fixed vertex attributes");
       const surface = mesh.material;
@@ -272,6 +268,7 @@ async function packModel(path: string, file: ImportedFile, animation: ModelAnima
           mesh: id,
           material,
           primitive,
+          sourcePrimitive,
           instance,
           node,
           transform: affine(world),

@@ -494,26 +494,22 @@ export const createReferenceScanner = Effect.fnUntraced(function* (
               }
               const tsFs = diskTsApi.fs ?? (await import("typescript/fs"));
               const overlayLayer = tsFs.createFileSystemLayer(dirtyEntries);
-              const overlaySnapshot = await baseSnapshot.update({
+              await using overlaySnapshot = await baseSnapshot.update({
                 fileSystem: overlayLayer,
                 ensurePrograms: true,
               });
-              try {
-                return await scanCodeReferencesInSnapshot({
-                  projectRoot,
-                  tsApi: diskTsApi,
-                  snapshot: overlaySnapshot,
-                  revision: targetRevision,
-                  epoch: targetEpoch,
-                  engineDirs,
-                  toDisplayPath: paths.toDisplayFsPath,
-                  context: ctx,
-                  syncedConfigHashes: baselineConfig,
-                  signal,
-                });
-              } finally {
-                await overlaySnapshot.dispose().catch(() => undefined);
-              }
+              return await scanCodeReferencesInSnapshot({
+                projectRoot,
+                tsApi: diskTsApi,
+                snapshot: overlaySnapshot,
+                revision: targetRevision,
+                epoch: targetEpoch,
+                engineDirs,
+                toDisplayPath: paths.toDisplayFsPath,
+                context: ctx,
+                syncedConfigHashes: baselineConfig,
+                signal,
+              });
             })
           : supervisor.withServer((server) =>
               Effect.gen(function* () {

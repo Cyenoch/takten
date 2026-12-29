@@ -51,27 +51,31 @@ const zero = { x: 0, y: 0, z: 0 };
 const X = { x: 1, y: 0, z: 0 };
 const Y = { x: 0, y: 1, z: 0 };
 const Z = { x: 0, y: 0, z: 1 };
-const point = (node: PoseNode): Vec3 => ({
+export const point = (node: PoseNode): Vec3 => ({
   x: node.global.m03,
   y: node.global.m13,
   z: node.global.m23,
 });
-const dot = (a: Vec3, b: Vec3) => a.x * b.x + a.y * b.y + a.z * b.z;
-const length = (a: Vec3) => Math.sqrt(dot(a, a));
-const add = (a: Vec3, b: Vec3, k = 1) => ({ x: a.x + b.x * k, y: a.y + b.y * k, z: a.z + b.z * k });
-const sub = (a: Vec3, b: Vec3) => add(a, b, -1);
-const cross = (a: Vec3, b: Vec3) => ({
+export const dot = (a: Vec3, b: Vec3) => a.x * b.x + a.y * b.y + a.z * b.z;
+export const length = (a: Vec3) => Math.sqrt(dot(a, a));
+export const add = (a: Vec3, b: Vec3, k = 1) => ({
+  x: a.x + b.x * k,
+  y: a.y + b.y * k,
+  z: a.z + b.z * k,
+});
+export const sub = (a: Vec3, b: Vec3) => add(a, b, -1);
+export const cross = (a: Vec3, b: Vec3) => ({
   x: a.y * b.z - a.z * b.y,
   y: a.z * b.x - a.x * b.z,
   z: a.x * b.y - a.y * b.x,
 });
-const unit = (v: Vec3) => {
+export const unit = (v: Vec3) => {
   const n = length(v);
   if (!(n > epsilon && Number.isFinite(n)))
     throw new Error("[animation] expected a finite nonzero axis");
   return { x: v.x / n, y: v.y / n, z: v.z / n };
 };
-const project = (v: Vec3, axis: Vec3) => add(v, axis, -dot(v, axis));
+export const project = (v: Vec3, axis: Vec3) => add(v, axis, -dot(v, axis));
 function perpendicular(axis: Vec3) {
   let least = X;
   for (const candidate of [Y, Z])
@@ -87,7 +91,7 @@ function direction(matrix: Affine3D, v: Vec3): Vec3 {
   });
 }
 
-function checkChain(node: PoseNode, until?: PoseNode): void {
+export function checkChain(node: PoseNode, until?: PoseNode): void {
   for (let at: PoseNode | undefined = node; at; at = at.parent) {
     const { scaleX, scaleY, scaleZ } = at.local;
     if (
@@ -101,12 +105,12 @@ function checkChain(node: PoseNode, until?: PoseNode): void {
   if (until) throw new Error(`[animation] IK "${node.id}" must descend from "${until.id}"`);
 }
 
-function turn(axis: Vec3, angle: number): Quaternion {
+export function turn(axis: Vec3, angle: number): Quaternion {
   const sin = detSin(angle / 2);
   return { qx: axis.x * sin, qy: axis.y * sin, qz: axis.z * sin, qw: detCos(angle / 2) };
 }
 
-function align(from: Vec3, to: Vec3, limit = Math.PI) {
+export function align(from: Vec3, to: Vec3, limit = Math.PI) {
   const axis = cross(from, to);
   const sine = length(axis);
   const angle = detAtan2(sine, dot(from, to));
@@ -118,11 +122,20 @@ function align(from: Vec3, to: Vec3, limit = Math.PI) {
   };
 }
 
+// Imported rigid chains can carry independent float32 scale noise. Composing the keyed
+// rotations avoids decomposing the small shear that this introduces in a global matrix.
+export function jointRotation(node: PoseNode): Quaternion {
+  const rotation = identityPose();
+  for (let at: PoseNode | undefined = node; at; at = at.parent)
+    product(rotation, at.local, rotation);
+  return rotation;
+}
+
 /** Apply a model-space rotation through the current parent. Preserve the existing twist. */
-function rotate(node: PoseNode, rotation: Quaternion) {
+export function rotate(node: PoseNode, rotation: Quaternion) {
   const result = identityPose();
   if (node.parent) {
-    const parent = affine3D.decompose(node.parent.global);
+    const parent = jointRotation(node.parent);
     inverse(result, parent);
     product(result, result, rotation);
     product(result, result, parent);
@@ -130,7 +143,7 @@ function rotate(node: PoseNode, rotation: Quaternion) {
   } else product(node.local, rotation, node.local);
 }
 
-function reach(
+export function reach(
   pose: PoseHierarchy,
   control: Extract<ModelControl3D, { kind: "reach" }>,
   get: (id: string) => PoseNode,

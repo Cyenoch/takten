@@ -1,0 +1,17 @@
+{
+  "name": "@takten/story",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Branching dialogue and quest dependencies with per-owner ECS progress.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*"
+  }
+}

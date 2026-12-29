@@ -10,7 +10,7 @@ import { createMotionPool } from "@takten/tween";
 import { Clearance } from "./clearance";
 import { createNode, UiContext, ViewContext } from "./create";
 import type { UiChild } from "./element";
-import { FocusController, type UiNavigationKeys } from "./focus";
+import { FocusController, type FocusRequest, type UiNavigationKeys } from "./focus";
 import { hitTest, reacts, screenRect } from "./geometry";
 import { inspect, type InspectedNode } from "./inspect";
 import { UiApi, type OpenTextInput } from "./layer";
@@ -219,6 +219,8 @@ export class Ui {
   /** Last active input device observed by UI routing/focus. */
   readonly inputDevice = signal<InputDevice>("keyboard");
   private readonly focusChannels = new WeakMap<UiNode, Signal<FocusChannel | undefined>>();
+  /** @internal A ref can request focus before its view has a seat. Keep request order across assignment. */
+  readonly focusRequests = new Map<UiNode, FocusRequest>();
   readonly resolveKey: KeyHintResolver | undefined;
   readonly resolveIcon: IconResolver | undefined;
   readonly viewport: ReadSignal<UiViewport> & { peek(): UiViewport };
@@ -265,8 +267,13 @@ export class Ui {
   renderSynced = false;
   /** @internal True while `dispose()` is tearing down the UI tree. */
   disposing = false;
-  /** @internal Monotonic update frame counter for dev diagnostics. */
+  /** @internal Monotonic update counter for placement and dev diagnostics. */
   frameSeq = 0;
+  /** @internal Used only for changes between a frame's placement passes. */
+  paintVersion = 0;
+  /** @internal Mount order puts a parent before its children, regardless of construction order. */
+  readonly followers = new Set<UiNode>();
+  private alignedVersion = -1;
   /** @internal Depth counter suppressing signal-write warnings during internal motion/scroll/placer updates. */
   internalSignalWrites = 0;
 
@@ -283,16 +290,18 @@ export class Ui {
   private pointerSuspensions = 0;
   private readonly frames = new Set<(dt: number) => void>();
   private readonly placers = new Set<() => void>();
+  /** @internal One notification per sampled target, after motion and hover have settled. */
+  readonly placementReports: (() => void)[] = [];
+  private readonly overlayLayouts = new Set<() => void>();
   private readonly afterLayout = new Set<() => void>();
   private readonly timelineRestores = new Set<() => void>();
   private timelineGeneration = 0;
   private readonly snapshotAdapters = new Map<string, UiSnapshotAdapter>();
-  private cancelPendingSnapshotRestore: (() => void) | undefined;
+  private pendingSnapshot: UiSnapshot | undefined;
   private snapTransitionsPending = false;
   private readonly dismissables: Dismissable[] = [];
+  private readonly afterPlacement = new Set<(dt: number) => void>();
   /** Nodes with a layout transition that already have a place to slide from. */
-  /** @internal Curve tolerance depends on the final frame transform. */
-  readonly pathRefreshers = new Set<() => void>();
   private readonly sliding = new Set<UiNode>();
   private laidOutFor: UiViewport | undefined;
   private readonly clearance = new Clearance(this);
@@ -321,6 +330,13 @@ export class Ui {
   };
   private readonly runPlacers = (): void => {
     for (const fn of this.placers) fn();
+  };
+  private readonly runPlacementReports = (): void => {
+    for (const report of this.placementReports) report();
+    this.placementReports.length = 0;
+  };
+  private readonly runOverlayLayouts = (): void => {
+    for (const fn of this.overlayLayouts) fn();
   };
   private readonly runAfterLayout = (): void => {
     for (const fn of this.afterLayout) fn();
@@ -474,13 +490,29 @@ export class Ui {
 
   /** @internal */
   updateFocusChannel(node: UiNode): void {
-    this.focusChannels.get(node)?.set(this.multiFocusManager?.channelForNode(node));
+    const binding = this.focusChannels.get(node);
+    const request = this.focusRequests.get(node);
+    if (!binding && !request) return;
+    const channel = this.multiFocusManager?.channelForNode(node);
+    binding?.set(channel);
+    if (request && channel) request.owner = channel.focus;
   }
 
   /** @internal */
   updateFocusChannels(root: UiNode): void {
+    // A newly assigned seat or overlay can claim an already settled tree. Reattaching a
+    // retained row within that scope only transfers requests it still has.
     batch(() => {
-      for (const node of walk(root)) this.updateFocusChannel(node);
+      let initial: UiNode | undefined;
+      let hasRequest = false;
+      for (const node of walk(root)) {
+        this.updateFocusChannel(node);
+        if (this.focusRequests.has(node)) hasRequest = true;
+        else if (node !== root && node.autoFocus && !node.disposed) initial = node;
+      }
+      if (initial && !hasRequest) {
+        this.multiFocusManager?.channelAtScope(root)?.focus.focusWhenReady(initial);
+      }
     });
   }
 
@@ -629,33 +661,17 @@ export class Ui {
 
   /**
    * Restores a `UiSnapshot` captured via `snapshot()`. Restores registered adapters first, settles synchronously
-   * mounted nodes, and applies scroll and focus state (deferring once to the next layout pass if ECS-derived panels
-   * mount on the following `frame()`).
+   * mounted nodes and applies scroll and focus. Resolve missing targets once after the next frame's placement.
    */
   restore(snapshot: UiSnapshot): void {
     this.timelineGeneration++;
     for (const fn of this.timelineRestores) fn();
-    this.cancelPendingSnapshotRestore?.();
-    this.cancelPendingSnapshotRestore = undefined;
+    this.pendingSnapshot = undefined;
     if (process.env.NODE_ENV !== "production") this.internalSignalWrites++;
     try {
       restoreUiAdapters(this.snapshotAdapters, snapshot);
       this.settle();
-      const done = applyUiScrollAndFocus(this, snapshot, false);
-      if (!done) {
-        let cancel: (() => void) | undefined;
-        cancel = this.onLayout(() => {
-          cancel?.();
-          this.cancelPendingSnapshotRestore = undefined;
-          if (process.env.NODE_ENV !== "production") this.internalSignalWrites++;
-          try {
-            applyUiScrollAndFocus(this, snapshot, true);
-          } finally {
-            if (process.env.NODE_ENV !== "production") this.internalSignalWrites--;
-          }
-        });
-        this.cancelPendingSnapshotRestore = cancel;
-      }
+      if (!applyUiScrollAndFocus(this, snapshot, false)) this.pendingSnapshot = snapshot;
     } finally {
       if (process.env.NODE_ENV !== "production") this.internalSignalWrites--;
     }
@@ -733,16 +749,33 @@ export class Ui {
     this._diagGroupBytes = 0;
   }
 
+  /** @internal A key can arrive between restoring the world and placing its saved focus target. */
+  pendingFocusId(focus: FocusController): string | undefined {
+    const saved = this.pendingSnapshot?.focus;
+    if (!saved || focus === this.focus) return saved?.focusId;
+    const slot = this.multiFocusManager
+      ?.channels()
+      .find((channel) => channel.focus === focus)?.playerSlot;
+    return saved.seats?.find((seat) => seat.seat === slot)?.focusId;
+  }
+
   /** @internal Called when every box has its place; may change styles, which causes another pass. */
-  onLayout(fn: () => void): () => void {
-    this.afterLayout.add(fn);
-    return () => void this.afterLayout.delete(fn);
+  onLayout(fn: () => void, layer: "content" | "overlay" = "content"): () => void {
+    const callbacks = layer === "overlay" ? this.overlayLayouts : this.afterLayout;
+    callbacks.add(fn);
+    return () => void callbacks.delete(fn);
   }
 
   /** @internal Once per frame, when sizes are known: for what follows something and moves without a layout. */
   onPlace(fn: () => void): () => void {
     this.placers.add(fn);
     return () => void this.placers.delete(fn);
+  }
+
+  /** @internal Build drawing geometry once from the final transforms, after placement and hover. */
+  onAfterPlace(fn: (dt: number) => void): () => void {
+    this.afterPlacement.add(fn);
+    return () => void this.afterPlacement.delete(fn);
   }
 
   /**
@@ -826,7 +859,9 @@ export class Ui {
 
   /** Advances everything by real time. The plugin calls it once per frame, before drawing. */
   update(dt: number, pads = this.input.pollShortcuts(this), snapTransitions = false): void {
-    if (process.env.NODE_ENV !== "production") this.frameSeq++;
+    this.frameSeq++;
+    this.alignedVersion = -1;
+    if (this.placementReports.length) this.placementReports.length = 0;
     this.time += dt;
     this.lastPlacements = 0;
     if (
@@ -838,91 +873,168 @@ export class Ui {
       this.frameDt = dt;
       batch(this.runFrames);
     }
-    this.settle();
+    this.settle("input");
+    const snapshot = this.pendingSnapshot;
+    if (snapshot) this.batchPlacement(() => applyUiScrollAndFocus(this, snapshot, true));
+    this.pointer.updateLongPresses();
     this.focus.update(dt, pads);
     if (this.focus.scopeCount === 0) this.multiFocusManager?.update(dt, pads);
     else this.multiFocusManager?.settleOnly();
+    if (this.pendingSnapshot === snapshot) this.pendingSnapshot = undefined;
     // Only now, so the gamepad button that ended it does not press anything.
     this.keyHolds -= this.endedKeyHolds;
     this.endedKeyHolds = 0;
-    this.pointer.updateHover();
-    if (this.placers.size > 0) {
-      if (process.env.NODE_ENV !== "production") this.internalSignalWrites++;
-      try {
-        batch(this.runPlacers);
-      } finally {
-        if (process.env.NODE_ENV !== "production") this.internalSignalWrites--;
-      }
-    }
-    this.settle();
-    this.shared.settle();
+    this.settle("input");
+    const draw = this.snapTransitionsPending || snapTransitions ? "snap" : "draw";
     if (process.env.NODE_ENV !== "production") this.internalSignalWrites++;
     try {
-      if (this.snapTransitionsPending || snapTransitions) {
+      if (draw === "snap") {
         this.snapTransitionsPending = false;
         this.shared.clearGone();
         this.snapNonLoopingTransitions();
         this.flushLeaving();
       }
       this.stepTransitions(dt);
+      this.shared.update();
+      if (this.placers.size > 0) {
+        this.placeFollowers();
+        batch(this.runPlacers);
+      }
     } finally {
       if (process.env.NODE_ENV !== "production") this.internalSignalWrites--;
     }
-    this.shared.update();
-    if (this.dirtyStyles.size > 0 || this.dirtyPaints.size > 0 || this.root.cache === undefined) {
-      this.settle();
-    }
-    for (const refresh of this.pathRefreshers) refresh();
+    this.settle(draw);
+    for (const fn of this.afterPlacement) fn(dt);
     this.input.handOver();
   }
 
   dispose(): void {
     this.disposing = true;
-    this.cancelPendingSnapshotRestore?.();
-    this.cancelPendingSnapshotRestore = undefined;
+    this.pendingSnapshot = undefined;
     this.snapshotAdapters.clear();
     this.multiFocusManager?.dispose();
     for (const fn of this.disposers.splice(0)) fn();
     this.disposeRoot();
   }
 
-  private settle(): void {
+  private batchPlacement(fn: () => void): void {
+    if (process.env.NODE_ENV !== "production") this.internalSignalWrites++;
+    try {
+      batch(fn);
+    } finally {
+      if (process.env.NODE_ENV !== "production") this.internalSignalWrites--;
+    }
+  }
+
+  private placeFollowers(): void {
+    if (this.followers.size && this.alignedVersion !== this.paintVersion) {
+      this.batchPlacement(this.alignFollowers);
+    }
+  }
+
+  /** @internal Only its descendants need the new pose. They are still ahead in the current pass. */
+  markFollowerMoved(node: UiNode): void {
+    const current = this.alignedVersion === this.paintVersion;
+    markPaint(node);
+    node.follow!.aligned = this.paintVersion;
+    if (current) this.alignedVersion = this.paintVersion;
+  }
+
+  private readonly alignFollowers = (): void => {
+    // A cancellation may move an already aligned sibling while this pass is running.
+    this.alignedVersion = this.paintVersion;
+    for (const node of this.followers) this.alignFollower(node);
+  };
+
+  /** @internal Shared descendants need their own parent path current before computing a flight. */
+  alignFollower(node: UiNode): void {
+    if (!node.styled) return;
+    const follower = node.follow!;
+    const sample = follower.frame !== this.frameSeq;
+    if (!sample) {
+      let ancestor: UiNode | null = node;
+      while (ancestor && ancestor.paintVersion <= follower.aligned) ancestor = ancestor.parent;
+      if (!ancestor) return;
+    }
+    follower.frame = this.frameSeq;
+    follower.aligned = this.paintVersion;
+    follower.place(sample);
+  }
+
+  /** @internal A callback has invalidated the coordinates used by placement. */
+  get hasPendingStyleOrLayout(): boolean {
+    return this.dirtyStyles.size > 0 || this.dirtyPaints.size > 0 || !this.root.cache;
+  }
+
+  private placementChanged(version: number): boolean {
+    return version !== this.paintVersion || this.hasPendingStyleOrLayout;
+  }
+
+  private settle(phase: "layout" | "input" | "draw" | "snap" = "layout"): void {
     const viewport = this.viewport.peek();
     const resized = viewport !== this.laidOutFor;
     this.laidOutFor = viewport;
-    if (
-      !resized &&
-      this.dirtyStyles.size === 0 &&
-      this.root.cache !== undefined &&
-      this.afterLayout.size === 0 &&
-      !this.clearance.hasPushed() &&
-      !this.shared.hasPending()
-    ) {
-      this.flushPaints();
-      return;
-    }
     if (resized) markLayout(this.root);
-    this.clearance.begin(resized);
+    if (resized || !this.root.cache || this.dirtyStyles.size || this.clearance.hasPushed()) {
+      this.clearance.begin(resized);
+    }
     const arrived = this.settleArrived;
     arrived.clear();
+    let notifyLayout = true;
+    const drawing = phase === "draw" || phase === "snap";
+    let placeOverlays = drawing;
+    let overlaysPlacedAt = -1;
+    let next: "hover" | "report" = "hover";
     for (let pass = 0; ; pass++) {
-      this.flushStyles();
-      // Before layout callbacks, which may read where nodes are drawn.
-      this.flushPaints();
-      if (!this.root.cache) this.runLayout(arrived, resized);
-      else if (pass > 0) break;
-      if (this.afterLayout.size > 0) batch(this.runAfterLayout);
-      if (this.dirtyStyles.size === 0 && this.root.cache) break;
-      if (pass === MAX_PASSES) {
+      if (pass > MAX_PASSES) {
         arrived.clear();
-        throw new Error("[ui] the layout does not settle: a size callback keeps changing the size");
+        throw new Error(`[ui] the layout does not settle during ${phase} after ${pass} passes`);
       }
+      if (this.dirtyStyles.size) this.flushStyles();
+      if (this.dirtyPaints.size) this.flushPaints();
+      if (!this.root.cache) {
+        this.runLayout(arrived, resized);
+        notifyLayout = true;
+      }
+      if (phase !== "layout") this.placeFollowers();
+      if (notifyLayout && this.afterLayout.size) {
+        batch(this.runAfterLayout);
+        if (phase !== "layout") this.placeFollowers();
+      }
+      notifyLayout = false;
+      if (this.hasPendingStyleOrLayout) continue;
+      if (!drawing) break;
+
+      // Handoffs read settled parents. A cancellation may mount another holder.
+      if (this.shared.hasPending()) {
+        this.shared.settle(phase === "snap" ? { immediate: true } : undefined);
+        continue;
+      }
+      if (placeOverlays && this.overlayLayouts.size && overlaysPlacedAt !== this.paintVersion) {
+        // Losing an anchor may synchronously replace its popup in the overlay layer.
+        const overlays = this.overlays.parent.children;
+        this.batchPlacement(this.runOverlayLayouts);
+        placeOverlays = this.overlays.parent.children !== overlays;
+        notifyLayout = true;
+        continue;
+      }
+
+      // Hover can change the pose or mount a marker. A report can move its own parent in turn.
+      overlaysPlacedAt = this.paintVersion;
+      if (next === "hover") {
+        next = "report";
+        this.pointer.updateHover();
+      }
+      if (this.placementReports.length && !this.placementChanged(overlaysPlacedAt)) {
+        this.batchPlacement(this.runPlacementReports);
+      }
+      if (!this.placementChanged(overlaysPlacedAt)) break;
+      notifyLayout = true;
+      placeOverlays = true;
     }
     // Only now, so that they do not slide to the first place they ever rest at.
     for (const node of arrived) if (!node.disposed) this.sliding.add(node);
     arrived.clear();
-    // Values written by size and layout callbacks after the last style pass.
-    this.flushPaints();
   }
 
   /** Draws bound paint-only props of nodes in the tree; others take them in when they are restyled. */

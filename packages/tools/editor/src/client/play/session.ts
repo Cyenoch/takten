@@ -235,6 +235,7 @@ export interface PlaySessionHost {
     entities: ReadonlyMap<string, EntityId>,
   ): void;
   onRewindLog(step: number): void;
+  readonly onSubscriberError?: (error: unknown) => void;
   onReportError(error: unknown): void;
   onDrawPaused?(): void;
   watchedEntities?(): readonly string[];
@@ -274,7 +275,7 @@ export class PlaySession {
 
   private readonly seekHooks = new Set<PrepareSeekHook>();
   private last = nowMs();
-  private shownAt = 0;
+  private shownAt = -Infinity;
   /** When the scrubber was last sent somewhere. */
   private requestedAt = 0;
   private stepAuditionUntil = 0;
@@ -303,7 +304,7 @@ export class PlaySession {
   private networkRules: readonly NetworkEndpointRule[] = [];
   private remoteRoomObserver: RemoteRoomReplayController | null = null;
   private twoPlayerSandbox: TwoPlayerRollbackSandbox | null = null;
-  private disposed = false;
+  private disposed: { readonly writeRestriction: string | null } | undefined;
   private readonly frameErrors = new Set<string>();
   private gaps: readonly ReproGap[] = [];
   private verification: ReplayResult | null = null;
@@ -333,15 +334,9 @@ export class PlaySession {
         initialState: host.initialRunEnv ?? defaultRunEnvState(Boolean(host.hasProjectServer)),
         currentStep: () => this.timeline.step,
         currentEpoch: () => this.app.timelineEpoch,
-        externalWriteBlocker: () => this.externalWriteRestriction(),
-        onRecord: () => {
-          if (!this.disposed) this.bumpRevision();
-        },
-        onStateChange: () => {
-          if (!this.disposed) this.show();
-        },
+        onRecord: () => this.bumpRevision(),
       });
-    this.liveDevGuard.setExternalWriteBlocker?.(() => this.externalWriteRestriction());
+    this.liveDevGuard.attachSession(this);
     this.serviceDefaults = this.fakeServices ? snapshotOutcomeDefaults(this.fakeServices) : null;
     this.startScene = host.currentSceneFile();
     timeline.begin(app, host);
@@ -396,6 +391,8 @@ export class PlaySession {
     const onEditsRewind = timeline.onRewind;
     timeline.onRewind = (step) => {
       onEditsRewind(step);
+      // A takeover discards the abandoned suffix before its first frame is published.
+      editsStore.set({ list: editsStore.state.list.filter((edit) => !edit.rewound) });
       host.onRewindLog(step);
       this.dbBridge?.discardAfter(step);
       this.app.tryGet(Debug)?.timings.frames.markRewound(step);
@@ -411,7 +408,7 @@ export class PlaySession {
   }
 
   get isDisposed(): boolean {
-    return this.disposed;
+    return this.disposed !== undefined;
   }
 
   attachRemoteRoomObserver(observer: RemoteRoomReplayController | null): void {
@@ -427,7 +424,9 @@ export class PlaySession {
     return this.timeline.importedRepro;
   }
 
-  private externalWriteRestriction(): string | null {
+  /** @internal The guard also consults this after the session has released its timeline. */
+  externalWriteRestriction(): string | null {
+    if (this.disposed) return this.disposed.writeRestriction;
     if (this.twoPlayerSandbox) return "Synchronized multiplayer owns the simulation";
     if (this.remoteRoomObserver) return this.remoteRoomObserver.readOnlyReason();
     if (this.sandbox.kind !== "ready") return "Service synchronization pending";
@@ -758,6 +757,7 @@ export class PlaySession {
 
   reconnectLiveDev(): boolean {
     if (
+      this.disposed ||
       this.lifecycle.kind === "faulted" ||
       this.importedRepro ||
       this.remoteRoomObserver ||
@@ -797,21 +797,24 @@ export class PlaySession {
     if (this.timeline.inHistory) return false;
     this.scheduleSeekHooks(this.timeline.step, true, this.timeline.step - from);
     const epoch = this.app.timelineEpoch;
+    const waiting = this.sandbox.kind === "following";
     const attach = () => {
       if (this.disposed || this.app.timelineEpoch !== epoch || this.externalWriteRestriction())
         return;
       if (this.liveDevGuard.getState().mode !== "live-dev") return;
       this.liveDevGuard.transition({ type: "RECONNECT_LIVE" });
       this.host.onReconnectLive?.();
+      if (waiting) this.publishTransport();
     };
-    if (this.sandbox.kind === "following") void this.whenSeekReady().then(attach);
+    if (waiting) void this.whenSeekReady().then(attach);
     else attach();
     this.show();
     return true;
   }
 
   restartLiveDev(): void {
-    if (this.importedRepro || this.twoPlayerSandbox || this.remoteRoomObserver) return;
+    if (this.disposed || this.importedRepro || this.twoPlayerSandbox || this.remoteRoomObserver)
+      return;
     this.liveDevGuard.transition({ type: "RESTART_LIVE" });
     this.host.onRestartLive?.();
     this.show();
@@ -830,6 +833,7 @@ export class PlaySession {
   }
 
   upsertNetworkRule(rule: NetworkEndpointRule): void {
+    if (this.disposed) return;
     const idx = this.networkRules.findIndex((r) => r.tag === rule.tag);
     this.networkRules =
       idx >= 0
@@ -839,6 +843,7 @@ export class PlaySession {
   }
 
   removeNetworkRule(tag: string): void {
+    if (this.disposed) return;
     this.networkRules = this.networkRules.filter((r) => r.tag !== tag);
     this.bumpRevision();
   }
@@ -874,7 +879,9 @@ export class PlaySession {
   }
 
   bumpRevision(): void {
-    this.state.set({ revision: this.state.state.revision + 1 });
+    if (this.disposed) return;
+    const state = this.state.state;
+    this.state.stage({ ...state, revision: state.revision + 1 })?.(this.host.onSubscriberError);
   }
 
   clearStorageFaultsAndReset(): void {
@@ -1221,20 +1228,24 @@ export class PlaySession {
 
   dispose(): void {
     if (this.disposed) return;
-    this.release();
-    this.host.closeScope(this.scope);
+    try {
+      this.release();
+    } finally {
+      this.host.closeScope(this.scope);
+    }
   }
 
-  private release(): void {
+  /** @internal Stop the session without recursively closing the owning scope. */
+  release(): void {
     if (this.disposed) return;
-    this.disposed = true;
-    this.app.setExecutionPhase("paused_idle");
-    // What the sandbox of the service is still asked for is of no use to anyone any more.
+    // Freeze both playback and Live Dev restrictions before cleanup can change either.
+    this.disposed = { writeRestriction: this.liveDevGuard.writeRestriction() };
+    this.edits.detach();
     if (this.sandbox.kind === "following") this.sandbox.abort.abort();
     this.stepsOwed = 0;
     this.resolveSeekDeferred();
-    this.liveDevGuard.setExternalWriteBlocker?.(null);
     this.timeline.dispose();
+    this.app.setExecutionPhase("paused_idle");
   }
 
   /** Once for each kind of failure until the game goes on: the same frame is drawn again and again. */
@@ -1300,6 +1311,7 @@ export class PlaySession {
   }
 
   private scheduleSeekHooks(targetStep: number, checkpointReady: boolean, deltaSteps = 0): void {
+    if (this.disposed) return;
     // The game did not jump since they ran: the sandbox of the service is there already, and takes no jump twice.
     const before = this.sandbox;
     if (before.epoch === this.app.timelineEpoch) {
@@ -1396,10 +1408,15 @@ export class PlaySession {
 
   /** What the transport controls show. Cheap enough for every pointer move and every frame. */
   private publishTransport(): void {
+    this.state.stage({ ...this.state.state, ...this.transport() })?.(this.host.onSubscriberError);
+  }
+
+  private transport(): Partial<PlayState> {
     const remoteState = this.remoteRoomObserver?.state ?? null;
     const step = remoteState ? remoteState.localStep : this.timeline.step;
-    this.state.set({
+    return {
       playback: this.playback(),
+      runEnv: this.liveDevGuard.getState(),
       mode: this.lifecycle.kind === "running" ? "running" : "paused",
       lifecycle: this.lifecycle,
       fault: this.lifecycle.kind === "faulted" ? this.lifecycle.fault : this.timeline.fault,
@@ -1410,20 +1427,21 @@ export class PlaySession {
       end: remoteState ? remoteState.remoteStep : this.timeline.end,
       inputSpans: remoteState ? undefined : this.timeline.inputSpans,
       activeScene: this.host.currentSceneFile(),
-    });
+    };
   }
 
   /** Everything that is shown of the game, with the entities and values of the step it is at. */
   private show(): void {
+    if (this.disposed) return;
     this.shownAt = nowMs();
     if (this.host.watchedEntities) {
       this.timeline.setGhostWatchedEntities(this.host.watchedEntities());
     }
     const remoteState = this.remoteRoomObserver?.state ?? null;
     const overlapCount = this.lifecycle.kind === "running" ? 0 : this.pausedOverlaps().items.length;
-    this.publishTransport();
-    this.state.set({
-      runEnv: this.liveDevGuard.getState(),
+    const snapshot = {
+      ...this.state.state,
+      ...this.transport(),
       remoteRoom: remoteState,
       twoPlayer: this.twoPlayerSandbox?.snapshot() ?? null,
       scope: this.edits.scope,
@@ -1434,7 +1452,7 @@ export class PlaySession {
         (this.timeline.inAttempt ? null : (this.importedRepro?.diagnostics.fault ?? null)),
       overlapCount,
       revision: this.state.state.revision + 1,
-    });
+    };
     const { world } = this.app;
     const resolved = this.live();
     const spawned = [...resolved.entities.keys()].filter(isSpawned);
@@ -1446,6 +1464,11 @@ export class PlaySession {
       }),
     ]);
     const before = this.host.sceneAtStart(resolved.file);
-    this.host.onLiveUpdated(resolved, before, this.edits, entities);
+    const notify = this.state.stage(snapshot);
+    try {
+      this.host.onLiveUpdated(resolved, before, this.edits, entities);
+    } finally {
+      if (!this.disposed) notify?.(this.host.onSubscriberError);
+    }
   }
 }

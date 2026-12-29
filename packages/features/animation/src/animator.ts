@@ -48,7 +48,13 @@ import {
   type State,
   type Transition,
 } from "./machine";
-import { ModelHold, ModelPlayback, releaseCapture, type ModelControls } from "./modelPlayback";
+import {
+  ModelHold,
+  ModelPlayback,
+  releaseCapture,
+  type ModelControls,
+  type ModelContacts,
+} from "./modelPlayback";
 import { RootMotion3D } from "./modelRoot";
 import { Mixer } from "./mixer";
 import { oneShotCount, removeOneShot, type OneShots, type OneShotsView } from "./oneShots";
@@ -227,11 +233,19 @@ export class Animator {
     /** Looked up when stepping: the tween plugin may provide it after this is built. */
     private readonly tweensOf: () => TweenPlayer | undefined,
     controls: ModelControls | undefined,
+    contacts?: ModelContacts,
     private readonly presentation = false,
     private readonly onMarker?: (marker: AnimationMarker) => void,
   ) {
     this.leaves = new Leaves(this.clipOf, stepDt);
-    this.models = new ModelPlayback(app, world, library, (e) => this.pose(e, "rebuild"), controls);
+    this.models = new ModelPlayback(
+      app,
+      world,
+      library,
+      (e) => this.pose(e, "rebuild"),
+      controls,
+      contacts,
+    );
     this.parallel = new ParallelMachines(app, world, library, this);
     this.roots3D = world.query(RootMotion3D);
     this.roots = world.query(RootMotion2D);

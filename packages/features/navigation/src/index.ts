@@ -23,7 +23,6 @@ export {
   NavPathChanged,
   NavStatusChanged,
   NavWaypointReached,
-  completeLink,
   setDestination,
   stopAgent,
 } from "./components";
@@ -59,5 +58,5 @@ export {
 } from "./mesh/index";
 export type { NavMeshFeed, NavMeshPolygon, NavMeshSource } from "./mesh/source";
 export { navigationPlugin, type NavigationOptions } from "./plugin";
-export type { NavigationStats } from "./steering";
+export { completeLink, type NavigationStats } from "./steering";
 export { circleOutline } from "./surroundings";

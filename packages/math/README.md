@@ -21,6 +21,18 @@ const recovered = affine3D.decompose(affine3D.multiply(inverse, inverse, world))
 - Inversion and decomposition reject bases with absolute determinant at most `1e-12` times the product of axis lengths. Decomposition puts a reflection on X and recomposes the result. A reconstruction error greater than `1e-9` times the respective axis length rejects that pose as shear.
 - [gl-matrix](https://github.com/toji/gl-matrix/blob/v3.4.4/src/quat.js#L296-L330) and [wgpu-matrix](https://github.com/greggman/wgpu-matrix/blob/06c8d8c0f66779a2008e0697cc092fa3d9d2cfcf/src/quat-impl.ts#L316-L319) use host trigonometry for quaternion interpolation. Takten uses `detAtan2` and `detSin` so that the same replay samples match across engines.
 
+## Heightfield queries
+
+A `Heightfield3D` is centered on local X and Z. Each cell splits along its 01–10 diagonal. Use `heightfieldAt(field, x, z)` for local metres and `heightfieldWorldY(field, inverse, x, z, maxY?, normal?)` for the highest world Y at or below an inclusive ceiling. Compute `inverse` once from the sheet's world matrix. All queries include the perimeter and return `undefined` on a miss.
+
+`heightfieldRayDistance(field, inverse, ray, accept?, normal?)` returns the first front-facing contact on these same triangles. Supply a world ray with `origin`, `direction` and a finite inclusive interval `0 <= near <= far`. The result `t` in `origin + t * direction` measures metres for a unit direction. The inverse preserves this parameter under scale and shear. A zero direction or coplanar travel along a face gives no contact on that face. An optional `accept(t)` predicate can reject covered surfaces and continue to the next hit. Queries use the full authored resolution independently of the displayed mesh.
+
+Both world queries accept a writable `Vec3` for the hit's unit face normal. Read it on success. Vertical samples orient it upward and ray hits use the incident face. `affine3D.transformNormal(out, inverse, normal)` applies the inverse transpose to a local normal and normalizes the result.
+
+`heightfieldPeak({ field, pose, local }, x, z, width, depth, include?)` measures the highest support for a level rectangular base centred on world X/Z. Pass the sheet's world matrix as `pose` and its inverse as `local`. The optional predicate selects candidate contacts at clipped edges and corners.
+
+`heightfieldChangeBounds(previous, next)` reports the closed neighbourhood of affected triangles in sample coordinates. It returns `undefined` for identical heights, including paint edits, and `"all"` for unrelated replacements. Bounds from a direct `editHeightfield` revision apply in both directions, including undo.
+
 ## Solid capsule rays
 
 `rayCapsuleDistance3D(origin, direction, metres, center, radius, halfHeight)` returns the first distance in metres along a finite, nonzero direction. A ray starting in or on the solid returns zero. A miss returns `undefined`. Both range endpoints count. The radius is positive and the range and half-height are nonnegative. The axis runs between `center.y ± halfHeight`. A zero half-height gives a sphere.

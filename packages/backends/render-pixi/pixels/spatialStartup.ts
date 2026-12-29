@@ -17,11 +17,12 @@ import {
 } from "@takten/scene";
 import { spritePlugin } from "@takten/sprite";
 import { authoring as sprite } from "@takten/sprite/authoring";
+import { textPlugin } from "@takten/text";
 import { transformPlugin } from "@takten/transform";
 import { authoring as transform } from "@takten/transform/authoring";
 import { Effect } from "effect";
 
-import { pixiRender } from "../src/index";
+import { pixiRender, pixiText, PixiText } from "../src/index";
 import { check, close, shots } from "./report";
 import { BACKEND, deviceChecks, LAYERS, trackDevices } from "./scene";
 
@@ -47,6 +48,7 @@ export async function startup() {
   };
   const source = parseDocument(JSON.stringify({ entities }), file, registry);
   const room = buildScene(file, { registry, documents: new Map([[file, source]]) });
+  let warmed = false;
   let publications = 0,
     frames = 0;
   let release: () => void;
@@ -59,9 +61,23 @@ export async function startup() {
         .use(spritePlugin)
         .use(cameraPlugin)
         .use(graphics3D({ storage: "presentation" }))
-        .use(pixiRender({ layers: LAYERS, backend: BACKEND, antialias: false }));
+        .use(pixiRender({ layers: LAYERS, backend: BACKEND, antialias: false }))
+        .use(textPlugin())
+        .use(pixiText());
       builder.startup((app) => {
         app.presentation.onAdd(Surface3D, () => publications++);
+        app.fork(
+          app
+            .get(PixiText)
+            .warmUp("Arrival", { font: 0, size: 16 })
+            .pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  warmed = true;
+                }),
+              ),
+            ),
+        );
       });
       builder.presentationFrame(
         "surface inputs",
@@ -103,6 +119,11 @@ export async function startup() {
             }),
           );
           const render = app.get(Render);
+          check(
+            "queued glyphs are ready before the first pose",
+            warmed && !render.pending && frames === 0,
+            { warmed, pending: render.pending, frames },
+          );
           render.setMaxPixelRatio(1);
           const capture = deviceChecks(app, () => web.getCanvas(), devices, 96, 64);
           const box = presentationPart(app, scene, "box");

@@ -286,6 +286,36 @@ export const BACKEND_SUITES: Record<string, () => Promise<unknown>> = Object.fro
   Object.entries(KINDS).map(([kind, fill]) => [`compare-${kind}`, () => compare(kind, fill)]),
 );
 
+BACKEND_SUITES["compare-spatial-lighting"] = async () => {
+  const { distribute, field } = await import("./lightingClusters");
+  const projections = ["orthographic", "perspective"] as const;
+  async function drawField(backend: GpuBackend) {
+    const s = await makeApp(WIDTH, HEIGHT, { graphics3D: true, dpr: DPR, backend });
+    try {
+      const { eye } = field(s);
+      distribute(s, 256);
+      const pictures = [];
+      for (const projection of projections) {
+        s.world.set(eye, Camera3D, { projection });
+        s.frame();
+        const png = s.canvas.toDataURL("image/png");
+        shots[`compare-lighting-${projection}-${backend}`] = png;
+        pictures.push(await decoded(png));
+      }
+      return pictures;
+    } finally {
+      s.dispose();
+    }
+  }
+  const gl = await drawField("webgl2");
+  const gpu = await drawField("webgpu");
+  projections.forEach((projection, i) => {
+    const found = difference(gl[i]!, gpu[i]!);
+    const lit = gl[i]!.some((v, k) => k % 4 !== 3 && v > 64);
+    check(`${projection} local lights at DPR ${DPR}`, lit && found.largest <= TOLERANCE, found);
+  });
+};
+
 for (const edges of [false, true]) {
   const label = edges ? "spatial-aa" : "mixed";
   BACKEND_SUITES["compare-" + label] = async () => {

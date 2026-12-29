@@ -157,7 +157,7 @@ export function engineKinds(
     { files: ".shader.json", asset: "shader", title: files.shader, icon: "settings" },
     { files: ".shape.json", asset: "shape", title: files.shape, icon: "polygon" },
     {
-      files: /\.glb$/i,
+      files: /\.(?:glb|lod)$/i,
       asset: "model3d",
       title: "3D Model",
       icon: "mesh",

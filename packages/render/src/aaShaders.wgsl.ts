@@ -1,4 +1,4 @@
-// WGSL equivalents of aaShaders.ts. See aaNotices.ts.
+// Shared browser and native display filters. See aaNotices.ts.
 const OUTPUT = `fn displayColor(color: vec4f, position: vec2f) -> vec4f {
   let noise = fract(52.9829189 * fract(dot(position, vec2f(0.06711056, 0.00583715))));
   let rgb = color.rgb + (noise - 0.5) * passValues.uDither * color.a;

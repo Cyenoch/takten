@@ -1342,6 +1342,8 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
     map: true,
     uv: true,
     normal: true,
+    discards: false,
+    viewDependent: true,
   });
   const screen = compileSpatialShaderSource(
     source.replace("map(uv) * abs(viewNormal.z)", "map(screenUv)"),
@@ -1357,6 +1359,40 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
   expect(() =>
     compileShaderSource(source.replace("viewNormal.z", "viewNormal.zzzzz"), file),
   ).toThrow(/lens.shader.wgsl:5/);
+});
+
+test("shadow inputs follow reachable material helpers and all active PBR channels", () => {
+  const compile = (body: string, channel = "") =>
+    compileSpatialShaderSource(
+      `// @spatial pbr
+fn mask(x: f32) -> f32 { if (x < 0.1) { discard; } return x; }
+fn unused() -> f32 { return mask(viewDirection.x); }
+fn effect(uv: vec2<f32>) -> vec4<f32> { ${body} }
+${channel}`,
+      "shadow.shader.wgsl",
+    ).spatial;
+  const paint = "return vec4<f32>(localPosition * uTime, 1.0);";
+  expect(compile(paint)).toMatchObject({ discards: false, viewDependent: false });
+  expect(compile("return vec4<f32>(mask(uv.x));")).toMatchObject({
+    discards: true,
+    viewDependent: false,
+  });
+  expect(
+    compile(paint, "fn emission(uv: vec2<f32>) -> vec3<f32> { return vec3<f32>(unused()); }"),
+  ).toMatchObject({ discards: true, viewDependent: true });
+  for (const input of [
+    "viewNormal.z",
+    "normalMatrix[0].x",
+    "viewDirection.x",
+    "screenUv.x",
+    "uSize.y",
+    "horizonVisibility",
+  ]) {
+    expect(compile(`return vec4<f32>(${input});`)).toMatchObject({
+      discards: false,
+      viewDependent: true,
+    });
+  }
 });
 
 test("the spatial horizon input needs no opaque capture or user uniform", () => {
@@ -1418,6 +1454,29 @@ fn emission(uv: vec2<f32>) -> vec3<f32> {
     );
   expect(() => compileShaderSource(source.replace("@spatial pbr", "@material"), file)).toThrow(
     /detail/,
+  );
+});
+
+test("terrain programs use the painted map and linear layers in opaque PBR passes", () => {
+  const file = "hills.shader.wgsl";
+  const source = `// @spatial terrain
+fn terrainWeights(paint: vec3f, elevation: f32, slope: f32) -> vec4f {
+  return vec4f(paint.rg, elevation, slope);
+}`;
+  const shader = compileSpatialShaderSource(source, file);
+  expect(shader.lighting).toBe("pbr");
+  expect(shader.reads).toEqual(["map", "layers", "normal"]);
+  expect(shader.channels).toEqual(["tangentNormal", "materialFactors"]);
+  expect(shader.uniforms).toEqual({ terrainSettings: "vec4" });
+  expect(shader.spatial.discards).toBe(false);
+  expect(() => compileSpatialShaderSource(source.replace("paint.rg", "missing"), file)).toThrow(
+    /hills.shader.wgsl:3.*missing/,
+  );
+  expect(() =>
+    compileSpatialShaderSource(source.replace("terrainWeights", "weights"), file),
+  ).toThrow(/hills.shader.wgsl:1.*terrainWeights/);
+  expect(() => compileSpatialShaderSource(source + "\n// @uniform tint: f32", file)).toThrow(
+    /hills.shader.wgsl:1.*TerrainSurface3D/,
   );
 });
 
@@ -1621,6 +1680,8 @@ fn effect(uv: vec2<f32>) -> vec4<f32> { return map(fract(uv)) * gain; }`;
     map: true,
     color: false,
     depth: false,
+    discards: false,
+    viewDependent: false,
   });
   expect(() => defineShader(PULSE_SPATIAL_SHADER)).toThrow(/Surface3D.shader/);
   expect(() => compileShaderSource(source.replace("* gain", "* depthGap"), file)).toThrow(
@@ -1650,4 +1711,47 @@ test("spatial scalar declarations consume separate uniform vectors", () => {
   expect(compile).toThrow(/budget.shader.wgsl:194.*field192.*192 uniform vectors/);
   fields.pop();
   expect(compile().uniforms.field191).toBe("float");
+});
+
+test("unlit spatial surfaces can read signed depth and compose their own tint", () => {
+  const file = "glass.shader.wgsl";
+  const source = `// @spatial opaque
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  return vec4<f32>(surfaceTint * abs(sourceGap(uv)), 1.0);
+}`;
+  const program = compileSpatialShaderSource(source, file);
+  expect(program.reads).toEqual(["depth"]);
+  expect(program.spatial).toMatchObject({
+    tint: true,
+    depthSamples: true,
+    viewDependent: true,
+    color: false,
+  });
+  expect(() =>
+    compileSpatialShaderSource(source.replace("sourceGap(uv)", "sourceGap(1.0)"), file),
+  ).toThrow(/sourceGap/);
+  const lit = source.replace("opaque", "pbr");
+  expect(() => compileSpatialShaderSource(lit, file)).toThrow(/surfaceTint/);
+  expect(() =>
+    compileSpatialShaderSource(lit.replace("surfaceTint", "vec3<f32>(1.0)"), file),
+  ).toThrow(/opaque PBR.*depth/);
+});
+
+test("shore materials request opaque color and depth and preserve authored controls", () => {
+  const source = `// @spatial shore
+// @uniform light: vec3<f32>
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  return shoreSurface(light, 1.0, 1.0, vec2<f32>(0.0));
+}`;
+  const material = compileSpatialShaderSource(source, "bay.shader.wgsl");
+  expect(material.spatial).toMatchObject({
+    depth: true,
+    color: true,
+    horizon: true,
+    tint: true,
+    depthSamples: true,
+  });
+  expect(material.uniforms.light).toBe("vec3");
+  expect(material.fragment.startsWith("precision highp float;")).toBeTrue();
+  expect(material.wgsl).toContain("fn taktenSurface");
 });

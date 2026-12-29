@@ -4,9 +4,11 @@ import { join } from "node:path";
 import type {
   TsApiModules,
   TsChecker,
+  TsElementAccessExpression,
   TsExpression,
   TsNode,
   TsProject,
+  TsPropertyAccessExpression,
   TsSnapshot,
   TsSourceFile,
   TsSymbol,
@@ -25,6 +27,9 @@ export const TS_FILE_EXT = /\.(?:[cm]?tsx?)$/;
 export const JS_FILE_EXT = /\.(?:[cm]?jsx?)$/;
 export const DECL_FILE_EXT = /\.d\.[cm]?ts$/;
 export const TSCONFIG_FILE_NAME = /^tsconfig(?:\.[^/]+)?\.json$/;
+export const MAPPED_TABLES_FILE = ".takten/.lsp/tables.lsp.ts";
+export const isTestSourceFile = (filePath: string): boolean =>
+  /(?:^|\/)(?:__tests__|__mocks__)\/|\.(?:test|spec|test-helper)\.[cm]?[jt]sx?$/i.test(filePath);
 export const IGNORED_DIRS = new Set(["node_modules", "dist", ".takten", ".git", "releases"]);
 export const ALWAYS_SKIPPED_RUNTIME_DIRS = new Set([
   "node_modules",
@@ -183,14 +188,29 @@ export interface ServiceHolderInfo {
   readonly syms: readonly TsSymbol[];
 }
 
+export interface TableSource {
+  readonly name: string;
+  readonly dynamicKeys: "main" | "subpackage" | undefined;
+}
+
+/** A choice can include a local preview or another value with no managed table. */
+export interface TableCandidates {
+  readonly tables: readonly string[];
+  /** True when every alternative resolves to a managed table. */
+  readonly complete: boolean;
+}
+
 export interface CheckerState {
   readonly checker: TsChecker;
   readonly programUserFiles: Map<string, LoadedFile>;
   readonly programGeneratedFiles: Map<string, LoadedFile>;
-  readonly tableRefSymbols: WeakMap<TsSymbol, string>;
-  readonly tableIdsSymbols: WeakMap<TsSymbol, string>;
-  readonly rowTypeSymbols: WeakMap<TsSymbol, string>;
-  readonly rowIdAliasSymbols: WeakMap<TsSymbol, string>;
+  /** A null name denotes a descriptor whose identity escaped before it could be proven. */
+  readonly tableRefSymbols: WeakMap<TsSymbol, TableSource | null>;
+  readonly tableIdsSymbols: WeakMap<TsSymbol, string[]>;
+  readonly declaredKeyLists: WeakMap<TsNode, string>;
+  /** A concrete row type shared by multiple tables has no unique owner. */
+  readonly rowTypeTables: WeakMap<TsType, string[]>;
+  readonly rowIdAliasSymbols: WeakMap<TsSymbol, string[]>;
   readonly messageKeyAliasSymbols: WeakSet<TsSymbol>;
   readonly messageParamsMapSymbols: WeakSet<TsSymbol>;
   readonly aliasTargetCache: WeakMap<TsSymbol, Promise<TsSymbol | null>>;
@@ -198,8 +218,8 @@ export interface CheckerState {
   readonly i18nTypeCache: Map<number, Promise<boolean>>;
   readonly textApiTypeCache: Map<number, Promise<boolean>>;
   readonly tablesServiceTypeCache: Map<number, Promise<boolean>>;
-  readonly loadedTableTypeCache: Map<number, Promise<string | null>>;
-  readonly rowTableNameCache: Map<number, Promise<string | null>>;
+  readonly loadedTableTypeCache: Map<number, Promise<TableCandidates | undefined>>;
+  readonly rowTableNameCache: Map<number, Promise<readonly string[] | undefined>>;
   readonly setMessageSymCache: WeakMap<TsSymbol, Promise<boolean>>;
   readonly asConstBindingSafety: WeakMap<TsSymbol, Promise<boolean>>;
   readonly immutableBindingCache: WeakMap<TsSymbol, Promise<boolean>>;
@@ -216,7 +236,8 @@ export function createCheckerState(checker: TsChecker): CheckerState {
     programGeneratedFiles: new Map(),
     tableRefSymbols: new WeakMap(),
     tableIdsSymbols: new WeakMap(),
-    rowTypeSymbols: new WeakMap(),
+    declaredKeyLists: new WeakMap(),
+    rowTypeTables: new WeakMap(),
     rowIdAliasSymbols: new WeakMap(),
     messageKeyAliasSymbols: new WeakSet(),
     messageParamsMapSymbols: new WeakSet(),
@@ -312,6 +333,36 @@ export function isDeclarationName(node: TsNode, ast: TsApiModules["ast"]): boole
   if (ast.isPropertyAccessExpression(parent) && parent.name === node) return true;
   if (ast.isEnumMember(parent) && parent.name === node) return true;
   return false;
+}
+
+export function staticMemberName(
+  node: TsPropertyAccessExpression | TsElementAccessExpression,
+  ast: TsApiModules["ast"],
+): string | null {
+  if (ast.isPropertyAccessExpression(node)) return node.name.text;
+  return ast.isStringLiteralLikeNode(node.argumentExpression) ? node.argumentExpression.text : null;
+}
+
+export function valueBranches(
+  node: TsNode,
+  ast: TsApiModules["ast"],
+): readonly TsNode[] | undefined {
+  if (ast.isConditionalExpression(node)) return [node.whenTrue, node.whenFalse];
+  if (!ast.isBinaryExpression(node)) return undefined;
+  const op = node.operatorToken.kind;
+  if (op === ast.SyntaxKind.BarBarToken || op === ast.SyntaxKind.QuestionQuestionToken)
+    return [node.left, node.right];
+  // A falsy left operand can never be a table object.
+  if (op === ast.SyntaxKind.AmpersandAmpersandToken) return [node.right];
+  return undefined;
+}
+
+export function enclosingChoice(node: TsNode, ast: TsApiModules["ast"]): TsNode {
+  let current = unwrapOuterParensAndSatisfies(node, ast);
+  while (valueBranches(current.parent, ast)?.includes(current)) {
+    current = unwrapOuterParensAndSatisfies(current.parent, ast);
+  }
+  return current;
 }
 
 export function unwrapOuterParensAndSatisfies(node: TsNode, ast: TsApiModules["ast"]): TsNode {

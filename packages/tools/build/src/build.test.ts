@@ -2518,11 +2518,16 @@ export const registry = new ComponentRegistry().use(authoring);
   const effect = (image: string) =>
     new TextEncoder().encode(`{"max":1,"lifetime":1,"textures":["${image}"]}`);
 
-  test("games get the compiled clip in dev and releases, and it counts as content", async () => {
+  test("games get compiled clips and timelines in dev and releases, and both count as content", async () => {
     const ctx = await newProject(
       "clips",
       [],
-      { "hero/idle.clip.json": clip("Transform2D.x") },
+      {
+        "hero/idle.clip.json": clip("Transform2D.x"),
+        "intro.timeline.json": new TextEncoder().encode(
+          '{"duration":2,"markers":[{"time":1,"name":"wake"}]}',
+        ),
+      },
       { subpackages: { hero: ["hero/**"] } },
       { "src/authoring.ts": AUTHORING_WITH_TRANSFORM },
     );
@@ -2534,8 +2539,15 @@ export const registry = new ComponentRegistry().use(authoring);
     const { dir } = await ctx.build.stage("wechat", join(temp, "clips-out"));
     const shipped = Bun.file(join(dir, "subpackages/hero/hero/idle.clip.json"));
     expect(await shipped.json()).toEqual(dev);
+    const intro = "intro.timeline.json";
+    const timeline = await (await ctx.assets.read(project, intro))?.json();
+    expect(timeline).toMatchObject({ kind: "timeline", doc: { duration: 2 } });
+    expect(await Bun.file(join(dir, "assets", intro)).json()).toEqual(timeline);
+    await Bun.write(join(project.assetsDir, intro), '{"duration":3}');
+    const edited = await hash();
+    expect(edited).not.toBe(contentHash);
     await Bun.write(join(project.assetsDir, "hero/idle.clip.json"), clip("Transform2D.y"));
-    expect(await hash()).not.toBe(contentHash);
+    expect(await hash()).not.toBe(edited);
   });
 
   test("what only code plays is there in the first step, unless it needs a subpackage", async () => {
@@ -2553,10 +2565,10 @@ const look = {
   build(b) {
     b.system("update", "look", (app) => () => {
       const assets = app.get(Assets);
-      const { clip, machine } = app.get(Animations);
+      const { clip, machine, timeline } = app.get(Animations);
       const played = effects.map((path) => assets.asset("particle", path));
       const picture = assets.texture("spark" + ".png");
-      const states = [...named.map(clip), ...machines.map(machine), ...played, picture].map(
+      const states = [...named.map(clip), ...machines.map(machine), ...played, picture, timeline("intro.timeline.json")].map(
         (handle) => assets.status(handle).state,
       );
       throw new Error("states: " + states);
@@ -2591,6 +2603,9 @@ export const effects = ["hit.particle.json", "roar.particle.json"];
         "boss/roar.clip.json": clip("Transform2D.x"),
         "hero/hero.machine.json": machine("hero/swing.clip.json"),
         "hero/rider.machine.json": machine("boss/roar.clip.json"),
+        "intro.timeline.json": Buffer.from(
+          JSON.stringify({ duration: 2, markers: [{ time: 1, name: "open" }] }),
+        ),
         "hit.particle.json": effect("spark.png"),
         "roar.particle.json": effect("boss/roar.png"),
         "spark.png": await image(8, 8, RED).png().toBuffer(),
@@ -2604,7 +2619,7 @@ export const effects = ["hit.particle.json", "roar.particle.json"];
       },
     );
     await expect(Effect.runPromise(runHeadless(ctx.host, { steps: 1 }))).rejects.toThrow(
-      "states: loaded,pending,pending,loaded,pending,loaded,pending,loaded",
+      "states: loaded,pending,pending,loaded,pending,loaded,pending,loaded,loaded",
     );
   });
 
@@ -3893,7 +3908,7 @@ export default definePlugin({
       {
         "src/main.ts": `import { createApp } from "@takten/core";
 import { Effect } from "effect";
-import { Hud } from "./hud";
+import { Hud } from "./hud.tsx";
 export const inputs = [];
 export const configure = (options: Parameters<typeof createApp>[0]) => {
   void Hud;

@@ -34,7 +34,7 @@ export interface SessionOptions<A extends ProjectAuthoring = ProjectAuthoring> {
   readonly authoring: A;
   readonly codeGuard?: CodeReferenceGuard;
   readonly prepareCodeGuard?: () => Promise<void>;
-  readonly getLiveManagedBuffers?: () => ReadonlyMap<string, string>;
+  readonly getLiveManagedBuffers?: ProjectDocumentsOptions["getLiveManagedBuffers"];
   readonly getLiveSourceBuffers?: ProjectDocumentsOptions["getLiveSourceBuffers"];
   /** Resolves which build plugin owns a generated file. Defaults to querying `BuildServiceKey` on `host`. */
   readonly ownerOf?: (file: string) => string | undefined;
@@ -62,6 +62,8 @@ export interface LiveSession<A extends ProjectAuthoring = ProjectAuthoring> exte
   readonly documents: ProjectDocuments;
   /** Bind an HTTP file operation to an active editor socket. */
   editorSource(connectionId: string): Source | undefined;
+  /** Notify observers after an accepted source edit, save or revert. */
+  sourceDraftsChanged(): void;
   /**
    * Tells the clients which files the assets folder has. Call it again when the content of one changed. `scan` looks at the
    * disk while nothing is moving files there, and returns null if there is nothing new to tell.
@@ -378,6 +380,7 @@ function serve<A extends ProjectAuthoring>(
             return documents;
           },
           editorSource: (connectionId) => hub.editorSource(connectionId),
+          sourceDraftsChanged: () => hub.broadcastStatus(),
           updateAssets: (scan) =>
             Effect.tryPromise({
               try: () =>

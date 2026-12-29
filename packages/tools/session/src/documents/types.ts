@@ -31,9 +31,15 @@ import {
   type SourceDocument,
 } from "@takten/scene";
 import type { FileIdentity } from "@takten/tools-host";
+import type { ProjectLspService } from "@takten/tools-host/lsp";
 
 import type { CodeReferenceGuard } from "../contentReferences";
-import { OutsideProjectError, type ProjectFiles, UnreadableError } from "../files";
+import {
+  OutsideProjectError,
+  type DocumentRead,
+  type ProjectFiles,
+  UnreadableError,
+} from "../files";
 import type { ManagedEditOwner } from "../managedOwner";
 import type { Content, MergeMode, Path } from "../merge";
 import type { ProjectAuthoring } from "../registry";
@@ -171,8 +177,8 @@ export interface ProjectDocumentsOptions {
   readonly codeGuard?: CodeReferenceGuard;
   /** Optional async pre-hook invoked before destructive target checks so `ProjectLsp` can scan dirty live TS overlays. */
   readonly prepareCodeGuard?: () => Promise<void>;
-  /** Synchronous snapshot of unsaved non-TS managed source buffers (`file -> rawText`) open in `ProjectLsp`. */
-  readonly getLiveManagedBuffers?: () => ReadonlyMap<string, string>;
+  /** Active managed buffers include clean tabs that still own a source lock. */
+  readonly getLiveManagedBuffers?: ProjectLspService["activeManagedBuffers"];
   /** Maximum undo steps retained per client source (default 100). */
   readonly maxUndoDepth?: number;
 }
@@ -213,6 +219,8 @@ export interface FileRecord {
   gone: ReadonlySet<string> | undefined;
   /** Physical `(dev, ino)` identity observed on disk when last read or written. */
   identity?: FileIdentity | null;
+  /** A previous observation, reusable only after checking the open descriptor again. */
+  diskRead?: DocumentRead;
   /** Monotonically incremented each time `read()` observes a new external disk state for this file. */
   externalGen: number;
   /** Highest `externalGen` explicitly acknowledged by `resolveConflict` / `resolvePlaces`. */
@@ -316,10 +324,11 @@ export interface DocumentsContext {
   readonly targetGuard: ContentTargetGuard;
   readonly codeGuard: CodeReferenceGuard | null;
   readonly prepareCodeGuard: (() => Promise<void>) | null;
-  readonly getLiveManagedBuffers: (() => ReadonlyMap<string, string>) | null;
+  readonly getLiveManagedBuffers: ProjectDocumentsOptions["getLiveManagedBuffers"];
   readonly getLiveSourceBuffers: ProjectDocumentsOptions["getLiveSourceBuffers"];
-  readonly records: Map<FileId, FileRecord>;
-  readonly bySession: Map<string, FileRecord>;
+  /** Only the current path owners participate in disk reads and writes. */
+  readonly bySession: ReadonlyMap<string, FileRecord>;
+  readonly byId: Pick<ReadonlyMap<FileId, FileRecord>, "get">;
   readonly texts: WeakMap<Content, string>;
   readonly resolved: WeakMap<Content, ResolvedDocument>;
   readonly listeners: Set<() => void>;
@@ -417,9 +426,10 @@ export function readText(
 export function readTextWithIdentity(
   project: ProjectFiles,
   file: string,
-): { readonly text: string | null; readonly identity: FileIdentity | null } {
+  previous?: DocumentRead,
+): DocumentRead {
   try {
-    return project.readWithIdentity(file);
+    return project.readWithIdentity(file, previous);
   } catch (error) {
     if (!(error instanceof UnreadableError)) throw error;
     return { text: UNREAD + error.reason, identity: null };

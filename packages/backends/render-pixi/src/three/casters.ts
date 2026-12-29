@@ -1,17 +1,24 @@
 import {
+  PointLight,
   BufferGeometry,
   type Camera,
   Frustum,
   InstancedMesh,
-  type LightShadow,
+  LightShadow,
   Matrix4,
   type Object3D,
+  type OrthographicCamera,
+  type PerspectiveCamera,
   Plane,
   Sphere,
-  type Vector3,
+  SpotLight,
+  type DirectionalLight,
+  Vector3,
 } from "three";
+import { foliageMeshes } from "./landscape";
 
 const matrix = new Matrix4();
+const spotAxis = new Vector3();
 const member = new Sphere();
 const distances = new Float64Array(6);
 const receivers = new Frustum();
@@ -29,13 +36,67 @@ export function receiverFrustum(camera: Camera) {
 // the drawing pipeline. Neither a view nor a render target owns these bounds.
 export const casterFrustums = new WeakMap<Camera, CasterFrustum>();
 
-export function casterFrustum(shadow: LightShadow) {
-  const current = casterFrustums.get(shadow.camera);
+class ProjectedShadow<T extends Camera> extends LightShadow<T> {
+  readonly casters = new CasterFrustum(this.camera);
+
+  override getFrustum() {
+    return this.casters.copy(super.getFrustum());
+  }
+}
+
+class SunShadow extends ProjectedShadow<OrthographicCamera> {
+  readonly isDirectionalLightShadow = true;
+}
+
+class PointShadow extends ProjectedShadow<PerspectiveCamera> {
+  readonly isPointLightShadow = true;
+}
+
+class SpotShadow extends ProjectedShadow<PerspectiveCamera> {
+  readonly isSpotLightShadow = true;
+  focus = 1;
+  aspect = 1;
+
+  override updateMatrices(light: SpotLight) {
+    const camera = this.camera;
+    // Keep the cotangent representable even for a subnormal authored cone.
+    const fov = (360 / Math.PI) * Math.max(1e-6, light.angle * this.focus);
+    const aspect = (this.mapSize.x / this.mapSize.y) * this.aspect;
+    const far = light.distance || camera.far;
+    if (camera.fov !== fov || camera.aspect !== aspect || camera.far !== far) {
+      camera.fov = fov;
+      camera.aspect = aspect;
+      camera.far = far;
+      camera.updateProjectionMatrix();
+    }
+    // Three perturbs the viewing direction when it is parallel to up. That offset
+    // can push the center of a narrow cone completely outside its shadow map.
+    camera.position.setFromMatrixPosition(light.matrixWorld);
+    spotAxis.setFromMatrixPosition(light.target.matrixWorld).sub(camera.position).normalize();
+    if (Math.abs(spotAxis.y) > 0.999) camera.up.set(0, 0, 1);
+    else camera.up.set(0, 1, 0);
+    super.updateMatrices(light);
+  }
+}
+
+export function casterFrustum(light: DirectionalLight | PointLight | SpotLight) {
+  const current = casterFrustums.get(light.shadow.camera);
   if (current) return current;
-  const projection = shadow.getFrustum.bind(shadow);
-  const bounds = new CasterFrustum(shadow.camera);
-  shadow.getFrustum = () => bounds.copy(projection());
-  return bounds;
+  const previous = light.shadow;
+  const shadow =
+    light instanceof SpotLight
+      ? new SpotShadow(light.shadow.camera)
+      : light instanceof PointLight
+        ? new PointShadow(light.shadow.camera)
+        : new SunShadow(light.shadow.camera);
+  shadow.bias = previous.bias;
+  shadow.normalBias = previous.normalBias;
+  shadow.mapSize.copy(previous.mapSize);
+  shadow.radius = previous.radius;
+  shadow.intensity = previous.intensity;
+  shadow.filterNode = previous.filterNode;
+  light.shadow = shadow;
+  return shadow.casters;
 }
 
 /** Intersect the light projection with the receiver volume swept towards the light. */
@@ -104,9 +165,11 @@ export class CasterFrustum extends Frustum {
       return true;
     const sphere = object.geometry.boundingSphere;
     if (!sphere) return true;
+    const padding = foliageMeshes.get(object)?.profile.padding ?? 0;
     for (let i = 0; i < object.count; i++) {
       object.getMatrixAt(i, matrix);
       member.copy(sphere).applyMatrix4(matrix).applyMatrix4(object.matrixWorld);
+      member.radius += padding;
       if (this.intersectsSphere(member)) return true;
     }
     return false;

@@ -41,6 +41,7 @@ roomsOf.shop; // "shpo" does not compile
 | `createNoise`          | Simplex, Perlin, value, cellular; 2D and 3D; layers, ridges, bands, warp   |                                |
 | `poissonDisk`          | Evenly spread points in a known area                                       | `too-many-points`              |
 | `scatterPoints`        | Points of an endless plane (jittered grid), with a least distance          |                                |
+| `scatterSurface`       | Poses aligned to a heightfield or sampled surface, with a density mask     |                                |
 | `weightedTable`        | `pick`, and `sample` without repeats                                       |                                |
 | `shuffleBag`           | Each item exactly as often as the bag holds it; the caller keeps the count |                                |
 | `roomsAndCorridors`    | Rooms at random places, joined to their neighbours, with a few loops       | `too-few-rooms`                |
@@ -280,6 +281,10 @@ It starts as a small map that repeats and solves it again in blocks of 24x24 cel
 - Once there are neighbours, a chunk takes 3 ms (4 tiles), 10 ms (57 tiles) or 42 ms (95 patterns of 3x3) on average; the first one, which needs more blocks around it, 22, 80 and 298 ms (one run on an M5 Pro with other work on it). So call `prepare`, which pauses inside blocks. Not measured on phones.
 
 A chunk must depend only on the seed and its place. Then it is the same in whatever order the player visits. Things across borders come from noise, from `scatterPoints`, or from a second `createChunks` whose `generate` reads its neighbours in the first. A layer must not read its own neighbours.
+
+### Scatter on a surface
+
+`scatterSurface({ seed, spacing, surface, density, scale: [0.8, 1.2] })(area)` returns `Pose3D` instances aligned to the ground with a seeded yaw and uniform scale. Use world X and Z for `area.x` and `area.y`. Supply a centered `Heightfield3D` or a function `surface(x, z, normal)` that writes the upward unit normal and returns the height, or `undefined` at a hole. The optional `density(x, y, z, inclination)` returns a probability from 0 to 1. Inclination is `1 - normal.y`. With the same seed and spacing, changing density or splitting the area into chunks preserves each surviving pose.
 
 ## Output
 

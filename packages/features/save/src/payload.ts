@@ -14,26 +14,45 @@ const CHUNK = 300_000;
 
 type Storage = Pick<PlatformStorage, "get" | "set" | "remove">;
 
-/** Writes long text in pieces under `<key>/0`, `<key>/1`, ... and returns how many. */
-export const writeChunks = Effect.fnUntraced(function* (
-  storage: Storage,
-  key: string,
-  text: string,
-): Effect.fn.Return<number, PlatformError> {
-  let count = 0;
-  for (let from = 0; from < text.length; count++) {
+/** The directory must know the exact chunk count before any payload is written. */
+export function splitChunks(text: string): string[] {
+  const chunks: string[] = [];
+  for (let from = 0; from < text.length;) {
     let to = Math.min(from + CHUNK, text.length);
     // Not between the halves of a character: hosts that store UTF-8 would lose them.
     const last = text.charCodeAt(to - 1);
     if (to < text.length && last >= 0xd800 && last < 0xdc00) to--;
-    // Wait for each dispatched native write to settle before honoring interruption so a late callback cannot
-    // overwrite a later save that reuses this payload number after the lock is released.
-    yield* Effect.uninterruptible(storage.set(`${key}/${count}`, text.slice(from, to)));
+    chunks.push(text.slice(from, to));
     from = to;
   }
-  // Left over from a longer text whose write was cut off.
-  yield* Effect.uninterruptible(removeChunks(storage, key, count));
-  return count;
+  return chunks;
+}
+
+/** Writes the prepared pieces under `<key>/0`, `<key>/1`, ... */
+export const writeChunks = Effect.fnUntraced(function* <E>(
+  storage: Storage,
+  key: string,
+  chunks: readonly string[],
+  onFirstWritten: () => void,
+  confirm: Effect.Effect<unknown, E>,
+): Effect.fn.Return<void, PlatformError | E> {
+  // Chunk zero is written first and removed last. Only an occupied destination
+  // can have a tail, and another handle may have committed it since preparation.
+  const occupied = (yield* storage.get(`${key}/0`)) !== null;
+  if (occupied) yield* confirm;
+  for (const [index, chunk] of chunks.entries()) {
+    if (index > 0) yield* confirm;
+    // Wait for each dispatched native write to settle before honoring interruption so a late callback cannot
+    // overwrite a later save that reuses this payload number after the lock is released.
+    const write = storage.set(`${key}/${index}`, chunk);
+    yield* Effect.uninterruptible(
+      index === 0 ? Effect.tap(write, Effect.sync(onFirstWritten)) : write,
+    );
+  }
+  if (occupied) {
+    yield* confirm;
+    yield* Effect.uninterruptible(removeChunks(storage, key, chunks.length));
+  }
 });
 
 /** Undefined if a piece is missing. Without `count` every piece there is. */

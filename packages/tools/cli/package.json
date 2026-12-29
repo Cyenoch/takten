@@ -54,6 +54,7 @@
     "@takten/server": "workspace:*",
     "@takten/session": "workspace:*",
     "@takten/sprite": "workspace:*",
+    "@takten/story": "workspace:*",
     "@takten/tools-host": "workspace:*",
     "@takten/transform": "workspace:*",
     "effect": "4.2.0",

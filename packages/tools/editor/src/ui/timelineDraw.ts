@@ -11,12 +11,21 @@ export function groupedKeys(keys: readonly TimelineKey[]) {
   return rows;
 }
 
+/** A half-open span on a track, movable by its first frame. */
+export interface TimelineSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly label?: string;
+  /** Peak over a visible pixel, in seconds from the span start. */
+  readonly waveform?: (from: number, to: number) => number;
+}
+
 export interface TimelineRow {
   readonly id: string;
   /** Seconds of its keys, in order. */
   readonly times: readonly number[];
-  /** A movable interval anchored to the first key, in seconds. */
-  readonly interval?: number;
+  /** Non-overlapping spans in seconds. Each start is also a key. */
+  readonly spans?: readonly TimelineSpan[];
   /** Its keys stand for those of the rows below it. */
   readonly summary?: boolean;
   /** Its keys are moments, and nothing goes from one to the next. */
@@ -32,6 +41,7 @@ export const TIMELINE_COLORS = [
   "line",
   "accent",
   "accentSoft",
+  "onAccent",
   "field",
   "panel",
 ] as const;
@@ -206,11 +216,40 @@ export function drawRows(
       return x > -KEY_RADIUS && x < width + KEY_RADIUS;
     });
     const [first, last] = [row.times[0], row.times.at(-1)];
-    if (row.interval !== undefined && first !== undefined) {
-      g.fillStyle = chosen?.has(first) ? palette.accent : palette.accentSoft;
-      g.beginPath();
-      g.roundRect(xOf(view, first), top + 5, row.interval * view.scale, rowHeight - 10, 4);
-      g.fill();
+    if (row.spans) {
+      g.font = palette.font;
+      g.textBaseline = "middle";
+      for (const span of row.spans) {
+        const left = xOf(view, span.start);
+        const right = xOf(view, span.end);
+        if (right <= 0 || left >= width) continue;
+        const picked = chosen?.has(span.start);
+        g.fillStyle = picked ? palette.accent : palette.accentSoft;
+        g.beginPath();
+        g.roundRect(left + 0.5, top + 3, Math.max(0, right - left - 1), rowHeight - 6, 4);
+        g.fill();
+        if (span.waveform) {
+          g.fillStyle = picked ? palette.onAccent : palette.ink;
+          const firstPixel = Math.max(0, Math.floor(left));
+          const lastPixel = Math.min(width, Math.ceil(right));
+          for (let pixel = firstPixel; pixel < lastPixel; pixel++) {
+            const level = span.waveform(
+              (Math.max(left, pixel) - left) / view.scale,
+              (Math.min(right, pixel + 1) - left) / view.scale,
+            );
+            if (level > 0) {
+              const amplitude = Math.max(0.5, Math.min(1, level) * (rowHeight / 2 - 4));
+              g.fillRect(pixel, middle - amplitude, 1, amplitude * 2);
+            }
+          }
+          continue;
+        }
+        const x = Math.max(left + KEY_RADIUS + 3, 3);
+        if (span.label && g.measureText(span.label).width <= right - x - 3) {
+          g.fillStyle = picked ? palette.onAccent : palette.ink;
+          g.fillText(span.label, x, middle);
+        }
+      }
     } else if (
       !row.moments &&
       !row.curve &&

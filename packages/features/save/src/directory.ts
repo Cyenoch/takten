@@ -7,7 +7,7 @@ import { seal, unseal } from "./text";
 
 /** The part of the platform saves need. Pass the platform itself. */
 export interface SaveHost {
-  readonly storage: Pick<PlatformStorage, "get" | "set" | "remove">;
+  readonly storage: PlatformStorage;
   /** Without it nothing is stored when the game goes to the background. */
   readonly lifecycle?: Pick<PlatformLifecycle, "onHide">;
   /**
@@ -87,6 +87,7 @@ interface Copy<T> {
   readonly content: T;
   /** Undefined only for the synthetic empty record. */
   readonly mirrored?: boolean;
+  readonly text?: string;
 }
 
 export type Copies<T> = { readonly newest: Copy<T> } & (
@@ -98,8 +99,16 @@ type Publication<T> =
   | { readonly status: "mirrored"; readonly copies: Copies<T> }
   | { readonly status: "degraded"; readonly error: PlatformError };
 
-function mirroredText<T>(generation: number, content: T): string {
-  return seal(JSON.stringify({ format: FORMAT, generation, content, mirrored: true })).text;
+interface PreparedRecord<T> {
+  readonly generation: number;
+  readonly content: T;
+  readonly text: string;
+}
+
+/** Size checks and publication must use the same bytes, including the generation and checksum. */
+export function prepareRecord<T>(generation: number, content: T): PreparedRecord<T> {
+  const { text } = seal(JSON.stringify({ format: FORMAT, generation, content, mirrored: true }));
+  return { generation, content, text };
 }
 
 /**
@@ -118,7 +127,7 @@ export class DualRecord<T> {
     this.keys = [`${key}/0`, `${key}/1`];
   }
 
-  read(): Effect.Effect<Copies<T>, SaveError | PlatformError> {
+  read(previous?: Copies<T>): Effect.Effect<Copies<T>, SaveError | PlatformError> {
     const keys = this.keys;
     const storage = this.storage;
     const where = this.where;
@@ -132,6 +141,12 @@ export class DualRecord<T> {
         const text = yield* storage.get(key);
         if (text === null) continue;
         if (key === second) secondPresent = true;
+        // Reuse the verified value for identical mirrors and checks during a write.
+        const known = previous?.newest.text === text ? previous.newest : copies[0];
+        if (known?.text === text) {
+          copies.push({ ...known, key });
+          continue;
+        }
         const sealed = unseal(text);
         if (!sealed?.intact || !isObject(sealed.body)) {
           corrupt = true;
@@ -143,6 +158,7 @@ export class DualRecord<T> {
         }
         copies.push({
           key,
+          text,
           generation: generation as number,
           content: content as T,
           mirrored: mirrored === true,
@@ -178,9 +194,16 @@ export class DualRecord<T> {
     live = this.keys[1],
     onPublished?: () => void,
   ): Effect.Effect<Publication<T>, PlatformError> {
+    return this.publish(prepareRecord(generation, content), live, onPublished);
+  }
+
+  publish(
+    { content, generation, text }: PreparedRecord<T>,
+    live: string,
+    onPublished?: () => void,
+  ): Effect.Effect<Publication<T>, PlatformError> {
     const [first, second] = this.keys;
     const other = live === first ? second : first;
-    const text = mirroredText(generation, content);
     const { storage } = this;
     return Effect.uninterruptible(
       Effect.gen(function* () {
@@ -200,7 +223,7 @@ export class DualRecord<T> {
         );
         if (mirror._tag === "Failure")
           return { status: "degraded", error: mirror.failure } as const;
-        const committed = { generation, content, mirrored: true };
+        const committed = { generation, content, text, mirrored: true };
         return {
           status: "mirrored",
           copies: {
@@ -216,7 +239,7 @@ export class DualRecord<T> {
   /** Restores the other key without changing the live key or generation. */
   heal({ newest }: Copies<T>): Effect.Effect<void, PlatformError> {
     const [first, second] = this.keys;
-    const text = mirroredText(newest.generation, newest.content);
+    const { text } = prepareRecord(newest.generation, newest.content);
     return Effect.uninterruptible(this.storage.set(newest.key === first ? second : first, text));
   }
 
@@ -311,8 +334,17 @@ function withCrossTabLock<A, E, R>(
 
 /** One at a time per storage (via `Semaphore(1)`), also across stores, and across tabs where the host can lock. */
 export function exclusively<A, E, R>(
-  { storage, lock }: Pick<SaveHost, "storage" | "lock">,
+  host: Pick<SaveHost, "storage" | "lock">,
   task: Effect.Effect<A, E, R>,
+  lockName = "engine-save",
+): Effect.Effect<A, E, R> {
+  return withStorageLock(host, () => task, lockName);
+}
+
+/** The storage semaphore covers a single handle. Only a granted host lock covers other handles. */
+export function withStorageLock<A, E, R>(
+  { storage, lock }: Pick<SaveHost, "storage" | "lock">,
+  task: (locked: boolean) => Effect.Effect<A, E, R>,
   lockName = "engine-save",
 ): Effect.Effect<A, E, R> {
   const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
@@ -353,6 +385,6 @@ export function exclusively<A, E, R>(
               }
             }
           : undefined;
-  const guarded = acquire ? withCrossTabLock(acquire, task) : task;
+  const guarded = acquire ? withCrossTabLock(acquire, task(true)) : task(false);
   return semaphoreOf(storage).withPermits(1)(guarded);
 }

@@ -297,6 +297,7 @@ export {
   type Followed,
   type Follow2DProps,
   type Follow3DProps,
+  type FollowScreenProps,
   type FollowProps,
   type Offscreen2DProps,
   type Offscreen3DProps,

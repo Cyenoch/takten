@@ -10,6 +10,20 @@ import { listProjectFiles } from "./projectFiles";
 export const hasModelTools = (project: Project) =>
   project.config.plugins.some(({ use }) => use === "@takten/media/models");
 
+/** A generated level may reference only a rigid model in this target's asset scan. */
+export function levelSourceReader(
+  sources: ReadonlyMap<string, string>,
+  motions: ReadonlyMap<string, unknown>,
+  read: (file: string) => Promise<Uint8Array>,
+) {
+  return (path: string) => {
+    const file = sources.get(path);
+    if (!file) throw new Error(`source: missing model "${path}"`);
+    if (motions.has(path)) throw new Error(`source: "${path}" has an action document`);
+    return read(file);
+  };
+}
+
 export const hasCollisionTools = (project: Project) =>
   project.config.plugins.some(({ use }) => use === "@takten/media/collision");
 

@@ -90,6 +90,8 @@ export interface PositionedPlayOptions extends Omit<PlayOptions, "pan"> {
 export interface AudioMixerApi {
   prepareSounds(handles: readonly number[]): Preparation<readonly SoundProof[]>;
   readonly output: AudioOutput;
+  /** Whether the current output accepts one-shots. Check the asset separately. */
+  readonly outputReady: boolean;
   readonly lastObstruction: Measurement | undefined;
   /** Read-only snapshots of following emitters in both Worlds. */
   inspectSources(): readonly SourceEvidence[];
@@ -271,6 +273,9 @@ export class Mixer implements AudioMixerApi {
 
   get output() {
     return this.device.output;
+  }
+  get outputReady() {
+    return this.device.outputReady ?? !this.device.hostSuspended;
   }
   inspectSources() {
     return this.sources.inspect();

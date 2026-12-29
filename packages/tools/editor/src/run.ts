@@ -40,6 +40,7 @@ import {
 } from "./contentRoutes";
 import type { LspController } from "./lspRoutes";
 import { mountModelTools } from "./modelTools";
+import { mountMovie } from "./movieRoutes";
 import {
   buildEditorCsp,
   editorPage,
@@ -156,6 +157,7 @@ function startWorkbenchEffect(
       // editor routes/LSP first, then stops the session and releases the listener cleanly.
       yield* Scope.addFinalizer(workbenchScope, live.stop().pipe(Effect.ignore));
       yield* mountModelTools(host, live).pipe(Scope.provide(workbenchScope));
+      yield* mountMovie(host, live).pipe(Scope.provide(workbenchScope));
       yield* mountEditorPage({
         session: live,
         onLspReady: (controller) => {
@@ -185,13 +187,11 @@ function startWorkbenchEffect(
         );
       }
 
-      let disposed = false;
+      let stopping: Promise<void> | undefined;
       return {
         session: live,
-        async dispose() {
-          if (disposed) return;
-          disposed = true;
-          await runPromise(Scope.close(workbenchScope, Exit.void));
+        dispose() {
+          return (stopping ??= runPromise(Scope.close(workbenchScope, Exit.void)));
         },
       } satisfies StartedWorkbench;
     });

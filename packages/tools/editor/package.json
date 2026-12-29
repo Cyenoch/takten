@@ -18,6 +18,10 @@
       "types": "./src/client/api.ts",
       "default": "./src/client/api.ts"
     },
+    "./viewport": {
+      "types": "./src/client/viewport/terrainPreview.ts",
+      "default": "./src/client/viewport/terrainPreview.ts"
+    },
     "./ui": {
       "types": "./src/ui/index.ts",
       "default": "./src/ui/index.ts"

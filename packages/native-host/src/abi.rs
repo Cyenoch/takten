@@ -1,4 +1,4 @@
-//! Flat C ABI v4 exported as `libtakten_native.{dylib,so,dll}` for `bun:ffi`.
+//! Flat C ABI v9 exported as `libtakten_native.{dylib,so,dll}` for `bun:ffi`.
 //!
 //! Use each host on its creating thread. Pointers passed across this boundary
 //! must stay valid and aligned for the call. Output buffers must be exclusive
@@ -17,7 +17,7 @@ use crate::input::{GamepadTracker, copy_utf8_truncated, poll_events, set_text_in
 use crate::media::CropRect;
 use crate::text::TextEngine;
 
-pub const TAKTEN_NATIVE_ABI_VERSION: u32 = 4;
+pub const TAKTEN_NATIVE_ABI_VERSION: u32 = 9;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tn_abi_version() -> u32 {
@@ -369,6 +369,158 @@ pub unsafe extern "C" fn tn_prepare_spatial(
 }
 
 /// # Safety
+/// A non-null host must be live and exclusively borrowed. Both inputs must be
+/// readable for the supplied byte lengths. Absent lookup data uses length zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_prepare_spatial_post(
+    host: *mut Host,
+    pass: u32,
+    source: *const u8,
+    len: usize,
+    tables: *const u8,
+    table_len: usize,
+) -> i32 {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return -1;
+    };
+    if source.is_null() || len == 0 || (tables.is_null() && table_len != 0) {
+        return gpu_result(host, Err(format!("post pass {pass}: missing input")));
+    }
+    let source = unsafe { slice::from_raw_parts(source, len) };
+    let tables = if table_len == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(tables, table_len) }
+    };
+    let result = std::str::from_utf8(source)
+        .map_err(|error| format!("post pass {pass}: invalid UTF-8: {error}"))
+        .and_then(|source| host.gpu.prepare_spatial_post(pass, source, tables));
+    gpu_result(host, result)
+}
+
+/// # Safety
+/// A non-null host must be live and exclusively borrowed. The buffer must
+/// contain `byte_len` readable bytes of packed vec4 rows.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_upload_spatial_probes(
+    host: *mut Host,
+    id: u32,
+    data: *const u8,
+    byte_len: usize,
+) -> i32 {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return -1;
+    };
+    if data.is_null() || byte_len == 0 {
+        host.set_error(format!("empty spatial probe buffer {id}"));
+        return -1;
+    }
+    let bytes = unsafe { slice::from_raw_parts(data, byte_len) };
+    let result = host.gpu.upload_spatial_probes(id, bytes);
+    gpu_result(host, result)
+}
+
+/// # Safety
+/// A non-null host must be live and exclusively borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_destroy_spatial_probes(host: *mut Host, id: u32) {
+    if let Some(host) = unsafe { host.as_mut() } {
+        host.gpu.destroy_spatial_probes(id);
+    }
+}
+
+/// # Safety
+/// A non-null host must be live and exclusively borrowed. The output must
+/// hold at least three writable doubles. The fourth and fifth fields report
+/// resident image bytes and the share of color storage used by the scaled canvas.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_spatial_target_bytes(
+    host: *mut Host,
+    out: *mut f64,
+    capacity: usize,
+) -> i32 {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return -1;
+    };
+    if out.is_null() || capacity < 3 {
+        host.set_error("spatial target bytes require three doubles");
+        return -1;
+    }
+    let bytes = host.gpu.spatial_target_bytes();
+    unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len().min(capacity)) };
+    host.clear_error();
+    0
+}
+
+/// # Safety
+/// A non-null host must be live and exclusively borrowed. The output must
+/// hold `capacity` writable words. The first 17 describe the shadow cache.
+/// Word 18, when requested, counts decal conversion and mip draws for this view.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_spatial_shadow_stats(
+    host: *mut Host,
+    camera_offset: u32,
+    out: *mut u32,
+    capacity: usize,
+) -> i32 {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return -1;
+    };
+    if out.is_null() || capacity < 17 {
+        host.set_error("spatial shadow statistics require 17 words");
+        return -1;
+    }
+    let Some(stats) = host.gpu.spatial_shadow_stats(camera_offset) else {
+        return 1;
+    };
+    unsafe { out.copy_from_nonoverlapping(stats.as_ptr(), stats.len().min(capacity)) };
+    host.clear_error();
+    0
+}
+
+/// # Safety
+/// A non-null host must be live and exclusively borrowed. The output must
+/// hold `capacity` writable bytes. At 33 bytes the sample also includes
+/// an RGBA16Float surface normal and depth, followed by one flags byte.
+/// At 42 bytes it adds the geometric normal and full-precision depth.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_readback_spatial_sample(
+    host: *mut Host,
+    camera_offset: u32,
+    light_index: u32,
+    x: u32,
+    y: u32,
+    out: *mut u8,
+    capacity: usize,
+) -> i32 {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return -1;
+    };
+    if out.is_null() || capacity < 24 {
+        host.set_error("spatial lighting readback requires three RGBA16Float pixels");
+        return -1;
+    }
+    let mut storage = [0u8; 42];
+    let pixels = match capacity {
+        24..33 => &mut storage[..24],
+        33..42 => &mut storage[..33],
+        _ => &mut storage[..],
+    };
+    match host
+        .gpu
+        .readback_spatial_sample(camera_offset, light_index, x, y, pixels)
+    {
+        Ok(true) => {
+            unsafe { out.copy_from_nonoverlapping(pixels.as_ptr(), pixels.len()) };
+            host.clear_error();
+            0
+        }
+        Ok(false) => 1,
+        Err(error) => gpu_result(host, Err(error)),
+    }
+}
+
+/// # Safety
 /// A non-null `host` must be live and exclusively borrowed for the call.
 /// The vertex and index buffers must be readable for their respective byte lengths.
 #[unsafe(no_mangle)]
@@ -390,6 +542,26 @@ pub unsafe extern "C" fn tn_upload_spatial_mesh(
     let result = host
         .gpu
         .upload_spatial_mesh(mesh, vertices, indices, layout);
+    gpu_result(host, result)
+}
+
+/// # Safety
+/// A non-null `host` must be live and exclusively borrowed for the call.
+/// The index buffer must be readable for `indices_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tn_upload_spatial_indices(
+    host: *mut Host,
+    mesh: u32,
+    source: u32,
+    indices_ptr: *const u8,
+    indices_len: usize,
+) -> i32 {
+    if host.is_null() || indices_ptr.is_null() {
+        return -1;
+    }
+    let host = unsafe { &mut *host };
+    let indices = unsafe { slice::from_raw_parts(indices_ptr, indices_len) };
+    let result = host.gpu.upload_spatial_indices(mesh, source, indices);
     gpu_result(host, result)
 }
 
@@ -502,6 +674,8 @@ pub unsafe extern "C" fn tn_submit_frame(
     idx_len: usize,
     cmds_ptr: *const u32,
     cmd_count: u32,
+    canvas_width: u32,
+    canvas_height: u32,
 ) -> i32 {
     if host.is_null() {
         return -1;
@@ -543,11 +717,20 @@ pub unsafe extern "C" fn tn_submit_frame(
         b: clear_b as f64,
         a: clear_a as f64,
     };
-    match host
-        .gpu
-        .submit_frame(clear, ubo, vtx, idx, raw_cmds, cmd_count, pw, ph)
-    {
-        Ok(()) => 0,
+    match host.gpu.submit_frame(
+        clear,
+        ubo,
+        vtx,
+        idx,
+        raw_cmds,
+        cmd_count,
+        (pw, ph),
+        (canvas_width, canvas_height),
+    ) {
+        Ok(submission) => {
+            host.clear_error();
+            submission as i32
+        }
         Err(e) => {
             host.set_error(e);
             -2

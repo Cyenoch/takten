@@ -1,4 +1,9 @@
+import type { MovieProgress } from "@takten/build/play";
 import { wsAuthProtocols } from "@takten/tools-host/wsAuth";
+import { Effect, Option, Stream } from "effect";
+import { Ndjson } from "effect/encoding";
+import { movieEvent, type movieRequest } from "../movieProtocol";
+import { runEditorPromise } from "./runtime";
 
 import type { ServiceJsonResponse } from "./servicesState";
 
@@ -59,6 +64,40 @@ export class ServiceClient {
   /** The same with the bytes of a file. */
   upload(path: string, file: Blob): Promise<unknown> {
     return this.send(path, file, "application/octet-stream");
+  }
+
+  async exportMovie(
+    input: typeof movieRequest.Type,
+    onProgress: (event: MovieProgress) => void,
+    signal: AbortSignal,
+  ) {
+    const response = await this.postBody(
+      "/api/movie",
+      JSON.stringify(input),
+      "application/json",
+      signal,
+    );
+    const body = response.body;
+    if (!body) throw new Error("[movie] missing export response");
+    const result = await runEditorPromise(
+      Stream.fromReadableStream({ evaluate: () => body, onError: (cause) => cause }).pipe(
+        Stream.pipeThroughChannel(
+          Ndjson.decodeSchema(movieEvent)<unknown>({ maxLineBytes: 65536 }),
+        ),
+        Stream.tap((event) =>
+          Effect.sync(() => {
+            if (event._tag === "Progress") onProgress(event);
+          }),
+        ),
+        Stream.runLast,
+      ),
+      signal,
+    );
+    if (Option.isNone(result) || result.value._tag === "Progress") {
+      throw new Error("[movie] export closed before completion");
+    }
+    if (result.value._tag === "Failed") throw new Error(result.value.message);
+    return result.value;
   }
 
   async downloadModel(

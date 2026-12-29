@@ -8,6 +8,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { debugPlugin } from "@takten/debug";
+import { affine3D } from "@takten/math";
 import { PlatformError } from "@takten/platform";
 import { transformPlugin } from "@takten/transform";
 import {
@@ -16,8 +17,13 @@ import {
   headlessRender,
   Render,
   RenderBase,
+  SpatialLightingCapture,
+  settleSpatialLighting,
+  view3D,
   type GpuBackend,
   type RenderFrameDiagnostic,
+  type SpatialLightingRequest,
+  type SpatialLightingSample,
 } from "@takten/render";
 import { Effect } from "effect";
 
@@ -34,6 +40,7 @@ import {
   type MiniDomNode,
 } from "../../ui/testDomHarness";
 import type { FrameDebuggerView as FrameDebuggerViewType } from "./frameDebuggerView";
+import type { LightingView as LightingViewType } from "./lightingView";
 import type { PerformancePanel as PerformancePanelType } from "./panel";
 
 import {
@@ -66,9 +73,9 @@ class ProbeRender extends RenderBase {
     return Effect.fail(new PlatformError({ detail: "not implemented" }));
   }
 
-  override requestFrameDiagnostic(): void {
+  override requestFrameDiagnostic(...args: Parameters<RenderBase["requestFrameDiagnostic"]>) {
     this.requestCalls++;
-    super.requestFrameDiagnostic();
+    return super.requestFrameDiagnostic(...args);
   }
 
   override consumeFrameDiagnostic(): RenderFrameDiagnostic | undefined {
@@ -76,10 +83,14 @@ class ProbeRender extends RenderBase {
     return super.consumeFrameDiagnostic();
   }
 
-  simulateFrame(produce: () => RenderFrameDiagnostic): void {
-    if (!this.consumeDiagnosticRequest()) return;
+  simulateFrame(produce: (lighting?: SpatialLightingRequest) => RenderFrameDiagnostic): void {
+    const request = this.consumeDiagnosticRequest();
+    if (!request) return;
     this.diagnosticBuildCount++;
-    this.setFrameDiagnostic(produce());
+    const diagnostic = produce(request.lighting);
+    if (diagnostic.gpuUnavailable === "pending" && diagnostic.frame !== undefined)
+      this.gpuTimings.beginFrame(diagnostic.frame, this.deviceGeneration, true, diagnostic);
+    this.setFrameDiagnostic(diagnostic);
   }
 }
 
@@ -173,6 +184,99 @@ function sampleWebGpuDiagnostic(): RenderFrameDiagnostic {
 }
 
 describe("FrameDebuggerController zero-overhead and state transitions", () => {
+  test("cancelling before the first poll disarms the requested pixel and expires an already submitted query", () => {
+    for (const stop of [
+      "deactivate",
+      "dispose",
+      "onRunChanged",
+      "clear",
+      "cancelCapture",
+      "timeout",
+    ] as const) {
+      const render = new ProbeRender();
+      const scheduler = makeManualScheduler();
+      let now = 0;
+      const controller = new FrameDebuggerController({
+        isActive: () => true,
+        getSource: () => render,
+        getStep: () => 1,
+        nowMs: () => now,
+        scheduleFrame: scheduler.scheduleFrame,
+      });
+      controller.capture({ camera: 5, world: "game", x: 320, y: 160, shadowMap: true });
+      if (stop === "timeout") {
+        now = 1501;
+        scheduler.flushNext();
+      } else controller[stop]();
+      render.simulateFrame(() => sampleWebGpuDiagnostic());
+      expect(render.diagnosticBuildCount, stop).toBe(0);
+    }
+    const render = new ProbeRender();
+    const scheduler = makeManualScheduler();
+    const controller = new FrameDebuggerController({
+      isActive: () => true,
+      getSource: () => render,
+      getStep: () => 1,
+      scheduleFrame: scheduler.scheduleFrame,
+    });
+    controller.capture();
+    const report: RenderFrameDiagnostic = {
+      ...sampleWebGpuDiagnostic(),
+      frame: 0,
+      gpuUnavailable: "pending",
+      passes: [],
+    };
+    render.simulateFrame(() => report);
+    controller.deactivate();
+    expect(report.gpuUnavailable).toBe("expired");
+  });
+  test("rejects a different backend or a different pixel returned for the same step", () => {
+    const render = new ProbeRender();
+    const scheduler = makeManualScheduler();
+    const controller = new FrameDebuggerController({
+      isActive: () => true,
+      getSource: () => render,
+      getStep: () => 2,
+      scheduleFrame: scheduler.scheduleFrame,
+    });
+    controller.capture();
+    render.simulateFrame(() => ({ ...sampleWebGpuDiagnostic(), backend: "webgl2" }));
+    scheduler.flushNext();
+    expect(controller.state.kind).toBe("error");
+    const other = view3D({
+      pose: affine3D.identity(),
+      viewport: { x: 0, y: 0, width: 480, height: 320 },
+      projection: { kind: "orthographic", height: 8, near: 1, far: 30 },
+      clearColor: 0,
+    });
+    controller.capture({ world: "game", camera: other.camera, x: 260, y: 160 });
+    const lighting = new SpatialLightingCapture(other, undefined, 480, 320, {
+      pixel: { world: "game", camera: other.camera, x: 320, y: 160 },
+    });
+    lighting.sample({ encoding: "linear", color: [0, 0, 0] });
+    render.simulateFrame(() => ({
+      ...sampleWebGpuDiagnostic(),
+      spatial: {
+        instances: 0,
+        geometryBytes: 0,
+        textureBytes: 0,
+        targetBytes: 0,
+        views: [
+          {
+            world: "game",
+            camera: other.camera,
+            refreshed: true,
+            instances: 0,
+            draws: 1,
+            lighting: lighting.report,
+          },
+        ],
+      },
+    }));
+    scheduler.flushNext();
+    expect(controller.state.kind).toBe("error");
+    controller.dispose();
+  });
   test("does zero diagnostic capture work while idle or inactive across simulated frames", () => {
     const render = new ProbeRender("webgl2");
     const scheduler = makeManualScheduler();
@@ -219,8 +323,6 @@ describe("FrameDebuggerController zero-overhead and state transitions", () => {
     controller.capture();
     expect(controller.state.kind).toBe("capturing");
     expect(render.requestCalls).toBe(1);
-    // Drains any stale prior diagnostic before arming the next frame.
-    expect(render.consumeCalls).toBe(1);
 
     // Duplicate click while capturing is a no-op.
     controller.capture();
@@ -237,7 +339,7 @@ describe("FrameDebuggerController zero-overhead and state transitions", () => {
       expect(controller.state.snapshot.step).toBe(120);
       expect(controller.state.snapshot.capturedAtMs).toBe(1016);
     }
-    expect(render.consumeCalls).toBe(2);
+    expect(render.consumeCalls).toBe(0);
     expect(render.diagnosticBuildCount).toBe(1);
     expect(scheduler.pendingCount()).toBe(0);
 
@@ -320,7 +422,262 @@ describe("FrameDebuggerController zero-overhead and state transitions", () => {
     controller.dispose();
   });
 
-  test("drains stale unconsumed diagnostic left by cancelled mid-capture before arming next capture", () => {
+  test("a delayed WebGL frame time settles on the original capture, including a lost query", () => {
+    const render = new ProbeRender("webgl2");
+    const scheduler = makeManualScheduler();
+    const controller = new FrameDebuggerController({
+      isActive: () => true,
+      getSource: () => render,
+      getStep: () => 12,
+      scheduleFrame: scheduler.scheduleFrame,
+    });
+    for (const result of [{ gpuMs: 0.2 }, { gpuUnavailable: "loss" }]) {
+      const frame: RenderFrameDiagnostic = {
+        ...sampleWebGpuDiagnostic(),
+        backend: "webgl2",
+        gpuUnavailable: "pending",
+        passes: [],
+      };
+      controller.capture();
+      render.simulateFrame(() => frame);
+      scheduler.flushNext();
+      expect(scheduler.pendingCount()).toBe(1);
+      Reflect.deleteProperty(frame, "gpuUnavailable");
+      Object.assign(frame, result);
+      scheduler.flushNext();
+      expect(scheduler.pendingCount()).toBe(0);
+      expect(controller.state).toMatchObject({
+        kind: "ready",
+        snapshot: { step: 12, summary: { totalGpuMs: result.gpuMs } },
+      });
+    }
+    controller.dispose();
+  });
+
+  test("an abandoned timing expires on its own renderer before another sample", () => {
+    let render = new ProbeRender();
+    const scheduler = makeManualScheduler();
+    let now = 0;
+    const controller = new FrameDebuggerController({
+      isActive: () => true,
+      getSource: () => render,
+      getStep: () => 3,
+      scheduleFrame: scheduler.scheduleFrame,
+      nowMs: () => now,
+      gpuReadbackTimeoutMs: 250,
+    });
+    const pending = (frame: number) => {
+      const diagnostic: RenderFrameDiagnostic = {
+        ...sampleWebGpuDiagnostic(),
+        passes: [],
+        frame,
+        gpuUnavailable: "pending",
+      };
+      render.simulateFrame(() => diagnostic);
+      return diagnostic;
+    };
+    controller.capture();
+    const first = pending(0);
+    scheduler.flushNext();
+    now = 251;
+    scheduler.flushNext();
+    expect(first.gpuUnavailable).toBe("expired");
+    expect(controller.state).toMatchObject({ kind: "ready", snapshot: { step: 3 } });
+    expect(scheduler.pendingCount()).toBe(0);
+
+    controller.capture();
+    const second = render.requestFrameDiagnostic();
+    const shared = pending(7);
+    scheduler.flushNext();
+    now += 251;
+    scheduler.flushNext();
+    expect(controller.state).toMatchObject({
+      kind: "ready",
+      snapshot: { diagnostic: { gpuUnavailable: "expired" } },
+    });
+    expect(second.consume()?.gpuUnavailable).toBe("pending");
+    second.cancel();
+    expect(shared.gpuUnavailable).toBe("expired");
+
+    controller.capture();
+    const abandoned = pending(1);
+    scheduler.flushNext();
+    render = new ProbeRender();
+    render.requestFrameDiagnostic();
+    const other = pending(1);
+    controller.onRunChanged();
+    expect(abandoned.gpuUnavailable).toBe("expired");
+    expect(other.gpuUnavailable).toBe("pending");
+    scheduler.flushNext();
+    // Play can swap the renderer before the panel's effect delivers RUN_CHANGED.
+    controller.capture();
+    expect(other.gpuUnavailable).toBe("pending");
+    render = new ProbeRender();
+    render.requestFrameDiagnostic();
+    const replacement = pending(2);
+    scheduler.flushNext();
+    expect(controller.state.kind).toBe("idle");
+    expect(render.consumeFrameDiagnostic()).toBe(replacement);
+    controller.dispose();
+  });
+
+  test("a table recapture is immediately ready while another observer waits for a pixel", async () => {
+    const render = new ProbeRender();
+    const scheduler = makeManualScheduler();
+    const controller = new FrameDebuggerController({
+      isActive: () => true,
+      getSource: () => render,
+      getStep: () => 2,
+      scheduleFrame: scheduler.scheduleFrame,
+    });
+    const view = view3D({
+      pose: affine3D.identity(),
+      viewport: { x: 0, y: 0, width: 480, height: 320 },
+      projection: { kind: "orthographic", height: 8, near: 1, far: 30 },
+      clearColor: 0,
+    });
+    const read = Promise.withResolvers<SpatialLightingSample>();
+    controller.capture();
+    const other = render.requestFrameDiagnostic(undefined, {
+      pixel: { world: "game", camera: view.camera, x: 260, y: 160, shadowMap: true },
+    });
+    render.simulateFrame((request) => {
+      const capture = new SpatialLightingCapture(view, undefined, 480, 320, request!);
+      capture.sample(read.promise);
+      return {
+        ...sampleWebGpuDiagnostic(),
+        spatial: {
+          instances: 1,
+          geometryBytes: 4,
+          textureBytes: 0,
+          targetBytes: 300,
+          views: [
+            {
+              camera: view.camera,
+              world: "game",
+              draws: 1,
+              instances: 1,
+              refreshed: true,
+              lighting: capture.report,
+            },
+          ],
+        },
+      };
+    });
+    scheduler.flushNext();
+    expect(controller.state.kind).toBe("ready");
+    if (controller.state.kind !== "ready") throw new Error("Capture unavailable");
+    const tables = controller.state.snapshot.diagnostic.spatial!.views[0]!.lighting!;
+    expect(tables.width).toBe(480);
+    expect(tables).not.toHaveProperty("pixel");
+    const frame = other.consume()!;
+    read.resolve({ color: [0, 1, 0], encoding: "linear" });
+    await settleSpatialLighting(frame);
+    expect(frame.spatial?.views[0]?.lighting?.pixel).toMatchObject({ x: 260, status: "measured" });
+    expect(tables).not.toHaveProperty("pixel");
+    controller.dispose();
+  });
+
+  test("a pending inspection keeps the displayed step and camera and cannot replace a newer run", async () => {
+    const render = new ProbeRender("webgl2");
+    const scheduler = makeManualScheduler();
+    let now = 0;
+    const controller = new FrameDebuggerController({
+      isActive: () => true,
+      getSource: () => render,
+      getStep: () => 103,
+      scheduleFrame: scheduler.scheduleFrame,
+      nowMs: () => now,
+      timeoutMs: 500,
+    });
+    const view = view3D({
+      seat: 2,
+      pose: affine3D.identity(),
+      viewport: { x: 80, y: 0, width: 64, height: 32 },
+      projection: { kind: "orthographic", near: 1, far: 20, height: 5 },
+      clearColor: 0,
+    });
+    const start = () => {
+      const readback = Promise.withResolvers<SpatialLightingSample>();
+      let frame: RenderFrameDiagnostic;
+      const pixel = {
+        world: "presentation",
+        camera: view.camera,
+        seat: 2,
+        target: 3,
+        x: 31,
+        y: 5,
+      } as const;
+      controller.capture(pixel);
+      render.simulateFrame((request) => {
+        const capture = new SpatialLightingCapture(view, 3, 64, 32, request!, pixel.world);
+        capture.sample(readback.promise);
+        frame = {
+          ...sampleWebGpuDiagnostic(),
+          backend: "webgl2",
+          frame: render.diagnosticBuildCount,
+          gpuUnavailable: "pending",
+          passes: [],
+          step: 101,
+          spatial: {
+            geometryBytes: 4,
+            textureBytes: 0,
+            targetBytes: 128,
+            instances: 1,
+            views: [
+              {
+                camera: view.camera,
+                world: pixel.world,
+                target: 3,
+                seat: 2,
+                draws: 1,
+                instances: 1,
+                refreshed: true,
+                lighting: capture.report,
+              },
+            ],
+          },
+        };
+        return frame;
+      });
+      scheduler.flushNext();
+      expect(controller.state.kind).toBe("capturing");
+      return async () => {
+        readback.resolve({ color: [0, 1, 0], encoding: "linear" });
+        await settleSpatialLighting(frame);
+        scheduler.flushNext();
+        return frame.gpuUnavailable;
+      };
+    };
+    const finish = start();
+    expect(await finish()).toBe("pending");
+    expect(controller.state).toMatchObject({
+      kind: "ready",
+      snapshot: {
+        step: 101,
+        diagnostic: {
+          spatial: {
+            views: [{ lighting: { pixel: { x: 31, y: 5, status: "measured", color: [0, 1, 0] } } }],
+          },
+        },
+      },
+    });
+    now = 251;
+    scheduler.flushNext();
+    const missing = start();
+    now = 752;
+    scheduler.flushNext();
+    expect(controller.state).toMatchObject({ kind: "error", previous: { step: 101 } });
+    const stale = start();
+    controller.onRunChanged();
+    expect(await missing()).toBe("expired");
+    expect(await stale()).toBe("expired");
+    expect(controller.state).toEqual({ kind: "idle" });
+    expect(scheduler.pendingCount()).toBe(0);
+    controller.dispose();
+  });
+
+  test("a new capture leaves an earlier observer’s completed report available", () => {
     const render = new ProbeRender("webgl2");
     const scheduler = makeManualScheduler();
     let step = 10;
@@ -336,7 +693,7 @@ describe("FrameDebuggerController zero-overhead and state transitions", () => {
     controller.capture();
     controller.deactivate();
 
-    // 2. Next frame renders at step 10 and leaves stale diagA unconsumed in RenderBase.
+    // 2. Another observer owns the next frame.
     const staleDiag = sampleWebGpuDiagnostic();
     const freshDiag: RenderFrameDiagnostic = {
       ...sampleWebGpuDiagnostic(),
@@ -357,6 +714,7 @@ describe("FrameDebuggerController zero-overhead and state transitions", () => {
       ],
       batchBreaks: [],
     };
+    const other = render.requestFrameDiagnostic();
     render.simulateFrame(() => staleDiag);
 
     // 3. Much later at step 500, user re-activates and triggers a fresh capture.
@@ -364,7 +722,7 @@ describe("FrameDebuggerController zero-overhead and state transitions", () => {
     controller.activate();
     controller.capture();
 
-    // Before the new frame renders, polling must NOT return stale diagA from step 10.
+    expect(other.consume()?.stats.draws).toBe(staleDiag.stats.draws);
     scheduler.flushNext();
     expect(controller.state.kind).toBe("capturing");
 
@@ -402,8 +760,7 @@ describe("FrameDebuggerController zero-overhead and state transitions", () => {
     // Flushing cancelled frame callback does nothing.
     render.simulateFrame(() => sampleWebGpuDiagnostic());
     scheduler.flushNext();
-    // 1 consume call was the pre-arm drain inside capture(); cancelled poll never ran.
-    expect(render.consumeCalls).toBe(1);
+    expect(render.diagnosticBuildCount).toBe(0);
     expect(controller.state).toEqual({ kind: "idle" });
 
     controller.dispose();
@@ -454,15 +811,19 @@ describe("FrameDebuggerController zero-overhead and state transitions", () => {
     let shouldThrowConsume = false;
     let readyDiag: RenderFrameDiagnostic | undefined;
     const render: RenderDiagnosticSource = {
-      backend: "webgl2",
+      diagnosticBackend: "webgl2",
+      deviceGeneration: 0,
       requestFrameDiagnostic() {
         if (shouldThrowRequest) throw new Error("hook failed");
-      },
-      consumeFrameDiagnostic() {
-        if (shouldThrowConsume) throw new Error("consume failed");
-        const out = readyDiag;
-        readyDiag = undefined;
-        return out;
+        return {
+          cancel() {},
+          consume() {
+            if (shouldThrowConsume) throw new Error("consume failed");
+            const out = readyDiag;
+            readyDiag = undefined;
+            return out;
+          },
+        };
       },
     };
 
@@ -680,6 +1041,7 @@ describe("PerformancePanel & FrameDebuggerView UI polish", () => {
   let createRoot: typeof import("react-dom/client").createRoot;
   let compiled: {
     readonly FrameDebuggerView: typeof FrameDebuggerViewType;
+    readonly LightingView: typeof LightingViewType;
     readonly PerformancePanel: typeof PerformancePanelType;
     readonly EditorProvider: typeof EditorProviderType;
     readonly css: string;
@@ -701,6 +1063,7 @@ describe("PerformancePanel & FrameDebuggerView UI polish", () => {
       entry,
       `export { FrameDebuggerView } from ${JSON.stringify(join(perfDir, "frameDebuggerView.tsx"))};
 export { PerformancePanel } from ${JSON.stringify(join(perfDir, "panel.tsx"))};
+export { LightingView } from ${JSON.stringify(join(perfDir, "lightingView.tsx"))};
 export { EditorProvider } from ${JSON.stringify(hooksPath)};\n`,
     );
     const styles = editorStyles();
@@ -738,6 +1101,169 @@ export { EditorProvider } from ${JSON.stringify(hooksPath)};\n`,
   });
 
   afterAll(() => (tempDir ? rm(tempDir, { recursive: true, force: true }) : Promise.resolve()));
+
+  test("camera work reports final effects and fallbacks without carrying them into a held target", () => {
+    const diagnostic: RenderFrameDiagnostic = {
+      ...sampleWebGpuDiagnostic(),
+      backend: "native",
+      spatial: {
+        instances: 4,
+        geometryBytes: 256,
+        textureBytes: 128,
+        targetBytes: 1024,
+        particleOutputs: {
+          particles: 8,
+          lights: 0,
+          trailPoints: 0,
+          layers: [
+            {
+              layer: 2,
+              emitter: "spray",
+              kind: "billboard",
+              requested: 8,
+              admitted: 4,
+              reason: "triangles",
+            },
+          ],
+        },
+        views: [
+          {
+            camera: 77,
+            world: "presentation",
+            seat: 2,
+            target: 9,
+            refreshed: true,
+            instances: 4,
+            draws: 3,
+            quality: {
+              tier: "medium",
+              samples: 1,
+              hdr: true,
+              requestedAA: "auto",
+              aa: "smaa",
+              effects: [
+                { kind: "lut", status: "applied" },
+                { kind: "dof", status: "skipped", reason: "orthographic" },
+              ],
+            },
+            surfaces: {
+              materials: ["lit", "managedLit"],
+              particles: 3,
+              decals: [
+                { world: "game", entity: 7, status: "normal" },
+                { world: "presentation", entity: 7, status: "color", reason: "unlit" },
+              ],
+            },
+            skippedSceneInputs: ["softParticles"],
+          },
+        ],
+      },
+    };
+    const render = (data: RenderFrameDiagnostic) =>
+      renderToStaticMarkup(
+        createElement(compiled.LightingView, { diagnostic: data, busy: false, sample: () => {} }),
+      );
+    const text = render(diagnostic);
+    for (const value of [
+      "Auto → SMAA",
+      "1× HDR",
+      "LUT",
+      "Orthographic",
+      "Managed PBR",
+      "Game #7",
+      "Presentation #7",
+      "Unlit receiver",
+      "spray",
+      "4/8",
+      "Triangle limit",
+      "Soft particles",
+    ])
+      expect(text).toContain(value);
+    const held = render({
+      ...diagnostic,
+      spatial: {
+        ...diagnostic.spatial!,
+        views: [
+          {
+            camera: 77,
+            world: "presentation",
+            seat: 2,
+            target: 9,
+            refreshed: false,
+            instances: 0,
+            draws: 0,
+          },
+        ],
+      },
+    });
+    expect(held).toContain("Held image");
+    expect(held).not.toContain("SMAA");
+    expect(held).not.toContain("spray");
+  });
+
+  test("lighting presents candidate counts separately from measured shadow visibility", () => {
+    const view = view3D({
+      pose: affine3D.identity(),
+      viewport: { x: 0, y: 0, width: 64, height: 32 },
+      projection: { kind: "orthographic", near: 1, far: 20, height: 5 },
+      clearColor: 0,
+    });
+    const light = { domain: 0, entity: 25 };
+    const capture = new SpatialLightingCapture(view, undefined, 64, 32, {
+      pixel: { camera: view.camera, world: "game", x: 32, y: 16, light },
+    });
+    capture.light(
+      {},
+      { ...light, kind: "spot", priority: 3, decision: "admitted", shadow: "mapped" },
+    );
+    capture.light(
+      {},
+      { domain: 1, entity: 25, kind: "spot", priority: 3, decision: "invalid-direction" },
+    );
+    capture.shadow({ ...light, size: 512, faces: 1, static: "reused", dynamic: "redrawn" });
+    capture.probe({ entity: 26, source: "hall", decision: "degenerate" });
+    const diagnostic: RenderFrameDiagnostic = {
+      ...sampleWebGpuDiagnostic(),
+      spatial: {
+        instances: 1,
+        geometryBytes: 0,
+        targetBytes: 0,
+        textureBytes: 0,
+        views: [
+          {
+            camera: view.camera,
+            world: "game",
+            draws: 1,
+            instances: 1,
+            refreshed: true,
+            lighting: capture.report,
+          },
+        ],
+      },
+    };
+    const render = () =>
+      renderToStaticMarkup(
+        createElement(compiled.LightingView, { diagnostic, busy: false, sample: () => {} }),
+      );
+    const ready = render();
+    expect(ready).toContain("Tile candidates");
+    expect(ready).toContain("Degenerate direction");
+    expect(ready).toContain("Degenerate transform");
+    expect(ready).toContain(">1/2</span>");
+    expect(ready).toContain("reused");
+    expect(ready).not.toContain("Visible fraction");
+    capture.sample({
+      encoding: "linear",
+      color: [0.2, 0, 0],
+      withoutLight: [0.2, 0, 0],
+      withoutShadow: [1, 0, 0],
+      shadowMap: { size: 2, faces: [[0, 1, 2, 3]] },
+    });
+    const measured = render();
+    expect(measured).toContain("Visible fraction");
+    expect(measured).toContain(">0%</span>");
+    expect(measured).toContain("<canvas");
+  });
 
   test("uses inset sticky-header scroll fade, opaque 26px sticky headings, selectable pass metrics, and selectable first capture error", async () => {
     const { FrameDebuggerView, PerformancePanel, EditorProvider, css } = compiled;

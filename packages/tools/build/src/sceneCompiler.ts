@@ -38,7 +38,7 @@ import {
 } from "@takten/scene";
 
 import type { PreparedModels } from "./assets";
-import { runContentHash } from "./content";
+import { captureSimulationAssets, runContentHash } from "./content";
 import { validatePhysicsTracks } from "./physicsTracks";
 import { compileVisualEffects, type CompiledEffect } from "./visualEffects";
 
@@ -125,6 +125,7 @@ async function checkData(
     try {
       const data = parseData(kind, await readText(path), folder + path);
       if (
+        kind.simulationAssets ||
         kind.suffix === ".motion3d.json" ||
         kind.suffix === vfxKind.suffix ||
         kind.suffix === vfxLibraryKind.suffix ||
@@ -257,6 +258,12 @@ export async function compileDocuments(
     ...more,
   ]);
   const sceneData = compileSceneData(documents, registry);
+  const simulation = captureSimulationAssets({
+    data: parsed,
+    dataKinds,
+    assetsFolder: assets.folder,
+    scenes: sceneData.data,
+  });
   const models = await prepareModels(motions, namedByData, sceneData.data, effects);
   const curves = new Map(
     [...models.assets].flatMap(([path, { file }]) =>
@@ -305,6 +312,7 @@ export async function compileDocuments(
     contentHashFrom: (startScene, scene) =>
       runContentHash({
         documents,
+        simulation,
         registry,
         animations: compiled,
         ...(navigation3D && { navigation3D }),

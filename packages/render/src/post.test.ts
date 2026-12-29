@@ -71,9 +71,14 @@ test("phones start on the low tier, and a chosen tier stays until it is set back
   ).toBe("high");
   const render = setup().app.get(Render);
   const automatic = render.quality;
+  expect(render.requestedQuality).toBe("auto");
+  render.setQuality(automatic);
+  expect(render.requestedQuality).toBe(automatic);
   render.setQuality("high");
+  expect(render.requestedQuality).toBe("high");
   expect(render.quality).toBe("high");
   render.setQuality("auto");
+  expect(render.requestedQuality).toBe("auto");
   expect(render.quality).toBe(automatic);
 });
 

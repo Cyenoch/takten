@@ -196,12 +196,14 @@ export class Surfaces {
   /** A distinct uniform set per draw, shared by every view of that draw. */
   program(
     { shader, values }: { shader: SurfaceProgram; values: SpatialMaterialValues },
-    kind: "mesh" | "terrain" | "plane" | "strip" = "mesh",
+    kind: "mesh" | "terrain" | "plane" | "strip" | "refinement" = "mesh",
     color = 0xffffff,
     opacity = 1,
     mode = 0,
     sourceAlpha: Surface["sourceAlpha"] = shader.lighting === "pbr" ? "straight" : "premultiplied",
     data?: Surface,
+    vertexColors = kind === "strip",
+    imported?: Texture,
   ): ProgramBinding {
     const key = [
       shader.sourceFile,
@@ -211,6 +213,8 @@ export class Surfaces {
       sourceAlpha,
       data?.alphaMode,
       data?.side,
+      vertexColors,
+      imported?.channel,
     ].join("/");
     let group = this.programs.get(key);
     if (!group) this.programs.set(key, (group = { items: [], used: 0 }));
@@ -218,7 +222,7 @@ export class Surfaces {
     if (!program) {
       if (!this.device.createProgram)
         throw new Error(`[render-pixi] missing spatial shader provider for ${shader.name}`);
-      program = this.device.createProgram(shader, kind === "strip");
+      program = this.device.createProgram(shader, vertexColors, imported?.channel);
       // Three enables vertex tangents for normal maps. A managed terrain
       // channel supplies its own normal through the same geometry frame.
       if (
@@ -260,7 +264,7 @@ export class Surfaces {
     const { r, g, b } = this.tint.setHex(color);
     program.tint.set(r, g, b, opacity);
     const handles = [
-      shader.spatial.map ? values.map! : 0,
+      shader.spatial.map ? (values.map ?? 0) : 0,
       shader.lighting === "pbr" ? (data?.normalMap ?? 0) : 0,
       shader.lighting === "pbr" ? (data?.emissiveMap ?? 0) : 0,
     ];
@@ -269,6 +273,7 @@ export class Surfaces {
     if (shader.spatial.layers) handles.push(values.layers!);
     return {
       program,
+      imported,
       material: program.material,
       sampling: sampler(data) ?? (!data && shader.spatial.map ? repeatSampling : undefined),
       handles,
@@ -276,8 +281,56 @@ export class Surfaces {
     };
   }
 
-  surface(data?: Surface, plane = false): SurfaceBinding {
-    if (!data) return this.acquire("default", () => new MeshStandardMaterial(), 0);
+  terrainSlot(
+    input: { shader: SurfaceProgram; values: SpatialMaterialValues },
+    source: Material,
+    location: string,
+    refined: boolean,
+  ) {
+    if (
+      !(source instanceof MeshStandardMaterial) ||
+      source.transparent ||
+      source.alphaTest ||
+      !source.map
+    )
+      throw new Error(location + " requires a textured opaque lit material");
+    const data = {
+      ...defaultSurface,
+      side:
+        source.side === DoubleSide
+          ? ("double" as const)
+          : source.side === BackSide
+            ? ("back" as const)
+            : ("front" as const),
+      emissive: source.emissive.getHex(),
+      emissiveIntensity: source.emissiveIntensity,
+      roughness: source.roughness,
+      metalness: source.metalness,
+    };
+    // Refinements are acquired during selection, after the ordinary draw pool is published.
+    const binding = this.program(
+      input,
+      refined ? "refinement" : "mesh",
+      0xffffff,
+      source.opacity,
+      0,
+      "straight",
+      data,
+      source.vertexColors,
+      source.map,
+    );
+    const { r, g, b } = source.color;
+    binding.program.tint.set(r, g, b, source.opacity);
+    return binding;
+  }
+
+  surface(data?: Surface, plane = false, vertexColors = false): SurfaceBinding {
+    if (!data)
+      return this.acquire(
+        vertexColors ? "default/colors" : "default",
+        () => new MeshStandardMaterial({ vertexColors }),
+        0,
+      );
     // A flat quad has only one visible side per camera, even when both sides are enabled.
     const singlePass = plane && data.side === "double" && data.alphaMode === "blend";
     const key = [
@@ -299,11 +352,13 @@ export class Surfaces {
       data.polygonOffsetUnits,
       JSON.stringify(sampler(data)),
       singlePass,
+      vertexColors,
     ].join("/");
     return this.acquire(
       key,
       () => {
         const material = createMaterial(data, singlePass);
+        material.vertexColors = vertexColors;
         if (material.transparent) setBlend(material, data.blend, data.sourceAlpha);
         return material;
       },
@@ -464,12 +519,16 @@ export class Surfaces {
       if (detailHandle && !detail) return false;
       const layers = layerHandle ? this.sample(layerHandle, "layers") : undefined;
       if (layerHandle && !layers) return false;
+      entry.map = entry.imported ?? map ?? undefined;
+      entry.detail = detail ?? undefined;
+      entry.layers = layers ?? undefined;
       entry.program.update(
         entry.values,
-        map ?? undefined,
-        detail ?? undefined,
-        layers ?? undefined,
+        entry.map,
+        entry.detail,
+        entry.layers,
         entry.sampling,
+        entry.imported,
       );
     } else {
       entry.view = this.view;

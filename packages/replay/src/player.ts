@@ -127,6 +127,7 @@ export class ReplayCheckpoints {
   private readonly clockNow: () => number;
 
   private key = "";
+  private liveApp: App | undefined;
 
   private readonly hot = new Map<number, DenseEntry>();
 
@@ -160,9 +161,21 @@ export class ReplayCheckpoints {
         "[replay] only checkpoints with `sameBeginning` keep states of a running game",
       );
     }
+    if (this.liveApp && this.liveApp !== app)
+      throw new Error("[replay] clear the previous run before recording another App");
+    this.liveApp = app;
     this.dropBefore(firstStep);
     if (lastStepMs !== undefined) this.observeStepMs(lastStepMs);
     this.capture(this.key, app, null, { captureHot: false });
+  }
+
+  /** Restore a retained live boundary in (after, step]. The caller publishes the seek after stepping. */
+  restoreAtOrBefore(app: App, step: number, after = -1): number | null {
+    if (app !== this.liveApp) return null;
+    const saved = this.latest(this.key, step, after);
+    if (!saved) return null;
+    restoreCheckpoint(app, saved.bytes, saved.sandbox);
+    return saved.step;
   }
 
   /** Drops every checkpoint after `step`: the steps from there on are recorded anew. */
@@ -238,6 +251,7 @@ export class ReplayCheckpoints {
 
   /** Release this replay's snapshots, including any shared with a fork. */
   clear(): void {
+    this.liveApp = undefined;
     this.key = "";
     this.hot.clear();
     this.dense.clear();
@@ -359,6 +373,7 @@ export class ReplayCheckpoints {
     for (const [step, entry] of this.hot) attempt.hot.set(step, entry);
     for (const [step, entry] of this.dense) attempt.dense.set(step, entry);
     for (const [step, entry] of this.archive) attempt.archive.set(step, entry);
+    attempt.liveApp = this.liveApp;
     attempt.anchorFirstStep = this.anchorFirstStep;
     attempt.lastDenseStep = this.lastDenseStep;
     attempt.lastArchivedStep = this.lastArchivedStep;
@@ -368,10 +383,10 @@ export class ReplayCheckpoints {
   }
 
   /** @internal The latest checkpoint across L0, L1, and L2 at or before `step`. */
-  latest(key: string, step: number): RestoredCheckpoint | null {
+  latest(key: string, step: number, after = -1): RestoredCheckpoint | null {
     if (!this.owns(key)) return null;
 
-    let bestStep = -1;
+    let bestStep = after;
     let bestTier: "hot" | "dense" | "archive" | null = null;
 
     for (const at of this.hot.keys()) {
@@ -569,6 +584,12 @@ function checkCanRestore(app: App): void {
     "CANNOT_RESTORE",
     `backend "${fixed.backend}" for "${fixed.service.key}" cannot be restored to a state; a replay without one needs a fresh App`,
   );
+}
+
+function restoreCheckpoint(app: App, bytes: Uint8Array, sandbox?: SandboxSnapshot): void {
+  checkCanRestore(app);
+  app.world.restore(bytes);
+  if (sandbox) app.sandbox.restoreAll(sandbox);
 }
 
 /** Replays a recording in a fresh App whose scene is already spawned. A state in the recording replaces that scene. */
@@ -798,9 +819,7 @@ export class ReplayPlayer {
     divergence: Divergence | null,
     sandbox?: SandboxSnapshot,
   ): void {
-    checkCanRestore(this.app);
-    this.app.world.restore(bytes);
-    if (sandbox) this.app.sandbox.restoreAll(sandbox);
+    restoreCheckpoint(this.app, bytes, sandbox);
     this.firstDivergence = divergence;
     // The reference only ever runs forward; after a jump the two are no longer at the same step.
     this.referenceActive = false;

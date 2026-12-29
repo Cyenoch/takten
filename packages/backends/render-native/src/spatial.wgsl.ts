@@ -1,4 +1,16 @@
+import {
+  detailVisibleWGSL,
+  foliageOffsetWGSL,
+  IndoorSky3D,
+  weatherSurfaceSize,
+  weatherSurfaceWGSL,
+} from "@takten/graphics3d";
 import type { SurfaceProgram } from "@takten/render";
+import { TONE_WGSL } from "@takten/render/optics";
+import { spatialDisplayWGSL } from "./spatialPost.wgsl";
+import { outlineWGSL } from "./spatialOutlines.wgsl";
+import { probeWGSL } from "./spatialProbes";
+import { decalPageWGSL, decalProjectionWGSL } from "./spatialDecals.wgsl";
 
 // The camera block is one dynamic uniform slot. All other rows share the frame upload.
 // Mesh data stays in its packed glTF layout, including optional skin, UV and terrain streams.
@@ -10,7 +22,7 @@ struct SpatialView {
   sunRight: vec4f, sunUp: vec4f, sunForward: vec4f, sunLens: vec4f, shadow: vec4f,
 }
 @group(0) @binding(0) var<uniform> camera: SpatialView;
-@group(0) @binding(1) var<storage, read> rows: array<vec4f>;
+@group(0) @binding(1) var<storage, read> rows: array<vec4u>;
 @group(1) @binding(0) var panorama: texture_2d<f32>;
 @group(1) @binding(1) var reflectionMap: texture_2d<f32>;
 @group(1) @binding(2) var panoramaSampler: sampler;
@@ -36,6 +48,17 @@ struct SpatialView {
 @group(2) @binding(13) var layersSampler: sampler;
 @group(3) @binding(0) var<storage, read> vertices: array<u32>;
 
+// Preserve every bit of integer masks, including patterns that encode a float NaN.
+fn tkRow(index: u32) -> vec4f {
+  return bitcast<vec4f>(rows[index]);
+}
+
+fn tkSurfaceInputs(mat: u32) -> vec4u {
+  let at = rows[mat + 11u].z;
+  if at == 0u { return vec4u(0u); }
+  return rows[at];
+}
+
 fn tkUnit(v: vec3f) -> vec3f {
   return v * inverseSqrt(max(dot(v, v), 1e-20));
 }
@@ -53,7 +76,7 @@ fn tkUvAt(index: u32) -> vec2f {
 }
 
 fn tkPose(index: u32) -> mat4x3f {
-  return transpose(mat3x4f(rows[index], rows[index + 1u], rows[index + 2u]));
+  return transpose(mat3x4f(tkRow(index), tkRow(index + 1u), tkRow(index + 2u)));
 }
 
 fn tkLinear(pose: mat4x3f) -> mat3x3f {
@@ -70,13 +93,14 @@ fn tkSkin(start: u32, palette: u32) -> mat4x3f {
   let packed = vec2u(vertices[start], vertices[start + 1u]);
   let joints = vec4u(packed.x & 65535u, packed.x >> 16u, packed.y & 65535u, packed.y >> 16u);
   let weights = vec4f(unpack2x16unorm(vertices[start + 2u]), unpack2x16unorm(vertices[start + 3u]));
-  let at = vec4u(palette) + joints * 3u;
+  // glTF allows an arbitrary joint index in a zero-weight lane. Keep all
+  // reads inside the palette even when adjacent rows hold integer masks.
+  let at = vec4u(palette) + select(vec4u(0u), joints, weights > vec4f(0.0)) * 3u;
   return tkPose(at.x) * weights.x + tkPose(at.y) * weights.y
        + tkPose(at.z) * weights.z + tkPose(at.w) * weights.w;
 }
 
-fn tkClip(world: vec3f) -> vec4f {
-  let p = (world - camera.eye.xyz) * tkBasis();
+fn tkViewClip(p: vec3f) -> vec4f {
   let depth = -p.z;
   let near = camera.lens.z;
   let far = camera.lens.w;
@@ -85,10 +109,21 @@ fn tkClip(world: vec3f) -> vec4f {
   return vec4f(p.xy / camera.lens.xy, z, select(1.0, depth, perspective));
 }
 
+fn tkScreenUv(viewPosition: vec3f) -> vec2f {
+  let clip = tkViewClip(viewPosition);
+  return clip.xy / select(clip.w, 1.0, abs(clip.w) < 1e-7) * vec2f(0.5, -0.5) + 0.5;
+}
+
 fn tkDepth(z: f32) -> f32 {
   let near = camera.lens.z;
   let far = camera.lens.w;
   return select(far - z * (far - near), near * far / (near + z * (far - near)), camera.eye.w > 0.0);
+}
+
+fn tkDepthFitForView() -> vec4f {
+  let near = camera.lens.z;
+  let far = camera.lens.w;
+  return select(vec4f(near - far, far, 0.0, 1.0), vec4f(0.0, near * far, far - near, near), camera.eye.w > 0.0);
 }
 
 fn tkDepthGap(pixel: vec2f, depth: f32) -> f32 {
@@ -102,13 +137,20 @@ fn tkSunClip(world: vec3f) -> vec4f {
   return vec4f(vec2f(dot(p, camera.sunRight), dot(p, camera.sunUp)) * lens.x, depth, 1.0);
 }
 
+fn tkLocalClip(world: vec3f, right: vec4f, up: vec4f, forward: vec4f, lens: vec4f) -> vec4f {
+  let p = vec4f(world, 1.0);
+  let depth = dot(p, forward);
+  let z = (depth - lens.y) * (lens.z / (lens.z - lens.y));
+  return vec4f(vec2f(dot(p, right), dot(p, up)) * lens.x, z, depth);
+}
+
 struct SpatialColor {
   @location(0) radiance: vec4f,
   @location(1) mask: f32,
 }
 
 struct SpatialOut {
-  @builtin(position) clip: vec4f,
+  @builtin(position) @invariant clip: vec4f,
   @location(0) world: vec3f,
   @location(1) local: vec3f,
   @location(2) normal: vec3f,
@@ -117,25 +159,66 @@ struct SpatialOut {
   @location(5) tint: vec4f,
   @location(6) @interpolate(flat) instance: u32,
   @location(7) @interpolate(flat) winding: f32,
+  @location(8) viewPosition: vec3f,
+  @location(9) @interpolate(flat) detailCoverage: f32,
+  @location(10) @interpolate(flat) outline: u32,
+  @location(11) displacement: vec3f,
+}
+
+${detailVisibleWGSL}
+${foliageOffsetWGSL}
+
+// Each frame row packs eight RG8 contact samples in increasing X, then Z.
+fn tkBendTexel(first: u32, x: u32, z: u32) -> vec2f {
+  let index = z * 256u + x;
+  let word = rows[first + (index >> 3u)][(index >> 1u) & 3u];
+  let pair = word >> ((index & 1u) * 16u);
+  return vec2f(vec2u(pair & 255u, (pair >> 8u) & 255u));
+}
+
+fn tkBend(field: vec4u, world: vec2f) -> vec2f {
+  let first = field.z;
+  if first == 0u { return vec2f(0.0); }
+  let uv = (world - bitcast<vec2f>(field.xy)) / 48.0;
+  if any(uv <= vec2f(0.0)) || any(uv >= vec2f(1.0)) { return vec2f(0.0); }
+  // Match a clamp-to-edge bilinear sample at texel centers.
+  let p = clamp(uv * 256.0 - 0.5, vec2f(0.0), vec2f(255.0));
+  // The uploaded strip includes one neutral neighbor at each cropped edge.
+  let firstZ = field.w & 65535u;
+  let count = field.w >> 16u;
+  let z = u32(p.y);
+  if z < firstZ || z >= firstZ + count { return vec2f(0.0); }
+  let lo = vec2u(u32(p.x), z - firstZ);
+  let hi = min(lo + 1u, vec2u(255u, count - 1u));
+  let t = fract(p);
+  let a = mix(tkBendTexel(first, lo.x, lo.y), tkBendTexel(first, hi.x, lo.y), t.x);
+  let b = mix(tkBendTexel(first, lo.x, hi.y), tkBendTexel(first, hi.x, hi.y), t.x);
+  return (mix(a, b, t.y) - 128.0) / 127.0;
 }
 
 fn tkTransform(vertex: u32, instance: u32) -> SpatialOut {
   let transform = instance * 4u;
-  let info = rows[transform + 3u];
+  let info = tkRow(transform + 3u);
   let mat = u32(info.x);
   let layoutBits = u32(info.z);
   let skin = (layoutBits & 1u) != 0u;
   let extended = (layoutBits & 2u) != 0u;
   let morph = (layoutBits & 4u) != 0u;
-  let stride = 9u + select(0u, 4u, skin) + select(0u, 6u, extended) + select(0u, 6u, morph);
+  let foliageHeight = (layoutBits & 8u) != 0u;
+  let floatAlpha = (layoutBits & 16u) != 0u;
+  let stride = 9u + select(0u, 4u, skin) + select(0u, 6u, extended) +
+      select(0u, 6u, morph) + select(0u, 1u, foliageHeight) + select(0u, 1u, floatAlpha);
   let start = vertex * stride;
   let model = tkPose(transform);
   var basis = tkLinear(model);
-  var position = tkPoint(start);
+  let source = tkPoint(start);
+  var position = source;
   var normal = tkPoint(start + 3u);
   let uv = tkUvAt(start + 6u);
   var out: SpatialOut;
-  out.tint = unpack4x8unorm(vertices[start + 8u]) * rows[mat];
+  let vertexTint = unpack4x8unorm(vertices[start + 8u]);
+  out.tint = vec4f(vertexTint.rgb * tkRow(mat).rgb, vertexTint.a);
+  if floatAlpha { out.tint.a = bitcast<f32>(vertices[start + stride - 1u]); }
   var next = start + 9u;
   if skin {
     let bones = tkSkin(next, u32(info.y));
@@ -143,17 +226,23 @@ fn tkTransform(vertex: u32, instance: u32) -> SpatialOut {
     basis = basis * tkLinear(bones);
     next += 4u;
   }
-  let sampling = rows[mat + 3u];
+  let sampling = tkRow(mat + 3u);
   let base = uv * sampling.xy + sampling.zw;
   out.uv = base.xyxy;
   out.dataUv = base.xyxy;
+  if (u32(tkRow(mat + 5u).y) & 32u) != 0u {
+    let frame = tkRow(mat + 12u).z;
+    let corner = u32(uv.y);
+    let local = vec2f(f32(corner & 1u), f32(corner >> 1u));
+    out.dataUv = vec4f(select(uv, local, frame < 0.0), select(frame, uv.x, frame < 0.0), 0.0);
+  }
   if extended {
     out.uv = vec4f(base, tkUvAt(next));
     out.dataUv = vec4f(tkUvAt(next + 2u), tkUvAt(next + 4u));
     next += 6u;
   }
   if morph {
-    let weight = rows[mat + 4u].w;
+    let weight = tkRow(mat + 4u).w;
     position += tkPoint(next) * weight;
     normal += tkPoint(next + 3u) * weight;
   }
@@ -162,23 +251,59 @@ fn tkTransform(vertex: u32, instance: u32) -> SpatialOut {
   out.normal = tkUnit(tkNormalMatrix(basis) * normal);
   out.winding = select(-1.0, 1.0, determinant(basis) >= 0.0);
   out.instance = transform;
+  // Instance origins are camera-relative before float32 conversion. The world
+  // matrix remains available to lights, depth caches and custom surfaces.
+  let origins = rows[mat + 11u].xy;
+  var relative = out.world - camera.eye.xyz;
+  if origins.x != 0u {
+    let origin = tkRow(origins.x + instance - origins.y);
+    out.displacement = tkLinear(model) * position;
+    relative = out.displacement + origin.xyz;
+    out.detailCoverage = origin.w;
+  }
+  let foliage = tkSurfaceInputs(mat).w;
+  if foliage != 0u {
+    let motion = tkRow(foliage);
+    let mask = tkRow(foliage + 1u);
+    let wind = tkRow(foliage + 2u);
+    let bend = tkBend(rows[foliage + 3u], out.world.xz);
+    var localY = source.y;
+    if foliageHeight {
+      localY = bitcast<f32>(vertices[start + stride - 1u - u32(floatAlpha)]) + motion.x;
+    }
+    let offset = tkFoliageOffset(out.world, localY, uv, wind, motion, mask, bend, camera.eye.xyz);
+    out.world += offset;
+    out.displacement += offset;
+    relative += offset;
+  }
+  out.viewPosition = relative * tkBasis();
+  return out;
+}
+
+fn tkCameraVertex(vertex: u32, instance: u32) -> SpatialOut {
+  var out = tkTransform(vertex, instance);
+  out.clip = tkViewClip(out.viewPosition);
   return out;
 }
 
 @vertex fn spatialVertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> SpatialOut {
-  var out = tkTransform(vertex, instance);
-  out.clip = tkClip(out.world);
+  return tkCameraVertex(vertex, instance);
+}
+
+@vertex fn outlineVertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) span: u32) -> SpatialOut {
+  let selection = rows[span];
+  var out = tkCameraVertex(vertex, selection.x);
+  out.outline = selection.y;
   return out;
 }
 
-fn tkCutaway(mat: u32, world: vec3f, shadow: bool) -> bool {
-  let circle = rows[mat + 6u];
-  let edge = rows[mat + 7u];
+fn tkCutaway(mat: u32, viewPosition: vec3f, shadow: bool) -> bool {
+  let circle = tkRow(mat + 6u);
+  let edge = tkRow(mat + 7u);
   if circle.w <= 0.0 || (shadow && edge.w == 0.0) { return false; }
-  let depth = dot(camera.eye.xyz - world, camera.back.xyz);
+  let depth = -viewPosition.z;
   if depth <= 0.0 || depth >= circle.z { return false; }
-  let clip = tkClip(world);
-  let pixel = (clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5) * camera.frame.xy;
+  let pixel = tkScreenUv(viewPosition) * camera.frame.xy;
   let radius = length(pixel - circle.xy) / circle.w;
   if radius >= 1.0 { return false; }
   let threshold = select(fract(52.982 * fract(dot(floor(pixel), vec2f(0.06711, 0.00584)))), 0.5, edge.z > 0.0);
@@ -191,9 +316,32 @@ fn tkHorizon(depth: f32) -> f32 {
   return 1.0 - smoothstep(camera.right.w, camera.up.w, depth);
 }
 
+fn tkDecodeImage(result: vec4f, flags: u32) -> vec4f {
+  if (flags & 16u) == 0u { return result; }
+  // Sprite pages are associated in sRGB byte space. Decode each cell before mixing.
+  let rgb = saturate(result.rgb / max(result.a, 1e-6));
+  let linear = select(pow((rgb + 0.055) / 1.055, vec3f(2.4)), rgb / 12.92, rgb <= vec3f(0.04045));
+  return vec4f(linear, result.a);
+}
+
+fn tkSheetCell(frame: f32, grid: vec2f, uv: vec2f, sampling: vec4f, flags: u32) -> vec4f {
+  let cell = vec2f(frame % grid.x, grid.y - 1.0 - floor(frame / grid.x));
+  let scale = sampling.xy / grid;
+  let inset = min(vec2f(0.5), 0.5 / (abs(scale) * vec2f(textureDimensions(baseMap, 0))));
+  let p = sampling.zw + (cell + clamp(uv, inset, 1.0 - inset)) * scale;
+  return tkDecodeImage(textureSampleLevel(baseMap, baseSampler, p, 0.0), flags);
+}
+
+fn tkOpacity(sampleAlpha: f32, vertexAlpha: f32, mat: u32) -> f32 {
+  // Round the product of texture and interpolated vertex coverage first.
+  // Color, outlines and shadow maps must agree even at the exact mask cutoff.
+  let coverage = saturate(sampleAlpha) * vertexAlpha;
+  return coverage * tkRow(mat).a;
+}
+
 fn tkTangentNormal(input: SpatialOut, n: vec3f, tangent: vec3f, face: f32) -> vec3f {
-  let dx = dpdx(input.world);
-  let dy = dpdy(input.world);
+  let dx = tkBasis() * dpdx(input.viewPosition);
+  let dy = tkBasis() * dpdy(input.viewPosition);
   let du = dpdx(input.uv.xy);
   let dv = dpdy(input.uv.xy);
   // WGSL row coordinates increase down the image. Match the authored tangent
@@ -209,8 +357,36 @@ fn tkTangentNormal(input: SpatialOut, n: vec3f, tangent: vec3f, face: f32) -> ve
 
 const lighting = /* wgsl */ `
 @group(1) @binding(9) var bakedSun: texture_2d_array<f32>;
+@group(1) @binding(10) var pointDepth: texture_depth_2d_array;
+@group(1) @binding(11) var spotDepth: texture_depth_2d_array;
 
 const TK_PI = 3.14159265;
+
+${probeWGSL}
+${weatherSurfaceWGSL}
+
+fn tkIndoorSky(at: u32, point: vec3f, dx: vec3f, dy: vec3f) -> f32 {
+  var sky = 1.0;
+  let count = u32(tkRow(at).x);
+  for (var i = 0u; i < count; i++) {
+    let base = at + 1u + i * ${IndoorSky3D.roomRows}u;
+    let local = tkPose(base);
+    let p = local * vec4f(point, 1.0);
+    let room = tkRow(base + 3u);
+    let width = abs(local * vec4f(dx, 0.0)) + abs(local * vec4f(dy, 0.0));
+    let edge = min(width * 0.5, vec3f(${IndoorSky3D.maxPixelRadius}));
+    if any(abs(p) > room.xyz + edge) { continue; }
+    let openings = vec2u(tkRow(base + 4u).xy);
+    var nearest = 1.0;
+    for (var j = openings.x; j < openings.y; j += 2u) {
+      let aperture = tkRow(at + j);
+      let delta = max(abs(p - aperture.xyz) - tkRow(at + j + 1u).xyz, vec3f(0.0)) * aperture.w;
+      nearest = min(nearest, dot(delta, delta));
+    }
+    sky = min(sky, mix(1.0, room.w, smoothstep(0.0, 1.0, sqrt(nearest))));
+  }
+  return sky;
+}
 
 fn tkPanorama(ray: vec3f) -> vec2f {
   let d = tkUnit(ray);
@@ -295,6 +471,44 @@ fn tkLiveShadow(world: vec3f, normal: vec3f, depth: f32) -> vec2f {
   return vec2f(visibility, weight);
 }
 
+fn tkCubeFace(ray: vec3f) -> u32 {
+  let d = abs(ray);
+  if d.x >= d.y && d.x >= d.z { return select(0u, 1u, ray.x < 0.0); }
+  if d.y >= d.z { return select(2u, 3u, ray.y < 0.0); }
+  return select(4u, 5u, ray.z < 0.0);
+}
+
+fn tkFilterDepth(map: texture_depth_2d_array, uv: vec2f, layer: i32, z: f32) -> f32 {
+  // Every projection has a two-texel guard. A tap at a cube edge sees the
+  // neighboring directions projected by this face and cannot cross layers.
+  let d = 0.5 / f32(textureDimensions(map).x);
+  return 0.25 * (
+    textureSampleCompareLevel(map, sunSampler, uv + vec2f(-d, -d), layer, z)
+    + textureSampleCompareLevel(map, sunSampler, uv + vec2f(d, -d), layer, z)
+    + textureSampleCompareLevel(map, sunSampler, uv + vec2f(-d, d), layer, z)
+    + textureSampleCompareLevel(map, sunSampler, uv + vec2f(d, d), layer, z));
+}
+
+fn tkLocalVisibility(world: vec3f, normal: vec3f, emitter: vec3f, point: bool, shadow: f32) -> f32 {
+  let info = tkRow(u32(abs(shadow)));
+  let receiver = world + normal * info.w;
+  let face = select(0u, tkCubeFace(receiver - emitter), point);
+  let at = u32(info.x) + face * 16u;
+  let lens = tkRow(at + 3u);
+  let clip = tkLocalClip(receiver, tkRow(at), tkRow(at + 1u), tkRow(at + 2u), lens);
+  if clip.w <= lens.y || clip.w >= lens.z { return 1.0; }
+  let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
+  let z = clip.z / clip.w + info.z;
+  let layer = i32(info.y) + i32(face);
+  var visibility: f32;
+  if point {
+    visibility = tkFilterDepth(pointDepth, uv, layer, z);
+  } else {
+    visibility = tkFilterDepth(spotDepth, uv, layer, z);
+  }
+  return mix(1.0, visibility, select(camera.back.w, 1.0, shadow < 0.0));
+}
+
 fn tkFresnel(cosine: f32, f0: vec3f) -> vec3f {
   let f = 1.0 - saturate(cosine);
   return mix(f0, vec3f(1.0), f * f * f * f * f);
@@ -309,8 +523,64 @@ fn tkSpecular(nv: f32, nl: f32, nh: f32, roughness: f32) -> f32 {
   return 0.5 * a2 / max(TK_PI * d * d * visible, 1e-10);
 }
 
+fn tkMask(at: u32) -> u32 {
+  return rows[at >> 2u][at & 3u];
+}
+
+struct TkSurface {
+  world: vec3f, normal: vec3f, view: vec3f, diffuse: vec3f, f0: vec3f,
+  nv: f32, roughness: f32, coat: f32, coatRoughness: f32, receives: bool,
+}
+
+fn tkResponse(s: TkSurface, light: vec3f, nl: f32, irradiance: vec3f) -> vec3f {
+  let halfVector = tkUnit(light + s.view);
+  let nh = saturate(dot(s.normal, halfVector));
+  let lh = saturate(dot(light, halfVector));
+  let f = tkFresnel(lh, s.f0);
+  var response = s.diffuse * (1.0 - f) + f * tkSpecular(s.nv, nl, nh, s.roughness);
+  if s.coat > 0.0 {
+    let coat = s.coat * tkFresnel(lh, vec3f(0.04));
+    response = response * (1.0 - coat) + coat * tkSpecular(s.nv, nl, nh, s.coatRoughness);
+  }
+  return response * irradiance * nl;
+}
+
+fn tkLocalDirect(s: TkSurface, at: u32) -> vec3f {
+  let position = tkRow(at + 1u);
+  let axis = tkRow(at + 2u);
+  let delta = position.xyz - s.world;
+  let d2 = dot(delta, delta);
+  var attenuation = 1.0;
+  if axis.w > 0.0 {
+    let range2 = axis.w * axis.w;
+    if d2 >= range2 { return vec3f(0.0); }
+    let ratio = d2 / range2;
+    let falloff = saturate(1.0 - ratio * ratio);
+    attenuation = falloff * falloff;
+  }
+  let light = tkUnit(delta);
+  let nl = saturate(dot(s.normal, light));
+  if nl <= 0.0 { return vec3f(0.0); }
+  let extra = tkRow(at + 3u);
+  let point = position.w == 3.0;
+  if !point {
+    // Squared chord length retains the penumbra when both cosines round to 1.
+    let separation = light - axis.xyz;
+    let cone = dot(separation, separation);
+    if cone >= extra.x && cone != 0.0 { return vec3f(0.0); }
+    if extra.y < extra.x { attenuation *= 1.0 - smoothstep(extra.y, extra.x, cone); }
+  }
+  if s.receives && extra.z != 0.0 {
+    attenuation *= tkLocalVisibility(s.world, s.normal, position.xyz, point, extra.z);
+  }
+  let source = tkRow(at);
+  let irradiance = source.xyz * (source.w * attenuation / max(0.01, d2));
+  return tkResponse(s, light, nl, irradiance);
+}
+
 fn tkLighting(world: vec3f, normal: vec3f, view: vec3f, albedo: vec3f, factors: vec4f,
-              occlusion: f32, receives: bool, depth: f32) -> vec3f {
+              occlusion: f32, receives: bool, depth: f32,
+              instance: u32, displacement: vec3f, geometric: vec3f, skyPoint: vec3f, skyDx: vec3f, skyDy: vec3f) -> vec3f {
   let roughness = saturate(factors.x);
   let metal = saturate(factors.y);
   let f0 = mix(vec3f(0.04), albedo, metal);
@@ -318,38 +588,53 @@ fn tkLighting(world: vec3f, normal: vec3f, view: vec3f, albedo: vec3f, factors: 
   let nv = max(1e-4, dot(normal, view));
   var direct = vec3f(0.0);
   var indirect = vec3f(0.0);
-  for (var i = 0u; i < (camera.viewFlags & 0x3fffffffu); i++) {
+  let count = camera.viewFlags & 0x07ffffffu;
+  var directCount = count;
+  var words = 0u;
+  var xyMask = 0u;
+  var zMask = 0u;
+  var volumes = vec2u(0u);
+  if (camera.viewFlags & 0x20000000u) != 0u {
+    let lightingHeader = camera.lightOffset + count * 4u + select(0u, 2u, (camera.viewFlags & 0x40000000u) != 0u);
+    let grid = tkRow(lightingHeader);
+    volumes = vec2u(tkRow(lightingHeader + 1u).xy);
+    words = u32(grid.y);
+    if words > 0u {
+      directCount = u32(grid.x);
+      let perspective = camera.eye.w > 0.0;
+      let p = (world - camera.eye.xyz) * tkBasis();
+      let ndc = p.xy / (camera.lens.xy * select(1.0, depth, perspective));
+      let tile = vec2u(clamp(floor((ndc + 1.0) * vec2f(8.0, 4.5)), vec2f(0.0), vec2f(15.0, 8.0)));
+      let d = select(depth, log2(max(depth, camera.lens.z)), perspective);
+      let slice = u32(clamp(floor(d * grid.z + grid.w), 0.0, 23.0));
+      let base = (lightingHeader + 2u) * 4u;
+      xyMask = base + (tile.y * 16u + tile.x) * words;
+      zMask = base + (144u + slice) * words;
+    }
+  }
+  let s = TkSurface(world, normal, view, diffuse, f0, nv, roughness, factors.z, factors.w, receives);
+  // Globals precede every local emitter. A direct view needs no extra header.
+  var i = 0u;
+  for (; i < directCount; i++) {
     let at = camera.lightOffset + i * 4u;
-    let source = rows[at];
-    let position = rows[at + 1u];
-    let axis = rows[at + 2u];
-    let extra = rows[at + 3u];
-    let kind = u32(position.w);
+    let kind = tkRow(at + 1u).w;
+    if kind >= 3.0 { break; }
+    let source = tkRow(at);
+    let axis = tkRow(at + 2u);
+    let extra = tkRow(at + 3u);
     var irradiance = source.xyz * source.w;
-    if kind < 2u {
-      if kind == 1u {
+    if kind < 2.0 {
+      if kind == 1.0 {
         let weight = 0.5 * dot(normal, tkUnit(axis.xyz)) + 0.5;
         irradiance = mix(extra.rgb, source.rgb, weight) * source.w;
       }
       indirect += diffuse * irradiance;
       continue;
     }
-    var light = tkUnit(axis.xyz);
-    if kind >= 3u {
-      let delta = position.xyz - world;
-      let d2 = max(0.01, dot(delta, delta));
-      light = delta * inverseSqrt(d2);
-      irradiance /= d2;
-      if axis.w > 0.0 {
-        let ratio = d2 / (axis.w * axis.w);
-        let falloff = saturate(1.0 - ratio * ratio);
-        irradiance *= falloff * falloff;
-      }
-      if kind == 4u { irradiance *= smoothstep(extra.x, max(extra.x + 1e-6, extra.y), dot(light, tkUnit(axis.xyz))); }
-    }
+    let light = tkUnit(axis.xyz);
     let nl = saturate(dot(normal, light));
     if nl <= 0.0 { continue; }
-    if receives && kind == 2u {
+    if receives {
       var live = vec2f(1.0, 0.0);
       if camera.shadow.w > 0.0 && i == u32(camera.shadow.z) {
         live = tkLiveShadow(world, normal, depth);
@@ -360,16 +645,20 @@ fn tkLighting(world: vec3f, normal: vec3f, view: vec3f, albedo: vec3f, factors: 
       }
       irradiance *= mix(baked, live.x, live.y);
     }
-    let halfVector = tkUnit(light + view);
-    let nh = saturate(dot(normal, halfVector));
-    let lh = saturate(dot(light, halfVector));
-    let f = tkFresnel(lh, f0);
-    var response = diffuse * (1.0 - f) + f * tkSpecular(nv, nl, nh, roughness);
-    if factors.z > 0.0 {
-      let coat = factors.z * tkFresnel(lh, vec3f(0.04));
-      response = response * (1.0 - coat) + coat * tkSpecular(nv, nl, nh, factors.w);
+    direct += tkResponse(s, light, nl, irradiance);
+  }
+  // Preserve accumulation order. The dense path advances one contiguous row
+  // group, while sparse views skip whole empty words before enumerating bits.
+  for (; i < directCount; i++) {
+    direct += tkLocalDirect(s, camera.lightOffset + i * 4u);
+  }
+  for (var word = 0u; word < words; word++) {
+    var candidates = tkMask(xyMask + word) & tkMask(zMask + word);
+    while candidates != 0u {
+      let index = directCount + word * 32u + firstTrailingBit(candidates);
+      direct += tkLocalDirect(s, camera.lightOffset + index * 4u);
+      candidates &= candidates - 1u;
     }
-    direct += response * irradiance * nl;
   }
   if camera.environment.x > 0.0 {
     let lod = f32(textureNumLevels(reflectionMap) - 1u);
@@ -377,24 +666,27 @@ fn tkLighting(world: vec3f, normal: vec3f, view: vec3f, albedo: vec3f, factors: 
     let ambient = textureSampleLevel(reflectionMap, panoramaSampler, tkPanorama(normal), lod * 0.7).rgb;
     indirect += camera.environment.x * (ambient * diffuse + spec * tkFresnel(nv, f0) * (1.0 - roughness * 0.65));
   }
+  if volumes.x != 0u { indirect *= tkIndoorSky(volumes.x, skyPoint, skyDx, skyDy); }
+  if volumes.y != 0u { indirect += diffuse * tkProbeIrradiance(volumes.y, instance, displacement, normal, tkBasis() * geometric); }
   return direct + indirect * occlusion;
 }
 `;
 
-const fullscreen = /* wgsl */ `
+const shadowVertices = /* wgsl */ `
 @vertex fn shadowVertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> SpatialOut {
   var out = tkTransform(vertex, instance);
   out.clip = tkSunClip(out.world);
   return out;
 }
 
-@fragment fn shadowFragment(input: SpatialOut, @builtin(front_facing) front: bool) {
-  let mat = u32(rows[input.instance + 3u].x);
-  let alpha = textureSample(baseMap, baseSampler, input.uv.xy).a * input.tint.a;
-  let face = select(-input.winding, input.winding, front);
-  if face * rows[mat + 5u].x < 0.0 || alpha < rows[mat + 1u].w || tkCutaway(mat, input.world, true) { discard; }
+@vertex fn localShadowVertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> SpatialOut {
+  var out = tkTransform(vertex, instance);
+  out.clip = tkLocalClip(out.world, camera.sunRight, camera.sunUp, camera.sunForward, camera.sunLens);
+  return out;
 }
+`;
 
+const fullscreen = /* wgsl */ `
 struct SpatialScreen {
   @builtin(position) clip: vec4f,
   @location(0) uv: vec2f,
@@ -434,51 +726,9 @@ fn tkEnvironmentAces(rgb: vec3f) -> vec3f {
     vec3f(-0.07367, -0.00605, 1.07602)) * fit);
 }
 
-// Match the shared HDR ColorAdjust pass, including its filmic white point
-// and Benjamin Wrensch's polynomial approximation of Troy Sobotka's AgX.
-fn tkFilmic(rgb: vec3f) -> vec3f {
-  let c = rgb * 2.0;
-  return (c * (0.22 * c + 0.03) + 0.002) / (c * (0.22 * c + 0.3) + 0.06) - 1.0 / 30.0;
-}
-
-fn tkAgX(rgb: vec3f) -> vec3f {
-  let inset = mat3x3f(
-    vec3f(0.842479062, 0.0423282423, 0.0423756549),
-    vec3f(0.0784336, 0.878468636, 0.0784336),
-    vec3f(0.0792237451, 0.0791661275, 0.879142974)) * rgb;
-  let c = saturate((log2(max(inset, vec3f(1e-8))) + 12.47393) / 16.5);
-  let c2 = c * c;
-  let c4 = c2 * c2;
-  let curve = 15.5 * c4 * c2 - 40.14 * c4 * c + 31.96 * c4 - 6.868 * c2 * c
-    + 0.4298 * c2 + 0.1191 * c - 0.00232;
-  let display = mat3x3f(
-    vec3f(1.19687901, -0.0528968518, -0.0529716355),
-    vec3f(-0.0980208811, 1.15190313, -0.0980434501),
-    vec3f(-0.0990297441, -0.0989611768, 1.15107367)) * curve;
-  return pow(max(display, vec3f(0.0)), vec3f(2.2));
-}
-
-fn tkToneMap(rgb: vec3f) -> vec3f {
-  var c = rgb;
-  if camera.environment.z > 0.0 { c = tkEnvironmentAces(c); }
-  if (camera.viewFlags & 0x40000000u) == 0u { return saturate(c); }
-  let at = camera.lightOffset + 4u * (camera.viewFlags & 0x3fffffffu);
-  let grade = rows[at];
-  c *= grade.x * rows[at + 1u].xyz;
-  switch u32(grade.w) {
-    case 1u: { c = c * (1.0 + c / 16.0) / (1.0 + c); }
-    case 2u: {
-      c *= 0.6;
-      c = saturate((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14));
-    }
-    case 3u: { c = max(tkFilmic(c) / tkFilmic(vec3f(4.0)), vec3f(0.0)); }
-    case 4u: { c = tkAgX(c); }
-    default: {}
-  }
-  c = (c - 0.21763764) * grade.y + 0.21763764;
-  let luminance = dot(c, vec3f(0.2126, 0.7152, 0.0722));
-  return saturate(mix(vec3f(luminance), c, grade.z));
-}
+${TONE_WGSL}
+${spatialDisplayWGSL}
+@group(1) @binding(16) var tkGlow: texture_2d<f32>;
 
 fn tkEdgeSample(p: vec2i, depth: f32, weight: f32) -> f32 {
   // Reversed depth. A foreground occluder must never receive a character rim.
@@ -512,27 +762,58 @@ fn tkEdgeShadow(uv: vec2f) -> f32 {
 }
 
 @fragment fn compositeFragment(input: SpatialScreen) -> @location(0) vec4f {
-  let linear = textureSampleLevel(opaqueColor, sceneSampler, input.uv, 0.0);
-  let a = saturate(linear.a);
-  let straight = max(linear.rgb, vec3f(0.0)) * (camera.environment.y / max(a, 1e-6));
-  let mapped = tkToneMap(straight * (1.0 - tkEdgeShadow(input.uv)));
+  let uv = input.uv;
+  let scene = textureSampleLevel(opaqueColor, sceneSampler, uv, 0.0);
+  var radiance = scene.rgb * (1.0 - tkEdgeShadow(uv));
+  var alpha = saturate(scene.a);
+  var exposure = camera.environment.y;
+  var curve = 0.0;
+  var grade = 0u;
+  var post = 0u;
+  var display = 8u;
   if (camera.viewFlags & 0x40000000u) != 0u {
-    return vec4f(pow(mapped, vec3f(1.0 / 2.2)) * a, a);
+    grade = camera.lightOffset + 4u * (camera.viewFlags & 0x07ffffffu);
+    exposure = tkRow(grade).x;
+    curve = tkRow(grade).w;
+    post = rows[grade + 1u].w;
+    display = 9u;
+    if post != 0u {
+      display = rows[post + 12u].x;
+      let bloom = tkRow(post + 6u);
+      if bloom.a > 0.0 {
+        let glow = textureSampleLevel(tkGlow, sceneSampler, uv, 0.0).rgb * bloom.rgb * bloom.a;
+        radiance += glow;
+        alpha = saturate(max(alpha, max(glow.r, max(glow.g, glow.b))));
+      }
+    }
   }
-  let srgb = select(1.055 * pow(mapped, vec3f(1.0 / 2.4)) - 0.055, 12.92 * mapped, mapped <= vec3f(0.0031308));
-  return vec4f(srgb * a, a);
+  let straight = max(radiance, vec3f(0.0)) * (exposure / max(alpha, 1e-6));
+  var mapped = straight;
+  if camera.environment.z > 0.0 { mapped = tkEnvironmentAces(straight); }
+  else { mapped = tkTone(straight, curve); }
+  let outlined = tkOutline(uv, vec4f(mapped * alpha, alpha), input.associated);
+  return tkDisplay(outlined, uv, grade, post, display);
 }
 `;
 
-function surface(shader?: SurfaceProgram): string {
+function surface(shader?: SurfaceProgram, shadow = false): string {
   if (!shader)
     return /* wgsl */ `
-  var result = textureSample(baseMap, baseSampler, input.uv.xy);
-  if (flags & 16u) != 0u {
-    // The shared sprite atlas is associated in sRGB byte space.
-    let rgb = saturate(result.rgb / max(result.a, 1e-6));
-    let linear = select(pow((rgb + 0.055) / 1.055, vec3f(2.4)), rgb / 12.92, rgb <= vec3f(0.04045));
-    result = vec4f(linear, result.a);
+  let mapDx = dpdx(input.uv.xy);
+  let mapDy = dpdy(input.uv.xy);
+  var result: vec4f;
+  if (flags & 32u) != 0u {
+    let sheet = tkRow(mat + 12u);
+    let cursor = clamp(input.dataUv.z, 0.0, sheet.x * sheet.y - 1.0);
+    let first = floor(cursor);
+    let sampling = tkRow(mat + 3u);
+    result = tkSheetCell(first, sheet.xy, input.dataUv.xy, sampling, flags);
+    if sheet.w > 0.0 && cursor > first {
+      let next = tkSheetCell(first + 1.0, sheet.xy, input.dataUv.xy, sampling, flags);
+      result = mix(result, next, fract(cursor));
+    }
+  } else {
+    result = tkDecodeImage(textureSampleGrad(baseMap, baseSampler, input.uv.xy, mapDx, mapDy), flags);
   }
   let mr = textureSample(factorsMap, factorsSampler, input.dataUv.xy);
   factors = vec4f(factors.xy * mr.gb, factors.zw);
@@ -544,16 +825,24 @@ function surface(shader?: SurfaceProgram): string {
   normal = select(normal, perturbed, detail.x != 0.0 || control.w != 0.0);
   emission *= textureSample(emissionMap, emissionSampler, input.uv.zw).rgb;`;
   const { spatial, channels } = shader;
+  // Authored normals use the display camera even in a light's depth pass.
+  // Double-sided materials retain the vertex normal on both faces.
+  const normal =
+    shader.lighting === "pbr"
+      ? "tkUnit(input.normal) * select(1.0, -1.0, control.x < 0.0)"
+      : "tkUnit(input.normal)";
   const args = [
     "input.local",
     "transpose(tkBasis()) * tkNormalMatrix(tkLinear(tkPose(input.instance)))",
-    "normal * tkBasis()",
+    normal + " * tkBasis()",
     "direction * tkBasis()",
-    "input.clip.xy / camera.frame.xy",
+    shadow ? "pixel" : "input.clip.xy / camera.frame.xy",
     "camera.frame.xy",
     "control.z",
   ];
   if (spatial.depth) args.push("tkDepthGap(input.clip.xy, depth)");
+  if (spatial.tint) args.push("input.tint.rgb");
+  if (spatial.depthSamples) args.push("opaqueDepth", "tkDepthFitForView()", "depth");
   if (spatial.horizon) args.push("tkHorizon(depth)");
   if (spatial.color) args.push("opaqueColor", "sceneSampler");
   if (spatial.map) args.push("baseMap", "baseSampler");
@@ -565,10 +854,18 @@ function surface(shader?: SurfaceProgram): string {
       throw new Error(
         `[render-native] ${shader.sourceFile}: array uniform ${name} is invalid on a spatial surface`,
       );
-    args.push(`rows[mat + ${12 + i}u].${selectors[type]}`);
+    args.push(`tkRow(mat + ${12 + i}u).${selectors[type]}`);
   }
   const sample = (channel: number) =>
     `taktenSurface(input.uv.xy, ${channels?.length ? channel + ".0, " : ""}${args.join(", ")})`;
+  if (shadow) {
+    const block = [`let alpha = tkOpacity(${sample(0)}.a, input.tint.a, mat);`];
+    if (spatial.discards !== false) {
+      // An auxiliary channel may discard the entire fragment.
+      for (let i = 0; i < (channels?.length ?? 0); i++) block.push(`_ = ${sample(i + 1)};`);
+    }
+    return block.join("\n  ");
+  }
   const block = [`  var result = ${sample(0)};`];
   for (const [i, channel] of (channels ?? []).entries()) {
     const value = sample(i + 1);
@@ -587,6 +884,51 @@ function surface(shader?: SurfaceProgram): string {
   return block.join("\n");
 }
 
+const viewRay = /* wgsl */ `
+  let depth = -input.viewPosition.z;
+  let ray = select(-camera.back.xyz * depth, tkBasis() * input.viewPosition, camera.eye.w > 0.0);
+  let direction = select(camera.back.xyz, tkUnit(-ray), camera.eye.w > 0.0);`;
+
+const cameraCoverage = /* wgsl */ `
+  if face * control.x < 0.0 || opacity < bright.a || tkCutaway(mat, input.viewPosition, false) ||
+     !tkDetailVisible(input.clip.xy, input.detailCoverage) { discard; }`;
+
+function coverageFragments(shader?: SurfaceProgram) {
+  // A refractive surface needs completed opaque attachments. Only opaque and
+  // masked programs evaluate a custom coverage function in the depth pass.
+  const alpha =
+    shader && !shader.spatial.color && !shader.spatial.depth
+      ? surface(shader, true)
+      : "let alpha = tkOpacity(textureSample(baseMap, baseSampler, input.uv.xy).a, input.tint.a, mat);";
+  return /* wgsl */ `
+@fragment fn outlineFragment(input: SpatialOut, @builtin(front_facing) front: bool) -> @location(0) u32 {
+  let mat = u32(tkRow(input.instance + 3u).x);
+  let control = tkRow(mat + 5u);
+  let bright = tkRow(mat + 1u);
+  let face = select(-input.winding, input.winding, front);
+  ${viewRay}
+  let pixel = input.clip.xy / camera.frame;
+  ${alpha}
+  let opacity = alpha;
+  ${cameraCoverage}
+  return (input.outline << 16u) | 0x7f7fu;
+}
+
+@fragment fn shadowFragment(input: SpatialOut, @builtin(front_facing) front: bool) {
+  let mat = u32(tkRow(input.instance + 3u).x);
+  let control = tkRow(mat + 5u);
+  // Match Three's default shadow side: the exit face of a closed solid.
+  let shadowSide = -control.x;
+  let face = select(-input.winding, input.winding, front);
+  ${viewRay}
+  let pixel = tkScreenUv(input.viewPosition);
+  ${alpha}
+  if face * shadowSide < 0.0 || alpha < tkRow(mat + 1u).w || tkCutaway(mat, input.viewPosition, true) ||
+     !tkDetailVisible(input.clip.xy, input.detailCoverage) { discard; }
+}
+`;
+}
+
 /** Specialize managed surfaces while loading. Every frame reuses the compiled pipelines. */
 export function spatialWgsl(shader?: SurfaceProgram): string {
   if (shader && !shader.wgsl)
@@ -594,47 +936,100 @@ export function spatialWgsl(shader?: SurfaceProgram): string {
   const unlit = shader?.lighting === "unlit";
   return (
     geometry +
-    (unlit ? "" : lighting) +
-    (shader?.wgsl ?? fullscreen) +
+    (unlit ? "" : lighting + decalProjectionWGSL) +
+    (shader?.wgsl ?? fullscreen + outlineWGSL + decalPageWGSL) +
+    shadowVertices +
+    coverageFragments(shader) +
     /* wgsl */ `
 
 @fragment fn spatialFragment(input: SpatialOut, @builtin(front_facing) front: bool) -> SpatialColor {
-  let instance = rows[input.instance + 3u];
+  let instance = tkRow(input.instance + 3u);
   let mat = u32(instance.x);
   let mask = f32((u32(instance.w) >> 1u) & 1u);
-  let bright = rows[mat + 1u];
-  var factors = rows[mat + 2u];
-  let detail = rows[mat + 4u];
-  let control = rows[mat + 5u];
+  let bright = tkRow(mat + 1u);
+  var factors = tkRow(mat + 2u);
+  let detail = tkRow(mat + 4u);
+  let control = tkRow(mat + 5u);
   let flags = u32(control.y);
   let face = select(-input.winding, input.winding, front);
-  let depth = dot(camera.eye.xyz - input.world, camera.back.xyz);
-  let ray = select(-camera.back.xyz * depth, input.world - camera.eye.xyz, camera.eye.w > 0.0);
-  let direction = tkUnit(-ray);
+  ${viewRay}
+  // Raster rows increase downward. Contact follows the face toward the eye,
+  // even on a smooth, mirrored, double-sided or normal-mapped receiver.
+  let dx = dpdx(input.viewPosition);
+  let dy = dpdy(input.viewPosition);
+  let geometric = normalize(cross(dy, dx));
   var normal = tkUnit(input.normal) * face;
+  ${
+    unlit
+      ? ""
+      : `
+  // Capture derivatives before discards and divergent light/volume lookups.
+  let skyPoint = input.viewPosition + (normal * tkBasis()) * ${IndoorSky3D.surfaceOffset};
+  let skyDx = dpdx(skyPoint);
+  let skyDy = dpdy(skyPoint);`
+  }
   var emission = bright.rgb * detail.z;
   var occlusion = 1.0;
   ${surface(shader)}
-  let opacity = saturate(input.tint.a * result.a);
-  if face * control.x < 0.0 || opacity < bright.a || tkCutaway(mat, input.world, false) { discard; }
+  let opacity = tkOpacity(result.a, input.tint.a, mat);
+  ${cameraCoverage}
+  var source = ${shader?.spatial.tint ? "" : "input.tint.rgb * "}max(vec3f(0.0), result.rgb);
+  ${
+    unlit
+      ? ""
+      : `
+  let inputs = tkSurfaceInputs(mat);
+  if inputs.z != 0u && (flags & 5u) == 0u {
+    let grid = tkRow(inputs.z);
+    let climate = tkRow(inputs.z + 1u);
+    let offset = floor((input.world.xz - grid.xy) * grid.z + vec2f(0.5));
+    let coord = vec2u(clamp(offset, vec2f(0.0), vec2f(${weatherSurfaceSize - 1}.0)));
+    let id = coord.x + ${weatherSurfaceSize}u * coord.y;
+    let cell = tkRow(inputs.z + 2u + id / 4u)[id % 4u];
+    let response = tkWeather(input.world, tkUnit(input.normal).y * face, factors.x, factors.y, grid, climate, cell);
+    source = mix(source * response.x, vec3f(0.76, 0.84, 0.91), response.w);
+    factors.x = response.y;
+    factors.y = response.z;
+  }
+  if inputs.y != 0u {
+    let basis = tkBasis();
+    tkProjectDecals(inputs.xy, basis * input.viewPosition, basis * dx, basis * dy, basis * geometric, &source, &normal);
+  }`
+  }
+  // A diagnostic replay reuses the normal and coverage of this exact material.
+  if (camera.viewFlags & 0x10000000u) != 0u {
+    let bits = ${shader ? 9 : 1}u | ((u32(instance.w) & 1u) << 1u) | ${unlit ? "4u" : "((flags & 1u) << 2u)"};
+    if (camera.viewFlags & 0x08000000u) != 0u {
+      // Geometry-only replay. RG encodes the world face direction. Split
+      // positive float32 depth into exact 11- and 12-bit integers and an exponent.
+      let axis = tkBasis() * geometric;
+      let n = axis / dot(abs(axis), vec3f(1.0));
+      let fold = (1.0 - abs(n.yx)) * select(vec2f(-1.0), vec2f(1.0), n.xy >= vec2f(0.0));
+      let oct = select(n.xy, fold, n.z < 0.0);
+      let d = bitcast<u32>(depth);
+      return SpatialColor(vec4f(oct, f32((d >> 12u) & 2047u), f32(d & 4095u) - 2048.0), f32(d >> 23u) / 255.0);
+    }
+    return SpatialColor(vec4f(normal, depth), f32(bits) / 255.0);
+  }
   let blend = (flags & 4u) != 0u;
-  let soft = rows[mat + 10u].y;
+  let soft = tkRow(mat + 10u).y;
   var fade = 1.0;
   if soft > 0.0 { fade = smoothstep(0.0, soft, tkDepthGap(input.clip.xy, depth)); }
   let alpha = select(1.0, opacity * fade, blend);
   let associated = blend && (flags & 2u) != 0u;
-  let source = input.tint.rgb * max(vec3f(0.0), result.rgb);
   ${
     unlit
-      ? "return SpatialColor(vec4f(source * select(alpha, input.tint.a * fade, associated), alpha), mask);"
+      ? "return SpatialColor(vec4f(source * select(alpha, input.tint.a * tkRow(mat).a * fade, associated), alpha), mask);"
       : `
   // A managed PBR entry supplies associated texels. Built-ins use straight
   // texels and can carry associated color in the tint instead.
-  let coverage = ${shader ? "result.a" : "input.tint.a"};
+  let coverage = ${shader ? "saturate(result.a)" : "input.tint.a * tkRow(mat).a"};
   let albedo = select(source, source / max(1e-6, coverage), associated);
   var radiance = albedo;
   if (flags & 1u) == 0u {
-    radiance = tkLighting(input.world, normal, direction, albedo, factors, occlusion, (u32(instance.w) & 1u) != 0u, depth);
+    radiance = tkLighting(input.world, normal, direction, albedo, factors, occlusion,
+                          (u32(instance.w) & 1u) != 0u, depth, input.instance, input.displacement, geometric,
+                          skyPoint, skyDx, skyDy);
   }
   radiance += emission;
   let transmission = tkFog(input.world, ray);

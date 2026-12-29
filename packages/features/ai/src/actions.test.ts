@@ -12,7 +12,15 @@ import { clipBuilder, compileClip } from "@takten/animation/documents";
 import { assetsPlugin } from "@takten/assets";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
-import { gridNavigation, NavAgent, navigationPlugin } from "@takten/navigation";
+import {
+  gridNavigation,
+  meshNavigation,
+  NavAgent,
+  NavLink,
+  NavigationGrid,
+  NavigationMesh,
+  navigationPlugin,
+} from "@takten/navigation";
 import { pathPlugin, Paths } from "@takten/path";
 import { Collider2D, physics2dPlugin, ShapeKind } from "@takten/physics2d";
 import { box2dForTests } from "@takten/physics2d-box2d/testing";
@@ -193,6 +201,54 @@ test("a walk to where there is no way goes as close as it can and then fails", (
   expect(world.getField(e, NavAgent, "vx")).toBe(0);
 });
 
+for (const mode of ["grid", "mesh"]) {
+  test(mode + ": walkTo waits for a detour when an edit cuts off a partial path", () => {
+    const walker = defineBrain({
+      name: "walker",
+      board: {},
+      checks: {},
+      actions: { go: walkTo(() => ({ x: 95, y: 5 })) },
+    });
+    const polygons = [{ points: [0, 0, 100, 0, 100, 20, 0, 20] }];
+    const backend =
+      mode === "grid"
+        ? gridNavigation({ cols: 10, rows: 2, cellSize: 10, areaOf: (x) => x !== 8 })
+        : meshNavigation({ source: { polygons, holes: [[80, 0, 90, 0, 90, 20, 80, 20]] } });
+    const app = buildTestApp(
+      createApp()
+        .use(transformPlugin)
+        .use(assetsPlugin)
+        .use(navigationPlugin({ backend, searchBudget: 1 }))
+        .use(aiPlugin({ brains: [walker] })),
+    );
+    const { world } = app;
+    const ai = app.get(Ai);
+    const e = world.spawn();
+    addTransform(world, e, { x: 5, y: 5 });
+    world.add(e, NavAgent, { speed: 120 });
+    world.add(e, AiAgent, { tree: ai.define("detour", walker, walker.act("go")), every: 1 });
+    const x = () => world.getField(e, Transform2D, "x");
+    for (let i = 0; i < 60 && x() === 5; i++) app.step();
+    expect(x()).toBeGreaterThan(5);
+    const mesh = app.tryGet(NavigationMesh);
+    if (mesh) {
+      mesh.bake({
+        polygons,
+        holes: [
+          [30, 0, 50, 0, 50, 10, 30, 10],
+          [80, 10, 90, 10, 90, 20, 80, 20],
+        ],
+      });
+    } else {
+      app.get(NavigationGrid).grid.fill((x, y) => (y === 0 ? x !== 3 && x !== 4 : x !== 8));
+    }
+    const log = ai.watch(e);
+    app.stepN(120);
+    expect(log.thoughts.some(({ nodes }) => nodes[0]?.result === "failure")).toBe(false);
+    expect(x()).toBe(95);
+  });
+}
+
 test("a clip on top of a state machine goes on beside a flinch, and fails when others take its place", () => {
   const bitesAfter = (flinches: number) => {
     const { app, world, ai, e } = setup(sequence(act("play", { clip: "bite" }), act("count")));
@@ -208,4 +264,34 @@ test("a clip on top of a state machine goes on beside a flinch, and fails when o
   };
   expect(bitesAfter(1)).toBeGreaterThan(0);
   expect(bitesAfter(3)).toBe(0);
+});
+
+test("walkTo reaches a point on its requested floor before accepting the arrival radius", () => {
+  const walker = defineBrain({
+    name: "porter",
+    board: {},
+    checks: {},
+    actions: { go: walkTo(() => ({ x: 5, y: 5, floor: 1 })) },
+  });
+  const app = buildTestApp(
+    createApp()
+      .use(transformPlugin)
+      .use(assetsPlugin)
+      .use(
+        navigationPlugin({
+          backend: gridNavigation({ cols: 5, rows: 1, floors: 2, cellSize: 10 }),
+        }),
+      )
+      .use(aiPlugin({ brains: [walker] })),
+  );
+  const { world } = app;
+  const e = world.spawn();
+  addTransform(world, e, { x: 5, y: 5 });
+  world.add(e, NavAgent, { speed: 120 });
+  world.add(world.spawn(), NavLink, { startX: 35, startY: 5, endX: 35, endY: 5, endFloor: 1 });
+  const tree = app.get(Ai).define("delivery", walker, walker.act("go", { reach: 4 }));
+  world.add(e, AiAgent, { tree, every: 1 });
+  app.stepN(40);
+  expect(world.getField(e, NavAgent, "floor")).toBe(1);
+  expect(world.getField(e, Transform2D, "x")).toBeLessThanOrEqual(9);
 });

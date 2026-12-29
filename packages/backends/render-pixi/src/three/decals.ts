@@ -1,27 +1,18 @@
-import type { ComponentSnapshot, EntityId } from "@takten/ecs";
-import type { Decal3D } from "@takten/graphics3d";
-import type { Affine3D } from "@takten/math";
-import { BlendMode } from "@takten/render";
+import type { EntityId } from "@takten/ecs";
+import type { SpatialDecalDiagnostic } from "@takten/render";
+import { compareDecals3D, writeDecal3D, type DecalProjection3D } from "@takten/graphics3d";
 import {
   Box3,
-  Color,
   DataTexture,
   FloatType,
   Matrix4,
   RGBAFormat,
   Vector2,
-  Vector3,
+  type Vector3,
   type Material,
   type Texture,
 } from "three";
 import { spatialDepthGLSL } from "./depth";
-
-export interface Projection {
-  entity: EntityId;
-  domain: number;
-  data: ComponentSnapshot<typeof Decal3D.schema>;
-  pose: Readonly<Affine3D>;
-}
 
 export interface DecalRun {
   start: number;
@@ -44,15 +35,13 @@ function adjacent(left: DecalRun, right: DecalRun) {
 
 /** One row per projector. The receiver fragment supplies visible depth before lighting. */
 export class Decals {
-  readonly rows: Projection[] = [];
+  readonly rows: DecalProjection3D[] = [];
   readonly bounds: Box3[] = [];
   private pixels = new Float32Array(0);
   texture?: DataTexture;
 
   pack() {
-    this.rows.sort(
-      (a, b) => a.data.order - b.data.order || a.domain - b.domain || a.entity - b.entity,
-    );
+    this.rows.sort(compareDecals3D);
     if (!this.rows.length) return;
     if (!this.texture || this.texture.image.height < this.rows.length) {
       this.texture?.dispose();
@@ -62,9 +51,9 @@ export class Decals {
       this.texture = new DataTexture(this.pixels, 8, capacity, RGBAFormat, FloatType);
     }
     const matrix = new Matrix4();
-    const tint = new Color();
-    const axis = new Vector3();
-    for (const [i, { entity, pose: m, data }] of this.rows.entries()) {
+    for (const [i, projection] of this.rows.entries()) {
+      const { data } = projection;
+      const m = writeDecal3D(this.pixels, 32 * i, projection);
       matrix.set(
         m.m00,
         m.m01,
@@ -83,35 +72,10 @@ export class Decals {
         0,
         1,
       );
-      if (!(
-        data.width > 0 &&
-        data.height > 0 &&
-        data.depth > 0 &&
-        matrix.determinant() !== 0 &&
-        data.texture &&
-        data.blend <= BlendMode.Subtract
-      ))
-        throw new Error(
-          "entity " + entity + " Decal3D requires a texture, nonsingular box and valid blend",
-        );
-      matrix.scale(axis.set(data.width, data.height, data.depth));
       const bounds = (this.bounds[i] ??= new Box3());
       bounds.min.set(-0.5, -0.5, -1 - data.bias);
       bounds.max.set(0.5, 0.5, data.bias);
       bounds.applyMatrix4(matrix);
-      const offset = 32 * i;
-      axis
-        .setFromMatrixColumn(matrix, 2)
-        .normalize()
-        .toArray(this.pixels, offset + 16);
-      matrix.invert().toArray(this.pixels, offset);
-      this.pixels[offset + 19] = data.normalCos;
-      tint.setHex(data.tint).toArray(this.pixels, offset + 20);
-      this.pixels.set([data.opacity, data.alphaCutoff, data.blend, data.bias], offset + 23);
-      axis
-        .set(m.m00, m.m10, m.m20)
-        .normalize()
-        .toArray(this.pixels, offset + 28);
     }
     this.texture.needsUpdate = true;
   }
@@ -179,6 +143,41 @@ export class Decals {
     }
     runs.length = count;
     return runs;
+  }
+
+  /** Read the final bindings, after optional normal maps have surrendered their slots. */
+  decisions(
+    indices: readonly number[],
+    runs: readonly DecalRun[] | undefined,
+    lit: boolean,
+    images: ReadonlyMap<number, Texture | undefined>,
+  ) {
+    const decisions: SpatialDecalDiagnostic[] = [];
+    let cursor = 0;
+    for (const i of indices) {
+      const { entity, data, domain } = this.rows[i]!;
+      const world = domain ? "presentation" : "game";
+      if (!runs) {
+        decisions.push({ world, entity, status: "skipped", reason: "shader" });
+        continue;
+      }
+      while (cursor < runs.length && runs[cursor]!.start + runs[cursor]!.count <= i) cursor++;
+      const run = runs[cursor];
+      if (!run || i < run.start)
+        decisions.push({ world, entity, status: "skipped", reason: "loading" });
+      else if (run.normal) decisions.push({ world, entity, status: "normal" });
+      else {
+        const reason = !data.normalMap
+          ? undefined
+          : !lit
+            ? "unlit"
+            : images.get(-data.normalMap)
+              ? "slots"
+              : "loading";
+        decisions.push({ world, entity, status: "color", reason });
+      }
+    }
+    return decisions;
   }
 
   dispose() {

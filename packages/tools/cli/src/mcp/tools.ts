@@ -38,7 +38,7 @@ import { checkProjectReport, summarizeTargetReports } from "../checkProject";
 import { activeLayers } from "../modelLayers";
 import { inspect3d, navigationInspectionInput, physicsInspectionInput } from "../inspection3d";
 import { sceneInput } from "../sceneSelection";
-import { auditRender } from "../renderAudit";
+import { auditRender, lightingPixel } from "../renderAudit";
 import {
   openSnapshot,
   receiptFields,
@@ -1217,6 +1217,42 @@ export function projectTools(
             Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100_000 })),
           ),
           rendered: Schema.optionalKey(Schema.Boolean),
+          lighting: Schema.optionalKey(
+            Schema.Boolean.annotate({
+              description:
+                "Capture light admission, clusters, shadow and probe work for each refreshed rendered view",
+            }),
+          ),
+          lightingPixel: Schema.optionalKey(
+            lightingPixel.annotate({
+              description:
+                "Physical pixel from the view's top left. Copy camera, world, seat, target and light IDs from a lighting capture. Set shadowMap to include the local light's depth preview.",
+            }),
+          ),
+          maxOmittedLights: Schema.optionalKey(
+            nonNegativeInt.annotate({
+              description: "Maximum lights omitted by the local light budget",
+            }),
+          ),
+          maxSuppressedLights: Schema.optionalKey(
+            nonNegativeInt.annotate({
+              description: "Maximum lights suppressed for missing occlusion",
+            }),
+          ),
+          maxStaticShadowRedraws: Schema.optionalKey(
+            nonNegativeInt.annotate({
+              description: "Maximum local shadow maps with static geometry redrawn",
+            }),
+          ),
+          maxLightUploadBytes: Schema.optionalKey(
+            nonNegativeInt.annotate({ description: "Maximum submitted direct light table bytes" }),
+          ),
+          maxLightVisibility: Schema.optionalKey(
+            Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })).annotate({
+              description:
+                "Maximum measured visible fraction at lightingPixel. Fails without a positive linear shadow control.",
+            }),
+          ),
           maxGpuMs: Schema.optionalKey(
             nonNegativeInt.annotate({
               description: "Maximum measured GPU milliseconds per frame (fails if unavailable)",
@@ -1235,7 +1271,18 @@ export function projectTools(
             nonNegativeInt.annotate({ description: "Maximum allowed >16 float shader fallbacks" }),
           ),
         }),
-        ({ source, expectedRevision, scene, steps, frames, rendered, seed, ...budgets }) =>
+        ({
+          source,
+          expectedRevision,
+          scene,
+          steps,
+          frames,
+          rendered,
+          seed,
+          lighting,
+          lightingPixel,
+          ...budgets
+        }) =>
           Effect.scoped(
             Effect.gen(function* () {
               const view = yield* openSnapshot(host, { source, expectedRevision });
@@ -1244,6 +1291,8 @@ export function projectTools(
                 steps,
                 frames,
                 rendered,
+                lighting,
+                lightingPixel,
                 seed,
                 budgets,
               });

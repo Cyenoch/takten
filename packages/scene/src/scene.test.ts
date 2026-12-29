@@ -14,7 +14,7 @@ import {
   u8,
   type World,
 } from "@takten/ecs";
-import { createApp } from "@takten/core";
+import { createApp, withCapacity } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import {
   ChildOf,
@@ -309,6 +309,76 @@ test("a prefab spawned at runtime has the same components as an instance in a sc
   expect(() => spawnPrefab(fromCode, prefab, { tail: {} })).toThrow(/has no entity "tail"/);
   fromCode.world.flush();
   expect(fromCode.world.aliveCount).toBe(entities);
+});
+
+test("a rejected scene spawn preserves the existing instance and the next entity ID", () => {
+  const scene = compileScene("room.scene", {
+    documents: documents({
+      "room.scene": { entities: { locker: { Health: { max: 6 } }, wall: {} } },
+    }),
+    registry,
+    resolveAsset,
+  });
+  const config = { maxEntities: 3, components: [Health] };
+  const world = createWorld(config);
+  const spawn = () => spawnScene(world, scene, { ownership: "caller" });
+  const first = spawn();
+  const locker = first.entities.get("locker")!;
+  world.setField(locker, Health, "max", 2);
+  const before = world.snapshot();
+  const control = createWorld(config);
+  control.restore(before);
+
+  expect(spawn).toThrow(expect.objectContaining({ code: "CAPACITY_EXCEEDED" }));
+  expect(world.aliveCount).toBe(2);
+  expect(world.getField(locker, Health, "max")).toBe(2);
+  expect(world.isAlive(first.entities.get("wall")!)).toBe(true);
+  expect(world.snapshot()).toEqual(before);
+  expect(world.restoreCount).toBe(0);
+  expect(world.spawn()).toBe(control.spawn());
+});
+
+test("a scene checks all sparse rows against the receiving World before adding any part", () => {
+  const Item = defineComponent("Item", { count: u32() }, { storage: "sparse", capacity: 3 });
+  const registry = new ComponentRegistry().register(Item);
+  const file = "items.scene";
+  const room = { entities: { right: { Item: { count: 2 } }, left: { Item: { count: 1 } } } };
+  const scene = compileScene(file, {
+    documents: new Map([[file, parseDocument(JSON.stringify(room), file, registry)]]),
+    registry,
+    resolveAsset,
+  });
+  const world = createWorld({
+    maxEntities: 3,
+    components: [withCapacity("inventory", "items", Item, 2)],
+  });
+  const held = world.spawn();
+  world.add(held, Item);
+  const before = world.snapshot();
+  const added: number[] = [];
+  world.onAdd(Item, (w, id) => added.push(w.getField(id, Item, "count")));
+
+  expect(() => spawnScene(world, scene)).toThrow(
+    expect.objectContaining({
+      code: "CAPACITY_EXCEEDED",
+      message: expect.stringMatching(/items\.scene.*right/),
+      capacity: expect.objectContaining({
+        kind: "component",
+        name: "Item",
+        required: 3,
+        available: 2,
+      }),
+    }),
+  );
+  expect(added).toEqual([]);
+  expect(world.snapshot()).toEqual(before);
+
+  world.remove(held, Item);
+  const spawned = spawnScene(world, scene);
+  expect(added).toEqual([1, 2]);
+  const larger = createWorld({ maxEntities: 3, components: [Item] });
+  larger.add(larger.spawn(), Item);
+  expect(spawnScene(larger, scene).entities).toEqual(spawned.entities);
 });
 
 test("scene and prefab teardown follows their members even after a part is reparented", () => {

@@ -3,6 +3,8 @@ import { ShaderChecker, SPATIAL_BUILTINS, SURFACE_INPUTS } from "./check";
 import { emitTargetCode } from "./emit";
 import { tokenizeWgsl } from "./lex";
 import { parseCommentDirectives, ShaderParser } from "./parse";
+import { shoreLibrary } from "./shore";
+import { terrainLibrary } from "./terrain";
 import {
   computePackedParamLayout,
   computeStd140Layout,
@@ -51,7 +53,18 @@ export function compileShaderProgram(
 ): CompiledShader {
   const { tokens, lineComments } = tokenizeWgsl(source, file);
   const commentDirs = parseCommentDirectives(lineComments, file);
-  const parser = new ShaderParser(tokens, file);
+  const { library } = commentDirs;
+  // Map library diagnostics to the directive and retain the original lines for user code.
+  let programTokens = tokens;
+  if (library) {
+    const text = library.name === "shore" ? shoreLibrary : terrainLibrary;
+    const extra = tokenizeWgsl(text, file).tokens.map((token) => ({
+      ...token,
+      line: library.line,
+    }));
+    programTokens = [...tokens.slice(0, -1), ...extra];
+  }
+  const parser = new ShaderParser(programTokens, file);
   const program = parser.parseProgram();
 
   const name =
@@ -64,6 +77,12 @@ export function compileShaderProgram(
   const uniformsMap: Record<string, UniformType> = {};
   const uniformLines: Record<string, number> = {};
   const declarations = [...commentDirs.uniforms, ...program.uniforms];
+  if (library?.name === "terrain" && declarations.length !== 1)
+    throw new ShaderCompileError(
+      file,
+      library.line,
+      "terrain settings come from TerrainSurface3D, remove additional uniforms",
+    );
   for (const [index, decl] of declarations.entries()) {
     if (Object.hasOwn(uniformsMap, decl.name)) {
       throw new ShaderCompileError(
@@ -127,6 +146,8 @@ export function compileShaderProgram(
     );
     const spatial = checker.spatialInputs;
     if (spatial && pbr) {
+      if (spatial.tint)
+        throw new ShaderCompileError(file, 1, "surfaceTint requires an unlit surface");
       if (spatial.color || spatial.depth)
         throw new ShaderCompileError(
           file,

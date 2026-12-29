@@ -11,6 +11,7 @@ import {
 import {
   Button,
   ColorInput,
+  dragValue,
   FieldLabel,
   FieldList,
   IconButton,
@@ -23,7 +24,7 @@ import {
   TextInput,
 } from "../../ui";
 import { color, font, radius, space } from "../../ui/tokens.stylex";
-import { dragValue, NumberControl, Options, styles, words } from "./controls";
+import { NumberControl, Options, styles, words } from "./controls";
 
 import { uniqueId } from "./model";
 

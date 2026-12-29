@@ -4,6 +4,7 @@ import {
   Matrix4,
   OrthographicCamera,
   PerspectiveCamera,
+  PointLight,
   Sphere,
   SpotLight,
   Vector3,
@@ -55,6 +56,41 @@ for (const [name, renderer] of [
       }
     },
   );
+
+  test(name + " admits lights using the cropped camera and its actual far plane", () => {
+    const lights = new ViewLights();
+    const camera = new PerspectiveCamera(90, 2, 0.001, 100000);
+    camera.setViewOffset(128, 64, 64, 0, 64, 64);
+    camera.position.set(4, 0, 8);
+    camera.rotateY(Math.PI / 2);
+    camera.updateMatrixWorld();
+    prepareSpatialCamera(camera, renderer);
+    const view = new Frustum().setFromProjectionMatrix(
+      new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse),
+      camera.coordinateSystem,
+      camera.reversedDepth,
+    );
+    const admitted = (light: PointLight | SpotLight) => {
+      lights.beginView(camera);
+      light.visible = true;
+      lights.addLocal(light, camera, view, 0, light.id, 0, false);
+      lights.admitLocal("low", 1);
+      return light.visible;
+    };
+    const point = new PointLight(0xffffff, 1, 1);
+    point.position.set(1, 0, -camera.far - 1).applyMatrix4(camera.matrixWorld);
+    expect(admitted(point)).toBe(true);
+    point.position.set(1, 0, -camera.far - 1.001).applyMatrix4(camera.matrixWorld);
+    expect(admitted(point)).toBe(false);
+    const spot = new SpotLight(0xffffff, 1, 4, 0.1);
+    spot.position.set(-1, 0, -2).applyMatrix4(camera.matrixWorld);
+    spot.target.position.set(-1, 0, -3).applyMatrix4(camera.matrixWorld);
+    expect(admitted(spot)).toBe(false);
+    spot.target.position.set(1, 0, -3).applyMatrix4(camera.matrixWorld);
+    expect(admitted(spot)).toBe(true);
+    point.dispose();
+    spot.dispose();
+  });
 
   test(name + " keeps upstream casters for each receiver slice and follows camera cuts", () => {
     const shadow = new CascadedShadow(2, renderer.coordinateSystem === WebGPUCoordinateSystem);
@@ -129,6 +165,7 @@ test("a spot keeps the off-screen path to a receiver but skips casters beside th
   const spot = new SpotLight(0xffffff, 1, 6, Math.PI / 4);
   spot.position.set(0, 4, 2);
   spot.updateMatrixWorld();
+  lights.beginView(view);
   lights.addLocal(spot, view, frustum, 0, spot.id, 0, true);
   expect(lights.admitLocal("high", 1).casters).toBe(1);
   spot.shadow.updateMatrices(spot);

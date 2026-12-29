@@ -863,18 +863,19 @@ export class SparseStore<
     return this.countView[0] as number;
   }
 
-  /** The row the next `claimRow` takes; the caller writes it first. Throws when full. */
-  nextRow(): number {
+  /** The next unclaimed row. Throws if the requested rows would exceed capacity. */
+  nextRow(additional = 1, blueprint?: string): number {
     const count = this.countView[0] as number;
-    if (count >= this.capacity) {
+    if (count + additional > this.capacity) {
+      const context = blueprint === undefined ? "" : ` while spawning "${blueprint}"`;
       throw new EcsError(
         "CAPACITY_EXCEEDED",
-        `Sparse component "${this.def.name}" capacity (${this.capacity}) exceeded`,
+        `Sparse component "${this.def.name}" capacity (${this.capacity}) exceeded${context}`,
         {
           capacity: {
             kind: "component",
             name: this.def.name,
-            required: this.capacity + 1,
+            required: count + additional,
             available: this.capacity,
             capacity: this.capacity,
             unit: "count",

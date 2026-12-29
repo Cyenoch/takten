@@ -1,14 +1,20 @@
+import { Camera3D } from "@takten/camera";
 import type { EntityId, World } from "@takten/ecs";
 import { Time, type App } from "@takten/core";
 import type { LightGroup } from "@takten/light2d";
 import {
   buildRenderGraph,
+  isSpatialDisplayPass,
+  spatialCameraPost,
+  type SpatialAA,
+  type SpatialCameraPost,
   planPost,
   planPostInto,
   POST_EFFECTS,
   postChain,
   postEffects,
   qualityRenderProfile,
+  RenderTarget2D,
   showsLayer,
   worldOfCamera,
   type CompiledRenderGraph,
@@ -41,7 +47,7 @@ import {
   type Renderer,
   type RenderTexture,
   type Texture,
-  type TextureSource,
+  TextureSource,
   type TEXTURE_FORMATS,
   type UniformGroup,
   type WebGLRenderer,
@@ -90,7 +96,7 @@ export interface ViewOutput {
   };
 }
 
-type PaintSpatial = (target: Texture, linearHdr: boolean) => void;
+type PaintSpatial = (target: Texture, linearOutput: boolean, post: SpatialCameraPost) => void;
 export type WithSpatialSamples = (samples: number, paint: PaintSpatial) => void;
 
 export interface CompositorOptions {
@@ -101,7 +107,8 @@ export interface CompositorOptions {
     view: View3D,
     out: ViewOutput,
     target: Texture,
-    linearHdr?: boolean,
+    linearOutput: boolean,
+    post: SpatialCameraPost,
   ) => void;
   readonly app: App;
   readonly layers: Layers;
@@ -135,6 +142,9 @@ interface GroupFrameData {
 
 interface ViewFrameState {
   paintSpatial?: PaintSpatial | undefined;
+  post?: SpatialCameraPost;
+  requestedAA: SpatialAA;
+  missingShader: boolean;
   view: View;
   out: ViewOutput;
   pixelRatio: number;
@@ -356,40 +366,50 @@ export class Compositor {
           const q = of.query(def);
           for (let i = 0, n = q.count(); i < n; i++) cameras.add(q.seek(i));
         }
-        return [...cameras].flatMap((camera) => [
-          postChain(of, camera, tier),
-          postEffects(of, camera),
-        ]);
+        return [...cameras].flatMap((camera) => {
+          const spatial =
+            !!this.options.drawSpatial &&
+            of.componentCount(Camera3D) > 0 &&
+            of.has(camera, Camera3D);
+          const active = postChain(of, camera, tier);
+          const all = postEffects(of, camera);
+          return [active, all].map((passes) => ({
+            spatial,
+            passes: spatial ? passes.filter(isSpatialDisplayPass) : passes,
+          }));
+        });
       });
-      const hasPost = chains.some((chain) => chain.length > 0);
+      const hasPost = chains.some(({ passes }) => passes.length > 0);
       const targets = hasPost ? [canvas, this.picture(tier, this.options.antialias)] : [canvas];
-      const inPost = chains.flat().map((e) => e.kind === "shader" && shaderOf(e.shader));
+      const inPost = chains
+        .flatMap(({ passes }) => passes)
+        .map((e) => e.kind === "shader" && shaderOf(e.shader));
       const onSprites = [...defs]
         .filter((d) => !inPost.includes(d))
         .map((d) => (isBatchedSpriteShader(d) ? new RunQuads(d) : createMeshShaderWarmup(d)));
       const groupPipe = canvasGroupPipe(this.renderer);
-      const spatialLinearWarmup =
-        this.options.drawSpatial !== undefined &&
-        qualityRenderProfile(tier, this.options.halfFloat).linearHdr;
-      const drawables = [
-        ...(this.renderer.name === "webgpu" && hasPost && this.options.drawSpatial
-          ? spatialBatchDrawables(this.renderer, this.picture(tier, false))
-          : []),
+      const drawables: Drawable[] = [
         ...targets.flatMap((target) => [
           ...batchDrawables(this.renderer, target),
           ...onSprites.map((quads) => quads.into(target)),
           ...(groupPipe ? [groupPipe.into(target)] : []),
           ...(this.lights?.drawables(tier, target) ?? []),
         ]),
-        ...chains.flatMap((chain) => {
-          const planned = planPost(chain);
-          const list = this.post.drawables(planned, canvas, tier);
-          if (spatialLinearWarmup && planned.length > 0) {
-            list.push(...this.post.drawables(planned, canvas, tier, true).slice(0, 1));
-          }
-          return list;
-        }),
+        ...chains.flatMap(({ passes, spatial }) =>
+          this.post.drawables(planPost(passes), canvas, tier, spatial),
+        ),
       ];
+      if (this.renderer.name === "webgpu" && this.options.drawSpatial) {
+        drawables.push(...spatialBatchDrawables(this.renderer, canvas));
+        if (hasPost)
+          drawables.push(...spatialBatchDrawables(this.renderer, this.picture(tier, false, "3d")));
+        if (worlds.some((of) => of.query(RenderTarget2D).count() > 0)) {
+          // Match the texture loader's RenderTexture defaults, independent of the canvas.
+          const { format, antialias } = TextureSource.defaultOptions;
+          const output = this.targets.get("aa.output", { width: 1, height: 1, format, antialias });
+          drawables.push(...spatialBatchDrawables(this.renderer, output));
+        }
+      }
       // One after the other: where compiling holds up the page, a loading screen can move in between.
       const release =
         this.renderer.name === "webgpu" ? this.targets.retainForWarmup(drawables) : undefined;
@@ -423,6 +443,7 @@ export class Compositor {
 
   draw(view: View, out: ViewOutput): ViewPlan {
     const plan = this.acquireViewPlan(view, out);
+    plan.frameState.requestedAA = "off";
     if (
       (typeof ENGINE_SPATIAL_AA === "undefined" || ENGINE_SPATIAL_AA) &&
       this.filter &&
@@ -430,6 +451,7 @@ export class Compositor {
     ) {
       const filter = this.filter;
       const requested = filter.mode(view, out.destination);
+      plan.frameState.requestedAA = requested;
       if (requested === "auto" && this.options.antialias) {
         // Destination readers (including overlays) can disable MSAA for this view alone.
         this.options.withSamples!(view, out, (samples, paint) => {
@@ -514,14 +536,32 @@ export class Compositor {
       state.stages,
       plan.passScratch,
       plan.postPassPool,
+      view.kind === "3d",
     );
     state.readyStages.length = 0;
-    for (let i = 0; i < state.stages.length; i++) {
-      const stage = state.stages[i]!;
-      if (this.post.isReady(stage)) state.readyStages.push(stage);
+    state.missingShader = false;
+    for (const stage of state.stages) {
+      if (this.post.isReady(stage)) {
+        state.readyStages.push(stage);
+      } else {
+        state.missingShader = true;
+        // An unloaded reader must not suppress the color operations fused into its pass.
+        if (stage.colors.length)
+          state.readyStages.push({ reader: undefined, colors: stage.colors });
+      }
     }
 
-    const profile = qualityRenderProfile(this.tier, this.options.halfFloat);
+    const profile = qualityRenderProfile(this.tier, this.options.halfFloat, view.kind);
+    if (view.kind === "3d") {
+      state.post = spatialCameraPost(
+        app.world,
+        view,
+        this.tier,
+        Math.max(1, Math.round(state.height * state.pixelRatio)),
+        profile.linearHdr,
+        plan.passScratch,
+      );
+    }
     const outFormat = out.format ?? "rgba8unorm";
     const hasPost = state.stages.length > 0;
     const tokens = this.tokensScratch;
@@ -574,7 +614,7 @@ export class Compositor {
       }
     }
     const readyCount = state.readyStages.length;
-    const linearInput = view.kind === "3d" && profile.linearHdr && readyCount > 0;
+    const linearInput = view.kind === "3d" && readyCount > 0;
     const picPxW = Math.max(1, Math.round(state.width * state.pixelRatio));
     const picPxH = Math.max(1, Math.round(state.height * state.pixelRatio));
     for (let k = 0; k < readyCount; k++) {
@@ -981,6 +1021,8 @@ export class Compositor {
         height: vp.height,
         time: 0,
         tier: this.tier,
+        requestedAA: "off",
+        missingShader: false,
         groups: undefined,
         grid: undefined,
         clear: out.clear,
@@ -1029,6 +1071,7 @@ export class Compositor {
             height: fullSpec.height,
             resolution: fullSpec.resolution,
             format: profile.hdrFormat,
+            encoding: state.view.kind === "3d" && state.readyStages.length ? "linear" : "srgb",
             scaleMode: "linear",
             antialias:
               state.view.kind === "3d"
@@ -1247,8 +1290,7 @@ export class Compositor {
         }
       };
 
-      const linearHdr3d =
-        state.view.kind === "3d" && profile.linearHdr && state.readyStages.length > 0;
+      const linearSpatial = state.view.kind === "3d" && state.readyStages.length > 0;
 
       if (state.view.kind === "3d") {
         const { drawSpatial } = this.options;
@@ -1266,8 +1308,8 @@ export class Compositor {
               (typeof ENGINE_SPATIAL_AA === "undefined" || ENGINE_SPATIAL_AA) &&
               state.paintSpatial
             )
-              state.paintSpatial(target, linearHdr3d);
-            else drawSpatial(view, out, target, linearHdr3d);
+              state.paintSpatial(target, linearSpatial, state.post!);
+            else drawSpatial(view, out, target, linearSpatial, state.post!);
           },
         });
         emitFeatures("afterOpaque");
@@ -1343,9 +1385,10 @@ export class Compositor {
                   height: fullSpec.height,
                   resolution: fullSpec.resolution,
                   format: profile.hdrFormat,
+                  encoding: linearSpatial ? "linear" : "srgb",
                   scaleMode: "linear",
                 });
-            const cs = stageColorSpace(profile.linearHdr, k, readyCount, linearHdr3d);
+            const cs = stageColorSpace(profile.linearHdr, k, readyCount, linearSpatial);
             const stageFrom = fromHandle;
             const stageIndex = k;
             const stageDither = isFinal && profile.dither && (!aa || !this.options.halfFloat);
@@ -1579,12 +1622,12 @@ export class Compositor {
   }
 
   /** What a view with post effects is drawn into first. */
-  private picture(tier: QualityTier, antialias: boolean): Texture {
+  private picture(tier: QualityTier, antialias: boolean, kind: "2d" | "3d" = "2d"): Texture {
     return this.targets.get("picture", {
       width: 1,
       height: 1,
       resolution: 1,
-      format: qualityRenderProfile(tier, this.options.halfFloat).hdrFormat,
+      format: qualityRenderProfile(tier, this.options.halfFloat, kind).hdrFormat,
       antialias,
     });
   }

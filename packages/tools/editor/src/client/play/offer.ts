@@ -4,7 +4,7 @@ import type { EditorService } from "../editor";
 import { t } from "../messages";
 import { Store } from "../store";
 import { UserError } from "../userError";
-import type { PlayEdit, PlayEdits } from "./edits";
+import { stageClearEdits, type PlayEdit, type PlayEdits } from "./edits";
 import { isWanted, keepCommands, keepGroups, type KeepGroup, type KeepRow } from "./keep";
 import { changedFields } from "./live";
 
@@ -99,8 +99,16 @@ export class WriteBack extends Store<WriteState> {
     });
     const nothing = () => {};
     if (this.groups(changes).length === 0) editor.report(new UserError(t.play.nothingToWrite));
-    else
-      this.set({ ...closed, offer: { changes, leaving: null, decided: nothing, back: nothing } });
+    else this.present({ changes, leaving: null, decided: nothing, back: nothing });
+  }
+
+  private present(offer: Offer): void {
+    try {
+      this.set({ ...closed, offer });
+    } catch (error) {
+      if (this.state.offer === offer) this.cancel(offer);
+      throw error;
+    }
   }
 
   /**
@@ -112,21 +120,19 @@ export class WriteBack extends Store<WriteState> {
       back();
       return;
     }
+    // Only edits recovered after a reload have no running session to retire them.
+    const confirm = () => {
+      if (!leaving) stageClearEdits(this.edits)?.((error) => this.editor.report(error));
+      decided();
+    };
     const groups = this.groups(null);
     // A saved edit still belongs to the attempt, even when its value matches the project.
     if (groups.length > 0 || (leaving?.to === "inspect" && this.edits.state.list.length > 0)) {
-      this.set({ ...closed, offer: { changes: null, leaving, decided, back } });
+      this.present({ changes: null, leaving, decided: confirm, back });
       return;
     }
     if (leaving?.to === "inspect") return back();
-    this.clearLeavingRun(leaving);
-    decided();
-  }
-
-  /** Other transitions own their edits until the run actually changes. */
-  private clearLeavingRun(leaving: Leaving | null): void {
-    if (!leaving || leaving.to === "stop" || leaving.to === "restart")
-      this.edits.set({ list: [], ops: [] });
+    confirm();
   }
 
   /** The page was loaded again while the game ran: asks as soon as the documents are there. Returns how to stop it. */
@@ -182,24 +188,24 @@ export class WriteBack extends Store<WriteState> {
   async write(): Promise<void> {
     const { offer, writing } = this.state;
     if (!offer || writing) return;
+    const pending = this.edits.state;
     let done = false;
     try {
-      const lock = this.readOnlyReason?.();
-      if (lock) throw new UserError(lock);
       const rows = this.chosen(this.groups(offer.changes)).flatMap((group) => group.rows);
       if (rows.length === 0) return;
+      const revision = this.runRevision?.();
       this.set({ writing: true });
-      done = await this.editor.sendAll(
-        "play.writeBack",
-        keepCommands(this.editor, rows),
-        this.runRevision?.(),
-      );
+      // A listener can close the run or undo a field before the request is sent.
+      if (this.state.offer !== offer || this.edits.state !== pending) return;
+      const lock = this.readOnlyReason?.();
+      if (lock) throw new UserError(lock);
+      done = await this.editor.sendAll("play.writeBack", keepCommands(this.editor, rows), revision);
     } catch (error) {
       this.editor.report(error);
     } finally {
       if (this.state.offer === offer) this.set({ writing: false });
     }
-    if (this.state.offer !== offer) return;
+    if (this.state.offer !== offer || this.edits.state !== pending) return;
     // Saving changes the project's revision. The prepared import belongs to the old one.
     if (offer.leaving?.to === "import" || (done && offer.leaving?.to === "inspect")) this.back();
     else if (done) this.finish();
@@ -208,23 +214,43 @@ export class WriteBack extends Store<WriteState> {
   finish(): void {
     const { offer, writing } = this.state;
     if (!offer || writing) return;
-    if (offer.changes === null) this.clearLeavingRun(offer.leaving);
-    this.set(closed);
+    const pending = this.edits.state;
+    try {
+      this.set(closed);
+    } catch (error) {
+      // A failed dismissal must release a waiting import without accepting the replacement.
+      offer.back();
+      throw error;
+    }
+    if (this.state.offer || this.edits.state !== pending) return offer.back();
     offer.decided();
   }
 
   back(): void {
     const { offer, writing } = this.state;
     if (!offer || writing || !canGoBack(offer)) return;
-    this.set(closed);
-    offer.back();
+    this.cancel(offer);
+  }
+
+  /** Invalidate the closing run's dialog before its first cleanup callback. */
+  dismissRun() {
+    const { offer } = this.state;
+    if (offer && canGoBack(offer)) return this.stage(closed);
+    return undefined;
   }
 
   /** A stopped or superseded import must also release a candidate waiting for a write. */
   cancelImport(): void {
     const { offer } = this.state;
     if (offer?.leaving?.to !== "import") return;
-    this.set(closed);
-    offer.back();
+    this.cancel(offer);
+  }
+
+  private cancel(offer: Offer): void {
+    try {
+      this.set(closed);
+    } finally {
+      offer.back();
+    }
   }
 }

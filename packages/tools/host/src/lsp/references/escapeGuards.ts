@@ -13,6 +13,7 @@ import {
   isDeclarationName,
   isInTypePosition,
   unwrapOuterParensAndSatisfies,
+  valueBranches,
   type CheckerState,
   type ServiceScopeEntry,
 } from "./constants";
@@ -23,7 +24,7 @@ export type ServiceKind =
   | "i18n"
   | "text"
   | "tables"
-  | { readonly loadedTable: string }
+  | { readonly loadedTables: readonly string[] }
   | {
       readonly holderSyms: ReadonlySet<TsSymbol>;
       readonly holderEntries: readonly ServiceScopeEntry[];
@@ -66,7 +67,7 @@ export function createEscapeGuardChecker(env: EscapeGuardEnv) {
     isI18nType,
     isTextApiType,
     isTablesServiceType,
-    resolveLoadedTableName,
+    resolveLoadedTables,
     resolveServiceHolderInfo,
   } = classifiers;
   const { isConstBindingDecl, sourceFileOfNode, isMutationTarget } = provenance;
@@ -89,8 +90,9 @@ export function createEscapeGuardChecker(env: EscapeGuardEnv) {
     if (serviceKind === "i18n") return isI18nType(checker, type);
     if (serviceKind === "text") return isTextApiType(checker, type);
     if (serviceKind === "tables") return isTablesServiceType(checker, type);
-    if ("loadedTable" in serviceKind) {
-      return (await resolveLoadedTableName(checker, type)) === serviceKind.loadedTable;
+    if ("loadedTables" in serviceKind) {
+      const owners = await resolveLoadedTables(checker, type);
+      return serviceKind.loadedTables.every((table) => owners?.tables.includes(table));
     }
     const targetInfo = await resolveServiceHolderInfo(checker, type);
     return Boolean(targetInfo && targetInfo.syms.every((s) => serviceKind.holderSyms.has(s)));
@@ -772,11 +774,7 @@ export function createEscapeGuardChecker(env: EscapeGuardEnv) {
     while (
       ast.isAwaitExpression(checkParent) ||
       ast.isYieldExpression(checkParent) ||
-      (ast.isConditionalExpression(checkParent) &&
-        (checkParent.whenTrue === checkChild || checkParent.whenFalse === checkChild)) ||
-      (ast.isBinaryExpression(checkParent) &&
-        (checkParent.operatorToken.kind === ast.SyntaxKind.BarBarToken ||
-          checkParent.operatorToken.kind === ast.SyntaxKind.QuestionQuestionToken))
+      valueBranches(checkParent, ast)?.includes(checkChild)
     ) {
       checkChild = unwrapOuterParensAndSatisfies(checkParent, ast);
       if (!checkChild.parent) return;
@@ -796,14 +794,14 @@ export function createEscapeGuardChecker(env: EscapeGuardEnv) {
     const initIsText = hasValidType && !initIsI18n && (await isTextApiType(checker, type));
     const initIsTables =
       hasValidType && !initIsI18n && !initIsText && (await isTablesServiceType(checker, type));
-    const initLoadedTable =
+    const loadedTables =
       hasValidType && !initIsI18n && !initIsText && !initIsTables
-        ? await resolveLoadedTableName(checker, type, node)
-        : null;
+        ? (await resolveLoadedTables(checker, type, node))?.tables
+        : undefined;
 
     let holderEntries: readonly ServiceScopeEntry[] | null = null;
     let holderSyms: ReadonlySet<TsSymbol> | null = null;
-    if (!initIsI18n && !initIsText && !initIsTables && !initLoadedTable) {
+    if (!initIsI18n && !initIsText && !initIsTables && !loadedTables?.length) {
       if (hasValidType) {
         const holderInfo = await resolveServiceHolderInfo(checker, type);
         if (holderInfo) {
@@ -836,8 +834,8 @@ export function createEscapeGuardChecker(env: EscapeGuardEnv) {
         ? "text"
         : initIsTables
           ? "tables"
-          : initLoadedTable
-            ? { loadedTable: initLoadedTable }
+          : loadedTables?.length
+            ? { loadedTables }
             : { holderSyms: holderSyms!, holderEntries: holderEntries! };
 
     if (
@@ -904,14 +902,16 @@ export function createEscapeGuardChecker(env: EscapeGuardEnv) {
         "Tables service instance escapes local direct usage",
         node,
       );
-    } else if (initLoadedTable) {
-      addUnknown(
-        "table-rows",
-        "table-escape",
-        `LoadedTable "${initLoadedTable}" instance escapes local direct usage`,
-        node,
-        initLoadedTable,
-      );
+    } else if (loadedTables?.length) {
+      for (const table of loadedTables) {
+        addUnknown(
+          "table-rows",
+          "table-escape",
+          `LoadedTable "${table}" instance escapes local direct usage`,
+          node,
+          table,
+        );
+      }
     } else if (holderEntries) {
       for (const entry of holderEntries) {
         if (entry.scope === "messages") {

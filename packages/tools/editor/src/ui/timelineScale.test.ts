@@ -47,6 +47,7 @@ test("rulerStepTick and drawRuler prevent adjacent step-label collisions on shor
       line: "#333",
       accent: "#09f",
       accentSoft: "#09f2",
+      onAccent: "#fff",
       field: "#111",
       panel: "#222",
       font: "11px sans-serif",

@@ -15,6 +15,7 @@ import type { SkinDoc } from "./skinDoc";
 import type { SkinSetDoc } from "./skinSetDoc";
 import type { ModelBindingData } from "./modelData";
 import type { LoopMode } from "./time";
+import type { TimelineDoc } from "./timeline";
 
 // What games load. `@takten/animation/documents` makes it from the files the tools edit.
 
@@ -77,7 +78,13 @@ export type SkinSetData = SkinSetDoc & {
   readonly kind: "skinSet";
 };
 
-export type AnimationData = ClipData | MachineData | SkinData | SkinSetData;
+export interface TimelineData {
+  readonly version: typeof ANIMATION_DATA_VERSION;
+  readonly kind: "timeline";
+  readonly doc: TimelineDoc;
+}
+
+export type AnimationData = ClipData | MachineData | SkinData | SkinSetData | TimelineData;
 
 /** Throws unless `raw` is compiled data of this engine's version and of the kind expected. */
 export function checkData<K extends AnimationData["kind"]>(

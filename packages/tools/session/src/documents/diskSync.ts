@@ -18,7 +18,7 @@ import {
 } from "@takten/scene";
 import type { FileIdentity } from "@takten/tools-host";
 
-import type { ProjectFiles } from "../files";
+import type { DocumentRead, ProjectFiles } from "../files";
 import { merge, openPlaces, settled, valueAt, withValues, type Content, type Path } from "../merge";
 import type { ProjectAuthoring } from "../registry";
 import {
@@ -35,6 +35,7 @@ import {
   OutdatedError,
   parseText,
   readText,
+  readTextWithIdentity,
   safeSpelling,
   samePlace,
   serializeContent,
@@ -52,8 +53,7 @@ import {
 } from "./types";
 
 export interface InitialDiskScan {
-  readonly texts: Map<string, string>;
-  readonly identities: Map<string, FileIdentity | null>;
+  readonly reads: Map<string, DocumentRead>;
   readonly documents: Map<string, SourceDocument>;
   readonly data: Map<string, DataRoot>;
   readonly broken: Map<string, readonly DocumentIssue[]>;
@@ -66,8 +66,7 @@ export function scanInitialDocuments(
   authoring: ProjectAuthoring,
 ): InitialDiskScan {
   const { registry } = authoring;
-  const texts = new Map<string, string>();
-  const identities = new Map<string, FileIdentity | null>();
+  const reads = new Map<string, DocumentRead>();
   const documents = new Map<string, SourceDocument>();
   const data = new Map<string, DataRoot>();
   const broken = new Map<string, readonly DocumentIssue[]>();
@@ -82,10 +81,10 @@ export function scanInitialDocuments(
   const { files: listed, closed } = files.scan(suffixesOf(authoring));
   for (const file of listed) {
     if (!isAuthoringDocument(authoring, file)) continue;
-    const text = readText(files, file);
+    const read = readTextWithIdentity(files, file);
+    const { text } = read;
     if (text === null) continue;
-    texts.set(file, text);
-    identities.set(file, files.identityOf(file));
+    reads.set(file, read);
     attempt(file, () => {
       const content = parseText(authoring, file, text);
       if (kindOf(authoring, file)) data.set(file, content as DataRoot);
@@ -97,7 +96,7 @@ export function scanInitialDocuments(
     attempt(file, () => resolveDocument(documents, registry, file));
   }
   for (const file of broken.keys()) documents.delete(file);
-  return { texts, identities, documents, data, broken, closed };
+  return { reads, documents, data, broken, closed };
 }
 
 export function conflictOf(ctx: DocumentsContext, file: string): DiskConflict | null {
@@ -178,6 +177,12 @@ export function settle(
   return settled(mergeModeOf(ctx.authoring, record.sessionPath), base, disk, open);
 }
 
+export function diskTexts(ctx: DocumentsContext): Map<string, string | null> {
+  const texts = new Map<string, string | null>();
+  for (const { diskPath, text } of ctx.bySession.values()) texts.set(diskPath, text);
+  return texts;
+}
+
 export function everyFile(ctx: DocumentsContext): string[] {
   const { files, closed } = ctx.project.scan(suffixesOf(ctx.authoring));
   ctx.setClosed(closed);
@@ -185,7 +190,7 @@ export function everyFile(ctx: DocumentsContext): string[] {
   return [
     ...new Set([
       ...files.filter((file) => isAuthoringDocument(ctx.authoring, file)),
-      ...[...ctx.records.values()].flatMap((r) => [r.sessionPath, r.diskPath]),
+      ...[...ctx.bySession.values()].flatMap((r) => [r.sessionPath, r.diskPath]),
     ]),
   ];
 }
@@ -197,7 +202,7 @@ export function isFolder(ctx: DocumentsContext, path: string): boolean {
   const folder = sameName(`${path}/`);
   const isInside = (file: string) => sameName(file).startsWith(folder);
   const known = [
-    ...[...ctx.records.values()].flatMap((r) => [r.sessionPath, r.diskPath]),
+    ...[...ctx.bySession.values()].flatMap((r) => [r.sessionPath, r.diskPath]),
     ...ctx.getClosed(),
   ];
   return known.some(isInside) || ctx.project.isFolder(path);
@@ -222,7 +227,11 @@ export function drainWaitingSync(ctx: DocumentsContext): void {
  * Looks at the disk again. Updates observed `diskPath` spelling (including sibling/nested records when a folder
  * changed case outside) and reads changed texts into the same file identities.
  */
-export function readDisk(ctx: DocumentsContext, paths: readonly string[]): Changed {
+export function readDisk(
+  ctx: DocumentsContext,
+  paths: readonly string[],
+  mode: "full" | "inspect" = "full",
+): Changed {
   const changed = new Map<FileId, readonly Path[]>();
   const targets = new Map<FileId, FileRecord>();
   const renamedFolders = new Set<string>();
@@ -248,17 +257,25 @@ export function readDisk(ctx: DocumentsContext, paths: readonly string[]): Chang
     if (spelled !== before) noteSpelling(record, before, spelled);
     waiting.delete(record.sessionPath);
     waiting.delete(record.diskPath);
-    const text = readText(ctx.project, record.diskPath);
-    record.identity = ctx.project.identityOf(record.diskPath);
+    let text: string | null;
+    if (mode === "inspect") {
+      const read = readTextWithIdentity(ctx.project, record.diskPath, record.diskRead);
+      record.diskRead = read;
+      record.identity = read.identity;
+      text = read.text;
+    } else {
+      text = readText(ctx.project, record.diskPath);
+      record.identity = ctx.project.identityOf(record.diskPath);
+    }
     if (text === record.text) continue;
     changed.set(record.id, openIn(ctx, record));
     record.failure = undefined;
     record.externalGen++;
-    take(ctx, record, text);
+    take(ctx, record, text, record.identity);
   }
   // Propagate observed folder case changes to every tracked record inside those folders (including nested ones).
   if (renamedFolders.size > 0) {
-    for (const record of ctx.records.values()) {
+    for (const record of ctx.bySession.values()) {
       if (targets.has(record.id)) continue;
       const folded = sameName(record.diskPath);
       if (![...renamedFolders].some((prefix) => folded.startsWith(prefix))) continue;
@@ -286,14 +303,19 @@ export function openIn(ctx: DocumentsContext, record: FileRecord): readonly Path
 }
 
 /** Incorporates a newly read disk text into `record`. */
-export function take(ctx: DocumentsContext, record: FileRecord, text: string | null): void {
+export function take(
+  ctx: DocumentsContext,
+  record: FileRecord,
+  text: string | null,
+  identity: FileIdentity | null = text === null ? null : ctx.project.identityOf(record.diskPath),
+): void {
   const file = record.sessionPath;
   const { disk, theirs, issues } = parseDiskText(ctx, file, text);
   ctx.invalidateState();
   const gone =
     disk !== undefined && issues.length === 0 ? newlyMovedNames(ctx, record, disk) : undefined;
   record.text = text;
-  record.identity = text === null ? null : ctx.project.identityOf(record.diskPath);
+  record.identity = identity;
   record.disk = disk;
   record.theirs = theirs;
   record.issues = issues;
@@ -344,13 +366,13 @@ export function takeOver(ctx: DocumentsContext, changed: Changed): void {
     .filter((id): id is FileId => id !== undefined);
   const ids = [...new Set([...changed.keys(), ...invalidIds])];
   for (const id of ids) {
-    const record = ctx.records.get(id);
+    const record = ctx.byId.get(id);
     if (record && record.issues.length > 0) take(ctx, record, record.text);
   }
   const { merged, around } = together(ctx, ids, changed);
-  const before = new Map(ids.map((id) => [id, ctx.records.get(id)?.base]));
+  const before = new Map(ids.map((id) => [id, ctx.byId.get(id)?.base]));
   const writes = ids.flatMap((id) => {
-    const record = ctx.records.get(id);
+    const record = ctx.byId.get(id);
     if (!record) return [];
     const file = record.sessionPath;
     const editor = ctx.content(file);
@@ -377,7 +399,7 @@ export function takeOver(ctx: DocumentsContext, changed: Changed): void {
     }
   }
   for (const id of ids) {
-    const record = ctx.records.get(id);
+    const record = ctx.byId.get(id);
     if (!record) continue;
     ctx.remember(record, before.get(id));
     if (!ctx.isUnsaved(record.sessionPath)) record.pending.clear();
@@ -395,7 +417,7 @@ export function takeOver(ctx: DocumentsContext, changed: Changed): void {
 function together(ctx: DocumentsContext, ids: readonly FileId[], changed: Changed) {
   const merged = new Map<FileId, Content | undefined>();
   for (const id of ids) {
-    const record = ctx.records.get(id);
+    const record = ctx.byId.get(id);
     if (!record) continue;
     const { base, disk, issues, sessionPath: file } = record;
     const editor = ctx.content(file);
@@ -409,7 +431,7 @@ function together(ctx: DocumentsContext, ids: readonly FileId[], changed: Change
   for (;;) {
     const around = documentsWith(ctx, merged);
     const wrong = [...merged].filter(([id, next]) => {
-      const record = ctx.records.get(id);
+      const record = ctx.byId.get(id);
       if (!record || !next) return false;
       const sides = [ctx.content(record.sessionPath), record.disk].filter((side) => !!side);
       return !isSound(ctx, record.sessionPath, next, sides, around);
@@ -426,7 +448,7 @@ function documentsWith(
 ): DocumentSet {
   let all: DocumentSet = ctx.session.documents;
   for (const [id, content] of merged) {
-    const record = ctx.records.get(id);
+    const record = ctx.byId.get(id);
     if (!record || isDataFile(ctx.authoring, record.sessionPath)) continue;
     const file = record.sessionPath;
     const next = new Map(all);

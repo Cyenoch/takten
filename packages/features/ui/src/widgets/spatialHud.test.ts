@@ -377,6 +377,21 @@ describe("Spatial Follow, Offscreen indicators, and FloatingNumbers (Change #11)
     expect(pointerState().angle).toBeLessThan(0);
     expect(pointerState().angle).toBeGreaterThan(-Math.PI / 2);
 
+    // Avoidance depends on the final drawn extents, including parent motion.
+    const projected = projectUnclipped3D(currentView, { x: 14, y: 6, z: -10 });
+    if (projected.kind !== "outside") throw new Error("expected a point beyond the safe corner");
+    offscreenNode.parent!.animate({ scale: [1, 2] }, { duration: 0.1, ease: "linear" });
+    for (let i = 0; i < 6; i++) {
+      const count = reported.length;
+      app.frame(STEP);
+      const r = ui.rectOf(offscreenNode);
+      const angle = Math.atan2(projected.y - r.y - r.height / 2, projected.x - r.x - r.width / 2);
+      expect(reported.length).toBe(count + 1);
+      expect(reported.at(-1)!.angle).toBeCloseTo(angle, 8);
+      expect(pointerState().angle).toBeCloseTo(angle, 8);
+    }
+    offscreenNode.parent!.animate({ scale: 1 }, "none");
+
     // 2. Directly to screen right -> clockwise angle == 0.
     targetPos.set({ x: 30, y: 0, z: -10 });
     app.frame(STEP);

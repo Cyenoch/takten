@@ -16,8 +16,8 @@ export function checkFlowFields(count: number): number {
 }
 
 const FLOATS = 3;
-const WORDS = 4;
-/** By field: x, y and radius as `f64`, then layers, nodes, the step of its last use (0: free) and flags as `u32`. */
+const WORDS = 5;
+/** By field: x, y and radius as `f64`, then layers, nodes, the step of its last use (0: free) flags and floor as `u32`. */
 export const NavFlowFields = defineRawResource(
   "NavFlowFields",
   MAX_FLOW_FIELDS * (8 * FLOATS + 4 * WORDS),
@@ -31,7 +31,7 @@ export const FIELD_DRIFT = 0.2;
 /** A goal that agents have in this step. */
 interface SharedGoal extends KeyedGoal {
   key: string;
-  /** Where the agents are that still have to walk, x and y in turn. */
+  /** Where the agents are that still have to walk, in (x, y, floor) triples. */
   readonly from: number[];
   /** Lowest id of its agents. */
   first: EntityId;
@@ -48,6 +48,7 @@ class Field implements KeyedGoal {
   key = "";
   x = 0;
   y = 0;
+  floor = 0;
   radius = 0;
   layers = 0;
   /** How many of its nodes agents may know: the first ones around its goal. */
@@ -110,6 +111,7 @@ export class FlowFields {
       f.nodes = words[WORDS * i + 1] as number;
       f.lastUsed = words[WORDS * i + 2] as number;
       const flags = words[WORDS * i + 3] as number;
+      f.floor = words[WORDS * i + 4] as number;
       f.wanted = (flags & WANTED) !== 0;
       f.whole = (flags & WHOLE) !== 0;
       if (changed !== "no" && !(repairs && f.whole)) {
@@ -119,12 +121,13 @@ export class FlowFields {
     });
   }
 
-  add(agent: EntityId, walking: boolean, to: FlowGoal, x: number, y: number): void {
+  add(agent: EntityId, walking: boolean, to: FlowGoal, x: number, y: number, floor: number): void {
     let goal = this.find(to);
     if (goal === undefined) {
       goal = {
         x: to.x,
         y: to.y,
+        floor: to.floor,
         layers: to.layers,
         radius: to.radius,
         key: "",
@@ -140,7 +143,7 @@ export class FlowFields {
       else column.push(goal);
     }
     if (agent < goal.first) goal.first = agent;
-    if (walking) goal.from.push(x, y);
+    if (walking) goal.from.push(x, y, floor);
   }
 
   /** The goal, unless its agents use paths. */
@@ -149,9 +152,11 @@ export class FlowFields {
     return goal?.alone === false ? goal : undefined;
   }
 
-  private find({ x, y, layers, radius }: FlowGoal): SharedGoal | undefined {
+  private find({ x, y, floor, layers, radius }: FlowGoal): SharedGoal | undefined {
     const column = this.byX.get(x);
-    return column?.find((g) => g.y === y && g.layers === layers && g.radius === radius);
+    return column?.find(
+      (g) => g.y === y && g.floor === floor && g.layers === layers && g.radius === radius,
+    );
   }
 
   /** After all agents were added: decides which goals get a field, and how far each may spread. */
@@ -177,9 +182,17 @@ export class FlowFields {
       const moved = this.othersOf(first)[0]?.moved ?? Infinity;
       if (!same.some((goal) => this.needsField(goal, moved))) continue;
       const i = this.oldest();
-      const { x, y, layers, radius, key } = first;
+      const { x, y, floor, layers, radius, key } = first;
       const lastUsed = this.step;
-      Object.assign(fields[i] as Field, new Field(), { x, y, layers, radius, key, lastUsed });
+      Object.assign(fields[i] as Field, new Field(), {
+        x,
+        y,
+        floor,
+        layers,
+        radius,
+        key,
+        lastUsed,
+      });
       own.add(i);
       this.started++;
       for (const goal of same) goal.field = i;
@@ -218,7 +231,7 @@ export class FlowFields {
     }
     const ranked = [...byKey].map(([key, same]) => ({
       key,
-      walking: same.reduce((sum, g) => sum + g.from.length / 2, 0),
+      walking: same.reduce((sum, g) => sum + g.from.length / 3, 0),
       first: Math.min(...same.map((g) => g.first)),
     }));
     // Also decides who gets a free field first.
@@ -241,21 +254,23 @@ export class FlowFields {
   }
 
   /** Whether an agent is too close for a field with a goal that far away, and does not see its own goal either. */
-  private needsField({ x, y, layers, radius, from }: SharedGoal, moved: number): boolean {
-    for (let i = 0; i < from.length; i += 2) {
+  private needsField(goal: SharedGoal, moved: number): boolean {
+    const { x, y, from } = goal;
+    for (let i = 0; i < from.length; i += 3) {
       const ax = from[i] as number;
       const ay = from[i + 1] as number;
       const distance = detHypot(x - ax, y - ay);
       if (moved <= FIELD_DRIFT * distance) continue;
-      if (!this.seesStraight(ax, ay, { x, y, layers, radius })) return true;
+      if (!this.seesStraight(ax, ay, from[i + 2]!, goal)) return true;
     }
     return false;
   }
 
   /** Whether nothing is in the way to a goal, and nothing is shorter than a straight line over normal ground. */
-  seesStraight(x: number, y: number, goal: FlowGoal): boolean {
+  seesStraight(x: number, y: number, floor: number, goal: FlowGoal): boolean {
+    if (floor !== goal.floor) return false;
     const distance = detHypot(goal.x - x, goal.y - y);
-    const cost = this.device.trace(x, y, goal.x, goal.y, goal.layers, goal.radius);
+    const cost = this.device.trace(x, y, goal.x, goal.y, goal.layers, goal.radius, floor);
     return cost <= distance * (1 + 1e-9);
   }
 
@@ -263,7 +278,7 @@ export class FlowFields {
     const others: SharedGoal["others"] = [];
     this.fields.forEach((f, field) => {
       if (f.lastUsed === 0 || field === goal.field) return;
-      if (f.layers !== goal.layers || f.radius !== goal.radius) return;
+      if (f.floor !== goal.floor || f.layers !== goal.layers || f.radius !== goal.radius) return;
       others.push({ field, moved: detHypot(f.x - goal.x, f.y - goal.y) });
     });
     return others.sort((a, b) => a.moved - b.moved || a.field - b.field);
@@ -288,6 +303,7 @@ export class FlowFields {
     to: FlowGoal,
     x: number,
     y: number,
+    floor: number,
     spreads: boolean,
     out: FlowTarget,
   ): FlowGoal | null | undefined {
@@ -303,18 +319,18 @@ export class FlowFields {
       }
       if (field < 0) return undefined;
       const at = field === goal.field ? goal : (this.fields[field] as Field);
-      const answer = this.ask(field, at, x, y, true, out);
+      const answer = this.ask(field, at, x, y, floor, true, out);
       // One for another goal does not tell that there is no way to this one.
       return answer ? at : field === goal.field ? answer : undefined;
     }
     if (goal.field >= 0) {
-      const answer = this.ask(goal.field, goal, x, y, false, out);
+      const answer = this.ask(goal.field, goal, x, y, floor, false, out);
       if (answer !== undefined) return answer && goal;
     }
     for (const other of others) {
       const at = this.fields[other.field] as Field;
       // If it knows no way, there may still be one to the goal itself.
-      if (this.ask(other.field, at, x, y, false, out)) return at;
+      if (this.ask(other.field, at, x, y, floor, false, out)) return at;
     }
     return undefined;
   }
@@ -324,12 +340,13 @@ export class FlowFields {
     to: KeyedGoal,
     x: number,
     y: number,
+    floor: number,
     spreads: boolean,
     out: FlowTarget,
   ): FlowAnswer {
     const f = this.fields[field] as Field;
     if (!spreads && f.known === 0) return undefined;
-    const answer = this.device.flowTarget(x, y, to, spreads ? f.limit : f.known, out);
+    const answer = this.device.flowTarget(x, y, to, spreads ? f.limit : f.known, out, floor);
     if (answer !== undefined || spreads) f.lastUsed = this.step;
     if (answer === undefined) {
       if (spreads) f.asked = true;
@@ -358,7 +375,7 @@ export class FlowFields {
       this.world.markMutated();
       floats.set([f.x, f.y, f.radius], FLOATS * i);
       const flags = (f.wanted ? WANTED : 0) + (f.whole ? WHOLE : 0);
-      words.set([f.layers, f.nodes, f.lastUsed, flags], WORDS * i);
+      words.set([f.layers, f.nodes, f.lastUsed, flags, f.floor], WORDS * i);
     });
   }
 }

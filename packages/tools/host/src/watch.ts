@@ -222,7 +222,7 @@ export function mergeFileChanges(...batches: readonly (readonly FileChange[])[])
 }
 
 /** `ctimeNs` changes with every write, also one that gives the file its old size and modification time back. */
-interface FileVersion {
+export interface FileVersion {
   readonly dev: bigint;
   readonly ino: bigint;
   readonly size: bigint;
@@ -240,7 +240,7 @@ interface DirNode {
   readonly dirs: Map<string, DirNode>;
 }
 
-const versionOf = (stats: BigIntStats): FileVersion => ({
+export const versionOf = (stats: BigIntStats): FileVersion => ({
   dev: stats.dev,
   ino: stats.ino,
   size: stats.size,
@@ -248,7 +248,7 @@ const versionOf = (stats: BigIntStats): FileVersion => ({
   ctimeNs: stats.ctimeNs,
 });
 
-const sameVersion = (a: FileVersion, b: FileVersion): boolean =>
+export const sameVersion = (a: FileVersion, b: FileVersion): boolean =>
   a.dev === b.dev &&
   a.ino === b.ino &&
   a.size === b.size &&

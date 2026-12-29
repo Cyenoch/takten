@@ -45,6 +45,7 @@ export interface MeshDeviceOptions {
 }
 
 export class MeshDevice implements NavigationDevice {
+  readonly floors = 1;
   version = 0;
   general = 0;
   readonly blocks = new MapBlocks();
@@ -56,6 +57,7 @@ export class MeshDevice implements NavigationDevice {
   private changed = false;
   private readonly areaWatch = new InputWatch();
   private readonly aroundWatch = new InputWatch();
+  private readonly shapeHashes = new WeakMap<MeshShape, number>();
   /** Pieces that come as numbers, by their numbers. */
   private valued = new Map<string, Piece>();
   private uses = 0;
@@ -127,7 +129,9 @@ export class MeshDevice implements NavigationDevice {
       // It may throw; the next query then tries again.
       const pieces = this.readPieces();
       if (this.areaWatch.changed((out) => this.areas.collect(out))) this.areasChanged();
-      for (const piece of this.ground.update(pieces)) {
+      const changed = this.ground.update(pieces);
+      if (changed.size) this.recordShapes(pieces);
+      for (const piece of changed) {
         for (const { radius, dirty } of this.levels) {
           this.ground.eachRegion(piece, reachOf(radius), (key) => void dirty.add(key));
         }
@@ -172,10 +176,12 @@ export class MeshDevice implements NavigationDevice {
       const shapes = shapesOf(source, where).map(prepareShape);
       return pieceOf(shapes);
     });
-    const changes = this.around.carved.map(({ area, outline }) => ({
-      area: area === 0 ? 0 : -area,
-      outlines: [outline],
-    }));
+    const changes = this.around.carved
+      .filter((o) => o.floor === 0)
+      .map(({ area, outline }) => ({
+        area: area === 0 ? 0 : -area,
+        outlines: [outline],
+      }));
     const carved = byValue(changes, "carved ");
     this.valued = valued;
     return own.concat(fed, carved);
@@ -184,27 +190,32 @@ export class MeshDevice implements NavigationDevice {
   private areasChanged(): void {
     this.changed = true;
     this.general = this.areaWatch.hash(0);
-    const { blocks } = this;
-    // How open a region is depends on what its areas cost.
-    blocks.hash.fill(0);
-    blocks.open.fill(0);
-    for (const level of this.levels) {
-      level.fields.length = 0;
-      for (const { key, baked } of level.map.sorted()) this.count(level, key, baked, 1);
-      for (const l of level.map.links) blocks.addLink(l, level.radius, 1);
+    for (const level of this.levels) level.fields.length = 0;
+  }
+
+  /** A smaller mesh can still have a new passage. Remember which cuts could have disappeared. */
+  private recordShapes(pieces: readonly Piece[]): void {
+    this.blocks.resetShapes();
+    for (const { shapes } of pieces) {
+      for (const shape of shapes) {
+        let hash = this.shapeHashes.get(shape);
+        if (hash === undefined) {
+          hash = shape.area;
+          for (const outline of shape.outlines)
+            hash = xxHash32Words(new Uint32Array(Float64Array.from(outline).buffer), hash);
+          this.shapeHashes.set(shape, hash);
+        }
+        this.blocks.addShape(hash, shape.area === 0);
+      }
     }
   }
 
   private count({ radius }: Level, key: number, baked: BakedRegion | undefined, sign: 1 | -1) {
     if (baked === undefined) return;
-    let open = 0;
-    for (const [area, size] of baked.sizes) {
-      if (this.areas.layers(area) !== 0) open += size / this.areas.cost(area);
-    }
     const col = colOf(key);
     const row = rowOf(key);
     const hash = xxHash32Words(Uint32Array.of(baked.hash, col, row), radius * 256);
-    this.blocks.add(MapBlocks.at(col, row), hash, open, sign);
+    this.blocks.add(MapBlocks.at(col, row), hash, sign);
   }
 
   private placeOf(ground: Ground, key: number, radius: number): RegionPlace {
@@ -269,15 +280,38 @@ export class MeshDevice implements NavigationDevice {
     const links: MeshLink[] = [];
     const open = (cell: number) => map.cellOf(cell).area !== 0;
     for (const link of this.around.links) {
+      if (link.startFloor || link.endFloor) continue;
       const a = map.closest(link.startX, link.startY, link.snap, open, point);
       const { x: ax, y: ay } = point;
       const b = map.closest(link.endX, link.endY, link.snap, open, point);
       const { x: bx, y: by } = point;
       if (a < 0 || b < 0) continue;
       const cost = link.enterCost + link.travelCost * detHypot(bx - ax, by - ay);
-      links.push({ link, from: a, to: b, fromX: ax, fromY: ay, toX: bx, toY: by, cost });
+      links.push({
+        link,
+        fromFloor: 0,
+        toFloor: 0,
+        from: a,
+        to: b,
+        fromX: ax,
+        fromY: ay,
+        toX: bx,
+        toY: by,
+        cost,
+      });
       if (!link.bidirectional) continue;
-      links.push({ link, from: b, to: a, fromX: bx, fromY: by, toX: ax, toY: ay, cost });
+      links.push({
+        link,
+        fromFloor: 0,
+        toFloor: 0,
+        from: b,
+        to: a,
+        fromX: bx,
+        fromY: by,
+        toX: ax,
+        toY: ay,
+        cost,
+      });
     }
     if (links.length === map.links.length && links.every((l, i) => sameLink(l, map.links[i]))) {
       return;
@@ -337,6 +371,15 @@ export class MeshDevice implements NavigationDevice {
     return map.rank(map.cellAt(x, y, this.areas.costsFor(layers)));
   }
 
+  linksFor(layers: number, radius: number) {
+    const { map } = this.level(radius);
+    const costs = this.areas.costsFor(layers);
+    return map.links.filter(
+      (l) =>
+        (l.link.layers & layers) !== 0 && map.cost(l.from, costs) > 0 && map.cost(l.to, costs) > 0,
+    );
+  }
+
   trace(
     x0: number,
     y0: number,
@@ -344,6 +387,7 @@ export class MeshDevice implements NavigationDevice {
     y1: number,
     layers: number,
     radius: number,
+    _floor: number,
     hit?: TraceHit,
   ): number {
     return this.level(radius).map.trace(this.areas.costsFor(layers), x0, y0, x1, y1, hit);
@@ -356,9 +400,10 @@ export class MeshDevice implements NavigationDevice {
     y1: number,
     layers: number,
     radius: number,
+    floor: number,
     hit?: TraceHit,
   ): number {
-    return this.trace(x0, y0, x1, y1, layers, radius, hit);
+    return this.trace(x0, y0, x1, y1, layers, radius, floor, hit);
   }
 
   slide(
@@ -470,6 +515,7 @@ export class MeshDevice implements NavigationDevice {
         return level.independent !== independent || search.run !== run;
       },
       advance(most) {
+        if (most <= work.nodes) return undefined;
         work.most = most;
         const step = steps.next();
         return step.done ? step.value : undefined;
@@ -522,7 +568,8 @@ export class MeshDevice implements NavigationDevice {
     return 0;
   }
 
-  flowKey({ x, y, layers, radius }: FlowGoal): string | undefined {
+  flowKey({ x, y, floor, layers, radius }: FlowGoal): string | undefined {
+    if (floor !== 0) return undefined;
     const { map, radius: baked } = this.level(radius);
     const cell = map.cellAt(x, y, this.areas.costsFor(layers));
     if (cell < 0) return undefined;

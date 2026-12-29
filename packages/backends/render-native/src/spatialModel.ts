@@ -1,5 +1,13 @@
 import type { ModelAnimationData } from "@takten/animation";
-import type { AssetsApi, LoaderBinding, ModelDescriptor3D } from "@takten/assets";
+import {
+  modelParts3D,
+  outfitFlags3D,
+  prepareOutfit3D,
+  type AssetsApi,
+  type LoaderBinding,
+  type ModelDescriptor3D,
+  type ModelPart3D,
+} from "@takten/assets";
 import {
   NATIVE_PRIMITIVES,
   primitiveShapes,
@@ -22,14 +30,25 @@ import { createModelInstance, restPalette, sceneBindings } from "./spatialModelP
 export { nativeModelPosition } from "./spatialModelPose";
 
 type MeshDevice = Pick<NativeSpatialGpu, "uploadMesh" | "destroyMesh">;
-type ModelDevice = MeshDevice & Pick<NativeSpatialGpu, "uploadTexture" | "destroyTexture">;
+type ModelDevice = MeshDevice &
+  Pick<NativeSpatialGpu, "uploadIndices" | "uploadTexture" | "destroyTexture">;
 
-export interface NativeModelPart {
+interface IndexView {
   readonly mesh: number;
-  readonly primitive: number;
-  readonly instance: number;
+  readonly ranges?: readonly ModelPart3D[];
   readonly geometry: NativeGeometry;
   readonly triangles: number;
+}
+
+export interface NativeOutfit {
+  readonly index: number;
+  readonly flags: number;
+  select(outfit: number): IndexView;
+}
+
+export interface NativeModelPart extends IndexView {
+  readonly primitive: number;
+  readonly instance: number;
   readonly slot: string;
   readonly material: SpatialMaterial;
   /** Actor-local. For skinned parts the palette already includes the joint transforms. */
@@ -41,13 +60,15 @@ export type NativeModelBounds = NonNullable<NativeSceneData["bounds"]>;
 
 export interface NativeModelInstance {
   readonly parts: readonly NativeModelPart[];
-  sample(pose: ModelSample3D | ModelPose3D | undefined): void;
+  /** Return whether the placement needs new transforms and joint bounds. */
+  sample(pose: ModelSample3D | ModelPose3D | undefined, outfit?: number): boolean;
   dispose(): void;
 }
 
 export interface NativeModelScene {
   readonly name: string;
   readonly bounds: NativeModelBounds | null;
+  readonly hasOutfits: boolean;
   readonly parts: readonly NativeModelPart[];
   createInstance(): NativeModelInstance;
 }
@@ -136,6 +157,44 @@ interface ResidentImage {
   readonly owners: Set<{ imageBytes: number }>;
 }
 
+/** The first non-empty selection uploads the vertices. All other selections share them. */
+function bindGeometry(
+  source: NativeGeometry,
+  gpu: ModelDevice,
+  meshes: number[],
+  storage: { geometryBytes: number },
+) {
+  let first: number | undefined;
+  let full: number | undefined;
+  let prepared: Map<readonly ModelPart3D[], Omit<NativeOutfit, "index">> | undefined;
+  function view(indices: Uint32Array, ranges?: readonly ModelPart3D[]): IndexView {
+    const geometry = indices === source.indices ? source : { ...source, indices };
+    let mesh = geometry === source ? full : undefined;
+    if (indices.length && mesh === undefined) {
+      if (first === undefined) {
+        mesh = gpu.uploadMesh(geometry);
+        first = mesh;
+        storage.geometryBytes += source.vertices.byteLength;
+      } else mesh = gpu.uploadIndices(first, indices);
+      meshes.push(mesh);
+      storage.geometryBytes += indices.byteLength;
+      if (geometry === source) full = mesh;
+    }
+    return { mesh: mesh ?? 0, geometry, triangles: indices.length / 3, ranges };
+  }
+  return (ranges: readonly ModelPart3D[] | undefined, index: number, outfits: NativeOutfit[]) => {
+    if (!ranges || !outfitFlags3D(ranges)) return view(source.indices, ranges);
+    prepared ??= new Map();
+    let views = prepared.get(ranges);
+    if (!views) {
+      views = prepareOutfit3D(ranges, source.indices, view)!;
+      prepared.set(ranges, views);
+    }
+    outfits.push({ index, ...views });
+    return views.select(0);
+  };
+}
+
 function uploadModel(
   path: string,
   packet: NativePacket,
@@ -144,7 +203,7 @@ function uploadModel(
 ) {
   const meshes: number[] = [];
   const textures: ResidentImage[] = [];
-  const storage = { imageBytes: 0 };
+  const storage = { imageBytes: 0, geometryBytes: 0 };
   let references = 1;
   const release = () => {
     if (--references) return;
@@ -165,7 +224,6 @@ function uploadModel(
   };
   try {
     let imageBytes = 0;
-    let geometryBytes = 0;
     for (const { key, pixels, width, height, ...sampling } of packet.images) {
       // Near/far models often share a texture. The build key covers pixels and sampling.
       let image = resident.get(key);
@@ -178,10 +236,7 @@ function uploadModel(
       textures.push(image);
       imageBytes += pixels.byteLength;
     }
-    for (const mesh of packet.meshes) {
-      meshes.push(gpu.uploadMesh(mesh));
-      geometryBytes += mesh.vertices.byteLength + mesh.indices.byteLength;
-    }
+    const geometry = packet.meshes.map((source) => bindGeometry(source, gpu, meshes, storage));
     const materials = packet.materials.map((data) => bindMaterial(data, textures));
     const { descriptor, animation, skins } = packet;
     const palettes = skins.map(restPalette);
@@ -191,14 +246,13 @@ function uploadModel(
     const scenes = new Map<string, NativeModelScene>();
     for (const scene of packet.scenes) {
       let bindings: ReturnType<typeof sceneBindings> | undefined;
-      const parts = scene.parts.map((part): NativeModelPart => {
-        const geometry = packet.meshes[part.mesh]!;
+      const outfits: NativeOutfit[] = [];
+      const parts = scene.parts.map((part, index): NativeModelPart => {
+        const ranges = modelParts3D(descriptor, part.node, part.sourcePrimitive);
         return {
-          mesh: meshes[part.mesh]!,
-          geometry,
+          ...geometry[part.mesh]!(ranges, index, outfits),
           primitive: part.primitive,
           instance: part.instance,
-          triangles: geometry.indices.length / 3,
           slot: packet.materials[part.material]!.slot,
           material: materials[part.material]!,
           transform: part.transform,
@@ -208,11 +262,20 @@ function uploadModel(
       scenes.set(scene.name, {
         name: scene.name,
         bounds: scene.bounds,
+        hasOutfits: outfits.length > 0,
         parts,
         createInstance() {
           if (!references) throw new Error(path + ": model already released");
           bindings ??= sceneBindings(path, scene, animation.clips);
-          const instance = createModelInstance(path, scene, skins, parts, bindings, release);
+          const instance = createModelInstance(
+            path,
+            scene,
+            skins,
+            parts,
+            outfits,
+            bindings,
+            release,
+          );
           references++;
           return instance;
         },
@@ -222,7 +285,7 @@ function uploadModel(
       path,
       descriptor,
       animation,
-      geometryBytes,
+      geometryBytes: storage.geometryBytes,
       imageBytes,
       storage,
       release,

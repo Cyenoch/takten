@@ -1,4 +1,4 @@
-import { NULL_ENTITY, Read, type EntityId } from "@takten/ecs";
+import { NULL_ENTITY, Read, type EntityId, type World } from "@takten/ecs";
 import type { App } from "@takten/core";
 import { detCos, detHypot, detSin } from "@takten/math";
 import { NavAgent, Navigation, type NavigationApi } from "@takten/navigation";
@@ -14,8 +14,17 @@ import { stopWalking, walk } from "./walk";
 const RINGS = 8;
 const MAX_PLACES = 64;
 
-const groundCost = (nav: NavigationApi, x: number, y: number, radius: number): number =>
-  nav.areas.cost(nav.areaAt(x, y, radius));
+const groundCost = (
+  nav: NavigationApi,
+  x: number,
+  y: number,
+  radius: number,
+  floor: number,
+): number => nav.areas.cost(nav.areaAt(x, y, radius, floor));
+
+function targetFloor(world: World, target: EntityId, fallback: number) {
+  return world.has(target, NavAgent) ? world.getField(target, NavAgent, "floor") : fallback;
+}
 
 export interface PlacesApi {
   /** Takes the best place, or returns false when there is none. */
@@ -38,12 +47,13 @@ function createPlaces(app: App): PlacesApi {
   /** Places of the others: x, y and radius in turn. */
   const taken: number[] = [];
 
-  const findTaken = (self: EntityId) => {
+  const findTaken = (self: EntityId, floor: number) => {
     taken.length = 0;
     for (let i = 0, n = query.count(); i < n; i++) {
       const other = query.seek(i);
       const { around } = member;
       if (other === self || around === NULL_ENTITY || !x.has(around)) continue;
+      if (targetFloor(world, around, agent.floor) !== floor) continue;
       taken.push(x.get(around) + member.placeX, y.get(around) + member.placeY, agent.radius);
     }
   };
@@ -61,8 +71,9 @@ function createPlaces(app: App): PlacesApi {
   return {
     take(self, target, distance, gap) {
       const nav = app.get(Navigation);
-      const { radius, layers } = world.get(self, NavAgent);
-      const body = { radius, layers };
+      const { radius, layers, floor: here } = world.get(self, NavAgent);
+      const floor = targetFloor(world, target, here);
+      const body = { radius, layers, floor };
       const centreX = x.get(target);
       const centreY = y.get(target);
       const fromX = world.getField(self, Transform2D, "x") - centreX;
@@ -71,7 +82,7 @@ function createPlaces(app: App): PlacesApi {
       const spacing = 2 * radius + gap;
       /** What a ring further out, or another place than now, must be closer by. */
       const penalty = 2 * spacing;
-      findTaken(self);
+      findTaken(self, floor);
       let best = Infinity;
       let bestX = 0;
       let bestY = 0;
@@ -79,7 +90,8 @@ function createPlaces(app: App): PlacesApi {
         let cost = detHypot(toX - fromX, toY - fromY) + extra;
         if (cost >= best || !isFree(centreX + toX, centreY + toY, radius)) return;
         // Costly ground, such as a fire, only if there is nothing better.
-        cost += penalty * Math.max(0, groundCost(nav, centreX + toX, centreY + toY, radius) - 1);
+        cost +=
+          penalty * Math.max(0, groundCost(nav, centreX + toX, centreY + toY, radius, floor) - 1);
         if (cost >= best) return;
         if (!nav.lineOfSight(centreX, centreY, centreX + toX, centreY + toY, body)) return;
         best = cost;
@@ -150,12 +162,15 @@ export function surround<B extends BoardDocs>(
       const y = world.getField(centre, GlobalTransform2D, "ty");
       const { placeX, placeY } = world.get(entity, SquadMember);
       const radius = world.getField(entity, NavAgent, "radius");
+      const here = world.getField(entity, NavAgent, "floor");
+      const floor = targetFloor(world, centre, here);
       const nav = app.get(Navigation);
       const at = world.get(entity, Transform2D);
       const isWorse =
-        groundCost(nav, at.x, at.y, radius) > groundCost(nav, x + placeX, y + placeY, radius);
+        groundCost(nav, at.x, at.y, radius, here) >
+        groundCost(nav, x + placeX, y + placeY, radius, floor);
       // It does not shuffle along with every small step of the target, but it does not stop short in a fire either.
-      const status = walk(mind, x + placeX, y + placeY, isWorse ? 0 : radius, true);
+      const status = walk(mind, x + placeX, y + placeY, isWorse ? 0 : radius, true, floor);
       if (status !== "failure") return "running";
       leave(mind);
       return "failure";

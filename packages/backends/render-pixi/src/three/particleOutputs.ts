@@ -1,6 +1,7 @@
 import type { App } from "@takten/core";
 import {
-  particleBindings3D,
+  ParticleBudget3D,
+  particleSourceRow as sourceRow,
   sampleParticleMaterial3D,
   sampleParticlePoint3D,
   type ParticleBinding3D,
@@ -9,10 +10,7 @@ import {
 } from "@takten/graphics3d";
 import {
   blendModes,
-  effectLimits,
-  Render,
   type BatchStats,
-  type ParticleOutputDiagnostic,
   type PhysicalResourceLedger,
   type View3D,
 } from "@takten/render";
@@ -250,33 +248,10 @@ function trim(objects: (Mesh | PointLight)[], count: number) {
   }
 }
 
-/** Cover the whole age range even when only a fraction of the emitter fits. */
-function sourceRow(slot: number, count: number, total: number) {
-  return count === total ? slot : Math.floor(((slot + 0.5) * total) / count);
-}
-
-const orderByPriority = { impact: 0, secondary: 1, ambient: 2 };
-function rank(binding: ParticleBinding3D) {
-  return orderByPriority[
-    binding.kind === "strip" ? "secondary" : (binding.particles.priority ?? "secondary")
-  ];
-}
-
 export class ParticleDraws {
-  private readonly rows = new Set<ParticleRows3D>();
-  private readonly layers: ParticleOutputDiagnostic[] = [];
-  private lights = 0;
-  private trailPoints = 0;
-
+  private readonly budget = new ParticleBudget3D();
   report() {
-    let particles = 0;
-    for (const source of this.rows) particles += source.count;
-    return {
-      particles,
-      lights: this.lights,
-      trailPoints: this.trailPoints,
-      layers: this.layers.slice(),
-    };
+    return this.budget.report();
   }
 
   reportBatches(out: BatchStats[]) {
@@ -327,45 +302,21 @@ export class ParticleDraws {
     const stale = new Set(this.strips.keys());
     const retired = new Set(this.batches.keys());
     const removed = new Set(this.objects.keys());
-    const { quality, effectUsage } = app.get(Render);
-    const limits = effectLimits[quality];
-    let triangles = Math.max(0, limits.triangles - effectUsage.triangles);
-    let drawables = Math.max(0, limits.drawables - effectUsage.drawables);
-    let points = Math.max(0, limits.trailPoints - effectUsage.trailPoints);
-    this.rows.clear();
-    this.layers.length = this.lights = this.trailPoints = 0;
-    const bindings = Array.from(particleBindings3D(app)).sort((a, b) => rank(a) - rank(b));
-    for (const binding of bindings) {
+    for (const binding of this.budget.begin(app, true)) {
       const requested = binding.kind === "strip" ? binding.points.length : binding.particles.count;
       if (!requested) continue;
-      if (binding.kind !== "strip") this.rows.add(binding.particles);
-      const record = (
-        admitted: number,
-        reason: NonNullable<ParticleOutputDiagnostic["reason"]>,
-      ) => {
-        this.layers.push({
-          layer: binding.layer ?? 0,
-          ...(binding.kind !== "strip" &&
-            binding.particles.emitter && { emitter: binding.particles.emitter }),
-          kind: binding.kind,
-          requested,
-          admitted,
-          ...(admitted < requested && { reason }),
-        });
-      };
       if (binding.kind !== "strip" && binding.kind !== "ribbon") {
         const { particles, layer = 0 } = binding;
         if (binding.kind === "light") {
           removed.delete(binding);
           const pool = this.pool(binding);
-          const remaining = limits.lights - this.lights;
-          const count = Math.min(remaining, binding.limit, requested);
-          record(count, binding.limit <= remaining ? "limit" : "lights");
-          this.lights += count;
+          const count = this.budget.light(binding);
           for (let row = 0; row < count; row++) {
             let light = pool[row] as PointLight | undefined;
             if (!light) {
               light = new PointLight();
+              light.userData.binding = binding;
+              light.userData.row = row;
               this.scene.add(light);
               pool.push(light);
             }
@@ -386,12 +337,6 @@ export class ParticleDraws {
             binding.kind === "mesh" ? (binding.shape ?? "box") : "plane",
           );
           const cost = (geometry.index?.count ?? geometry.getAttribute("position").count) / 3;
-          const room = batch && drawables ? requested : drawables;
-          const cap =
-            !batch && binding.kind !== "beam" && binding.drawableShare !== undefined
-              ? Math.max(1, Math.floor(limits.drawables * binding.drawableShare))
-              : requested;
-          const count = Math.min(cap, requested, room, Math.floor(triangles / cost));
           const opaque =
             binding.kind === "mesh" &&
             binding.opacity === undefined &&
@@ -399,44 +344,26 @@ export class ParticleDraws {
             !binding.softDepthRange &&
             (binding.flipbookCols ?? 1) === 1 &&
             (binding.flipbookRows ?? 1) === 1;
-          let admitted = count;
-          if (count && batch && !opaque) {
-            retired.delete(binding);
-            this.transparent(binding, geometry, draws, count);
-          } else if (count) {
+          this.budget.geometry(binding, batch, cost, (count) => {
+            if (batch && !opaque) {
+              retired.delete(binding);
+              this.transparent(binding, geometry, draws, count);
+              return count;
+            }
             removed.delete(binding);
             const pool = this.pool(binding);
-            if (batch) this.instances(binding, geometry, pool, draws, count);
-            else {
-              this.blended(app, alpha, binding, pool, draws, count);
-              admitted = pool.length;
+            if (batch) {
+              this.instances(binding, geometry, pool, draws, count);
+              return count;
             }
-          }
-          record(
-            admitted,
-            admitted < count
-              ? "endpoints"
-              : count === cap
-                ? "limit"
-                : count < room
-                  ? "triangles"
-                  : "drawables",
-          );
-          triangles -= cost * admitted;
-          drawables -= batch ? Number(count > 0) : admitted;
+            this.blended(app, alpha, binding, pool, draws, count);
+            return pool.length;
+          });
         }
         continue;
       }
-      if (requested < 2) continue;
-      const maxPoints = Math.floor(triangles / 2) + 1;
-      const count = drawables ? Math.min(requested, points, maxPoints) : 0;
-      record(
-        count < 2 ? 0 : count,
-        !drawables ? "drawables" : points <= maxPoints ? "trailPoints" : "triangles",
-      );
-      if (count < 2) continue;
-      points -= count;
-      this.trailPoints += count;
+      const count = this.budget.trail(binding, requested);
+      if (!count) continue;
       stale.delete(binding);
       const mode = blendModes[binding.material?.blend ?? binding.blend ?? "normal"];
       const encoding = binding.material?.sourceAlpha ?? binding.sourceAlpha;
@@ -465,6 +392,7 @@ export class ParticleDraws {
       if (!mesh) {
         mesh = new Mesh(stripGeometry(count, centerline), surface.material);
         if (binding.kind === "ribbon") mesh.userData.particles = binding.particles;
+        else mesh.userData.particleStrip = true;
         this.strips.set(binding, mesh);
         this.scene.add(mesh);
       } else if (mesh.geometry.getAttribute("position").count < count * 2) {
@@ -477,8 +405,7 @@ export class ParticleDraws {
       mesh.visible = writeStrip(mesh.geometry, binding, requested - count, requested);
       if (mesh.visible) {
         if (!centerline) mesh.geometry.boundingBox = null;
-        triangles -= mesh.geometry.drawRange.count / 3;
-        drawables--;
+        this.budget.submitTrail(mesh.geometry.drawRange.count / 3);
         draws.push({ root: mesh, layer: binding.layer ?? 0, surface });
       }
     }

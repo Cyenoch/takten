@@ -17,9 +17,11 @@ import {
   CONTEXTUAL_CONCURRENCY,
   DECL_FILE_EXT,
   JS_FILE_EXT,
+  MAPPED_TABLES_FILE,
   TS_FILE_EXT,
   createCheckerState,
   ensureTableMeta,
+  isTestSourceFile,
   makeUnavailableSnapshot,
   seedDiskMetadata,
   targetKeyOf,
@@ -143,7 +145,11 @@ async function prepareSnapshotScan(
   const manifestConfigSet = new Set<string>(manifest.configFiles);
   const fileHashes: Record<string, string> = {};
   for (const [file, hash] of Object.entries(manifest.fileHashes)) {
-    if (TS_FILE_EXT.test(file)) continue;
+    if (TS_FILE_EXT.test(file)) {
+      // A tracked declaration shadowed by an implementation has no compiler snapshot.
+      if (DECL_FILE_EXT.test(file) && !programSourceFiles.has(file)) fileHashes[file] = hash;
+      continue;
+    }
     if (syncedConfigHashes && (manifestConfigSet.has(file) || isResolutionConfigFile(file))) {
       if (file in syncedConfigHashes) fileHashes[file] = syncedConfigHashes[file]!;
       continue;
@@ -156,8 +162,6 @@ async function prepareSnapshotScan(
     }
   }
 
-  const isTestSourceFile = (filePath: string): boolean =>
-    /(?:^|\/)(?:__tests__|__mocks__)\/|\.(?:test|spec|test-helper)\.[cm]?[jt]sx?$/i.test(filePath);
   const unknownReasons: UnknownCodeReason[] = [];
   const unknownReasonSeen = new Set<string>();
   const pushUnknownReason = (entry: UnknownCodeReason): void => {
@@ -232,7 +236,11 @@ async function prepareSnapshotScan(
       }
       if (!TS_FILE_EXT.test(display)) continue;
 
-      if (display === ".takten/tables.ts" || display === ".takten/messages.ts") {
+      if (
+        display === ".takten/tables.ts" ||
+        display === MAPPED_TABLES_FILE ||
+        display === ".takten/messages.ts"
+      ) {
         if (!state.programGeneratedFiles.has(display)) genBatch.push({ fileName, display });
         continue;
       }
@@ -353,6 +361,7 @@ async function prepareSnapshotScan(
   const classifiers = createTypeClassifiers({
     tsApi,
     engineDirs,
+    toDisplayPath,
     index,
     getCheckerState,
     checkAborted,
@@ -647,16 +656,17 @@ export async function scanCodeReferencesInSnapshot(
   try {
     for (let i = 0; i < prepared.allLoadedUserFiles.length; i += CONTEXTUAL_CONCURRENCY) {
       prepared.fileEnv.checkAborted();
-      await Promise.all(
+      // Every file in a batch borrows the same snapshot, including during cancellation.
+      const batch = await Promise.allSettled(
         prepared.allLoadedUserFiles
           .slice(i, i + CONTEXTUAL_CONCURRENCY)
           .map((loaded) => scanSingleFile(loaded, prepared.fileEnv)),
       );
+      const failed = batch.find((result) => result.status === "rejected");
+      if (failed) throw failed.reason;
     }
   } catch (error) {
-    if (!options.signal?.aborted) {
-      await Promise.all(semanticCheckJobs);
-    }
+    await Promise.all(semanticCheckJobs);
     throw error;
   }
 

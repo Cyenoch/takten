@@ -19,6 +19,7 @@ import {
   Scene,
   Skeleton,
   SkinnedMesh,
+  Vector3,
   Vector4,
   WebGLRenderer,
   WebGLRenderTarget,
@@ -33,6 +34,15 @@ import {
 import { installCut, cutSample, type CoverageSample } from "./cutaway";
 import type { SpatialDevice } from "./device";
 import { cloneSpatialCamera, spatialDepthTexture } from "./depth";
+import { installMaskGL } from "./maskGL";
+import { retainTerrain } from "./terrain";
+import {
+  bendTexture,
+  landscapeSamples,
+  type FoliageBinding,
+  type LandscapeInputs,
+} from "./landscape";
+import { installLandscapeGL } from "./landscapeGL";
 
 type Camera = OrthographicCamera | PerspectiveCamera;
 interface Source {
@@ -57,7 +67,13 @@ type Coverage = Pick<
   | "transparent"
   | "alphaTest"
   | "visible"
-> & { map?: Texture | null; alphaMap?: Texture | null; cut?: CoverageSample };
+> & {
+  map?: Texture | null;
+  alphaMap?: Texture | null;
+  cut?: CoverageSample;
+  foliage?: Omit<FoliageBinding, "field">;
+  detail?: number;
+};
 
 export function idMaterial(original: Coverage, id: number) {
   const material = new MeshLambertMaterial({
@@ -106,6 +122,7 @@ class PickStorage {
   readonly entities: EntityId[][] = [];
   readonly morphs: number[][] = [];
   instances = new Float32Array(0);
+  bend?: Uint8Array;
 }
 
 function copyNumbers<T extends number>(source: T[], target: T[]) {
@@ -138,6 +155,7 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = n
   const sources = new Set<Source>();
   const releases: (() => void)[] = [];
   const materials = new Map<Material, Coverage>();
+  let fieldCopied = false;
   const textures = new Set<Texture>();
   function coverage(
     material: Material & { map?: Texture | null; alphaMap?: Texture | null },
@@ -156,7 +174,9 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = n
       visible,
     } = material;
     const masked = transparent || alphaTest > 0 || !!material.userData.instanceCoverage;
-    const map = masked ? (material.map ?? null) : null;
+    const landscape = landscapeSamples.get(material);
+    const plant = landscape?.foliage;
+    const map = masked || plant ? (material.map ?? null) : null;
     const alphaMap = masked ? (material.alphaMap ?? null) : null;
     if (map) textures.add(map);
     if (alphaMap) textures.add(alphaMap);
@@ -174,7 +194,26 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = n
       cut.raster.copy(source.raster);
       cut.edge.copy(source.edge);
     }
+    let foliage: Coverage["foliage"];
+    if (plant) {
+      if (!fieldCopied) {
+        const bytes = plant.field.image.data as Uint8Array;
+        if (storage.bend?.length !== bytes.length) storage.bend = new Uint8Array(bytes.length);
+        storage.bend.set(bytes);
+        fieldCopied = true;
+      }
+      foliage = {
+        wind: plant.wind.clone(),
+        eye: plant.eye.clone(),
+        origin: plant.origin.clone(),
+        motion: plant.motion,
+        mask: plant.mask,
+        heights: plant.heights,
+      };
+    }
     const result = {
+      foliage,
+      detail: landscape?.detail?.x,
       cut,
       side,
       vertexColors,
@@ -203,7 +242,6 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = n
     root.traverseVisible((mesh) => {
       if (!(mesh instanceof Mesh) || !mesh.layers.test(camera.layers)) return;
       if (mesh.frustumCulled && !frustum.intersectsObject(mesh)) return;
-      if (owner.modelInstance) sources.add(owner.modelInstance);
       const draw: Draw = {
         owner: { world: owner.world, entity: owner.entity },
         id: mesh.id,
@@ -214,6 +252,11 @@ function sample(device: SpatialDevice, scene: Scene, camera: Camera, storage = n
           : coverage(mesh.material),
         matrix: matrix(mesh.matrixWorld),
       };
+      if (owner.modelInstance) sources.add(owner.modelInstance);
+      else {
+        const release = retainTerrain(draw.geometry);
+        if (release) releases.push(release);
+      }
       if (owner.entities)
         draw.owner.entities = copyNumbers(owner.entities, (storage.entities[batches++] ??= []));
       if (mesh.morphTargetInfluences)
@@ -264,10 +307,17 @@ function release(picture: ReturnType<typeof sample>) {
   return picture.storage;
 }
 
-function buildSelection(picture: ReturnType<typeof sample>, game: World, device: SpatialDevice) {
+function buildSelection(
+  picture: ReturnType<typeof sample>,
+  game: World,
+  device: SpatialDevice,
+  px = 0,
+  py = 0,
+) {
   const scene = new Scene();
   const identities = new Map<number, Owner>();
   const materials: Material[] = [];
+  let field: ReturnType<typeof bendTexture> | undefined;
   const skeletons: Skeleton[] = [];
   const values = picture.storage.instances;
   // The renderer breaks equal transparent depths by object ID. Create proxies in that same order.
@@ -299,15 +349,24 @@ function buildSelection(picture: ReturnType<typeof sample>, game: World, device:
             : original,
           id,
         );
-        if (original.cut) {
-          if (device.viewMaterial) {
-            const masked = device.viewMaterial(result, { cut: original.cut });
-            materials.push(masked);
-            result.dispose();
-            return masked;
-          }
-          installCut(result, original.cut);
+        const landscape: LandscapeInputs = {};
+        if (original.foliage) {
+          field ??= bendTexture(picture.storage.bend!);
+          landscape.foliage = { ...original.foliage, field };
         }
+        if (original.detail) landscape.detail = new Vector3(original.detail, px, py);
+        if (
+          device.viewMaterial &&
+          (original.cut || result.alphaTest > 0 || original.foliage || original.detail)
+        ) {
+          const masked = device.viewMaterial(result, { cut: original.cut, ...landscape });
+          materials.push(masked);
+          result.dispose();
+          return masked;
+        }
+        if (result.alphaTest > 0 && result.map && result.vertexColors) installMaskGL(result);
+        if (original.cut) installCut(result, original.cut);
+        if (original.foliage || original.detail) installLandscapeGL(result, landscape);
         materials.push(result);
         return result;
       };
@@ -342,6 +401,7 @@ function buildSelection(picture: ReturnType<typeof sample>, game: World, device:
     scene,
     identities,
     dispose(keepMaterials = false) {
+      if (!keepMaterials) field?.dispose();
       for (const skeleton of skeletons) skeleton.dispose();
       if (!keepMaterials) for (const material of materials) material.dispose();
       for (const proxy of scene.children) proxy.dispose();
@@ -349,6 +409,7 @@ function buildSelection(picture: ReturnType<typeof sample>, game: World, device:
       scene.dispose();
     },
     releaseMaterials() {
+      field?.dispose();
       for (const material of materials) material.dispose();
     },
   };
@@ -569,7 +630,7 @@ export class SpatialPicker {
         camera.aspect = picture.camera.aspect;
         camera.updateProjectionMatrix();
       }
-      const selection = buildSelection(picture, this.app.world, this.device);
+      const selection = buildSelection(picture, this.app.world, this.device, px, py);
       const target = new WebGLRenderTarget(1, 1, {
         depthTexture: spatialDepthTexture(1, 1, picture.camera.reversedDepth),
       });

@@ -21,18 +21,16 @@ export { FOCUS_RING, NO_RING, resolveColor } from "./style";
 export const keepClear = (ui: Ui, area: UiNode): (() => void) => ui.keepClear(area);
 
 /**
- * Runs `fn` once per frame when every box has its place, before drawing: for what follows something and moves
- * without a layout, such as a popup next to its anchor.
+ * Runs `fn` once per frame after motion, before anchored overlays read the resulting positions.
  */
 export const onPlace = (ui: Ui, fn: () => void): (() => void) => ui.onPlace(fn);
 
 /**
- * Runs `fn` whenever every box has its place; it may change styles, which causes another pass.
- *
- * `Tabs` and `TextInput` of `@takten/ui-kit` use it for every layout (temporary, until they move to `onPlace`);
- * `Positioner` registers it only for a frame in which a popup grew, to move it once its new size is laid out.
+ * Runs `fn` after layout. Overlay layout reads settled content, including motion and hover.
+ * A callback may change styles and request another layout pass.
  */
-export const onLayout = (ui: Ui, fn: () => void): (() => void) => ui.onLayout(fn);
+export const onLayout = (ui: Ui, fn: () => void, layer?: "content" | "overlay"): (() => void) =>
+  ui.onLayout(fn, layer);
 
 /**
  * Fills `out` with the seats that have a focus channel, by player slot, and returns it; empty without

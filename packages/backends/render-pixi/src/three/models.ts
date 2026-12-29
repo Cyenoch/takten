@@ -14,9 +14,12 @@ import {
   type ResidencyPolicy,
   Model3D,
   ModelAnimation3D,
+  Outline3D,
   VisibilityRange3D,
   Surface3D,
   SurfaceOverride3D,
+  Foliage3D,
+  TerrainSurface3D,
   sampleModelPose3D,
   type ModelPose3D,
   type ModelSample3D,
@@ -35,6 +38,7 @@ import {
   ModelBudget,
   loadModel,
   localResources,
+  meshParts,
   type ModelFiles,
   type ModelSource,
 } from "./modelLoader";
@@ -132,25 +136,27 @@ function checkConsumers(
   world: World,
   label: string,
   assets: AssetsApi,
-  indexed: boolean,
-  overrides: boolean,
+  components: App["components"],
 ) {
   const consumers = world.query(Read(Model3D));
+  const indexed = components.has(VisibilityRange3D.name);
   return (
     handle: number,
     { path, descriptor }: ModelSource,
     proposed?: ReadonlyMap<EntityId, ModelBindingData>,
   ) => {
     consumers.each((entity, model) => {
+      if (!model.source) return;
       const base =
         indexed && world.has(entity, VisibilityRange3D)
           ? world.getField(entity, VisibilityRange3D, "base")
           : 0;
       const location = `${path} ${label} entity ${entity}`;
       if (model.source === handle && model.skin && model.skin !== handle) {
-        const skin = models.get(assets)?.get(model.skin);
         const pose = proposed?.get(entity);
-        if (skin && pose)
+        if (!pose || assets.status(model.skin).state !== "loaded") return;
+        const skin = models.get(assets)?.get(model.skin);
+        if (skin)
           validatePose(
             location + " skin " + skin.path,
             skin.path,
@@ -165,20 +171,31 @@ function checkConsumers(
         ? world.get(entity, ModelAnimation3D)
         : undefined;
       const surface = world.has(entity, Surface3D) ? world.get(entity, Surface3D) : undefined;
+      const outline =
+        components.has(Outline3D.name) && world.has(entity, Outline3D)
+          ? world.get(entity, Outline3D)
+          : undefined;
       validateModelSelection3D(location, descriptor, {
         scene: model.scene,
+        outfit: model.outfit,
+        part: outline?.scope === "self" ? outline.part : undefined,
         clip: animation?.clip,
         material: surface?.slot,
         blend: surface?.alphaMode === "blend",
       });
-      if (overrides && world.has(entity, SurfaceOverride3D)) {
-        const slot = world.getField(entity, SurfaceOverride3D, "slot");
+      const checkSlot = (name: string, slot: string) => {
         if (slot)
-          validateModelSelection3D(location + " SurfaceOverride3D.slot", descriptor, {
+          validateModelSelection3D(location + " " + name + ".slot", descriptor, {
             scene: model.scene,
             material: slot,
           });
-      }
+      };
+      if (components.has(SurfaceOverride3D.name) && world.has(entity, SurfaceOverride3D))
+        checkSlot("SurfaceOverride3D", world.getField(entity, SurfaceOverride3D, "slot"));
+      if (components.has(Foliage3D.name) && world.has(entity, Foliage3D))
+        checkSlot("Foliage3D", world.getField(entity, Foliage3D, "slot"));
+      if (components.has(TerrainSurface3D.name) && world.has(entity, TerrainSurface3D))
+        checkSlot("TerrainSurface3D", world.getField(entity, TerrainSurface3D, "slot"));
       const pose = proposed?.get(entity) ?? sampleModelPose3D(world, entity, 1);
       if (pose) validatePose(location, path, descriptor, model.scene, pose);
       if (animation?.clip2)
@@ -198,23 +215,11 @@ export function registerModels(
   backend: GpuBackend | "pending" = "webgl2",
 ) {
   const simulation = app.components.has(Model3D.name)
-    ? checkConsumers(
-        app.world,
-        "world",
-        assets,
-        app.components.has(VisibilityRange3D.name),
-        app.components.has(SurfaceOverride3D.name),
-      )
+    ? checkConsumers(app.world, "world", assets, app.components)
     : undefined;
   const presentation =
     app.hasPresentation && app.presentationComponents.has(Model3D.name)
-      ? checkConsumers(
-          app.presentation,
-          "presentation",
-          assets,
-          app.presentationComponents.has(VisibilityRange3D.name),
-          app.presentationComponents.has(SurfaceOverride3D.name),
-        )
+      ? checkConsumers(app.presentation, "presentation", assets, app.presentationComponents)
       : undefined;
   const loads = Semaphore.makeUnsafe(policy.maxLoads);
   const budget = new ModelBudget(policy, backend);
@@ -268,8 +273,11 @@ export interface ModelInstance {
   readonly path: string;
   readonly root: Object3D;
   slot(material: Material): string | undefined;
+  validatePart(part: string, entity: EntityId): void;
   durationOf(clip: string): number;
+  selectOutfit(outfit: number): void;
   sample(pose: ModelSample3D | ModelPose3D | undefined): void;
+  /** Checks the installed generation and records use of this handle for the current frame. */
   current(): boolean;
   retain(): () => void;
   dispose(): void;
@@ -286,7 +294,12 @@ export function modelInstance(
   const { path, descriptor, clips } = source;
   validateModelSelection3D(path, descriptor, { scene });
   const selected = scene || descriptor.defaultScene;
-  const { root, nodes } = source.cloneScene(descriptor.scenes.indexOf(selected));
+  const { root, nodes, skeletons, outfits } = source.cloneScene(
+    descriptor.scenes.indexOf(selected),
+  );
+  const flags = outfits.reduce((mask, piece) => mask | piece.views.flags, 0);
+  let equipped = 0;
+  let validatedPart: string | undefined;
   const resources = new Set<{ dispose(): void }>();
   localResources(root, resources);
   const detach = retain(source);
@@ -375,6 +388,11 @@ export function modelInstance(
     resources: source.resources,
     geometryBytes: source.geometryBytes,
     slot: (material) => source.slots.get(material),
+    validatePart(part, entity) {
+      if (validatedPart === part) return;
+      validateModelSelection3D(`${path} entity ${entity}`, descriptor, { scene, part });
+      validatedPart = part;
+    },
     current: () => binding?.get(handle) === source,
     retain: () => retain(source),
     durationOf: (name) => {
@@ -382,7 +400,22 @@ export function modelInstance(
       if (!clip) throw new Error(`${path} clip: unknown clip "${name}"`);
       return clip.duration;
     },
+    selectOutfit(outfit) {
+      if (outfit === equipped) return;
+      const unknown = (outfit & ~flags) >>> 0;
+      if (unknown)
+        throw new Error(`${path} Model3D.outfit: unknown flags ${unknown} in scene "${selected}"`);
+      for (const { mesh, views } of outfits) {
+        const { geometry, parts } = views.select(outfit);
+        mesh.geometry = geometry;
+        if (geometry.index?.count === 0) mesh.layers.disableAll();
+        else mesh.layers.set(0);
+        meshParts.set(mesh, parts);
+      }
+      equipped = outfit;
+    },
     sample(pose) {
+      for (const skeleton of skeletons) skeleton.dirty = true;
       if (pose && "nodes" in pose) {
         if (first || second) {
           mixer.stopAllAction();

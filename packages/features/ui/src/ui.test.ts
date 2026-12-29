@@ -29,6 +29,7 @@ import {
   Draggable,
   DropTarget,
   FocusScope,
+  Follow,
   For,
   Image,
   inspect,
@@ -41,6 +42,7 @@ import {
   resolveClipMode,
   Row,
   Scroll,
+  setConcealed,
   Show,
   signal,
   Stack,
@@ -120,6 +122,8 @@ function setup(
       y,
       buttons: type === "up" ? 0 : 1,
     });
+  const hover = (x: number, y: number) =>
+    platform.input.emit({ type: "pointermove", pointerType: "mouse", id: 1, buttons: 0, x, y });
   const click = (node: UiNode) => {
     const r = ui.rectOf(node);
     pointer("down", r.x + r.width / 2, r.y + r.height / 2);
@@ -140,6 +144,7 @@ function setup(
     input: plugin.input,
     frames,
     pointer,
+    hover,
     click,
     key,
     player: app.world.resource(Player),
@@ -813,6 +818,73 @@ describe("tree", () => {
 });
 
 describe("focus", () => {
+  test.each(["blur", "empty snapshot"] as const)("%s cancels a queued focus request", (action) => {
+    const t = setup();
+    const unfocused = t.ui.snapshot();
+    let presses = 0;
+    t.ui.mount(() =>
+      Follow(
+        { space: "screen", at: { x: 250, y: 120 } },
+        Box({ ref: (node) => t.ui.focus.set(node), onPress: () => presses++ }),
+      ),
+    );
+    if (action === "blur") t.ui.focus.blur();
+    else t.ui.restore(unfocused);
+    t.frames();
+    t.key("Enter");
+    expect(presses).toBe(0);
+    expect(t.ui.focus.focused?.id).toBeUndefined();
+  });
+
+  test.each(["before", "after"] as const)(
+    "a removed row cannot reclaim focus when reused %s dismissal",
+    (when) => {
+      const shown = signal(true);
+      const open = signal(false);
+      const presses: string[] = [];
+      const t = setup(() =>
+        FocusScope({}, () => {
+          const row = Follow(
+            { space: "screen", at: { x: 250, y: 120 }, exit: false },
+            Box({
+              focusId: "row",
+              onPress: () => {
+                presses.push("row");
+                open.set(true);
+              },
+            }),
+          );
+          return [
+            Box({ focusId: "keep", onPress: () => presses.push("keep") }),
+            () => (shown() ? row : null),
+            Show(open, () =>
+              FocusScope({}, () => Box({ autoFocus: true, onPress: () => open.set(false) })),
+            ),
+          ];
+        }),
+      );
+      t.ui.focusById("row");
+      t.key("Enter");
+      t.frames();
+      shown.set(false);
+      t.frames();
+      if (when === "before") {
+        shown.set(true);
+        t.frames();
+      }
+      t.key("Enter");
+      t.frames();
+      expect(open()).toBe(false);
+      if (when === "after") {
+        t.ui.focusById("keep");
+        shown.set(true);
+        t.frames();
+      }
+      t.key("Enter");
+      expect(presses).toEqual(["row", "keep"]);
+    },
+  );
+
   test("arrow keys go to the neighbour in that direction, `nav` overrides it", () => {
     const at: string[] = [];
     const cell = (id: string, nav?: { right: string }) =>
@@ -1138,6 +1210,475 @@ describe("menu button of a mini game", () => {
     label.set("longer");
     t.frames(2);
     expect(t.ui.rectOf(button)).toEqual(rest);
+  });
+});
+
+describe("concealed subtrees", () => {
+  test("a focus request from a ref waits for its enclosing follower", () => {
+    const t = setup();
+    const events: string[] = [];
+    t.ui.mount(() =>
+      FocusScope({}, () =>
+        Follow(
+          { space: "screen", at: undefined },
+          Box({
+            ref: (node) => t.ui.focus.set(node),
+            onFocusChange: (on) => events.push(on ? "focus" : "blur"),
+            onPress: () => events.push("press"),
+            onLongPress: () => events.push("hold"),
+            onNavigate: () => {
+              events.push("move");
+              return true;
+            },
+            onBack: () => {
+              events.push("back");
+              return true;
+            },
+          }),
+        ),
+      ),
+    );
+    t.frames();
+    t.key("ArrowRight");
+    t.key("Escape");
+    t.platform.input.setGamepads([pad(2)]);
+    t.frames();
+    expect(t.ui.focus.focused?.id).toBeUndefined();
+    expect(events).toEqual([]);
+  });
+
+  test("an unplaced follower cannot receive focus or confirmation", () => {
+    const t = setup();
+    const events: string[] = [];
+    let available = false;
+    t.ui.mount(() =>
+      FocusScope({}, () =>
+        Follow({ space: "screen", at: () => (available ? { x: 150, y: 80 } : undefined) }, [
+          Box({ width: 60, height: 40, onPress: () => events.push("other") }),
+          Box({
+            autoFocus: true,
+            width: 60,
+            height: 40,
+            onFocusChange: (on) => events.push(on ? "focus" : "blur"),
+            onPress: () => events.push("press"),
+          }),
+        ]),
+      ),
+    );
+    t.key("Enter");
+    t.platform.input.setGamepads([pad(0)]);
+    t.frames();
+    expect(events).toEqual([]);
+    available = true;
+    t.platform.input.setGamepads([pad(0, 12)]);
+    t.frames();
+    expect(events).toEqual(["focus"]);
+    t.key("Enter");
+    expect(events).toEqual(["focus", "press"]);
+  });
+
+  test("a valid follower keeps its initial focus and restores it with the world", () => {
+    const t = setup();
+    const events: string[] = [];
+    const action = (focusId: string, autoFocus = false) =>
+      Box({
+        width: 50,
+        height: 30,
+        focusId,
+        autoFocus,
+        onPress: () => events.push(focusId),
+      });
+    t.ui.mount(() =>
+      FocusScope({}, () => [
+        action("fallback"),
+        Follow(
+          { space: "screen", at: () => (t.player.walked === 0 ? { x: 200, y: 100 } : undefined) },
+          action("target", true),
+        ),
+      ]),
+    );
+    t.key("ArrowRight");
+    t.key("Tab");
+    expect(t.ui.focus.focused?.id).toBeUndefined();
+    t.key("Enter");
+    t.frames();
+    expect(t.ui.focus.focused?.focusId).toBe("target");
+    expect(events).toEqual([]);
+    const world = t.app.world.snapshot();
+    const snapshot = t.ui.snapshot();
+    t.player.walked = 1;
+    t.frames();
+    t.ui.focusById("fallback");
+    t.app.world.restore(world);
+    t.ui.restore(snapshot);
+    t.key("Enter");
+    expect(events).toEqual([]);
+    t.frames();
+    t.key("Enter");
+    expect(events).toEqual(["target"]);
+  });
+
+  test("the direction held with a pad press stays in the scope it opened from", () => {
+    const open = signal(false);
+    const chosen: string[] = [];
+    const t = setup(() =>
+      FocusScope({}, () => [
+        Box({ autoFocus: true, onPress: () => open.set(true) }),
+        Show(open, () =>
+          FocusScope({}, () => [
+            Box({ onPress: () => chosen.push("remove") }),
+            Follow(
+              { space: "screen", at: { x: 200, y: 100 } },
+              Box({ autoFocus: true, onPress: () => chosen.push("keep") }),
+            ),
+          ]),
+        ),
+      ]),
+    );
+    t.platform.input.setGamepads([pad(0, 15)]);
+    t.frames();
+    t.platform.input.setGamepads([pad()]);
+    t.frames();
+    t.key("Enter");
+    expect(chosen).toEqual(["keep"]);
+  });
+
+  test("a follower opened by resting hover is placed before its first click", () => {
+    const left = signal(320);
+    const inside = signal(false);
+    let taps = 0;
+    const badge = (x?: number) =>
+      Follow({
+        space: "screen",
+        at: x === undefined ? undefined : { x, y: 240 },
+        width: 40,
+        height: 20,
+        enter: false,
+        onPress: () => taps++,
+      });
+    const t = setup(() => [
+      Box({
+        position: "absolute",
+        top: 60,
+        left,
+        width: 80,
+        height: 40,
+        onHoverChange: (over) => {
+          if (over) inside.set(true);
+        },
+      }),
+      Show(inside, () => [badge(380), badge()]),
+    ]);
+    t.hover(120, 80);
+    left.set(100);
+    t.frames();
+    t.pointer("down", 10, 10);
+    t.pointer("up", 10, 10);
+    expect(taps).toBe(0);
+    t.pointer("down", 380, 240);
+    t.pointer("up", 380, 240);
+    expect(taps).toBe(1);
+  });
+
+  test("cancelling a press can close its shared successor during handoff", () => {
+    const open = signal(false);
+    const card = { sharedId: "item", width: 60, height: 40, exit: false } as const;
+    let source!: UiNode;
+    let taps = 0;
+    const t = setup(() => [
+      (source = Box({
+        ...card,
+        onPressStart: () => open.set(true),
+        onPressEnd: () => open.set(false),
+        onPress: () => taps++,
+      })),
+      Show(open, () => Box({ ...card, marginLeft: 300 })),
+    ]);
+    t.pointer("down", 20, 20);
+    t.frames();
+    expect(open()).toBe(false);
+    expect(t.ui.hitTest(20, 20)?.id).toBe(source.id);
+    t.pointer("up", 20, 20);
+    expect(taps).toBe(0);
+  });
+
+  test("a shared handoff forgets a view disposed during focus loss", () => {
+    const { ui, frames } = setup();
+    const item = { sharedId: "item", width: 40, height: 32, enter: false, hit: "block" } as const;
+    const dispose = ui.mount(
+      () =>
+        Box({
+          ...item,
+          focusable: true,
+          focusId: "source",
+          onFocusChange: (focused) => {
+            if (!focused) dispose();
+          },
+        }),
+      { exit: false },
+    );
+    frames();
+    ui.focusById("source");
+    let current!: UiNode;
+    const place = (x: number) =>
+      ui.mount(() =>
+        Follow({ space: "screen", at: { x, y: 180 }, enter: false }, (current = Box(item))),
+      );
+    place(300);
+    frames();
+    expect(ui.hitTest(300, 180)?.id).toBe(current.id);
+    const from = ui.rectOf(current);
+    place(500);
+    frames();
+    expect(ui.rectOf(current)).toEqual(from);
+    expect(ui.hitTest(300, 180)?.id).toBe(current.id);
+    frames(90);
+    expect(ui.hitTest(500, 180)?.id).toBe(current.id);
+  });
+
+  test("a child hiding on hover leaves its parent hovered exactly once", () => {
+    const events: string[] = [];
+    let child!: UiNode;
+    const t = setup(() =>
+      Box(
+        { width: 80, height: 50, onHoverChange: (over) => events.push("parent " + over) },
+        (child = Box({
+          width: 40,
+          height: 30,
+          onHoverChange(over) {
+            events.push("child " + over);
+            if (over) setConcealed(child, true);
+          },
+        })),
+      ),
+    );
+    t.hover(20, 20);
+    t.frames();
+    expect(t.ui.pointer.hoveredNode?.id).toBe(child.parent!.id);
+    expect(child.parent!.hovered).toBe(true);
+    expect(events).toEqual(["child true", "child false", "parent true"]);
+  });
+
+  test.each([1, 35])(
+    "a lost screen point cancels a press before release after %i frames",
+    (frames) => {
+      const events: string[] = [];
+      let visible = true;
+      let button!: UiNode;
+      const t = setup(
+        () =>
+          Follow(
+            { space: "screen", at: () => (visible ? { x: 60, y: 80 } : undefined) },
+            (button = Box({
+              width: 32,
+              height: 20,
+              onPressStart: () => events.push("start"),
+              onPressEnd: () => events.push("end"),
+              onPointerUp: () => events.push("up"),
+              onPointerCancel: () => events.push("cancel"),
+              onLongPress: () => events.push("long"),
+              onPress: () => events.push("tap"),
+            })),
+          ),
+        { height: 400 },
+        { scale: 2 },
+      );
+      t.input.onEvent((e) => {
+        if (e.type === "pointerup") events.push("game up");
+      });
+      t.pointer("down", 120, 160);
+      expect(button.pressed).toBe(true);
+      // The long press becomes due in the very frame that loses the target.
+      if (frames === 35) {
+        t.frames(29);
+        t.ui.after(0, () => (visible = false));
+      } else visible = false;
+      t.frames(frames);
+      expect(button.pressed).toBe(false);
+      expect(button.hovered).toBe(false);
+      expect(t.ui.hitTest(120, 160)).toBeUndefined();
+      t.pointer("up", 120, 160);
+      expect(events).toEqual(["start", "cancel", "end"]);
+      visible = true;
+      t.frames();
+      t.pointer("down", 120, 160);
+      t.pointer("up", 120, 160);
+      expect(events).toEqual(["start", "cancel", "end", "start", "up", "end", "tap"]);
+    },
+  );
+
+  test("a cancelled press never hovers a sibling at its previous position", () => {
+    let visible = true;
+    const events: string[] = [];
+    const t = setup(() => [
+      Follow({
+        space: "screen",
+        at: () => (visible ? { x: 80, y: 80 } : undefined),
+        width: 60,
+        height: 40,
+        zIndex: 2,
+        onPressStart: () => events.push("start"),
+        onPressEnd: () => events.push("end"),
+      }),
+      Follow({
+        space: "screen",
+        at: () => ({ x: visible ? 80 : 350, y: 80 }),
+        width: 60,
+        height: 40,
+        onHoverChange: (active) => events.push(active ? "enter" : "leave"),
+      }),
+    ]);
+    t.pointer("down", 80, 80);
+    visible = false;
+    t.frames();
+    expect(events).toEqual(["start", "end"]);
+    t.pointer("up", 80, 80);
+    expect(events).toEqual(["start", "end"]);
+  });
+
+  test("a lost screen point ends confirmation and stays out of keyboard focus until recovery", () => {
+    let visible = true;
+    let button!: UiNode;
+    const events: string[] = [];
+    const t = setup(() =>
+      FocusScope({}, () =>
+        Follow(
+          { space: "screen", at: () => (visible ? { x: 60, y: 80 } : undefined) },
+          (button = Box({
+            focusId: "go",
+            width: 32,
+            height: 20,
+            autoFocus: true,
+            onPressStart: () => t.ui.input.press("right"),
+            onPress: () => events.push("press"),
+            onPressEnd: () => t.ui.input.release("right"),
+          })),
+        ),
+      ),
+    );
+    t.input.onEvent((e) => {
+      if (e.type === "keydown" || e.type === "keyup") events.push(`${e.type} ${e.code}`);
+    });
+    const activation = [`keydown ${uiKey("right")}`, "press", `keyup ${uiKey("right")}`];
+    t.platform.input.emit({ type: "keydown", code: "Enter" });
+    expect(button.pressed).toBe(true);
+    visible = false;
+    t.frames();
+    expect(button.pressed).toBe(false);
+    expect(t.ui.focus.focused).toBeUndefined();
+    expect(events).toEqual(activation);
+    t.platform.input.emit({ type: "keyup", code: "Enter" });
+    t.frames(5);
+    expect(t.ui.focus.byId("go")).toBeUndefined();
+    t.ui.focus.set(button);
+    t.key("Enter");
+    expect(t.ui.focus.focused).toBeUndefined();
+    expect(events).toEqual(activation);
+    visible = true;
+    t.frames();
+    t.key("Enter");
+    expect(events).toEqual([...activation, ...activation]);
+  });
+
+  test("explicit navigation waits for a concealed target and still reports missing IDs", () => {
+    let start!: UiNode;
+    let item!: UiNode;
+    const t = setup(() =>
+      FocusScope({}, () => [
+        (start = Box({
+          autoFocus: true,
+          focusable: true,
+          nav: { right: "item", left: "missing" },
+        })),
+        (item = Box({ focusId: "item", focusable: true })),
+      ]),
+    );
+    setConcealed(item, true);
+    t.key("ArrowRight");
+    expect(start.focused).toBe(true);
+    expect(() => t.ui.focus.move("left")).toThrow(/missing/);
+    setConcealed(item, false);
+    t.key("ArrowRight");
+    expect(item.focused).toBe(true);
+  });
+
+  test.each(["onPressStart", "onPointerMove", "onPointerUp"] as const)(
+    "hiding and revealing during %s retires the press",
+    (handler) => {
+      const events: string[] = [];
+      let button!: UiNode;
+      const t = setup(
+        () =>
+          (button = Box({
+            width: 60,
+            height: 40,
+            onPress: () => events.push("press"),
+            onPressEnd: () => events.push("end"),
+            [handler]() {
+              setConcealed(button, true);
+              setConcealed(button, false);
+            },
+          })),
+      );
+      t.pointer("down", 20, 20);
+      t.pointer("move", 21, 20);
+      t.pointer("up", 21, 20);
+      expect(button.pressed).toBe(false);
+      expect(events).toEqual(["end"]);
+    },
+  );
+
+  test("a capture survives a hidden target but ends when its owner is hidden", () => {
+    let owner!: UiNode;
+    let target!: UiNode;
+    const events: string[] = [];
+    const t = setup(
+      () =>
+        (owner = Box(
+          {
+            width: 80,
+            height: 50,
+            onPointerDown: (e) => e.capture(),
+            onPointerMove: () => events.push("move"),
+            onPointerUp: () => events.push("up"),
+            onPointerCancel: () => events.push("cancel"),
+          },
+          (target = Box({ width: 60, height: 40, hit: "block" })),
+        )),
+    );
+    t.input.onEvent((e) => events.push(e.type));
+    t.pointer("down", 20, 20);
+    setConcealed(target, true);
+    t.pointer("move", 300, 200);
+    expect(events).toEqual(["move"]);
+    setConcealed(owner, true);
+    setConcealed(owner, false);
+    setConcealed(target, false);
+    t.pointer("move", 30, 20);
+    t.pointer("up", 30, 20);
+    expect(events).toEqual(["move", "cancel"]);
+    t.click(target);
+    expect(events).toEqual(["move", "cancel", "up"]);
+  });
+
+  test("hiding a subtree only cancels listeners still tracking the press", () => {
+    const hit = signal<"auto" | "ignoreSelf">("auto");
+    const events: string[] = [];
+    let root!: UiNode;
+    const t = setup(
+      () =>
+        (root = Box(
+          { hit, onPointerCancel: () => events.push("parent") },
+          Box({ width: 60, height: 40, hit: "block", onPointerCancel: () => events.push("child") }),
+        )),
+    );
+    t.pointer("down", 20, 20);
+    hit.set("ignoreSelf");
+    expect(events).toEqual(["parent"]);
+    hit.set("auto");
+    setConcealed(root, true);
+    t.pointer("up", 20, 20);
+    expect(events).toEqual(["parent", "child"]);
   });
 });
 

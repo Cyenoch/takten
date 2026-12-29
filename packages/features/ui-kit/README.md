@@ -34,14 +34,14 @@ A `value` that is a signal is written by the control; anything else needs `onCha
 
 ## Popups
 
-`Popover`, `Tooltip` and `RichTooltip` are placed by `Positioner`, which a control of your own can use as well: `Overlay(open, () => Positioner({ anchor, side: "right" }, panel))`. Once per frame, without any layout, every open popup of the interface is placed in turn, menus before tips:
+`Popover`, `Tooltip` and `RichTooltip` use `Positioner`. A custom control can use `Overlay(open, () => Positioner({ anchor, side: "right" }, panel))`. Each frame places menus before tips using the current anchor positions. A popup that still fits tracks its anchor without layout. If hover moves an anchor or opens a popup, placement catches up before drawing.
 
 - the side of the last frame while it fits, then the requested side, its opposite and (for tips) the other two, each moved along the anchor's edge into the safe area and off what it must not cover;
 - it never covers its anchor, a visible focus of any seat, another popup, what the host draws (`occluded`) or a node passed to `keepClearOfPopups(node, { seat })`, such as a column of offers (with `seat`, only that seat's popups keep off it);
 - with several seats it stays in the area of its anchor's seat (its pointer region, else its panel), and each seat has one tip at a time;
 - a tip on a row of a menu goes beside the menu;
 - when nothing fits, a menu or popover shrinks to the larger room that keeps off what the host draws (`state.maxHeight`, put a `Scroll` in it) and grows back when there is room again, or closes when there is none; a tip goes into a corner of its area or is hidden;
-- when its anchor is gone or scrolled out of view, a popover calls `onClose` and a tip hides.
+- when its anchor is gone or scrolled out of view, a popover calls `onClose` and a tip hides immediately, even during a paused exit.
 
 `RichTooltip({ content, compare, compareSummary, compareExpanded })` places a tip and its companion card as one: the second card below the first while that fits beside the anchor, else beside it, else `compareSummary` instead of it, else the first card alone. `compareExpanded` shows it whole anyway; bind it to a named shortcut of the screen's focus scope. `Positioner` does this for any tip with `arrangements`, the number of ways it can be laid out, most wanted first; `state.arrangement` says which to show. It measures each way as laid out and keeps those sizes, so a tip settles on one layout and comes back to the one it would open with when room returns.
 

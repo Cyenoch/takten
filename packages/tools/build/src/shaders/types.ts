@@ -18,7 +18,7 @@ export const MAX_UNIFORM_BLOCK_SIZE = 16_384;
 export { MAX_SHADER_UNIFORM_VECTORS };
 
 export const SHADER_EXTENSION = ".shader.wgsl";
-export const SHADER_CACHE_VERSION = "v12";
+export const SHADER_CACHE_VERSION = "v18";
 
 export const SCALAR_BYTES: Readonly<Record<ScalarUniformType, number>> = {
   float: 4,

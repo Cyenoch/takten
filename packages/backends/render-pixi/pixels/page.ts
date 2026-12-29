@@ -16,6 +16,7 @@ import { PIXEL_CAMERA_SUITES, pixelCameraCost } from "./pixelCameraChecks";
 import { PROCGEN_SUITES } from "./procgenChecks";
 import { RELEASE_SUITES } from "./releaseChecks";
 import { check, results, shots } from "./report";
+import type { ParityReport } from "./spatialParity";
 import {
   spatialBlends,
   spatialLayers,
@@ -40,6 +41,7 @@ export interface Report {
   readonly checks: typeof results;
   readonly errors: string[];
   readonly shots: typeof shots;
+  readonly parity?: ParityReport;
   readonly perf?: Record<string, unknown>;
 }
 
@@ -56,15 +58,17 @@ const PERF: Record<string, () => Promise<unknown>> = {
   "perf-batching": batching,
   "perf-first-use": firstUses,
   "spatial-perf-vfx": async () => (await import("./vfxPerf")).measureEffects(),
+  "spatial-perf-lighting": async () => (await import("./lightingPerf")).measureLighting(),
   ...(TEST_ENCOUNTER && {
     "spatial-perf-encounter": async () => (await import("./encounterPerf")).measureEncounter(),
   }),
 };
 
 const errors: string[] = [];
+const windowErrors: ErrorEvent[] = [];
 // WebKit leaves the message out of the stack.
 const text = (e: unknown) => (e instanceof Error ? `${e.message}\n${e.stack ?? ""}` : String(e));
-window.addEventListener("error", (e) => errors.push(text(e.error ?? e.message)));
+window.addEventListener("error", (e) => windowErrors.push(e));
 window.addEventListener("unhandledrejection", (e) => errors.push(text(e.reason)));
 // Pixi and the engine report broken shaders and textures here, and a check can still pass by accident.
 for (const level of ["warn", "error"] as const) {
@@ -77,6 +81,7 @@ for (const level of ["warn", "error"] as const) {
 
 const params = new URLSearchParams(location.search);
 const only = params.get("only") ?? "";
+let parity: ParityReport | undefined;
 const ALL_SUITES: Record<string, () => Promise<unknown>> = {
   ...SUITES,
   ...ASTC_SUITES,
@@ -84,10 +89,24 @@ const ALL_SUITES: Record<string, () => Promise<unknown>> = {
   ...DEVICE_SUITES,
   ...SPATIAL_SCENE_SUITES,
   "spatial-aa": spatialAA,
+  "spatial-optics": async () => (await import("./spatialOptics")).spatialOptics(),
+  "spatial-parity": async () => {
+    parity = await (await import("./spatialParityChecks")).spatialParity();
+  },
   "spatial-contact": spatialContact,
+  "spatial-outlines": async () => (await import("./spatialOutlines")).checkOutlines(),
+  "spatial-lighting-room": async () => (await import("./spatialLighting")).lightingRoom(),
+  "spatial-lighting-casters": async () => (await import("./lightingCasters")).lightingCasters(),
+  "spatial-lighting-mask": async () => (await import("./lightingMask")).lightingMask(),
+  "spatial-lighting-skin": async () => (await import("./spatialLighting")).lightingSkin(),
+  "spatial-lighting-clusters": async () => (await import("./lightingClusters")).lightingClusters(),
+  "spatial-lighting-views": async () => (await import("./lightingClusters")).lightingViews(),
+  "spatial-lighting-probes": async () => (await import("./lightingProbes")).lightingProbes(),
   "spatial-hiz": async () => (await import("./spatialHiz")).spatialHiz(),
   "spatial-reflections": async () => (await import("./spatialReflections")).spatialReflections(),
   "spatial-lenses": spatialLenses,
+  "spatial-shores": async () => (await import("./spatialShores")).spatialShores(),
+  "spatial-landscape": async () => (await import("./spatialLandscape")).spatialLandscape(),
   "spatial-layers": spatialLayers,
   "spatial-srgba": spatialSrgba,
   "spatial-blends": spatialBlends,
@@ -135,9 +154,13 @@ const perfOf = async () => {
   return measured;
 };
 const report: Report = {
+  parity,
   checks: results,
   errors,
   shots,
   ...(params.has("perf") && { perf: await perfOf() }),
 };
+// Chrome can invoke this page's listener before a check cancels its expected device error.
+for (const event of windowErrors)
+  if (!event.defaultPrevented) errors.push(text(event.error ?? event.message));
 await fetch("/report", { method: "POST", body: JSON.stringify(report) });

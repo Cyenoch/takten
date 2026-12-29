@@ -8,6 +8,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -79,6 +80,34 @@ afterAll(() => {
 });
 
 describe("pathPolicy", () => {
+  test("a conditional read opens the file and detects an equal-size rewrite even with restored mtime", () => {
+    const file = "src/versioned.ts";
+    const path = join(projectRoot, file);
+    const write = (text: string) => {
+      writeFileSync(path, text);
+      utimesSync(path, 1, 1);
+    };
+    write("a");
+    const original = readRegularFileWithMeta(path, 1, file, { boundaryRoot: projectRoot });
+    if (Result.isFailure(original)) throw original.failure;
+    const read = () =>
+      readRegularFileWithMeta(
+        path,
+        1,
+        file,
+        { boundaryRoot: projectRoot },
+        original.success.version,
+      );
+    expect(read()).toEqual(Result.succeed(null));
+    write("b");
+    const changed = read();
+    if (Result.isFailure(changed)) throw changed.failure;
+    expect(changed.success?.bytes.toString()).toBe("b");
+    renameSync(path, path + ".old");
+    symlinkSync(path + ".old", path);
+    expect(read()).toMatchObject({ failure: { reason: "symlink-forbidden" } });
+  });
+
   test("allows reading and writing normal project source files and non-existent new paths", async () => {
     const readRes = await Effect.runPromise(
       validateProjectPath(projectRoot, "src/main.ts", "read"),

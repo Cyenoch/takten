@@ -58,7 +58,46 @@ export function slide(
   out.y = y;
 }
 
-type LineCost = (x0: number, y0: number, x1: number, y1: number) => number;
+export type LineCost = (x0: number, y0: number, x1: number, y1: number, floor: number) => number;
+
+/** Keep the affordable prefix and return the total paid, including earlier walks and crossings. */
+export function cutPath(
+  path: PathBuffer,
+  x: number,
+  y: number,
+  budget: number,
+  legCost: LineCost,
+  spent = 0,
+): number {
+  for (let i = 0; i < path.length; i++) {
+    const nx = path.x[i]!;
+    const ny = path.y[i]!;
+    const cost = path.cost[i]!;
+    if (spent + cost > budget) {
+      // A link is indivisible. A walk may cross ground with different prices.
+      const floor = path.floor[i]!;
+      let reach = 0;
+      let used = 0;
+      for (let step = 0.5; path.link[i] === 0 && step > 1e-9; step /= 2) {
+        const at = reach + step;
+        const part = legCost(x, y, x + (nx - x) * at, y + (ny - y) * at, floor);
+        // Only the way back to the map leads over something else: as normal ground.
+        const way = part < Infinity ? part : cost * at;
+        if (spent + way > budget) continue;
+        reach = at;
+        used = way;
+      }
+      path.truncate(i);
+      if (reach > 0) path.push(x + (nx - x) * reach, y + (ny - y) * reach, used, 0, floor);
+      path.partial = true;
+      return spent + used;
+    }
+    spent += cost;
+    x = nx;
+    y = ny;
+  }
+  return spent;
+}
 
 /**
  * Writes a path and leaves out points that can be skipped: when walking straight past a point costs no more than
@@ -77,6 +116,7 @@ export class PathWriter {
     private readonly out: PathBuffer,
     /** Cost of a shortcut, for the whole body. */
     private readonly directCost: LineCost,
+    private readonly floor = 0,
   ) {}
 
   start(x: number, y: number): void {
@@ -87,7 +127,7 @@ export class PathWriter {
 
   /** Walks from the current point straight to another, which is known to cost `leg`. */
   walkTo(x: number, y: number, leg: number): void {
-    const direct = this.directCost(this.ax, this.ay, x, y);
+    const direct = this.directCost(this.ax, this.ay, x, y, this.floor);
     if (direct < Infinity && direct <= (this.cost + leg) * (1 + 1e-9)) {
       this.cost = direct;
     } else {
@@ -106,11 +146,11 @@ export class PathWriter {
   }
 
   end(): void {
-    this.out.push(this.bx, this.by, this.cost);
+    this.out.push(this.bx, this.by, this.cost, 0, this.floor);
   }
 
   private keep(): void {
-    this.out.push(this.bx, this.by, this.cost);
+    this.out.push(this.bx, this.by, this.cost, 0, this.floor);
     this.ax = this.bx;
     this.ay = this.by;
   }

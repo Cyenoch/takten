@@ -1,4 +1,15 @@
-import { createRng, type Rect, type Vec2 } from "@takten/math";
+import {
+  affine3D,
+  createRng,
+  detCos,
+  detSin,
+  heightfieldWorldY,
+  type Heightfield3D,
+  type Pose3D,
+  type Rect,
+  type Vec2,
+  type Vec3,
+} from "@takten/math";
 
 import { check, failure, type Failure } from "./result";
 import { cellRandom } from "./seed";
@@ -144,5 +155,72 @@ export function scatterPoints(options: ScatterOptions): (area: Rect) => Points {
       }
     }
     return points;
+  };
+}
+
+/** A sampler writes the upward unit normal and returns Y, or undefined outside the surface. */
+export type ScatterSurface =
+  Heightfield3D | ((x: number, z: number, normal: Vec3) => number | undefined);
+
+export interface SurfaceScatterOptions extends Omit<ScatterOptions, "density"> {
+  readonly surface: ScatterSurface;
+  /** Acceptance probability in [0, 1]. Inclination is 0 on flat ground and 1 on a wall. */
+  readonly density?: (x: number, y: number, z: number, inclination: number) => number;
+  /** Inclusive bounds for the uniform scale. */
+  readonly scale?: readonly [number, number];
+}
+
+/**
+ * Plant one instance per surviving world cell. Rect.y is Z. The same projected point keeps
+ * its size and orientation when a brush changes density or the caller splits a chunk.
+ */
+export function scatterSurface({
+  surface,
+  density,
+  scale = [1, 1],
+  ...grid
+}: SurfaceScatterOptions) {
+  const { spacing, seed } = grid;
+  const [small, large] = scale;
+  check("minimum scale", small, 1e-9, 1e9, false);
+  check("maximum scale", large, small, 1e9, false);
+  const scatter = scatterPoints(grid);
+  const identity = affine3D.identity();
+  return (area: Rect): readonly Pose3D[] => {
+    const result: Pose3D[] = [];
+    const normal = { x: 0, y: 1, z: 0 };
+    for (const { x, y: z } of scatter(area)) {
+      const y =
+        typeof surface === "function"
+          ? surface(x, z, normal)
+          : heightfieldWorldY(surface, identity, x, z, Infinity, normal);
+      if (y === undefined) continue;
+      const column = Math.floor(x / spacing);
+      const row = Math.floor(z / spacing);
+      const chance = density?.(x, y, z, 1 - normal.y) ?? 1;
+      check("density", chance, 0, 1, false);
+      if (cellRandom(seed, column, row, 3) >= chance) continue;
+      const halfYaw = cellRandom(seed, column, row, 4) * Math.PI;
+      const size = small + cellRandom(seed, column, row, 5) * (large - small);
+      const sin = detSin(halfYaw);
+      const cos = detCos(halfYaw);
+      // Shortest rotation from +Y to the face normal, followed in local space by the yaw.
+      const lift = 1 + normal.y;
+      result.push(
+        affine3D.normalizeRotation({
+          x,
+          y,
+          z,
+          qx: normal.z * cos + normal.x * sin,
+          qy: lift * sin,
+          qz: normal.z * sin - normal.x * cos,
+          qw: lift * cos,
+          scaleX: size,
+          scaleY: size,
+          scaleZ: size,
+        }),
+      );
+    }
+    return result;
   };
 }

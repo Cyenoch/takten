@@ -155,8 +155,30 @@ export interface MutablePostStage {
   readonly colors: PostPass<ColorKind>[];
 }
 
+export function hasColorAdjustment(pass: PostPass<"color">): boolean {
+  return (
+    pass.exposure !== 0 ||
+    pass.contrast !== 1 ||
+    pass.saturation !== 1 ||
+    pass.tint !== 0xffffff ||
+    pass.tonemap !== Tonemap.None
+  );
+}
+
+/** Spatial Bloom, exposure and tone mapping already ran on the linear scene. */
+export function isSpatialDisplayPass(pass: PostPass): boolean {
+  if (pass.kind === "bloom") return false;
+  if (pass.kind !== "color") return true;
+  return (
+    pass.contrast !== 1 ||
+    pass.saturation !== 1 ||
+    pass.tint !== 0xffffff ||
+    (pass.lut !== 0 && pass.lutStrength > 0)
+  );
+}
+
 /** True when the settings leave the picture unchanged. */
-function isIdle(pass: PostPass): boolean {
+export function isIdle(pass: PostPass): boolean {
   switch (pass.kind) {
     case "pixelate":
       return pass.size <= 1;
@@ -165,16 +187,9 @@ function isIdle(pass: PostPass): boolean {
     case "bloom":
       return pass.intensity <= 0;
     case "color":
-      return (
-        pass.exposure === 0 &&
-        pass.contrast === 1 &&
-        pass.saturation === 1 &&
-        pass.tint === 0xffffff &&
-        pass.tonemap === Tonemap.None &&
-        (pass.lut === 0 || pass.lutStrength === 0)
-      );
+      return !hasColorAdjustment(pass) && (pass.lut === 0 || pass.lutStrength <= 0);
     case "vignette":
-      return pass.strength === 0;
+      return pass.strength === 0 || pass.radius >= 1;
     case "crt":
       return pass.curvature === 0 && pass.scanlines === 0 && pass.mask === 0;
     case "shader":
@@ -233,6 +248,7 @@ export type PostPassScratchPool = Partial<Record<PostKind, Record<string, unknow
 /**
  * Zero-allocation variant of `planPost(postChain(world, camera, tier))` for hot frame loops.
  * Populates `outStages` (reusing `MutablePostStage` objects inside `stagePool`) using `world.read`.
+ * A spatial camera consumes scene operations from `passScratch` and only display effects from `outStages`.
  */
 export function planPostInto(
   world: World,
@@ -242,6 +258,7 @@ export function planPostInto(
   outStages: PostStage[],
   passScratch: PostPass[] = [],
   passPool: PostPassScratchPool = {},
+  spatial = false,
 ): void {
   outStages.length = 0;
   passScratch.length = 0;
@@ -310,6 +327,7 @@ export function planPostInto(
   let stageCount = 0;
   for (let i = 0; i < passScratch.length; i++) {
     const pass = passScratch[i]!;
+    if (spatial && !isSpatialDisplayPass(pass)) continue;
     if (pass.kind === "color" || pass.kind === "vignette") {
       let last = stageCount > 0 ? stagePool[stageCount - 1] : undefined;
       if (!last) {

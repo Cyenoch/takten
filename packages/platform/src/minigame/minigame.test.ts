@@ -501,6 +501,25 @@ describe.each(["wechat", "douyin"] as const)("%s platform", (name) => {
     );
   });
 
+  test("storage reports the per-value ceiling, snapshots keys and surfaces listing failures", () => {
+    const host = fakeHost(name);
+    return runTest(
+      Effect.gen(function* () {
+        const { storage } = yield* MiniGame;
+        expect(storage.maxItemBytes).toBe(1_048_576);
+        yield* storage.set("empty", "");
+        yield* storage.set("save", "progress");
+        const keys = yield* storage.listKeys!();
+        yield* storage.remove("save");
+        expect(keys.toSorted()).toEqual(["empty", "save"]);
+        expect(yield* storage.listKeys!()).toEqual(["empty"]);
+        host.api.getStorageInfo = ({ fail }) => fail({ errMsg: "getStorageInfo:fail denied" });
+        expect((yield* Effect.flip(storage.listKeys!())).reason).toBe("io");
+      }),
+      host.layer,
+    );
+  });
+
   test("storage classifies single-key size limits separately from total quota errors", () => {
     const host = fakeHost(name);
     let failWith = "";

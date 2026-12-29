@@ -43,7 +43,7 @@ import {
 const log = logger("platform");
 
 /** Shared C ABI version enforced by `openNativeBindings()` via `tn_abi_version()`. */
-export const TAKTEN_NATIVE_ABI_VERSION = 4;
+export const TAKTEN_NATIVE_ABI_VERSION = 9;
 
 export const NATIVE_EVENT = {
   Quit: 1,
@@ -74,7 +74,7 @@ export type NativePresentMode = keyof typeof NATIVE_PRESENT_MODE;
 export type NativeHostPtr = Pointer | number | bigint;
 
 /**
- * Shared C ABI v4 bindings exported by `libtakten_native.{dylib,so,dll}`.
+ * Shared C ABI v9 bindings exported by `libtakten_native.{dylib,so,dll}`.
  * Typed-array arguments map directly to caller-owned buffers with zero per-item copying.
  */
 export interface NativeHostBindings {
@@ -110,12 +110,42 @@ export interface NativeHostBindings {
   clipboardSet(host: NativeHostPtr, text: string): void;
   registerShader(host: NativeHostPtr, id: number, wgslBytes: Uint8Array, flags: number): number;
   prepareSpatial?(host: NativeHostPtr, program: number, wgsl: Uint8Array, modes: number): number;
+  prepareSpatialPost?(
+    host: NativeHostPtr,
+    pass: number,
+    source: Uint8Array,
+    tables?: Uint8Array,
+  ): number;
+  uploadSpatialProbes?(host: NativeHostPtr, id: number, rows: Float32Array): number;
+  destroySpatialProbes?(host: NativeHostPtr, id: number): void;
+  /** Resident color, depth and local shadow bytes. Optional slots report image storage and the scaled canvas share of color bytes. */
+  spatialTargetBytes?(host: NativeHostPtr, out: Float64Array): number;
+  /** 17 shadow statistics, then optional decal preparation draws. 1 means no submitted view. */
+  spatialShadowStats?(host: NativeHostPtr, cameraByteOffset: number, out: Uint32Array): number;
+  /** Nine linear RGB values for the original, one light disabled, and its shadow bypassed.
+   * Pass 0xffffffff for the original alone. A 14-float output adds the nearest opaque
+   * world shading normal, positive view depth and flags (present, receives shadow, unlit,
+   * custom). A 17-float output adds the geometric normal and replaces depth with float32. */
+  readbackSpatialLighting?(
+    host: NativeHostPtr,
+    cameraByteOffset: number,
+    lightIndex: number,
+    x: number,
+    y: number,
+    out: Float32Array,
+  ): number;
   uploadSpatialMesh?(
     host: NativeHostPtr,
     mesh: number,
     vertices: Uint8Array,
     indices: Uint32Array,
     layout: number,
+  ): number;
+  uploadSpatialIndices?(
+    host: NativeHostPtr,
+    mesh: number,
+    source: number,
+    indices: Uint32Array,
   ): number;
   destroySpatialMesh?(host: NativeHostPtr, mesh: number): void;
   disposeSpatial?(host: NativeHostPtr): void;
@@ -144,6 +174,7 @@ export interface NativeHostBindings {
   ): number;
   createRenderTarget?(host: NativeHostPtr, texId: number, width: number, height: number): number;
   destroyTexture(host: NativeHostPtr, texId: number): void;
+  /** 0 presented, 1 quit, 2 offscreen only (including an empty batch), negative on failure. */
   submitFrame(
     host: NativeHostPtr,
     clearR: number,
@@ -155,6 +186,8 @@ export interface NativeHostBindings {
     idx: Uint8Array,
     cmds: Uint32Array,
     cmdCount: number,
+    canvasWidth: number,
+    canvasHeight: number,
   ): number;
   readbackRgba(host: NativeHostPtr, outBuf: Uint8Array, outWH: Uint32Array): number;
   readbackPng?(host: NativeHostPtr, outBuf: Uint8Array): number;
@@ -306,19 +339,34 @@ export function resolveNativeLibraryPath(override?: string): string {
   return join(dirname(hostProcess.execPath), libName);
 }
 
+function checkNativeVersion(version: number, source: string) {
+  if (version !== TAKTEN_NATIVE_ABI_VERSION)
+    throw new Error(
+      `[platform/native] ABI version mismatch for "${source}": expected ${TAKTEN_NATIVE_ABI_VERSION}, got ${version}`,
+    );
+}
+
 /**
- * Opens `libtakten_native.{dylib,so,dll}` via `bun:ffi` using Shared C ABI v4.
+ * Opens `libtakten_native.{dylib,so,dll}` via `bun:ffi` using Shared C ABI v9.
  * Verifies `tn_abi_version()` on open so ABI mismatches fail explicitly.
  * Calling this is the sole place `bun:ffi` is invoked for the native host.
  */
-export function openNativeBindings(libPath?: string): NativeHostBindings {
+export function openNativeBindings(libPath?: string): NativeHostBindings & Disposable {
   const resolved = resolveNativeLibraryPath(libPath);
+  // Resolve the version first. An older library can lack newer symbols altogether.
+  const guard = dlopen(resolved, { tn_abi_version: { args: [], returns: FFIType.u32 } });
+  try {
+    const version = guard.symbols.tn_abi_version();
+    checkNativeVersion(version, resolved);
+    return bindNativeLibrary(resolved, version);
+  } finally {
+    guard.close();
+  }
+}
+
+function bindNativeLibrary(resolved: string, version: number): NativeHostBindings & Disposable {
   const ffiUsize = (FFIType as unknown as { readonly usize: typeof FFIType.u64 }).usize;
   const lib = dlopen(resolved, {
-    tn_abi_version: {
-      args: [],
-      returns: FFIType.u32,
-    },
     tn_init: {
       args: [FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr, ffiUsize],
       returns: FFIType.ptr,
@@ -371,8 +419,44 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
       args: [FFIType.ptr, FFIType.u32, FFIType.ptr, ffiUsize, FFIType.u32],
       returns: FFIType.i32,
     },
+    tn_prepare_spatial_post: {
+      args: [FFIType.ptr, FFIType.u32, FFIType.ptr, ffiUsize, FFIType.ptr, ffiUsize],
+      returns: FFIType.i32,
+    },
+    tn_upload_spatial_probes: {
+      args: [FFIType.ptr, FFIType.u32, FFIType.ptr, ffiUsize],
+      returns: FFIType.i32,
+    },
+    tn_destroy_spatial_probes: {
+      args: [FFIType.ptr, FFIType.u32],
+      returns: FFIType.void,
+    },
+    tn_spatial_target_bytes: {
+      args: [FFIType.ptr, FFIType.ptr, ffiUsize],
+      returns: FFIType.i32,
+    },
+    tn_spatial_shadow_stats: {
+      args: [FFIType.ptr, FFIType.u32, FFIType.ptr, ffiUsize],
+      returns: FFIType.i32,
+    },
+    tn_readback_spatial_sample: {
+      args: [
+        FFIType.ptr,
+        FFIType.u32,
+        FFIType.u32,
+        FFIType.u32,
+        FFIType.u32,
+        FFIType.ptr,
+        ffiUsize,
+      ],
+      returns: FFIType.i32,
+    },
     tn_upload_spatial_mesh: {
       args: [FFIType.ptr, FFIType.u32, FFIType.ptr, ffiUsize, FFIType.ptr, ffiUsize, FFIType.u32],
+      returns: FFIType.i32,
+    },
+    tn_upload_spatial_indices: {
+      args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, ffiUsize],
       returns: FFIType.i32,
     },
     tn_destroy_spatial_mesh: {
@@ -416,6 +500,8 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
         FFIType.ptr,
         ffiUsize,
         FFIType.ptr,
+        FFIType.u32,
+        FFIType.u32,
         FFIType.u32,
       ],
       returns: FFIType.i32,
@@ -554,16 +640,10 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
     },
   });
   const s = lib.symbols;
-  const actualAbiVersion = s.tn_abi_version();
-  if (actualAbiVersion !== TAKTEN_NATIVE_ABI_VERSION) {
-    lib.close();
-    throw new Error(
-      `[platform/native] ABI version mismatch for "${resolved}": expected ${TAKTEN_NATIVE_ABI_VERSION}, got ${actualAbiVersion}`,
-    );
-  }
 
   return {
-    abiVersion: () => s.tn_abi_version(),
+    [Symbol.dispose]: () => lib.close(),
+    abiVersion: () => version,
     init(width, height, title, presentMode, errBuf) {
       const titleBytes = cstringBytes(title);
       const handle = s.tn_init(
@@ -620,6 +700,77 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
       ),
     prepareSpatial: (host, program, wgsl, modes) =>
       s.tn_prepare_spatial(host as Pointer, program, ptrOrNull(wgsl), wgsl.byteLength, modes),
+    prepareSpatialPost: (host, pass, source, tables) =>
+      s.tn_prepare_spatial_post(
+        host as Pointer,
+        pass,
+        ptrOrNull(source),
+        source.byteLength,
+        tables ? ptrOrNull(tables) : null,
+        tables?.byteLength ?? 0,
+      ),
+    uploadSpatialProbes: (host, id, rows) =>
+      s.tn_upload_spatial_probes(
+        host as Pointer,
+        id,
+        rows.length ? ptr(rows) : null,
+        rows.byteLength,
+      ),
+    destroySpatialProbes: (host, id) => s.tn_destroy_spatial_probes(host as Pointer, id),
+    spatialTargetBytes: (host, out) =>
+      s.tn_spatial_target_bytes(host as Pointer, out.length ? ptr(out) : null, out.length),
+    spatialShadowStats: (host, offset, out) =>
+      s.tn_spatial_shadow_stats(host as Pointer, offset, out.length ? ptr(out) : null, out.length),
+    readbackSpatialLighting(host, offset, light, x, y, out) {
+      if (out.length < 9) throw new RangeError("Spatial lighting requires nine RGB values");
+      const bytes = new Uint8Array(out.length >= 17 ? 42 : out.length >= 14 ? 33 : 24);
+      const status = s.tn_readback_spatial_sample(
+        host as Pointer,
+        offset,
+        light,
+        x,
+        y,
+        ptr(bytes),
+        bytes.byteLength,
+      );
+      if (status !== 0) return status;
+      // Each RGBA16Float texel occupies eight bytes, followed by an optional R8Unorm flag.
+      const pixels = new DataView(bytes.buffer) as DataView & {
+        getFloat16(byteOffset: number, littleEndian: boolean): number;
+      };
+      for (let i = 0; i < 3; i++) {
+        for (let c = 0; c < 3; c++) out[i * 3 + c] = pixels.getFloat16(i * 8 + c * 2, true);
+      }
+      if (out.length >= 14) {
+        for (let i = 0; i < 4; i++) out[9 + i] = pixels.getFloat16(24 + i * 2, true);
+        out[13] = pixels.getUint8(32);
+      }
+      if (out.length >= 17) {
+        if (!(pixels.getUint8(32) & 1)) {
+          out.fill(0, 14, 17);
+          return 0;
+        }
+        // Unfold the signed octahedral coordinates of the geometric normal.
+        let x = pixels.getFloat16(33, true);
+        let y = pixels.getFloat16(35, true);
+        const z = 1 - Math.abs(x) - Math.abs(y);
+        if (z < 0) {
+          x += x < 0 ? -z : z;
+          y += y < 0 ? -z : z;
+        }
+        const scale = 1 / Math.sqrt(x * x + y * y + z * z);
+        out[14] = x * scale;
+        out[15] = y * scale;
+        out[16] = z * scale;
+        // The exponent and two exact integer halves of the significand
+        // preserve positive float32 depths beyond the range of float16.
+        const high = pixels.getFloat16(37, true);
+        const low = pixels.getFloat16(39, true) + 2048;
+        pixels.setUint32(0, (pixels.getUint8(41) << 23) | (high << 12) | low, true);
+        out[12] = pixels.getFloat32(0, true);
+      }
+      return 0;
+    },
     uploadSpatialMesh: (host, mesh, vertices, indices, layout) =>
       s.tn_upload_spatial_mesh(
         host as Pointer,
@@ -629,6 +780,14 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
         indices.length ? ptr(indices) : null,
         indices.byteLength,
         layout,
+      ),
+    uploadSpatialIndices: (host, mesh, source, indices) =>
+      s.tn_upload_spatial_indices(
+        host as Pointer,
+        mesh,
+        source,
+        indices.length ? ptr(indices) : null,
+        indices.byteLength,
       ),
     destroySpatialMesh: (host, mesh) => s.tn_destroy_spatial_mesh(host as Pointer, mesh),
     disposeSpatial: (host) => s.tn_dispose_spatial(host as Pointer),
@@ -649,7 +808,20 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
     destroyTexture: (host, texId) => {
       s.tn_destroy_texture(host as Pointer, texId >>> 0);
     },
-    submitFrame: (host, clearR, clearG, clearB, clearA, ubo, vtx, idx, cmds, cmdCount) =>
+    submitFrame: (
+      host,
+      clearR,
+      clearG,
+      clearB,
+      clearA,
+      ubo,
+      vtx,
+      idx,
+      cmds,
+      cmdCount,
+      canvasWidth,
+      canvasHeight,
+    ) =>
       s.tn_submit_frame(
         host as Pointer,
         clearR,
@@ -664,6 +836,8 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
         idx.byteLength,
         cmdCount > 0 ? ptr(cmds) : null,
         cmdCount >>> 0,
+        canvasWidth,
+        canvasHeight,
       ),
     readbackRgba: (host, outBuf, outWH) =>
       s.tn_readback_rgba(host as Pointer, ptrOrNull(outBuf), outBuf.byteLength, ptr(outWH)),
@@ -1354,14 +1528,26 @@ export function nativePlatform(
       const storageDir = options.storageDir ?? defaultStorageDir(appId);
       const assetRoot = options.assetRoot ?? defaultAssetRoot();
 
-      const bindings = yield* Effect.try({
-        try: () => options.bindings ?? openNativeBindings(options.libPath),
-        catch: (cause) =>
-          new PlatformError({
-            detail: `[platform/native] failed to load native host library: ${cause instanceof Error ? cause.message : String(cause)}`,
-            cause,
-          }),
-      });
+      const loadError = (cause: unknown) =>
+        new PlatformError({
+          detail: `[platform/native] failed to load native host library: ${cause instanceof Error ? cause.message : String(cause)}`,
+          cause,
+        });
+      // Injected bindings belong to the caller. A library opened here outlives
+      // every host resource, including the call to tn_free on scope close.
+      const injected = options.bindings;
+      const bindings = injected
+        ? yield* Effect.try({
+            try: () => {
+              if (injected.abiVersion) checkNativeVersion(injected.abiVersion(), "injected host");
+              return injected;
+            },
+            catch: loadError,
+          })
+        : yield* Effect.acquireRelease(
+            Effect.try({ try: () => openNativeBindings(options.libPath), catch: loadError }),
+            (library) => Effect.sync(() => library[Symbol.dispose]()),
+          );
 
       const errBuf = new Uint8Array(ERROR_BUFFER_BYTES);
       const hostPtr = yield* Effect.acquireRelease(
@@ -1552,10 +1738,17 @@ export function nativePlatform(
       const fetchBytes = Effect.fn("Platform.fetchBytes")(function* (url: string) {
         if (url.startsWith("http://") || url.startsWith("https://")) {
           return yield* Effect.tryPromise({
-            try: async () => {
-              const res = await fetch(url);
+            try: async (signal) => {
+              const res = await fetch(url, { signal });
               if (!res.ok) {
-                throw statusError(`[platform/native] GET "${url}"`, res.status);
+                const error = statusError(`[platform/native] GET "${url}"`, res.status);
+                try {
+                  await res.body?.cancel();
+                } catch (cause) {
+                  // Keep the status and its retry policy if the body already failed to decode.
+                  throw new DownloadError({ ...error, cause });
+                }
+                throw error;
               }
               return new Uint8Array(await res.arrayBuffer()) as Uint8Array<ArrayBuffer>;
             },

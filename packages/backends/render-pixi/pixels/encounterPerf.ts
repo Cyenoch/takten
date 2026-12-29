@@ -16,7 +16,7 @@ import { Effect } from "effect";
 import { game, layers, rules } from "fixture:encounter";
 import type { PixiRender } from "../src/index";
 import { gpuIdle, GpuTimer, GpuWorkCounter } from "./gpuWork";
-import { check, shots } from "./report";
+import { check, shots, summary } from "./report";
 import { BACKEND, deviceChecks, trackDevices } from "./scene";
 
 const { Defeated, duel, Guardian, Impact } = rules;
@@ -63,18 +63,6 @@ const keys: Record<number, string> = {
 
 function key(code: string) {
   for (const type of ["keydown", "keyup"]) window.dispatchEvent(new KeyboardEvent(type, { code }));
-}
-
-function summary(values: number[]) {
-  const sorted = values.toSorted((a, b) => a - b);
-  const percentile = (p: number) => sorted[Math.ceil(sorted.length * p) - 1]!;
-  return {
-    samples: sorted.length,
-    p50: percentile(0.5),
-    p95: percentile(0.95),
-    p99: percentile(0.99),
-    max: sorted.at(-1),
-  };
 }
 
 const setups: Record<number, string> = {

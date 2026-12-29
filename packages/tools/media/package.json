@@ -57,12 +57,14 @@
     "@audio/loudness-truepeak": "1.1.7",
     "@gltf-transform/core": "4.5.1",
     "@gltf-transform/extensions": "4.5.1",
+    "@gltf-transform/functions": "4.5.1",
     "@gpu-tex-enc/astc": "4.7.1",
     "@takten/animation": "workspace:*",
     "@takten/assets": "workspace:*",
     "@takten/atlas": "workspace:*",
     "@takten/build": "workspace:*",
     "@takten/commands": "workspace:*",
+    "@takten/graphics3d": "workspace:*",
     "@takten/i18n": "workspace:*",
     "@takten/math": "workspace:*",
     "@takten/physics2d": "workspace:*",
@@ -79,11 +81,15 @@
     "fontverter": "2.1.0",
     "gltf-validator": "2.0.0-dev.3.10",
     "harfbuzzjs": "1.6.4",
+    "meshoptimizer": "1.1.1",
     "sharp": "0.35.6",
-    "subset-font": "2.10.0"
+    "subset-font": "2.10.0",
+    "three": "0.188.0",
+    "three-mesh-bvh": "0.10.1"
   },
   "devDependencies": {
     "@takten/transform": "workspace:*",
-    "@takten/platform": "workspace:*"
+    "@takten/platform": "workspace:*",
+    "@types/three": "0.188.0"
   }
 }

@@ -65,7 +65,7 @@ export function checkTargetsRemovable(
     };
   }
   const resolvingFile = ctx.getResolvingFile();
-  for (const record of ctx.records.values()) {
+  for (const record of ctx.bySession.values()) {
     if (record.issues.length > 0 || (record.disk !== undefined && isUnreadable(record.disk))) {
       return {
         ok: false,
@@ -146,7 +146,7 @@ export function readLiveDiskSnapshotForCommit(
     }
   };
   for (const file of scanNow.files) addCandidate(file);
-  for (const record of ctx.records.values()) {
+  for (const record of ctx.bySession.values()) {
     addCandidate(record.sessionPath);
     addCandidate(record.diskPath);
   }
@@ -269,7 +269,9 @@ function changesDocumentDependencies(
 }
 
 function activeManagedBuffers(ctx: DocumentsContext) {
-  const activeEntries = new Map(ctx.getLiveManagedBuffers?.());
+  const activeEntries = new Map<string, string>();
+  for (const [file, buffer] of ctx.getLiveManagedBuffers?.() ?? [])
+    activeEntries.set(file, buffer.text);
   for (const [file, buffer] of ctx.getLiveSourceBuffers?.() ?? []) {
     if (isAuthoringDocument(ctx.authoring, file)) activeEntries.set(file, buffer.text);
   }

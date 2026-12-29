@@ -808,6 +808,24 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
           stopMotion: motion.stop,
         },
         storage: {
+          listKeys: Effect.fn("Platform.storage.listKeys")(() =>
+            Effect.try({
+              try: () => {
+                const keys: string[] = [];
+                for (let i = 0; i < localStorage.length; i++) {
+                  const key = localStorage.key(i);
+                  if (key !== null) keys.push(key);
+                }
+                return keys;
+              },
+              catch: (cause) =>
+                new PlatformError({
+                  detail: `[platform/web] storage list keys: ${String(cause)}`,
+                  reason: "io",
+                  cause,
+                }),
+            }),
+          ),
           get: Effect.fn("Platform.storage.get")((key: string) =>
             Effect.try({
               try: () => localStorage.getItem(key),

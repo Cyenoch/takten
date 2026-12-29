@@ -1,9 +1,9 @@
 /**
  * Draws small scenes in a real browser and checks the colours:
  * bun packages/backends/render-pixi/pixels/run.ts [group] [--webgpu | --compare] [--chrome] [--perf] [--out <folder>]
- * `--webgpu` draws with WebGPU instead of WebGL2; only in WebKit, the Chrome that Bun opens has none that works.
- * `--compare` draws lit scenes with both instead and compares every pixel; only in WebKit too.
- * `group` runs only the groups whose name contains it. `--out` keeps the pictures.
+ * `--webgpu` selects WebGPU. `--compare` compares WebGL2 and WebGPU pixel by pixel.
+ * Both require hardware WebGPU. On macOS use WebKit or a hardware-enabled Chrome profile.
+ * `group` matches a substring. `--out` keeps the pictures and the lighting or encounter report.
  */
 import { basename, join } from "node:path";
 import { cpus, release as osRelease } from "node:os";
@@ -35,16 +35,32 @@ const { values: options, positionals } = parseArgs({
     webgpu: { type: "boolean", default: false },
     compare: { type: "boolean", default: false },
     out: { type: "string" },
+    "parity-size": { type: "string", default: "768x512" },
   },
 });
 const print = (line: string) => process.stdout.write(`${line}\n`);
+const selected = (name: string) => !options.compare && name.includes(positionals[0] ?? "");
 const measureEffects = options.perf && "spatial-perf-vfx".includes(positionals[0] ?? "");
 const encounter = options.perf && "spatial-perf-encounter".includes(positionals[0] ?? "");
+const lighting = options.perf && "spatial-perf-lighting".includes(positionals[0] ?? "");
+const masks = selected("spatial-lighting-mask")
+  ? await import("../../../tools/media/tests/maskCoverage")
+  : undefined;
+const hostInfo = () => ({
+  cpu: cpus()[0]?.model,
+  os: [process.platform, osRelease(), process.arch].join(" "),
+  bun: Bun.version,
+});
 
 /** Publishes the `PACKED` images the way a game's are, onto an atlas page, which can have an ASTC form. */
 async function publishAtlas(root: string, out: string, astc: boolean) {
-  const fox = !astc && !options.compare && "spatial-pick-model-fox".includes(positionals[0] ?? "");
+  const fox =
+    !astc &&
+    (selected("spatial-pick-model-fox") ||
+      selected("spatial-lighting-skin") ||
+      selected("spatial-outlines"));
   const vfx = !astc && measureEffects;
+  const landscape = !astc && selected("spatial-landscape");
   const plugins = [
     {
       use: "@takten/build/atlas",
@@ -52,7 +68,7 @@ async function publishAtlas(root: string, out: string, astc: boolean) {
         config: { groups: { main: { include: PACKED.map((name) => `${name}.png`) } } },
       }),
     },
-    ...(fox || vfx ? [{ use: "@takten/media/models" }] : []),
+    ...(fox || vfx || landscape || (!astc && masks) ? [{ use: "@takten/media/models" }] : []),
     ...(astc
       ? [{ use: "@takten/media/textures", config: { astc: [{ include: ["atlas/**"] }] } }]
       : []),
@@ -71,7 +87,9 @@ async function publishAtlas(root: string, out: string, astc: boolean) {
   }
   if (
     !astc &&
-    ["spatial-layers", "spatial-srgba"].some((suite) => suite.includes(positionals[0] ?? ""))
+    ["spatial-layers", "spatial-srgba", "spatial-landscape"].some((suite) =>
+      suite.includes(positionals[0] ?? ""),
+    )
   ) {
     const data = new Uint8Array(4 * 16 * 4);
     for (let pixel = 0; pixel < 16; pixel++) {
@@ -124,6 +142,18 @@ async function publishAtlas(root: string, out: string, astc: boolean) {
       Bun.file(join(import.meta.dir, "../../../tools/media/tests/fixtures/Fox.glb")),
     );
   }
+  if (landscape) {
+    const { grove } = await import("../../../tools/media/tests/levelFixture");
+    await Bun.write(join(root, "assets/grove.glb"), await grove());
+    await Bun.write(
+      join(root, "assets/grove.lod"),
+      JSON.stringify({ source: "grove.glb", scene: "Bank", error: 0.01 }),
+    );
+  }
+  if (!astc && masks) {
+    for (const test of masks.maskCases)
+      await Bun.write(join(root, "assets", test.name + ".glb"), await masks.maskSheet(test));
+  }
   for (const name of PACKED) {
     const { width, height, data } = IMAGES[name]();
     const png = sharp(data, { raw: { width, height, channels: 4 } }).png();
@@ -175,8 +205,46 @@ const watch = (running: string) => {
 const { promise: report, resolve } = Promise.withResolvers<Report>();
 const release = encounter || options.compare || positionals[0]?.startsWith("spatial") === true;
 async function spatialFixtures(): Promise<Record<string, string>> {
-  const selected = (name: string) => !options.compare && name.includes(positionals[0] ?? "");
   const fixtures: Record<string, string> = {};
+  if (masks)
+    fixtures.TEST_LIGHTING_MASKS = JSON.stringify(
+      masks.maskCases.map(({ name, covered }) => ({ name, covered })),
+    );
+  if (selected("spatial-lighting-room") || selected("spatial-outlines")) {
+    const shutter = (mode: "pbr" | "opaque") => `// @spatial ${mode}
+// @uniform gap: f32
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  let axis = normalize(normalMatrix * vec3<f32>(0.0, 0.0, 1.0));
+  let facing = abs(viewNormal.z) > 0.99 && axis.z > 0.99 && viewDirection.z > 0.999;
+  let onScreen = abs(screenUv.x - 0.55) < 0.04 && abs(screenUv.y - 0.5) < 0.15;
+  let display = uSize.x == 240.0 && uSize.y == 160.0;
+  let coverage = select(1.0, step(gap, abs(uv.y - 0.5)), facing && onScreen && display);
+  return vec4<f32>(1.0, 1.0, 1.0, coverage * 0.5);
+}`;
+    fixtures.TEST_SHUTTER = JSON.stringify(
+      compileSpatialShaderSource(shutter("pbr"), "scratch/shutter.shader.wgsl"),
+    );
+    fixtures.TEST_UNLIT_SHUTTER = JSON.stringify(
+      compileSpatialShaderSource(shutter("opaque"), "scratch/unlit-shutter.shader.wgsl"),
+    );
+    const perforated = `// @spatial pbr
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  if (abs(uv.y - 0.5) < 0.22) { discard; }
+  return vec4<f32>(1.0);
+}`;
+    fixtures.TEST_PERFORATED = JSON.stringify(
+      compileSpatialShaderSource(perforated, "scratch/perforated.shader.wgsl"),
+    );
+    fixtures.TEST_HORIZON_MASK = JSON.stringify(
+      compileSpatialShaderSource(
+        `// @spatial pbr
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  return vec4<f32>(0.0, 1.0, 0.0, horizonVisibility);
+}`,
+        "scratch/horizon-mask.shader.wgsl",
+      ),
+    );
+  }
   if (selected("spatial-decals-terrain") || selected("spatial-terrain-morph")) {
     const terrain = `// @spatial pbr
 fn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(1.0); }
@@ -185,6 +253,35 @@ fn tangentNormal(uv: vec2<f32>) -> vec3<f32> {
 }`;
     fixtures.TEST_DECAL_TERRAIN = JSON.stringify(
       compileSpatialShaderSource(terrain, "scratch/decal-terrain.shader.wgsl"),
+    );
+  }
+  if (selected("spatial-landscape")) {
+    const material = `// @spatial terrain
+fn terrainWeights(paint: vec3f, elevation: f32, slope: f32) -> vec4f {
+  return vec4f(0.0);
+}`;
+    fixtures.TEST_GROUND = JSON.stringify(
+      compileSpatialShaderSource(material, "scratch/ground.shader.wgsl"),
+    );
+  }
+  if (selected("spatial-shores")) {
+    const water = `// @spatial shore
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  return shoreSurface(vec3<f32>(0.12, 0.36, 0.5), 1.0, 1.0, vec2<f32>(0.0));
+}`;
+    fixtures.TEST_SHORE = JSON.stringify(
+      compileSpatialShaderSource(water, "scratch/shore.shader.wgsl"),
+    );
+    const depths = `// @spatial opaque
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  let nearGap = sourceGap(screenUv + vec2<f32>(1.0 / 3.0, 0.0));
+  let farGap = sourceGap(screenUv);
+  let front = select(0.0, 1.0, abs(nearGap + 0.4) < 0.02);
+  let back = select(0.0, 1.0, abs(farGap - 0.3) < 0.02);
+  return vec4<f32>(surfaceTint.g, front, back, 1.0);
+}`;
+    fixtures.TEST_SHORE_DEPTH = JSON.stringify(
+      compileSpatialShaderSource(depths, "scratch/shore-depth.shader.wgsl"),
     );
   }
   if (selected("spatial-srgba")) {
@@ -283,6 +380,7 @@ fn emission(uv: vec2<f32>) -> vec3<f32> {
   }
   if (
     selected("spatial-shadows-local") ||
+    selected("spatial-lighting-clusters") ||
     selected("spatial-shadows-cascades") ||
     selected("spatial-contact") ||
     selected("spatial-blends") ||
@@ -426,6 +524,7 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
     selected("spatial-pick-model-fox") ||
     selected("spatial-pick-model-parts") ||
     selected("spatial-pick-model-multipart") ||
+    selected("spatial-terrain-morph") ||
     selected("spatial-material-error") ||
     selected("spatial-lenses")
   ) {
@@ -513,19 +612,24 @@ const fixture = encounter
               buildId: web.buildId,
               bytes: totalBytes(web.files),
               scripts: totalBytes(web.files.filter((file) => file.path.endsWith(".js"))),
-              cpu: cpus()[0]?.model,
-              os: [process.platform, osRelease(), process.arch].join(" "),
-              bun: Bun.version,
+              ...hostInfo(),
             },
           };
         }),
       ),
     )
   : undefined;
+const paritySize = options["parity-size"].split("x").map(Number);
+if (
+  paritySize.length !== 2 ||
+  paritySize.some((value) => !Number.isSafeInteger(value) || value <= 0)
+)
+  throw new Error("Expected --parity-size WIDTHxHEIGHT in physical pixels");
 const built = await Bun.build({
   entrypoints: [join(import.meta.dir, "page.ts")],
   target: "browser",
   define: {
+    TEST_PARITY_SIZE: JSON.stringify(paritySize),
     ...(await spatialFixtures()),
     TEST_ENCOUNTER: JSON.stringify(encounter),
     "import.meta.env.PLATFORM": JSON.stringify("web"),
@@ -554,6 +658,21 @@ if (!built.success) throw new AggregateError(built.logs, "[pixels] failed to bun
 const scripts = new Map(built.outputs.map((output) => [basename(output.path), output]));
 const published = await publishAtlas(join(temp, "project"), join(temp, "files"), false);
 const astc = await publishAtlas(join(temp, "astc-project"), join(temp, "files/astc"), true);
+const probeChecks = selected("spatial-lighting-probes");
+if (
+  lighting ||
+  probeChecks ||
+  selected("spatial-lighting-views") ||
+  selected("spatial-lighting-room")
+) {
+  const { bakePanel, bakeWall } = await import("./lightingBake");
+  await Bun.write(join(temp, "files/red.probes"), bakePanel(0xff2010, true));
+  if (probeChecks) {
+    await Bun.write(join(temp, "files/wall.probes"), bakeWall());
+    await Bun.write(join(temp, "files/open.probes"), bakePanel(0xff2010, false));
+    await Bun.write(join(temp, "files/blue.probes"), bakePanel(0x1020ff, true));
+  }
+}
 using server = Bun.serve({
   port: 0,
   hostname: "localhost",
@@ -562,7 +681,7 @@ using server = Bun.serve({
     "/": new Response(`<!doctype html><body><script type="module" src="/page.js"></script>`, {
       headers: {
         "content-type": "text/html",
-        ...((measureEffects || encounter) && {
+        ...((measureEffects || encounter || lighting) && {
           "Cross-Origin-Opener-Policy": "same-origin",
           "Cross-Origin-Embedder-Policy": "require-corp",
         }),
@@ -619,14 +738,22 @@ for (const { ok, name, detail } of result.checks) {
   print(ok ? `ok    ${name}` : `FAIL  ${name}\n      ${detail}`);
 }
 for (const error of result.errors) print(`FAIL  ${error}`);
-if (result.perf && (!encounter || options.out === undefined))
+const reportName = encounter
+  ? "encounter"
+  : lighting || positionals[0]?.includes("lighting")
+    ? "lighting"
+    : undefined;
+if (result.perf && (!reportName || options.out === undefined))
   print(JSON.stringify(result.perf, undefined, 1));
 if (options.out !== undefined) {
-  if (encounter) {
+  if (result.parity)
+    await Bun.write(join(options.out, "parity.json"), JSON.stringify(result.parity, null, 2));
+  if (reportName) {
     const { checks, errors, perf } = result;
-    const path = join(options.out, "encounter.json");
-    await Bun.write(path, JSON.stringify({ checks, errors, perf }, null, 2));
-    print(`Performance report written to ${path}`);
+    const path = join(options.out, reportName + ".json");
+    const host = reportName === "lighting" ? hostInfo() : undefined;
+    await Bun.write(path, JSON.stringify({ host, checks, errors, perf }, null, 2));
+    print(`${encounter ? "Performance" : "Lighting"} report written to ${path}`);
   }
   for (const [name, png] of Object.entries(result.shots)) {
     await Bun.write(join(options.out, `${name}.png`), await (await fetch(png)).bytes());

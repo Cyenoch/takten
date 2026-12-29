@@ -1,8 +1,9 @@
 import { cubicBezier, solveCubicBezier, v2 } from "@takten/math";
+import type { SceneTarget } from "@takten/scene/runtime";
 import { easeFns, easeId, type EaseName } from "@takten/tween";
 
 import type { KeyEase, KeyHandle } from "./clipDoc";
-import { Curve, unwrapAngles, type CurveKey } from "./curve";
+import { Curve, type CurveKey } from "./curve";
 
 export const TIMELINE_VERSION = 1 as const;
 export const TIMELINE_SUFFIX = ".timeline.json";
@@ -26,7 +27,17 @@ export interface TimelineKeyHandle {
 }
 
 export interface TimelineTargetRef {
-  readonly kind: "entity" | "ui" | "camera" | "audio" | "subclip" | (string & {});
+  readonly kind:
+    | "entity"
+    | "ui"
+    | "camera"
+    | "camera3d"
+    | "actor"
+    | "prop"
+    | "subtitle"
+    | "audio"
+    | "subclip"
+    | (string & {});
   readonly id: string;
   readonly property: string;
 }
@@ -58,6 +69,18 @@ export interface TimelineCueDoc {
   readonly payload?: TimelineJsonValue;
 }
 
+/** Resolve the audio adapter's supported spellings, including the exact editable field. */
+export function timelineCueSource({ payload, target }: TimelineCueDoc) {
+  if (typeof payload === "string") return { path: ["payload"], sound: payload };
+  if (isRecord(payload) && typeof payload["sound"] === "string")
+    return { path: ["payload", "sound"], sound: payload["sound"] };
+  return { path: ["target", "id"], sound: target.id };
+}
+
+export function timelineCueSound(cue: TimelineCueDoc): string {
+  return timelineCueSource(cue).sound;
+}
+
 export interface TimelineSubClipDoc {
   readonly id?: string;
   readonly target: TimelineTargetRef;
@@ -69,8 +92,28 @@ export interface TimelineSubClipDoc {
   readonly loop?: TimelineLoopMode;
 }
 
+export interface SpatialShot {
+  /** First included step in the parent timeline. */
+  readonly time: number;
+  readonly id: string;
+  readonly camera: string;
+}
+
+export interface SpatialDirection {
+  readonly stepRate: number;
+  readonly scene: SceneTarget;
+  readonly shots: readonly SpatialShot[];
+}
+
+export interface SpatialSequenceDoc extends TimelineDoc {
+  readonly duration: number;
+  readonly spatial: SpatialDirection;
+}
+
 /** Authoring document structure for a unified `.timeline.json` declarative timeline. */
 export interface TimelineDoc {
+  /** With spatial direction, every timestamp is a fixed step. */
+  readonly spatial?: SpatialDirection;
   readonly formatVersion?: typeof TIMELINE_VERSION;
   readonly duration?: number;
   readonly loop?: TimelineLoopMode;
@@ -185,6 +228,7 @@ export interface CompiledTimelineSubClip {
 }
 
 export interface CompiledTimeline {
+  readonly spatial?: SpatialDirection;
   readonly file: string;
   readonly duration: number;
   readonly loop: TimelineLoopMode;
@@ -235,6 +279,7 @@ interface DiscreteKey {
 }
 
 interface SubClipRuntime {
+  readonly exclusiveEnd: boolean;
   readonly spec: CompiledTimelineSubClip;
   readonly nested: CompiledTimeline | undefined;
   readonly colorBufs: Map<CompiledTimelineTrack, [number, number, number, number]>;
@@ -355,24 +400,24 @@ function buildColorSampler(
   };
 }
 
-function buildDiscreteSampler(keys: readonly DiscreteKey[]): (time: number) => TimelineScalar {
-  return (time: number): TimelineScalar => {
-    const last = keys.length - 1;
-    if (time <= keys[0]!.time) return keys[0]!.value;
-    if (time >= keys[last]!.time) return keys[last]!.value;
-    let lo = 0;
-    let hi = last;
-    while (hi - lo > 1) {
-      const mid = (lo + hi) >> 1;
-      if (keys[mid]!.time <= time) lo = mid;
-      else hi = mid;
-    }
-    return keys[lo]!.value;
-  };
+/** Last key at or before a sample, with a hold before the first key. */
+export function timelineKeyAt<T extends { readonly time: number }>(
+  keys: readonly T[],
+  time: number,
+): T {
+  let lo = 0;
+  let hi = keys.length;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (keys[mid]!.time <= time) lo = mid;
+    else hi = mid;
+  }
+  return keys[lo]!;
 }
 
-function inferValueKind(track: TimelineTrackDoc): TimelineValueKind {
+export function inferTrackValueKind(track: TimelineTrackDoc): TimelineValueKind {
   if (track.valueType) return track.valueType;
+  if (track.target.kind === "camera3d" && track.target.property === "track") return "discrete";
   const entries = Object.values(track.keys);
   let allHex = true;
   let anyAlphaHex = false;
@@ -417,7 +462,7 @@ export function compileTimeline(doc: TimelineDoc, file = "<timeline.json>"): Com
     const lastTime = entries[entries.length - 1]!.time;
     if (lastTime > maxTime) maxTime = lastTime;
 
-    const valueType = inferValueKind(track);
+    const valueType = inferTrackValueKind(track);
     const trackEase: TimelineEase = track.ease ?? (valueType === "discrete" ? "step" : "linear");
 
     if (valueType === "discrete") {
@@ -429,7 +474,7 @@ export function compileTimeline(doc: TimelineDoc, file = "<timeline.json>"): Com
         target: track.target,
         valueType,
         kind: "discrete",
-        sample: buildDiscreteSampler(discreteKeys),
+        sample: (time) => timelineKeyAt(discreteKeys, time).value,
       });
       continue;
     }
@@ -455,7 +500,7 @@ export function compileTimeline(doc: TimelineDoc, file = "<timeline.json>"): Com
       continue;
     }
 
-    let curveKeys: CurveKey[] = entries.map(({ time, raw }) => {
+    const curveKeys: CurveKey[] = entries.map(({ time, raw }) => {
       const isObj = isRecord(raw);
       const val = Number(isObj ? raw["value"] : raw);
       return {
@@ -466,8 +511,7 @@ export function compileTimeline(doc: TimelineDoc, file = "<timeline.json>"): Com
         ...(isObj && raw["out"] !== undefined && { out: raw["out"] as KeyHandle }),
       };
     });
-    if (track.shortest) curveKeys = unwrapAngles(curveKeys);
-    const curve = new Curve(curveKeys, false, 1);
+    const curve = new Curve(curveKeys, false, 1, track.shortest);
     const isInt = valueType === "integer";
     tracks.push({
       target: track.target,
@@ -538,6 +582,7 @@ export function compileTimeline(doc: TimelineDoc, file = "<timeline.json>"): Com
 
   return {
     file,
+    ...(doc.spatial && { spatial: doc.spatial }),
     duration: doc.duration ?? maxTime,
     loop: doc.loop ?? "none",
     tracks,
@@ -585,7 +630,7 @@ function subClipEndTime(
   return spec.start + Math.max(0, nested.duration - spec.clipIn) / spec.speed;
 }
 
-function mapSubClipLocalTime(
+export function mapSubClipLocalTime(
   time: number,
   spec: CompiledTimelineSubClip,
   nested: CompiledTimeline | undefined,
@@ -685,7 +730,13 @@ export class UnifiedTimelinePlayer {
           ancestorsByTimeline.delete(nested);
           ancestorsByName.delete(spec.clip);
         }
-        list.push({ spec, nested, colorBufs: nestedColors, children });
+        list.push({
+          spec,
+          nested,
+          colorBufs: nestedColors,
+          children,
+          exclusiveEnd: parent.spatial !== undefined,
+        });
       }
       return list;
     };
@@ -836,6 +887,7 @@ export class UnifiedTimelinePlayer {
     toParentTime: (localTime: number) => number,
     out: ScheduledDispatch[],
     nextOrder: { value: number },
+    exclusiveEnd = Infinity,
   ): void {
     const { events } = timeline;
     for (let i = 0; i < events.length; i++) {
@@ -843,8 +895,10 @@ export class UnifiedTimelinePlayer {
       const afterStart = inclusiveStart ? event.time >= start : event.time > start;
       if (!afterStart) continue;
       if (event.time > end) break;
+      const parentTime = toParentTime(event.time);
+      if (parentTime >= exclusiveEnd) break;
       out.push({
-        parentTime: toParentTime(event.time),
+        parentTime,
         order: nextOrder.value++,
         timelineFile: timeline.file,
         event,
@@ -852,9 +906,14 @@ export class UnifiedTimelinePlayer {
     }
 
     for (let i = 0; i < subclips.length; i++) {
-      const { spec, nested, children } = subclips[i]!;
+      const child = subclips[i]!;
+      const { spec, nested, children } = child;
       if (!nested) continue;
       const scEnd = subClipEndTime(spec, nested);
+      // Descendants share the outer cut, even when a nested timeline uses closed intervals.
+      const cutoff = child.exclusiveEnd
+        ? Math.min(exclusiveEnd, toParentTime(scEnd))
+        : exclusiveEnd;
       const wStart = Math.max(start, spec.start);
       const wEnd = Math.min(end, scEnd);
       if (wEnd < wStart) continue;
@@ -880,6 +939,7 @@ export class UnifiedTimelinePlayer {
           (localTime) => toParentTime(spec.start + (localTime - spec.clipIn) / spec.speed),
           out,
           nextOrder,
+          cutoff,
         );
         continue;
       }
@@ -909,6 +969,7 @@ export class UnifiedTimelinePlayer {
             toParentTime(spec.start + (cycleStart + localTime - spec.clipIn) / spec.speed),
           out,
           nextOrder,
+          cutoff,
         );
       }
     }
@@ -987,9 +1048,10 @@ export class UnifiedTimelinePlayer {
     scrub: boolean,
   ): void {
     for (let i = 0; i < subclips.length; i++) {
-      const { spec, nested, colorBufs, children } = subclips[i]!;
+      const { spec, nested, colorBufs, children, exclusiveEnd } = subclips[i]!;
       const end = subClipEndTime(spec, nested);
-      const active = parentTime >= spec.start && parentTime <= end;
+      const active =
+        parentTime >= spec.start && (exclusiveEnd ? parentTime < end : parentTime <= end);
       const localTime = active ? mapSubClipLocalTime(parentTime, spec, nested) : 0;
 
       if (active && nested) {

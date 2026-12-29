@@ -5,15 +5,19 @@ import { checkFlowFields } from "../flowFields";
 import { NavigationGrid, provideNavigationGrid } from "../layer";
 import type { NavMeshFeed } from "../mesh/source";
 import { GridDevice, type FlowField } from "./device";
-import { NavGrid, NavGridInfo, type NavGridShape } from "./grid";
+import { gridCapacity, NavGrid, NavGridInfo, type NavGridShape } from "./grid";
 import type { GridDiagonals } from "./search";
 
 export { NavigationGrid };
 
 export interface GridNavigationOptions extends NavGridShape {
   /** Initial cells, as for `NavGrid.fill`; all walkable by default. */
-  readonly areaOf?: (col: number, row: number) => number | boolean;
-  /** Largest grid `grid.reset()` may switch to; defaults to this one. One byte each in every snapshot. */
+  readonly areaOf?: (col: number, row: number, floor: number) => number | boolean;
+  /**
+   * Largest grid `grid.reset()` may switch to, defaulting to this one. Snapshots keep two bytes per cell, including
+   * the effective area at the last step. A workspace uses 32 bytes per cell, plus 4 after the first gated
+   * corridor. All walks between links share the workspace.
+   */
   readonly maxCells?: number;
   /**
    * Goals that agents in flow mode can share fields for at once; agents of the others use paths. It must be the same
@@ -63,14 +67,22 @@ export interface NavigationGridApi {
 
 /** A map of square cells: fast to edit, fits tile maps. */
 export function gridNavigation(options: GridNavigationOptions): NavigationBackend {
-  const Cells = defineRawResource("NavGridCells", options.maxCells ?? options.cols * options.rows);
+  const size = gridCapacity(options);
+  const maxCells = options.maxCells ?? size;
+  if (!Number.isInteger(maxCells) || maxCells < size || maxCells > 0x7fffffff) {
+    throw new Error(
+      `[navigation] maxCells must hold ${size} cells and fit in a signed 32-bit index, got ${maxCells}`,
+    );
+  }
+  const Cells = defineRawResource("NavGridCells", maxCells);
+  const Seen = defineRawResource("NavGridSeen", maxCells);
   const maxFlowFields = checkFlowFields(options.maxFlowFields ?? 8);
   const capabilities = { deterministic: true, rollback: true };
   return {
     name: "grid",
     capabilities,
     register(b) {
-      b.resource(NavGridInfo, Cells);
+      b.resource(NavGridInfo, Cells, Seen);
       provideNavigationGrid(b, capabilities, (app) => {
         const current = () => app.get(NavigationInternals).device as GridDevice;
         const device = () => {
@@ -115,7 +127,13 @@ export function gridNavigation(options: GridNavigationOptions): NavigationBacken
     },
     create({ world }, areas, surroundings) {
       const grid: NavGrid = new NavGrid(world, world.rawResource(Cells), () => device.invalidate());
-      const device = new GridDevice(grid, areas, surroundings, maxFlowFields);
+      const device = new GridDevice(
+        grid,
+        areas,
+        surroundings,
+        maxFlowFields,
+        world.rawResource(Seen),
+      );
       grid.reset(options);
       if (options.areaOf) grid.fill(options.areaOf);
       return device;

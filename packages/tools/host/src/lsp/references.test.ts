@@ -62,6 +62,11 @@ function createFixtureProject(
   }
 
   writeFileSync(
+    join(dir, ".takten/game.d.ts"),
+    readFileSync(join(ENGINE_ROOT, "tools/build/types/game.d.ts")),
+  );
+
+  writeFileSync(
     join(dir, "takten.json"),
     JSON.stringify(
       {
@@ -247,6 +252,11 @@ export const dialogues_ch2: SubpackageTableRef<DialogueCh2Id, DialogueCh2Row> =
     subpackage: "chapter2",
     schemaHash: "9c41e0a7",
     expectedIds: DIALOGUE_CH2_IDS,
+    readRow: (r) => ({
+      id: r.at("id").oneOf(DIALOGUE_CH2_IDS),
+      speaker: r.at("speaker").string(),
+      line_key: r.at("line_key").oneOf(["weapon.fork.name", "weapon.pepper.name"] as const),
+    }),
   });
 `,
   );
@@ -313,6 +323,881 @@ afterAll(() => {
 });
 
 describe("TsCodeReferenceScanner", () => {
+  test("only a final, statically known table name can narrow row coverage", async () => {
+    const project = createFixtureProject(tempDir, "descriptor-overrides", {
+      "tables/camp.csv": "id,text\nopen,Camp\n",
+      "tables/dialogue.csv": "id,text\nopen,Dialogue\n",
+      "src/main.ts": `import { defineMainTable as bind, type MainTableRef, type TablesApi } from "@takten/tables";
+
+interface Row { readonly text: string }
+const fields = { kind: "main", keyColumn: "id", keyType: "string", schemaHash: "a1", ids: ["open"] } as const;
+function defineMainTable(defaults: {name: string}, quest: boolean): MainTableRef<string, Row> {
+  return { ...fields, name: quest ? "dialogue" : defaults.name };
+}
+export function read(tables: TablesApi, quest: boolean) {
+  const spread: MainTableRef<string, Row> = { ...fields, name: "camp", ...(quest ? { name: "dialogue" } : {}) };
+  const computed: MainTableRef<string, Row> = { ...fields, name: "camp", [quest ? "name" : "extra"]: "dialogue" };
+  const custom = defineMainTable({ name: "camp" }, quest);
+  const factory = bind<string, Row>({ ...fields, name: "camp", ...(quest ? { name: "dialogue" } : {}) });
+  const fixed: MainTableRef<string, Row> = { ...fields, ...(quest ? { name: "camp" } : {}), name: "dialogue" };
+  const aliased = bind<string, Row>({ ...fields, name: "dialogue" });
+  return [
+    tables.get(spread, "open"),
+    tables.get(computed, "open"),
+    tables.get(custom, "open"),
+    tables.get(factory, "open"),
+    tables.get(fixed, "open"),
+    tables.get(aliased, "open"),
+  ];
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.camp?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.dialogue?.rows).toBe("unknown-code");
+    expect(
+      snapshot.unknownReasons.filter(
+        (reason) => reason.kind === "table-escape" && reason.table === undefined,
+      ),
+    ).toHaveLength(4);
+    expect(
+      snapshot.sites
+        .filter(({ target }) => target.kind === "table-row")
+        .map(({ target }) => target),
+    ).toEqual([
+      { kind: "table-row", table: "dialogue", key: "open" },
+      { kind: "table-row", table: "dialogue", key: "open" },
+    ]);
+  });
+
+  test("a reassigned or escaped object descriptor cannot prove the table used by a later read", async () => {
+    const project = createFixtureProject(tempDir, "mutable-descriptors", {
+      "tables/camp.csv": "id,text\nopen,Camp\n",
+      "tables/dialogue.csv": "id,text\nopen,Dialogue\n",
+      "src/main.ts": `import type { MainTableRef, TablesApi } from "@takten/tables";
+
+interface Row { readonly text: string }
+const fields = { kind: "main", keyColumn: "id", keyType: "string", schemaHash: "a1", ids: ["open"] } as const;
+export function read(tables: TablesApi, quest: boolean) {
+  let chosen: MainTableRef<string, Row> = { ...fields, name: "camp" };
+  const assigned: MainTableRef<string, Row> = { ...fields, name: "camp" };
+  if (quest) {
+    chosen = { ...fields, name: "dialogue" };
+    Object.assign(assigned, { name: "dialogue" });
+  }
+  return [tables.get(chosen, "open"), tables.get(assigned, "open")];
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.dialogue?.rows).toBe("unknown-code");
+    expect(snapshot.sites.filter(({ target }) => target.kind === "table-row")).toEqual([]);
+  });
+
+  test("passing an imported mutable descriptor outside Tables keeps row coverage open", async () => {
+    const project = createFixtureProject(tempDir, "escaped-table-import", {
+      "tables/camp.csv": "id,text\nopen,Camp\n",
+      "tables/dialogue.csv": "id,text\nopen,Dialogue\n",
+      "src/refs.ts": `import type { MainTableRef } from "@takten/tables";
+export const source: MainTableRef<string, {text: string}> = {
+  kind: "main", keyColumn: "id", keyType: "string", schemaHash: "a1", ids: ["open"], name: "camp",
+};
+`,
+      "src/main.ts": `import type { TablesApi } from "@takten/tables";
+import { source } from "./refs";
+export function read(tables: TablesApi, quest: boolean) {
+  if (quest) Object.assign(source, { name: "dialogue" });
+  return tables.get(source, "open");
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.dialogue?.rows).toBe("unknown-code");
+    expect(snapshot.sites.filter(({ target }) => target.kind === "table-row")).toEqual([]);
+  });
+
+  test("a namespace escape invalidates mutable descriptors before scanning reads in other files", async () => {
+    const project = createFixtureProject(tempDir, "namespace-escape", {
+      "tables/camp.csv": "id,text\nopen,Camp\n",
+      "tables/dialogue.csv": "id,text\nopen,Dialogue\n",
+      "src/refs.ts": `import { defineMainTable, type MainTableRef } from "@takten/tables";
+interface Line { readonly text: string }
+export const current: MainTableRef<string, Line> = {
+  kind: "main", keyColumn: "id", keyType: "string", schemaHash: "a1", ids: ["open"], name: "camp",
+};
+export const fixed = defineMainTable<string, Line>({ name: "dialogue", schemaHash: "b1", ids: ["open"] });
+`,
+      "src/forward.ts": 'export * from "./refs";\n',
+      "src/main.ts": `import type { TablesApi } from "@takten/tables";
+import * as refs from "./refs";
+export function read(tables: TablesApi) {
+  return [tables.get(refs.current, "open").text, tables.get(refs.fixed, "open").text];
+}
+`,
+      "src/switch.ts": `import * as pages from "./forward";
+export function change() {
+  const active: { current: { name: string } } = { ...pages };
+  active.current.name = "dialogue";
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.dialogue?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.camp?.rows).toBe("unknown-code");
+    expect(snapshot.sites.map(({ target, location }) => [location.file, target])).toEqual([
+      ["src/main.ts", { kind: "table-row", table: "dialogue", key: "open" }],
+      ["src/main.ts", { kind: "table-column", table: "dialogue", column: "text" }],
+      ["src/refs.ts", { kind: "table-row", table: "dialogue", key: "open" }],
+    ]);
+  });
+
+  test("direct namespace reads keep an unescaped descriptor precise through a type alias", async () => {
+    const project = createFixtureProject(tempDir, "namespace-read", {
+      "src/refs.ts": `import type { MainTableRef } from "@takten/tables";
+type Ref = MainTableRef<string, { readonly damage: number }>;
+export const current: Ref = {
+  kind: "main", keyColumn: "id", keyType: "string", schemaHash: "a1", ids: ["fork"], name: "weapons",
+};
+`,
+      "src/main.ts": `import type { TablesApi } from "@takten/tables";
+import * as refs from "./refs";
+export function read(tables: TablesApi) {
+  return tables.get(refs["current"], "fork").damage;
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.status).toBe("complete");
+    expect(snapshot.sites.map(({ target, location }) => [location.file, target])).toEqual([
+      ["src/main.ts", { kind: "table-row", table: "weapons", key: "fork" }],
+      ["src/main.ts", { kind: "table-column", table: "weapons", column: "damage" }],
+      ["src/refs.ts", { kind: "table-row", table: "weapons", key: "fork" }],
+    ]);
+  });
+
+  test("using a generated ID list in other descriptors preserves the declaring table", async () => {
+    const project = createFixtureProject(tempDir, "shared-generated-ids", {
+      "tables/copies.csv": "id,text\nfork,Copy\npepper-mill,Spare\n",
+      "src/main.ts": `import { defineMainTable, type MainTableRef, type TablesApi } from "@takten/tables";
+import { WEAPON_IDS as ids } from "@project/tables";
+interface Copy { readonly text: string }
+const first: MainTableRef<string, Copy> = {
+  kind: "main", keyColumn: "id", keyType: "string", schemaHash: "a1", name: "copies", ids: ids,
+};
+const second = defineMainTable<string, Copy>({ name: "copies", schemaHash: "a1", ids });
+export function read(tables: TablesApi) {
+  return [tables.get(first, "fork"), tables.get(second, "fork")];
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.weapons?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.copies?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.dialogues_ch2?.rows).toBe("complete");
+    expect(
+      snapshot.unknownReasons.filter((r) => r.table === "weapons").map((r) => r.location?.line),
+    ).toEqual([5, 7]);
+  });
+
+  test("indexing a nested module protects only the selected list, including a mixed barrel", async () => {
+    const project = createFixtureProject(tempDir, "nested-ids", {
+      "src/exports.ts":
+        'export * as tables from "@project/tables";\nexport { setMessage } from "@takten/text";\n',
+      "src/main.ts": `import * as data from "./exports";
+export const first = data["tables"]["WEAPON_IDS"][0];
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.weapons?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.dialogues_ch2?.rows).toBe("complete");
+    expect(snapshot.messagesCoverage).toBe("complete");
+  });
+
+  test("a module passed through a promise keeps its exported ID lists protected", async () => {
+    const project = createFixtureProject(tempDir, "async-ids", {
+      "src/options.ts": 'export { DIALOGUE_CH2_IDS as entries } from "@project/tables";\n',
+      "src/main.ts": `export const first = import("./options").then(({ entries }) => entries[0]);
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.dialogues_ch2?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.weapons?.rows).toBe("complete");
+  });
+
+  test("manually supplied ID lists also constrain rows not passed to get", async () => {
+    const project = createFixtureProject(tempDir, "expected-ids", {
+      "tables/copies.csv": "id,text\nfork,Fork\npepper-mill,Spare\n",
+      "src/main.ts": `import { defineMainTable, type TablesApi } from "@takten/tables";
+const copies = defineMainTable<string, { id: string }>({
+  name: "copies", schemaHash: "a1", ids: ["fork", "pepper-mill"],
+});
+export function read(tables: TablesApi) {
+  return tables.get(copies, "fork");
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.status).toBe("complete");
+    expect(
+      snapshot.sites.some(
+        ({ target, location }) =>
+          target.kind === "table-row" &&
+          target.table === "copies" &&
+          target.key === "pepper-mill" &&
+          location.line === 3,
+      ),
+    ).toBe(true);
+  });
+
+  test("row and LoadedTable references distinguish concrete Pick arguments", async () => {
+    const project = createFixtureProject(tempDir, "concrete-row-types", {
+      "src/main.ts": `import { createLoadedTable, type LoadedTable, type MainTableRef, type TablesApi } from "@takten/tables";
+import type { WeaponRow, DialogueCh2Row } from "@project/tables";
+
+const weapon: MainTableRef<string, Pick<WeaponRow, "damage">> = {
+  kind: "main", keyColumn: "id", keyType: "string", schemaHash: "a1", ids: ["fork"], name: "weapons",
+};
+const dialogue: MainTableRef<string, Pick<DialogueCh2Row, "speaker">> = {
+  kind: "main", keyColumn: "id", keyType: "string", schemaHash: "b1", ids: ["intro-1"], name: "dialogues_ch2",
+};
+export function read(tables: TablesApi, loaded: LoadedTable<string, Pick<WeaponRow, "damage">>) {
+  return [tables.get(weapon, "fork").damage, tables.get(dialogue, "intro-1").speaker, loaded.get("fork").damage];
+}
+export function other(p: Pick<{ damage: number, visible: boolean }, "damage">, point: Pick<{x: number}, "x">) {
+  const local = createLoadedTable("preview", ["one"], [p]);
+  return p.damage + point.x + local.get("one").damage;
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.status).toBe("complete");
+    expect(snapshot.sites.map(({ target }) => target)).toEqual([
+      { kind: "table-row", table: "weapons", key: "fork" },
+      { kind: "table-row", table: "dialogues_ch2", key: "intro-1" },
+      { kind: "table-row", table: "weapons", key: "fork" },
+      { kind: "table-column", table: "weapons", column: "damage" },
+      { kind: "table-row", table: "dialogues_ch2", key: "intro-1" },
+      { kind: "table-column", table: "dialogues_ch2", column: "speaker" },
+      { kind: "table-row", table: "weapons", key: "fork" },
+      { kind: "table-column", table: "weapons", column: "damage" },
+    ]);
+  });
+
+  test("shared row types keep unresolved LoadedTable reads uncertain", async () => {
+    const project = createFixtureProject(tempDir, "shared-row-type", {
+      "tables/camp.csv": "id,text\nopen,Camp\n",
+      "tables/dialogue.csv": "id,text\nopen,Dialogue\n",
+      "src/main.ts": `import { defineSubpackageTable, type LoadedTable, type TablesApi } from "@takten/tables";
+import { Effect } from "effect";
+
+interface Row { readonly id: string; readonly text: string }
+const fields = {
+  subpackage: "chapter", schemaHash: "a1", expectedIds: ["open"],
+  readRow: (r: import("@takten/assets").DataReader) => ({ id: r.at("id").string(), text: r.at("text").string() }),
+};
+const camp = defineSubpackageTable<string, Row>({ ...fields, name: "camp", path: "@table/camp.json" });
+const dialogue = defineSubpackageTable<string, Row>({ ...fields, name: "dialogue", path: "@table/dialogue.json" });
+export const read = (tables: TablesApi) => Effect.gen(function* () {
+  const first = yield* tables.load(camp);
+  const second = yield* tables["load"](dialogue);
+  return [(first.get("open")).text, second.get("open").text];
+});
+export function readUnknown(loaded: LoadedTable<string, Row>) {
+  return loaded.get("open").text;
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.camp?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.dialogue?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.weapons).toEqual({ rows: "complete", columns: "complete" });
+    expect(snapshot.sites.map(({ target }) => target)).toEqual([
+      { kind: "table-row", table: "camp", key: "open" },
+      { kind: "table-column", table: "camp", column: "text" },
+      { kind: "table-row", table: "dialogue", key: "open" },
+      { kind: "table-column", table: "dialogue", column: "text" },
+    ]);
+  });
+
+  test("projecting a loaded table to get keeps all matching sources protected", async () => {
+    const project = createFixtureProject(tempDir, "projected-load", {
+      "tables/camp.csv": "id,text\nopen,Camp\n",
+      "tables/dialogue.csv": "id,text\nopen,Dialogue\n",
+      "src/main.ts": `import { defineSubpackageTable, type LoadedTable, type TablesApi } from "@takten/tables";
+import { Effect } from "effect";
+interface Line { readonly id: string; readonly text: string }
+const fields = {
+  subpackage: "chapter", schemaHash: "a1", expectedIds: ["open"],
+  readRow: (r: import("@takten/assets").DataReader) => ({ id: r.at("id").string(), text: r.at("text").string() }),
+};
+const camp = defineSubpackageTable<string, Line>({ ...fields, name: "camp", path: "@table/camp.json" });
+const dialogue = defineSubpackageTable<string, Line>({ ...fields, name: "dialogue", path: "@table/dialogue.json" });
+export const read = (tables: TablesApi, quest: boolean) => Effect.gen(function* () {
+  const a = yield* tables.load(camp);
+  const b = yield* tables.load(dialogue);
+  const page: Pick<LoadedTable<string, Line>, "get"> = quest ? b : a;
+  return page.get("open");
+});
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.camp?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.dialogue?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.weapons?.rows).toBe("complete");
+    expect(snapshot.tablesCoverage.dialogues_ch2?.rows).toBe("complete");
+    expect(
+      snapshot.unknownReasons
+        .filter((r) => r.kind === "table-escape")
+        .map((r) => r.table)
+        .sort(),
+    ).toEqual(["camp", "dialogue"]);
+    expect(snapshot.sites).toEqual([]);
+  });
+
+  test("a load projected before yielding or destructuring remains scoped to the loaded table", async () => {
+    const project = createFixtureProject(tempDir, "load-handoff", {
+      "src/main.ts": `import { type LoadedTable, type TablesApi } from "@takten/tables";
+import { dialogues_ch2, type DialogueCh2Row } from "@project/tables";
+import { Effect } from "effect";
+type Page = Pick<LoadedTable<string, DialogueCh2Row>, "get">;
+export const viaCallback = (tables: TablesApi) =>
+  Effect.map(tables.load(dialogues_ch2), (page: Page) => page.get("intro-1"));
+export const viaBinding = (tables: TablesApi) => Effect.gen(function* () {
+  const chapter = yield* tables.load(dialogues_ch2);
+  const { get }: Page = chapter;
+  return get("intro-2");
+});
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.weapons?.rows).toBe("complete");
+    expect(snapshot.tablesCoverage.dialogues_ch2?.rows).toBe("unknown-code");
+    expect(snapshot.unknownReasons.map((r) => r.location?.line)).toEqual([6, 9]);
+  });
+
+  test("an in-memory table with a generated row type does not read managed rows", async () => {
+    const project = createFixtureProject(tempDir, "local-preview", {
+      "src/main.ts": `import { createLoadedTable } from "@takten/tables";
+import type { WeaponRow } from "@project/tables";
+export function preview(row: WeaponRow) {
+  const local = createLoadedTable("preview", ["example"], [row]);
+  return local.get("example").damage;
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.status).toBe("complete");
+    expect(snapshot.sites.map(({ target }) => target)).toEqual([
+      { kind: "table-column", table: "weapons", column: "damage" },
+    ]);
+  });
+
+  test("a mapper ID list belongs to the CSV namespace that supplies its rows", async () => {
+    const project = createFixtureProject(tempDir, "mapped-key-list", {
+      ".takten/tables.ts": 'export * from "./.lsp/tables.lsp";\n',
+      ".takten/.lsp/rows.ts": `export interface RowMap { fork: { damage: number } }
+export type RowIdTuple = readonly ["fork"];
+`,
+      ".takten/.lsp/tables.lsp.ts": `import type * as entries from "./rows";
+export declare const STARTER_IDS: entries.RowIdTuple;
+export interface TablesRowMap { readonly "weapons": entries.RowMap }
+`,
+      "src/main.ts": `import { STARTER_IDS as options } from "@project/tables";
+export const first = options[0];
+`,
+    });
+    const snapshot = await runWithLsp(
+      { projectRoot: project, enableContentMapper: false },
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.weapons?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.dialogues_ch2?.rows).toBe("complete");
+  });
+
+  test("a generated mapper declaration identifies row and LoadedTable reads without a descriptor call", async () => {
+    const project = createFixtureProject(tempDir, "mapper-row-types", {
+      ".takten/tables.ts": 'export * from "./.lsp/tables.lsp";\n',
+      ".takten/.lsp/tables.lsp.ts": `import type { SubpackageTableRef } from "@takten/tables";
+export interface ChapterRow { readonly speaker: string }
+export declare const dialogues_ch2: SubpackageTableRef<string, ChapterRow>;
+`,
+      "src/main.ts": `import type { LoadedTable } from "@takten/tables";
+import type { ChapterRow } from "@project/tables";
+export function read(loaded: LoadedTable<string, ChapterRow>) {
+  return loaded.get("intro-1").speaker;
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      { projectRoot: project, enableContentMapper: false },
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.status).toBe("complete");
+    expect(snapshot.sites.map(({ target }) => target)).toEqual([
+      { kind: "table-row", table: "dialogues_ch2", key: "intro-1" },
+      { kind: "table-column", table: "dialogues_ch2", column: "speaker" },
+    ]);
+  });
+
+  test("a dynamic table selection keeps row coverage uncertain without inventing a table from the variable name", async () => {
+    const project = createFixtureProject(tempDir, "dynamic-table-binding", {
+      "src/main.ts": `import type { App } from "@takten/core";
+import { Tables, type MainTableRef } from "@takten/tables";
+import { weapons, type WeaponRow } from "@project/tables";
+
+type DamageTable = MainTableRef<string, Pick<WeaponRow, "damage">>;
+export function read(app: App, key: string, other: DamageTable) {
+  const source: MainTableRef<string, Pick<WeaponRow, "damage">> = key.startsWith("w") ? weapons : other;
+  const tables = app.get(Tables);
+  return tables.get(source, key).damage + tables.get(weapons, "fork").damage;
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.gen(function* () {
+        const lsp = yield* ProjectLsp;
+        return yield* lsp.scanCodeReferences();
+      }),
+    );
+
+    expect(snapshot.status).toBe("unknown-code");
+    expect(snapshot.tablesCoverage["source"]).toBeUndefined();
+    expect(snapshot.tablesCoverage["weapons"]?.rows).toBe("unknown-code");
+    expect(
+      snapshot.unknownReasons.some(
+        (reason) => reason.kind === "table-escape" && reason.table === undefined,
+      ),
+    ).toBe(true);
+    expect(
+      snapshot.sites.some(
+        ({ target }) =>
+          target.kind === "table-row" && target.table === "weapons" && target.key === "fork",
+      ),
+    ).toBe(true);
+  });
+
+  test("wrapped default exports keep the selected generated list linked to its source", async () => {
+    const project = createFixtureProject(tempDir, "default-ids", {
+      "src/forward.ts": `import { WEAPON_IDS } from "@project/tables";
+export default (WEAPON_IDS satisfies readonly string[]);
+`,
+      "src/main.ts": 'import ids from "./forward";\nexport const first = ids[0];\n',
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.weapons?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.dialogues_ch2?.rows).toBe("complete");
+    expect(snapshot.unknownReasons).toMatchObject([
+      { file: "src/main.ts", kind: "collection-access", table: "weapons" },
+    ]);
+  });
+
+  test("a widened descriptor keeps both the required list and the explicit read key", async () => {
+    const project = createFixtureProject(tempDir, "widened-lists", {
+      "tables/copies.csv": "id,text\nfork,Copy\npepper-mill,Spare\n",
+      "src/main.ts": `import { defineMainTable, type TableRef, type TablesApi } from "@takten/tables";
+import { WEAPON_IDS } from "@project/tables";
+interface Row { readonly text: string }
+const copies: TableRef<string, Row> = defineMainTable<string, Row>({
+  name: "copies", ids: WEAPON_IDS, schemaHash: "a1",
+});
+const mixed = { expectedIds: ["unused"] };
+const plain: TableRef<string, Row> = {
+  ...mixed, name: "weapons", kind: "main", keyColumn: "id", keyType: "string", schemaHash: "b1",
+  ids: ["fork", "pepper-mill"],
+};
+export function read(tables: TablesApi) {
+  return [tables.get(copies, "fork").text, tables.has(plain, "fork")];
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.copies?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.weapons?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.dialogues_ch2?.rows).toBe("complete");
+    expect(snapshot.sites.map(({ target }) => target)).toEqual([
+      { kind: "table-row", table: "weapons", key: "fork" },
+      { kind: "table-row", table: "weapons", key: "pepper-mill" },
+      { kind: "table-row", table: "copies", key: "fork" },
+      { kind: "table-column", table: "copies", column: "text" },
+      { kind: "table-row", table: "weapons", key: "fork" },
+    ]);
+  });
+
+  test("isLoaded validates handwritten main keys while subpackage status only checks the binding", async () => {
+    const project = createFixtureProject(tempDir, "status-keys", {
+      "tables/copies.csv": "id,text\nfork,Copy\npepper-mill,Spare\n",
+      "src/main.ts": `import { defineMainTable, defineSubpackageTable, type TablesApi } from "@takten/tables";
+import { weapons } from "@project/tables";
+const ids = ["fork", "pepper-mill"] as const;
+const copies = defineMainTable({ name: "copies", ids, schemaHash: "a1" });
+const expectedIds = ["intro-1", "intro-2"] as const;
+const chapter = defineSubpackageTable({
+  name: "dialogues_ch2", expectedIds, schemaHash: "b1",
+  subpackage: "chapter", path: "@table/dialogues_ch2.json",
+  readRow: r => ({ id: r.at("id").string() }),
+});
+export function ready(tables: TablesApi, preferMain: boolean) {
+  return [tables.isLoaded(copies), tables.isLoaded(chapter), tables.isLoaded(weapons),
+    tables.isLoaded(preferMain ? weapons : chapter)];
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.copies?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.weapons?.rows).toBe("complete");
+    expect(snapshot.tablesCoverage.dialogues_ch2?.rows).toBe("complete");
+    expect(snapshot.unknownReasons).toMatchObject([
+      { file: "src/main.ts", kind: "collection-access", table: "copies" },
+    ]);
+  });
+
+  test("loaded table choices retain every source when the checker collapses identical shapes", async () => {
+    const project = createFixtureProject(tempDir, "loaded-choice", {
+      ".takten/tables.ts": `import { defineSubpackageTable } from "@takten/tables";
+export type StoryId = "open" | "end";
+export type CampId = "open" | "end";
+export interface StoryRow { readonly id: StoryId; readonly text: string }
+export interface CampRow { readonly id: CampId; readonly text: string }
+const fields = {
+  subpackage: "chapter", schemaHash: "a1", expectedIds: ["open", "end"] as const,
+  readRow: (r: import("@takten/assets").DataReader) => ({
+    id: r.at("id").oneOf(["open", "end"] as const), text: r.at("text").string(),
+  }),
+};
+export const story = defineSubpackageTable<StoryId, StoryRow>({ ...fields, name: "story", path: "@table/story.json" });
+export const camp = defineSubpackageTable<CampId, CampRow>({ ...fields, name: "camp", path: "@table/camp.json" });
+`,
+      "tables/camp.csv": "id,text\nopen,Camp\nend,Done\n",
+      "tables/story.csv": "id,text\nopen,Story\nend,Done\n",
+      "src/ids.ts": `import type { CampId, StoryId } from "@project/tables";
+type Either = StoryId | CampId;
+export const key: Either = "open";
+export const free: string | StoryId = "open";
+export function read(): StoryId | CampId { return "open"; }
+const accept = (value: CampId | StoryId) => value;
+export const value = accept("open");
+`,
+      "src/main.ts": `import { Effect } from "effect";
+import type { LoadedTable, TablesApi } from "@takten/tables";
+import * as db from "@project/tables";
+
+export const play = (tables: TablesApi, quest: boolean) => Effect.gen(function* () {
+  const story = yield* tables.load(db["story"]);
+  const home = yield* tables.load(db["camp"]);
+  const selected = quest ? story : home;
+  const maybe = quest ? story : undefined;
+  const row = selected.get("open");
+  const { tryGet } = quest ? story : home;
+  return [
+    row.text, tryGet("open")?.text,
+    (quest ? story : home).tryGet("open")?.text,
+    (maybe ?? home).get("open").text,
+    (quest ? home : story).all.length,
+    (quest ? story : home).byId.open.text,
+  ];
+});
+export function read(arg: LoadedTable<db.StoryId, db.StoryRow> | LoadedTable<db.CampId, db.CampRow>) {
+  return arg.get("open").text;
+}
+export const projectChoice = (tables: TablesApi, quest: boolean) => Effect.gen(function* () {
+  const a = yield* tables.load(db.story);
+  const b = yield* tables.load(db.camp);
+  const page: Pick<LoadedTable<db.CampId, db.CampRow>, "get"> = quest ? a : b;
+  const view: { get(key: db.CampId): db.CampRow } = quest ? a : b;
+  const { get } = quest ? a : b;
+  return [
+    page.get("open").text, get("open").text, view.get("open").text,
+    (quest ? a : b)["byId"]["open"].text,
+    tables.byId(quest ? db.camp : db.story).open.text,
+    tables.all(quest ? db.camp : db.story)[0]?.text,
+  ];
+});
+export function readUnion(arg: LoadedTable<string, db.StoryRow | db.CampRow>) {
+  return arg.get("open").text;
+}
+export const deferred = (tables: TablesApi, quest: boolean) => Effect.gen(function* () {
+  const task = quest ? tables.load(db.story) : tables.load(db.camp);
+  const page = yield* task;
+  return page.get("open").text;
+});
+export const projections = (tables: TablesApi, quest: boolean) => Effect.gen(function* () {
+  const story = yield* tables.load(db.story);
+  const home = yield* tables.load(db.camp);
+  const { byId, all } = quest ? story : home;
+  const choose = () => quest ? story : home;
+  const view: { get(key: db.CampId): { text: string } } = quest ? story : home;
+  const selected = (quest ? db.story : false) || db.camp;
+  const lookup = view.get;
+  const entries = tables.byId(selected);
+  return [byId.open.text, all[0]?.text, choose().get("open").text, view.get("open").text,
+    tables.get(selected, "open").text, entries.open.text, lookup("open").text];
+});
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.weapons?.rows).toBe("complete");
+    expect(snapshot.tablesCoverage.dialogues_ch2?.rows).toBe("complete");
+    for (const table of ["story", "camp"]) {
+      expect(snapshot.tablesCoverage[table]?.rows).toBe("unknown-code");
+      const lines = snapshot.unknownReasons
+        .filter((reason) => reason.scope === "table-rows" && reason.table === table)
+        .map((reason) => reason.location?.line);
+      expect(lines).toEqual(expect.arrayContaining([10, 11, 14, 15, 16, 17, 21, 37, 42]));
+    }
+    expect(
+      snapshot.sites.map((s) => [s.location.file, s.location.line, s.target, s.confidence]),
+    ).toEqual(
+      [3, 5, 7].flatMap((line) =>
+        ["camp", "story"].map((table) => [
+          "src/ids.ts",
+          line,
+          { kind: "table-row", table, key: "open" },
+          "possible",
+        ]),
+      ),
+    );
+  });
+
+  test("choosing a loaded table or a preview protects just the managed alternative", async () => {
+    const project = createFixtureProject(tempDir, "preview-choice", {
+      "src/main.ts": `import { Effect } from "effect";
+import type { LoadedTable, TablesApi } from "@takten/tables";
+import { dialogues_ch2, type DialogueCh2Row } from "@project/tables";
+
+export const read = (tables: TablesApi, quest: boolean) => Effect.gen(function* () {
+  const chapter = yield* tables.load(dialogues_ch2);
+  const page: LoadedTable<string, DialogueCh2Row> = chapter;
+  const preview = { get: (id: string) => ({ speaker: "offline" }) };
+  return (quest ? page : preview).get("intro-1").speaker;
+});
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.dialogues_ch2?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.weapons?.rows).toBe("complete");
+    expect(snapshot.unknownReasons).toMatchObject([
+      { file: "src/main.ts", table: "dialogues_ch2", kind: "table-escape", location: { line: 9 } },
+    ]);
+    expect(snapshot.sites).toEqual([]);
+  });
+
+  test("a bounded descriptor choice only blocks its candidates and preserves direct key navigation", async () => {
+    const project = createFixtureProject(tempDir, "descriptor-choice", {
+      "tables/copies.csv": "id,damage\nfork,7\npepper-mill,9\n",
+      "src/main.ts": `import { defineMainTable, type MainTableRef, type TablesApi } from "@takten/tables";
+import { weapons, type WeaponId, type WeaponRow } from "@project/tables";
+type Damage = Pick<WeaponRow, "damage">;
+const copies = defineMainTable<WeaponId, Damage>({
+  name: "copies", schemaHash: "a1", ids: ["fork", "pepper-mill"],
+});
+export function read(tables: TablesApi, quest: boolean) {
+  const source: MainTableRef<WeaponId, Damage> = quest ? weapons : copies;
+  const row = tables.get(source, "fork");
+  return [
+    row.damage,
+    tables.get(weapons, "fork").damage,
+    tables.get(copies, quest ? "fork" : "pepper-mill").damage,
+    tables.tryGet((quest ? copies : undefined) ?? weapons, "fork"),
+  ];
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.weapons?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.copies?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.dialogues_ch2?.rows).toBe("complete");
+    expect(snapshot.unknownReasons.every((reason) => reason.table !== undefined)).toBe(true);
+    expect(snapshot.sites.filter((s) => s.location.line === 5).map((s) => s.target)).toEqual([
+      { kind: "table-row", table: "copies", key: "fork" },
+      { kind: "table-row", table: "weapons", key: "fork" },
+      { kind: "table-row", table: "copies", key: "pepper-mill" },
+      { kind: "table-row", table: "weapons", key: "pepper-mill" },
+    ]);
+    const reads = snapshot.sites.filter(
+      (s) => s.location.line > 7 && s.target.kind === "table-row",
+    );
+    expect(reads.map((s) => [s.location.line, s.confidence, s.target])).toEqual([
+      [12, "confirmed", { kind: "table-row", table: "weapons", key: "fork" }],
+      [13, "possible", { kind: "table-row", table: "copies", key: "fork" }],
+      [13, "possible", { kind: "table-row", table: "copies", key: "pepper-mill" }],
+      [13, "confirmed", { kind: "table-row", table: "weapons", key: "fork" }],
+      [13, "confirmed", { kind: "table-row", table: "weapons", key: "pepper-mill" }],
+    ]);
+    expect(snapshot.sites.some((s) => s.location.line === 11)).toBe(false);
+  });
+
+  test("explicit ID arguments stay protected when a projected reader is supplied by its caller", async () => {
+    const project = createFixtureProject(tempDir, "supplied-reader", {
+      "src/main.ts": `import type { LoadedTable } from "@takten/tables";
+import type { DialogueCh2Id, DialogueCh2Row } from "@project/tables";
+import { Effect } from "effect";
+type Reader = Pick<LoadedTable<DialogueCh2Id, DialogueCh2Row>, "get">;
+export function read(page: Reader) {
+  return page.get("intro-1").speaker;
+}
+export const deferred = (effect: Effect.Effect<LoadedTable<string, DialogueCh2Row>>) =>
+  Effect.gen(function* () {
+    const page = yield* effect;
+    return page.get("intro-2").speaker;
+  });
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.sites.map((site) => site.target)).toEqual([
+      { kind: "table-row", table: "dialogues_ch2", key: "intro-1" },
+      { kind: "table-column", table: "dialogues_ch2", column: "speaker" },
+      { kind: "table-row", table: "dialogues_ch2", key: "intro-2" },
+      { kind: "table-column", table: "dialogues_ch2", column: "speaker" },
+    ]);
+    expect(snapshot.tablesCoverage.weapons?.rows).toBe("complete");
+  });
+
+  test("only actual alternatives affect row coverage for aliases and asserted ID unions", async () => {
+    const project = createFixtureProject(tempDir, "alias-branches", {
+      "tables/unused.csv": "id,text\nx,Unused\n",
+      "src/main.ts": `import type { TablesApi } from "@takten/tables";
+import { weapons, type WeaponId, type DialogueCh2Id } from "@project/tables";
+export function read(tables: TablesApi, quest: boolean, raw: string) {
+  const equipped = quest ? weapons : weapons;
+  const direct = tables.get(quest ? weapons : weapons, "fork");
+  const same = tables.get(equipped, "pepper-mill");
+  return [same, direct, raw as (WeaponId | DialogueCh2Id)];
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.unknownReasons.map((reason) => [reason.kind, reason.table]).sort()).toEqual([
+      ["type-assertion", "dialogues_ch2"],
+      ["type-assertion", "weapons"],
+    ]);
+    expect(snapshot.tablesCoverage.unused?.rows).toBe("complete");
+    expect(snapshot.sites.map(({ confidence, target }) => [confidence, target])).toEqual([
+      ["confirmed", { kind: "table-row", table: "weapons", key: "fork" }],
+      ["confirmed", { kind: "table-row", table: "weapons", key: "pepper-mill" }],
+    ]);
+  });
+
+  test("only direct reads of a local descriptor choice keep its possible tables bounded", async () => {
+    const project = createFixtureProject(tempDir, "plain-choice", {
+      "tables/copies.csv": "id,damage\nfork,8\n",
+      "src/main.ts": `import type { MainTableRef, TablesApi } from "@takten/tables";
+import type { WeaponRow } from "@project/tables";
+type Entry = MainTableRef<string, Pick<WeaponRow,"damage">>;
+const base = {kind:"main",keyColumn:"id",keyType:"string",schemaHash:"a1",ids:["fork"]} as const;
+export function read(tables: TablesApi, quest: boolean) {
+  const first: Entry = {...base, name:"weapons"};
+  const second: Entry = {...base, name:"copies"};
+  const selected = quest ? first : second;
+  const page = selected;
+  return tables.get(page, "fork").damage;
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.tablesCoverage.weapons?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.copies?.rows).toBe("unknown-code");
+    expect(snapshot.tablesCoverage.dialogues_ch2?.rows).toBe("complete");
+    expect(snapshot.unknownReasons.every((reason) => reason.table !== undefined)).toBe(true);
+    expect(snapshot.sites).toEqual([]);
+  });
+
+  test("a contextual ID union keeps its declared source without claiming unrelated string literals", async () => {
+    const project = createFixtureProject(tempDir, "optional-table-ids", {
+      "src/main.ts": `import type { WeaponId } from "@project/tables";
+type OptionalId = WeaponId | "";
+export function selected(enabled: boolean): WeaponId | "" {
+  return enabled ? "fork" : "";
+}
+const describe = (key: OptionalId) => key;
+export const other = describe("pepper-mill");
+export function unrelated(): "fork" | "pepper-mill" | "" {
+  return "fork";
+}
+`,
+    });
+    const snapshot = await runWithLsp(
+      project,
+      Effect.flatMap(ProjectLsp, (lsp) => lsp.scanCodeReferences()),
+    );
+    expect(snapshot.status).toBe("complete");
+    expect(
+      snapshot.sites.map((site) => [site.location.line, site.confidence, site.target]),
+    ).toEqual([
+      [4, "confirmed", { kind: "table-row", table: "weapons", key: "fork" }],
+      [7, "confirmed", { kind: "table-row", table: "weapons", key: "pepper-mill" }],
+    ]);
+  });
+
   test("scans closed table, column, LoadedTable, i18n, setMessage, and TextApi.message refs with complete coverage", async () => {
     // Reuses real textPlugin({ messages }) + i18nPlugin + setMessage + app.get(Text).message wiring
     // from packages/features/text/src/messages.test.ts:29-40.
@@ -777,7 +1662,9 @@ export function unbindTables(app: App) {
   });
 
   test("fileHashes validation catches modified, newly created (50ms window), and unreadable files", async () => {
+    const declaration = "export declare const label: string;";
     const project = createFixtureProject(tempDir, "freshness-check", {
+      "src/main.d.ts": declaration,
       "src/main.ts": `import type { App } from "@takten/core";
 import { Tables } from "@takten/tables";
 import { weapons } from "@project/tables";
@@ -793,6 +1680,10 @@ export const readFork = (app: App) => app.get(Tables).byId(weapons).fork.damage;
         const initial = yield* lsp.scanCodeReferences();
         const fresh1 = yield* lsp.verifyCodeReferencesFresh();
 
+        // A sibling implementation shadows this declaration in the TypeScript program.
+        const declarationPath = join(project, "src/main.d.ts");
+        writeFileSync(declarationPath, "export declare const label: number;");
+
         // 1. Modify an existing TS file on disk WITHOUT notifying LSP (simulates stale AST behind disk edit)
         const mainPath = join(project, "src/main.ts");
         writeFileSync(
@@ -806,6 +1697,7 @@ export const readBoth = (app: App) =>
 `,
         );
         const afterEdit = yield* lsp.verifyCodeReferencesFresh();
+        writeFileSync(declarationPath, declaration);
 
         // Notify LSP and rescan -> fresh again and sees new reference
         yield* lsp.notifyFilesChanged([{ file: "src/main.ts", kind: "changed" }]);
@@ -856,7 +1748,7 @@ export const extra = (app: App) => app.get(Tables).get(weapons, "pepper-mill");
     expect(outcome.afterEdit.fresh).toBe(false);
     if (!outcome.afterEdit.fresh) {
       expect(outcome.afterEdit.status).toBe("stale");
-      expect(outcome.afterEdit.changedFiles).toEqual(["src/main.ts"]);
+      expect(outcome.afterEdit.changedFiles).toEqual(["src/main.d.ts", "src/main.ts"]);
     }
 
     expect(outcome.fresh2).toEqual({

@@ -11,12 +11,26 @@ import {
   type World,
 } from "@takten/ecs";
 import type { App, Plugin } from "@takten/core";
-import { view3D, type SpatialRange, type RenderSize } from "@takten/render";
-import { sampleTransform3D } from "@takten/transform";
+import { affine3D } from "@takten/math";
+import {
+  DepthOfField,
+  view3D,
+  type SpatialCameraSample,
+  type SpatialRange,
+  type RenderSize,
+} from "@takten/render";
+import { sampleTransform3D, Transform3D } from "@takten/transform";
 import { provideSpatialCameras } from "./layer";
 import { LocalCamera, type CameraLocalState, type LocalChoice, type OrbitInput } from "./local";
 import { SpatialCameras } from "./components";
-import { CameraRig3D, queueOrbit, queueShake, resolveShot, type SpatialFrame } from "./rig3d";
+import {
+  CameraRig3D,
+  lookAt,
+  queueOrbit,
+  queueShake,
+  resolveShot,
+  type SpatialFrame,
+} from "./rig3d";
 import { viewportOf } from "./view";
 import { cameraTarget, inOrder, type Found } from "./views";
 import { VisibilityNotifier3D } from "./visibility";
@@ -49,6 +63,40 @@ export const Camera3D = defineComponent(
   },
   { storage: "sparse", capacity: 16 },
 );
+
+/** Apply a perspective shot in the camera parent's frame and return its vertical span at the aim point. */
+export function setCameraShot3D(world: World, camera: EntityId, shot: SpatialCameraSample) {
+  const {
+    x,
+    y,
+    z,
+    targetX,
+    targetY,
+    targetZ,
+    fovY,
+    aperture,
+    focusDistance,
+    sensorHeight,
+    maxBlurRadius,
+  } = shot;
+  const target = { x: targetX, y: targetY, z: targetZ };
+  const offset = { x: x - targetX, y: y - targetY, z: z - targetZ };
+  const distance = Math.hypot(offset.x, offset.y, offset.z);
+  if (!(fovY > 0 && fovY < Math.PI) || !(distance > 0 && Number.isFinite(distance)))
+    throw new Error(
+      `[camera] entity ${camera}: expected a valid perspective angle and distinct eye and target`,
+    );
+  const pose = affine3D.decompose(lookAt(target, offset));
+  if (aperture !== undefined) {
+    const lens = { enabled: true, aperture, focusDistance, sensorHeight, maxBlurRadius };
+    if (world.has(camera, DepthOfField)) world.set(camera, DepthOfField, lens);
+    else world.add(camera, DepthOfField, lens);
+  } else if (world.has(camera, DepthOfField))
+    world.setField(camera, DepthOfField, "enabled", false);
+  world.set(camera, Transform3D, pose);
+  world.set(camera, Camera3D, { projection: "perspective", fovY });
+  return (distance * sensorHeight) / shot.focalLength;
+}
 
 function spatialCameras(world: World, presentation: boolean) {
   const query = world.query(Read(Camera3D));
@@ -175,8 +223,9 @@ export function camera3D({
     name: "camera3D",
     requires: ["camera", "transform3D"],
     build(b) {
-      if (storage === "simulation") b.component(Camera3D, CameraRig3D, VisibilityNotifier3D);
-      else b.presentationComponent(Camera3D, CameraRig3D, VisibilityNotifier3D);
+      if (storage === "simulation")
+        b.component(Camera3D, CameraRig3D, VisibilityNotifier3D, DepthOfField);
+      else b.presentationComponent(Camera3D, CameraRig3D, VisibilityNotifier3D, DepthOfField);
       provideSpatialCameras(b, Camera3D.name, spatialCameras);
     },
   };

@@ -78,6 +78,22 @@ Directions are normalized. A cast returns the world point and outward normal unl
 
 Casts sort by distance then full collider id. Overlaps sort by collider id. Set `sensors: true` to include triggers and `exclude` to skip one or more collider or body lifetimes. Check liveness before acting on a hit from a previous commit.
 
+To keep a committed ray or sweep result after reusing its buffer, pass the hit to `spatialHitFromCast3D`. The returned observation owns its coordinates. Its `part` is the full collider id and its `material` is the committed numeric surface tag. A cleared buffer yields `undefined`, including after a miss. Check `initialOverlap` before using the witness.
+
+### Hit regions
+
+Use `resolveSpatialHit3D(from, to, volumes)` for a finite segment through a small ordered set of authored regions. Each `HitVolume3D` specifies a `part`, a `material`, a `center` and a box, capsule or sphere shape. A box uses half-extents. The two capsule cap centres sit `halfHeight` above and below the centre. Supply a world-to-local `local` matrix for a transformed group. Prepare it once for fixed geometry. The result preserves both tags. Equal distances keep the first volume.
+
+```ts
+const hit = resolveSpatialHit3D(from, to, [
+  { part: "handle", material: "brass", shape: "sphere", center: handle, radius: 0.04 },
+  { part: "panel", material: "oak", shape: "box", center: panel, hx: 0.5, hy: 1, hz: 0.03 },
+]);
+if (hit && !hit.initialOverlap) emitChips(hit.point, hit.normal, hit.material);
+```
+
+Use distinct finite endpoints. A miss returns `undefined`. A segment starting inside a solid reports zero travel and `initialOverlap: true`. A point on the boundary has a surface witness. Distances are world metres. Normals use the inverse transpose, including under reflection and shear. Hit regions read the supplied pose directly without adding bodies, contacts or sensors to the solver.
+
 ## Character movement
 
 Attach `CharacterController3D` to a kinematic body with one solid capsule. Send movement in `update`. Supply the full desired velocity in metres per second, including vertical movement. Set `jump` to release a platform on takeoff.

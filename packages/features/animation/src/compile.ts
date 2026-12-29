@@ -25,6 +25,7 @@ import {
   type MachineData,
   type SkinData,
   type SkinSetData,
+  type TimelineData,
   type TrackData,
 } from "./data";
 import type { ModelAnimationData, ModelBindingData, ModelBindingDoc } from "./modelData";
@@ -36,6 +37,7 @@ import { normalizeMachine, type MachineDoc, type MotionDoc } from "./machineDoc"
 import { normalizeSkin, type SkinDoc } from "./skinDoc";
 import { normalizeSkinSet, type SkinSetDoc } from "./skinSetDoc";
 import { inlineMachines } from "./subMachines";
+import { TIMELINE_SUFFIX, validateTimeline } from "./editing/timelineDoc";
 
 export const CLIP_SUFFIX = ".clip.json";
 export const MACHINE_SUFFIX = ".machine.json";
@@ -203,6 +205,10 @@ export function compileSkinSet(doc: SkinSetDoc, file: string): SkinSetData {
   return { version, kind: "skinSet", ...normalizeSkinSet(doc, file) };
 }
 
+export function compileTimelineData(doc: unknown, file: string): TimelineData {
+  return { version, kind: "timeline", doc: validateTimeline(doc, file) };
+}
+
 /**
  * Tracks of clips that write what a skin set chooses for a part of the same name. If one entity uses both, the clip wins
  * as long as it plays. Not an error: two characters may call their parts the same.
@@ -255,10 +261,12 @@ const kindOf = (path: string) =>
         ? "skin"
         : path.endsWith(SKIN_SET_SUFFIX)
           ? "skinSet"
-          : undefined;
+          : path.endsWith(TIMELINE_SUFFIX)
+            ? "timeline"
+            : undefined;
 
 /**
- * Compiles every clip, machine, skin and skin set among `paths`, by their suffix. Machines that others contain must be among
+ * Compiles every clip, machine, timeline, skin and skin set among `paths`, by their suffix. Machines that others contain must be among
  * `paths` too. Problems of all files are thrown together as one `DocumentError`.
  */
 export async function compileAnimations(
@@ -290,6 +298,7 @@ export async function compileAnimations(
       kindOf(name) === "machine" ? (docs.get(name) as MachineDoc | undefined) : undefined;
     const data = attempt((): AnimationData => {
       const kind = kindOf(path);
+      if (kind === "timeline") return compileTimelineData(doc, path);
       if (kind === "clip") return compileClip(doc as ClipDoc, path, schema, models);
       if (kind === "machine") return compileMachine(doc as MachineDoc, path, machineOf);
       if (kind === "skinSet") return compileSkinSet(doc as SkinSetDoc, path);

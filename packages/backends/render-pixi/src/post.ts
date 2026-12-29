@@ -43,7 +43,13 @@ const INPUTS: Record<
     textures: ["uBloom"],
   },
   color: {
-    uniforms: () => ({ uGrade: vec(4), uGradeTint: vec(3), uLutInfo: vec(2), uLutFrame: vec(4) }),
+    uniforms: () => ({
+      uGrade: vec(4),
+      uGradeTint: vec(3),
+      uLutInfo: vec(2),
+      uLutFrame: vec(4),
+      uLutStep: vec(2),
+    }),
     textures: ["uLut"],
   },
   vignette: { uniforms: () => ({ uVignette: vec(4), uVignetteRadius: float() }), textures: [] },
@@ -65,13 +71,47 @@ const INPUTS: Record<
   },
 };
 
-function writeChannels(dst: Float32Array, c: number, linear: boolean): void {
-  const r = ((c >> 16) & 0xff) / 255;
-  const g = ((c >> 8) & 0xff) / 255;
-  const b = (c & 0xff) / 255;
-  dst[0] = linear ? r ** 2.2 : r;
-  dst[1] = linear ? g ** 2.2 : g;
-  dst[2] = linear ? b ** 2.2 : b;
+function writeChannels(dst: Float32Array, c: number, colorSpace: StageColorSpace): void {
+  const spatial = colorSpace === "spatial-mid" || colorSpace === "spatial-out";
+  for (let i = 0; i < 3; i++) {
+    const v = ((c >> (16 - 8 * i)) & 0xff) / 255;
+    if (spatial) dst[i] = v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    else dst[i] = colorSpace === "ldr" ? v : v ** 2.2;
+  }
+}
+
+function bindLut(
+  u: Record<string, unknown>,
+  lut: Texture,
+  camera: EntityId | undefined,
+  handle: number,
+) {
+  const { source, uvs, trim } = lut;
+  const n = Math.round(lut.height * source.resolution);
+  const width = Math.round(lut.width * source.resolution);
+  if (
+    n < 2 ||
+    width !== n * n ||
+    (trim && (trim.width !== lut.width || trim.height !== lut.height))
+  ) {
+    throw new Error(
+      `[render-pixi] camera ${camera}: ColorAdjust.lut texture ${handle} must be an untrimmed n*n x n colour table (n >= 2), got ${width}x${n}`,
+    );
+  }
+  // Unit directions in physical texels also handle rotated and mirrored atlas entries.
+  const frame = u["uLutFrame"] as Float32Array;
+  const step = u["uLutStep"] as Float32Array;
+  const dx = Math.round(((uvs.x1 - uvs.x0) * source.pixelWidth) / width);
+  const dy = Math.round(((uvs.y1 - uvs.y0) * source.pixelHeight) / width);
+  const sx = Math.round(((uvs.x3 - uvs.x0) * source.pixelWidth) / n);
+  const sy = Math.round(((uvs.y3 - uvs.y0) * source.pixelHeight) / n);
+  frame[0] = Math.floor(uvs.x0 * source.pixelWidth + (dx + sx) * 0.5);
+  frame[1] = Math.floor(uvs.y0 * source.pixelHeight + (dy + sy) * 0.5);
+  frame[2] = dx;
+  frame[3] = dy;
+  step[0] = sx;
+  step[1] = sy;
+  return n;
 }
 
 export function stageColorSpace(
@@ -80,9 +120,10 @@ export function stageColorSpace(
   stageCount: number,
   linearInput = false,
 ): StageColorSpace {
+  if (linearInput) return stageIndex === stageCount - 1 ? "spatial-out" : "spatial-mid";
   if (!linearHdr) return "ldr";
-  if (stageCount <= 1) return linearInput ? "hdr-out" : "hdr-io";
-  if (stageIndex === 0) return linearInput ? "hdr-mid" : "hdr-in";
+  if (stageCount <= 1) return "hdr-io";
+  if (stageIndex === 0) return "hdr-in";
   if (stageIndex === stageCount - 1) return "hdr-out";
   return "hdr-mid";
 }
@@ -135,7 +176,7 @@ export class PostRenderer {
     linearInput = false,
     dither = true,
   ): void {
-    const profile = qualityRenderProfile(view.tier, this.halfFloat);
+    const profile = qualityRenderProfile(view.tier, this.halfFloat, linearInput ? "3d" : "2d");
     let readyCount = 0;
     for (let i = 0; i < stages.length; i++) {
       if (this.isReady(stages[i] as PostStage)) readyCount++;
@@ -161,7 +202,7 @@ export class PostRenderer {
       const cs = stageColorSpace(profile.linearHdr, drawn, readyCount, linearInput);
       drawn++;
       const isFinal = drawn === readyCount;
-      const to = isFinal ? target : this.between(drawn - 1, view);
+      const to = isFinal ? target : this.between(drawn - 1, view, profile.hdrFormat);
       const bloomTex =
         stage.reader?.kind === "bloom"
           ? this.bloom.render(
@@ -207,8 +248,8 @@ export class PostRenderer {
     tier: QualityTier,
     linearInput = false,
   ): Drawable[] {
-    const profile = qualityRenderProfile(tier, this.halfFloat);
-    const between = this.between(0, { width: 1, height: 1, pixelRatio: 1, time: 0, tier });
+    const profile = qualityRenderProfile(tier, this.halfFloat, linearInput ? "3d" : "2d");
+    const between = this.between(0, { width: 1, height: 1, pixelRatio: 1 }, profile.hdrFormat);
     const ready = stages.filter((stage) => this.isReady(stage));
     return ready.flatMap((stage, i) => [
       this.program(stage, stageColorSpace(profile.linearHdr, i, ready.length, linearInput)).into(
@@ -228,12 +269,16 @@ export class PostRenderer {
     for (const key in this.stageTextures) delete this.stageTextures[key];
   }
 
-  private between(i: number, { width, height, pixelRatio, tier }: PostView): Texture {
+  private between(
+    i: number,
+    { width, height, pixelRatio }: Pick<PostView, "width" | "height" | "pixelRatio">,
+    format: "rgba8unorm" | "rgba16float",
+  ): Texture {
     return this.targets.get(`post${i % 2}`, {
       width,
       height,
       resolution: pixelRatio,
-      format: qualityRenderProfile(tier, this.halfFloat).hdrFormat,
+      format,
     });
   }
 
@@ -247,7 +292,6 @@ export class PostRenderer {
     colorSpace: StageColorSpace,
     dither: boolean,
   ): void {
-    const linear = colorSpace !== "ldr";
     const cameras = view.cameraWorld ?? this.world;
     const pass = this.program(stage, colorSpace);
     if (stage.reader?.kind === "shader" && this.globalGroup) {
@@ -261,23 +305,23 @@ export class PostRenderer {
     const uSize = pass.uniforms["uSize"] as Float32Array;
     uSize[0] = view.width;
     uSize[1] = view.height;
-    if (stage.reader) {
-      this.setInputs(pass.uniforms, textures, stage.reader, view.camera, linear, cameras);
-      if (stage.reader.kind === "bloom" && bloomTex) {
-        textures["uBloom"] = bloomTex.source;
-      }
-    }
-    for (let i = 0; i < stage.colors.length; i++) {
-      this.setInputs(
-        pass.uniforms,
-        textures,
-        stage.colors[i] as PostPass,
-        view.camera,
-        linear,
-        cameras,
-      );
-    }
     try {
+      if (stage.reader) {
+        this.setInputs(pass.uniforms, textures, stage.reader, view.camera, colorSpace, cameras);
+        if (stage.reader.kind === "bloom" && bloomTex) {
+          textures["uBloom"] = bloomTex.source;
+        }
+      }
+      for (let i = 0; i < stage.colors.length; i++) {
+        this.setInputs(
+          pass.uniforms,
+          textures,
+          stage.colors[i] as PostPass,
+          view.camera,
+          colorSpace,
+          cameras,
+        );
+      }
       pass.draw(renderer, textures, to);
     } finally {
       this.clearStageTextures();
@@ -289,7 +333,7 @@ export class PostRenderer {
     textures: Record<string, TextureSource>,
     effect: PostPass,
     camera: EntityId | undefined,
-    linear: boolean,
+    colorSpace: StageColorSpace,
     world: World | undefined,
   ): void {
     switch (effect.kind) {
@@ -301,43 +345,26 @@ export class PostRenderer {
         break;
       case "bloom":
         u["uBloomIntensity"] = effect.intensity;
-        writeChannels(u["uBloomTint"] as Float32Array, effect.tint, linear);
+        writeChannels(u["uBloomTint"] as Float32Array, effect.tint, colorSpace);
         break;
       case "color": {
         const grade = u["uGrade"] as Float32Array;
-        grade[0] = 2 ** effect.exposure;
+        const spatial = colorSpace === "spatial-mid" || colorSpace === "spatial-out";
+        grade[0] = spatial ? 1 : 2 ** effect.exposure;
         grade[1] = effect.contrast;
         grade[2] = effect.saturation;
-        grade[3] = effect.tonemap;
-        writeChannels(u["uGradeTint"] as Float32Array, effect.tint, linear);
-        const lut = effect.lut === 0 ? undefined : this.textureOf(effect.lut);
-        if (lut && lut.width !== lut.height * lut.height) {
-          throw new Error(
-            `[render-pixi] a colour table is n*n x n pixels, got ${lut.width}x${lut.height}`,
-          );
-        }
+        grade[3] = spatial ? 0 : effect.tonemap;
+        writeChannels(u["uGradeTint"] as Float32Array, effect.tint, colorSpace);
+        const lut = effect.lut && effect.lutStrength > 0 ? this.textureOf(effect.lut) : undefined;
         const lutInfo = u["uLutInfo"] as Float32Array;
-        lutInfo[0] = lut ? lut.height : 0;
+        lutInfo[0] = lut ? bindLut(u, lut, camera, effect.lut) : 0;
         lutInfo[1] = effect.lutStrength;
-        const lutFrame = u["uLutFrame"] as Float32Array;
-        if (lut) {
-          const { uvs } = lut;
-          lutFrame[0] = uvs.x0;
-          lutFrame[1] = uvs.y0;
-          lutFrame[2] = uvs.x2 - uvs.x0;
-          lutFrame[3] = uvs.y2 - uvs.y0;
-        } else {
-          lutFrame[0] = 0;
-          lutFrame[1] = 0;
-          lutFrame[2] = 1;
-          lutFrame[3] = 1;
-        }
         textures["uLut"] = (lut ?? Texture.EMPTY).source;
         break;
       }
       case "vignette": {
         const vignette = u["uVignette"] as Float32Array;
-        writeChannels(vignette, effect.color, linear);
+        writeChannels(vignette, effect.color, colorSpace);
         vignette[3] = effect.strength;
         u["uVignetteRadius"] = effect.radius;
         break;

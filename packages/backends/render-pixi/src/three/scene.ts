@@ -14,10 +14,16 @@ import {
   Decal3D,
   SurfaceOverride3D,
   Terrain3D,
+  TerrainSurface3D,
+  prepareTerrainMaterial3D,
   terrainSource,
   VisibilityRange3D,
   Sky3D,
   Fog3D,
+  Foliage3D,
+  foliageProfile3D,
+  sampleFoliage3D,
+  type FoliageProfile3D,
   defaultResidency,
   type ResidencyPolicy,
   type ModelPose3D,
@@ -25,12 +31,16 @@ import {
   Billboard3D,
   Environment3D,
   Light3D,
+  LightProbeVolume3D,
   Model3D,
   ModelAnimation3D,
+  OutlineSelection3D,
+  type OutlineStyle3D,
   modelPoseTargets3D,
   Primitive3D,
   Surface3D,
   SpatialMaterials,
+  sampleWeatherSurface3D,
   sampleModelAnimation3D,
   sampleDrawable3D,
   sampleModelPose3D,
@@ -38,6 +48,8 @@ import {
 import { affine3D, type Affine3D } from "@takten/math";
 import {
   Render,
+  spatialLightLimits,
+  requiredShadowLimits,
   isCanvasTextureHandle,
   isPortraitTextureHandle,
   isTargetPath,
@@ -46,10 +58,12 @@ import {
   type BatchStats,
   type ModelSurfaceOptions,
   type PhysicalResourceLedger,
+  type SpatialLightingCapture,
   type View3D,
 } from "@takten/render";
 import {
   GlobalTransform3D,
+  StaticTransform3D,
   Transform3D,
   transform3DRevision,
   sampleTransform3D,
@@ -94,10 +108,13 @@ import {
   type RetainedParts,
 } from "./instances";
 import { viewOcclusion } from "./surface";
+import { selectOutlines } from "./outlines";
 import type { PixiRenderOptions } from "../backend";
 import { createLight, ViewLights, updateLight, type SpatialLight } from "./lights";
+import { setLightingView, type LightingView } from "./lightingView";
+import { ShadowCache } from "./casterCache";
 import { bindBake, updateBake, type BakedLight } from "./bakedShadow";
-import { ViewMaterials } from "./viewMaterials";
+import { ViewMaterials, type ViewSurfaceCapture } from "./viewMaterials";
 import { Decals } from "./decals";
 import { Cutaways } from "./cutaway";
 import { minSpatialNdc, prepareSpatialCamera, type SpatialProjection } from "./depth";
@@ -108,6 +125,7 @@ import { textureStorage } from "./modelTextures";
 import { alignBeam, ParticleDraws } from "./particleOutputs";
 import { modelDescriptor, modelInstance, type ModelInstance } from "./models";
 import { updateModelBounds } from "./modelBounds";
+import { bindFoliageMesh, restoreFoliageBounds } from "./landscape";
 import { captureSurface, type SurfaceCapture } from "./modelSurface";
 
 type Primitive = ReadonlyCursor<typeof Primitive3D.schema>;
@@ -115,9 +133,11 @@ type Shape = Primitive["kind"];
 type Lamp = {
   readonly kind: ReadonlyCursor<typeof Light3D.schema>["kind"];
   readonly light: SpatialLight;
+  frame: number;
   baked?: BakedLight;
   layer: number;
   castShadow: boolean;
+  occlusion: ReadonlyCursor<typeof Light3D.schema>["occlusion"];
   priority: number;
   lowShadow: boolean;
 };
@@ -129,7 +149,8 @@ interface Actor {
   readonly source: number;
   readonly scene: string;
   readonly model: ModelInstance;
-  restBounds?: { bounds: Box3; error: number };
+  restBounds?: { bounds: Box3; error: number; padding: number };
+  foliage?: FoliageProfile3D;
   skeletons?: Set<SkinnedMesh["skeleton"]>;
   readonly root: Group;
   readonly parts: { mesh: Mesh; original: Material | Material[] }[];
@@ -139,7 +160,8 @@ interface EmissionSource {
   readonly descriptor: ModelDescriptor3D;
   readonly source: number;
   readonly scene: string;
-  readonly generation: symbol;
+  generation: symbol;
+  outfit: number;
   readonly restore: number;
   readonly epoch: number;
   actor?: Actor;
@@ -170,9 +192,9 @@ function setPlacement(root: Object3D, m: Readonly<Affine3D>): void {
 }
 
 type ViewCamera = OrthographicCamera | PerspectiveCamera;
-function viewKey(view: View3D, destination?: number) {
+function viewKey(view: View3D, game: World, destination?: number) {
   return [
-    view.cameraWorld ? "presentation" : "game",
+    worldOfCamera(view, game) === game ? "game" : "presentation",
     view.camera,
     view.seat ?? "shared",
     destination ?? "canvas",
@@ -253,26 +275,55 @@ function updateActor(
   surface: SurfaceBinding | ProgramBinding | undefined,
   world: World,
   surfaces: Surfaces,
+  foliage?: FoliageProfile3D,
+  ground?: { slot: string; input?: ReturnType<typeof prepareTerrainMaterial3D> },
+  refined = false,
 ) {
   const override = world.has(entity, SurfaceOverride3D)
     ? world.get(entity, SurfaceOverride3D)
     : undefined;
   let matched = false;
   let found = false;
+  let planted = false;
+  let grounded = false;
+  const grounds: { mesh: Mesh; surface: ProgramBinding }[] | undefined = ground?.input
+    ? []
+    : undefined;
   const targets: Mesh[] | undefined = surface && "program" in surface ? [] : undefined;
   for (const { mesh, original } of actor.parts) {
     // poseActor invalidates the rest bounds on every pose or transform change.
     if (!actor.restBounds) {
+      restoreFoliageBounds(mesh);
       updateModelBounds(mesh);
       mesh.frustumCulled = !hasShear(mesh.matrixWorld);
     }
-    mesh.layers.set(0);
-    mesh.castShadow = data.castShadow;
+    selectMesh(mesh, data.castShadow, true);
     mesh.receiveShadow = data.receiveShadow;
+    const responds =
+      foliage &&
+      (!foliage.slot || (!Array.isArray(original) && actor.model.slot(original) === foliage.slot));
+    if (responds) planted = true;
+    bindFoliageMesh(mesh, responds ? foliage : undefined);
     const replace = (material: Material) => {
       const name = actor.model.slot(material);
       const selected = override && (!override.slot || override.slot === name);
       if (selected) matched = true;
+      if (ground && ground.slot === name) {
+        grounded = true;
+        if (ground.input) {
+          const location = `[render-pixi] entity ${entity} TerrainSurface3D slot "${name}"`;
+          const source = selected ? surfaces.inherit(material, override) : material;
+          const binding = surfaces.terrainSlot(ground.input, source, location, refined);
+          const channel = binding.imported!.channel;
+          if (
+            !mesh.geometry.hasAttribute(channel ? "uv" + channel : "uv") ||
+            !mesh.geometry.hasAttribute("normal")
+          )
+            throw new Error(location + " requires base texture coordinates and normals");
+          grounds!.push({ mesh, surface: binding });
+          return binding.material;
+        }
+      }
       if (!surface || name !== slot)
         return selected ? surfaces.inherit(material, override) : material;
       if ("program" in surface) {
@@ -294,12 +345,20 @@ function updateActor(
       return surface.material;
     };
     mesh.material =
-      !surface && !override
+      !surface && !override && !ground
         ? original
         : Array.isArray(original)
           ? original.map(replace)
           : replace(original);
   }
+  if (foliage && !planted)
+    throw new Error(
+      `[render-pixi] entity ${entity} Foliage3D.slot "${foliage.slot}" missing in ${actor.model.path} scene "${data.scene}"`,
+    );
+  if (ground && !grounded)
+    throw new Error(
+      `[render-pixi] entity ${entity} TerrainSurface3D.slot "${ground.slot}" missing in ${actor.model.path} scene "${data.scene}"`,
+    );
   if (override && !matched)
     throw new Error(
       "[render-pixi] entity " + entity + " SurfaceOverride3D.slot missing: " + override.slot,
@@ -309,7 +368,7 @@ function updateActor(
       `[render-pixi] entity ${entity} Surface3D.slot "${slot}" missing in model ${data.skin || data.source} scene "${data.scene}"`,
     );
   }
-  return targets;
+  return { targets, grounds };
 }
 
 interface Placement {
@@ -363,6 +422,12 @@ function cutawayMark(world: World, entity: EntityId, previous: Drawable["mark"])
 }
 
 function selectMesh(mesh: Mesh, caster: boolean, color: boolean): void {
+  if (mesh.geometry.index?.count === 0) {
+    // Keep children such as sockets visible even if this entire primitive is covered.
+    mesh.layers.disableAll();
+    mesh.castShadow = false;
+    return;
+  }
   mesh.castShadow = caster;
   mesh.layers.set(color ? 0 : 1);
 }
@@ -425,10 +490,12 @@ function finishChunks(state: WorldScene, count: number) {
 }
 
 function modelColumns(world: World, capacity: number) {
-  const { source, skin, layer, edgeShadow, castShadow, receiveShadow } = world.readColumns(Model3D);
+  const { source, skin, outfit, layer, edgeShadow, castShadow, receiveShadow } =
+    world.readColumns(Model3D);
   return [
     source,
     skin,
+    outfit,
     layer,
     edgeShadow,
     castShadow,
@@ -446,6 +513,8 @@ function modelCache(world: World) {
     Without(ModelAnimation3D),
     Without(Surface3D),
     Without(SurfaceOverride3D),
+    Without(Foliage3D),
+    Without(TerrainSurface3D),
   );
   const eligible = new Uint8Array(world.maxEntities + 1);
   const bySlot: (RetainedModel | undefined)[] = [];
@@ -501,6 +570,7 @@ function bindWorld(world: World, scene: Scene, indexed: boolean, ledger?: Physic
   return {
     world,
     restore: world.restoreCount,
+    outlines: new OutlineSelection3D(world),
     interiors: indexed ? interiors(world) : undefined,
     placements: new Map<EntityId, Chunk>(),
     chunks: [] as Chunk[],
@@ -515,6 +585,8 @@ function bindWorld(world: World, scene: Scene, indexed: boolean, ledger?: Physic
     models: world.query(Read(Model3D)),
     cache: undefined as ReturnType<typeof modelCache> | undefined,
     rangeBase: indexed ? world.field(VisibilityRange3D, "base") : undefined,
+    foliage: indexed ? world.field(Foliage3D, "height") : undefined,
+    ground: indexed ? world.field(TerrainSurface3D, "layers") : undefined,
     decals: world.query(Read(Decal3D)),
     lights: world.query(Read(Light3D)),
     meshes: new Map<EntityId, Mesh>(),
@@ -528,6 +600,26 @@ function bindWorld(world: World, scene: Scene, indexed: boolean, ledger?: Physic
 type WorldScene = ReturnType<typeof bindWorld>;
 type Dormant = { state: WorldScene; entity: EntityId; actor: Actor };
 
+function modelSource(model: ReadonlyCursor<typeof Model3D.schema>, base = 0) {
+  const source = model.source;
+  return source && (base || model.skin || source);
+}
+
+function matchesModel(
+  world: World,
+  entity: EntityId,
+  binding: Pick<Actor, "source" | "scene">,
+  rangeBase?: WorldScene["rangeBase"],
+) {
+  if (!world.has(entity, Model3D)) return false;
+  const base = rangeBase?.has(entity) ? rangeBase.get(entity) : 0;
+  return world.read(
+    entity,
+    Model3D,
+    (model) => modelSource(model, base) === binding.source && model.scene === binding.scene,
+  );
+}
+
 function remove(root: Object3D): void {
   root.removeFromParent();
   root.dispose();
@@ -539,16 +631,26 @@ export class SpatialScene {
   private readonly roots = this.scene.children;
   private readonly visibleRoots: Object3D[] = [];
   private readonly variants = new ViewMaterials();
+  private readonly probeVolumes?: { isEmpty(): boolean };
   private readonly decals = new Decals();
   private readonly lights = new ViewLights();
+  private expandedLights = false;
+  private splitCasters = false;
+  private shadows?: ShadowCache;
+  lighting?: SpatialLightingCapture;
+  surfacesCapture?: ViewSurfaceCapture;
   private readonly atmosphereShader: Atmosphere;
   private readonly detachLoss?: () => void;
   private readonly frustum = new Frustum();
   private readonly projectionView = new Matrix4();
   private readonly worlds: WorldScene[] = [];
+  private readonly outlines = new Map<World, ReadonlyMap<EntityId, OutlineStyle3D>>();
   private readonly draws: Drawable[] = [];
   private readonly selected: Drawable[] = [];
-  private readonly demands = new Map<number, { release: () => void; frame: number }>();
+  private readonly demands = new Map<
+    number,
+    { release: () => void; boundFrame: number; requestedFrame: number }
+  >();
   private blockedTransfer: string | undefined;
   private alpha = 1;
   private readonly activeBatches: Instances[] = [];
@@ -570,7 +672,6 @@ export class SpatialScene {
   private readonly particles: ParticleDraws;
   private readonly geometry = new Map<Shape, BufferGeometry>();
   private readonly tiles = new Map<string, ReturnType<typeof terrainLevels>>();
-  private readonly usedTiles = new Set<string>();
   private readonly cameras = new Map<string, ViewCamera>();
   private readonly usedCameras = new Set<string>();
   private frame = 0;
@@ -657,12 +758,20 @@ export class SpatialScene {
    * the next scene sample, even when its last texture finishes in this slice. */
   async stagePending(current: () => boolean) {
     const frame = this.frame;
-    for (const { actors, world } of this.worlds) {
-      for (const [entity, { state, model }] of actors) {
-        if (state !== "loading" || this.staged.has(model.resources)) continue;
+    for (const { actors, world, rangeBase } of this.worlds) {
+      const of = world === this.app.world ? undefined : "presentation";
+      for (const [entity, actor] of actors) {
+        const { model } = actor;
+        if (actor.state !== "loading" || this.staged.has(model.resources)) continue;
         // Base transfer sizes were checked on admission. A source can be
         // replaced, or its last actor removed, while the device yields.
-        while (world.isAlive(entity) && model.current() && !this.stage(model)) {
+        while (
+          matchesModel(world, entity, actor, rangeBase) &&
+          world.getField(entity, Model3D, "visible") &&
+          this.visible(entity, of) &&
+          model.current() &&
+          !this.stage(model)
+        ) {
           await yieldWarmupTask();
           if (!current() || frame !== this.frame) return;
           this.uploadRemaining = this.policy.uploadBytesPerFrame;
@@ -709,9 +818,20 @@ export class SpatialScene {
   private *cachedGeometries() {
     yield* this.geometry.values();
     for (const tile of this.tiles.values()) for (const level of tile.levels) yield level.geometry;
+    for (const { actors, details } of this.worlds) {
+      for (const actor of actors.values()) yield* actor.model.geometryBytes.keys();
+      for (const actor of details.values()) yield* actor.model.geometryBytes.keys();
+    }
   }
 
   measure() {
+    const resources = measureScene(
+      this.scene,
+      this.cachedGeometries(),
+      this.dormantMeshes(),
+      this.device.ownsTexture,
+      this.device.backend === "webgpu",
+    );
     return {
       dormantActors: this.dormantActors,
       dormantBytes: this.dormantBytes,
@@ -721,13 +841,12 @@ export class SpatialScene {
       paletteUploads: this.paletteUploads,
       paletteUploadBytes: this.paletteUploadBytes,
       sampledChannels: this.sampledChannels,
-      ...measureScene(
-        this.scene,
-        this.cachedGeometries(),
-        this.dormantMeshes(),
-        this.device.ownsTexture,
-        this.device.backend === "webgpu",
-      ),
+      ...resources,
+      textureBytes:
+        resources.textureBytes +
+        this.variants.probes.textureBytes +
+        this.variants.plants.textureBytes,
+      targetBytes: resources.targetBytes + (this.shadows?.bytes ?? 0),
     };
   }
 
@@ -794,7 +913,9 @@ export class SpatialScene {
           | "createProgram"
           | "viewMaterial"
           | "copyLightLayout"
+          | "retireLighting"
           | "setupDirectionalShadow"
+          | "setupLocalShadow"
           | "createAtmosphere"
           | "onContextLoss"
           | "bindModelTextures"
@@ -831,6 +952,10 @@ export class SpatialScene {
       (mesh) => this.countBatch(mesh),
       ledger,
     );
+    if (app.hasPresentation || app.components.has(LightProbeVolume3D.name)) {
+      const source = app.hasPresentation ? app.presentation : app.world;
+      this.probeVolumes = source.query(Read(LightProbeVolume3D));
+    }
     if (app.components.has(Primitive3D.name))
       this.worlds.push(
         bindWorld(app.world, this.scene, app.components.has(VisibilityRange3D.name), ledger),
@@ -862,12 +987,33 @@ export class SpatialScene {
     return result;
   }
 
+  private retireDetails(before: number) {
+    if (!this.demands.size) return;
+    for (const [source, demand] of this.demands)
+      if (demand.boundFrame !== this.frame || demand.requestedFrame < before) {
+        demand.release();
+        this.demands.delete(source);
+      }
+    for (const state of this.worlds)
+      for (const [id, actor] of state.details) {
+        if (actor.lastUsed === this.frame) continue;
+        if (actor.lastUsed < before || !this.demands.has(actor.source) || !state.actors.has(id)) {
+          this.disposeActor(actor);
+          state.details.delete(id);
+        }
+      }
+  }
+
   beginFrame(
     alpha: number,
     views?: readonly View3D[],
     phase: "startup" | "current" = "current",
   ): void {
-    this.lights.clear();
+    // Prepare the widest shared layout before compiling even the first camera's exclusive materials.
+    this.expandedLights =
+      !!views &&
+      views.length > 1 &&
+      views.some((view) => (this.environment(view)?.localLights ?? "auto") !== "auto");
     this.variants.begin();
     this.decals.rows.length = 0;
     this.frame++;
@@ -875,25 +1021,13 @@ export class SpatialScene {
     const reset =
       this.epoch !== this.app.timelineEpoch ||
       this.worlds.some((state) => state.restore !== state.world.restoreCount);
-    for (const [source, demand] of this.demands)
-      if (reset || demand.frame < this.frame - 1) {
-        demand.release();
-        this.demands.delete(source);
-      }
-    for (const state of this.worlds) {
-      for (const [id, actor] of state.details) {
-        actor.root.visible = false;
-        if (
-          reset ||
-          actor.lastUsed < this.frame - 1 ||
-          !state.world.isAlive(id) ||
-          !actor.model.current()
-        ) {
-          this.disposeActor(actor);
-          state.details.delete(id);
-        }
-      }
+    if (reset) this.invalidateShadows();
+    else {
+      this.retireLighting();
+      this.shadows?.begin();
     }
+    for (const state of this.worlds)
+      for (const actor of state.details.values()) actor.root.visible = false;
     this.uploadRemaining = this.policy.uploadBytesPerFrame;
     this.deferredLayers.clear();
     this.edgeLayers.clear();
@@ -926,7 +1060,8 @@ export class SpatialScene {
         this.app
           .get(Render)
           .targetViews.some(
-            ({ texture, view }) => view.kind === "3d" && viewKey(view, texture) === key,
+            ({ texture, view }) =>
+              view.kind === "3d" && viewKey(view, this.app.world, texture) === key,
           )
       )
         continue;
@@ -943,14 +1078,19 @@ export class SpatialScene {
     this.usedCameras.clear();
     this.draws.length = 0;
     this.hideSelected();
-    this.usedTiles.clear();
     const idle: Dormant[] = [];
-    for (const state of this.worlds) this.sync(state, alpha, views, phase, idle);
+    this.splitCasters = false;
+    for (const state of this.worlds) this.syncLights(state, alpha, views);
+    this.outlines.clear();
+    for (const state of this.worlds) {
+      const selected = state.outlines.sync();
+      if (selected.size) this.outlines.set(state.world, selected);
+      this.sync(state, alpha, views, phase, idle);
+    }
+    // Retire detached sources even during preparation, which may skip endFrame.
+    this.retireDetails(reset ? this.frame : this.frame - 1);
     for (const [key, tile] of this.tiles)
-      if (!this.usedTiles.has(key)) {
-        for (const level of tile.levels) this.releaseGeometry(level.geometry);
-        this.tiles.delete(key);
-      }
+      if (tile.frame !== this.frame) this.releaseTile(key, tile);
     this.decals.pack();
     this.evictDormant(idle);
     this.particles.sync(this.app, alpha, this.draws);
@@ -958,26 +1098,29 @@ export class SpatialScene {
   }
 
   private evictDormant(idle: Dormant[]) {
-    let bytes = 0;
-    for (const { actor } of idle) bytes += actor.privateBytes;
     idle.sort(
       (a, b) =>
         a.actor.lastUsed - b.actor.lastUsed ||
         a.entity - b.entity ||
         Number(a.state.world !== this.app.world) - Number(b.state.world !== this.app.world),
     );
-    let count = idle.length;
-    for (const { state, actor, entity } of idle) {
-      if (
-        count <= this.policy.maxDormantActors &&
-        bytes <= this.policy.maxDormantBytes &&
-        this.frame - actor.lastUsed <= this.policy.idleFrames
-      )
-        break;
+    // Work newest first. Stop checking generations at the budget limit because current() marks use.
+    let count = 0;
+    let bytes = 0;
+    let withinBudget = true;
+    for (let i = idle.length - 1; i >= 0; i--) {
+      const { state, actor, entity } = idle[i]!;
+      withinBudget &&=
+        count < this.policy.maxDormantActors &&
+        bytes + actor.privateBytes <= this.policy.maxDormantBytes &&
+        this.frame - actor.lastUsed <= this.policy.idleFrames;
+      if (withinBudget && actor.model.current()) {
+        count++;
+        bytes += actor.privateBytes;
+        continue;
+      }
       this.disposeActor(actor);
       state.actors.delete(entity);
-      bytes -= actor.privateBytes;
-      count--;
     }
     this.dormantActors = count;
     this.dormantBytes = bytes;
@@ -992,18 +1135,49 @@ export class SpatialScene {
   }
 
   releasePreparedShadows() {
-    // The preview's material programs can outlive preparation without its shadow targets.
+    // Retire the temporary maps. Disposing the lights here also drops WebGPU's
+    // prepared shadow materials before the first live draw can acquire their pipelines.
+    this.retireDetails(this.frame);
+    this.retireLighting();
+    this.shadows?.begin();
+    this.shadows?.end();
+    for (const { lamps } of this.worlds)
+      for (const { light } of lamps.values()) {
+        if (!("shadow" in light)) continue;
+        light.shadow.dispose();
+        light.shadow.map = null;
+      }
+  }
+
+  private retireLighting() {
     this.lights.clear();
-    this.endFrame();
+    this.lighting = undefined;
+    if (!this.activeCamera) return;
+    this.activeCamera = undefined;
+    setLightingView(this.scene, undefined);
+    Atmosphere.retire(this.scene);
+    this.device.retireLighting?.(this.scene);
+  }
+
+  invalidateShadows() {
+    this.retireLighting();
+    this.shadows?.dispose();
+    this.shadows = undefined;
   }
 
   endFrame() {
+    // All views have selected their levels. Only a requested refinement still owns a lease.
+    this.retireDetails(this.frame);
+    this.shadows?.end();
     // A map can serve an earlier view even when the final view disables shadows.
     for (const { lamps } of this.worlds)
       for (const { light } of lamps.values()) this.lights.releaseUnused(light);
   }
 
   backfillResources(): void {
+    this.variants.probes.backfillResources();
+    this.variants.plants.backfillResources();
+    this.shadows?.backfillResources();
     for (const kind of this.geometry.keys()) this.geometryFor(kind);
     for (const [key, tile] of this.tiles)
       for (const level of tile.storage) this.trackGeometry(key, level.geometry);
@@ -1023,14 +1197,29 @@ export class SpatialScene {
     return this.trackGeometry(kind, geometry);
   }
 
-  private releaseGeometry(geometry: BufferGeometry) {
+  private terrainField(source: string) {
+    try {
+      return terrainSource(this.app, source);
+    } catch (cause) {
+      // A dangling reference aborts frame sync before the unused-tile sweep.
+      for (const [key, tile] of this.tiles) if (tile.source === source) this.releaseTile(key, tile);
+      throw cause;
+    }
+  }
+
+  private releaseTile(key: string, tile: ReturnType<typeof terrainLevels>) {
+    this.tiles.delete(key);
+    tile.release();
+  }
+
+  private readonly releaseGeometry = (geometry: BufferGeometry) => {
     const id = this.geometryIds.get(geometry);
     if (id !== undefined) {
       this.geometryIds.delete(geometry);
       this.ledger?.release(id);
     }
     geometry.dispose();
-  }
+  };
 
   private trackGeometry(kind: string, geometry: BufferGeometry) {
     if (this.ledger?.tracking && !this.ledger.isLive(this.geometryIds.get(geometry))) {
@@ -1116,7 +1305,9 @@ export class SpatialScene {
     entity: EntityId,
     alpha: number,
     transform: Affine3D,
+    outfit: number,
   ) {
+    actor.model.selectOutfit(outfit);
     const pose =
       sampleModelPose3D(world, entity, alpha) ??
       sampleModelAnimation3D(this.app, world, entity, alpha, actor.model.durationOf);
@@ -1132,21 +1323,31 @@ export class SpatialScene {
     return pose;
   }
 
-  private currentEmissionSource(state: WorldScene, entity: EntityId) {
+  private currentEmissionSource(
+    state: WorldScene,
+    entity: EntityId,
+    descriptor?: ModelDescriptor3D,
+  ) {
     const sampling = state.emissionSources.get(entity);
     if (!sampling) return;
     const { world } = state;
     if (
-      world.isAlive(entity) &&
-      world.has(entity, Model3D) &&
-      (world.getField(entity, Model3D, "skin") || world.getField(entity, Model3D, "source")) ===
-        sampling.source &&
-      world.getField(entity, Model3D, "scene") === sampling.scene &&
-      modelDescriptor(this.assets, sampling.source) === sampling.descriptor &&
       sampling.epoch === this.app.timelineEpoch &&
-      sampling.restore === world.restoreCount
-    )
+      sampling.restore === world.restoreCount &&
+      matchesModel(world, entity, sampling) &&
+      // A paused emitter may inspect residency, but only sampling may request the source.
+      (descriptor
+        ? descriptor === sampling.descriptor
+        : this.assets.status(sampling.source).state === "loaded")
+    ) {
+      const outfit = world.getField(entity, Model3D, "outfit");
+      if (sampling.outfit !== outfit) {
+        sampling.outfit = outfit;
+        sampling.generation = Symbol();
+        sampling.capture = undefined;
+      }
       return sampling;
+    }
     if (sampling.actor) this.disposeActor(sampling.actor);
     state.emissionSources.delete(entity);
     return undefined;
@@ -1161,22 +1362,23 @@ export class SpatialScene {
     if (!(alpha >= 0 && alpha <= 1)) throw new Error(`${label}: expected alpha in [0, 1]`);
     const model = world.get(entity, Model3D);
     const { scene } = model;
-    const source = model.skin || model.source;
+    const source = modelSource(model);
     const binding =
       `${label} source ${source} scene "${scene}"` + (slot === undefined ? "" : ` slot "${slot}"`);
     const transform =
       options.space === "local" ? affine3D.identity() : sampleDrawable3D(world, entity, alpha);
     if (!transform) throw new Error(`${binding}: missing attachment`);
     // A request between two camera draws must never re-pose their published actor.
-    let sampling = this.currentEmissionSource(state, entity);
+    const descriptor = modelDescriptor(this.assets, source);
+    if (!descriptor) throw new Error(`${binding}: model not loaded`);
+    let sampling = this.currentEmissionSource(state, entity, descriptor);
     if (!sampling) {
-      const descriptor = modelDescriptor(this.assets, source);
-      if (!descriptor) throw new Error(`${binding}: model not loaded`);
       sampling = {
         descriptor,
         source,
         scene,
         generation: Symbol(),
+        outfit: model.outfit,
         restore: world.restoreCount,
         epoch: this.app.timelineEpoch,
         requested: false,
@@ -1184,8 +1386,9 @@ export class SpatialScene {
       state.emissionSources.set(entity, sampling);
     }
     const actor = (sampling.actor ??= this.acquireActor(undefined, source, scene)!);
-    this.poseActor(actor, world, entity, alpha, transform);
+    this.poseActor(actor, world, entity, alpha, transform, model.outfit);
     const meshes = actor.parts.flatMap(({ mesh, original }, primitive) => {
+      if (mesh.geometry.index?.count === 0) return [];
       if (slot !== undefined && (Array.isArray(original) || actor.model.slot(original) !== slot))
         return [];
       return [{ mesh, primitive }];
@@ -1270,6 +1473,28 @@ export class SpatialScene {
     return used;
   }
 
+  private groundFor(state: WorldScene, entity: EntityId) {
+    if (!state.ground?.has(entity)) return;
+    const { world } = state;
+    const data = world.get(entity, TerrainSurface3D);
+    const { slot, layers } = data;
+    const input = prepareTerrainMaterial3D(this.app, data);
+    if (
+      world.has(entity, Model3D) &&
+      (!slot ||
+        (world.has(entity, Surface3D) && world.getField(entity, Surface3D, "slot") === slot))
+    )
+      throw new Error(
+        `[render-pixi] entity ${entity} TerrainSurface3D requires a distinct model slot "${slot}"`,
+      );
+    const stack = this.textureOf(layers)?.source;
+    if (stack && (stack.viewDimension !== "2d-array" || stack.arrayLayerCount < 4))
+      throw new Error(
+        `[render-pixi] entity ${entity} TerrainSurface3D slot "${slot}" requires four RGBA8 layers in a *.layers.png texture`,
+      );
+    return { slot, input: stack ? input : undefined };
+  }
+
   private sync(
     state: WorldScene,
     alpha: number,
@@ -1277,7 +1502,7 @@ export class SpatialScene {
     phase: "startup" | "current",
     idle: Dormant[],
   ): void {
-    const { world, lamps, actors, meshes, instances } = state;
+    const { world, actors, meshes, instances } = state;
     const bindings = this.materials.current(world);
     const usesProgram = (entity: EntityId) =>
       world.has(entity, Surface3D) && world.getField(entity, Surface3D, "shader") !== 0;
@@ -1289,6 +1514,7 @@ export class SpatialScene {
     const programOf = (
       entity: EntityId,
       kind: "mesh" | "plane" | "terrain",
+      vertexColors = false,
     ): ProgramBinding | undefined => {
       if (!usesProgram(entity)) return;
       const sample = bindings?.get(entity);
@@ -1312,9 +1538,10 @@ export class SpatialScene {
         data.blend,
         data.sourceAlpha,
         data,
+        vertexColors,
       );
     };
-    instances.beginFrame(this.frame);
+    instances.beginFrame(this.frame, undefined, this.probeVolumes?.isEmpty() === false);
     const of = world === this.app.world ? undefined : "presentation";
     const shown = (entity: EntityId) => this.visible(entity, of);
     state.decals.each((entity, data) => {
@@ -1374,15 +1601,26 @@ export class SpatialScene {
         throw new Error("entity " + entity + " SurfaceOverride3D.slot missing: " + override.slot);
       return !override.slot || override.slot === data.slot ? modifySurface(data, override) : data;
     };
-    const surfaceOf = (entity: EntityId, plane = false) =>
-      world.has(entity, Surface3D) || world.has(entity, SurfaceOverride3D)
-        ? this.surfaces.surface(resolved(entity), plane)
-        : undefined;
+    const surfaceOf = (
+      entity: EntityId,
+      kind: "mesh" | "plane" | "terrain",
+      vertexColors = false,
+    ) =>
+      programOf(entity, kind, vertexColors) ??
+      this.surfaces.surface(
+        world.has(entity, Surface3D) || world.has(entity, SurfaceOverride3D)
+          ? resolved(entity)
+          : undefined,
+        kind === "plane",
+        vertexColors,
+      );
 
     const rangeOf = (entity: EntityId) =>
       state.rangeBase?.has(entity) ? world.get(entity, VisibilityRange3D) : undefined;
     let placed = 0;
     const place = (member: Placement) => {
+      const demand = member.exact && this.demands.get(member.exact);
+      if (demand) demand.boundFrame = this.frame;
       const prior = state.order[placed];
       if (prior !== member) {
         state.order[placed] = member;
@@ -1406,10 +1644,18 @@ export class SpatialScene {
       pose?: ModelPose3D | ModelSample3D,
       actor?: Actor,
     ) => {
+      draw.staticCaster =
+        this.splitCasters &&
+        castShadow &&
+        !pose &&
+        !draw.foliage &&
+        !draw.billboard &&
+        world.has(entity, StaticTransform3D);
       if (!range) {
         if (world.has(entity, Cutaway3D)) draw.mark = world.get(entity, Cutaway3D);
         if (actor) actor.restBounds = undefined;
-        instances.add(entity, draw);
+        if (draw.billboard) this.draws.push(draw);
+        else instances.add(entity, draw);
         return;
       }
       if (!(
@@ -1417,6 +1663,8 @@ export class SpatialScene {
         (range.far === 0 || range.far > range.near) &&
         range.hysteresis >= 0 &&
         range.hysteresis < 1 &&
+        range.transition >= 0 &&
+        range.transition <= 1 &&
         range.deviation >= 0 &&
         range.tolerance > 0 &&
         range.minimumDistance >= 0 &&
@@ -1424,16 +1672,22 @@ export class SpatialScene {
       ))
         throw new Error("[graphics3D] invalid VisibilityRange3D on entity " + entity);
       const error = worldError(draw.root.matrixWorld, range.deviation);
+      const padding = draw.foliage?.padding ?? 0;
       // Managed terrain shades fragments. Its vertices remain inside the exact tile bounds.
-      const bounds =
-        (actor?.restBounds?.error === error ? actor.restBounds.bounds : undefined) ??
-        draw.terrain?.bounds ??
-        (!("parts" in draw) &&
-        draw.surface &&
-        "program" in draw.surface &&
-        !world.has(entity, Terrain3D)
-          ? new Box3().makeEmpty()
-          : new Box3().setFromObject(draw.root).expandByScalar(error));
+      let bounds =
+        actor?.restBounds?.error === error && actor.restBounds.padding === padding
+          ? actor.restBounds.bounds
+          : draw.terrain?.bounds;
+      if (!bounds && !("parts" in draw) && draw.surface && "program" in draw.surface) {
+        bounds = new Box3().makeEmpty();
+      } else if (draw.billboard) {
+        // All camera-facing orientations fit in the sphere around the anchor.
+        const { width, height } = draw.billboard;
+        bounds = new Box3()
+          .expandByPoint(draw.root.position)
+          .expandByScalar(Math.hypot(width, height) / 2);
+      }
+      bounds ??= new Box3().setFromObject(draw.root).expandByScalar(error + padding);
       const member = {
         entity,
         range,
@@ -1448,7 +1702,7 @@ export class SpatialScene {
       };
       place(member);
       if (actor && !pose) {
-        actor.restBounds = { bounds, error };
+        actor.restBounds = { bounds, error, padding };
         state.cache?.retain(actor, member);
       }
       draw.root.visible = false;
@@ -1461,11 +1715,7 @@ export class SpatialScene {
       }
       const transform = sampleDrawable3D(world, entity, alpha);
       if (!transform || awaitingInputs?.(entity)) return;
-      const plane = data.kind === "plane";
-      const surface =
-        programOf(entity, plane ? "plane" : "mesh") ??
-        surfaceOf(entity, plane) ??
-        this.surfaces.surface();
+      const surface = surfaceOf(entity, data.kind === "plane" ? "plane" : "mesh");
       const root = meshFor(
         entity,
         data.kind,
@@ -1496,19 +1746,56 @@ export class SpatialScene {
       if (!(morphBand >= 0 && morphBand <= 1))
         throw new Error("[graphics3D] invalid Terrain3D.morphBand on entity " + entity);
       const key = JSON.stringify([source, x, z, endX, endZ, stride, morphBand > 0]);
+      const field = this.terrainField(source);
       let tile = this.tiles.get(key);
-      if (!tile) {
-        tile = terrainLevels(
-          terrainSource(this.app, source),
+      if (tile?.field !== field) {
+        const next = terrainLevels(
+          field,
           data,
           this.device.backend === "webgpu",
+          this.releaseGeometry,
+          tile,
         );
-        this.tiles.set(key, tile);
+        if (tile !== next) {
+          this.tiles.set(key, next);
+          tile?.release();
+        }
+        tile = next;
       }
-      this.usedTiles.add(key);
+      tile.frame = this.frame;
       for (const level of tile.storage) this.trackGeometry(key, level.geometry);
       const { levels } = tile;
-      const surface = programOf(entity, "terrain") ?? surfaceOf(entity) ?? this.surfaces.surface();
+      const ground = this.groundFor(state, entity);
+      const vertexColors = tile.mesh.colors !== undefined;
+      let surface: SurfaceBinding | ProgramBinding;
+      if (ground) {
+        const paint = resolved(entity);
+        if (
+          ground.slot ||
+          !paint.texture ||
+          paint.shader ||
+          paint.kind === "basic" ||
+          paint.alphaMode !== "opaque"
+        )
+          throw new Error(
+            `[render-pixi] entity ${entity} TerrainSurface3D requires an opaque lit Surface3D with a texture and no slot or shader`,
+          );
+        surface = ground.input
+          ? this.surfaces.program(
+              {
+                shader: ground.input.shader,
+                values: { ...ground.input.values, map: paint.texture },
+              },
+              "terrain",
+              paint.color,
+              paint.opacity,
+              paint.blend,
+              paint.sourceAlpha,
+              paint,
+              vertexColors,
+            )
+          : this.surfaces.surface(paint, false, vertexColors);
+      } else surface = surfaceOf(entity, "terrain", vertexColors);
       const root = meshFor(
         entity,
         levels[0]!.geometry,
@@ -1552,26 +1839,28 @@ export class SpatialScene {
         transform,
       );
       root.position.setFromMatrixPosition(root.matrix);
-      this.draws.push({
-        root,
-        layer: data.layer,
-        surface,
-        mark: world.has(entity, Cutaway3D) ? world.get(entity, Cutaway3D) : undefined,
-        billboard: { width: data.width, height: data.height },
-      });
+      submit(
+        entity,
+        {
+          root,
+          layer: data.layer,
+          surface,
+          billboard: { width: data.width, height: data.height },
+        },
+        rangeOf(entity),
+        data,
+      );
     });
     for (const [entity, mesh] of meshes) {
       if (seen.has(entity)) continue;
       remove(mesh);
       meshes.delete(entity);
     }
-    seen.clear();
-
     const prepareModel = (entity: EntityId, data: ReadonlyCursor<typeof Model3D.schema>) => {
       const previous = actors.get(entity);
       const range = rangeOf(entity);
       const base = range?.base;
-      const source = base || data.skin || data.source;
+      const source = modelSource(data, base);
       const transform = sampleDrawable3D(world, entity, alpha);
       if (!transform || awaitingInputs?.(entity)) return;
       const actor = this.acquireActor(previous, source, data.scene);
@@ -1593,15 +1882,19 @@ export class SpatialScene {
       this.trackModel(actor.model);
       actor.state = "resident";
       const { root, parts } = actor;
-      const pose = this.poseActor(actor, world, entity, alpha, transform);
+      const pose = this.poseActor(actor, world, entity, alpha, transform, data.outfit);
       if (pose && "nodes" in pose) {
         this.posedModels++;
         this.sampledChannels += pose.sampledChannels;
       }
       const surface = world.has(entity, Surface3D)
-        ? (programOf(entity, "mesh") ?? this.surfaces.surface(resolved(entity)))
+        ? (programOf(entity, "mesh", true) ?? this.surfaces.surface(resolved(entity)))
         : undefined;
-      const targets = updateActor(
+      const foliage = state.foliage?.has(entity)
+        ? world.read(entity, Foliage3D, (data) => foliageProfile3D(data, actor.foliage))
+        : undefined;
+      actor.foliage = foliage;
+      const fitted = updateActor(
         actor,
         entity,
         data,
@@ -1609,11 +1902,21 @@ export class SpatialScene {
         surface,
         world,
         this.surfaces,
+        foliage,
+        this.groundFor(state, entity),
       );
       this.trackSkeletons(actor);
       submit(
         entity,
-        { root, parts, layer: data.layer, surface, targets, edgeShadow: data.edgeShadow },
+        {
+          root,
+          parts,
+          layer: data.layer,
+          surface,
+          ...fitted,
+          foliage,
+          edgeShadow: data.edgeShadow,
+        },
         range,
         data,
         base ? data.source : undefined,
@@ -1641,16 +1944,7 @@ export class SpatialScene {
         if (actor.lastUsed === this.frame) continue;
         const slot = entitySlot(entity);
         if (cache?.bySlot[slot]?.actor === actor) cache.bySlot[slot] = undefined;
-        if (
-          actor.state !== "loading" &&
-          world.isAlive(entity) &&
-          world.has(entity, Model3D) &&
-          actor.model.current() &&
-          ((state.rangeBase?.has(entity) && state.rangeBase.get(entity)) ||
-            world.getField(entity, Model3D, "skin") ||
-            world.getField(entity, Model3D, "source")) === actor.source &&
-          world.getField(entity, Model3D, "scene") === actor.scene
-        ) {
+        if (actor.state !== "loading" && matchesModel(world, entity, actor, state.rangeBase)) {
           idle.push({ state, entity, actor });
           if (actor.state === "dormant") continue;
           actor.state = "dormant";
@@ -1665,9 +1959,14 @@ export class SpatialScene {
       }
     }
     instances.finish(this.draws, (mesh) => this.countBatch(mesh));
+  }
 
+  // World batches are shared across cameras. Only split when a local projection can use them.
+  private syncLights(state: WorldScene, alpha: number, views?: readonly View3D[]) {
+    const { world, lamps } = state;
+    const of = world === this.app.world ? undefined : "presentation";
     state.lights.each((entity, data) => {
-      if (!shown(entity)) return;
+      if (!this.visible(entity, of)) return;
       let lamp = lamps.get(entity);
       if (!lamp || lamp.kind !== data.kind) {
         if (lamp) remove(lamp.light);
@@ -1677,25 +1976,50 @@ export class SpatialScene {
         lamp = {
           kind: data.kind,
           light,
+          frame: this.frame,
           layer: data.layer,
           castShadow: data.castShadow,
+          occlusion: data.occlusion,
           priority: data.priority,
           lowShadow: data.lowShadow,
         };
         lamps.set(entity, lamp);
       }
-      seen.add(entity);
+      lamp.frame = this.frame;
       lamp.layer = data.layer;
       lamp.castShadow = data.castShadow;
+      lamp.occlusion = data.occlusion;
       lamp.priority = data.priority;
       lamp.lowShadow = data.lowShadow;
       const pose =
         data.kind === "ambient" ? affine3D.identity() : sampleTransform3D(world, entity, alpha);
       updateLight(lamp.light, data, pose, entity);
       lamp.baked = updateBake(lamp.baked, lamp.light, data, pose, entity);
+      if (
+        !this.splitCasters &&
+        data.castShadow &&
+        data.intensity > 0 &&
+        data.range > 0 &&
+        (data.kind === "point" || data.kind === "spot")
+      ) {
+        const tier = this.app.get(Render).quality;
+        const limits =
+          data.occlusion === "required" ? requiredShadowLimits[tier] : spatialLightLimits[tier];
+        if (!(data.kind === "spot" ? limits.spotSize : limits.pointSize)) return;
+        this.splitCasters =
+          !views ||
+          views.some(
+            (view) =>
+              showsLayer(view, data.layer) &&
+              this.environment(view)?.shadows !== false &&
+              (!view.range ||
+                (view.range.shadowStrength > 0 &&
+                  view.range.shadowDistance > view.projection.near)),
+          );
+      }
     });
     for (const [entity, lamp] of lamps) {
-      if (seen.has(entity)) continue;
+      if (lamp.frame === this.frame) continue;
       remove(lamp.light);
       lamps.delete(entity);
     }
@@ -1766,10 +2090,13 @@ export class SpatialScene {
   private refine(state: WorldScene, member: Placement, handle: number) {
     let demand = this.demands.get(handle);
     if (!demand) {
-      demand = { frame: this.frame, release: this.assets.retain([handle], true) };
+      demand = {
+        boundFrame: this.frame,
+        requestedFrame: this.frame,
+        release: this.assets.retain([handle], true),
+      };
       this.demands.set(handle, demand);
-    }
-    demand.frame = this.frame;
+    } else demand.requestedFrame = this.frame;
     if (this.assets.status(handle).state !== "loaded") return;
     const { world, details } = state;
     const { entity, draw } = member;
@@ -1785,11 +2112,12 @@ export class SpatialScene {
     actor.lastUsed = this.frame;
     if (!this.stage(actor.model, "detail")) return;
     this.trackModel(actor.model);
+    actor.model.selectOutfit(data.outfit);
     actor.model.sample(member.pose);
     actor.root.matrixAutoUpdate = false;
     actor.root.matrix.copy(draw.root.matrixWorld);
     actor.root.updateMatrixWorld(true);
-    const targets = updateActor(
+    const fitted = updateActor(
       actor,
       entity,
       data,
@@ -1797,8 +2125,11 @@ export class SpatialScene {
       draw.surface,
       world,
       this.surfaces,
+      draw.foliage,
+      this.groundFor(state, entity),
+      true,
     );
-    return { ...draw, root: actor.root, parts: actor.parts, targets };
+    return { ...draw, root: actor.root, parts: actor.parts, ...fitted };
   }
 
   private hideSelected() {
@@ -1815,6 +2146,8 @@ export class SpatialScene {
     height: number,
     strength: number,
     shadowsEnabled: boolean,
+    mode: LightingView["mode"],
+    screenshot: boolean,
     destination: number | undefined,
     cutaway: ((group: number) => boolean) | undefined,
   ) {
@@ -1839,7 +2172,7 @@ export class SpatialScene {
       strength,
       setupDirectionalShadow: this.device.setupDirectionalShadow,
     };
-    this.lights.beginView();
+    this.lights.beginView(camera, this.lighting);
     this.variants.indoor.beginView(quality);
     const rooms = this.worlds.map((state) => {
       const { world } = state;
@@ -1853,8 +2186,13 @@ export class SpatialScene {
         state.meshes,
         (id) => !!custom?.has(id) || world.has(id, Cutaway3D),
       );
-      for (const [id, { light, layer, priority, castShadow, lowShadow, baked }] of state.lamps) {
+      const domain = Number(world !== this.app.world);
+      for (const [
+        id,
+        { kind, light, layer, priority, castShadow, occlusion, lowShadow, baked },
+      ] of state.lamps) {
         light.visible = showsLayer(view, layer);
+        const visibleLayer = light.visible;
         if (baked?.handle && light.visible && shadowsEnabled) {
           if (field)
             throw new Error(
@@ -1879,35 +2217,56 @@ export class SpatialScene {
             light,
             camera,
             this.frustum,
-            Number(world !== this.app.world),
+            domain,
             id,
             priority,
             castShadow,
             range,
+            occlusion,
+            visibleLayer ? "interior" : "layer",
           );
-        } else if (
+          continue;
+        }
+        if (
           light instanceof DirectionalLight &&
-          this.lights.addDirectional(
-            light,
-            castShadow,
-            lowShadow,
-            shadowView,
-            priority,
-            Number(world !== this.app.world),
-            id,
-          )
+          this.lights.addDirectional(light, castShadow, lowShadow, shadowView, priority, domain, id)
         )
           shadowMaps++;
+        this.lighting?.light(light, {
+          kind,
+          domain,
+          entity: id,
+          priority,
+          intensity: light.intensity,
+          decision: light.visible ? "admitted" : "layer",
+          shadow: light.castShadow ? "mapped" : baked?.handle && shadowsEnabled ? "baked" : "off",
+        });
       }
       return { state, hidden };
     });
     this.variants.indoor.pack(camera);
+    this.variants.probes.view(this.app, view, quality, this.alpha, this.ledger, this.lighting);
+    let particleOrdinal = 0;
+    this.variants.plants.view(view, sampleFoliage3D(this.app, view, this.alpha), this.ledger);
     for (const { root, layer } of this.draws) {
       if (!(root instanceof PointLight)) continue;
       root.visible = showsLayer(view, layer);
-      this.lights.addLocal(root, camera, this.frustum, 2, root.id, 0, false);
+      this.lights.addLocal(root, camera, this.frustum, 2, particleOrdinal++, 0, false);
     }
-    const { casters, omitted } = this.lights.admitLocal(quality, strength);
+    const { casters, omitted } = this.lights.admitLocal(quality, strength, mode, shadowsEnabled);
+    const localCache = casters ? (this.shadows ??= new ShadowCache(this.ledger)) : undefined;
+    for (const { light } of this.lights.localShadows) this.device.setupLocalShadow?.(light);
+    setLightingView(this.scene, {
+      mode,
+      expanded: this.expandedLights || mode !== "auto",
+      admitted: this.lights.admitted,
+      quality,
+      camera,
+      diagnostic: this.lighting,
+      probes: this.variants.probes.selection,
+      indoor: this.variants.indoor.enabled ? this.variants.indoor.table : undefined,
+      shadows: localCache,
+    });
     this.selection.culledLights = this.lights.culled;
     this.selection.omittedLights = omitted;
     shadowMaps += casters;
@@ -1923,7 +2282,11 @@ export class SpatialScene {
       if (!chunks.length && !state.batches.has(key)) continue;
       let batch = state.batches.get(key);
       if (!batch) state.batches.set(key, (batch = new Instances(this.scene, this.ledger)));
-      batch.beginFrame(this.frame, { frustum: this.frustum, cutaway, decalReceivers });
+      batch.beginFrame(
+        this.frame,
+        { frustum: this.frustum, cutaway, decalReceivers },
+        this.variants.probes.selection.enabled,
+      );
       this.activeBatches.push(batch);
       const render = this.app.get(Render);
       const last = state.histories.get(key);
@@ -1939,7 +2302,8 @@ export class SpatialScene {
           ? last.choices
           : undefined;
       const next = new Map<EntityId, DetailHistory>();
-      render.onPresented(view, () => state.histories.set(key, { view, choices: next }));
+      if (!screenshot)
+        render.onPresented(view, () => state.histories.set(key, { view, choices: next }));
       for (const chunk of chunks) {
         this.selection.testedChunks++;
         if (chunk.bounds) {
@@ -1961,8 +2325,8 @@ export class SpatialScene {
           const distance = known ? bounds.distanceToPoint(camera.position) : 0;
           const caster =
             shadows && member.castShadow && (!range.shadowFar || distance < range.shadowFar);
-          let color = true;
-          if (known) {
+          let color = !range.shadowOnly;
+          if (known && color) {
             if (!this.frustum.intersectsBox(bounds) || (range.far && distance > range.far))
               color = false;
             if (
@@ -1980,26 +2344,32 @@ export class SpatialScene {
           if (!color && !caster) continue;
           draw.mark = cutawayMark(world, entity, draw.mark);
           let selected = member.draw;
-          if (exact) {
+          if (exact && (color || !range.transition)) {
             const revision = transform3DRevision(world, entity);
             const prior = history?.get(entity);
             const source = draw.root;
-            const choice = known
-              ? selectDetail(
-                  view,
-                  camera,
-                  bounds,
-                  error,
-                  range,
-                  prior?.revision === revision && prior.source === source && prior.handle === exact
-                    ? prior
-                    : undefined,
-                  width,
-                  height,
-                )
-              : { exact: true, age: 1, pixels: Infinity };
+            const choice =
+              screenshot && last?.view === view && prior
+                ? { ...prior, pixels: 0 }
+                : known
+                  ? selectDetail(
+                      view,
+                      camera,
+                      bounds,
+                      error,
+                      range,
+                      prior?.revision === revision &&
+                        prior.source === source &&
+                        prior.handle === exact
+                        ? prior
+                        : undefined,
+                      width,
+                      height,
+                    )
+                  : { exact: true, blend: 1, age: 1, pixels: Infinity };
             next.set(entity, {
               exact: choice.exact,
+              blend: choice.blend,
               age: choice.age,
               revision,
               source,
@@ -2007,7 +2377,19 @@ export class SpatialScene {
             });
             this.blockedTransfer = undefined;
             const detail = choice.exact ? this.refine(state, member, exact) : undefined;
-            if (detail) selected = detail;
+            if (detail) {
+              selected = detail;
+              if (choice.blend !== undefined && choice.blend < 1) {
+                if ("parts" in draw)
+                  for (const { mesh } of draw.parts) selectMesh(mesh, caster, color);
+                batch.add(entity, { ...draw, detailCoverage: -choice.blend, staticCaster: false });
+                selected = {
+                  ...detail,
+                  surface: detail.surface?.material.transparent ? undefined : detail.surface,
+                  detailCoverage: choice.blend,
+                };
+              }
+            }
             this.selection.levels.push({
               entity,
               requested: choice.exact ? exact : range.base,
@@ -2023,8 +2405,29 @@ export class SpatialScene {
             !caster && selected === draw ? state.cache?.bySlot[entitySlot(entity)] : undefined;
           if (retained?.member === member && batch.tryAddOpaque(entity, draw, retained)) continue;
           if ("parts" in selected) {
-            for (const { mesh } of selected.parts) selectMesh(mesh, caster, color);
+            for (const { mesh } of selected.parts) {
+              if (
+                selected.detailCoverage &&
+                !Array.isArray(mesh.material) &&
+                mesh.material.transparent
+              ) {
+                mesh.layers.disableAll();
+                mesh.castShadow = false;
+              } else selectMesh(mesh, caster, color);
+            }
           } else selectMesh(selected.root, caster, color);
+          if (selected.billboard) {
+            // Its final matrix is determined per camera, before transparent batching.
+            this.selected.push(selected);
+            continue;
+          }
+          selected.staticCaster =
+            !!casters &&
+            caster &&
+            !member.pose &&
+            !selected.foliage &&
+            !selected.detailCoverage &&
+            world.has(entity, StaticTransform3D);
           batch.add(entity, selected);
         }
       }
@@ -2045,7 +2448,11 @@ export class SpatialScene {
     this.variants.restore();
     const environment = this.environment(view);
     const { scene } = this;
-    const key = viewKey(view, destination);
+    if (this.lighting) {
+      this.lighting.report.mode = environment?.localLights ?? "auto";
+      this.lighting.report.exposure = environment?.exposure ?? 1;
+    }
+    const key = viewKey(view, this.app.world, destination);
     const previous = this.cameras.get(key);
     const camera = cameraFor(view, this.device.renderer, previous);
     if (camera !== previous) {
@@ -2094,6 +2501,8 @@ export class SpatialScene {
       height,
       strength,
       shadowsEnabled,
+      environment?.localLights ?? "auto",
+      screenshot,
       destination,
       focus?.affects,
     );
@@ -2108,6 +2517,7 @@ export class SpatialScene {
       beamAxis,
       displacedBounds,
       targets,
+      grounds,
     } of draws) {
       if (root instanceof PointLight) continue;
       root.visible =
@@ -2123,6 +2533,14 @@ export class SpatialScene {
         if (billboard.angle) root.rotateZ(billboard.angle);
         root.updateMatrix();
         root.updateMatrixWorld(true);
+      }
+      if (grounds) {
+        for (const { mesh, surface: ground } of grounds) {
+          const visible = mesh.visible && mesh.layers.test(camera.layers) && inView(mesh);
+          const caster = shadowMaps > 0 && mesh.visible && mesh.castShadow;
+          ground.material.visible = (visible || caster) && this.surfaces.bind(ground);
+          if (visible && ground.material.visible) programs.push(ground.program);
+        }
       }
       if (!surface) continue;
       const feedback = destination && surface.handles.includes(destination);
@@ -2143,7 +2561,7 @@ export class SpatialScene {
           (targets ? targets.some((mesh) => mesh.visible && mesh.castShadow) : root.castShadow);
         surface.material.visible = (visible || !!caster) && this.surfaces.bind(surface);
         if (!targets) root.visible = surface.material.visible;
-        if (!visible || !surface.material.visible) continue;
+        if (!surface.material.visible) continue;
         const { horizon } = surface.program;
         if (horizon) {
           const { range } = view;
@@ -2151,14 +2569,15 @@ export class SpatialScene {
             horizon.set(range.horizonStart, 1 / (range.horizonEnd - range.horizonStart));
           else horizon.set(0, 0);
         }
-        programs.push(surface.program);
+        if (caster) surface.program.bindShadow?.(camera, width, height);
+        if (visible) programs.push(surface.program);
       } else root.visible = !feedback && this.surfaces.bind(surface);
     }
     this.activeTransparent?.hide();
     let transparent = this.transparent.get(key);
     if (!transparent)
       this.transparent.set(key, (transparent = new Instances(this.scene, this.ledger)));
-    transparent.beginFrame(this.frame);
+    transparent.beginFrame(this.frame, undefined, this.variants.probes.selection.enabled);
     const spans: Drawable[] = [];
     transparent.transparent(
       draws,
@@ -2190,8 +2609,9 @@ export class SpatialScene {
         ? (false as const)
         : requested;
     const fieldImage = field && this.textureOf(field.handle);
+    const submitted = spans.length ? [...draws, ...spans] : draws;
     const softParticles = this.variants.apply(
-      [...draws, ...spans],
+      submitted,
       view,
       focus,
       this.decals,
@@ -2211,10 +2631,26 @@ export class SpatialScene {
       field && fieldImage
         ? () => bindBake(field, camera, view.range, fieldImage, this.device)
         : undefined,
+      this.surfacesCapture,
+      sampleWeatherSurface3D(worldOfCamera(view, this.app.world), view.camera),
     );
 
+    if (this.lights.localShadows.length)
+      this.shadows!.select(
+        this.lights.localShadows,
+        submitted,
+        camera,
+        width,
+        height,
+        environment?.shadowCache ?? true,
+        this.lighting,
+      );
     for (const [index, program] of programs.entries()) {
       const material = this.variants.programMaterial(program.material);
+      this.surfacesCapture?.programs.set(
+        material,
+        program.shader.lighting === "unlit" ? "managedUnlit" : "managedLit",
+      );
       if (material !== program.material) programs[index] = { ...program, material };
     }
     this.activeTransparent = transparent;
@@ -2229,12 +2665,16 @@ export class SpatialScene {
     }
     return {
       frame: this.frame,
+      baked: fieldImage ? field?.binding : undefined,
       scene,
       camera,
       programs,
       softParticles,
       surface,
       edgeShadows,
+      outlines: this.outlines.size
+        ? selectOutlines(this.outlines, draws, camera, this.app.world, inView)
+        : undefined,
       exposure: environment?.exposure ?? 1,
       filmic: environment?.toneMapping === "aces",
     };
@@ -2254,7 +2694,7 @@ export class SpatialScene {
 
   private clearResources() {
     this.restoreRoots();
-    this.lights.clear();
+    this.invalidateShadows();
     this.variants.dispose();
     this.decals.dispose();
     for (const batch of this.transparent.values()) batch.dispose();
@@ -2292,7 +2732,8 @@ export class SpatialScene {
     this.draws.length = 0;
     this.particles.dispose();
     this.surfaces.dispose();
-    for (const geometry of this.cachedGeometries()) this.releaseGeometry(geometry);
+    for (const geometry of this.geometry.values()) this.releaseGeometry(geometry);
+    for (const tile of this.tiles.values()) tile.release();
     this.tiles.clear();
     this.geometry.clear();
     for (const target of this.modelIds.keys()) this.releaseShared({ target });

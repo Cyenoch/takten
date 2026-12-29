@@ -302,11 +302,11 @@ export function compileVisualEffects(
           `layer "${id}": expected a ${particleKind.suffix} file`,
         );
       }
-      if ("model" in source && !/\.(?:glb|voxel)$/i.test(source.model)) {
+      if ("model" in source && !/\.(?:glb|voxel|lod)$/i.test(source.model)) {
         problem(
           file,
           `/layers/${i}/source/model`,
-          `layer "${id}": expected a .glb or .voxel model`,
+          `layer "${id}": expected a .glb, .voxel or .lod model`,
         );
       }
     }

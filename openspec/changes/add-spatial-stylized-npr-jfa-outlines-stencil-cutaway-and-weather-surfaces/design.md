@@ -1,14 +1,14 @@
-# Design: Stencil Cutaway, JFA Outlines, Stylized Toon PBR, and Surface Weather
+# Design: Stencil Cutaway, Depth-Normal Ink, Stylized Toon PBR, and Surface Weather
 
 ## Context
 
-In `packages/backends/render-pixi/src/three/cutaway.ts:132-139`, `Cutaway3D.mode: "stencil"` currently fails unconditionally because `SpatialDevice` allocates `picture.linear` without a stencil buffer. Meanwhile, `Surface3D` lacks a stylized toon mode, selection/silhouette outlines, occluded X-ray rendering, and global weather surface modulation.
+In `packages/backends/render-pixi/src/three/cutaway.ts:132-139`, `Cutaway3D.mode: "stencil"` currently fails unconditionally because `SpatialDevice` allocates `picture.linear` without a stencil buffer. Meanwhile, `Surface3D` lacks a stylized toon mode, occluded X-ray rendering, and global weather surface modulation.
 
 ## Goals / Non-Goals
 
 - **Goals**:
   - Enable lazy hardware depth-stencil (`DEPTH24_STENCIL8` / `depth24plus-stencil8`) for true `Cutaway3D.mode: "stencil"` and `Silhouette3D` X-ray passes.
-  - Implement Jump Flood Algorithm (JFA) arbitrary-width antialiased `Outline3D` plus optional depth-normal stylized ink edges.
+  - Implement optional depth-normal stylized ink edges.
   - Add `Surface3D.kind: "toon"` integrated with all Takten lighting, shadows, and post-processing.
   - Add `WeatherSurface3D` porosity wetness, upward raindrop ripples, and world-up snow/dust accumulation.
 - **Non-Goals**:
@@ -24,16 +24,12 @@ In `packages/backends/render-pixi/src/three/cutaway.ts:132-139`, `Cutaway3D.mode
   - Bit `6` (`0x40`): Separable SSS mask (`add-visibility-bitmask-ssil-bent-normals-and-sss`).
 - Allocate `stencilBuffer: true` on `picture.linear` (and `picture.opaque` when needed) lazily only when a view contains an active stencil cutaway, `Silhouette3D`, or separable SSS material — zero extra VRAM when unused.
 
-### 2. Jump Flood Algorithm (JFA) `Outline3D` & Depth-Normal Edge Ink
+### 2. Thin Exterior Shadows and Depth-Normal Edge Ink
 
 For a narrow black edge, `Model3D.edgeShadow` and `Primitive3D.edgeShadow` select a simpler fixed-radius filter. In the browser backend, use one normalized byte alongside the existing depth-normal output. Render the same alpha test, deformation, clipping and depth test as the visible surface. Preserve normal, roughness and metalness precision. Resolve in the existing color conversion pass by darkening pixels immediately outside the union of the marked parts. Compare depths so an opaque foreground remains untouched. At a two-pixel radius this avoids a separate scene render and the downsample and blur targets in Three's general outline effect. The native backend can emit coverage with opaque color when it already has readable depth. Keep equipment in the same mask as the actor and exclude blended materials. Selection, camera state, gameplay lighting and the HUD use their ordinary paths.
 
-- Define `Outline3D` in `packages/features/graphics3d/src/components.ts`:
-  - `color: u32(0xffe066)`, `widthPixels: f32(4)`, `opacity: f32(1)`, `occludedOpacity: f32(0.35)`, `priority: i32(0)`.
-- JFA pipeline (active only when `>= 1` visible `Outline3D` exists in the view, pooled `RG16F` / `RGBA16F` ping-pong targets tracked in `PhysicalResourceLedger`):
-  1. **Seed Pass**: Render outlined entities into a seed buffer (`RGBA16F` storing `(seedPixelX, seedPixelY, colorPaletteIndex, depthVisFlag)` — initialized to `(-1e4, -1e4, 0, 0)` where empty; depth-tested against opaque depth to tag visible vs occluded outline segments cleanly!).
-  2. **Jump Flood Passes**: Compute `maxWidth = ceil(max(widthPixels))` across active outlines, start `step = nextPow2(maxWidth) / 2`, iterate `step /= 2` down to `1` (`ceil(log2(maxWidth))` passes — e.g., only 3 passes for an 8px outline, 4 passes for a 16px outline!). Each pixel inspects its 3x3 neighborhood at stride `step` and retains the seed minimizing squared Euclidean pixel distance (strictly in `precision highp float;` pixel coordinates — NEVER normalized `[0..1]` UV in 8-bit targets!).
-  3. **Resolve Pass**: Compute `dist = length(fragCoord.xy - seed.xy)`. For interior pixels (`dist == 0`), skip; for exterior pixels, compute smooth antialiased coverage `1.0 - smoothstep(width - 0.75, width + 0.75, dist)` and composite outline color over the post-tone-mapped display buffer (or linear HDR buffer if glowing outlines are wanted with Bloom!).
+The `select-spatial-outlines` change owns selection masks and distance transforms.
+
 - **Depth-Normal Stylized Ink Edges** (opt-in view pass): Roberts-Cross / Sobel operator over view-space linear depth + view-space normal from the shared prepass, modulating the depth threshold by `1.0 + grazingBoost * pow(1.0 - abs(dot(N, V)), 3.0)` so oblique floors never turn black!
 
 ### 3. Stylized Toon / Ramp PBR (`Surface3D.kind: "toon"`)
@@ -56,4 +52,3 @@ For a narrow black edge, `Model3D.edgeShadow` and `Primitive3D.edgeShadow` selec
 ## Risks / Trade-offs
 
 - **Stencil buffer compatibility on mobile WebGL2**: `DEPTH24_STENCIL8` is guaranteed core in WebGL2 and `depth24plus-stencil8` is core in WebGPU. Note that in WebGL2, a combined depth-stencil renderbuffer cannot be directly sampled as a `DepthTexture` unless allocated as `DEPTH24_STENCIL8` texture (`UNSIGNED_INT_24_8`), which WebGL2 core natively supports (`gl.DEPTH24_STENCIL8` texture storage)! Verify depth-read + stencil-test compatibility on both backends in tests.
-- **JFA seed buffer bandwidth**: For narrow outlines (`<= 16 px`), running JFA at full resolution with `RG16F` + tiny `R8` ID/color index keeps memory under 6 MB at 1080p and takes <0.3 ms.

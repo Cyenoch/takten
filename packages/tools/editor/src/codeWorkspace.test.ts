@@ -627,6 +627,9 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
       expect(snapshot.files["src/main.ts"]).toBe(updatedTs);
       expect(snapshot.files["scenes/other.scene"]).toContain("unsavedVisual");
       expect(snapshot.files["scenes/main.scene"]).toContain("hero");
+      expect(Object.keys(visualClient.state.status.sourceDrafts ?? {})).toEqual([
+        "scenes/main.scene",
+      ]);
       await expect(
         visualClient.request({
           type: "preview",
@@ -715,6 +718,25 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
       });
       expect(finalSave.superseded).toBe(false);
       expect(finalSave.dirty).toBe(false);
+
+      const file = "scenes/main.scene";
+      const next = await ws1.send<{ serverVersion: number }>({ type: "openDocument", file });
+      await ws1.send({
+        type: "changeDocument",
+        file,
+        version: next.serverVersion + 1,
+        changes: [{ text: '{"entities":{"draft":{}}}' }],
+      });
+      const observer = editorConnection(origin, token);
+      try {
+        await observer.ready();
+        expect(Object.keys(observer.state.status.sourceDrafts ?? {})).toEqual([file]);
+        await ws1.send({ type: "revertDocument", file });
+        await waitUntil(() => !observer.state.status.sourceDrafts?.[file]);
+        expect((await observer.request({ type: "snapshot" })).files[file]).toBeUndefined();
+      } finally {
+        observer.dispose();
+      }
 
       // Explicit `handoff` releases lock back to `clean`!
       const handedOff = await ws1.send<{ owner: { mode: string } }>({
@@ -2622,8 +2644,16 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
           await lspCtrl?.ensureLiveOverlayReferences();
         },
         getLiveManagedBuffers: () => {
-          const merged = new Map<string, string>(lspCtrl?.activeManagedBuffers() ?? []);
-          for (const [k, v] of syntheticLiveBuffers) merged.set(k, v);
+          const merged = new Map(lspCtrl?.activeManagedBuffers());
+          for (const [file, text] of syntheticLiveBuffers) {
+            merged.set(file, {
+              text,
+              dirty: true,
+              docId: "draft",
+              ownerSessionId: "editor",
+              version: 1,
+            });
+          }
           return merged;
         },
       }),

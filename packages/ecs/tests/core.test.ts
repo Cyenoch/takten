@@ -115,6 +115,48 @@ describe("EntityId 30-bit Smi, generation, ABA protection, capacity, and disposa
     expect(single.isAlive(cur)).toBe(false);
   });
 
+  test("spawn capacity accounts for retired slots and reserved IDs without flushing commands", () => {
+    const Ready = defineTag("Ready");
+    const unit = defineBlueprint("unit", [tagEntry(Ready)]);
+    const world = createWorld({ maxEntities: 3, components: [Ready] });
+    for (let i = 0; i < GEN_MASK; i++) world.destroyImmediate(world.spawn());
+    const reserved = world.commands.spawnBlueprint(unit);
+
+    expectEcsError(() => world.assertSpawnCapacity([unit, unit]), "CAPACITY_EXCEEDED");
+    expect(world.has(reserved, Ready)).toBe(false);
+    world.assertSpawnCapacity([unit]);
+    world.flush();
+    expect(world.has(reserved, Ready)).toBe(true);
+    expect(world.spawn()).toBe(makeEntityId(3, 1));
+  });
+
+  test("a rejected batch reports the total sparse capacity it needs", () => {
+    const Item = defineComponent("Item", { amount: u32() }, { storage: "sparse", capacity: 2 });
+    const box = defineBlueprint("box", [entry(Item)]);
+    const world = createWorld({ maxEntities: 6, components: [Item] });
+    world.spawnBlueprint(box);
+
+    expect(() => world.assertSpawnCapacity([box, box, box, box, box])).toThrow(
+      expect.objectContaining({
+        capacity: expect.objectContaining({ name: "Item", required: 6, available: 2 }),
+      }),
+    );
+  });
+
+  test("repeated sparse entries claim one row for each entity in a batch", () => {
+    const Item = defineComponent("Item", { amount: u32() }, { storage: "sparse", capacity: 2 });
+    const box = {
+      name: "box",
+      entries: [entry(Item, { amount: 1 }), entry(Item, { amount: 2 })],
+    };
+    const world = createWorld({ maxEntities: 3, components: [Item] });
+    world.assertSpawnCapacity([box, box]);
+    expectEcsError(() => world.assertSpawnCapacity([box, box, box]), "CAPACITY_EXCEEDED");
+    for (const item of [box, box]) {
+      expect(world.getField(world.spawnBlueprint(item), Item, "amount")).toBe(2);
+    }
+  });
+
   test("stale handles throw INVALID_ENTITY on component/relation operations", () => {
     const Pos = defineComponent("Pos", { x: f32(0), y: f32(0) });
     const ChildOf = defineRelation("ChildOf", { exclusive: true });

@@ -240,7 +240,14 @@ export interface PlatformInput {
   stopMotion(): void;
 }
 
+/** Both mini-game hosts document a 1 MB value limit. Smaller writes can still fail at the host. */
+export const MINI_GAME_MAX_ITEM_BYTES = 1024 * 1024;
+
 export interface PlatformStorage {
+  /** Upper bound for one UTF-8 value, when known. */
+  readonly maxItemBytes?: number;
+  /** A snapshot of logical keys, in host order. */
+  listKeys?(): Effect.Effect<readonly string[], PlatformError>;
   get(key: string): Effect.Effect<string | null, PlatformError>;
   set(key: string, value: string): Effect.Effect<void, PlatformError>;
   remove(key: string): Effect.Effect<void, PlatformError>;

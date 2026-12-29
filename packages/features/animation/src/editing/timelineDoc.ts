@@ -16,15 +16,18 @@ import {
 import { easeNames } from "@takten/tween";
 import { Result, Schema, SchemaIssue } from "effect";
 
+import { isSpatialSequence } from "../spatialSequence";
+import { spatialIssues } from "./spatialSequence";
 import {
   TIMELINE_SUFFIX,
   TIMELINE_VERSION,
   compileTimeline,
+  inferTrackValueKind,
   type CompiledTimeline,
+  type SpatialSequenceDoc,
   type TimelineCueDoc,
   type TimelineDoc,
   type TimelineEase,
-  type TimelineJsonValue,
   type TimelineKeyHandle,
   type TimelineKeyframeDoc,
   type TimelineMarkerDoc,
@@ -58,25 +61,11 @@ const isValidTimestampKey = (s: string): boolean => {
   return Number.isFinite(n) && n >= 0;
 };
 
-function isJsonValue(value: unknown): value is JsonValue {
-  if (Array.isArray(value)) return value.every(isJsonValue);
-  if (isObject(value)) return Object.values(value).every(isJsonValue);
-  return (
-    value === null ||
-    typeof value === "string" ||
-    typeof value === "boolean" ||
-    (typeof value === "number" && Number.isFinite(value))
-  );
-}
-
 const NonEmptyStringSchema = Schema.String.check(
   Schema.makeFilter(isNonEmptyString, { message: "expected a non-empty string" }),
 );
 const NonNegativeFiniteSchema = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
 const PositiveFiniteSchema = Schema.Finite.check(Schema.isGreaterThan(0));
-const JsonValueSchema = Schema.Unknown.check(
-  Schema.makeFilter(isJsonValue, { message: "expected valid JSON value without NaN/Infinity" }),
-);
 
 export const TimelineEaseSchema = Schema.Literals(TIMELINE_EASES);
 export const TimelineLoopModeSchema = Schema.Literals(TIMELINE_LOOP_MODES);
@@ -173,51 +162,6 @@ function validateDiscreteFields(
   }
 }
 
-function analyzeTrackKeys(keys: Readonly<Record<string, TimelineScalar | TimelineKeyframeDoc>>): {
-  readonly firstKind: "number" | "boolean" | "string" | undefined;
-  readonly allHexStrings: boolean;
-  readonly anyAlphaHex: boolean;
-  readonly mismatches: readonly { readonly path: readonly string[]; readonly issue: string }[];
-} {
-  let firstKind: "number" | "boolean" | "string" | undefined;
-  let allHexStrings = true;
-  let anyAlphaHex = false;
-  const mismatches: { readonly path: readonly string[]; readonly issue: string }[] = [];
-
-  for (const ts of sortedKeys(keys)) {
-    const raw = keys[ts];
-    const isObj = isObject(raw);
-    const val = isObj ? raw["value"] : raw;
-    const kind = typeof val as "number" | "boolean" | "string";
-    if (firstKind === undefined) {
-      firstKind = kind;
-    } else if (kind !== firstKind) {
-      mismatches.push({
-        path: isObj ? ["keys", ts, "value"] : ["keys", ts],
-        issue: `expected ${firstKind} keyframe value to match track, got ${kind}`,
-      });
-    }
-    if (kind !== "string" || !HEX_COLOR_RE.test(val as string)) {
-      allHexStrings = false;
-    } else if ((val as string).length === 9) {
-      anyAlphaHex = true;
-    }
-  }
-
-  return { firstKind, allHexStrings, anyAlphaHex, mismatches };
-}
-
-function inferTrackValueKind(track: {
-  readonly valueType?: TimelineValueKind;
-  readonly keys: Readonly<Record<string, TimelineScalar | TimelineKeyframeDoc>>;
-}): TimelineValueKind {
-  if (track.valueType) return track.valueType;
-  const { firstKind, allHexStrings, anyAlphaHex } = analyzeTrackKeys(track.keys);
-  if (firstKind === "number") return "number";
-  if (allHexStrings && firstKind === "string") return anyAlphaHex ? "colorAlpha" : "color";
-  return "discrete";
-}
-
 function validateTrackValues(track: {
   readonly target: TimelineTargetRef;
   readonly valueType?: TimelineValueKind;
@@ -275,9 +219,18 @@ function validateTrackValues(track: {
     return issues;
   }
 
-  const analysis = analyzeTrackKeys(track.keys);
-  for (const mismatch of analysis.mismatches) {
-    issues.push(mismatch);
+  let firstKind: string | undefined;
+  for (const ts of sortedKeys(track.keys)) {
+    const raw = track.keys[ts];
+    const isObj = isObject(raw);
+    const kind = typeof (isObj ? raw["value"] : raw);
+    firstKind ??= kind;
+    if (kind !== firstKind) {
+      issues.push({
+        path: isObj ? ["keys", ts, "value"] : ["keys", ts],
+        issue: `expected ${firstKind} keyframe value to match track, got ${kind}`,
+      });
+    }
   }
   const inferred = inferTrackValueKind(track);
   if (inferred === "color" || inferred === "colorAlpha") {
@@ -303,13 +256,13 @@ export const TimelineTrackSchema = Schema.Struct({
 export const TimelineMarkerSchema = Schema.Struct({
   time: NonNegativeFiniteSchema,
   name: NonEmptyStringSchema,
-  payload: Schema.optionalKey(JsonValueSchema),
+  payload: Schema.optionalKey(Schema.Json),
 });
 
 export const TimelineCueSchema = Schema.Struct({
   time: NonNegativeFiniteSchema,
   target: TimelineTargetRefSchema,
-  payload: Schema.optionalKey(JsonValueSchema),
+  payload: Schema.optionalKey(Schema.Json),
 });
 
 export const TimelineSubClipSchema = Schema.Struct({
@@ -323,7 +276,23 @@ export const TimelineSubClipSchema = Schema.Struct({
   loop: Schema.optionalKey(TimelineLoopModeSchema),
 });
 
+const SpatialDirectionSchema = Schema.Struct({
+  stepRate: Schema.Int.check(Schema.isGreaterThan(0)),
+  scene: Schema.Union([
+    NonEmptyStringSchema,
+    Schema.Struct({ id: NonEmptyStringSchema, params: Schema.optionalKey(Schema.Json) }),
+  ]),
+  shots: Schema.Array(
+    Schema.Struct({
+      time: NonNegativeFiniteSchema,
+      id: NonEmptyStringSchema,
+      camera: NonEmptyStringSchema,
+    }),
+  ),
+});
+
 export const TimelineDocSchema: Schema.Codec<TimelineDoc> = Schema.Struct({
+  spatial: Schema.optionalKey(SpatialDirectionSchema),
   formatVersion: Schema.optionalKey(Schema.Literal(TIMELINE_VERSION)),
   duration: Schema.optionalKey(NonNegativeFiniteSchema),
   loop: Schema.optionalKey(TimelineLoopModeSchema),
@@ -331,7 +300,7 @@ export const TimelineDocSchema: Schema.Codec<TimelineDoc> = Schema.Struct({
   markers: Schema.optionalKey(Schema.Array(TimelineMarkerSchema)),
   cues: Schema.optionalKey(Schema.Array(TimelineCueSchema)),
   subclips: Schema.optionalKey(Schema.Array(TimelineSubClipSchema)),
-}) as unknown as Schema.Codec<TimelineDoc>;
+}).check(Schema.makeFilter(spatialIssues));
 
 function schemaIssuesToDocumentIssues(file: string, issue: SchemaIssue.Issue): DocumentIssue[] {
   const { issues } = SchemaIssue.makeFormatterStandardSchemaV1()(issue);
@@ -408,7 +377,7 @@ function normalizeValidatedTimeline(doc: TimelineDoc): TimelineDoc {
       marker: {
         time: Object.is(m.time, -0) ? 0 : m.time,
         name: m.name,
-        ...(m.payload !== undefined && { payload: m.payload as TimelineJsonValue }),
+        ...(m.payload !== undefined && { payload: m.payload }),
       },
     }))
     .sort((a, b) => a.marker.time - b.marker.time || a.index - b.index)
@@ -420,7 +389,7 @@ function normalizeValidatedTimeline(doc: TimelineDoc): TimelineDoc {
       cue: {
         time: Object.is(c.time, -0) ? 0 : c.time,
         target: c.target,
-        ...(c.payload !== undefined && { payload: c.payload as TimelineJsonValue }),
+        ...(c.payload !== undefined && { payload: c.payload }),
       },
     }))
     .sort((a, b) => a.cue.time - b.cue.time || a.index - b.index)
@@ -443,6 +412,7 @@ function normalizeValidatedTimeline(doc: TimelineDoc): TimelineDoc {
   }));
 
   return {
+    ...(doc.spatial && { spatial: doc.spatial }),
     ...(doc.formatVersion !== undefined && { formatVersion: doc.formatVersion }),
     ...(doc.duration !== undefined && {
       duration: Object.is(doc.duration, -0) ? 0 : doc.duration,
@@ -495,6 +465,20 @@ export function validateTimeline(input: unknown, file = "<timeline.json>"): Time
     throw new DocumentError({ issues });
   }
   return normalizeValidatedTimeline(decoded.success);
+}
+
+/** A scene-bound timeline with a fixed frame interval. */
+export function validateSpatialSequence(
+  input: unknown,
+  file = "<timeline.json>",
+): SpatialSequenceDoc {
+  const doc = validateTimeline(input, file);
+  if (!isSpatialSequence(doc)) {
+    throw new DocumentError({
+      issues: [{ file, path: "/spatial", message: "expected a spatial sequence" }],
+    });
+  }
+  return doc;
 }
 
 /** Parses and validates a `.timeline.json` text document. Throws `DocumentError` with JSON pointer paths. */

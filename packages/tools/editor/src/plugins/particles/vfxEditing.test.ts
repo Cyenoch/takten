@@ -62,7 +62,7 @@ test("an interval clone keeps its local reveal keys through retiming, undo and r
   expect(copy.id).not.toBe(ring.id);
   expect(copy.start).toBeCloseTo(0.3);
   const rows = rowsOf(current(), new Set([copy.id]));
-  expect(rows[1]?.interval).toBeCloseTo(0.84);
+  expect(rows[1]?.spans?.[0]?.end).toBeCloseTo(copy.start + 0.84);
   const time = rows[2]!.times[1]!;
   expect(time).toBeCloseTo(0.7);
   expect(frameAt(copy, "cutoff", copy.start + 0.2).value).toBeCloseTo(0.4);

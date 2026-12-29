@@ -36,10 +36,10 @@ import { shortcutLabel } from "../shortcuts";
 import { setUiPreviewWorkspaceActive } from "../uiMode";
 import { Store, useStore } from "../store";
 import { PlayRuntimeError } from "../userError";
-import { latestEdits, type EditScopeMode, type PlayEdits } from "./edits";
+import { latestEdits, stageClearEdits, type EditScopeMode, type PlayEdits } from "./edits";
 import type { EditorRunEnvState } from "./liveDevGuard";
 import { PLAY_SPEEDS, PlayRun } from "./run";
-import { WriteBack } from "./offer";
+import { WriteBack, type Leaving } from "./offer";
 import { parseTaktenRepro, type TaktenRepro } from "./reproExport";
 import {
   BACK_ICON,
@@ -70,6 +70,19 @@ export class PlayServiceKey extends Context.Service<PlayServiceKey, PlayService>
 ) {}
 
 type StartOptions = PlaySelection & { readonly initialRunEnv?: EditorRunEnvState };
+type OpenOptions = StartOptions & { readonly repro?: TaktenRepro };
+type RunDecision = "takeOver" | "returnToOriginal" | "inspectPendingEdits" | "reconnectLiveDev";
+
+interface Activation {
+  readonly candidate: PlayRun;
+  readonly rollback: () => void;
+  decision?: RunDecision;
+}
+
+interface OpenRequest {
+  readonly controller: AbortController;
+  activation?: Activation;
+}
 
 type ScenePicker = { readonly options?: StartOptions | undefined } & (
   | { readonly kind: "choice"; readonly file: string; readonly modes: readonly SceneCatalogEntry[] }
@@ -90,12 +103,11 @@ export class PlayService {
   /** What the person has set in running games and not decided about. */
   readonly edits: PlayEdits = new Store({ list: [] });
   readonly writing: WriteBack;
-  /** Counts starts and stops: a game that was stopped while it opened is not shown any more. */
-  private turn = 0;
+  /** A file read reserves the import. Only a parsed recording can replace a starting game. */
+  private reading: AbortController | null = null;
+  private request: OpenRequest | null = null;
   private opening: Promise<unknown> = Promise.resolve();
-  private disposing: Promise<void> = Promise.resolve();
-  private startingGame: AbortController | null = null;
-  private importing: AbortController | null = null;
+  private disposing: Promise<unknown> = Promise.resolve();
   /** What was selected when it started. */
   private selection: readonly string[] = [];
   private where: SceneTarget = "open";
@@ -110,9 +122,16 @@ export class PlayService {
     this.writing = new WriteBack(
       editor,
       this.edits,
-      () => this.state.state.run?.writeBackRestriction() ?? null,
+      () => this.writeBackRestriction(),
       () => this.state.state.run?.revision,
     );
+  }
+
+  writeBackRestriction(): string | null {
+    if (this.request?.activation) return t.blocked.starting;
+    const { run } = this.state.state;
+    if (run?.isDisposed) return t.play.noRun;
+    return run?.writeBackRestriction() ?? null;
   }
 
   /** Registers a workspace mode switcher invoked when Play starts from Code mode. */
@@ -121,6 +140,14 @@ export class PlayService {
     return () => {
       this.visualModeSwitchers.delete(switcher);
     };
+  }
+
+  private switchToVisual(signal: AbortSignal): void {
+    signal.throwIfAborted();
+    for (const switcher of this.visualModeSwitchers) {
+      switcher();
+      signal.throwIfAborted();
+    }
   }
 
   /** Where nothing else is said, in the open scene. `first` starts like a player does, with what the game shows first. */
@@ -144,22 +171,9 @@ export class PlayService {
         where = file;
       }
     }
-    for (const switchToVisual of this.visualModeSwitchers) {
-      switchToVisual();
-    }
     const scene = where === "first" ? undefined : where;
-    this.selection = editor.ui.state.selection;
-    this.where = where;
-    this.importing?.abort();
-    const turn = ++this.turn;
-    this.state.set({ starting: true, picker: null });
-    await Promise.all([this.opening, this.disposing]);
-    if (turn !== this.turn) return;
-    this.log.playing = true;
-    this.log.restarts("play");
-    const opened = this.open(turn, container, scene, options);
-    this.opening = Promise.allSettled([opened]);
-    await opened;
+    this.reading?.abort();
+    await this.launch(new AbortController(), scene, options);
   }
 
   async selectMode(mode: SceneCatalogEntry, options?: StartOptions): Promise<void> {
@@ -170,60 +184,200 @@ export class PlayService {
     await this.start({ id: mode.id }, options);
   }
 
-  private async open(
-    turn: number,
-    container: HTMLElement,
-    scene?: SceneTarget,
-    options?: StartOptions,
+  private async launch(
+    controller: AbortController,
+    scene: SceneTarget | undefined,
+    options: OpenOptions = {},
+    restarting?: PlayRun,
   ): Promise<void> {
-    let run: PlayRun | null = null;
-    const request = new AbortController();
-    this.startingGame = request;
-    const signal = options?.signal
-      ? AbortSignal.any([options.signal, request.signal])
-      : request.signal;
+    const { signal } = controller;
+    const request: OpenRequest = { controller };
+    const previous = this.request;
+    this.request = request;
     try {
-      run = await PlayRun.open(this.editor, container, scene, this.log, this.edits, {
-        ...options,
-        signal,
+      previous?.controller.abort();
+      previous?.activation?.rollback();
+      signal.throwIfAborted();
+      if (restarting) {
+        // Reserve the restart before notifying the closing game. A newer open or stop wins.
+        this.closeRun("restart");
+        signal.throwIfAborted();
+        if (restarting.from) this.editor.open(restarting.from, { recordHistory: false });
+        signal.throwIfAborted();
+        if (!this.container || this.writing.state.offer) return;
+      }
+      this.state.set(options.repro ? { starting: true } : { starting: true, picker: null });
+      if (!options.repro) {
+        this.switchToVisual(signal);
+        this.selection = this.editor.ui.state.selection;
+        this.where = scene ?? "first";
+      }
+      // Panels may stop or replace the game while reading the loading state.
+      signal.throwIfAborted();
+      const opening = this.opening.then(async () => {
+        // An opening requested by a Stop listener waits for that Stop to finish closing its run.
+        await this.disposing;
+        if (!signal.aborted) await this.open(request, scene, options);
       });
+      this.opening = Promise.allSettled([opening]);
+      await opening;
     } catch (error) {
-      if (!request.signal.aborted) throw error;
+      if (!signal.aborted || error !== signal.reason) throw error;
     } finally {
-      if (this.startingGame === request) this.startingGame = null;
-      if (turn === this.turn) {
-        this.state.set({ run, starting: false });
-        this.log.playing = run !== null;
-      } else if (run) {
-        const closing = run.dispose();
-        this.disposing = this.disposing.then(() => closing);
+      if (this.request === request) {
+        this.request = null;
+        this.log.playing = this.state.state.run !== null;
+        this.state.set({ starting: false });
       }
     }
   }
 
+  private async open(
+    request: OpenRequest,
+    scene: SceneTarget | undefined,
+    options: OpenOptions,
+  ): Promise<void> {
+    const { editor, container, log } = this;
+    if (!container) throw new PlayRuntimeError("Play viewport is unavailable");
+    const { run } = this.state.state;
+    const signal = options.signal
+      ? AbortSignal.any([options.signal, request.controller.signal])
+      : request.controller.signal;
+    const checkImport = options.repro && this.importGuard();
+    if (!options.repro) {
+      log.playing = true;
+      log.restarts("play");
+    }
+    const resume = run?.suspendFrames();
+    try {
+      signal.throwIfAborted();
+      const candidate = await PlayRun.open(editor, container, scene, log, this.edits, {
+        ...options,
+        signal,
+      });
+      let decision: RunDecision | undefined;
+      try {
+        signal.throwIfAborted();
+        if (checkImport) {
+          const pending = this.edits.state;
+          if (!(await this.confirmImport(run, candidate.revision, signal))) return;
+          this.switchToVisual(signal);
+          checkImport(pending);
+        }
+        if (this.container !== container) return;
+        decision = this.activate(request, candidate, signal);
+      } finally {
+        if (this.state.state.run !== candidate) await editor.attempt(candidate.dispose());
+      }
+      // From here on the new game owns its decisions, including calls during old game cleanup.
+      this.request = null;
+      if (options.repro) {
+        this.selection = editor.ui.state.selection;
+        this.where = scene ?? "first";
+      }
+      try {
+        if (decision) this[decision]();
+      } finally {
+        await run?.dispose();
+      }
+      if (options.repro) {
+        const result = candidate.reproResult;
+        if (result && result.verdict !== "verified" && this.state.state.run === candidate) {
+          editor.notices.add({ type: "warning", title: result.summary });
+        }
+      }
+    } finally {
+      if (this.state.state.run === run) resume?.();
+    }
+  }
+
+  /** All synchronous notifications must succeed before the candidate owns the viewport. */
+  private activate(
+    request: OpenRequest,
+    candidate: PlayRun,
+    signal: AbortSignal,
+  ): RunDecision | undefined {
+    const { editor, log } = this;
+    const previous = this.state.state;
+    const { run } = previous;
+    // The previous inspector is still editable while a recording is being prepared.
+    const view = editor.running.state;
+    const edits = this.edits.state;
+    let history: ConsoleLog["state"]["state"] | undefined;
+    const restoreEdits = run?.edits.detach();
+    const rollback = () => {
+      request.activation = undefined;
+      candidate.edits.detach();
+      restoreEdits?.();
+      log.playing = run !== null;
+      // Restored panels may immediately seek, edit, write back or stop the previous game.
+      const notifications = [
+        this.state.stage({ ...previous, starting: this.request !== request }),
+        ...(run ? run.stageView() : [editor.running.stage(view), this.edits.stage(edits)]),
+        history && log.state.stage(history),
+      ];
+      for (const notify of notifications) notify?.((error) => editor.report(error));
+    };
+    const activation: Activation = { candidate, rollback };
+    request.activation = activation;
+    try {
+      const notifications = candidate.stageView();
+      // Panels can act on this run immediately. Announce it once, after the first view is ready.
+      this.state.stage({ run: candidate, starting: true, picker: null });
+      log.playing = true;
+      for (const notify of notifications) {
+        notify?.();
+        signal.throwIfAborted();
+      }
+      if (candidate.importedRepro) {
+        log.flush();
+        signal.throwIfAborted();
+        history = log.state.state;
+        log.restarts("play");
+        signal.throwIfAborted();
+      }
+      this.state.stage({ run: candidate, starting: false, picker: null })?.();
+      signal.throwIfAborted();
+      candidate.activate();
+      request.activation = undefined;
+      return activation.decision;
+    } finally {
+      request.activation?.rollback();
+    }
+  }
+
+  /** Like an open dialog, the first permitted request holds the choice until it is resolved. */
+  private canDecide(run: PlayRun, decision: RunDecision): boolean {
+    if (run.isDisposed || this.writing.state.offer) return false;
+    const activation = this.request?.activation;
+    if (!activation) return true;
+    if (activation.candidate === run) activation.decision ??= decision;
+    return false;
+  }
+
   /** From where it started, with what was edited since. */
   restart(options?: StartOptions): void {
-    const from = this.state.state.run?.from;
     this.leave("restart", () => {
-      this.end();
-      if (from) this.editor.open(from, { recordHistory: false });
-      void this.editor.attempt(this.start(this.where, options));
+      const { run } = this.state.state;
+      if (!run) {
+        this.end();
+        void this.editor.attempt(this.start(this.where, options));
+        return;
+      }
+      const scene = this.where === "first" ? undefined : this.where;
+      void this.editor.attempt(this.launch(new AbortController(), scene, options, run));
     });
   }
 
   stop(): void {
-    this.leave("stop", () => this.end());
+    this.leave("stop", () => this.closeRun("stop"));
   }
 
   takeOver(): void {
     const { run } = this.state.state;
-    if (!run?.state.state.playback.canTakeOver || this.writing.state.offer) return;
+    if (!run?.state.state.playback.canTakeOver || !this.canDecide(run, "takeOver")) return;
     if (run.timeline.inAttempt && run.timeline.step < run.timeline.end) {
-      this.leave("take-over", () => {
-        run.takeOver();
-        // Timeline rewind marks the abandoned suffix and prunes its undo history.
-        this.edits.set({ list: this.edits.state.list.filter((edit) => !edit.rewound) });
-      });
+      this.leave("take-over", () => run.takeOver());
     } else {
       run.takeOver();
     }
@@ -231,7 +385,8 @@ export class PlayService {
 
   returnToOriginal(): void {
     const { run } = this.state.state;
-    if (!run?.state.state.playback.canReturnOriginal) return;
+    if (!run?.state.state.playback.canReturnOriginal || !this.canDecide(run, "returnToOriginal"))
+      return;
     this.leave("return-original", () => run.returnToOriginal());
   }
 
@@ -241,7 +396,8 @@ export class PlayService {
 
   reconnectLiveDev(): void {
     const { run } = this.state.state;
-    if (!run || this.writing.state.offer || run.state.state.runEnv.mode !== "live-dev") return;
+    if (run?.state.state.runEnv.mode !== "live-dev" || !this.canDecide(run, "reconnectLiveDev"))
+      return;
     if (run.timeline.inAttempt) {
       this.leave("return-original", () => run.reconnectLiveDev());
     } else {
@@ -256,81 +412,45 @@ export class PlayService {
   /** Opens `WriteBackDialog` for inspecting or discarding pending runtime edits without stopping Play. */
   inspectPendingEdits(): void {
     const { run } = this.state.state;
-    if (!run?.state.state.playback.canReturnOriginal || this.writing.state.offer) return;
-    const { mode } = run.state.state;
-    run.pause();
-    this.writing.ask(
-      { to: "inspect", back: mode },
-      () => run.returnToOriginal(),
-      () => {
-        if (mode === "running") run.resume();
-      },
-    );
+    if (!run?.state.state.playback.canReturnOriginal || !this.canDecide(run, "inspectPendingEdits"))
+      return;
+    this.leave("inspect", () => run.returnToOriginal());
   }
 
   /** Reserve the request before reading the file so slow reads cannot win a later import. */
   async importReproJson(source: string | (() => Promise<string | null>)): Promise<void> {
     const { offer, writing } = this.writing.state;
     if (writing || (offer && offer.leaving?.to !== "import")) return;
-    if (this.state.state.starting && !this.importing) return;
-    this.importing?.abort();
+    const previous = this.reading;
     const request = new AbortController();
-    this.importing = request;
+    this.reading = request;
     try {
-      const text = typeof source === "string" ? source : await source();
+      previous?.abort();
+      if (request.signal.aborted) return;
+      let text: string | null;
+      try {
+        text = typeof source === "string" ? source : await source();
+      } catch (error) {
+        if (request.signal.aborted) return;
+        throw error;
+      }
       if (request.signal.aborted || text === null) return;
       const repro = parseTaktenRepro(text);
-      const turn = ++this.turn;
-      const ready = Promise.all([this.opening, this.disposing]);
-      const opening = ready.then(async () => {
-        if (!request.signal.aborted) await this.prepareImport(repro, request.signal);
-      });
-      this.opening = Promise.allSettled([opening]);
-      this.state.set({ starting: true });
-      try {
-        await opening;
-      } finally {
-        if (turn === this.turn) this.state.set({ starting: false });
-      }
-    } catch (error) {
-      if (!request.signal.aborted) throw error;
+      this.reading = null;
+      await this.launch(request, reproScene(repro), { repro });
     } finally {
-      if (this.importing === request) this.importing = null;
+      if (this.reading === request) this.reading = null;
     }
   }
 
-  private async prepareImport(repro: TaktenRepro, signal: AbortSignal): Promise<void> {
+  /** Capture the project before preparing a recording. Validate it after the last await. */
+  private importGuard() {
     const { editor, container } = this;
-    if (!container) throw new PlayRuntimeError("Play viewport is unavailable");
     const { run } = this.state.state;
-    const scene = reproScene(repro);
     const { codeHash } = editor.project;
     const { buildId, version } = editor.requireContent();
     const { status, assets, documents, data } = editor.connection.state;
-    const resume = run?.suspendFrames();
-    let candidate: PlayRun | undefined;
-    try {
-      candidate = await PlayRun.open(editor, container, scene, this.log, this.edits, {
-        repro,
-        signal,
-      });
-      if (signal.aborted) return;
-      const pending = this.edits.state;
-      const accepted = await new Promise<boolean>((resolve) => {
-        signal.addEventListener("abort", () => this.writing.cancelImport(), { once: true });
-        this.writing.ask(
-          { to: "import", back: run?.state.state.mode ?? "paused" },
-          () => resolve(true),
-          () => resolve(false),
-        );
-      });
-      if (!accepted || signal.aborted) return;
-      const expectedRevision = candidate.revision;
-      await runEditorPromise(
-        Effect.promise(() => editor.connection.request({ type: "list", expectedRevision })),
-        signal,
-      );
-      if (signal.aborted) return;
+    return (pending: PlayEdits["state"]) => {
       const content = editor.requireContent();
       const now = editor.connection.state;
       if (
@@ -348,58 +468,92 @@ export class PlayService {
       ) {
         throw new PlayRuntimeError("Project or play session changed during import");
       }
-      for (const switchToVisual of this.visualModeSwitchers) switchToVisual();
-      if (signal.aborted || this.container !== container) return;
-      candidate.activateImport(this.edits);
-      this.selection = editor.ui.state.selection;
-      this.where = scene ?? "first";
-      this.log.playing = true;
-      this.log.restarts("play");
-      const next = candidate;
-      candidate = undefined;
-      this.state.set({ run: next, starting: false, picker: null });
-      if (run) {
-        this.disposing = run.dispose();
-        await this.disposing;
-      }
-      const result = next.reproResult;
-      if (result && result.verdict !== "verified" && this.state.state.run === next) {
-        editor.notices.add({ type: "warning", title: result.summary });
-      }
-    } finally {
-      await candidate?.dispose();
-      if (this.state.state.run === run) resume?.();
-    }
+    };
+  }
+
+  private confirmImport(
+    run: PlayRun | null,
+    expectedRevision: string,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const decision = Effect.callback<boolean>((resume) => {
+      this.writing.ask(
+        { to: "import", back: run?.state.state.mode ?? "paused" },
+        () => resume(Effect.succeed(true)),
+        () => resume(Effect.succeed(false)),
+      );
+      return Effect.sync(() => this.writing.cancelImport());
+    });
+    return runEditorPromise(
+      decision.pipe(
+        Effect.tap((accepted) =>
+          accepted
+            ? Effect.promise(() =>
+                this.editor.connection.request({ type: "list", expectedRevision }),
+              )
+            : Effect.void,
+        ),
+        Effect.onInterrupt(() => Effect.sync(() => signal.throwIfAborted())),
+      ),
+      signal,
+    );
+  }
+
+  /** A command from a restored panel can supersede the command that triggered restoration. */
+  private cancelOpening(): boolean {
+    const { reading, request } = this;
+    reading?.abort();
+    request?.controller.abort();
+    request?.activation?.rollback();
+    return this.request === request && this.reading === reading;
   }
 
   /** What the person has set in it would be gone with the game. */
-  private leave(to: "stop" | "restart" | "return-original" | "take-over", then: () => void): void {
-    if (this.writing.state.offer) return;
-    this.importing?.abort();
+  private leave(to: Exclude<Leaving["to"], "import">, then: () => void): void {
+    if (this.writing.state.offer || !this.cancelOpening()) return;
     const { run } = this.state.state;
     if (!run) {
       then();
       return;
     }
+    const current = () =>
+      this.state.state.run === run &&
+      !run.isDisposed &&
+      (!this.request || this.request.controller.signal.aborted);
     const { mode } = run.state.state;
     run.pause();
-    this.writing.ask({ to, back: mode }, then, () => {
-      if (mode === "running") run.resume();
-    });
+    if (!current() || this.writing.state.offer) return;
+    this.writing.ask(
+      { to, back: mode },
+      () => {
+        if (current()) then();
+      },
+      () => {
+        if (mode === "running" && current()) run.resume();
+      },
+    );
   }
 
-  /** At once. */
+  /** Unloading preserves undecided edits for the next page. */
   end(): void {
-    const { run } = this.state.state;
-    this.startingGame?.abort();
-    this.importing?.abort();
-    this.turn++;
-    this.state.set({ run: null, starting: false });
-    if (run) {
-      const closing = run.dispose();
-      this.disposing = this.disposing.then(() => closing);
-    }
+    if (this.cancelOpening()) this.closeRun("unload");
+  }
+
+  private closeRun(reason: "stop" | "restart" | "unload"): void {
+    const { run, starting } = this.state.state;
+    if (!run && !starting) return;
     this.log.playing = false;
+    // Retire the publisher and its edits before any cleanup or subscriber can reenter.
+    const notify = this.state.stage({ ...this.state.state, run: null, starting: false });
+    const dismissed = this.writing.dismissRun();
+    const cleared = run && reason !== "unload" ? stageClearEdits(this.edits) : undefined;
+    if (run) this.disposing = this.editor.attempt(run.dispose());
+    cleared?.((error) => this.editor.report(error));
+    try {
+      dismissed?.();
+    } finally {
+      notify?.(reason === "restart" ? (error) => this.editor.report(error) : undefined);
+    }
     // What was selected in another scene, or spawned by the game, is gone now.
     const { editor } = this;
     if (editor.ui.state.selection.length > 0 && editor.selected.length === 0) {
@@ -962,7 +1116,7 @@ export const playPlugin = definePlugin({
         const current = () => play.state.state.run;
         const canStop = () => current() !== null || play.state.state.starting;
         const needRun = () => (current() ? null : t.blocked.run);
-        const needWritableRun = () => needRun() ?? current()?.writeBackRestriction() ?? null;
+        const needWritableRun = () => needRun() ?? play.writeBackRestriction();
         const pauseTitle = () => {
           const run = current();
           return run ? playbackLabel(run.state.state) : t.play.pause;

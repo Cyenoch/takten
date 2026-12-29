@@ -290,7 +290,7 @@ export interface TimelineProps {
   readonly corner: ReactNode;
   /** Controls rendered directly in the timeline toolbar (e.g. Loop toggle). */
   readonly toolbar?: ReactNode;
-  readonly snap?: boolean;
+  readonly snap?: boolean | "frames";
   onSnapChange?(snap: boolean): void;
   readonly foot?: ReactNode;
   /** Entries of the menu for what is selected. */
@@ -442,7 +442,8 @@ export function Timeline(props: TimelineProps) {
   /** Null fits the clip. */
   const [zoom, setZoom] = useState<TimeView | null>(null);
   const [ownSnap, setOwnSnap] = useState(true);
-  const snap = props.snap ?? ownSnap;
+  const framesOnly = props.snap === "frames";
+  const snap = framesOnly || (props.snap ?? ownSnap);
   const toggleSnap = () => {
     const next = !snap;
     if (props.snap === undefined) setOwnSnap(next);
@@ -569,7 +570,7 @@ export function Timeline(props: TimelineProps) {
   /** Without a modifier on a step when snapping is enabled, otherwise on a thousandth of a second. */
   const timeAt = (x: number, exact: boolean) => {
     const seconds = Math.max(0, secondsAt(view, x));
-    const unit = !snap || exact ? 0.001 : stepDt;
+    const unit = !framesOnly && (!snap || exact) ? 0.001 : stepDt;
     return Math.round(seconds / unit) * unit;
   };
   const isExact = (event: { metaKey: boolean; ctrlKey: boolean }) => event.metaKey || event.ctrlKey;
@@ -577,15 +578,10 @@ export function Timeline(props: TimelineProps) {
   const keyAt = ({ x, y }: Point): TimelineKey | null => {
     const at = rowAt(y);
     if (!at) return null;
-    const start = at.row.times[0];
-    if (
-      at.row.interval !== undefined &&
-      start !== undefined &&
-      x >= xOf(view, start) &&
-      x <= xOf(view, start + at.row.interval)
-    ) {
-      return { row: at.row.id, time: start };
-    }
+    const span = at.row.spans?.find(
+      ({ start, end }) => x >= xOf(view, start) && x < xOf(view, end),
+    );
+    if (span) return { row: at.row.id, time: span.start };
     const distance = (seconds: number) => Math.abs(xOf(view, seconds) - x);
     const [closest] = at.row.times
       .filter((seconds) => distance(seconds) <= REACH)
@@ -839,15 +835,17 @@ export function Timeline(props: TimelineProps) {
         {...stylex.props(styles.toolbar)}
       >
         {props.toolbar}
-        <Button
-          look="quiet"
-          icon="snap"
-          pressed={snap}
-          title={words.snapTitle?.(snap) ?? (snap ? "Snap to step (on)" : "Snap to step (off)")}
-          onClick={toggleSnap}
-        >
-          {words.snap ?? "Snap"}
-        </Button>
+        {!framesOnly && (
+          <Button
+            look="quiet"
+            icon="snap"
+            pressed={snap}
+            title={words.snapTitle?.(snap) ?? (snap ? "Snap to step (on)" : "Snap to step (off)")}
+            onClick={toggleSnap}
+          >
+            {words.snap ?? "Snap"}
+          </Button>
+        )}
         <Button
           look="quiet"
           icon="frame"

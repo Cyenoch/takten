@@ -26,16 +26,25 @@ export {
 export {
   bindModelSocket,
   modelPoseOf,
+  setPresentationContacts,
   modelSocketOf,
   modelAttachmentOf,
   type SampledModelPose,
   type JointPose,
 } from "./api";
 export type * from "./modelData";
+export {
+  contactWeight,
+  contactPlane,
+  type ModelContact3D,
+  type ModelContactResult,
+  type ContactPlane3D,
+  type ContactTarget3D,
+} from "./modelContacts";
 export { ModelPose, type ModelContribution } from "./modelPose";
 export type { ClipRef3D, BoneMaskDoc, MachineLayerDoc } from "./layerSource";
 export { solveModelControls, type ModelControl3D, type ModelControlResult } from "./modelIk";
-export { SocketAttachment3D, type ModelControls } from "./modelPlayback";
+export { SocketAttachment3D, type ModelControls, type ModelContacts } from "./modelPlayback";
 export { RootMotion3D, type ModelDisplacement } from "./modelRoot";
 export type { Channel, Clip, Cue, Track } from "./clip";
 export type { AnimationEventDef } from "./clipDoc";
@@ -55,6 +64,7 @@ export {
   type MachineData,
   type SkinData,
   type SkinSetData,
+  type TimelineData,
   type TrackData,
 } from "./data";
 export { IK_SOLVERS, IkChain2D } from "./ik";
@@ -92,6 +102,7 @@ export {
 } from "./machineDef";
 export {
   Animations,
+  assertSpatialPlayhead,
   type AnimationLibraryOptions,
   type AnimationsApi,
   type MachineHandle,
@@ -112,15 +123,27 @@ export { SkinSet, type LoadedSkinSet } from "./skinSet";
 export type { AnimationLayerApi, LayerStatus3D } from "./parallel";
 export type { AnimationMarker } from "./animator";
 export {
+  compileSpatialSequence,
+  isSpatialSequence,
+  type CompiledSpatialSequence,
+  type SpatialCameraSample,
+  type SpatialClipSample,
+  type SpatialSubjectResolver,
+} from "./spatialSequence";
+export {
   TIMELINE_SUFFIX,
   TIMELINE_VERSION,
   UnifiedTimelinePlayer,
   compileTimeline,
   createUnifiedTimelinePlayer,
+  timelineCueSound,
   type CompiledTimeline,
   type CompiledTimelineEvent,
   type CompiledTimelineSubClip,
   type CompiledTimelineTrack,
+  type SpatialDirection,
+  type SpatialSequenceDoc,
+  type SpatialShot,
   type TimelineApplyContext,
   type TimelineCueDoc,
   type TimelineCueEvent,
@@ -149,6 +172,7 @@ export {
 } from "./timeline";
 export {
   createAudioCueTimelineAdapter,
+  createSpatialAudioPlayer,
   createCameraTimelineAdapter,
   createSubClipTimelineAdapter,
   type AudioCueDispatch,

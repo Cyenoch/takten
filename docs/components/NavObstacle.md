@@ -7,6 +7,7 @@ transform). It has no effect on physics.
 
 ## Fields
 
+- `floor`: integer from 0 to 65535. Default: `0`. Floor that this shape carves and on which agents avoid it.
 - `radius`: number of at least 0 in px. Default: `0`. Only has an effect if `pointCount` is `0`. Of a circle: only without `points`.
 - `points`: object with up to 16 items in the order of their keys, each: number in px. Default: empty. Edit in the source document. Outline of `pointCount` points, x and y in turn; 0 for a circle.
 - `pointCount`: integer from 0 to 8. Default: `0`. Derived from `points`, one per 2 items. Edit the list to change it.

@@ -12,6 +12,8 @@ import {
   type RenderPassRecord,
   type RenderResources,
   type RenderStats,
+  type SpatialLightingCost,
+  type SpatialLightingRequest,
   type View2D,
 } from "@takten/render";
 import type { EntityId } from "@takten/ecs";
@@ -82,11 +84,10 @@ interface ActivePass {
   observedMaterial: string | undefined;
 }
 
-export interface PassTimestampRange {
-  readonly passIndex: number;
+export type PassTimestampRange = {
   readonly startSlot: number;
   readonly endSlot: number;
-}
+} & ({ readonly passIndex: number } | { readonly shadow: SpatialLightingCost });
 
 const sessions = new WeakMap<Renderer, DiagnosticSession>();
 
@@ -110,6 +111,7 @@ function meshVertexCount(mesh: Mesh): number {
 
 export interface DiagnosticSessionOptions {
   readonly submissions?: FrameSubmissions;
+  readonly lighting?: SpatialLightingRequest;
   readonly deviceGeneration?: number;
   readonly physicalIdOf?: (source: TextureSource | undefined) => number | undefined;
   readonly ledger?: PhysicalResourceLedger;
@@ -167,6 +169,9 @@ export class DiagnosticSession {
   private lastBlendMode: string | undefined;
   private readonly restoreHooks: (() => void)[] = [];
   readonly submissions: FrameSubmissions | undefined;
+  readonly lighting: SpatialLightingRequest | undefined;
+  /** Run controls only after this frame's counters, timestamps and displayed views are final. */
+  inspectLighting?: () => void;
   private readonly deviceGeneration: number;
   private readonly physicalIdOf:
     ((source: TextureSource | undefined) => number | undefined) | undefined;
@@ -182,6 +187,7 @@ export class DiagnosticSession {
       this.deviceGeneration = 0;
     } else {
       this.submissions = submissionsOrOptions?.submissions;
+      this.lighting = submissionsOrOptions?.lighting;
       this.deviceGeneration = submissionsOrOptions?.deviceGeneration ?? 0;
       this.physicalIdOf = submissionsOrOptions?.physicalIdOf;
       this.ledger = submissionsOrOptions?.ledger;
@@ -192,6 +198,17 @@ export class DiagnosticSession {
 
   recordOutput(source: TextureSource, handle: number) {
     this.outputs.set(source, `output:${handle}`);
+  }
+
+  timestampSlot(): number | undefined {
+    return this.activePass && this.counter?.currentTimestampSlot?.();
+  }
+
+  /** A subset of the current world pass, correlated with this exact view. */
+  recordShadow(startSlot: number, shadow: SpatialLightingCost) {
+    const endSlot = this.timestampSlot();
+    if (endSlot !== undefined && endSlot > startSlot)
+      this.passTimestampRanges.push({ startSlot, endSlot, shadow });
   }
 
   recordParticleMesh(mesh: ColorMesh, layer: number, count: number): void {

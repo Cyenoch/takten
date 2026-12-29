@@ -10,6 +10,7 @@ import {
   Column,
   createInteraction,
   FocusScope,
+  Follow,
   Row,
   UiApi,
   uiPlugin,
@@ -100,6 +101,60 @@ const items = (group: TooltipGroup | undefined, nodes: UiNode[]) =>
       ),
     ),
   );
+
+test("a tooltip follows a moving screen anchor and hides as soon as its point is lost", () => {
+  let point: { x: number; y: number } | undefined = { x: 200, y: 150 };
+  const t = setup(() =>
+    FocusScope({}, () =>
+      Follow(
+        { space: "screen", at: () => point },
+        Tooltip({ content: "Kit", delay: 0 }, Box({ width: 90, height: 40, onPress() {} })),
+      ),
+    ),
+  );
+  t.frames(15);
+  const tip = t.ui.overlays.parent.children.find((node) => node.role === "tooltip")!;
+  const initial = t.ui.rectOf(tip);
+  expect(tip.paint.opacity).toBe(1);
+  point = { x: 400, y: 150 };
+  t.frames();
+  expect(t.ui.rectOf(tip).x - initial.x).toBe(200);
+  point = undefined;
+  t.frames();
+  expect(tip.paint.opacity).toBe(0);
+  expect(tip.hit).toBe("ignoreAll");
+});
+
+test.each(["mouse", "touch"] as const)(
+  "a lost %s anchor hides its exiting tip even with motion paused",
+  (pointerType) => {
+    let visible = true;
+    const t = setup(() =>
+      Follow(
+        { space: "screen", at: () => (visible ? { x: 200, y: 150 } : undefined) },
+        Tooltip({ content: "Kit", delay: 0 }, Box({ width: 90, height: 40, onPress() {} })),
+      ),
+    );
+    const touch = pointerType === "touch";
+    t.platform.input.emit({
+      type: touch ? "pointerdown" : "pointermove",
+      pointerType,
+      id: 1,
+      x: 200,
+      y: 150,
+      buttons: touch ? 1 : 0,
+    });
+    t.frames(18);
+    const overlay = t.ui.overlays.parent;
+    const tip = overlay.children.find((node) => node.role === "tooltip")!;
+    const painted = () => overlay.painted.includes(tip) && !tip.concealed && tip.paint.opacity > 0;
+    expect(painted()).toBe(true);
+    t.ui.timeScale.set(0);
+    visible = false;
+    t.frames();
+    expect(painted()).toBe(false);
+  },
+);
 
 test("an assigned gamepad seat shows its focus and tooltip on entry", () => {
   const t = setup(() => Box({}));

@@ -60,6 +60,7 @@ session.kindOf(file)?.serialize(session.data.get(file)!); // text to save
 
 - A `DataKind` checks a file (`normalize`) and writes it (`serialize`). It runs after every command and after an undo under later edits, so a file is never left invalid.
 - `readerKind({ suffix: ".curve.json", read: readCurve })` makes the `DataKind` of a format that the game reads with a `DataReader` function. The file keeps what was written: nothing is left out or added, keys are sorted.
+- To capture geometry used in fixed steps, declare `simulationAssets` with `runtimeContent`. Return each placed part's simulation inputs from `placements(scene)`. Give `source` an asset-relative path for a required file, or explicitly set it to `null` for geometry derived entirely from the scene. Both forms affect replay and Play compatibility.
 - Data files are in `session.data`, not `session.documents`: they may hold lists, scenes may not.
 - Changes are per value: objects by key, lists by index. A list whose length changed is one change. `applyDataOps` applies the `ops` of an event to a client's copy, so a big file does not have to be sent again.
 - `document.write` creates, replaces or deletes a file and `data.set` changes one value. A package can add commands for its format with `draft.dataFile`, `draft.setData` and `draft.replaceData`.

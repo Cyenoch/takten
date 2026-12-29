@@ -1,4 +1,12 @@
-import { DataTexture, Material, Matrix4, NoBlending, RGFormat, type RenderTarget } from "three";
+import {
+  DataTexture,
+  Material,
+  Matrix4,
+  NoBlending,
+  RGFormat,
+  type Vector4,
+  type RenderTarget,
+} from "three";
 import {
   MeshStandardNodeMaterial,
   NodeMaterial,
@@ -9,6 +17,8 @@ import {
 import {
   context,
   float,
+  Discard,
+  Fn,
   materialEmissive,
   materialMetalness,
   materialRoughness,
@@ -24,6 +34,7 @@ import {
 } from "three/tsl";
 import { VisibilityUniforms, type SurfaceBackend } from "./surface";
 import type { ViewInputs } from "./viewMaterials";
+import { outlineFloodGPU } from "./outlinesGPU";
 
 const packed = wgslFn<Record<string, Node>>(`
 fn tkPack(normal:vec3f,rough:f32,metal:f32,emission:vec3f,flag:f32)->vec4f {
@@ -34,21 +45,42 @@ fn tkPack(normal:vec3f,rough:f32,metal:f32,emission:vec3f,flag:f32)->vec4f {
   return vec4f(oct*0.5+0.5,r,(flag+round(127.0*clamp(metal,0.0,1.0)))/255.0);
 }`);
 
-function geometry(renderer: WebGPURenderer, source: Material, caster: boolean, edge?: boolean) {
+function geometry(
+  renderer: WebGPURenderer,
+  source: Material,
+  caster: boolean,
+  edge?: boolean,
+  seed?: Vector4,
+) {
   const material = renderer.library.fromMaterial(source.clone());
   material.lights = material.fog = false;
-  material.contextNode = null;
+  // Match the color pass transform without sampling its visibility mask.
+  // r188's declarations omit ContextNode.getFlowContextData().
+  const scope = material.contextNode as {
+    getFlowContextData(): { modelViewMatrix?: Node<"mat4"> };
+  } | null;
+  const modelViewMatrix = scope?.getFlowContextData().modelViewMatrix;
+  material.contextNode = modelViewMatrix ? context({ modelViewMatrix }) : null;
   const lit = material instanceof MeshStandardNodeMaterial;
-  const pixel = packed({
-    normal: lit ? normalView : normalViewGeometry,
-    rough: lit ? (material.roughnessNode ?? materialRoughness) : float(1),
-    metal: lit ? (material.metalnessNode ?? materialMetalness) : float(0),
-    emission: lit ? (material.emissiveNode ?? materialEmissive) : vec3(0),
-    flag: float(caster ? 128 : 0),
-  }) as Node<"vec4">;
+  const pixel = seed
+    ? uniform(seed)
+    : (packed({
+        normal: lit ? normalView : normalViewGeometry,
+        rough: lit ? (material.roughnessNode ?? materialRoughness) : float(1),
+        metal: lit ? (material.metalnessNode ?? materialMetalness) : float(0),
+        emission: lit ? (material.emissiveNode ?? materialEmissive) : vec3(0),
+        flag: float(caster ? 128 : 0),
+      }) as Node<"vec4">);
   if (material.fragmentNode) {
-    // The managed unlit shader owns its alpha test and cutaway discards.
-    const covered = pixel.bypass(material.fragmentNode);
+    // The managed unlit pass supplies its own coverage. The view cutaway
+    // still applies when the caster keeps the uncut silhouette.
+    const coverage = material.maskShadowNode as Node<"bool"> | null;
+    const cut = material.maskNode as Node<"bool"> | null;
+    const covered = Fn(() => {
+      if (coverage) Discard(coverage.not());
+      if (cut) Discard(cut.not());
+      return pixel;
+    })();
     material.fragmentNode =
       edge === undefined ? covered : outputStruct(covered, float(Number(edge)));
   } else
@@ -64,10 +96,13 @@ export function installVisibilityGPU(material: NodeMaterial, inputs: ViewInputs)
   const mask = textureLoad(maskLayout, screenCoordinate).onObjectUpdate(
     () => inputs.lighting!.visibility,
   );
-  material.contextNode = context({
+  const visibility = {
     ...(contact && { shadowLight: contact.light, shadow: mask.r }),
     ...(aoStrength && { ao: mask.g }),
-  });
+  };
+  material.contextNode = material.contextNode
+    ? context(material.contextNode, visibility)
+    : context(visibility);
 }
 
 const shared = `
@@ -262,7 +297,8 @@ ${contact}`);
 
 export function surfaceGPU(renderer: WebGPURenderer): SurfaceBackend<RenderTarget> {
   return {
-    material: (source, caster, edge) => geometry(renderer, source, caster, edge),
+    material: (source, caster, edge, seed) => geometry(renderer, source, caster, edge, seed),
+    flood: (first) => outlineFloodGPU(renderer, first),
     visibility(surface) {
       const values = new VisibilityUniforms();
       const inverse = new Matrix4(),

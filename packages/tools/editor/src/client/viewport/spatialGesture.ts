@@ -2,9 +2,18 @@ import type { EntityId } from "@takten/ecs";
 import { affine3D } from "@takten/math";
 import type { View3D } from "@takten/render";
 import { Collider3D, Joint3D } from "@takten/physics3d";
-import { addTransform3D, GlobalTransform3D, Transform3D } from "@takten/transform";
+import {
+  addTransform3D,
+  applyPreviewOffset3D,
+  GlobalTransform3D,
+  sampleTransform3D,
+  Transform3D,
+} from "@takten/transform";
 import { Object3D, Quaternion } from "three";
-import type { TransformControls } from "three/addons/controls/TransformControls.js";
+import {
+  TransformControlsPlane,
+  type TransformControls,
+} from "three/addons/controls/TransformControls.js";
 
 import type { EditView } from "./editView";
 import { bindPhysics, physicsHandle } from "./physicsGesture";
@@ -49,6 +58,8 @@ function bind(
   if (!world.has(entity, Transform3D)) return;
   const local = world.get(entity, Transform3D);
   const { matrix, rotation } = parentSpace(view, id);
+  // Inverting this same frame on drag removes the display translation before writeback.
+  applyPreviewOffset3D(world, entity, matrix);
   const start = placeProxy(proxy, local, matrix, control.space, rotation);
   return { start, def: Transform3D, update: () => poseFromProxy(start, proxy, control.mode) };
 }
@@ -66,6 +77,8 @@ function begin(
   const { file, selection } = editor.ui.state;
   const { tool } = editor.viewport.state;
   const { documents, status } = editor.connection.state;
+  const { offsets3D } = editor.extensions.state;
+  const { restoreCount } = world;
   const pose = editor.activePose;
   const bound = bind(view, id, entity, control, proxy);
   if (!bound) return;
@@ -90,6 +103,8 @@ function begin(
     editor.ui.state.selection === selection &&
     editor.connection.state.documents === documents &&
     editor.connection.state.status.revision === status.revision &&
+    editor.extensions.state.offsets3D === offsets3D &&
+    world.restoreCount === restoreCount &&
     editor.activePose === pose &&
     editor.running.state.resolved === null &&
     editor.viewport.state.tool === tool &&
@@ -104,12 +119,31 @@ function begin(
   );
   let preview: Record<string, number> | undefined;
   const original: Record<string, number> = {};
+  // TransformControls projects pointer moves onto this plane. Keep the press plane fixed
+  // while the displayed handle follows the slope, or the next move feeds back its height.
+  const plane =
+    offsets3D && def === Transform3D
+      ? control.getHelper().children.find((child) => child instanceof TransformControlsPlane)
+      : undefined;
+  if (plane) plane.matrixWorldAutoUpdate = false;
   function restore() {
-    if (preview && view.entity(id) === entity && world.isAlive(entity)) apply(original);
+    if (plane) plane.matrixWorldAutoUpdate = true;
+    if (
+      preview &&
+      world.restoreCount === restoreCount &&
+      view.entity(id) === entity &&
+      world.isAlive(entity)
+    )
+      apply(original);
   }
   return {
     valid,
     restore,
+    sync() {
+      if (!plane) return;
+      const display = sampleTransform3D(world, entity, 1);
+      proxy.position.set(display.m03, display.m13, display.m23);
+    },
     update(camera: View3D, snap: boolean, radius: number) {
       if (snap) snapProxy(camera, start, proxy, control.mode, control.axis ?? "", radius);
       const next: Record<string, number> = {};
@@ -157,12 +191,15 @@ export class SpatialGesture {
     return !!this.active;
   }
 
+  cancelInvalid() {
+    if (this.active && !this.active.valid()) this.cancel();
+  }
+
   attach(id: string | undefined) {
     const { control, view } = this;
     const tool = view.editor.viewport.state.tool;
     const mode = tool === "move" ? "translate" : tool;
-    if (this.active && !this.active.valid()) this.cancel();
-    if (this.active) return;
+    if (this.active) return this.active.sync();
     this.id = id;
     const entity = id === undefined ? undefined : view.entity(id);
     if (

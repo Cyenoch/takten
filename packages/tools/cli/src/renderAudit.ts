@@ -25,12 +25,34 @@ import { Platform } from "@takten/platform";
 import { Headless, headlessPlatform } from "@takten/platform/headless";
 import {
   Render,
+  lightingPixelError,
+  sameLightingView,
   summarizeRenderDiagnostic,
   type RenderDiagnosticSummary,
   type RenderFrameDiagnostic,
+  type SpatialLightingDiagnostic,
+  type SpatialLightingRequest,
 } from "@takten/render";
 import { CliUsageError, importCode, type ToolHost } from "@takten/tools-host";
-import { Context, Effect, Layer } from "effect";
+import { Context, Effect, Layer, Schema } from "effect";
+
+const nonNegative = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+export const lightingPixel = Schema.Struct({
+  camera: nonNegative,
+  world: Schema.Literals(["game", "presentation"]),
+  seat: Schema.optionalKey(nonNegative),
+  target: Schema.optionalKey(nonNegative),
+  x: nonNegative,
+  y: nonNegative,
+  shadowMap: Schema.optionalKey(Schema.Boolean),
+  light: Schema.optionalKey(
+    Schema.Struct({
+      domain: Schema.Literals([0, 1, 2]),
+      entity: nonNegative,
+      birth: Schema.optionalKey(nonNegative),
+    }),
+  ),
+});
 
 export interface RenderAuditBudgets {
   readonly maxGpuMs?: number;
@@ -38,10 +60,24 @@ export interface RenderAuditBudgets {
   readonly maxBatchBreaks?: number;
   readonly maxTargetBytes?: number;
   readonly maxOver16Fallbacks?: number;
+  readonly maxOmittedLights?: number;
+  readonly maxSuppressedLights?: number;
+  readonly maxStaticShadowRedraws?: number;
+  readonly maxLightUploadBytes?: number;
+  readonly maxLightVisibility?: number;
 }
 
 export type RenderAuditBudgetMetric =
-  "gpuMs" | "draws" | "batchBreaks" | "targetBytes" | "over16FloatFallbacks";
+  | "gpuMs"
+  | "draws"
+  | "batchBreaks"
+  | "targetBytes"
+  | "over16FloatFallbacks"
+  | "omittedLights"
+  | "suppressedLights"
+  | "staticShadowRedraws"
+  | "lightUploadBytes"
+  | "lightVisibility";
 
 export interface RenderAuditBudgetViolation {
   readonly budget: keyof RenderAuditBudgets;
@@ -65,6 +101,8 @@ export interface RenderAuditFrame extends RenderAuditBudgetEvaluation {
   readonly evidence: ReturnType<typeof frameEvidence>;
   readonly diagnostic: RenderFrameDiagnostic;
   readonly summary: RenderDiagnosticSummary;
+  readonly lightingError?: string;
+  readonly captureError?: string;
 }
 
 interface RenderAuditRun {
@@ -83,6 +121,8 @@ export type RenderAuditReport = RenderAuditRun &
 
 export interface AuditRenderOptions {
   readonly rendered?: boolean;
+  readonly lighting?: boolean;
+  readonly lightingPixel?: SpatialLightingRequest["pixel"];
   readonly scene?: SceneSelection;
   readonly steps?: number;
   readonly frames?: number;
@@ -96,11 +136,86 @@ const MAX_UINT32 = 0xffffffff;
 interface BudgetRule {
   readonly budget: keyof RenderAuditBudgets;
   readonly metric: RenderAuditBudgetMetric;
-  readonly actual: (summary: RenderDiagnosticSummary) => number | undefined;
+  readonly actual: (
+    summary: RenderDiagnosticSummary,
+    diagnostic?: RenderFrameDiagnostic,
+    pixel?: SpatialLightingRequest["pixel"],
+  ) => number | undefined;
+}
+
+/** Count per-view work only when every refreshed view supplied that measurement. */
+function sumLighting(
+  diagnostic: RenderFrameDiagnostic | undefined,
+  measure: (lighting: SpatialLightingDiagnostic) => number | undefined,
+) {
+  let total: number | undefined;
+  for (const view of diagnostic?.spatial?.views ?? []) {
+    if (!view.refreshed) continue;
+    const count = view.lighting && measure(view.lighting);
+    if (count === undefined) return;
+    total = (total ?? 0) + count;
+  }
+  return total;
+}
+
+const LIGHTING_RULES: readonly BudgetRule[] = [
+  {
+    budget: "maxOmittedLights",
+    metric: "omittedLights",
+    actual: (_, frame) =>
+      sumLighting(frame, ({ lights }) => lights.filter((l) => l.decision === "budget").length),
+  },
+  {
+    budget: "maxSuppressedLights",
+    metric: "suppressedLights",
+    actual: (_, frame) =>
+      sumLighting(frame, ({ lights }) => lights.filter((l) => l.decision === "occlusion").length),
+  },
+  {
+    budget: "maxStaticShadowRedraws",
+    metric: "staticShadowRedraws",
+    actual: (_, frame) =>
+      sumLighting(frame, ({ lights, shadows }) => {
+        let count = 0;
+        for (const light of lights) {
+          if (light.kind !== "spot" && light.kind !== "point") continue;
+          if (light.decision !== "admitted" || light.shadow !== "mapped") continue;
+          const map = shadows.find(
+            (shadow) => shadow.domain === light.domain && shadow.entity === light.entity,
+          );
+          if (!map) return;
+          if (map.static === "redrawn" || (map.static === "uncached" && map.staticCasters !== 0))
+            count++;
+        }
+        return count;
+      }),
+  },
+  {
+    budget: "maxLightUploadBytes",
+    metric: "lightUploadBytes",
+    actual: (_, frame) => sumLighting(frame, ({ cost }) => cost.uploadBytes),
+  },
+  {
+    budget: "maxLightVisibility",
+    metric: "lightVisibility",
+    actual: (_, frame, request) => {
+      if (!frame || !request || lightingPixelError(request, frame)) return;
+      const pixel = frame.spatial?.views.find((v) => v.refreshed && v.lighting?.pixel)?.lighting
+        ?.pixel;
+      return pixel?.status === "measured" ? pixel.visibleFraction : undefined;
+    },
+  },
+];
+
+/** A whole-frame query can be available even when the driver has no per-pass timestamps. */
+function frameGpuMs(summary: RenderDiagnosticSummary, frame?: RenderFrameDiagnostic) {
+  const ms = frame?.gpuMs;
+  if (summary.backend !== "none" && ms !== undefined && Number.isFinite(ms) && ms >= 0) return ms;
+  return summary.timing.gpu === "measured" ? summary.totalGpuMs : undefined;
 }
 
 const BUDGET_RULES: readonly BudgetRule[] = [
-  { budget: "maxGpuMs", metric: "gpuMs", actual: (summary) => summary.totalGpuMs },
+  { budget: "maxGpuMs", metric: "gpuMs", actual: frameGpuMs },
   { budget: "maxDraws", metric: "draws", actual: (summary) => summary.draws },
   {
     budget: "maxBatchBreaks",
@@ -117,6 +232,7 @@ const BUDGET_RULES: readonly BudgetRule[] = [
     metric: "over16FloatFallbacks",
     actual: (summary) => summary.over16FloatFallbacks.length,
   },
+  ...LIGHTING_RULES,
 ];
 
 function assertNonNegativeInt(name: string, value: number, max = Number.MAX_SAFE_INTEGER): number {
@@ -135,7 +251,14 @@ function normalizeBudgets(budgets: RenderAuditBudgets | undefined): RenderAuditB
   for (const rule of BUDGET_RULES) {
     const limit = budgets[rule.budget];
     if (limit === undefined) continue;
-    normalized[rule.budget] = assertNonNegativeInt(rule.budget, limit);
+    if (rule.budget === "maxLightVisibility") {
+      if (!(limit >= 0 && limit <= 1)) {
+        throw new CliUsageError({
+          message: "[audit-render] maxLightVisibility must be between 0 and 1",
+        });
+      }
+      normalized[rule.budget] = limit;
+    } else normalized[rule.budget] = assertNonNegativeInt(rule.budget, limit);
   }
   return normalized as RenderAuditBudgets;
 }
@@ -144,6 +267,8 @@ function normalizeBudgets(budgets: RenderAuditBudgets | undefined): RenderAuditB
 export function evaluateRenderBudgets(
   summary: RenderDiagnosticSummary,
   budgets: RenderAuditBudgets = {},
+  diagnostic?: RenderFrameDiagnostic,
+  pixel?: SpatialLightingRequest["pixel"],
 ): RenderAuditBudgetEvaluation {
   const normalized = normalizeBudgets(budgets);
   const violations: RenderAuditBudgetViolation[] = [];
@@ -152,7 +277,11 @@ export function evaluateRenderBudgets(
     const limit = normalized[rule.budget];
     if (limit === undefined) continue;
     const actual =
-      summary.backend === "none" && summary.passes === 0 ? undefined : rule.actual(summary);
+      (summary.backend === "none" && summary.passes === 0) ||
+      ((summary.backend === "none" || diagnostic?.captureError) &&
+        (LIGHTING_RULES.includes(rule) || rule.metric === "gpuMs"))
+        ? undefined
+        : rule.actual(summary, diagnostic, pixel);
     if (actual === undefined || actual > limit) {
       violations.push({
         budget: rule.budget,
@@ -174,22 +303,21 @@ export function evaluateRenderBudgets(
   };
 }
 
-function frameEvidence(diagnostic: RenderFrameDiagnostic) {
+function frameEvidence(diagnostic: RenderFrameDiagnostic, summary: RenderDiagnosticSummary) {
   const measured = diagnostic.backend !== "none";
   const work = measured ? "measured" : diagnostic.passes.length ? "estimated" : "unavailable";
-  const timed =
-    measured &&
-    diagnostic.passes.length > 0 &&
-    diagnostic.passes.every(
-      ({ gpuMs }) => gpuMs !== undefined && Number.isFinite(gpuMs) && gpuMs >= 0,
-    );
+  const views = diagnostic.spatial?.views;
   return {
-    gpuMs: timed ? "measured" : "unavailable",
+    gpuMs: summary.totalGpuMs !== undefined ? "measured" : "unavailable",
     draws: work,
     batchBreaks: work,
     over16FloatFallbacks: work,
     uploadBytes: measured ? "measured" : "unavailable",
     spatial: diagnostic.spatial ? work : "unavailable",
+    lighting:
+      measured && views?.some((v) => v.refreshed) && views.every((v) => !v.refreshed || v.lighting)
+        ? "measured"
+        : "unavailable",
     geometryBytes: diagnostic.spatial ? work : "unavailable",
     textureBytes: diagnostic.spatial ? "estimated" : "unavailable",
     targetBytes: work === "unavailable" ? "unavailable" : "estimated",
@@ -203,13 +331,60 @@ function auditSample(
     cameras,
     pending,
     diagnostic,
-  }: DisplayedFrame & { readonly pending: boolean; readonly diagnostic: RenderFrameDiagnostic },
+    backend,
+    deviceGeneration,
+  }: DisplayedFrame & {
+    readonly pending: boolean;
+    readonly diagnostic: RenderFrameDiagnostic;
+    readonly backend: RenderFrameDiagnostic["backend"];
+    readonly deviceGeneration: number;
+  },
   budgets: RenderAuditBudgets,
+  lighting?: SpatialLightingRequest,
 ): RenderAuditFrame {
-  const evidence = frameEvidence(diagnostic);
-  const summary = summarizeRenderDiagnostic(diagnostic);
-  // Only a complete set of timestamped passes gives a frame time.
-  const complete = evidence.gpuMs === "measured" ? summary : { ...summary, totalGpuMs: undefined };
+  let captureError = diagnostic.captureError;
+  if (backend !== "none") {
+    if (
+      diagnostic.backend !== backend ||
+      diagnostic.step !== step ||
+      diagnostic.deviceGeneration !== deviceGeneration ||
+      diagnostic.frame === undefined
+    )
+      captureError = "Diagnostic does not belong to this renderer, device or step";
+    else if (
+      diagnostic.spatial?.views.some(
+        (view) =>
+          view.refreshed &&
+          !cameras.some((camera) => camera.kind === "3d" && sameLightingView(view, camera)),
+      )
+    )
+      captureError = "Diagnostic camera was not displayed by this renderer";
+  }
+  // A headless project can supply submission estimates but cannot attest to GPU work.
+  const measured = backend !== "none" && !captureError;
+  const observed = measured ? diagnostic : { ...diagnostic, backend: "none" as const };
+  const summary = summarizeRenderDiagnostic(observed);
+  const complete = { ...summary, totalGpuMs: measured ? frameGpuMs(summary, observed) : undefined };
+  const evidence = frameEvidence(observed, complete);
+  const evaluation = evaluateRenderBudgets(complete, budgets, observed, lighting?.pixel);
+  let lightingError: string | undefined;
+  if (lighting) {
+    const pixelError = lighting.pixel && lightingPixelError(lighting.pixel, diagnostic);
+    const pixel = diagnostic.spatial?.views.find((view) => view.refreshed && view.lighting?.pixel)
+      ?.lighting?.pixel;
+    if (evidence.lighting !== "measured") {
+      lightingError = captureError ?? "Lighting unavailable for the requested frame";
+    } else if (pixelError) {
+      lightingError = pixelError;
+    } else if (budgets.maxLightVisibility !== undefined && !lighting.pixel) {
+      lightingError = "A visibility budget requires a lighting pixel request";
+    } else if (lighting.pixel && pixel?.status !== "measured") {
+      lightingError =
+        pixel?.status === "unavailable" ? pixel.reason : "Requested pixel view was not refreshed";
+    } else if (lighting.pixel?.shadowMap && pixel?.status === "measured" && !pixel.shadowMap) {
+      lightingError = "No depth preview available for the requested light";
+    }
+  }
   return {
     steps: step,
     hash,
@@ -218,8 +393,75 @@ function auditSample(
     evidence,
     diagnostic,
     summary: complete,
-    ...evaluateRenderBudgets(complete, budgets),
+    ...evaluation,
+    ...(lightingError && { lightingError, ok: false }),
+    ...(backend !== "none" && captureError && { captureError, ok: false }),
   };
+}
+
+function formatLighting(report: SpatialLightingDiagnostic): string[] {
+  const { width, height, projection, lights, shadows, probes, cost, clusters, pixel } = report;
+  const local = lights.filter((l) => l.kind === "point" || l.kind === "spot");
+  const decisions = new Map<string, number>();
+  for (const { decision } of local) decisions.set(decision, (decisions.get(decision) ?? 0) + 1);
+  const counts = Array.from(decisions, ([reason, count]) => reason + "=" + count).join(" ");
+  const path = clusters
+    ? "clustered"
+    : report.directReason
+      ? "direct/" + report.directReason
+      : "direct";
+  const lines = [
+    `      lighting: ${width}x${height} ${projection.kind} ${path} exposure=${report.exposure ?? "n/a"} local=${local.length} ${counts} lightLimit=${report.lightLimit ?? "n/a"} shadowLimit=${report.shadowLimit ?? "n/a"}`,
+    `      costs: viewCompilations=${cost.compilations ?? "n/a"} buildCpuMs=${cost.buildCpuMs?.toFixed(3) ?? "n/a"} tableUploadBytes=${cost.uploadBytes ?? "n/a"} tableBytes=${cost.tableBytes ?? "n/a"} shadowDraws=${cost.shadowDraws ?? "n/a"} shadowBytes=${cost.shadowBytes ?? "n/a"} shadowGpuMs=${cost.shadowGpuMs ?? "n/a"} compositeGpuMs=${cost.compositeGpuMs ?? "n/a"} probeBytes=${cost.probeBytes ?? "n/a"} probeUploadBytes=${cost.probeUploadBytes ?? "n/a"}`,
+  ];
+  for (const light of lights) {
+    if (light.intensity === 0 && light.kind !== "point" && light.kind !== "spot")
+      lines.push(
+        `      ${light.kind} ${light.domain}/${light.entity}: ${light.decision} intensity=0`,
+      );
+  }
+  for (const shadow of shadows) {
+    lines.push(
+      `      shadow ${shadow.domain}/${shadow.entity}: ${shadow.faces}x${shadow.size}px static=${shadow.static} dynamic=${shadow.dynamic} reason=${shadow.reason ?? "n/a"}`,
+    );
+  }
+  if (probes.length) {
+    lines.push(
+      `      probes: ${probes.filter((p) => p.decision === "admitted").length}/${probes.length} admitted`,
+    );
+  }
+  if (pixel?.status === "measured") {
+    const source = pixel.light
+      ? [pixel.light.domain, pixel.light.entity, pixel.light.birth]
+          .filter((part) => part !== undefined)
+          .join("/")
+      : "none";
+    if (pixel.shadowMap)
+      lines.push(`      depth: ${pixel.shadowMap.faces.length} faces at ${pixel.shadowMap.size}px`);
+    lines.push(
+      `      pixel ${pixel.x},${pixel.y}: light=${source} ${pixel.encoding}=${pixel.color.join(",")} delta=${pixel.contribution?.join(",") ?? "n/a"} visibility=${pixel.visibleFraction ?? "n/a"}`,
+    );
+    if (pixel.region) {
+      const { column, row, slice, candidates } = pixel.region;
+      lines.push(
+        `      tile=${column},${row} slice=${slice ?? "all"} localCandidates=${candidates.length}`,
+      );
+    }
+    if (pixel.reference) {
+      const { owner, depth, material, range, cone, facing, receiveShadow, skyVisibility } =
+        pixel.reference;
+      lines.push(
+        `      geometry reference: owner=${owner ? owner.world + "/" + owner.entity : "n/a"} depth=${depth} material=${material} range=${range ?? "n/a"} cone=${cone ?? "n/a"} facing=${facing ?? "n/a"} receiveShadow=${receiveShadow} sky=${skyVisibility ?? "n/a"}`,
+      );
+    }
+    const probe = pixel.reference?.probe;
+    if (probe) {
+      lines.push(
+        `      probe reference ${probe.entity}: weights=${probe.weights.join(",")} irradiance=${probe.irradiance.join(",")}${probe.skipped ? " skipped=" + probe.skipped : ""}`,
+      );
+    }
+  }
+  return lines;
 }
 
 function auditReport(
@@ -279,15 +521,27 @@ export function formatRenderAuditReport(report: RenderAuditReport): readonly str
     `  evidence: draws=${report.evidence.draws} targetBytes=${report.evidence.targetBytes} gpu=${report.evidence.gpuMs}`,
   );
   if (report.pending) lines.push("  content pending for a later frame");
+  if (report.lightingError) lines.push("  lighting: " + report.lightingError);
+  else if (report.captureError) lines.push("  capture: " + report.captureError);
   if (report.diagnostic.spatial) {
     const { views, geometryBytes, textureBytes } = report.diagnostic.spatial;
     lines.push(
       `  spatial: ${report.evidence.spatial} geometryBytes=${geometryBytes} textureBytes=${textureBytes} (${report.evidence.textureBytes}) uploadBytes=${report.diagnostic.stats.uploadBytes}`,
     );
+    if (views.some((view) => view.lighting)) {
+      const { frame, deviceGeneration, resources, stats } = report.diagnostic;
+      lines.push(
+        `  frame=${frame ?? "n/a"} device=${deviceGeneration ?? "n/a"} programsCompiled=${stats.programsCompiled} trackedPeakBytesEstimate=${resources?.estimatedPeakBytes ?? "n/a"}`,
+      );
+      if (report.diagnostic.gpuUnavailable)
+        lines.push(`  GPU timing unavailable: ${report.diagnostic.gpuUnavailable}`);
+    }
     for (const view of views) {
       lines.push(
-        `    ${view.world} camera=${view.camera} target=${view.target ?? "canvas"} refreshed=${view.refreshed} instances=${view.instances} draws=${view.draws}`,
+        `    ${view.world} camera=${view.camera} seat=${view.seat ?? 0} target=${view.target ?? "canvas"} refreshed=${view.refreshed} instances=${view.instances} draws=${view.draws}`,
       );
+      if (view.lighting && report.evidence.lighting === "measured")
+        lines.push(...formatLighting(view.lighting));
     }
   }
   if (summary.topBatchBreaks.length > 0) {
@@ -337,6 +591,12 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
     catch: (error) => error,
   });
 
+  const lighting =
+    options.lighting ||
+    options.lightingPixel ||
+    LIGHTING_RULES.some((rule) => validatedBudgets[rule.budget] !== undefined)
+      ? { pixel: options.lightingPixel }
+      : undefined;
   const project = yield* host.project.current;
   const build = yield* host.service(BuildServiceKey);
   const assetsService = yield* host.service(AssetsServiceKey);
@@ -367,13 +627,13 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
             if (steps > 1) await game.frames({}, steps - 1);
             const samples: RenderAuditFrame[] = [];
             for (let i = 0; i < frames; i++) {
-              const frame = await game.measure(steps + i > 0);
+              const frame = await game.measure(steps + i > 0, lighting);
               if (frame.step !== steps + i) {
                 throw new Error(
                   `[audit-render] requested step ${steps + i}, reached ${frame.step}`,
                 );
               }
-              samples.push(auditSample(frame, validatedBudgets));
+              samples.push(auditSample(frame, validatedBudgets, lighting));
             }
             return auditReport(scene, seed, samples);
           },
@@ -482,9 +742,10 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
           try {
             for (let i = 0; i < frames; i++) {
               if (i > 0) app.step();
-              render.requestFrameDiagnostic();
+              const capture = render.requestFrameDiagnostic(undefined, lighting);
               app.frame(i === 0 ? 0 : app.stepDt);
-              const diagnostic = render.consumeFrameDiagnostic();
+              const diagnostic = capture.consume();
+              capture.cancel();
               if (!diagnostic) {
                 throw new Error(
                   `[audit-render] active Render service (${render.backend}) did not produce a frame diagnostic at step ${steps + i}`,
@@ -495,11 +756,14 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
                   {
                     step: app.stepIndex,
                     hash: app.world.stateHash().toString(16).padStart(8, "0"),
-                    cameras: capturedCameras(render),
+                    cameras: capturedCameras(render, app.world),
+                    backend: "none",
+                    deviceGeneration: render.deviceGeneration,
                     pending: render.pending,
                     diagnostic,
                   },
                   validatedBudgets,
+                  lighting,
                 ),
               );
             }

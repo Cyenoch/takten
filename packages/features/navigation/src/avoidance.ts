@@ -56,14 +56,19 @@ export interface AgentBody extends Body {
   maxNeighbors: number;
 }
 
+interface Walker extends AgentBody {
+  floor: number;
+}
+
 interface ObstacleBody extends Body {
+  floor: number;
   /** Empty for a circle; else (x, y) is its closest point to the agent at hand. */
   outline: readonly number[];
 }
 
 const EMPTY_OUTLINE: readonly number[] = [];
 
-function newAgentBody(): AgentBody {
+function newAgentBody(): Walker {
   return {
     entity: 0 as EntityId,
     x: 0,
@@ -72,6 +77,7 @@ function newAgentBody(): AgentBody {
     vy: 0,
     radius: 0,
     layers: 0,
+    floor: 0,
     priority: 0,
     walking: false,
     jammed: false,
@@ -95,6 +101,7 @@ function newObstacleBody(): ObstacleBody {
     vy: 0,
     radius: 0,
     layers: 0,
+    floor: 0,
     priority: 0,
     walking: false,
     jammed: false,
@@ -120,8 +127,8 @@ export class Avoidance {
     readonly [typeof NavAgent, typeof NavAvoidance, typeof Transform2D]
   >;
   private readonly obstacleQuery: Query<readonly [typeof NavObstacle]>;
-  private readonly bodies: AgentBody[] = [];
-  private readonly byEntity = new Map<EntityId, AgentBody>();
+  private readonly bodies: Walker[] = [];
+  private readonly byEntity = new Map<EntityId, Walker>();
   private obstacles: ObstacleBody[] = [];
   /** Agents by square of the plane, in lists: `head` by square, `next` by agent. */
   private readonly head = new Map<number, number>();
@@ -145,6 +152,7 @@ export class Avoidance {
     const aVx = ac.vx;
     const aVy = ac.vy;
     const aRadius = ac.radius;
+    const aFloor = ac.floor;
     const aStatus = ac.status;
     const aLink = ac.link;
     const aGoalX = ac.goalX;
@@ -186,6 +194,7 @@ export class Avoidance {
       body.vy = vy;
       body.radius = aRadius[aRow]!;
       body.layers = vLayers[vRow]!;
+      body.floor = aFloor[aRow]!;
       body.priority = vPriority[vRow]!;
       body.walking =
         hasNoLink && (status === NAV_MOVING || status === NAV_ARRIVED || vx !== 0 || vy !== 0);
@@ -209,7 +218,7 @@ export class Avoidance {
       head.set(key, i);
     }
     for (let i = 0; i < count; i++) {
-      const b = bodies[i] as AgentBody;
+      const b = bodies[i] as Walker;
       if (!b.jammed) continue;
       this.eachNear(b, (other, gap) => {
         if (!other.idle || other === b || gap > Math.min(b.distance, other.distance)) return;
@@ -230,6 +239,7 @@ export class Avoidance {
       const oVx = oc.vx;
       const oVy = oc.vy;
       const oLayers = oc.layers;
+      const oFloor = oc.floor;
       const oPointCount = oc.pointCount;
       const oRadius = oc.radius;
       for (let i = 0, n = obsSlots.length; i < n; i++) {
@@ -248,6 +258,7 @@ export class Avoidance {
         obs.vy = oVy[oRow]!;
         obs.radius = radius;
         obs.layers = oLayers[oRow]!;
+        obs.floor = oFloor[oRow]!;
         obs.outline = outline;
         this.obstacles.push(obs);
       }
@@ -288,22 +299,23 @@ export class Avoidance {
   }
 
   /** Agents in the squares around a point, with the distance between the centres. */
-  private eachNear({ x, y }: Vec2, visit: (body: AgentBody, gap: number) => void): void {
+  private eachNear({ x, y, floor }: Walker, visit: (body: Walker, gap: number) => void): void {
     const col = Math.floor(x / this.size);
     const row = Math.floor(y / this.size);
     for (let r = row - 1; r <= row + 1; r++) {
       for (let c = col - 1; c <= col + 1; c++) {
         let i = this.head.get(this.square(c, r)) ?? -1;
         for (; i >= 0; i = this.next[i] as number) {
-          const b = this.bodies[i] as AgentBody;
-          visit(b, detHypot(b.x - x, b.y - y));
+          const b = this.bodies[i] as Walker;
+          if (b.floor === floor) visit(b, detHypot(b.x - x, b.y - y));
         }
       }
     }
   }
 
   /** The closest bodies within `distance`; of equals, the one with the lower id. */
-  private findNear({ entity: e, x, y, distance, mask, maxNeighbors: limit }: AgentBody): void {
+  private findNear(self: Walker): void {
+    const { entity: e, x, y, floor, distance, mask, maxNeighbors: limit } = self;
     const { near } = this;
     near.length = 0;
     const add = (body: Body, gap: number) => {
@@ -318,8 +330,9 @@ export class Avoidance {
       while (i > 0 && isCloser(body, gap, near[i - 1] as (typeof near)[number])) i--;
       near.splice(i, 0, { body, distance: gap });
     };
-    this.eachNear({ x, y }, add);
+    this.eachNear(self, add);
     for (const o of this.obstacles) {
+      if (o.floor !== floor) continue;
       if (o.outline.length > 0) {
         // The closest point of the outline stands for all of it.
         if (!closestOnOutline(o.outline, x, y, o)) continue;

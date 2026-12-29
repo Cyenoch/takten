@@ -53,6 +53,8 @@ export interface Seen {
   };
   /** Absent when the game omitted the plugin, false when the chosen client cannot draw it. */
   readonly graphics3D?: boolean;
+  readonly fxaa?: true;
+  readonly smaa?: true;
   readonly entry?: {
     readonly launch: SceneLaunch;
     readonly catalog: readonly {
@@ -66,7 +68,6 @@ export interface Seen {
   readonly pixiRender: readonly {
     readonly stack: string;
     readonly backend: string;
-    readonly aa?: string;
     readonly ssr?: boolean;
   }[];
   readonly defineShader: readonly {
@@ -409,7 +410,12 @@ async function configure(): Promise<void> {
     if (builder.has("graphics3D")) {
       // This runner only configures client targets. Headless inspection and servers skip packaging.
       const capabilities = builder.serviceCapabilities(Render)?.extra;
-      seen = { ...seen, graphics3D: capabilities?.["graphics3D"] === true };
+      seen = {
+        ...seen,
+        graphics3D: capabilities?.["graphics3D"] === true,
+        ...(capabilities?.["fxaa"] && { fxaa: true }),
+        ...(capabilities?.["smaa"] && { smaa: true }),
+      };
     }
     isConfigured = true;
     setTimeout(() => {

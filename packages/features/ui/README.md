@@ -128,7 +128,7 @@ The entry guard blocks activation and its sound. `onPressStart`, `onPressEnd`, a
 The tree is plain objects outside of the World, so `world.snapshot()` / `world.restore()` do not serialize `UiNode`s implicitly:
 
 - **ECS-derived UI state** (`poll`, `pollStore`, `Follow`, `Offscreen`, `onceEvent` with `FloatingNumbers`) automatically recomputes from restored ECS components and signals.
-- **Explicit UI snapshot contract** (`ui.snapshot()`, `ui.restore(snap)`, `ui.registerSnapshotAdapter(key, { capture, restore })`) captures and restores UI-only state for time-travel scrubbing: deterministic `Scroll` offsets (keyed by `focusId`, `label`, or traversal slot), primary and per-seat `focusId` + focus-visible modality, and any widget/overlay/tab state registered via `registerSnapshotAdapter` (auto-unregistered on reactive scope cleanup). `ui.restore(snap)` restores registered adapters first, settles newly mounted trees, and applies scroll offsets and focus targets (deferring once to the next layout pass if ECS-driven panels mount on the next frame).
+- **Explicit UI snapshot contract** (`ui.snapshot()`, `ui.restore(snap)`, `ui.registerSnapshotAdapter(key, { capture, restore })`) captures and restores UI-only state for time-travel scrubbing: deterministic `Scroll` offsets (keyed by `focusId`, `label`, or traversal slot), primary and per-seat `focusId` + focus-visible modality, and any widget/overlay/tab state registered via `registerSnapshotAdapter` (auto-unregistered on reactive scope cleanup). `ui.restore(snap)` restores registered adapters first, settles newly mounted trees, and applies scroll offsets before focus. It checks missing targets once more after the next frame places its followers.
 
 There are two ways to act:
 
@@ -169,7 +169,7 @@ app.onceEvent(
 ```
 
 - **`setConcealed(node, hidden)`** hides or reveals a retained subtree during placement. Its layout space stays reserved and hidden descendants leave hit testing.
-- **`Follow`** stays on a 2D or 3D (`space: "3d"`) entity, socket+offset, or world point between steps and costs no layout.
+- **`Follow`** tracks a 2D or 3D (`space: "3d"`) entity, socket or world point between steps. For a pointer or an already projected point, use `Follow({ space: "screen", at: () => ui.pointer.mousePosition }, reticle)`. Screen positions use viewport UI units. Pass `origin: { x: 0.5, y: 1 }` to align the bottom centre of a label with the point. Each frame samples the target once and moves the drawn box without layout. The subtree stays hidden until placement succeeds. Returning `undefined` hides it again and cancels its active gestures and focus.
 - **`Offscreen`** stands at the inset safe edge of the screen while its 2D or 3D (`space: "3d"`) target is out of view, clears mini-game host capsules, and reports clockwise radians from `+X` and distance in metres via `onDirection`.
 - **`FloatingNumbers`** pools labels without per-hit layout. Use `add` in 2D or `push3D` with a `VisualPoint`, complete `ViewRef`, and `occurrence` in 3D. The optional 3D `offset` displaces the projected label in layer units. Supply `avoid(view)` to reserve screen rectangles in UI units on every projection. Placement accounts for the pop, outline and rise. The pool deduplicates by timeline/view/occurrence, merges per `(view, target, look)` within `merge` and retires the oldest low-priority entries when full. A rollback keeps the surviving `app.onceEvent` contributions to each total. Replacing the timeline clears the pool.
 

@@ -1,6 +1,7 @@
 import { utf8Length } from "@takten/platform";
 
 import { DataReader } from "./dataReader";
+import { fitsOutfitBatch3D, outfitFlags3D } from "./outfit";
 
 export const MODEL_SELECTOR_BYTES = 255;
 
@@ -23,13 +24,153 @@ export interface ModelDescriptor3D {
 
 export interface ModelSelection3D {
   readonly scene?: string;
+  readonly outfit?: number;
+  readonly part?: string;
   readonly clip?: string;
   readonly material?: string;
   readonly blend?: boolean;
 }
 
+/** A named span of final glTF index entries, or vertices for nonindexed triangles. */
+export interface ModelPart3D {
+  readonly part: string;
+  readonly start: number;
+  readonly count: number;
+  /** Show only when every flag is selected. */
+  readonly requires?: number;
+  /** Hide when any of these flags is selected. */
+  readonly coveredBy?: number;
+}
+
+type PrimitiveParts = readonly ModelPart3D[] | undefined;
+const partTables = new WeakMap<ModelDescriptor3D, Map<number, PrimitiveParts[]>>();
+
 function entries(parent: DataReader, key: string): DataReader[] {
   return parent.optional(key, (list) => list.list(), []);
+}
+
+function partName(field: DataReader) {
+  const name = field.string();
+  if (!name.trim() || utf8Length(name) > MODEL_SELECTOR_BYTES)
+    field.fail(`expected a part name of 1–${MODEL_SELECTOR_BYTES} UTF-8 bytes`);
+  return name;
+}
+
+function metadata(source: DataReader) {
+  const extras = source.at("extras");
+  const value = extras.value;
+  return value && typeof value === "object" && !Array.isArray(value) ? extras : undefined;
+}
+
+function elementCount(gltf: DataReader, primitive: DataReader) {
+  const field = primitive.has("indices")
+    ? primitive.at("indices")
+    : primitive.at("attributes").at("POSITION");
+  const count = gltf.at("accessors").item(field.integer(0)).at("count").integer(3);
+  if (count % 3 || primitive.optional("mode", (v) => v.integer(), 4) !== 4)
+    field.fail("named parts require complete triangles");
+  return count;
+}
+
+export function readModelPartRanges3D(list: DataReader, length: number): ModelPart3D[] {
+  const ranges = list.list();
+  if (ranges.length === 0) list.fail("expected at least one named range");
+  let end = 0;
+  const parts = ranges.map((range) => {
+    range.only("part", "start", "count", "requires", "coveredBy");
+    const part = partName(range.at("part"));
+    const start = range.at("start").integer(end, length - 3);
+    if (start % 3) range.at("start").fail("expected a triangle boundary");
+    const count = range.at("count").integer(3, length - start);
+    if (count % 3) range.at("count").fail("expected complete triangles");
+    end = start + count;
+    const requires = range.optional("requires", (field) => field.integer(1, 0xffffffff), 0);
+    const coveredBy = range.optional("coveredBy", (field) => field.integer(1, 0xffffffff), 0);
+    if (requires & coveredBy) range.at("coveredBy").fail("conflicts with required flags");
+    return { part, start, count, ...(requires && { requires }), ...(coveredBy && { coveredBy }) };
+  });
+  if (!fitsOutfitBatch3D(outfitFlags3D(parts)))
+    list.fail("expected at most three flags per outfit batch");
+  return parts;
+}
+
+function primitiveParts(gltf: DataReader, primitive: DataReader): PrimitiveParts {
+  const extras = metadata(primitive);
+  if (!extras) return;
+  if (extras.has("taktenParts")) {
+    const list = extras.at("taktenParts");
+    if (extras.has("taktenPart")) list.fail("choose either taktenPart or taktenParts");
+    return readModelPartRanges3D(list, elementCount(gltf, primitive));
+  }
+  if (extras.has("taktenPart"))
+    return [
+      { part: partName(extras.at("taktenPart")), start: 0, count: elementCount(gltf, primitive) },
+    ];
+  return undefined;
+}
+
+// A descriptor identifies a validated delivery, even when an editor reuses the input JSON.
+function partTable(model: ModelDescriptor3D, path: string) {
+  const cached = partTables.get(model);
+  if (cached) return cached;
+  const gltf = new DataReader(model, path).at("gltf");
+  const meshes = entries(gltf, "meshes").map((mesh) => {
+    const primitives = mesh.at("primitives").list();
+    const ranges = primitives.map((primitive) => primitiveParts(gltf, primitive));
+    return { primitives, ranges, named: ranges.some(Boolean), outfit: ranges.some(outfitFlags3D) };
+  });
+  const parts = new Map<number, PrimitiveParts[]>();
+  for (const [id, node] of entries(gltf, "nodes").entries()) {
+    const extras = metadata(node);
+    const name = extras?.optional("taktenPart", partName, undefined);
+    if (!node.has("mesh")) {
+      if (name) node.at("extras").at("taktenPart").fail("expected a mesh-bearing node");
+      continue;
+    }
+    const mesh = meshes[node.at("mesh").integer(0, meshes.length - 1)]!;
+    if (mesh.outfit && !node.has("skin")) node.at("skin").fail("outfit parts need a skinned node");
+    if (name)
+      parts.set(
+        id,
+        mesh.ranges.map(
+          (ranges, i) =>
+            ranges ?? [{ part: name, start: 0, count: elementCount(gltf, mesh.primitives[i]!) }],
+        ),
+      );
+    else if (mesh.named) parts.set(id, mesh.ranges);
+  }
+  partTables.set(model, parts);
+  return parts;
+}
+
+/** Resolve the mesh-local primitive. GLTFLoader r188 replaces instanced primitives
+ * in their original mesh order, without carrying the primitive association. */
+export function modelPrimitive3D(
+  model: ModelDescriptor3D,
+  node: number,
+  association: number | undefined,
+  instanceChild?: number,
+): number {
+  if (association !== undefined) return association;
+  const gltf = new DataReader(model.gltf, "model");
+  const source = gltf.at("nodes").item(node);
+  if (source.has("extensions") && source.at("extensions").has("EXT_mesh_gpu_instancing")) {
+    const mesh = gltf.at("meshes").item(source.at("mesh").integer(0));
+    const count = mesh.at("primitives").list().length;
+    if (count === 1) return 0;
+    if (instanceChild !== undefined && instanceChild >= 0 && instanceChild < count)
+      return instanceChild;
+  }
+  return source.fail("missing mesh primitive binding");
+}
+
+/** Look up validated ranges by source node and mesh-local primitive. */
+export function modelParts3D(
+  model: ModelDescriptor3D,
+  node: number,
+  primitive: number,
+): readonly ModelPart3D[] | undefined {
+  return partTable(model, "model").get(node)?.[primitive];
 }
 
 function readSelectors(root: DataReader, key: string, definitions: DataReader[]): string[] {
@@ -120,7 +261,7 @@ export function readModelDescriptor3D(path: string, value: unknown): ModelDescri
     bindings.add(name);
   }
   if (root.at("bounds").value !== null) root.at("bounds").fail("expected null for unknown bounds");
-  return {
+  const model: ModelDescriptor3D = {
     version: 1,
     gltf: gltf.value as Record<string, unknown>,
     scenes,
@@ -134,6 +275,8 @@ export function readModelDescriptor3D(path: string, value: unknown): ModelDescri
     }),
     bounds: null,
   };
+  partTable(model, path);
+  return model;
 }
 
 /** Check the selected clone before binding a clip or overriding a material. */
@@ -145,7 +288,16 @@ export function validateModelSelection3D(
   const scene = selection.scene || model.defaultScene;
   const index = model.scenes.indexOf(scene);
   if (index < 0) throw new Error(`${path} Model3D.scene: unknown scene "${scene}"`);
-  if (!selection.clip && selection.material === undefined && !selection.blend) return;
+  if (selection.outfit !== undefined)
+    new DataReader(selection.outfit, path + " Model3D.outfit").integer(0, 0xffffffff);
+  if (
+    !selection.clip &&
+    !selection.part &&
+    !selection.outfit &&
+    selection.material === undefined &&
+    !selection.blend
+  )
+    return;
   const gltf = new DataReader(model.gltf, path);
   const nodes = entries(gltf, "nodes");
   const members = new Set<number>();
@@ -165,6 +317,25 @@ export function validateModelSelection3D(
       if (!members.has(target.integer()))
         target.fail(`clip "${selection.clip}" targets a node outside scene "${scene}"`);
     }
+  }
+  if (selection.outfit) {
+    const table = partTable(model, path);
+    let flags = 0;
+    for (const id of members)
+      for (const parts of table.get(id) ?? []) flags |= outfitFlags3D(parts);
+    const unknown = (selection.outfit & ~flags) >>> 0;
+    if (unknown)
+      throw new Error(`${path} Model3D.outfit: unknown flags ${unknown} in scene "${scene}"`);
+  }
+  if (selection.part) {
+    const table = partTable(model, path);
+    const found = Array.from(members).some((id) =>
+      table.get(id)?.some((ranges) => ranges?.some(({ part }) => part === selection.part)),
+    );
+    if (!found)
+      throw new Error(
+        `${path} Outline3D.part: unknown part "${selection.part}" in scene "${scene}"`,
+      );
   }
   if (selection.material === undefined && !selection.blend) return;
   const slot =

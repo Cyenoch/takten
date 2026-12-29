@@ -12,6 +12,8 @@ export const assetPreviewUrl = (path: string) =>
   materialTextureKind(path) ? `${assetUrl(path)}?preview` : assetUrl(path);
 
 export interface EditorPlatformOptions {
+  /** Keep an embedded game from consuming the author’s keyboard and pointer input. */
+  readonly inputEnabled?: () => boolean;
   readonly models?: Pick<import("./viewport/editModels").EditModels, "text" | "url">;
   /** Select the imported WASM from the same generation as the game script. */
   readonly codeHash?: string;
@@ -172,6 +174,11 @@ export const createPlatform = (
   options: EditorPlatformOptions = {},
 ): Effect.Effect<PlatformApi, never, Scope.Scope> =>
   Effect.gen(function* () {
-    const ctx = yield* Layer.build(webPlatform({ container }));
+    const ctx = yield* Layer.build(
+      webPlatform({
+        container,
+        ...(options.inputEnabled && { inputEnabled: options.inputEnabled }),
+      }),
+    );
     return withEditorDataFiles(Context.get(ctx, Platform), assets, generatedFiles, options);
   });

@@ -3,6 +3,7 @@ import { defineComponent, u32, type EntityId } from "@takten/ecs";
 import { Assets, assetsPlugin } from "@takten/assets";
 import { createApp, type App, type AppOptions } from "@takten/core";
 import {
+  DOWNLOAD_PAUSES,
   downloadError,
   Platform,
   PlatformError,
@@ -33,14 +34,14 @@ import {
   transform3D,
   transformPlugin,
 } from "@takten/transform";
-import { Context, Duration, Effect, Exit, Fiber, Layer, Scope } from "effect";
+import { Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Scope } from "effect";
 import { TestClock } from "effect/testing";
 
 import { withAssetPaths } from "./runtime/assetPaths";
 import { createGameApp } from "./runtime/createGameApp";
 import { runDev } from "./runtime/dev";
 import { RESUME, type HotPage } from "./runtime/hotReload";
-import { runNative } from "./runtime/start/native";
+import { nativeStart, runNative } from "./runtime/start/native";
 import type { Start } from "./runtime/start/start";
 import { startGame } from "./runtime/startGame";
 
@@ -118,6 +119,7 @@ function play(
     draw = () => {},
     kinds = ["texture", "map"],
     render = undefined as StartupRender | undefined,
+    screen = undefined as Start | undefined,
     /** The file that needs `golden.egg`, of a kind that nothing loads. */
     needsEgg = "",
   } = {},
@@ -186,10 +188,11 @@ function play(
   };
   const states: StartState[] = [];
   const start: Start = {
-    texts,
-    show: (state) => void states.push(state),
-    takeOver() {},
-    restart() {},
+    ...(screen ?? { texts, takeOver() {}, restart() {} }),
+    show(state) {
+      states.push(state);
+      screen?.show(state);
+    },
   };
   const fiber = Effect.runForkWith(ctx)(startGame(game, options, start).pipe(Scope.provide(scope)));
   const result = Effect.runPromiseWith(ctx)(Fiber.join(fiber)).then(
@@ -284,7 +287,7 @@ test("completed warmup work advances startup before the first frame", async () =
   expect(start.last()).toEqual({ status: "started" });
 });
 
-test.each(["play", "cancel", "installation error", "setup error", "headless"])(
+test.each(["play", "cancel", "installation error", "setup error", "late load error", "headless"])(
   "spatial startup owns displays and assets through %s",
   async (action) => {
     const registry = new ComponentRegistry()
@@ -306,7 +309,10 @@ test.each(["play", "cancel", "installation error", "setup error", "headless"])(
     const scope = Scope.makeUnsafe();
     openScopes.push(scope);
     const host = headlessForTests({}, scope);
-    const platform = action === "headless" ? host : { ...host, name: "web" };
+    const lateTexture =
+      action === "late load error" ? Deferred.makeUnsafe<void, Error>() : undefined;
+    const platform =
+      action === "headless" ? host : { ...host, name: lateTexture ? "native" : "web" };
     const log: string[] = [];
     let app!: App;
     let source!: EntityId;
@@ -334,7 +340,7 @@ test.each(["play", "cancel", "installation error", "setup error", "headless"])(
       inputs: [],
       configure: (options: AppOptions) =>
         Effect.succeed(
-          createApp(options)
+          createApp({ ...options, maxEntities: 12, presentationEntities: 12 })
             .use(assetsPlugin)
             .use(transform3D())
             .presentationComponent(Look)
@@ -345,11 +351,14 @@ test.each(["play", "cancel", "installation error", "setup error", "headless"])(
             })
             .startup((active) => {
               app = active;
-              app.get(Assets).setLoader("texture", {
-                load: (path) =>
-                  Effect.sync(() => {
+              const assets = app.get(Assets);
+              assets.setLoader("texture", {
+                load: (path) => {
+                  if (lateTexture && path === "late.png") return Deferred.await(lateTexture);
+                  return Effect.sync(() => {
                     log.push("load " + path);
-                  }),
+                  });
+                },
                 unload: () => {
                   log.push("release");
                 },
@@ -364,6 +373,10 @@ test.each(["play", "cancel", "installation error", "setup error", "headless"])(
                   context.onCleanup(() => setups.push("cleanup"));
                   onInitialPresentation(context, () => setups.push("late"));
                   if (action === "setup error") throw new Error("broken setup");
+                  if (lateTexture) {
+                    assets.declare("texture", "unused.png");
+                    assets.byPath("texture", "late.png");
+                  }
                 });
               });
               app.onFrameStart(() => log.push("input"));
@@ -377,12 +390,12 @@ test.each(["play", "cancel", "installation error", "setup error", "headless"])(
             }),
         ),
     };
+    const roomOptions = { ...options, documents: { [FILE]: room } };
+    const start = lateTexture
+      ? startGame(game, roomOptions, nativeStart())
+      : createGameApp(game, { ...roomOptions, app: {} }).pipe(Effect.asVoid);
     const fiber = Effect.runFork(
-      createGameApp(game, {
-        ...options,
-        app: { maxEntities: 12, presentationEntities: 12 },
-        documents: { [FILE]: room },
-      }).pipe(Effect.provideService(Platform, platform), Scope.provide(scope)),
+      start.pipe(Effect.provideService(Platform, platform), Scope.provide(scope)),
     );
     const result = Effect.runPromise(Fiber.join(fiber));
     if (action === "headless") {
@@ -405,6 +418,14 @@ test.each(["play", "cancel", "installation error", "setup error", "headless"])(
       expect(log).toEqual(["load sign.png", "bind"]);
       if (action === "cancel") {
         await Effect.runPromise(Fiber.interrupt(fiber));
+      } else if (lateTexture) {
+        finish.resolve();
+        await settle();
+        host.clock.advance(16);
+        await settle();
+        expect(log).not.toContain("frame");
+        Deferred.doneUnsafe(lateTexture, Effect.fail(new Error("invalid texture")));
+        await expect(result).rejects.toThrow("late.png");
       } else {
         finish.resolve();
         await result;
@@ -783,7 +804,58 @@ test("a hidden game ignores host frames and resumes without simulating backgroun
   expect(counts.drawn).toBe(drawn + 1);
 });
 
+test.each(["a.png", "room.map"])(
+  "native startup reports %s as broken and releases the app without waiting for input",
+  async (file) => {
+    const start = play(
+      (path) => {
+        if (path === file) throw new Error("invalid data");
+      },
+      { screen: nativeStart() },
+    );
+    await start.wait(1);
+    expect(start.counts).toMatchObject({ drawn: 0, disposed: 1 });
+    expect(await start.result).toContain(`"${file}" failed to load: invalid data`);
+    expect(start.failed()).toEqual({
+      status: "failed",
+      problem: {
+        reason: "brokenFile",
+        text: "Failed to load asset",
+        detail: expect.stringContaining(file),
+      },
+    });
+  },
+);
+
+test("a native startup storage failure returns to the host without a retry prompt", async () => {
+  const start = play(
+    () => {
+      throw downloadError("storage", "no space for the game");
+    },
+    { screen: nativeStart() },
+  );
+  await start.wait(1);
+  expect(start.failed()).not.toHaveProperty("retry");
+  expect(await start.result).toBe("no space for the game");
+});
+
+test.each(["engine.wasm", "a.png"])(
+  "native exhausts one automatic retry window for %s, then fails without prompting",
+  async (file) => {
+    const start = play((path) => (path === file ? offline() : undefined), {
+      screen: nativeStart(),
+    });
+    await start.wait(70);
+    expect(start.failed().problem.reason).toBe("network");
+    expect(start.failed()).not.toHaveProperty("retry");
+    expect(start.asked.filter((path) => path === file)).toHaveLength(1 + DOWNLOAD_PAUSES.length);
+    expect(start.counts).toMatchObject({ drawn: 0, disposed: file === "engine.wasm" ? 0 : 1 });
+    expect(await start.result).toContain("no answer");
+  },
+);
+
 test("a native window keeps polling for focus and quit after losing focus", async () => {
+  const screen = nativeStart();
   const events = [
     [NATIVE_EVENT.Focus, 0, 0, 0],
     [NATIVE_EVENT.Focus, 1, 0, 0],
@@ -817,9 +889,9 @@ test("a native window keeps polling for focus and quit after losing focus", asyn
       game,
       { ...options, documents: { [FILE]: { ...scene, entities: [] } } },
       {
-        texts,
-        takeOver() {},
+        ...screen,
         show(state) {
+          screen.show(state);
           if (state.status === "started") started = true;
         },
       },

@@ -9,6 +9,7 @@ import {
 import { composePageRgba, maxRectsPacker, sharpImageBackend } from "@takten/atlas/plugin";
 import { affine3D, type Affine3D } from "@takten/math";
 import { VoxelLimitError, type VoxelMesh } from "@takten/voxel/mesh";
+import { gltfAffine } from "./gltfGeometry";
 import { measureVoxelGlb } from "./voxelCost";
 import type { VoxelBinding } from "./voxelRig";
 
@@ -103,23 +104,6 @@ function matrix(m: Affine3D) {
   ];
 }
 
-function affine(m: number[]): Affine3D {
-  return {
-    m00: m[0]!,
-    m01: m[4]!,
-    m02: m[8]!,
-    m03: m[12]!,
-    m10: m[1]!,
-    m11: m[5]!,
-    m12: m[9]!,
-    m13: m[13]!,
-    m20: m[2]!,
-    m21: m[6]!,
-    m22: m[10]!,
-    m23: m[14]!,
-  };
-}
-
 // Validate stored float32 positions in model space. A whole part can shift
 // without collapsing a triangle, including with a single full-weight joint.
 function checkRest(
@@ -131,9 +115,9 @@ function checkRest(
   const tolerance = 0.0001;
   const inverse = binding?.skin.getInverseBindMatrices();
   const transforms = nodes.map((node, slot) => {
-    const world = affine(node.getWorldMatrix());
+    const world = gltfAffine(node.getWorldMatrix());
     return inverse
-      ? affine3D.multiply(world, world, affine(inverse.getElement(slot, [] as number[])))
+      ? affine3D.multiply(world, world, gltfAffine(inverse.getElement(slot, [] as number[])))
       : world;
   });
   const restored = { x: 0, y: 0, z: 0 };

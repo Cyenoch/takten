@@ -1,6 +1,7 @@
-import { Animations, AnimationStateMachine } from "@takten/animation";
+import { Animations, AnimationStateMachine, TIMELINE_SUFFIX } from "@takten/animation";
 import {
   compileClip,
+  compileTimelineData,
   compileMachine,
   machineClipRefs,
   compileSkin,
@@ -11,11 +12,14 @@ import {
 import { withoutUnknownSequences } from "@takten/animation/editing";
 import { Assets } from "@takten/assets";
 import type { App } from "@takten/core";
-import { DocumentError } from "@takten/scene";
+import { DocumentError, isObject } from "@takten/scene";
 import { Effect, Layer } from "effect";
 import { createElement } from "react";
 
 import { definePlugin, EditorServiceKey, t, type DataFiles, type ItemName } from "../../client/api";
+import { sequenceWords } from "../../client/messages/sequence";
+import { newSequence } from "./sequenceEditing";
+import { SequenceView } from "./sequenceView";
 import { ClipEditing, openModelInAnimationEditing } from "./editing";
 import { Button } from "../../ui";
 import { fieldKey } from "./fieldKey";
@@ -115,6 +119,46 @@ export const animationPlugin = definePlugin({
             if (app.tryGet(Animations)) put(app, path, content as never, options);
           },
         });
+        if (editor.project.dataKinds.some((kind) => kind.suffix === TIMELINE_SUFFIX)) {
+          yield* editor.fileKind(
+            {
+              files: TIMELINE_SUFFIX,
+              asset: "timeline",
+              title: sequenceWords.title,
+              icon: "camera",
+              matches(file) {
+                const doc = editor.connection.state.data.get(file);
+                return isObject(doc) && isObject(doc["spatial"]);
+              },
+              view: SequenceView,
+              create: {
+                path: editor.assetFileOf("sequences/sequence"),
+                templates: [
+                  {
+                    title: sequenceWords.newFile,
+                    get document() {
+                      const target = editor.project.startTarget ?? editor.project.startScene;
+                      const rate = Math.round(
+                        1 / (editor.view.state.current?.app.stepDt ?? 1 / 60),
+                      );
+                      return newSequence(
+                        target,
+                        rate,
+                      ) as unknown as import("@takten/commands").DataRoot;
+                    },
+                  },
+                ],
+              },
+            },
+            owner,
+          );
+          yield* editor.dataFiles(
+            files(TIMELINE_SUFFIX, (app, path, content) => {
+              app.get(Animations).replaceTimeline(path, compileTimelineData(content, path));
+            }),
+            owner,
+          );
+        }
         const { titles } = t.animation;
         yield* editor.fileKind(
           {

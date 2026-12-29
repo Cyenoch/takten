@@ -1,8 +1,18 @@
 //! Resident spatial resources. A view consumes the same command and upload streams as 2D.
-use super::{DrawCmd, GpuState, TextureEntry, TextureSource, clamp_scissor};
+mod decals;
+mod inspection;
+mod outlines;
+mod post;
+mod shadows;
+
+use super::{
+    DrawCmd, GpuState, HeldCameras, PassFilter, TextureEntry, TextureSource, clamp_scissor,
+};
+use shadows::{LocalShadows, ShadowLayout};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     num::NonZeroU64,
+    sync::Arc,
 };
 use wgpu::util::{BufferInitDescriptor, DeviceExt, TextureBlitter, TextureBlitterBuilder};
 use wgpu::*;
@@ -18,29 +28,47 @@ const READ_COLOR: u32 = 32;
 const READ_DEPTH: u32 = 64;
 const READS: u32 = READ_COLOR | READ_DEPTH;
 const STREAM_MESH: u32 = 1 << 31;
+const INSPECT_SURFACE: u32 = 1 << 28;
+const INSPECT_GEOMETRY: u32 = 1 << 27;
+const LIGHT_COUNT: u32 = INSPECT_GEOMETRY - 1;
 
 struct Mesh {
+    revision: u64,
+    layout: u32,
+    binding: VertexBinding,
+    joints: Box<[u16]>,
     vertices: BindGroup,
     indices: Buffer,
     range: std::ops::Range<u32>,
     base_vertex: i32,
 }
 
+fn vertex_stride(layout: u32) -> usize {
+    (36 + (layout & 1) * 16
+        + ((layout >> 1) & 1) * 24
+        + ((layout >> 2) & 1) * 24
+        + ((layout >> 3) & 1) * 4
+        + ((layout >> 4) & 1) * 4) as usize
+}
+
 fn validate_mesh(vertices: &[u8], indices: &[u8], layout: u32) -> Result<u32, String> {
-    let stride = 36 + (layout & 1) * 16 + ((layout >> 1) & 1) * 24 + ((layout >> 2) & 1) * 24;
-    if layout > 7 || vertices.is_empty() || !vertices.len().is_multiple_of(stride as usize) {
+    let stride = vertex_stride(layout);
+    if layout > 31 || vertices.is_empty() || !vertices.len().is_multiple_of(stride) {
         return Err(format!(
             "invalid vertex layout {layout} or byte length {}",
             vertices.len()
         ));
     }
+    validate_indices(vertices.len() / stride, indices)
+}
+
+fn validate_indices(count: usize, indices: &[u8]) -> Result<u32, String> {
     if indices.is_empty() || !indices.len().is_multiple_of(12) {
         return Err(format!(
             "expected indexed triangles, received {} bytes",
             indices.len()
         ));
     }
-    let count = vertices.len() / stride as usize;
     for &bytes in indices.as_chunks::<4>().0 {
         let index = u32::from_le_bytes(bytes);
         if index as usize >= count {
@@ -48,6 +76,58 @@ fn validate_mesh(vertices: &[u8], indices: &[u8], layout: u32) -> Result<u32, St
         }
     }
     u32::try_from(indices.len() / 4).map_err(|_| "too many indices".into())
+}
+
+#[derive(Default)]
+struct Influences {
+    ids: [u16; 4],
+    count: u8,
+}
+
+#[derive(Clone, Default)]
+struct VertexBinding {
+    count: usize,
+    skin: Option<Arc<[Influences]>>,
+}
+
+impl VertexBinding {
+    fn new(vertices: &[u8], layout: u32) -> Self {
+        let stride = vertex_stride(layout);
+        let skin = (layout & 1 != 0).then(|| {
+            vertices
+                .chunks_exact(stride)
+                .map(|vertex| {
+                    let ids = vertex[36..44].as_chunks::<2>().0;
+                    let weights = vertex[44..52].as_chunks::<2>().0;
+                    let mut result = Influences::default();
+                    for (&joint, &weight) in ids.iter().zip(weights) {
+                        if weight != [0; 2] {
+                            result.ids[result.count as usize] = u16::from_le_bytes(joint);
+                            result.count += 1;
+                        }
+                    }
+                    result
+                })
+                .collect()
+        });
+        Self {
+            count: vertices.len() / stride,
+            skin,
+        }
+    }
+
+    // A newly selected index set may reference different shadow-casting joints.
+    fn joints(&self, indices: &[u8]) -> Box<[u16]> {
+        let Some(skin) = &self.skin else {
+            return Box::default();
+        };
+        let mut joints = BTreeSet::<u16>::new();
+        for &bytes in indices.as_chunks::<4>().0 {
+            let influence = &skin[u32::from_le_bytes(bytes) as usize];
+            joints.extend(&influence.ids[..influence.count as usize]);
+        }
+        joints.into_iter().collect()
+    }
 }
 
 // A transient mesh points at two words between its packed vertices and indices.
@@ -77,6 +157,7 @@ struct Layouts {
     mesh: BindGroupLayout,
     geometry: PipelineLayout,
     fullscreen: PipelineLayout,
+    composite: BindGroupLayout,
     shadow: PipelineLayout,
 }
 
@@ -154,8 +235,23 @@ impl Layouts {
                 sampled(5, false, false),
                 sampled(6, true, false),
                 sampler_layout(7, false),
-                sampled(8, false, false),
                 sampled(9, false, true),
+                sampled(10, true, true),
+                sampled(11, true, true),
+                binding(12, ShaderStages::FRAGMENT, storage),
+                sampled(13, false, true),
+            ],
+        });
+        let composite = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("spatial composite inputs"),
+            entries: &[
+                sampled(5, false, false),
+                sampled(6, true, false),
+                sampler_layout(7, false),
+                sampled(8, false, false),
+                sampled(16, false, false),
+                sampled(17, false, false),
+                sampler_layout(18, false),
             ],
         });
         let slots: Vec<_> = (0..7)
@@ -197,6 +293,7 @@ impl Layouts {
             mesh,
             geometry,
             fullscreen,
+            composite,
             shadow,
         }
     }
@@ -275,6 +372,24 @@ fn pipeline(
     color: Option<(TextureFormat, u32)>,
     depth_stencil: Option<DepthStencilState>,
 ) -> RenderPipeline {
+    pipeline_stages(
+        device,
+        layout,
+        (shader, vertex),
+        (shader, fragment),
+        color,
+        depth_stencil,
+    )
+}
+
+fn pipeline_stages(
+    device: &Device,
+    layout: &PipelineLayout,
+    (vs, vertex): (&ShaderModule, &str),
+    (fs, fragment): (&ShaderModule, &str),
+    color: Option<(TextureFormat, u32)>,
+    depth_stencil: Option<DepthStencilState>,
+) -> RenderPipeline {
     let targets = [
         color.map(|(format, mode)| ColorTargetState {
             format,
@@ -282,7 +397,7 @@ fn pipeline(
             write_mask: ColorWrites::ALL,
         }),
         color
-            .filter(|(format, _)| *format == COLOR)
+            .filter(|(format, _)| *format == COLOR && depth_stencil.is_some())
             .map(|(_, mode)| ColorTargetState {
                 format: SILHOUETTE,
                 blend: None,
@@ -298,13 +413,13 @@ fn pipeline(
         label: Some(fragment),
         layout: Some(layout),
         vertex: VertexState {
-            module: shader,
+            module: vs,
             entry_point: Some(vertex),
             buffers: &[],
             compilation_options: Default::default(),
         },
         fragment: Some(FragmentState {
-            module: shader,
+            module: fs,
             entry_point: Some(fragment),
             compilation_options: Default::default(),
             targets: &targets[..targets.iter().flatten().count()],
@@ -317,7 +432,12 @@ fn pipeline(
     })
 }
 
-type Pipelines = [Option<RenderPipeline>; 7];
+struct Pipelines {
+    color: [Option<RenderPipeline>; 7],
+    outline: Option<RenderPipeline>,
+    sun: RenderPipeline,
+    local: RenderPipeline,
+}
 const ALL_MODES: u32 = (1 << 7) - 1;
 
 fn program_pipelines(
@@ -326,7 +446,7 @@ fn program_pipelines(
     layouts: &Layouts,
     modes: u32,
 ) -> Pipelines {
-    std::array::from_fn(|mode| {
+    let color = std::array::from_fn(|mode| {
         if modes & (1 << mode) == 0 {
             return None;
         }
@@ -339,7 +459,34 @@ fn program_pipelines(
             Some((COLOR, mode as u32)),
             Some(depth_state(mode == 0, CompareFunction::GreaterEqual)),
         ))
-    })
+    });
+    let shadow = |vertex| {
+        pipeline(
+            device,
+            shader,
+            &layouts.shadow,
+            vertex,
+            "shadowFragment",
+            None,
+            Some(depth_state(true, CompareFunction::LessEqual)),
+        )
+    };
+    Pipelines {
+        color,
+        outline: (modes & 1 != 0).then(|| {
+            pipeline(
+                device,
+                shader,
+                &layouts.shadow,
+                "outlineVertex",
+                "outlineFragment",
+                Some((outlines::FIELD, 0)),
+                Some(depth_state(true, CompareFunction::GreaterEqual)),
+            )
+        }),
+        sun: shadow("shadowVertex"),
+        local: shadow("localShadowVertex"),
+    }
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -349,33 +496,51 @@ struct MaterialKey {
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
-struct ViewKey {
+struct TargetKey {
     width: u32,
     height: u32,
+    shadow: u32,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct ViewKey {
+    target: TargetKey,
     sky: u32,
     environment: u32,
-    shadow: u32,
     baked_shadow: u32,
+    local: Option<ShadowLayout>,
+    probes: u32,
+    decals: u64,
 }
 
 // Store one resolved record per draw. The frame buffer can also contain large
 // palettes and vertex streams, so its byte offsets make poor table indices.
 struct PreparedDraw {
     mesh: u32,
+    first_index: u32,
+    index_count: u32,
     first: u32,
     count: u32,
     flags: u32,
     program: u32,
+    shadow_program: u32,
     material: MaterialKey,
 }
 
 struct PreparedView {
+    prepare_decals: u32,
     key: ViewKey,
+    destination: u32,
     byte_offset: u32,
+    face_offset: u32,
+    force_full: bool,
+    lights: LightTable,
     x: u32,
     y: u32,
     reads: u32,
     draws: std::ops::Range<usize>,
+    selection: Option<outlines::Selection>,
+    post: post::Plan,
 }
 
 // Keep room for changes in visibility. Only scan the cache after significant
@@ -402,17 +567,28 @@ struct Targets {
     shadow: TextureView,
     opaque_color: Option<TextureView>,
     opaque_depth: Option<TextureView>,
+}
+
+struct SceneBindings {
+    probes: Buffer,
     lighting: BindGroup,
     transparent: Option<BindGroup>,
-    composite: BindGroup,
+}
+
+pub(super) struct Frame<'a> {
+    pub buffer: &'a Buffer,
+    pub custom: &'a BindGroup,
+    pub cmds: &'a [DrawCmd],
+    pub data: &'a [u8],
+    pub filter: PassFilter,
 }
 
 pub(super) struct Spatial {
     layouts: Layouts,
+    outlines: outlines::Outlines,
     programs: HashMap<u32, Pipelines>,
     sky: RenderPipeline,
-    composite: RenderPipeline,
-    shadow: RenderPipeline,
+    post: post::Post,
     meshes: HashMap<u32, Mesh>,
     streams: HashMap<u32, Mesh>,
     stream_group: BindGroup,
@@ -420,18 +596,23 @@ pub(super) struct Spatial {
     samplers: HashMap<u32, Sampler>,
     shadow_sampler: Sampler,
     image_pipeline: RenderPipeline,
+    decal_pipeline: RenderPipeline,
+    decals: HashMap<u64, decals::DecalPages>,
     material_images: HashMap<u32, TextureView>,
     color_downsample: TextureBlitter,
     data_downsample: TextureBlitter,
     fallback_depth: TextureView,
+    fallback_array: TextureView,
+    probes: HashMap<u32, Buffer>,
     frame_buffer: Buffer,
+    frame_bytes: u64,
     frame_group: BindGroup,
     draws: Vec<PreparedDraw>,
     views: HashMap<usize, PreparedView>,
-    targets: HashMap<ViewKey, Targets>,
-    // Offscreen cameras may skip submissions between refreshes. Keep one
-    // layout per destination and share its scratch images across equal views.
-    offscreen: HashMap<u32, ViewKey>,
+    targets: HashMap<TargetKey, Targets>,
+    scenes: HashMap<ViewKey, SceneBindings>,
+    shadows: HashMap<ShadowLayout, LocalShadows>,
+    casters: shadows::Casters,
 }
 
 fn texture(
@@ -556,6 +737,7 @@ impl GpuState {
         }
         if let Some(set) = self.spatial.as_ref().and_then(|s| s.programs.get(&program)) {
             if set
+                .color
                 .iter()
                 .enumerate()
                 .any(|(i, p)| p.is_none() && modes & (1 << i) != 0)
@@ -617,6 +799,8 @@ impl GpuState {
         }
         let index_count =
             validate_mesh(vertices, indices, layout).map_err(|e| format!("mesh {id}: {e}"))?;
+        let binding = VertexBinding::new(vertices, layout);
+        let joints = binding.joints(indices);
         let scope = self.device.push_error_scope(ErrorFilter::Validation);
         let vertex_buffer = self.device.create_buffer_init(&BufferInitDescriptor {
             label: Some("spatial vertices"),
@@ -632,10 +816,64 @@ impl GpuState {
         if let Some(error) = pollster::block_on(scope.pop()) {
             return Err(format!("mesh {id}: {error}"));
         }
+        self.resource_revision += 1;
         spatial.meshes.insert(
             id,
             Mesh {
+                revision: self.resource_revision,
+                layout,
+                binding,
+                joints,
                 vertices,
+                indices,
+                range: 0..index_count,
+                base_vertex: 0,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn upload_spatial_indices(
+        &mut self,
+        id: u32,
+        source: u32,
+        indices: &[u8],
+    ) -> Result<(), String> {
+        let spatial = self
+            .spatial
+            .as_mut()
+            .ok_or("spatial renderer is not prepared")?;
+        if id & STREAM_MESH != 0 || spatial.meshes.contains_key(&id) {
+            return Err(format!("reserved or live spatial mesh ID {id}"));
+        }
+        let original = spatial
+            .meshes
+            .get(&source)
+            .ok_or_else(|| format!("mesh {id}: unknown source mesh {source}"))?;
+        if indices.len() as u64 > self.device.limits().max_buffer_size {
+            return Err(format!("mesh {id} exceeds device limits"));
+        }
+        let index_count = validate_indices(original.binding.count, indices)
+            .map_err(|e| format!("mesh {id} from {source}: {e}"))?;
+        let joints = original.binding.joints(indices);
+        let scope = self.device.push_error_scope(ErrorFilter::Validation);
+        let indices = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("spatial indices"),
+            contents: indices,
+            usage: BufferUsages::INDEX,
+        });
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            return Err(format!("mesh {id}: {error}"));
+        }
+        self.resource_revision += 1;
+        spatial.meshes.insert(
+            id,
+            Mesh {
+                revision: self.resource_revision,
+                layout: original.layout,
+                binding: original.binding.clone(),
+                joints,
+                vertices: original.vertices.clone(),
                 indices,
                 range: 0..index_count,
                 base_vertex: 0,
@@ -650,6 +888,48 @@ impl GpuState {
         }
     }
 
+    pub fn upload_spatial_probes(&mut self, id: u32, data: &[u8]) -> Result<(), String> {
+        let spatial = self
+            .spatial
+            .as_mut()
+            .ok_or("spatial renderer is not prepared")?;
+        if spatial.probes.contains_key(&id) {
+            return Err(format!("reserved or live spatial probe buffer {id}"));
+        }
+        // Eight volumes, at most 4096 samples of 111 vec4 rows each.
+        let limit = self
+            .device
+            .limits()
+            .max_storage_buffer_binding_size
+            .min(8 * 4096 * 111 * 16);
+        if data.is_empty() || !data.len().is_multiple_of(16) || data.len() as u64 > limit {
+            return Err(format!(
+                "spatial probe buffer {id}: expected complete vec4 rows up to {limit} bytes, got {}",
+                data.len()
+            ));
+        }
+        let scope = self.device.push_error_scope(ErrorFilter::Validation);
+        let buffer = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("spatial probe coefficients"),
+            contents: data,
+            usage: BufferUsages::STORAGE,
+        });
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            return Err(format!("spatial probe buffer {id}: {error}"));
+        }
+        spatial.probes.insert(id, buffer);
+        Ok(())
+    }
+
+    pub fn destroy_spatial_probes(&mut self, id: u32) {
+        if id != 0
+            && let Some(spatial) = &mut self.spatial
+        {
+            // Submitted bindings retain their buffer through the last screenshot.
+            spatial.probes.remove(&id);
+        }
+    }
+
     pub fn dispose_spatial(&mut self) {
         self.spatial = None;
     }
@@ -659,7 +939,6 @@ impl Spatial {
     fn new(host: &GpuState, shader: &ShaderModule) -> Self {
         let device = &host.device;
         let buffer = &host.globals_buf;
-        let format = host.config.format;
         let layouts = Layouts::new(device);
         let image_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("spatial image preparation"),
@@ -675,6 +954,20 @@ impl Spatial {
             Some((TextureFormat::Rgba8Unorm, 0)),
             None,
         );
+        let decal_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("spatial decal page preparation"),
+            bind_group_layouts: &[Some(&layouts.frame), None, Some(&host.tex_bgl)],
+            immediate_size: 0,
+        });
+        let decal_pipeline = pipeline(
+            device,
+            shader,
+            &decal_layout,
+            "fullscreenVertex",
+            "decalPageFragment",
+            Some((TextureFormat::Rgba8UnormSrgb, 0)),
+            None,
+        );
         let sky = pipeline(
             device,
             shader,
@@ -684,24 +977,25 @@ impl Spatial {
             Some((COLOR, 0)),
             Some(depth_state(false, CompareFunction::GreaterEqual)),
         );
-        let composite = pipeline(
+        let fallback_depth = texture(
             device,
-            shader,
-            &layouts.fullscreen,
-            "fullscreenVertex",
-            "compositeFragment",
-            Some((format, 1)),
-            None,
+            "empty depth",
+            DEPTH,
+            1,
+            1,
+            TextureUsages::RENDER_ATTACHMENT,
         );
-        let shadow = pipeline(
-            device,
-            shader,
-            &layouts.shadow,
-            "shadowVertex",
-            "shadowFragment",
-            None,
-            Some(depth_state(true, CompareFunction::LessEqual)),
-        );
+        let outlines = outlines::Outlines::new(device, shader, &fallback_depth);
+        let composite_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("spatial composite"),
+            bind_group_layouts: &[
+                Some(&layouts.frame),
+                Some(&layouts.composite),
+                Some(&outlines.layout),
+            ],
+            immediate_size: 0,
+        });
+        let post = post::Post::new(host, shader, &composite_layout);
         let shadow_sampler = device.create_sampler(&SamplerDescriptor {
             label: Some("spatial shadow comparison"),
             compare: Some(CompareFunction::LessEqual),
@@ -710,19 +1004,33 @@ impl Spatial {
             ..Default::default()
         });
         let samplers = HashMap::from([(0, sampler(device, 0)), (1, sampler(device, 1))]);
+        let fallback_array = fallback_depth
+            .texture()
+            .create_view(&TextureViewDescriptor {
+                dimension: Some(TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+        let empty_probes = device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("empty spatial probes"),
+            contents: &[0; 16],
+            usage: BufferUsages::STORAGE,
+        });
         Self {
             programs: HashMap::from([(0, program_pipelines(device, shader, &layouts, ALL_MODES))]),
             frame_group: layouts.frame_group(device, buffer),
             frame_buffer: buffer.clone(),
+            frame_bytes: 0,
             stream_group: layouts.mesh_group(device, buffer),
             streams: HashMap::new(),
             layouts,
+            outlines,
             sky,
-            composite,
-            shadow,
+            post,
             shadow_sampler,
             samplers,
             image_pipeline,
+            decal_pipeline,
+            decals: HashMap::new(),
             material_images: HashMap::new(),
             color_downsample: TextureBlitterBuilder::new(device, TextureFormat::Rgba8UnormSrgb)
                 .sample_type(FilterMode::Linear)
@@ -730,18 +1038,15 @@ impl Spatial {
             data_downsample: TextureBlitterBuilder::new(device, TextureFormat::Rgba8Unorm)
                 .sample_type(FilterMode::Linear)
                 .build(),
-            fallback_depth: texture(
-                device,
-                "empty depth",
-                DEPTH,
-                1,
-                1,
-                TextureUsages::RENDER_ATTACHMENT,
-            ),
+            fallback_depth,
+            fallback_array,
+            probes: HashMap::from([(0, empty_probes)]),
             meshes: HashMap::new(),
             materials: HashMap::new(),
             targets: HashMap::new(),
-            offscreen: HashMap::new(),
+            scenes: HashMap::new(),
+            shadows: HashMap::new(),
+            casters: shadows::Casters::default(),
             views: HashMap::new(),
             draws: Vec::new(),
         }
@@ -853,11 +1158,39 @@ impl Spatial {
 
     pub(super) fn forget_texture(&mut self, id: u32) {
         self.material_images.remove(&id);
+        self.decals.retain(|_, pages| !pages.uses(id));
+        self.views
+            .retain(|_, view| view.key.decals == 0 || self.decals.contains_key(&view.key.decals));
         self.materials.retain(|key, _| !key.textures.contains(&id));
-        self.targets
+        self.scenes
             .retain(|key, _| key.sky != id && key.environment != id && key.baked_shadow != id);
-        self.offscreen
-            .retain(|output, key| *output != id && self.targets.contains_key(key));
+        self.shadows.retain(|layout, _| layout.destination != id);
+        self.views
+            .retain(|_, view| view.destination != id && !view.post.samples(id));
+        self.retire_attachments();
+    }
+
+    // Only the current submission is replayable. Held cameras keep their
+    // cached depth, but need no private HDR targets or old probe bindings.
+    fn retire_attachments(&mut self) {
+        self.outlines.retain(&self.views);
+        self.post.retain(&self.views);
+        self.decals
+            .retain(|id, _| self.views.values().any(|view| view.key.decals == *id));
+        self.targets
+            .retain(|key, _| self.views.values().any(|view| view.key.target == *key));
+        self.scenes
+            .retain(|key, _| self.views.values().any(|view| view.key == *key));
+    }
+
+    // A failed command stream may already have allocated several views. They
+    // cannot be replayed, and repeated invalid frames must not pin their depth.
+    pub(super) fn discard_frame(&mut self) {
+        self.views.clear();
+        self.shadows.retain(|_, depth| depth.is_submitted());
+        self.retire_attachments();
+        self.streams.clear();
+        self.draws.clear();
     }
 
     fn material(
@@ -915,31 +1248,12 @@ impl Spatial {
         Ok(())
     }
 
-    fn view_targets(
-        &self,
-        device: &Device,
-        textures: &HashMap<u32, TextureEntry>,
-        key: ViewKey,
-        reads: u32,
-    ) -> Result<Targets, String> {
-        let ViewKey {
+    fn view_targets(&self, device: &Device, key: TargetKey, reads: u32, inspect: bool) -> Targets {
+        let TargetKey {
             width,
             height,
-            sky,
-            environment,
             shadow,
-            baked_shadow,
         } = key;
-        if baked_shadow != 0 {
-            let entry = textures
-                .get(&baked_shadow)
-                .ok_or_else(|| format!("missing Light3D.bakedShadow texture {baked_shadow}"))?;
-            validate_baked_shadow(baked_shadow, entry.source, entry.texture.size())?;
-        }
-        // The reserved white texel supplies an unused array view when no field is active.
-        let baked = image_view(textures, baked_shadow, false, true)?;
-        let sky = image_view(textures, sky, true, false)?;
-        let environment = image_view(textures, environment, true, false)?;
         let shadow = if shadow > 0 {
             texture(
                 device,
@@ -960,7 +1274,7 @@ impl Spatial {
                 width,
                 height,
                 TextureUsages::RENDER_ATTACHMENT
-                    | if reads & bit != 0 {
+                    | if reads & bit != 0 || (inspect && bit == READ_COLOR) {
                         TextureUsages::COPY_SRC
                     } else {
                         TextureUsages::empty()
@@ -975,7 +1289,12 @@ impl Spatial {
             SILHOUETTE,
             width,
             height,
-            TextureUsages::RENDER_ATTACHMENT,
+            TextureUsages::RENDER_ATTACHMENT
+                | if inspect {
+                    TextureUsages::COPY_SRC
+                } else {
+                    TextureUsages::empty()
+                },
         );
         let opaque_color = (reads & READ_COLOR != 0).then(|| {
             texture(
@@ -997,34 +1316,7 @@ impl Spatial {
                 TextureUsages::COPY_DST,
             )
         });
-        let group = |color, depth, mask| {
-            device.create_bind_group(&BindGroupDescriptor {
-                label: Some("spatial scene"),
-                layout: &self.layouts.scene,
-                entries: &[
-                    image(0, &sky),
-                    image(1, &environment),
-                    sampling(2, &self.samplers[&1]),
-                    image(3, &shadow),
-                    sampling(4, &self.shadow_sampler),
-                    image(5, color),
-                    image(6, depth),
-                    sampling(7, &self.samplers[&0]),
-                    image(8, mask),
-                    image(9, &baked),
-                ],
-            })
-        };
-        let lighting = group(&sky, &self.fallback_depth, &sky);
-        let transparent = (reads != 0).then(|| {
-            group(
-                opaque_color.as_ref().unwrap_or(&sky),
-                opaque_depth.as_ref().unwrap_or(&self.fallback_depth),
-                &sky,
-            )
-        });
-        let composite = group(&color, &depth, &silhouette);
-        Ok(Targets {
+        Targets {
             reads,
             color,
             depth,
@@ -1032,9 +1324,77 @@ impl Spatial {
             shadow,
             opaque_color,
             opaque_depth,
+        }
+    }
+
+    fn scene_bindings(
+        &self,
+        device: &Device,
+        textures: &HashMap<u32, TextureEntry>,
+        key: ViewKey,
+        targets: &Targets,
+        probes: &Buffer,
+    ) -> Result<SceneBindings, String> {
+        let baked_shadow = key.baked_shadow;
+        if baked_shadow != 0 {
+            let entry = textures
+                .get(&baked_shadow)
+                .ok_or_else(|| format!("missing Light3D.bakedShadow texture {baked_shadow}"))?;
+            validate_baked_shadow(baked_shadow, entry.source, entry.texture.size())?;
+        }
+        // The reserved white texel supplies an unused array view when no field is active.
+        let baked = image_view(textures, baked_shadow, false, true)?;
+        let decals = self
+            .decals
+            .get(&key.decals)
+            .map_or(&baked, |pages| &pages.view);
+        let sky = image_view(textures, key.sky, true, false)?;
+        let environment = image_view(textures, key.environment, true, false)?;
+        let local = key.local.map(|layout| &self.shadows[&layout]);
+        let point = local
+            .and_then(|depth| depth.point.as_ref())
+            .unwrap_or(&self.fallback_array);
+        let spot = local
+            .and_then(|depth| depth.spot.as_ref())
+            .unwrap_or(&self.fallback_array);
+        let group = |color, depth| {
+            device.create_bind_group(&BindGroupDescriptor {
+                label: Some("spatial scene"),
+                layout: &self.layouts.scene,
+                entries: &[
+                    image(0, &sky),
+                    image(1, &environment),
+                    sampling(2, &self.samplers[&1]),
+                    image(3, &targets.shadow),
+                    sampling(4, &self.shadow_sampler),
+                    image(5, color),
+                    image(6, depth),
+                    sampling(7, &self.samplers[&0]),
+                    image(9, &baked),
+                    image(10, point),
+                    image(11, spot),
+                    BindGroupEntry {
+                        binding: 12,
+                        resource: probes.as_entire_binding(),
+                    },
+                    image(13, decals),
+                ],
+            })
+        };
+        let lighting = group(&sky, &self.fallback_depth);
+        let transparent = (targets.reads != 0).then(|| {
+            group(
+                targets.opaque_color.as_ref().unwrap_or(&sky),
+                targets
+                    .opaque_depth
+                    .as_ref()
+                    .unwrap_or(&self.fallback_depth),
+            )
+        });
+        Ok(SceneBindings {
+            probes: probes.clone(),
             lighting,
             transparent,
-            composite,
         })
     }
 
@@ -1042,12 +1402,19 @@ impl Spatial {
         &mut self,
         device: &Device,
         queue: &Queue,
-        buffer: &Buffer,
-        textures: &HashMap<u32, TextureEntry>,
-        cmds: &[DrawCmd],
-        data: &[u8],
+        textures: &mut HashMap<u32, TextureEntry>,
+        resource_revision: &mut u64,
+        Frame {
+            buffer,
+            custom,
+            cmds,
+            data,
+            filter,
+        }: Frame<'_>,
     ) -> Result<(), String> {
+        self.frame_bytes = data.len() as u64;
         if self.frame_buffer != *buffer {
+            self.post.custom_group = custom.clone();
             self.frame_group = self.layouts.frame_group(device, buffer);
             self.stream_group = self.layouts.mesh_group(device, buffer);
             self.frame_buffer = buffer.clone();
@@ -1067,8 +1434,18 @@ impl Spatial {
                     ..
                 } if view.is_none() => {
                     destination = tex_id;
-                    if should_clear && tex_id != 0 {
-                        self.offscreen.remove(&tex_id);
+                    if should_clear
+                        && tex_id != 0
+                        && let Some(target) = textures.get_mut(&tex_id)
+                    {
+                        target.mark_written(resource_revision);
+                    }
+                }
+                // A camera can sample a render target before a later pass in
+                // this same frame overwrites it. Advance revisions in draw order.
+                DrawCmd::DrawIndexed { .. } if view.is_none() && destination != 0 => {
+                    if let Some(target) = textures.get_mut(&destination) {
+                        target.mark_written(resource_revision);
                     }
                 }
                 DrawCmd::BeginSpatial {
@@ -1078,30 +1455,114 @@ impl Spatial {
                     w,
                     h,
                 } if view.is_none() => {
+                    if destination != 0
+                        && textures
+                            .get(&destination)
+                            .is_none_or(|entry| entry.source != TextureSource::RenderTarget)
+                    {
+                        return Err(format!(
+                            "camera at {byte_offset}: missing render target {destination}"
+                        ));
+                    }
                     let words = block(data, byte_offset)?;
                     let shadow = f32::from_bits(words[63]) as u32;
                     if w == 0 || h == 0 || w.max(h).max(shadow) > max_edge {
                         return Err(format!("invalid spatial target {w}x{h}, shadow {shadow}"));
                     }
+                    let lights = LightTable::read(data, words)?;
+                    let (decals, prepare_decals) = if filter.includes(destination) {
+                        self.decal_pages(device, textures, data, words, destination)?
+                    } else {
+                        (0, 0)
+                    };
                     let key = ViewKey {
-                        width: w,
-                        height: h,
+                        target: TargetKey {
+                            width: w,
+                            height: h,
+                            shadow,
+                        },
                         sky: words[35],
                         environment: words[39],
-                        shadow,
-                        baked_shadow: baked_shadow_id(data, words)?,
+                        baked_shadow: lights.baked_texture,
+                        local: None,
+                        probes: 0,
+                        decals,
                     };
+                    self.casters.clear();
                     view = Some((
                         index,
                         PreparedView {
+                            prepare_decals,
                             key,
+                            destination,
                             byte_offset,
+                            face_offset: 0,
+                            force_full: false,
+                            lights,
                             x,
                             y,
                             reads: 0,
                             draws: self.draws.len()..self.draws.len(),
+                            selection: None,
+                            post: post::Plan::read(data, words, key.target, destination, textures)
+                                .map_err(|error| format!("camera at {byte_offset}: {error}"))?,
                         },
                     ));
+                }
+                DrawCmd::LocalShadows {
+                    byte_offset,
+                    faces,
+                    point_faces,
+                    point_size,
+                    camera,
+                    generation,
+                    force_full,
+                } => {
+                    let (start, active) = view
+                        .as_mut()
+                        .ok_or("local shadows outside a spatial view")?;
+                    if index != *start + 1 {
+                        return Err(
+                            "local shadows must immediately follow the spatial camera".into()
+                        );
+                    }
+                    let layout = ShadowLayout {
+                        destination,
+                        camera,
+                        generation,
+                        faces,
+                        point_faces,
+                        point_size,
+                    };
+                    if self
+                        .views
+                        .values()
+                        .any(|view| view.key.local == Some(layout))
+                    {
+                        return Err(format!(
+                            "camera {camera}: repeated local shadow owner for target {destination}"
+                        ));
+                    }
+                    layout.validate(data, byte_offset)?;
+                    active.key.local = Some(layout);
+                    active.face_offset = byte_offset;
+                    active.force_full = force_full;
+                }
+                DrawCmd::SpatialProbes { id } => {
+                    let (start, active) = view.as_mut().ok_or("probes outside a spatial view")?;
+                    if index != *start + 1 + usize::from(active.key.local.is_some()) {
+                        return Err(
+                            "spatial probes must follow the spatial camera and local shadows"
+                                .into(),
+                        );
+                    }
+                    if !self.probes.contains_key(&id) {
+                        return Err(format!(
+                            "camera at {}: unknown probe buffer {id}",
+                            active.byte_offset
+                        ));
+                    }
+                    active.key.probes = id;
                 }
                 DrawCmd::DrawSpatial {
                     mesh,
@@ -1117,6 +1578,10 @@ impl Spatial {
                         {
                             let (base_vertex, range) = stream_ranges(data, mesh)?;
                             slot.insert(Mesh {
+                                revision: 0,
+                                layout: 0,
+                                binding: VertexBinding::default(),
+                                joints: Box::default(),
                                 vertices: self.stream_group.clone(),
                                 indices: buffer.clone(),
                                 range,
@@ -1134,14 +1599,31 @@ impl Spatial {
                             "mesh {mesh}: invalid spatial instance range or blend"
                         ));
                     }
-                    active.reads |= flags & READS;
+                    if flags & SHADOW_ONLY == 0 {
+                        active.reads |= flags & READS;
+                    }
+                    let faces = active.key.local.map_or(0, |layout| layout.faces);
+                    if (flags >> 8) >> faces != 0 {
+                        return Err(format!(
+                            "mesh {mesh}: shadow face mask exceeds {faces} faces"
+                        ));
+                    }
                     let words = block(data, material_offset)?;
+                    let [first_mark, marks, _, foliage] = surface_inputs(data, words)?;
+                    let origins = instance_origins(data, words, first, count)?;
+                    if marks != 0 && filter.includes(destination) {
+                        let pages = self
+                            .decals
+                            .get(&active.key.decals)
+                            .ok_or("missing decal page table")?;
+                        decals::validate_marks(data, first_mark, marks, pages.count())?;
+                    }
                     let program = words[40];
                     let mode = (flags & BLEND) as usize;
                     if self
                         .programs
                         .get(&program)
-                        .is_none_or(|set| set[mode].is_none())
+                        .is_none_or(|set| set.color[mode].is_none())
                     {
                         return Err(format!(
                             "mesh {mesh}: unprepared program {program} mode {mode}"
@@ -1152,31 +1634,89 @@ impl Spatial {
                         samplers: words[39],
                     };
                     self.material(device, queue, textures, material)?;
-                    self.draws.push(PreparedDraw {
+                    let geometry = if mesh & STREAM_MESH != 0 {
+                        &self.streams[&mesh]
+                    } else {
+                        &self.meshes[&mesh]
+                    };
+                    let draw = PreparedDraw {
                         mesh,
+                        first_index: geometry.range.start,
+                        index_count: geometry.range.end - geometry.range.start,
                         first,
                         count,
                         flags,
                         program,
+                        shadow_program: shadows::depth_program(words),
                         material,
-                    });
+                    };
+                    if flags >> 8 != 0 {
+                        self.casters.add(
+                            data,
+                            active,
+                            &draw,
+                            shadows::DepthInputs {
+                                material: words,
+                                material_offset,
+                                foliage,
+                                origins,
+                            },
+                            geometry,
+                            textures,
+                        )?;
+                    }
+                    self.draws.push(draw);
                 }
-                DrawCmd::EndSpatial => {
+                DrawCmd::EndSpatial {
+                    palette,
+                    styles,
+                    spans,
+                    jump,
+                } => {
                     let (start, mut prepared) =
                         view.take().ok_or("unexpected end of spatial view")?;
+                    if !filter.includes(destination) {
+                        self.draws.truncate(prepared.draws.start);
+                        continue;
+                    }
                     prepared.draws.end = self.draws.len();
                     let key = prepared.key;
+                    if palette != 0 {
+                        let selection = outlines::Selection::read(
+                            data,
+                            &self.draws[prepared.draws.clone()],
+                            palette,
+                            styles,
+                            spans,
+                            jump,
+                        )
+                        .map_err(|error| format!("camera at {}: {error}", prepared.byte_offset))?;
+                        self.outlines.prepare(device, key.target, &selection);
+                        prepared.selection = Some(selection);
+                    }
                     let reads = prepared.reads;
+                    if let Some(layout) = key.local {
+                        let depth = self
+                            .shadows
+                            .entry(layout)
+                            .or_insert_with(|| LocalShadows::new(device, layout));
+                        depth.prepare(device, &prepared, data, &mut self.casters)?;
+                    }
                     // Visibility of a refractive surface can change every frame. Grow the
                     // snapshots once per target and copy only what this view samples.
-                    let existing = self.targets.get(&key);
+                    let existing = self.targets.get(&key.target);
                     if existing.is_none_or(|t| reads & !t.reads != 0) {
                         let needed = reads | existing.map_or(0, |t| t.reads);
-                        let targets = self.view_targets(device, textures, key, needed)?;
-                        self.targets.insert(key, targets);
+                        let targets = self.view_targets(device, key.target, needed, false);
+                        self.scenes.retain(|scene, _| scene.target != key.target);
+                        self.post.forget_target(key.target);
+                        self.targets.insert(key.target, targets);
                     }
-                    if destination != 0 && textures.contains_key(&destination) {
-                        self.offscreen.insert(destination, key);
+                    if destination != 0 {
+                        textures
+                            .get_mut(&destination)
+                            .unwrap()
+                            .mark_written(resource_revision);
                     }
                     self.views.insert(start, prepared);
                 }
@@ -1187,11 +1727,43 @@ impl Spatial {
         if view.is_some() {
             return Err("unterminated spatial view".into());
         }
-        self.targets.retain(|key, _| {
-            self.views.values().any(|view| view.key == *key)
-                || self.offscreen.values().any(|layout| layout == key)
-        });
+        for view in self.views.values() {
+            let key = view.key;
+            self.post.prepare(
+                device,
+                &self.layouts.composite,
+                &self.samplers[&0],
+                &view.post,
+                &self.targets[&key.target],
+                textures,
+            )?;
+            let probes = &self.probes[&key.probes];
+            if self
+                .scenes
+                .get(&key)
+                .is_none_or(|scene| scene.probes != *probes)
+            {
+                let scene =
+                    self.scene_bindings(device, textures, key, &self.targets[&key.target], probes)?;
+                self.scenes.insert(key, scene);
+            }
+        }
         Ok(())
+    }
+
+    pub(super) fn submitted(&mut self, held: HeldCameras<'_>) {
+        self.retire_attachments();
+        self.shadows.retain(|layout, depth| {
+            if self
+                .views
+                .values()
+                .any(|view| view.key.local == Some(*layout))
+            {
+                depth.submitted();
+                return true;
+            }
+            layout.destination != 0 && held.contains(layout.camera, layout.generation)
+        });
     }
 
     fn draw_geometry(
@@ -1203,9 +1775,6 @@ impl Spatial {
         let mut bound_mesh = None;
         let mut bound_material = None;
         let mut bound_program = None;
-        if phase == Phase::Shadow {
-            pass.set_pipeline(&self.shadow);
-        }
         for draw in draws {
             if !phase.includes(draw.flags) {
                 continue;
@@ -1216,15 +1785,25 @@ impl Spatial {
                 count,
                 flags,
                 program,
+                shadow_program,
                 material: key,
+                ..
             } = *draw;
+            let program = match phase {
+                Phase::Shadow | Phase::Local(..) => shadow_program,
+                _ => program,
+            };
             let mode = (flags & BLEND) as usize;
-            if phase != Phase::Shadow && bound_program != Some((program, mode)) {
-                pass.set_pipeline(
-                    self.programs[&program][mode]
+            if bound_program != Some((program, mode)) {
+                let pipelines = &self.programs[&program];
+                pass.set_pipeline(match phase {
+                    Phase::Shadow => &pipelines.sun,
+                    Phase::Local(..) => &pipelines.local,
+                    Phase::Outline => pipelines.outline.as_ref().expect("validated outline draw"),
+                    _ => pipelines.color[mode]
                         .as_ref()
                         .expect("validated spatial pipeline"),
-                );
+                });
                 bound_program = Some((program, mode));
             }
             if bound_material != Some(key) {
@@ -1249,7 +1828,7 @@ impl Spatial {
                 bound_mesh = Some(mesh);
             }
             pass.draw_indexed(
-                geometry.range.clone(),
+                draw.first_index..draw.first_index + draw.index_count,
                 geometry.base_vertex,
                 first..first + count,
             );
@@ -1259,25 +1838,52 @@ impl Spatial {
 
     pub(super) fn encode(
         &self,
+        device: &Device,
         encoder: &mut CommandEncoder,
         target: &TextureView,
         load: LoadOp<Color>,
-        size: (u32, u32),
         command_start: usize,
+        filter: PassFilter,
     ) -> Result<(), String> {
         let view = self
             .views
             .get(&command_start)
             .ok_or("missing spatial view")?;
         let key = view.key;
-        let reads = view.reads;
-        let offset = view.byte_offset;
+        if view.prepare_decals != 0 && filter != PassFilter::SurfaceOnly {
+            self.encode_decals(device, encoder, key.decals, view.prepare_decals);
+        }
         let draws = &self.draws[view.draws.clone()];
         let targets = self
             .targets
-            .get(&key)
+            .get(&key.target)
             .ok_or("spatial inputs released before replay")?;
-        if key.shadow > 0 {
+        let scene = self
+            .scenes
+            .get(&key)
+            .ok_or("spatial lighting released before replay")?;
+        if let Some(layout) = key.local {
+            self.shadows[&layout].encode(encoder, self, view, draws)?;
+        }
+        self.draw_sun(encoder, view, targets)?;
+        self.draw_color(
+            encoder,
+            view,
+            targets,
+            scene,
+            &self.frame_group,
+            Output::Lit,
+        )?;
+        self.encode_post(encoder, view, target, load)
+    }
+
+    fn draw_sun(
+        &self,
+        encoder: &mut CommandEncoder,
+        view: &PreparedView,
+        targets: &Targets,
+    ) -> Result<(), String> {
+        if view.key.target.shadow > 0 {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("spatial shadow"),
                 color_attachments: &[],
@@ -1287,9 +1893,24 @@ impl Spatial {
                 )),
                 ..Default::default()
             });
-            pass.set_bind_group(0, &self.frame_group, &[offset]);
-            self.draw_geometry(&mut pass, draws, Phase::Shadow)?;
+            pass.set_bind_group(0, &self.frame_group, &[view.byte_offset]);
+            self.draw_geometry(&mut pass, &self.draws[view.draws.clone()], Phase::Shadow)?;
         }
+        Ok(())
+    }
+
+    fn draw_color(
+        &self,
+        encoder: &mut CommandEncoder,
+        view: &PreparedView,
+        targets: &Targets,
+        scene: &SceneBindings,
+        frame: &BindGroup,
+        output: Output,
+    ) -> Result<(), String> {
+        let draws = &self.draws[view.draws.clone()];
+        let offset = view.byte_offset;
+        let reads = view.reads;
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("spatial color"),
@@ -1309,22 +1930,27 @@ impl Spatial {
                 )),
                 ..Default::default()
             });
-            pass.set_bind_group(0, &self.frame_group, &[offset]);
-            pass.set_bind_group(1, &targets.lighting, &[]);
-            pass.set_pipeline(&self.sky);
-            pass.draw(0..3, 0..1);
+            pass.set_bind_group(0, frame, &[offset]);
+            pass.set_bind_group(1, &scene.lighting, &[]);
+            match output {
+                Output::Lit => {
+                    pass.set_pipeline(&self.sky);
+                    pass.draw(0..3, 0..1);
+                }
+                Output::Surface { x, y } => pass.set_scissor_rect(x, y, 1, 1),
+            }
             self.draw_geometry(
                 &mut pass,
                 draws,
-                if reads == 0 {
+                if reads == 0 && output == Output::Lit {
                     Phase::All
                 } else {
                     Phase::Opaque
                 },
             )?;
         }
-        if reads != 0 {
-            let group = targets
+        if reads != 0 && output == Output::Lit {
+            let group = scene
                 .transparent
                 .as_ref()
                 .expect("prepared snapshot bindings");
@@ -1350,44 +1976,125 @@ impl Spatial {
                 depth_stencil_attachment: Some(depth_attachment(&targets.depth, LoadOp::Load)),
                 ..Default::default()
             });
-            pass.set_bind_group(0, &self.frame_group, &[offset]);
+            pass.set_bind_group(0, frame, &[offset]);
             pass.set_bind_group(1, group, &[]);
             self.draw_geometry(&mut pass, draws, Phase::Transparent)?;
-        }
-        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some("spatial composite"),
-            color_attachments: &[Some(color_attachment(target, load))],
-            ..Default::default()
-        });
-        if let Some((x, y, w, h)) =
-            clamp_scissor(view.x, view.y, key.width, key.height, size.0, size.1)
-        {
-            pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
-            pass.set_scissor_rect(x, y, w, h);
-            pass.set_pipeline(&self.composite);
-            pass.set_bind_group(0, &self.frame_group, &[offset]);
-            pass.set_bind_group(1, &targets.composite, &[]);
-            pass.draw(0..3, 0..1);
         }
         Ok(())
     }
 }
 
-// Light offsets count vec4 rows. Each light has four rows; the last word
-// is the resident array handle, zero for every light without a field.
-fn baked_shadow_id(data: &[u8], view: &[u32; 64]) -> Result<u32, String> {
-    let start = view[42] as usize * 16;
-    let count = (view[43] & 0x3fff_ffff) as usize;
-    let lights: &[[u32; 16]] = data
-        .get(start..start + count * 64)
-        .and_then(|bytes| bytemuck::try_cast_slice(bytes).ok())
-        .ok_or_else(|| format!("invalid spatial light range at {start} for {count} lights"))?;
-    let mut fields = lights.iter().map(|light| light[15]).filter(|id| *id != 0);
-    let id = fields.next().unwrap_or(0);
-    if fields.next().is_some() {
-        return Err("multiple Light3D.bakedShadow sources in one view".into());
+// Keep offsets and ownership, not a second copy of the submitted light data.
+struct LightTable {
+    start: u64,
+    flags: u32,
+    first_local: u32,
+    sun: Option<u32>,
+    baked: Option<u32>,
+    baked_texture: u32,
+}
+
+impl LightTable {
+    fn read(data: &[u8], view: &[u32; 64]) -> Result<Self, String> {
+        if view[43] & (INSPECT_SURFACE | INSPECT_GEOMETRY) != 0 {
+            return Err("camera sets the reserved surface inspection flag".into());
+        }
+        let start = view[42] as usize * 16;
+        let count = view[43] & LIGHT_COUNT;
+        let lights: &[[u32; 16]] = data
+            .get(start..start + count as usize * 64)
+            .and_then(|bytes| bytemuck::try_cast_slice(bytes).ok())
+            .ok_or_else(|| format!("invalid spatial light range at {start} for {count} lights"))?;
+        let mut table = Self {
+            start: start as u64,
+            flags: view[43],
+            first_local: count,
+            sun: (f32::from_bits(view[63]) > 0.0).then(|| f32::from_bits(view[62]) as u32),
+            baked: None,
+            baked_texture: 0,
+        };
+        for (i, light) in lights.iter().enumerate() {
+            if f32::from_bits(light[7]) >= 3.0 {
+                table.first_local = table.first_local.min(i as u32);
+            }
+            if light[15] != 0 {
+                if table.baked.is_some() {
+                    return Err("multiple Light3D.bakedShadow sources in one view".into());
+                }
+                table.baked = Some(i as u32);
+                table.baked_texture = light[15];
+            }
+        }
+        Ok(table)
     }
-    Ok(id)
+}
+
+const BEND_SIZE: usize = 256;
+const BEND_ROW_BYTES: usize = BEND_SIZE * 2;
+
+// A material may span several draws with different shadow masks or meshes.
+fn instance_origins<'a>(
+    data: &'a [u8],
+    material: &[u32; 64],
+    first: u32,
+    count: u32,
+) -> Result<&'a [[u32; 4]], String> {
+    if material[44] == 0 {
+        return Ok(&[]);
+    }
+    let relative = first.checked_sub(material[45]).ok_or_else(|| {
+        format!(
+            "instance {first} precedes the first spatial origin {}",
+            material[45]
+        )
+    })?;
+    let start = (material[44] as usize + relative as usize) * 16;
+    data.get(start..start + count as usize * 16)
+        .and_then(|bytes| bytemuck::try_cast_slice(bytes).ok())
+        .ok_or_else(|| format!("invalid spatial origins for {count} instances at {first}"))
+}
+
+fn surface_inputs(data: &[u8], material: &[u32; 64]) -> Result<[u32; 4], String> {
+    let at = material[46] as usize * 16;
+    if at == 0 {
+        return Ok([0; 4]);
+    }
+    let inputs: [u32; 4] = data
+        .get(at..at + 16)
+        .and_then(|row| bytemuck::try_from_bytes(row).ok())
+        .copied()
+        .ok_or_else(|| format!("invalid spatial surface inputs at {at}"))?;
+    let [first, count, weather, foliage] = inputs;
+    let rows = data.len() / 16;
+    if (first == 0) != (count == 0) || first as usize + count as usize > rows {
+        return Err(format!(
+            "invalid spatial decal range at row {first} for {count} marks"
+        ));
+    }
+    // The weather grid has two header rows and 60 x 60 packed scalars.
+    if weather != 0 && weather as usize + 902 > rows {
+        return Err(format!("invalid spatial weather field at row {weather}"));
+    }
+    if foliage != 0 {
+        // Motion, mask, wind and origin. The last two words select a contiguous
+        // strip of the shared RG8 field, or both zero when no contact is active.
+        let start = foliage as usize * 16;
+        let profile: &[u32; 16] = data
+            .get(start..start + 64)
+            .and_then(|bytes| bytemuck::try_from_bytes(bytes).ok())
+            .ok_or_else(|| format!("invalid spatial foliage at row {foliage}"))?;
+        let bend = profile[14] as usize;
+        let first_z = (profile[15] & 0xffff) as usize;
+        let height = (profile[15] >> 16) as usize;
+        if (bend == 0 && profile[15] != 0)
+            || (bend != 0 && height == 0)
+            || first_z + height > BEND_SIZE
+            || bend * 16 + height * BEND_ROW_BYTES > data.len()
+        {
+            return Err(format!("invalid spatial bend field at row {bend}"));
+        }
+    }
+    Ok(inputs)
 }
 
 fn block(data: &[u8], offset: u32) -> Result<&[u32; 64], String> {
@@ -1401,8 +2108,16 @@ fn block(data: &[u8], offset: u32) -> Result<&[u32; 64], String> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum Output {
+    Lit,
+    Surface { x: u32, y: u32 },
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Shadow,
+    Local(u32, shadows::Group),
+    Outline,
     All,
     Opaque,
     Transparent,
@@ -1413,8 +2128,16 @@ impl Phase {
         let visible = flags & SHADOW_ONLY == 0;
         match self {
             Self::Shadow => flags & CAST != 0,
+            Self::Local(mask, group) => {
+                flags & mask != 0
+                    && match group {
+                        shadows::Group::All => true,
+                        shadows::Group::Static => flags & shadows::STATIC != 0,
+                        shadows::Group::Moving => flags & shadows::STATIC == 0,
+                    }
+            }
             Self::All => visible,
-            Self::Opaque => visible && flags & (BLEND | READS) == 0,
+            Self::Opaque | Self::Outline => visible && flags & (BLEND | READS) == 0,
             Self::Transparent => visible && flags & (BLEND | READS) != 0,
         }
     }
@@ -1448,13 +2171,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn instance_origins_follow_each_draw_in_a_shared_material() {
+        let mut material = [0u32; 64];
+        let data = [
+            [0u32; 4],
+            [0, 0, 0, 0.25f32.to_bits()],
+            [0, 0, 0, (-0.75f32).to_bits()],
+        ];
+        let bytes = bytemuck::cast_slice(&data);
+        assert!(
+            instance_origins(bytes, &material, 20, 2)
+                .unwrap()
+                .is_empty()
+        );
+        material[44] = 1;
+        material[45] = 20;
+        assert_eq!(
+            instance_origins(bytes, &material, 21, 1).unwrap(),
+            &data[2..]
+        );
+        assert!(instance_origins(bytes, &material, 19, 1).is_err());
+        assert!(instance_origins(bytes, &material, 21, 2).is_err());
+        material[44] = u32::MAX;
+        assert!(instance_origins(bytes, &material, 21, 1).is_err());
+    }
+
+    #[test]
+    fn surface_extensions_require_complete_frame_ranges() {
+        let mut data = [0u32; 925 * 4];
+        let read = |words: &[u32]| {
+            surface_inputs(bytemuck::cast_slice(words), words[..64].try_into().unwrap())
+        };
+        assert_eq!(read(&data), Ok([0; 4]));
+        data[46] = 16;
+        data[64..68].copy_from_slice(&[17, 2, 19, 921]);
+        assert_eq!(read(&data), Ok([17, 2, 19, 921]));
+        assert!(read(&data[..921 * 4 - 1]).unwrap_err().contains("weather"));
+        data[66] = 0;
+        assert!(
+            read(&data[..data.len() - 1])
+                .unwrap_err()
+                .contains("foliage")
+        );
+        data[924 * 4 + 2] = 925;
+        assert!(read(&data).unwrap_err().contains("bend"));
+        data[924 * 4 + 3] = 256 << 16;
+        let mut field = data.to_vec();
+        field.resize(data.len() + 256 * 256 / 2, 0x80808080);
+        assert_eq!(read(&field), Ok([17, 2, 0, 921]));
+        assert!(
+            read(&field[..field.len() - 1])
+                .unwrap_err()
+                .contains("bend")
+        );
+        data[67] = 0;
+        data[65] = u32::MAX;
+        assert!(read(&data).is_err());
+        data[46] = u32::MAX;
+        assert!(read(&data).is_err());
+    }
+
+    #[test]
+    fn cropped_bend_fields_must_fit_both_the_image_and_the_upload() {
+        // One input row, four foliage rows and two RG8 scanlines after the material.
+        let mut data = vec![0u32; 21 * 4 + 2 * 128];
+        data[46] = 16;
+        data[16 * 4 + 3] = 17;
+        let mut check = |offset: u32, first: u32, count: u32| {
+            data[20 * 4 + 2] = offset;
+            data[20 * 4 + 3] = first | (count << 16);
+            surface_inputs(bytemuck::cast_slice(&data), data[..64].try_into().unwrap()).is_ok()
+        };
+        assert!(check(0, 0, 0));
+        assert!(check(21, 0, 2));
+        assert!(check(21, 254, 2));
+        assert!(check(21, 255, 1));
+        assert!(!check(21, 255, 2));
+        assert!(!check(21, 256, 1));
+        assert!(!check(21, 0, 0));
+        assert!(!check(0, 0, 2));
+        assert!(!check(0, 1, 0));
+        assert!(!check(22, 254, 2));
+        assert!(!check(u32::MAX, 0, 1));
+    }
+
+    #[test]
     fn baked_shadow_selection_uses_only_the_views_own_light_rows() {
         let mut data = [0u32; 64 + 2 * 16 + 8];
         data[42] = 16;
-        data[43] = 0xc000_0002; // Grading and silhouette flags, two lights.
+        data[43] = 0xe000_0002; // Lighting metadata, grading and silhouette, two lights.
         data[95] = 7;
         let read = |words: &[u32]| {
-            baked_shadow_id(bytemuck::cast_slice(words), words[..64].try_into().unwrap())
+            LightTable::read(bytemuck::cast_slice(words), words[..64].try_into().unwrap())
+                .map(|lights| lights.baked_texture)
         };
         assert_eq!(read(&data), Ok(7));
         assert!(read(&data[..95]).is_err());
@@ -1464,6 +2273,31 @@ mod tests {
         assert_eq!(read(&data), Ok(8));
         data[43] = 0;
         assert_eq!(read(&data), Ok(0));
+        for reserved in [0x1000_0000, 0x0800_0000, 0x1800_0000] {
+            data[43] = reserved;
+            assert!(read(&data).unwrap_err().contains("reserved"));
+        }
+    }
+
+    #[test]
+    fn inspecting_one_light_preserves_other_live_and_baked_sunlight() {
+        let mut frame = [0u32; 64 + 16 * 5];
+        frame[42] = 16;
+        frame[43] = 5;
+        frame[62] = 1f32.to_bits();
+        frame[63] = 1024f32.to_bits();
+        for (i, kind) in [1f32, 2.0, 2.0, 4.0, 3.0].iter().enumerate() {
+            frame[64 + i * 16 + 7] = kind.to_bits();
+        }
+        frame[64 + 2 * 16 + 15] = 6;
+        let lights = LightTable::read(
+            bytemuck::cast_slice(&frame),
+            frame[..64].try_into().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lights.sun, Some(1));
+        assert_eq!(lights.baked, Some(2));
+        assert_eq!(lights.first_local, 3);
     }
 
     #[test]
@@ -1508,11 +2342,14 @@ mod tests {
         let mut draws = [0, 5, 0]
             .into_iter()
             .map(|samplers| PreparedDraw {
+                first_index: 0,
                 mesh: 1,
+                index_count: 3,
                 first: 0,
                 count: 1,
                 flags: 0,
                 program: 0,
+                shadow_program: 0,
                 material: key(1, samplers),
             })
             .collect();
@@ -1529,9 +2366,32 @@ mod tests {
         let indices = [0u32, 1, 2];
         let triangles = bytemuck::cast_slice(&indices);
         assert_eq!(validate_mesh(&vertices, triangles, 7), Ok(3));
-        assert!(validate_mesh(&vertices, triangles, 8).is_err());
+        assert_eq!(validate_mesh(&[0; 40 * 3], triangles, 8), Ok(3));
+        assert_eq!(validate_mesh(&[0; 104 * 3], triangles, 15), Ok(3));
+        assert_eq!(validate_mesh(&[0; 40 * 3], triangles, 16), Ok(3));
+        assert_eq!(validate_mesh(&[0; 108 * 3], triangles, 31), Ok(3));
+        assert!(validate_mesh(&[0; 36 * 3], triangles, 32).is_err());
+        assert!(validate_mesh(&[0; 36 * 3], triangles, 16).is_err());
         assert!(validate_mesh(&vertices[..200], triangles, 7).is_err());
         assert!(validate_mesh(&vertices, &triangles[..8], 7).is_err());
+    }
+
+    #[test]
+    fn shadow_palettes_only_require_weighted_joints_of_indexed_vertices() {
+        let mut vertices = [[0u8; 52]; 4];
+        for (i, vertex) in vertices.iter_mut().enumerate() {
+            let joint = [7u16, 2, 7, 55][i];
+            vertex[36..38].copy_from_slice(&joint.to_le_bytes());
+            vertex[38..40].copy_from_slice(&u16::MAX.to_le_bytes());
+            vertex[44..46].copy_from_slice(&u16::MAX.to_le_bytes());
+        }
+        let triangles = [2u32, 1, 0];
+        let binding = VertexBinding::new(vertices.as_flattened(), 1);
+        assert_eq!(&*binding.joints(bytemuck::cast_slice(&triangles)), &[2, 7]);
+        let changed = [0u32, 3, 2];
+        assert_eq!(&*binding.joints(bytemuck::cast_slice(&changed)), &[7, 55]);
+        assert!(validate_indices(binding.count, bytemuck::cast_slice(&[0u32, 4, 1])).is_err());
+        assert!(validate_indices(binding.count, bytemuck::cast_slice(&[1u32, 2])).is_err());
     }
 
     #[test]

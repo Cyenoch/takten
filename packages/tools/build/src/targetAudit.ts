@@ -148,7 +148,17 @@ const MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".avif"]);
 const TEXTURE_EXTS = new Set([...IMAGE_EXTS, ".astc", ".ktx", ".dds", ".pvr", ".pkm", ".etc"]);
-const MODEL_EXTS = new Set([".glb", ".gltf", ".voxel", ".obj", ".fbx", ".dae", ".mesh", ".skel"]);
+const MODEL_EXTS = new Set([
+  ".glb",
+  ".gltf",
+  ".lod",
+  ".voxel",
+  ".obj",
+  ".fbx",
+  ".dae",
+  ".mesh",
+  ".skel",
+]);
 const AUDIO_EXTS = new Set([
   ".wav",
   ".mp3",

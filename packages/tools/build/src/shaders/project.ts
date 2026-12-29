@@ -107,7 +107,7 @@ export function compileSpatialShaderSource(source: string, file: string): Surfac
     throw new ShaderCompileError(
       file,
       1,
-      "expected // @spatial opaque, // @spatial pbr or // @material",
+      "expected // @spatial opaque, // @spatial pbr, // @spatial shore, // @spatial terrain or // @material",
     );
   const { name, sourceFile, sourceHash, uniforms, spatial, fragment, wgsl } = compiled;
   return {

@@ -332,6 +332,217 @@ test("rendered range audits report actual view work and shared resources", async
   }
 });
 
+test("a rendered lighting audit fails the same visibility budget when a door opens", async () => {
+  const room = join(temp, "lighting");
+  await cp(project, room, { recursive: true, verbatimSymlinks: true });
+  const door = { x: -0.5, z: 2, scaleY: 6, scaleZ: 0.1 };
+  const scene = {
+    entities: {
+      eye: {
+        Transform3D: { z: 10 },
+        Camera3D: { projection: "orthographic", height: 8, far: 30 },
+        Environment3D: { exposure: 1, toneMapping: "neutral", localLights: "clustered" },
+      },
+      wall: {
+        Transform3D: { scaleX: 15, scaleY: 8 },
+        Primitive3D: { kind: "plane", receiveShadow: true },
+        Surface3D: {},
+      },
+      lamp: {
+        Transform3D: { x: -3, z: 4 },
+        Light3D: {
+          kind: "spot",
+          intensity: 38,
+          range: 12,
+          angle: 1.2,
+          castShadow: true,
+          occlusion: "required",
+        },
+      },
+      door: { Transform3D: door, Primitive3D: { castShadow: true }, Surface3D: {} },
+      post: {
+        StaticTransform3D: {},
+        Transform3D: { y: 2.5, z: 2, scaleX: 0.35, scaleY: 1.5 },
+        Primitive3D: { castShadow: true },
+        Surface3D: {},
+      },
+    },
+  };
+  const path = join(room, SCENE);
+  await Bun.write(path, JSON.stringify(scene));
+  const args = [
+    "audit",
+    "render",
+    "--project",
+    room,
+    "--rendered",
+    "--steps",
+    "2",
+    "--seed",
+    "16",
+    "--json",
+  ];
+  const initial = await engine(...args, "--lighting");
+  expect(initial.code).toBe(0);
+  const baseline = JSON.parse(initial.stdout);
+  const { camera, world, lighting } = baseline.diagnostic.spatial.views[0];
+  expect(lighting.pixel).toBeUndefined();
+  const { domain, entity } = lighting.lights[0];
+  // A ray to x=2 on the wall crosses the door's center halfway to the light.
+  const pixel = {
+    camera,
+    world,
+    light: { domain, entity },
+    shadowMap: true,
+    x: Math.floor(lighting.width / 2 + lighting.height / 4),
+    y: Math.floor(lighting.height / 2),
+  };
+  const sample = () =>
+    engine(...args, "--lighting-pixel", JSON.stringify(pixel), "--max-light-visibility", "0.01");
+  const closed = await sample();
+  expect(closed.code).toBe(0);
+  const measured = JSON.parse(closed.stdout);
+  expect(measured.hash).toBe(baseline.hash);
+  expect(measured.diagnostic.stats.draws).toBe(baseline.diagnostic.stats.draws);
+  const captured = measured.diagnostic.spatial.views[0].lighting;
+  const blocked = captured.pixel;
+  expect(captured.shadows).toMatchObject([{ static: "reused", dynamic: "reused", draws: 0 }]);
+  expect(measured.diagnostic.resources.estimatedPeakBytes).toBeGreaterThanOrEqual(
+    captured.cost.shadowBytes,
+  );
+  expect(captured.cost.compilations).toBe(0);
+  expect(captured.cost.shadowGpuMs).toBeUndefined();
+  expect(blocked.shadowMap.faces).toHaveLength(1);
+  expect(Math.max(...blocked.shadowMap.faces[0])).toBeGreaterThan(0);
+  expect(blocked).toMatchObject({ status: "measured", encoding: "linear", light: pixel.light });
+  expect(blocked.visibleFraction).toBeLessThan(0.01);
+  expect(blocked.withoutShadow[0]).toBeGreaterThan(0.1);
+  const { client, json } = await connectAgent(room);
+  try {
+    const repeated = await json("audit_render", {
+      rendered: true,
+      steps: 2,
+      seed: 16,
+      lightingPixel: pixel,
+      maxStaticShadowRedraws: 0,
+      maxLightVisibility: 0.01,
+    });
+    expect(repeated.ok).toBe(true);
+    expect(repeated.hash).toBe(measured.hash);
+    expect(repeated.diagnostic.spatial.views[0].lighting.pixel).toEqual(blocked);
+  } finally {
+    await client.close();
+  }
+  // Another inspector requests the blocked point before the same draw. Keep the audit on the lit point.
+  const main = join(room, "src/main.ts");
+  const original = await Bun.file(main).text();
+  const external = original.replace(
+    ".use(playerPlugin);",
+    `.use(playerPlugin)
+    .presentationFrame("probe.second", (app) => () => {
+      if (app.stepIndex !== 2) return;
+      const render = app.get(Render) as PixiRender;
+      render.requestFrameDiagnostic(undefined, { pixel: ${JSON.stringify(pixel)} });
+      render.addSpatialOverlay((scene) => {
+        const marker = new Mesh(new PlaneGeometry(0.25, 0.25), new MeshBasicMaterial({
+          color: 0xff625e, transparent: true, depthTest: false, depthWrite: false,
+        }));
+        marker.position.x = 2;
+        marker.renderOrder = 900;
+        scene.add(marker);
+        return () => {
+          marker.removeFromParent();
+          marker.geometry.dispose();
+          marker.material.dispose();
+        };
+      });
+    }, 15);`,
+  );
+  expect(external).not.toBe(original);
+  await Bun.write(
+    main,
+    `import { Render } from "@takten/render";
+import type { PixiRender } from "@takten/render-pixi";
+import { Mesh, MeshBasicMaterial, PlaneGeometry } from "three";
+${external}`,
+  );
+  const helpers = await sample();
+  expect(helpers.code).toBe(0);
+  const clean = JSON.parse(helpers.stdout).diagnostic.spatial.views[0].lighting;
+  expect(clean.overlay).toBe(true);
+  expect(clean.pixel).toEqual(blocked);
+  const lit = { ...pixel, x: Math.floor(lighting.width / 2 + lighting.height / 16) };
+  const competing = await engine(
+    ...args,
+    "--lighting-pixel",
+    JSON.stringify(lit),
+    "--max-light-visibility",
+    "0.01",
+  );
+  expect(competing.code).toBe(1);
+  const failure = JSON.parse(competing.stdout);
+  expect(failure.diagnostic.spatial.views[0].lighting.pixel).toMatchObject({
+    x: lit.x,
+    visibleFraction: 1,
+  });
+  expect(failure.violations).toMatchObject([{ metric: "lightVisibility", actual: 1 }]);
+  const noPoint = await engine(...args, "--max-light-visibility", "0.01");
+  expect(noPoint.code).toBe(1);
+  const table = JSON.parse(noPoint.stdout);
+  expect(table.diagnostic.spatial.views[0].lighting).not.toHaveProperty("pixel");
+  expect(table.violations).toMatchObject([{ metric: "lightVisibility", actual: null }]);
+  const absent = await engine(
+    ...args,
+    "--lighting-pixel",
+    JSON.stringify({ ...pixel, camera: 991, seat: 1 }),
+    "--max-light-visibility",
+    "0.01",
+    "--max-static-shadow-redraws",
+    "0",
+  );
+  expect(absent.code).toBe(1);
+  const missed = JSON.parse(absent.stdout);
+  expect(missed.lightingError).toContain("not refreshed");
+  expect(missed.diagnostic.gpuUnavailable).not.toBe("pending");
+  expect(missed.summary.backend).toBe(baseline.summary.backend);
+  expect(missed.evidence).toMatchObject({
+    draws: "measured",
+    uploadBytes: "measured",
+    lighting: "measured",
+  });
+  expect(missed.violations).toMatchObject([{ metric: "lightVisibility", actual: null }]);
+  const other = await connectAgent(room);
+  try {
+    const response = await other.json("audit_render", {
+      rendered: true,
+      steps: 2,
+      seed: 16,
+      lightingPixel: lit,
+      maxLightVisibility: 0.01,
+    });
+    expect(response.ok).toBe(false);
+    expect(response.violations).toEqual(failure.violations);
+    expect(response.diagnostic.spatial.views[0].lighting.pixel).toEqual(
+      failure.diagnostic.spatial.views[0].lighting.pixel,
+    );
+  } finally {
+    await other.client.close();
+  }
+  await Bun.write(main, original);
+  door.x = -1.8;
+  await Bun.write(path, JSON.stringify(scene));
+  const open = await sample();
+  expect(open.code).toBe(1);
+  const report = JSON.parse(open.stdout);
+  expect(report.violations).toMatchObject([{ metric: "lightVisibility", limit: 0.01 }]);
+  expect(report.violations[0].actual).toBeGreaterThan(0.98);
+  const exposed = report.diagnostic.spatial.views[0].lighting.pixel;
+  expect(exposed.contribution[0]).toBeGreaterThan(0.1);
+  expect(exposed.reference.owner).toEqual(blocked.reference.owner);
+  expect(exposed.region.candidates).toEqual(blocked.region.candidates);
+  expect(exposed.shadowMap.faces).not.toEqual(blocked.shadowMap.faces);
+});
+
 test("check and MCP locate the same invalid clip on an inherited prefab part", async () => {
   const broken = join(temp, "invalid-clip");
   await cp(project, broken, { recursive: true, verbatimSymlinks: true });

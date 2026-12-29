@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { readModelDescriptor3D, validateModelSelection3D } from "@takten/assets";
 import { sceneAssets } from "@takten/scene/runtime";
-import { hasModelTools, indexMotions } from "./modelSources";
+import { hasModelTools, indexMotions, levelSourceReader } from "./modelSources";
 import { checkEffectModel, effectModels } from "./visualEffects";
 import { DocumentError, documentKind, loadDocuments } from "@takten/scene";
 import { configFile, platformOf, problemFile, type Project, type Target } from "@takten/tools-host";
@@ -70,10 +70,22 @@ export async function compileScenes(
   const sources = new Map(effective.map(({ path, file }) => [path, file]));
   const texts = new Map<string, Promise<string>>();
   const selectedBytes = new Map<string, Uint8Array<ArrayBuffer>>();
+  const capture = async (file: string) => {
+    const known = selectedBytes.get(file);
+    if (known) return known;
+    const bytes = await Bun.file(file).bytes();
+    selectedBytes.set(file, bytes);
+    recordBakeInput?.(problemFile(project, file), bytes);
+    return bytes;
+  };
   const readText = (file: string) => {
     let text = texts.get(file);
     if (!text) {
-      if (
+      if (/\.lod$/i.test(file)) {
+        text = capture(file).then((bytes) =>
+          new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+        );
+      } else if (
         recordBakeInput &&
         (documentKind(file) || (file.startsWith(project.assetsDir + sep) && isEffectAsset(file)))
       ) {
@@ -155,7 +167,14 @@ export async function compileScenes(
         ...variants.map((v) => v.path),
         ...levels.flatMap((level) => [level.exact, level.base]),
       ]);
+      for (const { file, asset } of references) {
+        if (file.startsWith(assetFiles.folder) && file.endsWith(".lod")) {
+          selected.add(file.slice(assetFiles.folder.length));
+          selected.add(asset);
+        }
+      }
       const edited = indexMotions(motions, assetFiles.folder, sources);
+      const readModelSource = levelSourceReader(sources, edited, capture);
       const models = new Map<string, ConvertedAsset>();
       const placed = new Set(
         sceneAssets(Object.values(scenes))
@@ -179,11 +198,7 @@ export async function compileScenes(
           !(voxel && placed.has(path))
         )
           continue;
-        if (selected.has(path)) {
-          const bytes = await Bun.file(file).bytes();
-          selectedBytes.set(file, bytes);
-          recordBakeInput?.(problemFile(project, file), bytes);
-        }
+        if (selected.has(path)) await capture(file);
         const frozen = selectedBytes.get(file);
         const content = frozen
           ? new Blob([frozen])
@@ -195,6 +210,7 @@ export async function compileScenes(
             project,
             target: platform,
             scenes,
+            readModelSource,
             readModelAnimation,
             ...(sidecar && { motion: sidecar.motion }),
           })
@@ -239,6 +255,7 @@ export async function compileScenes(
       sources,
       target,
       selectedBytes,
+      documents.models,
       (file, bytes) => {
         const path = problemFile(project, file);
         preparationInputs.push(path);

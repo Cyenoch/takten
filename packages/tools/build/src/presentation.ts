@@ -1,3 +1,4 @@
+import type { PreparedModels } from "./assets";
 import type { PreparationSets } from "./sceneCompiler";
 
 /** Select from the same target-specific sources as the document compiler. */
@@ -6,6 +7,7 @@ export async function presentationModule(
   sources: ReadonlyMap<string, string>,
   target: string,
   selectedBytes: ReadonlyMap<string, Uint8Array>,
+  prepared: PreparedModels,
   record?: (file: string, bytes: Uint8Array) => void,
 ) {
   const names = Object.keys(sets).sort();
@@ -28,7 +30,15 @@ export async function presentationModule(
       if (!revision) {
         const bytes = selectedBytes.get(file) ?? (await Bun.file(file).bytes());
         record?.(file, bytes);
-        revision = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+        const hash = new Bun.CryptoHasher("sha256").update(bytes);
+        const source = prepared.assets.get(path)?.file.levelSource;
+        if (source) {
+          const input = sources.get(source)!;
+          const content = selectedBytes.get(input)!;
+          record?.(input, content);
+          hash.update(content);
+        }
+        revision = hash.digest("hex");
         revisions.set(path, revision);
       }
       digest.update(revision);

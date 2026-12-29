@@ -43,6 +43,7 @@ export {
   SKIN_SET_SUFFIX,
   SKIN_SUFFIX,
   compileAnimations,
+  compileTimelineData,
   compileClip,
   compileMachine,
   resolveMachineSources,
@@ -96,6 +97,7 @@ export {
   compileTimelineDoc,
   parseTimeline,
   serializeTimeline,
+  validateSpatialSequence,
   validateTimeline,
   type CompileTimelineDocOptions,
 } from "./editing/timelineDoc";

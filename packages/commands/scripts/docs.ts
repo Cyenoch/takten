@@ -1,5 +1,6 @@
 /** Writes the documentation of the engine's components and commands; `--check` only says what is outdated. */
 import { editVfx } from "../../features/animation/src/vfx/commands";
+import { terrainKind } from "../../features/graphics3d/src/authoring";
 import { ComponentRegistry } from "@takten/scene";
 
 import { outdatedDocs, describeComponents, renderDocs, writeDocs } from "../src/docs";
@@ -38,7 +39,9 @@ const pages = renderDocs({
       .map(([def]) => def.name)
       .sort(),
   })),
-  commands: [...builtinCommands, editVfx].sort((a, b) => (a.name < b.name ? -1 : 1)),
+  commands: [...builtinCommands, editVfx, ...terrainKind.commands].sort((a, b) =>
+    a.name < b.name ? -1 : 1,
+  ),
   descriptions: await describeComponents(
     `${REPO}tsconfig.json`,
     packages.flatMap((p) => p.sources.map((path) => PACKAGES + path)),

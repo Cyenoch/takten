@@ -45,6 +45,22 @@ export type UniformValue<T extends UniformType> = T extends "float"
  */
 export const MAX_SHADER_UNIFORM_VECTORS = 192;
 
+/** Spatial programs bind individual vectors on every target, including native frame storage. */
+export const shoreRippleSlots = [
+  "shoreHit0",
+  "shoreHit1",
+  "shoreHit2",
+  "shoreHit3",
+  "shoreHit4",
+  "shoreHit5",
+  "shoreHit6",
+  "shoreHit7",
+  "shoreHit8",
+  "shoreHit9",
+  "shoreHit10",
+  "shoreHit11",
+] as const;
+
 /**
  * Guaranteed WebGL2 uniform block capacity (`GL_MAX_UNIFORM_BLOCK_SIZE >= 16384` bytes = 1024 `vec4`s)
  * and aligned WGSL `var<uniform>` budget for shared global shader parameters.
@@ -122,11 +138,19 @@ export interface SurfaceProgram<U extends Uniforms = Uniforms> {
   readonly channels?: readonly ("tangentNormal" | "materialFactors" | "emission")[];
   readonly spatial: {
     readonly stage: "opaque";
+    /** True if the surface or any active material channel can discard a fragment. */
+    readonly discards?: boolean;
+    /** True if the program reads camera, viewport or opaque scene inputs. */
+    readonly viewDependent?: boolean;
     readonly uv: boolean;
     readonly normal: boolean;
     readonly color: boolean;
     readonly depth: boolean;
     readonly horizon?: boolean;
+    /** The program composes the material and vertex color itself. */
+    readonly tint?: boolean;
+    /** Signed opaque depth lookups away from the current pixel. */
+    readonly depthSamples?: boolean;
     readonly map: boolean;
     readonly detail?: boolean;
     readonly layers?: boolean;

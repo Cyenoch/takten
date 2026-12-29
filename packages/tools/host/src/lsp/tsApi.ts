@@ -10,8 +10,9 @@ import type * as TsAst from "typescript/ast";
 import type * as TsAsync from "typescript/async";
 import type * as TsFs from "typescript/fs";
 
+import { isCaseInsensitiveRoot } from "../pathPolicy";
 import { createJsonRpcFrameReader, encodeJsonRpcFrame } from "./framing";
-import type { LspTransport } from "./transport";
+import { startLspTransport, type LspTransport } from "./transport";
 import { LspClosedError, LspExecutableError, LspTimeoutError } from "./types";
 
 const log = logger("lsp");
@@ -47,6 +48,74 @@ export interface TsApiModules {
   readonly ast: TsAstModule;
   readonly fs?: TsFsModule;
 }
+
+/**
+ * Keep the disk compiler separate from editor overlays and external mappers. The SDK's spawn
+ * mode waits for snapshot releases in API.close() and exposes no way to stop a stalled compiler.
+ */
+export const acquireDiskApi = Effect.fn("ProjectLsp.acquireDiskApi")(function* (
+  tsApi: TsApiModules,
+  projectRoot: string,
+  executable: string,
+  lookupDeadlineMs: number,
+) {
+  const processScope = yield* Scope.fork(yield* Effect.scope);
+  const compiler = yield* startLspTransport({
+    executable,
+    cwd: projectRoot,
+    args: [
+      "--api",
+      "--async",
+      "--cwd",
+      projectRoot,
+      `--useCaseSensitiveFileNames=${!isCaseInsensitiveRoot(projectRoot)}`,
+    ],
+  }).pipe(Scope.provide(processScope));
+  const run = yield* FiberSet.makeRuntimePromise();
+  const decoder = new TextDecoder();
+  const deadline = Duration.millis(lookupDeadlineMs);
+  // Each request has its own deadline so large projects can keep making progress.
+  const send = (method: string, payload: string) =>
+    run(
+      compiler.request(method, payload === "" ? undefined : JSON.parse(payload)).pipe(
+        Effect.timeoutOrElse({
+          duration: deadline,
+          orElse: () =>
+            Effect.andThen(
+              compiler.kill(),
+              Effect.fail(
+                new LspTimeoutError({ what: `disk API ${method}`, timeoutMs: lookupDeadlineMs }),
+              ),
+            ),
+        }),
+      ),
+    );
+  const transport: TsAsync.AsyncClientTransportOptions["transport"] = {
+    async request(method, payload) {
+      const value = JSON.stringify(await send(method, payload)) ?? "";
+      return {
+        value,
+        bytesSent: Buffer.byteLength(payload),
+        bytesReceived: Buffer.byteLength(value),
+      };
+    },
+    async requestBinary(method, payload) {
+      // The JSON-RPC server wraps binary source files in a base64 data field.
+      const result = await send(method, decoder.decode(payload));
+      const data = result == null ? "" : Predicate.hasProperty(result, "data") && result.data;
+      if (typeof data !== "string") {
+        throw new Error(`Invalid binary response from tsc for ${method}`);
+      }
+      const value = Buffer.from(data, "base64");
+      return { value, bytesSent: payload.byteLength, bytesReceived: value.byteLength };
+    },
+    close: () => run(Scope.close(processScope, Exit.void)),
+  };
+  const api = yield* Effect.acquireDisposable(
+    Effect.sync(() => new tsApi.async.API({ transport })),
+  );
+  return { api, compiler, tsApi };
+});
 
 /**
  * Scoped TS 7 API connection. Its scope owns the pipe bridge, the API client and the queries that use

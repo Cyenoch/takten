@@ -775,8 +775,10 @@ export function parseCommentDirectives(
   readonly explicitName?: { readonly value: string; readonly line: number };
   readonly uniforms: readonly UniformDecl[];
   readonly target: "planar" | "spatial" | "shared" | "pbr";
+  readonly library?: { readonly name: "terrain" | "shore"; readonly line: number };
 } {
   let target: "planar" | "spatial" | "shared" | "pbr" = "planar";
+  let library: { name: "terrain" | "shore"; line: number } | undefined;
   let explicitName: { readonly value: string; readonly line: number } | undefined;
   const uniforms: UniformDecl[] = [];
 
@@ -785,15 +787,28 @@ export function parseCommentDirectives(
     if (trimmed.startsWith("@material") || trimmed.startsWith("@spatial")) {
       if (
         target !== "planar" ||
-        (trimmed !== "@spatial pbr" && trimmed !== "@spatial opaque" && trimmed !== "@material")
+        ![
+          "@spatial pbr",
+          "@spatial terrain",
+          "@spatial shore",
+          "@spatial opaque",
+          "@material",
+        ].includes(trimmed)
       ) {
         throw new ShaderCompileError(
           file,
           comment.line,
-          `invalid material directive "${trimmed}": use // @material or // @spatial opaque or // @spatial pbr exactly once`,
+          `invalid material directive "${trimmed}": use // @material, // @spatial opaque, // @spatial pbr, // @spatial shore or // @spatial terrain exactly once`,
         );
       }
-      target = trimmed === "@material" ? "shared" : trimmed === "@spatial pbr" ? "pbr" : "spatial";
+      if (trimmed === "@spatial terrain") library = { name: "terrain", line: comment.line };
+      if (trimmed === "@spatial shore") library = { name: "shore", line: comment.line };
+      target =
+        trimmed === "@material"
+          ? "shared"
+          : trimmed === "@spatial opaque" || library?.name === "shore"
+            ? "spatial"
+            : "pbr";
       continue;
     }
     const nameMatch = /^@name(?:\s*:|\s+|\(\s*)["']?([^"')\s]+)["']?\)?$/.exec(trimmed);
@@ -835,6 +850,7 @@ export function parseCommentDirectives(
   return {
     ...(explicitName !== undefined ? { explicitName } : {}),
     target,
+    library,
     uniforms,
   };
 }

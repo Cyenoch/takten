@@ -22,8 +22,10 @@ export {
 export { withCompressedTextures } from "./compressedTextures";
 export { withRemoteFiles } from "./remoteFiles";
 export { askedTarget, withLaunch, reproScene } from "./runHashes";
-export { startGame } from "./startGame";
+export { drawFirstFrame, startGame } from "./startGame";
 export { runtimeDefaults } from "./runtimeDefaults";
+export { settlePicture } from "./settlePicture";
+export { MOVIE_DEFAULTS } from "./movieDefaults";
 export {
   createGameApp,
   resolveGameLaunch,

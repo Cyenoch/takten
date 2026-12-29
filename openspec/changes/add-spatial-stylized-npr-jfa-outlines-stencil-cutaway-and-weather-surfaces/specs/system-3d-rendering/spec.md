@@ -29,19 +29,14 @@ When a view contains any active `Cutaway3D` with `mode: "stencil"` or any occlud
 - **WHEN** a character with `Silhouette3D` stands partially behind an opaque wall
 - **THEN** only the depth-occluded portion behind the wall renders the silhouette tint/rim while visible parts render normally with zero self-overlap artifacts
 
-### Requirement: Jump Flood Algorithm Selection Outlines and Depth-Normal Ink Edges
+### Requirement: Depth-Normal Ink Edges
 
-`@takten/graphics3d` MUST provide `Outline3D` (color, pixel width, depth-occlusion style) rendered through a Jump Flood Algorithm (JFA) GPU distance transform for smooth, arbitrarily thick anti-aliased outlines, alongside optional view-level depth-normal edge ink outlines.
+A view SHALL support optional stylized ink edges along depth and normal discontinuities.
 
-#### Scenario: Selected entity renders a crisp 8-pixel outline without corner splits
+#### Scenario: A hard crease crosses a smooth floor
 
-- **WHEN** a hard-edged box or rigged character attaches `Outline3D` with `widthPixels: 8`
-- **THEN** the renderer rasterizes the entity mask, runs `ceil(log2(8))` JFA passes, and composites a smooth antialiased 8-pixel outline with uniform rounded corners and zero split-normal gaps
-
-#### Scenario: Multiple selected entities with distinct colors outline independently
-
-- **WHEN** two overlapping entities carry `Outline3D` with different colors (such as ally blue and enemy red)
-- **THEN** the JFA mask preserves per-entity color/ID priority so each silhouette displays its assigned outline color cleanly
+- **WHEN** a view enables ink edges around a hard crease on an otherwise smooth surface
+- **THEN** the crease receives an ink edge and the continuous floor keeps its shading
 
 ### Requirement: Stylized Toon PBR Shading Mode
 

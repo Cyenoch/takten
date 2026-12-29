@@ -7,6 +7,8 @@ export {
   type WaitUntilOptions,
 } from "./playedGame";
 export { openPlayHost } from "./playHost";
+export { MOVIE_DEFAULTS } from "./runtime/movieDefaults";
+export { exportMovie, type MovieOptions, type MovieProgress, type MovieResult } from "./movie";
 export type { EntityQuery, SeenEntity } from "./runtime/seeEntities";
 export type {
   KeyPlayEvent,

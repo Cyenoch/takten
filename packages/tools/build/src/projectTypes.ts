@@ -638,6 +638,8 @@ export function generatedProjectConfig(project: Project) {
   return {
     compilerOptions: {
       ...COMPILER_OPTIONS,
+      // Generated host imports use the configured game entry's exact extension.
+      allowImportingTsExtensions: true,
       ...BUN_TYPES,
       paths: {
         ...importPaths([

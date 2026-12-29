@@ -3,6 +3,7 @@ import {
   DocumentError,
   type DocumentIssue,
   type DocumentSet,
+  type SceneData,
   isObject,
   own,
   sortedKeys,
@@ -106,6 +107,13 @@ export interface DataKind {
   references?(data: DataRoot, file: string): readonly ContentRef[];
   /** Canonical runtime-affecting content (e.g. strips `$row` and `devNote`) for deterministic replay hashing. */
   runtimeContent?(data: DataRoot): DataValue;
+  /** Pair with runtimeContent to capture the declared inputs of fixed steps. */
+  readonly simulationAssets?: {
+    /** Asset-relative inputs read independently of placed parts. */
+    readonly sources: readonly string[];
+    /** Canonical simulation fields per part. Use null for geometry supplied entirely by the scene. */
+    placements(scene: SceneData): readonly (DataObject & { readonly source: string | null })[];
+  };
   /** Enables anchor-based drift-free row-order 3-way merge and atomic concurrent same-PK insertion conflicts. */
   readonly rowOrdered?: boolean;
   /** Editing commands guaranteed by this format alone; derived automatically by sessions, editor, CLI and MCP. */
@@ -218,22 +226,35 @@ function write(
   at: DataValue | undefined,
   path: readonly string[],
   value: DataValue | undefined,
+  fresh?: WeakSet<object>,
+  depth = 0,
 ): { readonly value: DataValue | undefined } | null {
-  const [key, ...rest] = path;
+  const key = path[depth];
   if (key === undefined) return { value };
   const before = child(at, key);
-  const next = write(before, rest, value);
+  const next = write(before, path, value, fresh, depth + 1);
   if (!next) return null;
   if (isList(at)) {
     if (before === undefined || next.value === undefined) return null;
-    const items = [...at];
+    const items = fresh?.has(at) ? (at as DataValue[]) : [...at];
+    fresh?.add(items);
     items[Number(key)] = next.value;
     return { value: items };
   }
   if (!isDataObject(at)) return null;
-  if (next.value !== undefined) return { value: { ...at, [key]: next.value } };
-  const { [key]: _, ...others } = at;
-  return { value: others };
+  const copy: Record<string, DataValue> = fresh?.has(at) ? at : { ...at };
+  fresh?.add(copy);
+  if (next.value === undefined) delete copy[key];
+  else if (!Object.is(before, next.value)) {
+    // Data keys such as "__proto__" must always create ordinary own properties.
+    Object.defineProperty(copy, key, {
+      value: next.value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  return { value: copy };
 }
 
 export function setData(
@@ -282,7 +303,9 @@ export function diffData(
   ): void => {
     if (a === b) return;
     if (isList(a) && isList(b) && a.length === b.length) {
-      a.forEach((item, i) => visit([...path, String(i)], item, b[i]));
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) visit([...path, String(i)], a[i], b[i]);
+      }
     } else if (isDataObject(a) && isDataObject(b)) {
       for (const key of sortedKeys({ ...a, ...b })) visit([...path, key], own(a, key), own(b, key));
     } else {
@@ -298,17 +321,29 @@ export function diffData(
   return ops;
 }
 
+/** Like writeOps for scenes. Only copies made in this batch may be edited in place. */
+export function writeDataOps(
+  data: DataSet,
+  ops: readonly DocumentOp[],
+): { readonly data: DataSet } | { readonly failed: DocumentOp } {
+  const next = new Map(data);
+  const fresh = new WeakSet<object>();
+  for (const op of ops) {
+    const result = write(next.get(op.file), op.path, op.after, fresh);
+    if (!result) return { failed: op };
+    if (result.value) next.set(op.file, result.value as DataRoot);
+    else next.delete(op.file);
+  }
+  return { data: next };
+}
+
 /**
  * The files with the `after` of every change, for a client that has the files before it. Changes to other files
  * than data files have to be left out. Throws if a change does not fit.
  */
 export function applyDataOps(data: DataSet, ops: readonly DocumentOp[]): DataSet {
-  const next = new Map(data);
-  for (const { file, path, after } of ops) {
-    const result = setData(next.get(file), path, after);
-    if (!result) throw new Error(`[commands] ${file} has nothing at ${path.join(" > ")}`);
-    if (result.data) next.set(file, result.data);
-    else next.delete(file);
-  }
-  return next;
+  const result = writeDataOps(data, ops);
+  if ("data" in result) return result.data;
+  const { file, path } = result.failed;
+  throw new Error(`[commands] ${file} has nothing at ${path.join(" > ")}`);
 }

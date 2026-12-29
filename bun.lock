@@ -98,7 +98,7 @@
     },
     "packages/api-client": {
       "name": "@takten/api-client",
-      "version": "0.1.0-alpha.4",
+      "version": "0.1.0-alpha.5",
       "dependencies": {
         "@takten/platform": "workspace:*",
         "effect": "4.2.0",
@@ -106,7 +106,7 @@
     },
     "packages/assets": {
       "name": "@takten/assets",
-      "version": "0.1.0-alpha.5",
+      "version": "0.1.0-alpha.6",
       "dependencies": {
         "@takten/core": "workspace:*",
         "@takten/log": "workspace:*",
@@ -130,7 +130,7 @@
     },
     "packages/backends/audio-minigame": {
       "name": "@takten/audio-minigame",
-      "version": "0.1.0-alpha.2",
+      "version": "0.1.0-alpha.3",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/audio": "workspace:*",
@@ -146,7 +146,7 @@
     },
     "packages/backends/audio-native": {
       "name": "@takten/audio-native",
-      "version": "0.1.0-alpha.4",
+      "version": "0.1.0-alpha.5",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/audio": "workspace:*",
@@ -157,7 +157,7 @@
     },
     "packages/backends/audio-silent": {
       "name": "@takten/audio-silent",
-      "version": "0.1.0-alpha.2",
+      "version": "0.1.0-alpha.3",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/audio": "workspace:*",
@@ -166,7 +166,7 @@
     },
     "packages/backends/audio-webaudio": {
       "name": "@takten/audio-webaudio",
-      "version": "0.1.0-alpha.2",
+      "version": "0.1.0-alpha.3",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/audio": "workspace:*",
@@ -181,7 +181,7 @@
     },
     "packages/backends/physics2d-box2d": {
       "name": "@takten/physics2d-box2d",
-      "version": "0.1.0-alpha.5",
+      "version": "0.1.0-alpha.6",
       "dependencies": {
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
@@ -216,7 +216,7 @@
     },
     "packages/backends/physics2d-rapier": {
       "name": "@takten/physics2d-rapier",
-      "version": "0.1.0-alpha.4",
+      "version": "0.1.0-alpha.5",
       "dependencies": {
         "@dimforge/rapier2d-deterministic": "0.21.0",
         "@takten/core": "workspace:*",
@@ -237,7 +237,7 @@
     },
     "packages/backends/physics3d-rapier": {
       "name": "@takten/physics3d-rapier",
-      "version": "0.1.0-alpha.3",
+      "version": "0.1.0-alpha.4",
       "dependencies": {
         "@dimforge/rapier3d-deterministic": "0.21.0",
         "@takten/core": "workspace:*",
@@ -256,7 +256,7 @@
     },
     "packages/backends/render-native": {
       "name": "@takten/render-native",
-      "version": "0.1.0-alpha.6",
+      "version": "0.1.0-alpha.7",
       "dependencies": {
         "@takten/animation": "workspace:*",
         "@takten/assets": "workspace:*",
@@ -283,7 +283,7 @@
     },
     "packages/backends/render-pixi": {
       "name": "@takten/render-pixi",
-      "version": "0.1.0-alpha.6",
+      "version": "0.1.0-alpha.7",
       "dependencies": {
         "@takten/animation": "workspace:*",
         "@takten/assets": "workspace:*",
@@ -325,7 +325,7 @@
     },
     "packages/commands": {
       "name": "@takten/commands",
-      "version": "0.1.0-alpha.7",
+      "version": "0.1.0-alpha.8",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/math": "workspace:*",
@@ -342,7 +342,7 @@
     },
     "packages/core": {
       "name": "@takten/core",
-      "version": "0.1.0-alpha.6",
+      "version": "0.1.0-alpha.7",
       "dependencies": {
         "@takten/ecs": "workspace:*",
         "effect": "4.2.0",
@@ -350,7 +350,7 @@
     },
     "packages/ecs": {
       "name": "@takten/ecs",
-      "version": "0.1.0-alpha.5",
+      "version": "0.1.0-alpha.6",
       "peerDependencies": {
         "effect": "4.2.0",
       },
@@ -360,7 +360,7 @@
     },
     "packages/features/ai": {
       "name": "@takten/ai",
-      "version": "0.1.0-alpha.3",
+      "version": "0.1.0-alpha.4",
       "dependencies": {
         "@takten/animation": "workspace:*",
         "@takten/assets": "workspace:*",
@@ -384,7 +384,7 @@
     },
     "packages/features/animation": {
       "name": "@takten/animation",
-      "version": "0.1.0-alpha.6",
+      "version": "0.1.0-alpha.7",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/audio": "workspace:*",
@@ -414,7 +414,7 @@
     },
     "packages/features/audio": {
       "name": "@takten/audio",
-      "version": "0.1.0-alpha.3",
+      "version": "0.1.0-alpha.4",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/camera": "workspace:*",
@@ -438,7 +438,7 @@
     },
     "packages/features/camera": {
       "name": "@takten/camera",
-      "version": "0.1.0-alpha.3",
+      "version": "0.1.0-alpha.4",
       "dependencies": {
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
@@ -460,7 +460,7 @@
     },
     "packages/features/debug": {
       "name": "@takten/debug",
-      "version": "0.1.0-alpha.3",
+      "version": "0.1.0-alpha.4",
       "dependencies": {
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
@@ -492,19 +492,21 @@
     },
     "packages/features/graphics3d": {
       "name": "@takten/graphics3d",
-      "version": "0.1.0-alpha.4",
+      "version": "0.1.0-alpha.5",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/camera": "workspace:*",
+        "@takten/commands": "workspace:*",
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
         "@takten/math": "workspace:*",
         "@takten/render": "workspace:*",
         "@takten/scene": "workspace:*",
         "@takten/transform": "workspace:*",
+        "@takten/tween": "workspace:*",
+        "effect": "4.2.0",
       },
       "devDependencies": {
-        "@takten/commands": "workspace:*",
         "@takten/sprite": "workspace:*",
       },
     },
@@ -539,7 +541,7 @@
     },
     "packages/features/navigation": {
       "name": "@takten/navigation",
-      "version": "0.1.0-alpha.4",
+      "version": "0.1.0-alpha.5",
       "dependencies": {
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
@@ -560,7 +562,7 @@
     },
     "packages/features/particles": {
       "name": "@takten/particles",
-      "version": "0.1.0-alpha.2",
+      "version": "0.1.0-alpha.3",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/commands": "workspace:*",
@@ -599,7 +601,7 @@
     },
     "packages/features/physics2d": {
       "name": "@takten/physics2d",
-      "version": "0.1.0-alpha.5",
+      "version": "0.1.0-alpha.6",
       "dependencies": {
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
@@ -612,7 +614,7 @@
     },
     "packages/features/physics3d": {
       "name": "@takten/physics3d",
-      "version": "0.1.0-alpha.3",
+      "version": "0.1.0-alpha.4",
       "dependencies": {
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
@@ -651,7 +653,7 @@
     },
     "packages/features/save": {
       "name": "@takten/save",
-      "version": "0.1.0-alpha.4",
+      "version": "0.1.0-alpha.5",
       "dependencies": {
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
@@ -686,7 +688,7 @@
     },
     "packages/features/shapes": {
       "name": "@takten/shapes",
-      "version": "0.1.0-alpha.2",
+      "version": "0.1.0-alpha.3",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/commands": "workspace:*",
@@ -714,6 +716,13 @@
         "@takten/tween": "workspace:*",
       },
     },
+    "packages/features/story": {
+      "name": "@takten/story",
+      "version": "0.1.0-alpha.1",
+      "dependencies": {
+        "@takten/ecs": "workspace:*",
+      },
+    },
     "packages/features/tables": {
       "name": "@takten/tables",
       "version": "0.1.0-alpha.2",
@@ -727,7 +736,7 @@
     },
     "packages/features/text": {
       "name": "@takten/text",
-      "version": "0.1.0-alpha.3",
+      "version": "0.1.0-alpha.4",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/core": "workspace:*",
@@ -746,7 +755,7 @@
     },
     "packages/features/tilemap": {
       "name": "@takten/tilemap",
-      "version": "0.1.0-alpha.5",
+      "version": "0.1.0-alpha.6",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/commands": "workspace:*",
@@ -779,7 +788,7 @@
     },
     "packages/features/transform": {
       "name": "@takten/transform",
-      "version": "0.1.0-alpha.5",
+      "version": "0.1.0-alpha.6",
       "dependencies": {
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
@@ -789,7 +798,7 @@
     },
     "packages/features/tween": {
       "name": "@takten/tween",
-      "version": "0.1.0-alpha.1",
+      "version": "0.1.0-alpha.2",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/commands": "workspace:*",
@@ -805,7 +814,7 @@
     },
     "packages/features/ui": {
       "name": "@takten/ui",
-      "version": "0.1.0-alpha.4",
+      "version": "0.1.0-alpha.5",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/audio": "workspace:*",
@@ -829,7 +838,7 @@
     },
     "packages/features/ui-kit": {
       "name": "@takten/ui-kit",
-      "version": "0.1.0-alpha.2",
+      "version": "0.1.0-alpha.3",
       "dependencies": {
         "@takten/input": "workspace:*",
         "@takten/log": "workspace:*",
@@ -848,7 +857,7 @@
     },
     "packages/input": {
       "name": "@takten/input",
-      "version": "0.1.0-alpha.4",
+      "version": "0.1.0-alpha.5",
       "dependencies": {
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
@@ -863,7 +872,7 @@
     },
     "packages/log": {
       "name": "@takten/log",
-      "version": "0.1.0-alpha.2",
+      "version": "0.1.0-alpha.3",
       "dependencies": {
         "@logtape/logtape": "2.4.3",
         "@takten/core": "workspace:*",
@@ -875,14 +884,14 @@
     },
     "packages/math": {
       "name": "@takten/math",
-      "version": "0.1.0-alpha.3",
+      "version": "0.1.0-alpha.4",
       "dependencies": {
         "@takten/ecs": "workspace:*",
       },
     },
     "packages/net": {
       "name": "@takten/net",
-      "version": "0.1.0-alpha.3",
+      "version": "0.1.0-alpha.4",
       "dependencies": {
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
@@ -908,7 +917,7 @@
     },
     "packages/platform": {
       "name": "@takten/platform",
-      "version": "0.1.0-alpha.8",
+      "version": "0.1.0-alpha.9",
       "dependencies": {
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
@@ -922,7 +931,7 @@
     },
     "packages/render": {
       "name": "@takten/render",
-      "version": "0.1.0-alpha.5",
+      "version": "0.1.0-alpha.6",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/core": "workspace:*",
@@ -936,7 +945,7 @@
     },
     "packages/replay": {
       "name": "@takten/replay",
-      "version": "0.1.0-alpha.4",
+      "version": "0.1.0-alpha.5",
       "dependencies": {
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
@@ -946,7 +955,7 @@
     },
     "packages/report": {
       "name": "@takten/report",
-      "version": "0.1.0-alpha.3",
+      "version": "0.1.0-alpha.4",
       "dependencies": {
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
@@ -961,7 +970,7 @@
     },
     "packages/scene": {
       "name": "@takten/scene",
-      "version": "0.1.0-alpha.6",
+      "version": "0.1.0-alpha.7",
       "dependencies": {
         "@takten/assets": "workspace:*",
         "@takten/core": "workspace:*",
@@ -978,7 +987,7 @@
     },
     "packages/server": {
       "name": "@takten/server",
-      "version": "0.1.0-alpha.4",
+      "version": "0.1.0-alpha.5",
       "dependencies": {
         "@effect/platform-bun": "4.2.0",
         "@takten/api-client": "workspace:*",
@@ -1005,7 +1014,7 @@
     },
     "packages/takten": {
       "name": "takten",
-      "version": "0.1.0-alpha.5",
+      "version": "0.1.0-alpha.6",
       "bin": {
         "takten": "./src/main.ts",
       },
@@ -1015,7 +1024,7 @@
     },
     "packages/tools/build": {
       "name": "@takten/build",
-      "version": "0.1.0-alpha.9",
+      "version": "0.1.0-alpha.10",
       "dependencies": {
         "@babel/parser": "7.29.17",
         "@babel/traverse": "7.29.17",
@@ -1024,6 +1033,7 @@
         "@takten/api-client": "workspace:*",
         "@takten/assets": "workspace:*",
         "@takten/atlas": "workspace:*",
+        "@takten/audio-webaudio": "workspace:*",
         "@takten/commands": "workspace:*",
         "@takten/core": "workspace:*",
         "@takten/debug": "workspace:*",
@@ -1070,7 +1080,7 @@
     },
     "packages/tools/cli": {
       "name": "@takten/cli",
-      "version": "0.1.0-alpha.11",
+      "version": "0.1.0-alpha.12",
       "bin": {
         "takten": "./src/main.ts",
       },
@@ -1110,6 +1120,7 @@
         "@takten/server": "workspace:*",
         "@takten/session": "workspace:*",
         "@takten/sprite": "workspace:*",
+        "@takten/story": "workspace:*",
         "@takten/tools-host": "workspace:*",
         "@takten/transform": "workspace:*",
         "effect": "4.2.0",
@@ -1138,7 +1149,7 @@
     },
     "packages/tools/editor": {
       "name": "@takten/editor",
-      "version": "0.1.0-alpha.9",
+      "version": "0.1.0-alpha.10",
       "dependencies": {
         "@babel/core": "7.29.16",
         "@base-ui/react": "1.9.0",
@@ -1219,7 +1230,7 @@
     },
     "packages/tools/host": {
       "name": "@takten/tools-host",
-      "version": "0.1.0-alpha.9",
+      "version": "0.1.0-alpha.10",
       "dependencies": {
         "@babel/parser": "7.29.17",
         "@takten/i18n": "workspace:*",
@@ -1235,7 +1246,7 @@
     },
     "packages/tools/media": {
       "name": "@takten/media",
-      "version": "0.1.0-alpha.6",
+      "version": "0.1.0-alpha.7",
       "dependencies": {
         "@audio/decode-flac": "1.3.5",
         "@audio/decode-mp3": "1.3.1",
@@ -1246,12 +1257,14 @@
         "@audio/loudness-truepeak": "1.1.7",
         "@gltf-transform/core": "4.5.1",
         "@gltf-transform/extensions": "4.5.1",
+        "@gltf-transform/functions": "4.5.1",
         "@gpu-tex-enc/astc": "4.7.1",
         "@takten/animation": "workspace:*",
         "@takten/assets": "workspace:*",
         "@takten/atlas": "workspace:*",
         "@takten/build": "workspace:*",
         "@takten/commands": "workspace:*",
+        "@takten/graphics3d": "workspace:*",
         "@takten/i18n": "workspace:*",
         "@takten/math": "workspace:*",
         "@takten/physics2d": "workspace:*",
@@ -1268,17 +1281,21 @@
         "fontverter": "2.1.0",
         "gltf-validator": "2.0.0-dev.3.10",
         "harfbuzzjs": "1.6.4",
+        "meshoptimizer": "1.1.1",
         "sharp": "0.35.6",
         "subset-font": "2.10.0",
+        "three": "0.188.0",
+        "three-mesh-bvh": "0.10.1",
       },
       "devDependencies": {
         "@takten/platform": "workspace:*",
         "@takten/transform": "workspace:*",
+        "@types/three": "0.188.0",
       },
     },
     "packages/tools/relay": {
       "name": "@takten/relay",
-      "version": "0.1.0-alpha.2",
+      "version": "0.1.0-alpha.3",
       "dependencies": {
         "@effect/platform-bun": "4.2.0",
         "@takten/log": "workspace:*",
@@ -1292,7 +1309,7 @@
     },
     "packages/tools/release": {
       "name": "@takten/release",
-      "version": "0.1.0-alpha.4",
+      "version": "0.1.0-alpha.5",
       "dependencies": {
         "@effect/platform-bun": "4.2.0",
         "@jridgewell/trace-mapping": "0.3.31",
@@ -1315,7 +1332,7 @@
     },
     "packages/tools/session": {
       "name": "@takten/session",
-      "version": "0.1.0-alpha.7",
+      "version": "0.1.0-alpha.8",
       "dependencies": {
         "@takten/build": "workspace:*",
         "@takten/commands": "workspace:*",
@@ -1495,6 +1512,8 @@
     "@gltf-transform/core": ["@gltf-transform/core@4.5.1", "", { "dependencies": { "property-graph": "^4.1.0" } }, "sha512-OWgBYssKHKoXMIrMb2N20jXqWRnMP9HdtcTFQBEAJtz4P+OOxx5fozl5eAeK7nktIs5uDE/lu4NbkE5VCZaR9g=="],
 
     "@gltf-transform/extensions": ["@gltf-transform/extensions@4.5.1", "", { "dependencies": { "@gltf-transform/core": "^4.5.1", "ktx-parse": "^1.1.0" } }, "sha512-3jTe+GWRy4fj1TU790LPsO+rpO/4byUWPTpNkjy6M6h8RvrUivRf12Mptc0770K4ZczibpJDNHXZFkFsFMRDLA=="],
+
+    "@gltf-transform/functions": ["@gltf-transform/functions@4.5.1", "", { "dependencies": { "@gltf-transform/core": "^4.5.1", "@gltf-transform/extensions": "^4.5.1", "ktx-parse": "^1.1.0", "ndarray": "^1.0.19", "ndarray-lanczos": "^0.3.0", "ndarray-pixels": "^5.2.0" } }, "sha512-rfm4nQY2DJ+ip1e15xp7YfQwhRno3kPLcGw4EZiRk1dVwMV3cdFMcF08glYcO/+oLyYkUEs3xXMJYXa0cPgcTg=="],
 
     "@gpu-tex-enc/astc": ["@gpu-tex-enc/astc@4.7.1", "", { "optionalDependencies": { "cpu-features": "^0.0.10" }, "bin": { "astcenc-linux-x64-avx2": "bin/linux-x64/astcenc-avx2", "astcenc-linux-x64-sse2": "bin/linux-x64/astcenc-sse2", "astcenc-linux-x64-sse4.1": "bin/linux-x64/astcenc-sse4.1", "astcenc-win32-x64-avx2": "bin/win32-x64/astcenc-avx2.exe", "astcenc-win32-x64-sse2": "bin/win32-x64/astcenc-sse2.exe", "astcenc-win32-x64-sse4.1": "bin/win32-x64/astcenc-sse4.1.exe", "astcenc-win32-arm64-avx2": "bin/win32-arm64/astcenc-neon.exe", "astcenc-win32-arm64-sse2": "bin/win32-arm64/astcenc-neon.exe", "astcenc-win32-arm64-sse4.1": "bin/win32-arm64/astcenc-neon.exe", "astcenc-darwin-x64-avx2": "bin/darwin/astcenc", "astcenc-darwin-x64-sse2": "bin/darwin/astcenc", "astcenc-darwin-x64-sse4.1": "bin/darwin/astcenc", "astcenc-darwin-arm64-avx2": "bin/darwin/astcenc", "astcenc-darwin-arm64-sse2": "bin/darwin/astcenc", "astcenc-darwin-arm64-sse4.1": "bin/darwin/astcenc" } }, "sha512-ku4RvhQ+qp/k0bp8FbUvJGxfn/nf4FN0tMngPCyDiXbzzSeQip0QausfUt6gILlFGZHtlO+zO7SNkkacDJN3Rw=="],
 
@@ -1688,6 +1707,8 @@
 
     "@takten/sprite": ["@takten/sprite@workspace:packages/features/sprite"],
 
+    "@takten/story": ["@takten/story@workspace:packages/features/story"],
+
     "@takten/tables": ["@takten/tables@workspace:packages/features/tables"],
 
     "@takten/text": ["@takten/text@workspace:packages/features/text"],
@@ -1755,6 +1776,8 @@
     "@types/d3-zoom": ["@types/d3-zoom@3.0.9", "", { "dependencies": { "@types/d3-interpolate": "*", "@types/d3-selection": "*" } }, "sha512-0sE1406XBYJGiqD3AusTl9ZqC//2mIXix51tbom25gDCA8ri4xnSZg28CaSE8Srl6FClqABUKfsn0qghgdepMA=="],
 
     "@types/earcut": ["@types/earcut@3.0.0", "", {}, "sha512-k/9fOUGO39yd2sCjrbAJvGDEQvRwRnQIZlBz43roGwUZo5SHAmyVvSFyaVVZkicRVCaDXPKlbxrUcBuJoSWunQ=="],
+
+    "@types/ndarray": ["@types/ndarray@1.1.0", "", {}, "sha512-go+C6vHBUuO9jH6Tj6qEZ63JEGoMSxFdmd+6QAtthGD6xumBfIz3RbNDDs2aoRVLf9naH8lk5jnWy2UHHKgYQQ=="],
 
     "@types/node": ["@types/node@26.6.11", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-uUyQ2XLEz+EXh34lmS3GhKrkqn/8FU7KUiKRpk347At2bmnMVWss45yz8b4FG/tUtmV1tV/+TVkITItPROyeeQ=="],
 
@@ -1882,6 +1905,8 @@
 
     "csstype": ["csstype@3.2.4", "", {}, "sha512-PoKaoPzQapnEoqUSnHx1u6W6ku8CVEgKsnpmmzU3m1nwkidpPBQ8V/Zq2+bWNrsOKoKLwTGdbx6xF7BXP1zLVQ=="],
 
+    "cwise-compiler": ["cwise-compiler@1.1.3", "", { "dependencies": { "uniq": "^1.0.0" } }, "sha512-WXlK/m+Di8DMMcCjcWr4i+XzcQra9eCdXIJrgh4TUgh0pIS/yJduLxS9JgefsHJ/YVLdgPtXm9r62W92MvanEQ=="],
+
     "d3-color": ["d3-color@3.1.1", "", {}, "sha512-lfab8x0Bj0UO7SNsY8dZSbNIA6ipbkE3X0NG9nqjCu6CfCHZseuDnOSJY7hidKrjpP++i1M2qT+FlAdPKYRilA=="],
 
     "d3-dispatch": ["d3-dispatch@3.0.2", "", {}, "sha512-sAzH4Y4nsLo8eSqw5jKiZt+LU2wZmL/qS+OkxQGjhwazB/D7TY34R/QK1eshfGr7cZEKymKZ/Haem7m+lu98Sg=="],
@@ -1992,9 +2017,13 @@
 
     "inherits": ["inherits@2.0.4", "", {}, "sha512-k/vGaX4/Yla3WzyMCvTQOXYeIHvqOKtnqBduzTHpzpQZzAskKMhZ2K+EnBiSM9zGSoIFeMpXKxa4dYeZIQqewQ=="],
 
+    "iota-array": ["iota-array@1.0.0", "", {}, "sha512-pZ2xT+LOHckCatGQ3DcG/a+QuEqvoxqkiL7tvE8nn3uuu+f6i1TtpB5/FtWFbxUuVr5PZCx8KskuGatbJDXOWA=="],
+
     "ip-address": ["ip-address@10.7.7", "", {}, "sha512-He15rAs4jip5AEAz7XM9L+S6Y8LBMIDj6YewbYuJfmDnOCKWb+3TLOGnHFBTAIW7wpm5ohtZ+Xyo5PEaG+O2vQ=="],
 
     "ipaddr.js": ["ipaddr.js@1.9.1", "", {}, "sha512-0KI/607xoxSToH7GjN1FfSbLoU0+btTicjsQSWQlh/hZykN8KpmMf7uYwPW3R+akZ6R/w18ZlXSHBYXiYUPO3g=="],
+
+    "is-buffer": ["is-buffer@1.1.6", "", {}, "sha512-NcdALwpXkTm5Zvvbk7owOUSvVvBKDgKP5/ewfXEznmQFfs4ZRmanOeKBTjRVjka3QFoN6XJ+9F3USqfHqTaU5w=="],
 
     "is-promise": ["is-promise@4.0.0", "", {}, "sha512-hvpoI6korhJMnej285dSg6nu1+e6uxs7zG3BYAm5byqDsgJNWwxzM6z6iZiAgQR4TJ30JmBTOwqZUw3WlyH3AQ=="],
 
@@ -2051,6 +2080,14 @@
     "nan": ["nan@2.30.0", "", {}, "sha512-P5mokDkSvCGBz6mZDD/2l+w9QoICRXdCyZ9ONGmTePr40oihJg3Kpn0YU3twKd6PJnwSlLBWNQeOT6yWEV2c4A=="],
 
     "navcat": ["navcat@0.4.1", "", { "dependencies": { "mathcat": "0.0.12" }, "peerDependencies": { "three": ">=0.180.0" }, "optionalPeers": ["three"] }, "sha512-dMsXyMh06V5MZaDx93C+xO9GnGIU6TczsnNI8zD41EL1ybOxHgk0uqVTiVZel8cmysR2E+hJA4bK1EOTSM+S6Q=="],
+
+    "ndarray": ["ndarray@1.1.1", "", { "dependencies": { "iota-array": "^1.0.0", "is-buffer": "^1.0.2" } }, "sha512-AsE8w/M2MS+0pD3nP5qbRRtJFeJJJaJ+qXZaZr0XjVGXhy6LIj2TERTlkpdK2AI3WufoOP+pwPk3q2ilAJcZ9g=="],
+
+    "ndarray-lanczos": ["ndarray-lanczos@0.3.0", "", { "dependencies": { "@types/ndarray": "^1.0.11", "ndarray": "^1.0.19" } }, "sha512-5kBmmG3Zvyj77qxIAC4QFLKuYdDIBJwCG+DukT6jQHNa1Ft74/hPH1z5mbQXeHBt8yvGPBGVrr3wEOdJPYYZYg=="],
+
+    "ndarray-ops": ["ndarray-ops@1.2.2", "", { "dependencies": { "cwise-compiler": "^1.0.0" } }, "sha512-BppWAFRjMYF7N/r6Ie51q6D4fs0iiGmeXIACKY66fLpnwIui3Wc3CXiD/30mgLbDjPpSLrsqcp3Z62+IcHZsDw=="],
+
+    "ndarray-pixels": ["ndarray-pixels@5.2.0", "", { "dependencies": { "@types/ndarray": "^1.0.14", "ndarray": "^1.0.19", "ndarray-ops": "^1.2.2", "sharp": "^0.35.0" } }, "sha512-lTh4tFKziAatVTa9crIsidUyn+lqujVOQpzfdBWvdFu2wo9Uo6z261lVX7SgMyP89xGmj3TMTPbbxl9YDnV4SA=="],
 
     "negotiator": ["negotiator@1.1.0", "", { "dependencies": { "content-type": "^2.1.0" } }, "sha512-NMPBRMJgiQHjbd8phG3Vebdx4kZ1H121rbl5IkMqeOsahptB9BKo/d7oJ3zTXqTgagn2bWlNSXkh0QUGM31RYg=="],
 
@@ -2154,6 +2191,8 @@
 
     "three": ["three@0.188.0", "", {}, "sha512-GaivmqgAanchd5Jcw3qV2BY6HwWjkJsYDIuG7MHFNAiVFqrJJjgUtZR+wfCNNIfoWb7pFGcI5nywzfeyvCamYg=="],
 
+    "three-mesh-bvh": ["three-mesh-bvh@0.10.1", "", { "peerDependencies": { "three": ">= 0.159.0" } }, "sha512-iFaMOwSfUV34x6t5b5rxjfQ/uiobViRUh2xEZhFsNjsFB20mYeNfSSkLgSibysLuxMA0yPXhSrXiTvZNBjKRIw=="],
+
     "tiny-lru": ["tiny-lru@11.4.7", "", {}, "sha512-w/Te7uMUVeH0CR8vZIjr+XiN41V+30lkDdK+NRIDCUYKKuL9VcmaUEmaPISuwGhLlrTGh5yu18lENtR9axSxYw=="],
 
     "tinyexec": ["tinyexec@1.5.1", "", {}, "sha512-ncVVchJeBcLMSNzA59tp8kx2Z6KYoQxMexzwWxBAA5NctPBN2iJxAlfRAgIGAnnTCevY3MPO0MA2aPE070LYfw=="],
@@ -2171,6 +2210,8 @@
     "unicode-segmenter": ["unicode-segmenter@0.17.3", "", {}, "sha512-hKZwqBjJDmqNrq1+LjDxck1qLzJFcLLJM2Xq92ORRHOuau6GSHeELmn+uyk6zNH1CK9mogrUJGP9WJCJUQXMAw=="],
 
     "unicode-trie": ["unicode-trie@3.0.0", "", { "dependencies": { "fflate": "^0.8.3" } }, "sha512-Cy+7EIpopVQ7ZCVZ8dFo1fmTk1lHMNxY62SeEhxsVEmISZEryEGgKSLzz6z6pquJXXopamfpi2AzsDCJ7KmAOA=="],
+
+    "uniq": ["uniq@1.0.1", "", {}, "sha512-Gw+zz50YNKPDKXs+9d+aKAjVwpjNwqzvNpLigIruT4HA9lMZNdMqs9x07kKHB/L9WRzqp4+DlTU5s4wG2esdoA=="],
 
     "unpipe": ["unpipe@1.0.0", "", {}, "sha512-pjy2bYhSsufwWlKwPc+l3cN7+wuJlK6uz0YdJEOlQDbl6jo/YlPi4mb8agUkVC8BF7V8NuzeyPNqRksA3hztKQ=="],
 

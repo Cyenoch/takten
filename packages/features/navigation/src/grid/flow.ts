@@ -36,7 +36,7 @@ export class GridFlow {
 
   begin(goals: number | readonly number[], steps: GridSteps): void {
     const { view, costs, layers } = steps;
-    const count = view.cols * view.rows;
+    const count = view.cellCount;
     if (count > this.dist.length) {
       this.dist = new Float64Array(count);
       this.order = new Int32Array(count);
@@ -54,10 +54,10 @@ export class GridFlow {
       least = Math.min(least, COST_STRAIGHT * cost);
       most = Math.max(most, COST_DIAGONAL * cost);
     }
-    for (const { link, cost } of view.links) {
+    for (const { link, stepCost } of view.links) {
       if ((link.layers & layers) === 0) continue;
-      least = Math.min(least, cost);
-      most = Math.max(most, cost);
+      least = Math.min(least, stepCost);
+      most = Math.max(most, stepCost);
     }
     this.width = least;
     this.bucket = 0;
@@ -105,12 +105,13 @@ export class GridFlow {
       }
       order[cell] = ++this.settled;
       const col = cell % cols;
+      const local = cell % count;
       const cost = costs[cells[cell] as number] as number;
       // Cost of the neighbours, 0 for blocked ones. A step costs the average of both cells.
       const left = col > 0 ? (costs[cells[cell - 1] as number] as number) : 0;
       const right = col < cols - 1 ? (costs[cells[cell + 1] as number] as number) : 0;
-      const up = cell >= cols ? (costs[cells[cell - cols] as number] as number) : 0;
-      const down = cell + cols < count ? (costs[cells[cell + cols] as number] as number) : 0;
+      const up = local >= cols ? (costs[cells[cell - cols] as number] as number) : 0;
+      const down = local + cols < count ? (costs[cells[cell + cols] as number] as number) : 0;
       const straight = COST_STRAIGHT / 2;
       if (left > 0) this.relax(cell - 1, d + straight * (cost + left));
       if (right > 0) this.relax(cell + 1, d + straight * (cost + right));
@@ -124,7 +125,7 @@ export class GridFlow {
       for (const i of linksTo.get(cell) ?? []) {
         const l = links[i] as GridLink;
         if ((l.link.layers & layers) !== 0 && steps.costOf(l.from) > 0) {
-          this.relax(l.from, d + l.cost);
+          this.relax(l.from, d + l.stepCost);
         }
       }
     }
@@ -212,7 +213,7 @@ export class GridFlow {
     this.repaired = true;
     const { dist } = this;
     const { view } = steps;
-    const count = view.cols * view.rows;
+    const count = view.cellCount;
     let left = Math.ceil(MOST * this.reached);
 
     // A cell also decides about the diagonal steps beside it.
@@ -269,7 +270,7 @@ export class GridFlow {
       steps.eachStep(cell, relax);
       for (const i of view.linksTo.get(cell) ?? []) {
         const l = view.links[i] as GridLink;
-        if (steps.isOpen(l)) relax(l.from, l.cost);
+        if (steps.isOpen(l)) relax(l.from, l.stepCost);
       }
     }
     return true;

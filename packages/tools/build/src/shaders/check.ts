@@ -42,6 +42,7 @@ export const SURFACE_INPUTS: Readonly<Record<string, ShaderType>> = {
   viewDirection: TYPE_VEC3_F32,
   horizonVisibility: TYPE_F32,
   depthGap: TYPE_F32,
+  surfaceTint: TYPE_VEC3_F32,
 };
 
 const BUILTIN_TEXTURE_SAMPLERS = new Set(["uTexture", "uTextureSampler", "uMap", "uMapSampler"]);
@@ -52,6 +53,7 @@ export const SPATIAL_BUILTINS = new Set([
   "layerGrad",
   "mapSize",
   "uvFootprint",
+  "sourceGap",
   "textureSample",
   "textureSampleLevel",
   "textureSampleGrad",
@@ -116,11 +118,14 @@ export class ShaderChecker {
     custom: false,
   };
   private usesDepth = false;
+  private readsTint = false;
+  private samplesDepth = false;
   private usesHorizon = false;
   private usesDetail = false;
   private usesLayers = false;
   private usesUv = false;
   private usesNormal = false;
+  private usesView = false;
   private currentReturnType: ShaderType = TYPE_VOID;
   private loopDepth = 0;
   private nonUniformDepth = 0;
@@ -250,8 +255,15 @@ export class ShaderChecker {
     if (!this.spatial) return undefined;
     return {
       stage: "opaque" as const,
+      discards:
+        this.checkedFns.get("effect")!.discards ||
+        this.channels.some((name) => this.checkedFns.get(name)!.discards),
+      viewDependent:
+        this.usesView || this.builtins.screenUv || this.builtins.uSize || this.builtins.source,
       color: this.builtins.source,
-      depth: this.usesDepth,
+      depth: this.usesDepth || this.samplesDepth,
+      ...(this.readsTint && { tint: true }),
+      ...(this.samplesDepth && { depthSamples: true }),
       ...(this.usesHorizon && { horizon: true }),
       map: this.builtins.map,
       ...(this.usesDetail && { detail: true }),
@@ -657,6 +669,9 @@ export class ShaderChecker {
         }
 
         if (this.spatial && Object.hasOwn(SURFACE_INPUTS, expr.name)) {
+          if (trackBuiltins && expr.name === "surfaceTint") this.readsTint = true;
+          if (trackBuiltins && expr.name !== "localPosition" && expr.name !== "surfaceTint")
+            this.usesView = true;
           if (trackBuiltins && expr.name === "depthGap") this.usesDepth = true;
           if (trackBuiltins && expr.name === "horizonVisibility") this.usesHorizon = true;
           if (trackBuiltins && expr.name === "viewNormal") this.usesNormal = true;
@@ -1034,10 +1049,11 @@ export class ShaderChecker {
     const argTypes = expr.args.map((a) => this.checkExpr(a, trackBuiltins));
 
     if (this.spatial && SPATIAL_BUILTINS.has(expr.callee)) {
+      const gap = expr.callee === "sourceGap";
       const size = expr.callee === "mapSize";
       const footprint = expr.callee === "uvFootprint";
       const layer = expr.callee === "layerGrad";
-      const expected = size ? 1 : footprint || layer ? 4 : 3;
+      const expected = size || gap ? 1 : footprint || layer ? 4 : 3;
       if (argTypes.length !== expected)
         throw new ShaderCompileError(
           this.file,
@@ -1060,11 +1076,15 @@ export class ShaderChecker {
         );
       }
       if (trackBuiltins) {
-        if (footprint) this.reachableFns.add(expr.callee);
+        if (gap) {
+          this.samplesDepth = true;
+          this.usesView = true;
+        } else if (footprint) this.reachableFns.add(expr.callee);
         else if (layer) this.usesLayers = true;
         else if (expr.callee === "detailGrad") this.usesDetail = true;
         else this.builtins.map = true;
       }
+      if (gap) return TYPE_F32;
       return size ? TYPE_VEC2_F32 : footprint ? TYPE_VEC3_F32 : TYPE_VEC4_F32;
     }
 

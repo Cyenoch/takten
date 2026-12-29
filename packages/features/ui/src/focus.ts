@@ -145,6 +145,15 @@ interface Candidate {
   readonly rect: Rect;
 }
 
+/** @internal Only automatic focus is limited to the list of navigation candidates. */
+export interface FocusRequest {
+  owner: FocusController;
+  readonly intent: "auto" | "reveal" | "keep-scroll";
+}
+
+/** An initial choice can be confirmed, but navigation starts after it has been shown. */
+type FocusState = "waiting" | "initial" | "ready";
+
 /**
  * How far `to` is from `from` in a direction, or undefined if it is not that way. Being beside the line of
  * movement costs more than distance along it, so the next row wins over a nearer neighbour of a neighbour.
@@ -190,7 +199,6 @@ export class FocusController {
   private origin: UiNode | undefined;
   /** What the mouse last pressed, until the focus goes elsewhere: the mouse coming back onto it is not news. */
   private pressed: UiNode | undefined;
-  private pending: UiNode | undefined;
   /** Where the focus was when its node disappeared. */
   private lost: Rect | undefined;
   private confirming: UiNode | undefined;
@@ -240,6 +248,16 @@ export class FocusController {
     return this.scopes.at(-1);
   }
 
+  private get navigationRoot(): UiNode {
+    return this.scope?.node ?? this.ui.root;
+  }
+
+  /** A retained scope still owns its keys while hidden, but cannot handle them. */
+  private get inputScope(): FocusScopeEntry | undefined {
+    const scope = this.scope;
+    return scope && this.reachable(scope.node) ? scope : undefined;
+  }
+
   get scopeCount(): number {
     return this.scopes.length;
   }
@@ -278,11 +296,13 @@ export class FocusController {
     };
     this.scopes.push(entry);
     this.repeat = undefined;
-    this.blur();
+    // Suspending the old scope must preserve requests made while constructing the new one.
+    this.setMounted(undefined, false);
     if (this.visibleOnOpen) this.visible = this.visibleOnOpen();
     return () => {
       const idx = this.scopes.indexOf(entry);
       if (idx < 0) return;
+      this.clearPending(node);
       this.scopes.splice(idx, 1);
       const above = this.scopes[idx];
       if (above) {
@@ -290,17 +310,19 @@ export class FocusController {
         above.origin = entry.origin;
         return;
       }
-      if (this.focused && isInside(this.focused, node)) this.blur();
+      if (this.focused && isInside(this.focused, node)) this.setMounted(undefined, false);
       this.repeat = undefined;
       this.lost = undefined;
       this.origin = entry.origin;
-      this.pending = this.visible ? entry.focused : undefined;
+      if (!this.visible) this.clearPending(this.navigationRoot);
+      else if (entry.focused && this.reachable(entry.focused, true))
+        this.focusWhenReady(entry.focused);
     };
   }
 
   /** Active binding for a prompt. Use the key code or button index with `bindingLabel` from `@takten/input`. */
   shortcutBinding(name: string): FocusShortcutBinding | undefined {
-    const shortcuts = this.scope?.shortcuts;
+    const shortcuts = this.inputScope?.shortcuts;
     return shortcuts && Object.hasOwn(shortcuts, name) ? shortcuts[name] : undefined;
   }
 
@@ -330,27 +352,30 @@ export class FocusController {
     );
   }
 
-  private isShortcutNodeActive(node: UiNode, scopeRoot: UiNode | undefined): boolean {
-    const multi =
-      this === this.ui.focus && scopeRoot === undefined ? this.ui.attachedMultiFocus : undefined;
-    let sawScope = scopeRoot === undefined;
-    let top: UiNode | null = null;
+  private excluded(node: UiNode, includeConcealed: boolean): boolean {
+    return (
+      node.disposed ||
+      node.layout.display === "none" ||
+      (node.concealed && !includeConcealed) ||
+      node.hit === "ignoreAll" ||
+      this.ui.leaving.has(node) ||
+      isOrphanedSeatOverlay(node) ||
+      (this === this.ui.focus &&
+        !this.scope &&
+        this.ui.attachedMultiFocus?.channelAtScope(node) !== undefined)
+    );
+  }
+
+  /** A portaled scope can be hidden by a parent outside its own navigation boundary. */
+  private reachable(node: UiNode, includeConcealed = false): boolean {
+    const scope = this.scope?.node;
+    let inScope = !scope;
     for (let cur: UiNode | null = node; cur; cur = cur.parent) {
-      if (
-        cur.disposed ||
-        cur.layout.display === "none" ||
-        cur.concealed ||
-        cur.hit === "ignoreAll" ||
-        this.ui.leaving.has(cur) ||
-        isOrphanedSeatOverlay(cur) ||
-        multi?.channelAtScope(cur)
-      ) {
-        return false;
-      }
-      if (cur === scopeRoot) sawScope = true;
-      top = cur;
+      if (this.excluded(cur, includeConcealed)) return false;
+      if (cur === scope) inScope = true;
+      if (cur === this.ui.root) return inScope;
     }
-    return sawScope && top === this.ui.root;
+    return false;
   }
 
   private collectNodeShortcuts(out: FocusShortcuts[]): void {
@@ -359,7 +384,7 @@ export class FocusController {
     const scopeRoot = this.scope?.node;
     const anchor = this.focused ?? this.origin;
     for (const node of nodes) {
-      if (!this.isShortcutNodeActive(node, scopeRoot)) continue;
+      if (!this.reachable(node)) continue;
       if (!scopeRoot && (!anchor || !isInside(anchor, node))) continue;
       const s = nodeShortcutsMap.get(node);
       if (s) out.push(s);
@@ -388,7 +413,11 @@ export class FocusController {
       if (nav !== "none") {
         this.visible = prevVisible;
         this.setVisible(true);
-        if (!this.focused && (this.scope || this.origin) && !this.pending && !this.lost) {
+        if (
+          !this.focused &&
+          (this.scope || this.origin) &&
+          this.resolveFocus("navigation") === "ready"
+        ) {
           this.focusFirst();
         }
       }
@@ -402,7 +431,7 @@ export class FocusController {
     phase: ShortcutPhase,
     onMatch?: () => void,
   ): boolean {
-    const shortcuts = this.scope?.shortcuts;
+    const shortcuts = this.inputScope?.shortcuts;
     if (shortcuts && this.runShortcutGroup(shortcuts, matches, phase, onMatch)) return true;
     const extra: FocusShortcuts[] = [];
     this.collectNodeShortcuts(extra);
@@ -431,9 +460,8 @@ export class FocusController {
 
   /** Detaches an existing scope entry for `node` without restoring prior focus state. */
   removeScope(node: UiNode): FocusScopeEntry | undefined {
-    if (this.focused && isInside(this.focused, node)) this.blur();
-    if (this.pending && isInside(this.pending, node)) this.pending = undefined;
-    if (this.origin && isInside(this.origin, node)) this.origin = undefined;
+    if (this.focused && isInside(this.focused, node)) this.setMounted(undefined, false);
+    this.forgetSubtree(node);
     this.lost = undefined;
     const idx = this.scopes.findIndex((entry) => entry.node === node);
     if (idx < 0) return undefined;
@@ -443,12 +471,21 @@ export class FocusController {
 
   /** Focuses the node as soon as it has a place on the screen. */
   focusWhenReady(node: UiNode): void {
-    this.pending = node;
+    this.request(node, "auto");
   }
 
-  /** @internal Drops a pending auto-focus target if it matches `node`. */
-  clearPending(node: UiNode): void {
-    if (this.pending === node) this.pending = undefined;
+  private request(node: UiNode, intent: FocusRequest["intent"]): void {
+    this.ui.focusRequests.delete(node);
+    this.ui.focusRequests.set(node, { owner: this, intent });
+  }
+
+  /** @internal A snapshot supersedes this controller's requests. A scope clears only its subtree. */
+  clearPending(root?: UiNode): void {
+    if (!this.ui.focusRequests.size) return;
+    for (const [node, request] of this.ui.focusRequests) {
+      if (request.owner === this && (!root || isInside(node, root)))
+        this.ui.focusRequests.delete(node);
+    }
   }
 
   /** @internal Restores focus target and focus-visible modality without triggering scroll-into-view. */
@@ -461,15 +498,30 @@ export class FocusController {
       }
       return;
     }
-    this.set(node, false);
+    this.setMounted(node, false);
   }
 
   set(node: UiNode | undefined, reveal = true): void {
+    // A ref runs before the parent has attached the control or assigned its seat.
+    if (node && !isInside(node, this.ui.root)) {
+      if (node.ui === this.ui && !node.disposed)
+        this.request(node, reveal ? "reveal" : "keep-scroll");
+      return;
+    }
+    if (this.ui.focusRequests.size && (!node || this.reachable(node))) {
+      this.clearPending(this.navigationRoot);
+    }
+    this.setMounted(node, reveal);
+  }
+
+  private setMounted(node: UiNode | undefined, reveal: boolean): void {
     const before = this.focused;
     if (before === node) return;
+    if (this.confirming && node && !this.reachable(node)) return;
     this.endConfirm();
-    // onPressEnd can remove either view or move focus itself.
-    if (node?.disposed || (this.focused && this.focused !== before)) return;
+    // onPressEnd can hide or remove either view, or move focus itself.
+    if (node && !this.reachable(node)) return;
+    if (this.focused && this.focused !== before) return;
     this.focused = node;
     if (node) this.origin = node;
     if (node !== this.pressed) this.pressed = undefined;
@@ -496,6 +548,8 @@ export class FocusController {
   }
 
   pointerUsed(): void {
+    // A press also supersedes queued requests when the focus ring is already hidden.
+    this.clearPending(this.navigationRoot);
     this.setVisible(false);
   }
 
@@ -504,17 +558,30 @@ export class FocusController {
     this.pressed = node;
   }
 
+  /** @internal Return targets belong to a continuous mount, even when a dialog has focus. */
+  forgetSubtree(root: UiNode): void {
+    if (this.origin && isInside(this.origin, root)) this.origin = undefined;
+    if (this.pressed && isInside(this.pressed, root)) this.pressed = undefined;
+    for (const entry of this.scopes) {
+      if (entry.focused && isInside(entry.focused, root)) entry.focused = undefined;
+      if (entry.origin && isInside(entry.origin, root)) entry.origin = undefined;
+    }
+  }
+
   release(node: UiNode): void {
+    if (this.ui.focusRequests.get(node)?.owner === this) this.ui.focusRequests.delete(node);
+    const hadFocus = this.focused === node;
+    if (hadFocus) {
+      // Press-end handlers can synchronously route more input.
+      this.lost = screenRect(node);
+      this.focused = undefined;
+    }
     if (this.confirming === node) {
       // Pointers let go of what is gone or disabled; this is for what only lost the focus.
       if (node.pressed) this.endConfirm();
       else this.confirming = undefined;
     }
-    if (this.pending === node) this.pending = undefined;
-    if (this.focused !== node) return;
-    this.lost = screenRect(node);
-    this.focused = undefined;
-    this.apply(node, false);
+    if (hadFocus && this.focused !== node) this.apply(node, false);
   }
 
   /** The window lost the focus, so held keys will not be released. */
@@ -527,11 +594,11 @@ export class FocusController {
   /** Releases all scope, focus, and input state held by this controller. */
   reset(): void {
     this.cancel();
-    this.blur();
+    this.setMounted(undefined, false);
     this.scopes.length = 0;
     this.origin = undefined;
     this.pressed = undefined;
-    this.pending = undefined;
+    this.clearPending();
     this.lost = undefined;
     this.padHeld.clear();
     this.padHeldScratch.clear();
@@ -546,6 +613,10 @@ export class FocusController {
     const typing = this.isTyping(code, key);
     const navigationBlocked = typing || this.modified;
     const direction = navigationBlocked ? undefined : this.directions[code];
+    const confirm = !navigationBlocked && !direction && this.confirmKeys.has(code);
+    // Focus handlers can retire the initial choice before we batch the press.
+    if (confirm && this.resolveFocus(this.shifted ? "navigation" : "confirm") === "waiting")
+      return "interface";
     let handled = true;
     batch(() => {
       if (typing) onType?.();
@@ -553,9 +624,9 @@ export class FocusController {
         if (this.tryMove(direction) || !this.keyShortcut(code, key, undefined, "yield")) {
           this.repeat = { direction, source: `key:${code}`, wait: REPEAT_DELAY };
         }
-      } else if (!navigationBlocked && this.confirmKeys.has(code)) {
+      } else if (confirm) {
         const acted = this.shifted ? this.longPress() : this.startConfirm();
-        if (!acted && !this.keyShortcut(code, key, undefined, "yield")) handled = true;
+        if (!acted) this.keyShortcut(code, key, undefined, "yield");
       } else if (!navigationBlocked && this.backKeys.has(code)) {
         if (!this.back()) this.keyShortcut(code, key, undefined, "yield");
       } else if (this.acceptTab && code === "Tab") {
@@ -597,18 +668,18 @@ export class FocusController {
 
   /** Settles pending focus without polling gamepads. */
   settleOnly(): void {
-    this.settle();
+    this.resolveFocus("layout");
   }
 
   /** Once per frame, after layout. */
   update(dt: number, pads: readonly GamepadSnapshot[]): void {
-    this.settle();
-    this.pollPads(pads, dt);
+    const state = this.resolveFocus("layout");
+    this.pollPads(pads, dt, state);
     if (!this.active || this.ui.keysHeld) {
       this.repeat = undefined;
       return;
     }
-    if (!this.repeat) return;
+    if (!this.repeat || state !== "ready") return;
     this.repeat.wait -= dt;
     if (this.repeat.wait > 0) return;
     this.repeat.wait = REPEAT_INTERVAL;
@@ -620,8 +691,9 @@ export class FocusController {
     this.tryMove(direction);
   }
 
-  private tryMove(direction: Direction): boolean {
+  private tryMove(direction: Direction, state: FocusState = "ready"): boolean {
     this.setVisible(true);
+    if (state !== "ready" || this.resolveFocus("navigation") !== "ready") return true;
     const { focused } = this;
     if (focused?.on.onNavigate?.(direction)) return true;
     if (!focused) {
@@ -635,10 +707,13 @@ export class FocusController {
     if (override === "none") return true;
     if (override !== undefined) {
       const next = this.byId(override);
-      if (!next)
+      if (!next) {
+        // The destination can still exist in this scope while its follower is hidden.
+        if (this.candidates(true).some((node) => node.focusId === override)) return true;
         throw new Error(
           `[ui] nav.${direction} leads to "${override}", but no node has that focusId`,
         );
+      }
       this.go(next);
       return true;
     }
@@ -667,7 +742,7 @@ export class FocusController {
 
   back(): boolean {
     this.setVisible(true);
-    for (let n: UiNode | null = this.focused ?? this.scope?.node ?? null; n; n = n.parent) {
+    for (let n: UiNode | null = this.focused ?? this.inputScope?.node ?? null; n; n = n.parent) {
       if (n.on.onBack?.()) return true;
       if (n === this.scope?.node) return false;
     }
@@ -677,6 +752,7 @@ export class FocusController {
   /** Tab order is the order of the tree. */
   step(by: -1 | 1): boolean {
     this.setVisible(true);
+    if (this.resolveFocus("navigation") !== "ready") return true;
     const list = this.candidates();
     if (list.length === 0) return false;
     const at = this.focused ? list.indexOf(this.focused) : by > 0 ? -1 : 0;
@@ -691,7 +767,7 @@ export class FocusController {
     if (!focused) return;
     // A press with the mouse moves on; text fields keep their focus, buttons do not need one.
     if (!visible && !this.ui.keysHeld) {
-      this.blur();
+      this.setMounted(undefined, false);
       return;
     }
     focused.interaction?.focused.set(visible);
@@ -715,28 +791,25 @@ export class FocusController {
   }
 
   /** What is in the open scope, without what is hidden or ignored together with its content. */
-  private *present(): Generator<UiNode> {
-    const root = this.scope?.node ?? this.ui.root;
-    for (let n = root.parent; n; n = n.parent)
-      if (n.hit === "ignoreAll" || isOrphanedSeatOverlay(n)) return;
-    const multi =
-      this === this.ui.focus && this.scope === undefined ? this.ui.attachedMultiFocus : undefined;
-    function* visit(node: UiNode): Generator<UiNode> {
-      if (node.layout.display === "none" || node.hit === "ignoreAll" || isOrphanedSeatOverlay(node))
-        return;
-      if (multi?.channelAtScope(node)) return;
-      yield node;
-      for (const child of node.children) yield* visit(child);
-    }
-    yield* visit(root);
+  private *present(includeConcealed = false): Generator<UiNode> {
+    const root = this.navigationRoot;
+    if (this.reachable(root, includeConcealed)) yield* this.visit(root, includeConcealed);
   }
 
-  private candidates(): UiNode[] {
-    const root = this.scope?.node ?? this.ui.root;
-    return [...this.present()].filter((node) => {
-      const reachable = node.focusable === "menu" ? this.scope !== undefined : node.focusable;
-      return reachable && !node.disabled && node.hit !== "ignoreSelf" && node !== root;
-    });
+  private *visit(node: UiNode, includeConcealed: boolean): Generator<UiNode> {
+    yield node;
+    for (const child of node.children) {
+      if (!this.excluded(child, includeConcealed)) yield* this.visit(child, includeConcealed);
+    }
+  }
+
+  private isCandidate(node: UiNode): boolean {
+    const focusable = node.focusable === "menu" ? this.scope !== undefined : node.focusable;
+    return focusable && !node.disabled && node.hit !== "ignoreSelf" && node !== this.navigationRoot;
+  }
+
+  private candidates(includeConcealed = false): UiNode[] {
+    return [...this.present(includeConcealed)].filter((node) => this.isCandidate(node));
   }
 
   /** What a candidate looks like from `from`: lists it is not in only show what is scrolled into view. */
@@ -795,7 +868,7 @@ export class FocusController {
     }
   }
 
-  private nearest(to: Rect): UiNode | undefined {
+  private focusNearest(to: Rect): void {
     const target = centerOf(to);
     let best: UiNode | undefined;
     let bestDistance = Infinity;
@@ -807,7 +880,7 @@ export class FocusController {
         bestDistance = distance;
       }
     }
-    return best;
+    if (best) this.set(best);
   }
 
   private focusFirst(): void {
@@ -817,32 +890,63 @@ export class FocusController {
       return;
     }
     // Not what is scrolled out of view.
-    this.set(this.visibleCandidates(undefined)[0]?.node ?? this.candidates()[0]);
+    const first = this.visibleCandidates(undefined)[0]?.node ?? this.candidates()[0];
+    if (first) this.set(first);
   }
 
   /** Runs after layout, when new nodes have a place. */
-  private settle(): void {
+  private settle(target: UiNode | undefined): void {
     const { lost } = this;
     this.lost = undefined;
-    if (this.focusPending()) return;
+    if (target) {
+      if (this.focusPending(target)) return;
+      // Wait through an empty scope. Once it has a choice, a late arrival must not steal it.
+      if (!this.focused && this.candidates().length === 0) return;
+      this.clearPending(this.navigationRoot);
+    }
     if (!this.focused && this.visible) {
-      if (lost && this.active) this.set(this.nearest(lost));
+      if (lost && this.active) this.focusNearest(lost);
       else if (this.scope) this.focusFirst();
     }
   }
 
-  private focusPending(): boolean {
-    const { pending } = this;
-    this.pending = undefined;
-    if (!pending || !this.candidates().includes(pending)) return false;
-    this.set(pending);
+  private pendingTarget(): UiNode | undefined {
+    if (!this.ui.focusRequests.size) return;
+    const root = this.navigationRoot;
+    if (!isInside(root, this.ui.root)) return;
+    let target: UiNode | undefined;
+    for (const [node, request] of this.ui.focusRequests) {
+      if (request.owner === this && isInside(node, root)) target = node;
+    }
+    return target;
+  }
+
+  private focusPending(target: UiNode): boolean {
+    const { intent } = this.ui.focusRequests.get(target)!;
+    if (!this.reachable(target) || (intent === "auto" && !this.isCandidate(target))) return false;
+    this.clearPending(this.navigationRoot);
+    this.setMounted(target, intent !== "keep-scroll");
     return true;
+  }
+
+  /** Layout can choose a fallback. Early confirmation can only use the requested control. */
+  private resolveFocus(phase: "layout" | "navigation" | "confirm"): FocusState {
+    const saved = this.ui.pendingFocusId(this);
+    const restoring =
+      (!this.focused && this.lost !== undefined) ||
+      (saved !== undefined && this.focused?.focusId !== saved);
+    const target = phase === "layout" || !this.focused ? this.pendingTarget() : undefined;
+    if (phase === "layout") this.settle(target);
+    else if (phase === "confirm" && target && !restoring) {
+      this.setVisible(true);
+      this.focusPending(target);
+    }
+    if (restoring || (target && this.focused !== target)) return "waiting";
+    return target ? "initial" : "ready";
   }
 
   private startConfirm(): boolean {
     this.setVisible(true);
-    // Pressed in the very frame in which the menu opened.
-    if (!this.focused) this.focusPending();
     if (!this.focused) {
       this.focusFirst();
       // The player does not see yet what would be pressed, unless there is only one thing to do.
@@ -850,7 +954,7 @@ export class FocusController {
     }
     const { focused } = this;
     // Something else may hold it down already.
-    if (!focused || focused.disabled || focused.pressed) return false;
+    if (!focused || focused.disabled || focused.pressed || !this.reachable(focused)) return false;
     const mayActivate = focused.on.canPress?.() !== false;
     if (this.focused !== focused) return true;
     this.confirming = focused;
@@ -858,7 +962,7 @@ export class FocusController {
     focused.interaction?.pressed.set(true);
     markStyle(focused);
     focused.on.onPressStart?.(mayActivate);
-    this.ui.press(focused, mayActivate);
+    if (this.confirming === focused) this.ui.press(focused, mayActivate);
     return true;
   }
 
@@ -891,7 +995,7 @@ export class FocusController {
   }
 
   private shoulder(step: -1 | 1): boolean {
-    for (let n: UiNode | null = this.focused ?? this.scope?.node ?? null; n; n = n.parent) {
+    for (let n: UiNode | null = this.focused ?? this.inputScope?.node ?? null; n; n = n.parent) {
       if (n.on.onShoulder?.(step)) return true;
       if (n === this.scope?.node) return false;
     }
@@ -944,8 +1048,9 @@ export class FocusController {
     if (value > threshold) held.add(direction);
   }
 
-  private pollPads(pads: readonly GamepadSnapshot[], dt: number): void {
+  private pollPads(pads: readonly GamepadSnapshot[], dt: number, state: FocusState): void {
     if (pads.length === 0 && this.padHeld.size === 0) return;
+    const scope = this.scope;
     const held = this.padHeldScratch;
     held.clear();
     for (let p = 0; p < pads.length; p++) {
@@ -986,7 +1091,10 @@ export class FocusController {
     }
     if (!this.active || this.ui.keysHeld || held.size === 0) return;
     for (const control of held) {
+      // One pad sample belongs to the scope that received it, including release callbacks.
+      if (this.scope !== scope) return;
       if (before.has(control)) continue;
+      if (state === "waiting" && (control === "confirm" || control === "hold")) continue;
       batch(() => {
         if (control === "confirm") {
           if (!this.startConfirm()) this.tryYieldControl(pads, control);
@@ -998,7 +1106,10 @@ export class FocusController {
           if (!this.shoulder(-1)) this.tryYieldControl(pads, control);
         } else if (control === "next") {
           if (!this.shoulder(1)) this.tryYieldControl(pads, control);
-        } else if (this.tryMove(control as Direction) || !this.tryYieldControl(pads, control)) {
+        } else if (
+          this.tryMove(control as Direction, state) ||
+          !this.tryYieldControl(pads, control)
+        ) {
           this.repeat = {
             direction: control as Direction,
             source: `pad:${control}`,

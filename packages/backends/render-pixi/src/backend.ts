@@ -36,6 +36,7 @@ import {
   type RenderProof,
   type VariantRequest,
   type ShaderDef,
+  type SpatialAAPolicy,
   type SpatialRender,
   type TargetView,
   type TextureSize,
@@ -125,8 +126,7 @@ export type PixiPlatform = Pick<
   | "createCanvas"
 >;
 
-/** Single-frame antialiasing of the display color of a spatial view, before screen UI. */
-export type SpatialAA = "off" | "auto" | "fxaa" | "smaa";
+export type { SpatialAA } from "@takten/render";
 
 /** Trace toward the highest-priority shadow-casting directional light. */
 export interface ContactShadows {
@@ -164,7 +164,7 @@ interface CommonOptions {
   /** Default off. Auto skips hardware MSAA and uses FXAA on low, SMAA otherwise.
    * A selector receives the current camera and, for named targets, the output texture handle.
    * It must return the same choice for preparation, drawing and capture of the same view. */
-  readonly aa?: SpatialAA | ((view: View3D, destination?: number) => SpatialAA);
+  readonly aa?: SpatialAAPolicy;
   /** Optional opaque contact shadows on medium and high. A selector must agree across
    * preparation, rendering and capture for a view. Return false to skip a view. */
   readonly contactShadows?:
@@ -237,6 +237,8 @@ export function presentationContext(context: PixiSyncContext): PixiSyncContext {
 
 /** Mirrors some ECS components into Pixi objects once per frame, before drawing. */
 export interface PixiSync {
+  /** Stage queued uploads before the first picture without advancing the game. */
+  prepareStartup?(signal: AbortSignal): Promise<void>;
   update(alpha: number): void;
   /** Re-syncs dependents when a live canvas texture changed structure/dimensions during this frame's upload. */
   onCanvasResize?(alpha: number): void;
@@ -868,8 +870,15 @@ export class PixiRender extends RenderBase {
         );
         if (!current()) return;
         yield* Effect.tryPromise({
-          try: (signal) =>
-            frame.prepare(
+          try: async (signal) => {
+            if (phase === "startup") {
+              for (const sync of this.syncs) {
+                if (!sync.prepareStartup) continue;
+                await sync.prepareStartup(signal);
+                if (!current() || signal.aborted) return;
+              }
+            }
+            return frame.prepare(
               this.size,
               this.quality,
               signal,
@@ -889,7 +898,8 @@ export class PixiRender extends RenderBase {
                       compileIfUsed,
                     )
                 : undefined,
-            ),
+            );
+          },
           catch: (cause) =>
             new PlatformError({
               detail: `[render-pixi] ${this.backend} preparation: ${String(cause)}`,
@@ -937,7 +947,7 @@ export class PixiRender extends RenderBase {
   /** `seconds` is the real time since the last frame. */
   frame(alpha: number, seconds: number): void {
     const frameSeq = this.renderFrameSeq++;
-    this.beginRenderFrameMetrics(frameSeq);
+    this.beginRenderFrameMetrics(frameSeq, this.app);
     if (!this.disposed && this.renderer && !this.contextLost) {
       const capture = this.consumeDiagnosticRequest();
       this.counter?.pollTimestamps?.();
@@ -959,7 +969,7 @@ export class PixiRender extends RenderBase {
       const gen = this.deviceGeneration;
       const session = capture
         ? new DiagnosticSession(this.renderer, this.counter, {
-            ...(capture.submissions !== undefined ? { submissions: capture.submissions } : {}),
+            ...capture,
             deviceGeneration: gen,
             physicalIdOf: (src) => this.compositor?.targetPool.physicalIdOf(src),
             ledger: this.ledger,
@@ -986,7 +996,7 @@ export class PixiRender extends RenderBase {
           ? this.ledger.snapshot([...(this.spatialFrame?.viewCosts() ?? []), ...this.planarCosts])
           : undefined;
         this.setLastFrameResources(frameResources);
-        if (session && frameResources) {
+        if (session && frameResources && capture?.active) {
           const diagStats = emptyStats();
           this.counter?.write(diagStats, this.syncContext.drawList);
           if (this.collecting) Object.assign(this.stats, diagStats);
@@ -1006,17 +1016,23 @@ export class PixiRender extends RenderBase {
             uiPlacements: session.uiPlacements,
             uiSyncMs: session.uiSyncMs,
           };
-          const report = spatial ? { ...diagnostic, spatial } : diagnostic;
+          const report = {
+            ...diagnostic,
+            frame: frameSeq,
+            step: this.app.stepIndex,
+            ...(spatial && { spatial }),
+          };
           this.gpuTimings.beginFrame(frameSeq, gen, gpuSupported, report);
-          this.counter?.readTimestamps?.(
-            session.passes,
-            session.passTimestampRanges,
-            (result) => {
-              this.gpuTimings.complete(frameSeq, gen, result);
-              this.releaseIdleCounter();
-            },
-            frameSeq,
-          );
+          if (capture.active)
+            this.counter?.readTimestamps?.(
+              session.passes,
+              session.passTimestampRanges,
+              (result) => {
+                this.gpuTimings.complete(frameSeq, gen, result);
+                this.releaseIdleCounter();
+              },
+              frameSeq,
+            );
           this.setFrameDiagnostic(report);
         } else if (this.collecting) {
           this.counter?.write(this.stats, this.syncContext.drawList);
@@ -1034,6 +1050,8 @@ export class PixiRender extends RenderBase {
         this.releaseIdleCounter();
         this.ledger.tracking = this.collecting || this.ledger.hasTraceListeners;
       }
+      if (session?.inspectLighting && session.lighting?.pixel && !this.contextLost)
+        session.inspectLighting();
     }
     this.debug.clear();
   }
@@ -1700,7 +1718,7 @@ export class PixiRender extends RenderBase {
         view,
         out.destination,
         this.counter,
-        () => graphAttachmentBytes(this.compositor?.draw(view, out).compiled),
+        () => this.compositor!.draw(view, out),
         out.pixelRatio,
         out.viewport,
       );

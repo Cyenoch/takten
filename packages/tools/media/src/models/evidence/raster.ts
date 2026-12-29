@@ -1,7 +1,5 @@
-import { ColorUtils, type Accessor, type Primitive, type Texture } from "@gltf-transform/core";
-import { Transform } from "@gltf-transform/extensions";
-import { detCos, detSin } from "@takten/math";
-import sharp from "sharp";
+import { ColorUtils, type Accessor, type Primitive } from "@gltf-transform/core";
+import { decodeTexture, textureMapping, type TextureCache } from "../gltfGeometry";
 import { rasterTriangle } from "../rasterTriangle";
 import type { ModelFrame, Vector } from "./index";
 
@@ -11,15 +9,6 @@ function texel(value: number, size: number, mode: number) {
   return Math.max(0, Math.min(size - 1, Math.floor(value * size)));
 }
 
-function decodeTexture(texture: Texture) {
-  return sharp(texture.getImage()!)
-    .toColourspace("srgb")
-    .ensureAlpha()
-    .raw()
-    .toBuffer({ resolveWithObject: true });
-}
-export type TextureCache = Map<Texture, Awaited<ReturnType<typeof decodeTexture>>>;
-
 /** Unlit base color, with nearest texture samples so voxel chart colors remain exact. */
 export async function readPaint(primitive: Primitive, textures: TextureCache) {
   const material = primitive.getMaterial();
@@ -28,15 +17,7 @@ export async function readPaint(primitive: Primitive, textures: TextureCache) {
   const cutoff = material?.getAlphaCutoff() ?? 0.5;
   const texture = material?.getBaseColorTexture();
   const info = material?.getBaseColorTextureInfo();
-  const transform = info?.getExtension<Transform>(Transform.EXTENSION_NAME);
-  const [sx, sy] = transform?.getScale() ?? [1, 1];
-  const [ox, oy] = transform?.getOffset() ?? [0, 0];
-  const angle = transform?.getRotation() ?? 0;
-  const cos = detCos(angle),
-    sin = detSin(angle);
-  const uv = primitive.getAttribute(
-    "TEXCOORD_" + (transform?.getTexCoord() ?? info?.getTexCoord() ?? 0),
-  );
+  const { uv, sx, sy, ox, oy, cos, sin } = textureMapping(primitive, info);
   const color = primitive.getAttribute("COLOR_0");
   if (texture && !textures.has(texture)) textures.set(texture, await decodeTexture(texture));
   const image = texture && textures.get(texture);

@@ -7,6 +7,7 @@ import {
   FRAME_ORDER,
   registerRenderComponents,
   Render,
+  spatialAACapabilities,
   type Layers,
 } from "@takten/render";
 import { Effect, FiberMap, Layer } from "effect";
@@ -111,7 +112,7 @@ export function nativeRender(
           deterministic: false,
           rollback: false,
           presentationOnly: true,
-          ...(graphics3D && { extra: { graphics3D } }),
+          ...(graphics3D && { extra: { graphics3D, ...spatialAACapabilities(options.aa) } }),
         },
         layer: Layer.effect(
           Render,
@@ -133,6 +134,7 @@ export function nativeRender(
                   platform,
                   nativeHost,
                   options.surfacePrograms,
+                  options.aa,
                 );
               }
             }

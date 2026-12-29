@@ -22,6 +22,13 @@ interface Segment {
 const LINEAR = easeFns[easeId("linear")] as EaseFn;
 const STEP: Segment = { mode: "step", ease: LINEAR, x1: 0, y1: 0, x2: 1, y2: 0 };
 const THIRD = 1 / 3;
+// Blend the turn itself, so a held angle at the wrap boundary stays on
+// the same side of the branch cut at every intermediate sample.
+const FLAT_TURN: Segment = {
+  ...STEP,
+  mode: "ease",
+  ease: (t) => cubicBezier(0, 0, 1, 1, t),
+};
 
 /** Value over time. At a key it is exactly the key's value; outside the keys it holds the nearest one. */
 export class Curve {
@@ -34,7 +41,9 @@ export class Curve {
     /** Packed colours: each byte is mixed on its own. */
     private readonly color: boolean,
     ticksPerSecond: number,
+    private readonly shortest = false,
   ) {
+    if (shortest) keys = unwrapAngles(keys);
     this.times = Float64Array.from(keys, (k) => k.time);
     this.values = Float64Array.from(keys, (k) => k.value);
     this.segments = keys.slice(1).map((_, i) => this.segment(keys, i, ticksPerSecond));
@@ -58,7 +67,12 @@ export class Curve {
     const to = values[hi] as number;
     const x = (time - start) / ((times[hi] as number) - start);
     if (segment.mode === "bezier") {
-      const u = solveCubicBezier(segment.x1, segment.x2, x);
+      // With equally spaced time handles, x(u) = u. Inverting a rounded
+      // polynomial here can move a fixed-step sample off its exact contact.
+      const u =
+        segment.x1 === THIRD && segment.x2 === 1 - THIRD
+          ? x
+          : solveCubicBezier(segment.x1, segment.x2, x);
       return cubicBezier(from, segment.y1, segment.y2, to, u);
     }
     const t = segment.ease(x);
@@ -77,9 +91,13 @@ export class Curve {
       return { mode: "bezier", ease: LINEAR, x1: THIRD, y1, x2: 1 - THIRD, y2 };
     }
     if (a.ease === "bezier") {
+      if (this.shortest && !a.out && !b.in) return FLAT_TURN;
       // A missing handle is flat: the curve eases out of, or into, the key.
+      const third = length / (3 * ticksPerSecond);
       const x = (h: KeyHandle | undefined) =>
-        h ? Math.min(1, (Math.abs(h.time) * ticksPerSecond) / length) : THIRD;
+        !h || Math.abs(h.time) === third
+          ? THIRD
+          : Math.min(1, (Math.abs(h.time) * ticksPerSecond) / length);
       return {
         mode: "bezier",
         ease: LINEAR,
@@ -100,12 +118,12 @@ function slopeAt(keys: readonly CurveKey[], i: number): number {
   return (b.value - a.value) / (b.time - a.time);
 }
 
-/** Adds full turns so that every key is reached by the shorter way round. */
-export function unwrapAngles(keys: readonly CurveKey[]): CurveKey[] {
+/** A half turn follows the negative arc, as in @takten/math angleDelta. */
+function unwrapAngles(keys: readonly CurveKey[]): CurveKey[] {
   const turn = 2 * Math.PI;
   let previous = keys[0]?.value ?? 0;
   return keys.map((key) => {
-    previous = key.value + turn * Math.round((previous - key.value) / turn);
+    previous = key.value - turn * Math.round((key.value - previous) / turn);
     return { ...key, value: previous };
   });
 }

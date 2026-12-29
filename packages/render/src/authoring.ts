@@ -6,6 +6,7 @@ import {
   ChromaticAberration,
   ColorAdjust,
   Crt,
+  DepthOfField,
   Material,
   Pixelate,
   PostShader,
@@ -104,6 +105,23 @@ export const authoring = defineBuiltinAuthoring({
         fields: {
           ...effect,
           offset: { step: 0.5, unit: "px", title: { "zh-CN": "偏移" } },
+        },
+      },
+    ],
+    [
+      DepthOfField,
+      {
+        title: { "zh-CN": "景深", en: "Depth of field" },
+        fields: {
+          minQuality: effect.minQuality,
+          focusDistance: { min: 0.001, unit: "m", title: { "zh-CN": "对焦距离" } },
+          aperture: {
+            min: 0.01,
+            step: 0.1,
+            title: { "zh-CN": "光圈值", en: "Aperture (f-number)" },
+          },
+          sensorHeight: { min: 0.001, unit: "mm", title: { "zh-CN": "传感器高度" } },
+          maxBlurRadius: { min: 0, unit: "px", title: { "zh-CN": "最大模糊半径" } },
         },
       },
     ],

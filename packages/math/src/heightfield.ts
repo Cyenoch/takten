@@ -1,3 +1,5 @@
+import { transformNormal, transformPoint, type Affine3D, type Vec3 } from "./affine3d";
+
 /** Centered Y-up surface. Samples run along Z first, then X. */
 export interface Heightfield3D {
   readonly columns: number;
@@ -5,35 +7,631 @@ export interface Heightfield3D {
   readonly width: number;
   readonly depth: number;
   readonly heights: ArrayLike<number>;
+  /** Optional sRGB tints, one 0xRRGGBB value per height sample. */
+  readonly colors?: ArrayLike<number>;
 }
 
-interface HeightfieldMesh {
-  readonly positions: Float32Array;
-  readonly normals: Float32Array;
-  readonly tangents: Float32Array;
+/** Height on the full-resolution 01–10 triangles in local metres, including the perimeter. */
+export function heightfieldAt(field: Heightfield3D, x: number, z: number): number | undefined {
+  const { width, depth, columns, rows } = field;
+  if (!(Math.abs(x) <= width / 2 && Math.abs(z) <= depth / 2)) return undefined;
+  return heightAbove(field, (x / width + 0.5) * columns, (z / depth + 0.5) * rows);
+}
+
+// A clipped ray supplies the reference Y and the uncertainty in its projected
+// coordinates. A local height query evaluates the same plane relative to zero.
+function heightAbove(
+  { columns, rows, heights }: Heightfield3D,
+  fx: number,
+  fz: number,
+  level = 0,
+  errorU = 0,
+  errorV = 0,
+) {
+  const column = Math.floor(fx);
+  const row = Math.floor(fz);
+  const u = fx - column;
+  const v = fz - row;
+  const left = column * (rows + 1);
+  const right = Math.min(column + 1, columns) * (rows + 1);
+  const front = Math.min(row + 1, rows);
+  const h01 = heights[left + front]!;
+  const h10 = heights[right + row]!;
+  // Interpolate differences so a level triangle returns its exact authored height.
+  const lower = u + v <= 1;
+  const base = lower ? heights[left + row]! : heights[right + front]!;
+  const dx = (lower ? h10 : h01) - base;
+  const dz = (lower ? h01 : h10) - base;
+  const h = base + dx * (lower ? u : 1 - u) + dz * (lower ? v : 1 - v);
+  const gap = h - level;
+  return Math.abs(gap) <= Math.abs(dx) * errorU + Math.abs(dz) * errorV ? 0 : gap;
+}
+
+// Entry into one local slab. Reversing the direction gives the exit.
+function enter(at: number, speed: number, half: number) {
+  if (speed > 0) return (-half - at) / speed;
+  if (speed < 0) return (half - at) / speed;
+  return Math.abs(at) <= half ? -Infinity : Infinity;
+}
+
+function firstEdge(at: number, speed: number, limit: number) {
+  return speed > 0 ? Math.max(0, Math.floor(at) + 1) : Math.min(limit, Math.ceil(at) - 1);
+}
+
+function gridCoordinate(value: number, limit: number, error: number) {
+  if (value <= 0) return 0;
+  if (value >= limit) return limit;
+  const nearest = Math.round(value);
+  return Math.abs(value - nearest) <= error ? nearest : value;
+}
+
+/** Highest world Y at or below maxY. An optional output receives the upward world face normal. */
+export function heightfieldWorldY(
+  field: Heightfield3D,
+  local: Readonly<Affine3D>,
+  x: number,
+  z: number,
+  maxY = Infinity,
+  normal?: Vec3,
+): number | undefined {
+  if (local.m01 === 0 && local.m21 === 0) {
+    const px = local.m00 * x + local.m02 * z + local.m03;
+    const pz = local.m20 * x + local.m22 * z + local.m23;
+    const h = heightfieldAt(field, px, pz);
+    if (h !== undefined) {
+      const y = (h - (local.m10 * x + local.m12 * z + local.m13)) / local.m11;
+      if (y > maxY) return;
+      if (normal) verticalNormal(normal, field, local, px, pz);
+      return y;
+    }
+  }
+  const t = trace(
+    field,
+    local,
+    x,
+    0,
+    z,
+    undefined,
+    maxY === Infinity ? undefined : (t) => -t <= maxY,
+  );
+  if (t === undefined || -t > maxY) return;
+  const y = 0 - t;
+  if (normal)
+    verticalNormal(
+      normal,
+      field,
+      local,
+      local.m00 * x + local.m01 * y + local.m02 * z + local.m03,
+      local.m20 * x + local.m21 * y + local.m22 * z + local.m23,
+    );
+  return y;
+}
+
+type TerrainRay = {
+  readonly origin: Readonly<Vec3>;
+  readonly direction: Readonly<Vec3>;
+  readonly near: number;
+  readonly far: number;
+};
+
+/**
+ * First front-facing contact in [near, far] on the full-resolution triangles.
+ * With the inverse world matrix, t stays in world ray units: origin + t * direction.
+ * Rejecting t with accept continues the same traversal behind a masked surface.
+ * An optional normal output receives the incident world face normal on hit.
+ */
+export function heightfieldRayDistance(
+  field: Heightfield3D,
+  local: Readonly<Affine3D>,
+  ray: TerrainRay,
+  accept?: (t: number) => boolean,
+  normal?: Vec3,
+): number | undefined {
+  if (!(ray.near >= 0 && ray.near <= ray.far && Number.isFinite(ray.far))) return;
+  const { x, y, z } = ray.origin;
+  const t = trace(field, local, x, y, z, ray, accept, normal);
+  if (t !== undefined && normal) transformNormal(normal, local, normal);
+  return t;
+}
+
+function verticalNormal(
+  normal: Vec3,
+  field: Heightfield3D,
+  local: Readonly<Affine3D>,
+  x: number,
+  z: number,
+) {
+  const u = gridCoordinate(
+    (x / field.width + 0.5) * field.columns,
+    field.columns,
+    tolerance * field.columns,
+  );
+  const v = gridCoordinate(
+    (z / field.depth + 0.5) * field.rows,
+    field.rows,
+    tolerance * field.rows,
+  );
+  incidentFace(field, u, v, tolerance * (field.rows + field.columns), normal);
+  transformNormal(normal, local, normal);
+  if (normal.y < 0) {
+    normal.x = -normal.x;
+    normal.y = -normal.y;
+    normal.z = -normal.z;
+  }
+}
+
+// At a clip endpoint or a shared edge the gap need not change sign. Check the
+// incident triangles, including both sides of a crest touched only at its tip.
+function incidentFace(
+  { columns, rows, heights, width, depth }: Heightfield3D,
+  u: number,
+  v: number,
+  error: number,
+  normal?: Vec3,
+  du = 0,
+  dv = 0,
+  dy?: number,
+) {
+  for (let i = Math.max(0, Math.ceil(u) - 1); i <= u && i < columns; i++) {
+    for (let j = Math.max(0, Math.ceil(v) - 1); j <= v && j < rows; j++) {
+      const base = i * (rows + 1) + j;
+      const h00 = heights[base]!;
+      const h01 = heights[base + 1]!;
+      const h10 = heights[base + rows + 1]!;
+      const h11 = heights[base + rows + 2]!;
+      const side = u - i + (v - j) - 1;
+      const lower =
+        side <= error && (dy === undefined || facing((h10 - h00) * du, (h01 - h00) * dv, dy));
+      if (
+        !lower &&
+        (side < -error || (dy !== undefined && !facing((h11 - h01) * du, (h11 - h10) * dv, dy)))
+      )
+        continue;
+      if (normal) {
+        normal.x = ((lower ? h00 - h10 : h01 - h11) * columns) / width;
+        normal.y = 1;
+        normal.z = ((lower ? h00 - h01 : h10 - h11) * rows) / depth;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function facing(x: number, z: number, dy: number) {
+  return x + z - dy > tolerance * (Math.abs(x) + Math.abs(z) + Math.abs(dy));
+}
+
+const down = { x: 0, y: -1, z: 0 };
+const tolerance = 32 * Number.EPSILON;
+
+// Only a power-of-two scale leaves the binary64 significand unchanged.
+// On those axes an adjacent representable point outside the sheet is a miss.
+const scaleBits = new DataView(new ArrayBuffer(8));
+function exactScale(scale: number) {
+  scaleBits.setFloat64(0, scale);
+  return (scaleBits.getUint32(0) & 0xfffff) === 0 && scaleBits.getUint32(4) === 0;
+}
+
+function roundoff(a: number, b: number, c: number, translation: number, span = 0) {
+  return tolerance * (Math.abs(a) + Math.abs(b) + Math.abs(c) + Math.abs(translation) + span);
+}
+
+// Cancel only roundoff from the dot product. A small axis-aligned component
+// can still cross a face and must keep its full precision.
+function direction(a: number, b: number, c: number) {
+  const value = a + b + c;
+  return Math.abs(value) < roundoff(a, b, c, 0) ? 0 : value;
+}
+
+// A vertical query walks the whole line from above and accepts either side.
+function trace(
+  field: Heightfield3D,
+  local: Readonly<Affine3D>,
+  x: number,
+  y: number,
+  z: number,
+  ray?: TerrainRay,
+  accept?: (t: number) => boolean,
+  normal?: Vec3,
+) {
+  const px = local.m00 * x + local.m01 * y + local.m02 * z + local.m03;
+  const py = local.m10 * x + local.m11 * y + local.m12 * z + local.m13;
+  const pz = local.m20 * x + local.m21 * y + local.m22 * z + local.m23;
+  const d = ray?.direction ?? down;
+  const dx = direction(local.m00 * d.x, local.m01 * d.y, local.m02 * d.z);
+  const dy = direction(local.m10 * d.x, local.m11 * d.y, local.m12 * d.z);
+  const dz = direction(local.m20 * d.x, local.m21 * d.y, local.m22 * d.z);
+  if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)) return;
+  if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dz)) return;
+  if (ray && dx === 0 && dz === 0 && dy >= 0) return;
+  const { columns, rows, width, depth } = field;
+  // Roundoff in the inverse matrix can otherwise drop a single-point contact.
+  const errorX = roundoff(local.m00 * x, local.m01 * y, local.m02 * z, local.m03, width);
+  const errorZ = roundoff(local.m20 * x, local.m21 * y, local.m22 * z, local.m23, depth);
+  const errorY = roundoff(local.m10 * x, local.m11 * y, local.m12 * z, local.m13);
+  const exactX =
+    dx === 0 && local.m01 === 0 && local.m02 === 0 && local.m03 === 0 && exactScale(local.m00);
+  const exactZ =
+    dz === 0 && local.m20 === 0 && local.m21 === 0 && local.m23 === 0 && exactScale(local.m22);
+  const halfX = exactX ? width / 2 : width / 2 + errorX;
+  const halfZ = exactZ ? depth / 2 : depth / 2 + errorZ;
+  const near = ray?.near ?? -Infinity;
+  const far = ray?.far ?? Infinity;
+  if (!ray && dx === 0 && dz === 0) {
+    if (Math.abs(px) > halfX || Math.abs(pz) > halfZ) return;
+    const h = heightfieldAt(
+      field,
+      Math.max(-width / 2, Math.min(width / 2, px)),
+      Math.max(-depth / 2, Math.min(depth / 2, pz)),
+    );
+    return h === undefined ? undefined : (h - py) / dy;
+  }
+
+  let t = Math.max(near, enter(px, dx, halfX), enter(pz, dz, halfZ));
+  const end = Math.min(far, -enter(px, -dx, halfX), -enter(pz, -dz, halfZ));
+  if (t > end || !Number.isFinite(t) || !Number.isFinite(end)) return;
+
+  // Every triangle edge is an integer crossing of grid X, Z or X + Z.
+  // Recompute from the integer index to avoid drift at seams.
+  const u = (px / width + 0.5) * columns;
+  const v = (pz / depth + 0.5) * rows;
+  const du = (dx / width) * columns;
+  const dv = (dz / depth) * rows;
+  const diagonal = du + dv;
+  if (!Number.isFinite(diagonal)) return;
+  const errorU = (errorX * columns) / width;
+  const errorV = (errorZ * rows) / depth;
+  let i = firstEdge(u + du * t, du, columns);
+  let j = firstEdge(v + dv * t, dv, rows);
+  let k = firstEdge(u + v + diagonal * t, diagonal, columns + rows);
+  let before = 0;
+  let previous = t;
+  for (;;) {
+    const fx = gridCoordinate(u + du * t, columns, errorU);
+    const fz = gridCoordinate(v + dv * t, rows, errorV);
+    const gap = -heightAbove(field, fx, fz, py + dy * t, errorU, errorV);
+    // Entry through the padded perimeter precedes the actual edge. Only a
+    // clipped near point can itself be a contact on the first iteration.
+    const touching = Math.abs(gap) <= errorY + tolerance * Math.abs(dy * t);
+    if (touching) {
+      const onSheet = t === near || t > previous;
+      if (
+        onSheet &&
+        (!ray || incidentFace(field, fx, fz, errorU + errorV, normal, du, dv, dy)) &&
+        (!accept || accept(t))
+      )
+        return t;
+    } else if ((before > 0 && gap < 0) || (!ray && before < 0 && gap > 0)) {
+      // The gap is linear on each triangle. Interpolate from the closer end.
+      const rate = (before - gap) / (previous - t);
+      const hit = Math.abs(gap) < Math.abs(before) ? t - gap / rate : previous - before / rate;
+      if (!accept || accept(hit)) {
+        if (normal) {
+          // No edge intervenes between these endpoints. Sample the interior to
+          // avoid rounding a hit near the endpoint onto its neighbouring face.
+          const middle = previous + (t - previous) / 2;
+          const hx = gridCoordinate(u + du * middle, columns, errorU);
+          const hz = gridCoordinate(v + dv * middle, rows, errorV);
+          incidentFace(field, hx, hz, errorU + errorV, normal);
+        }
+        return hit;
+      }
+    }
+    before = touching ? 0 : gap;
+    if (t === end) return;
+    previous = t;
+    const edgeX = du && i >= 0 && i <= columns ? (i - u) / du : Infinity;
+    const edgeZ = dv && j >= 0 && j <= rows ? (j - v) / dv : Infinity;
+    const edgeD = diagonal && k >= 0 && k <= columns + rows ? (k - (u + v)) / diagonal : Infinity;
+    // Preserve small world heights on almost upright sheets.
+    const next = Math.min(end, edgeX, edgeZ, edgeD, t < 0 ? 0 : Infinity);
+    if (next === edgeX) i += Math.sign(du);
+    if (next === edgeZ) j += Math.sign(dv);
+    if (next === edgeD) k += Math.sign(diagonal);
+    t = Math.max(t, next);
+  }
+}
+
+const amplitudes = new WeakMap<Heightfield3D, number>();
+
+// A tilted sheet can move a high sample into the rectangle from outside its
+// projection at Y=0. Bound that displacement once per immutable revision.
+function heightExtent(field: Heightfield3D, pose: Readonly<Affine3D>) {
+  let amplitude = amplitudes.get(field);
+  if (amplitude === undefined) {
+    amplitude = 0;
+    for (let i = 0; i < field.heights.length; i++)
+      amplitude = Math.max(amplitude, Math.abs(field.heights[i]!));
+    amplitudes.set(field, amplitude);
+  }
+  return (
+    (Math.abs(pose.m10) * field.width + Math.abs(pose.m12) * field.depth) / 2 +
+    Math.abs(pose.m11) * amplitude
+  );
+}
+
+/** Maximum world Y under a closed axis-aligned base centred on (x, z), in metres. */
+export function heightfieldPeak(
+  {
+    field,
+    pose,
+    local,
+  }: {
+    field: Heightfield3D;
+    pose: Readonly<Affine3D>;
+    local: Readonly<Affine3D>;
+  },
+  x: number,
+  z: number,
+  width: number,
+  depth: number,
+  include?: (x: number, z: number) => boolean,
+): number | undefined {
+  const { columns, rows, heights } = field;
+  const halfX = width / 2;
+  const halfZ = depth / 2;
+  const halfY = local.m01 || local.m21 ? heightExtent(field, pose) : 0;
+  let top = -Infinity;
+  // Extrema occur at a base corner or on a clipped mesh edge.
+  for (const cx of [x - halfX, x + halfX]) {
+    for (const cz of [z - halfZ, z + halfZ]) {
+      if (!include || include(cx, cz))
+        top = Math.max(top, heightfieldWorldY(field, local, cx, cz) ?? -Infinity);
+    }
+  }
+
+  function edge(a: Vec3, b: Vec3) {
+    if (a.y <= top && b.y <= top) return;
+    const from = a.y >= b.y ? a : b;
+    const to = from === a ? b : a;
+    const dx = to.x - from.x;
+    const dz = to.z - from.z;
+    const px = from.x - x;
+    const pz = from.z - z;
+    const t = Math.max(0, enter(px, dx, halfX), enter(pz, dz, halfZ));
+    if (t > Math.min(1, -enter(px, -dx, halfX), -enter(pz, -dz, halfZ))) return;
+    const y = from.y + (to.y - from.y) * t;
+    if (y > top && (!include || include(from.x + dx * t, from.z + dz * t))) top = y;
+  }
+
+  function vertex(i: number, j: number) {
+    const at = {
+      x: (i / columns - 0.5) * field.width,
+      y: heights[i * (rows + 1) + j]!,
+      z: (j / rows - 0.5) * field.depth,
+    };
+    return transformPoint(at, pose, at);
+  }
+
+  function range(a: number, b: number, c: number, offset: number, size: number, count: number) {
+    const centre = a * x + b * pose.m13 + c * z + offset;
+    const span = Math.abs(a) * halfX + Math.abs(c) * halfZ + Math.abs(b) * halfY;
+    return [
+      Math.max(0, Math.ceil(((centre - span) / size + 0.5) * count) - 1),
+      Math.min(count, Math.floor(((centre + span) / size + 0.5) * count) + 1),
+    ] as const;
+  }
+
+  const [i0, i1] = range(local.m00, local.m01, local.m02, local.m03, field.width, columns);
+  const [j0, j1] = range(local.m20, local.m21, local.m22, local.m23, field.depth, rows);
+  // Adjacent cells share edges. Each 01–10 diagonal is unique to its cell.
+  for (let i = i0; i < i1 && j0 < j1; i++) {
+    let left = vertex(i, j0);
+    let right = vertex(i + 1, j0);
+    edge(left, right);
+    for (let j = j0; j < j1; j++) {
+      const next = vertex(i, j + 1);
+      const far = vertex(i + 1, j + 1);
+      if (i === i0) edge(left, next);
+      edge(right, next);
+      edge(right, far);
+      edge(next, far);
+      left = next;
+      right = far;
+    }
+  }
+  return top === -Infinity ? undefined : top;
+}
+
+type PackedIndices = Uint16Array | Uint32Array;
+type Indices = number[] | PackedIndices;
+type Bounds = Readonly<{ x0: number; z0: number; x1: number; z1: number }>;
+
+// Bounds apply only to this exact pair of revisions. Holding a preview must not pin its history.
+const changes = new WeakMap<Heightfield3D, WeakMap<Heightfield3D, Bounds>>();
+
+/** Affected triangle bounds in sample coordinates, or all for an unrelated sheet. */
+export function heightfieldChangeBounds(
+  previous: Heightfield3D,
+  next: Heightfield3D,
+): Bounds | "all" | undefined {
+  if (previous === next) return;
+  if (
+    previous.columns !== next.columns ||
+    previous.rows !== next.rows ||
+    previous.width !== next.width ||
+    previous.depth !== next.depth
+  )
+    return "all";
+  if (previous.heights === next.heights) return;
+  return changes.get(next)?.get(previous) ?? changes.get(previous)?.get(next) ?? "all";
+}
+
+/** Write sample indices synchronously, preserving the source and tracking the affected tiles. */
+export function editHeightfield(
+  field: Heightfield3D,
+  channel: "heights" | "colors",
+  edit: (set: (key: number, value: number) => void) => void,
+): Heightfield3D {
+  const source = field[channel];
+  let values: number[] | "closed" | undefined;
+  let x0 = field.columns,
+    z0 = field.rows,
+    x1 = 0,
+    z1 = 0;
+  edit((key, value) => {
+    if (values === "closed") throw new Error("[math] heightfield edit is closed");
+    if (!Number.isInteger(key) || key < 0 || key >= field.heights.length)
+      throw new RangeError("[math] invalid heightfield sample index " + key);
+    if (value === (values?.[key] ?? source?.[key] ?? 0xffffff)) return;
+    if (!values) {
+      if (!source) values = Array<number>(field.heights.length).fill(0xffffff);
+      else values = Array.isArray(source) ? [...source] : Array.from(source);
+    }
+    values[key] = value;
+    const x = Math.floor(key / (field.rows + 1));
+    const z = key % (field.rows + 1);
+    x0 = Math.min(x0, x);
+    z0 = Math.min(z0, z);
+    x1 = Math.max(x1, x);
+    z1 = Math.max(z1, z);
+  });
+  const samples = values;
+  values = "closed";
+  if (!samples) return field;
+  const next = { ...field, [channel]: samples };
+  const margin = channel === "heights" ? 1 : 0;
+  const bounds = { x0: x0 - margin, z0: z0 - margin, x1: x1 + margin, z1: z1 + margin };
+  changes.set(next, new WeakMap([[field, bounds]]));
+  return next;
+}
+
+interface Layout<I extends Indices> {
+  readonly bounds: Bounds;
+  /** Field sample at the finest level, parent vertex at each coarser level. */
+  readonly sources: Uint32Array;
   readonly uv: Float32Array;
-  readonly indices: number[];
-  /** Relative targets keep untouched vertices bit-identical at every weight. */
+  readonly indices: I;
   morph?: {
-    positionDeltas: Float32Array;
-    normalDeltas: Float32Array;
-    deviation: number;
-    next: HeightfieldMesh;
+    /** Triples of vertex and the two endpoints of its target edge. */
+    readonly midpoints: Uint32Array;
+    readonly next: Layout<I>;
   };
 }
 
-function tangentFrame(normals: Float32Array) {
+interface Surface {
+  readonly positions: Float32Array;
+  readonly normals: Float32Array;
+  readonly tangents: Float32Array;
+  readonly colors?: Uint32Array;
+}
+
+interface HeightfieldMesh<I extends Indices> extends Layout<I>, Surface {
+  /** Relative targets keep untouched vertices bit-identical at every weight. */
+  morph?: {
+    readonly midpoints: Uint32Array;
+    readonly positionDeltas: Float32Array;
+    readonly normalDeltas: Float32Array;
+    readonly deviation: number;
+    readonly next: HeightfieldMesh<I>;
+  };
+}
+
+/** A heightfield mesh with indices ready for a graphics buffer. */
+export type HeightfieldBuffers = HeightfieldMesh<PackedIndices>;
+
+function tangent(normals: Float32Array, tangents: Float32Array, i: number) {
   // UV increases along +X and +Z. In a Y-up frame N × T points toward -Z.
-  const tangents = new Float32Array((normals.length / 3) * 4);
-  for (let i = 0, t = 0; i < normals.length; i += 3, t += 4) {
-    const x = normals[i + 1]!,
-      y = -normals[i]!;
-    const length = Math.sqrt(x * x + y * y);
-    tangents[t] = x / length;
-    tangents[t + 1] = y / length;
-    tangents[t + 3] = -1;
+  const x = normals[3 * i + 1]!;
+  const y = -normals[3 * i]!;
+  const length = Math.sqrt(x * x + y * y);
+  tangents[4 * i] = x / length;
+  tangents[4 * i + 1] = y / length;
+  tangents[4 * i + 3] = -1;
+}
+
+function sample(heights: ArrayLike<number>, key: number) {
+  const value = Math.fround(heights[key]!);
+  if (!Number.isFinite(value)) throw new RangeError("[math] nonfinite heightfield sample " + key);
+  return value;
+}
+
+function checkSamples({ columns, rows, heights, colors }: Heightfield3D) {
+  if (heights.length !== (columns + 1) * (rows + 1))
+    throw new RangeError("[math] invalid heightfield dimensions");
+  if (colors && colors.length !== heights.length)
+    throw new RangeError("[math] expected one heightfield color per sample");
+}
+
+function tints(sources: Uint32Array, colors: ArrayLike<number>, prior?: Surface) {
+  // White is the implicit tint. A first stroke elsewhere need not add a vertex attribute here.
+  let result = prior ? prior.colors : new Uint32Array(sources.length);
+  for (let i = 0; i < sources.length; i++) {
+    const key = sources[i]!;
+    const color = colors[key]!;
+    if (prior && color === (prior.colors?.[i] ?? 0xffffff)) continue;
+    if (!Number.isInteger(color) || color < 0 || color > 0xffffff)
+      throw new RangeError("[math] invalid heightfield color " + key);
+    if (prior && result === prior.colors)
+      result = prior.colors?.slice() ?? new Uint32Array(sources.length).fill(0xffffff);
+    result![i] = color;
   }
-  return tangents;
+  return result;
+}
+
+function surface(
+  { sources, uv }: Layout<Indices>,
+  field: Heightfield3D,
+  prior?: Surface,
+  previous?: Heightfield3D,
+): Surface {
+  const { columns, rows, width, depth, heights } = field;
+  const colors =
+    field.colors === previous?.colors
+      ? prior?.colors
+      : field.colors && tints(sources, field.colors, prior);
+  const before = previous?.heights;
+  if (prior && before === heights) return colors === prior.colors ? prior : { ...prior, colors };
+  let positions = prior?.positions ?? new Float32Array(sources.length * 3);
+  let normals = prior?.normals ?? new Float32Array(sources.length * 3);
+  let tangents = prior?.tangents ?? new Float32Array(sources.length * 4);
+  for (let i = 0; i < sources.length; i++) {
+    const key = sources[i]!;
+    if (!prior) {
+      positions[3 * i] = uv[2 * i]!;
+      positions[3 * i + 2] = uv[2 * i + 1]!;
+    }
+    if (!before || before[key] !== heights[key]) {
+      if (positions === prior?.positions) positions = positions.slice();
+      positions[3 * i + 1] = sample(heights, key);
+    }
+    // Normals span the source field, including the samples just outside this tile.
+    const x = Math.floor(key / (rows + 1));
+    const z = key % (rows + 1);
+    const left = x === 0 ? key : key - (rows + 1);
+    const right = x === columns ? key : key + rows + 1;
+    const back = z === 0 ? key : key - 1;
+    const front = z === rows ? key : key + 1;
+    if (
+      before &&
+      before[left] === heights[left] &&
+      before[right] === heights[right] &&
+      before[back] === heights[back] &&
+      before[front] === heights[front]
+    )
+      continue;
+    if (normals === prior?.normals) {
+      normals = normals.slice();
+      tangents = tangents.slice();
+    }
+    const dx = x === 0 || x === columns ? 1 : 2;
+    const nx = ((sample(heights, left) - sample(heights, right)) * columns) / (dx * width);
+    const nz = ((sample(heights, back) - sample(heights, front)) * rows) / ((front - back) * depth);
+    const length = Math.sqrt(nx * nx + 1 + nz * nz);
+    normals[3 * i] = nx / length;
+    normals[3 * i + 1] = 1 / length;
+    normals[3 * i + 2] = nz / length;
+    tangent(normals, tangents, i);
+  }
+  if (
+    prior &&
+    positions === prior.positions &&
+    normals === prior.normals &&
+    colors === prior.colors
+  )
+    return prior;
+  return { positions, normals, tangents, colors };
 }
 
 function triangulate(
@@ -84,7 +682,115 @@ function triangulate(
     }
 }
 
+/** Project the level onto its target triangles before retaining the coarser vertices. */
+function reduceSurface(
+  { positions, normals }: Surface,
+  midpoints: Uint32Array,
+  parents: Uint32Array,
+) {
+  const positionDeltas = new Float32Array(positions.length);
+  const normalDeltas = new Float32Array(normals.length);
+  let deviation = 0;
+  for (let j = 0; j < midpoints.length; j += 3) {
+    const i = 3 * midpoints[j]!;
+    const a = 3 * midpoints[j + 1]!;
+    const b = 3 * midpoints[j + 2]!;
+    const height = (positions[a + 1]! + positions[b + 1]!) / 2;
+    positionDeltas[i + 1] = height - positions[i + 1]!;
+    deviation = Math.max(deviation, Math.abs(positionDeltas[i + 1]!));
+    for (let k = 0; k < 3; k++) {
+      const n = (normals[a + k]! + normals[b + k]!) / 2;
+      normalDeltas[i + k] = n - normals[i + k]!;
+    }
+  }
+  const count = parents.length;
+  const nextPositions = new Float32Array(count * 3);
+  const nextNormals = new Float32Array(count * 3);
+  const tangents = new Float32Array(count * 4);
+  for (let i = 0; i < count; i++) {
+    const parent = 3 * parents[i]!;
+    for (let k = 0; k < 3; k++) {
+      nextPositions[3 * i + k] = positions[parent + k]! + positionDeltas[parent + k]!;
+      nextNormals[3 * i + k] = normals[parent + k]! + normalDeltas[parent + k]!;
+    }
+    tangent(nextNormals, tangents, i);
+  }
+  return {
+    positionDeltas,
+    normalDeltas,
+    deviation,
+    next: { positions: nextPositions, normals: nextNormals, tangents },
+  };
+}
+
+function levels<I extends Indices>(
+  { bounds, sources, uv, indices, morph }: Layout<I>,
+  attributes: Surface,
+  prior?: HeightfieldMesh<I>,
+): HeightfieldMesh<I> {
+  const { positions, normals, tangents, colors } = attributes;
+  const mesh = { positions, normals, tangents, colors, bounds, sources, uv, indices };
+  if (!morph) return mesh;
+  const { midpoints, next } = morph;
+  const reduced =
+    prior?.morph && positions === prior.positions && normals === prior.normals
+      ? prior.morph
+      : reduceSurface(attributes, midpoints, next.sources);
+  const nextColors =
+    colors === prior?.colors
+      ? prior?.morph?.next.colors
+      : colors && next.sources.map((parent) => colors[parent]!);
+  const coarse = levels(next, { ...reduced.next, colors: nextColors }, prior?.morph?.next);
+  return { ...mesh, morph: { ...reduced, midpoints, next: coarse } };
+}
+
+/** Reuse a tile's topology across immutable revisions with the same dimensions. */
+export function updateHeightfieldMesh<I extends Indices>(
+  mesh: HeightfieldMesh<I>,
+  previous: Heightfield3D,
+  next: Heightfield3D,
+): HeightfieldMesh<I> {
+  if (previous === next) return mesh;
+  if (
+    previous.columns !== next.columns ||
+    previous.rows !== next.rows ||
+    previous.width !== next.width ||
+    previous.depth !== next.depth
+  )
+    throw new RangeError("[math] heightfield dimensions changed");
+  checkSamples(next);
+  const region = changes.get(next)?.get(previous);
+  const tile = mesh.bounds;
+  if (
+    region &&
+    (region.x1 < tile.x0 || region.z1 < tile.z0 || region.x0 > tile.x1 || region.z0 > tile.z1)
+  )
+    return mesh;
+  const attributes = surface(mesh, next, mesh, previous);
+  return attributes === mesh ? mesh : levels(mesh, attributes, mesh);
+}
+
 /** Subsample the interior, retaining the exact perimeter and the source diagonal. */
+export function heightfieldMesh(
+  field: Heightfield3D,
+  x0: number,
+  z0: number,
+  x1: number,
+  z1: number,
+  stride: number,
+  morph: boolean,
+  typedIndices: true,
+): HeightfieldBuffers;
+export function heightfieldMesh(
+  field: Heightfield3D,
+  x0?: number,
+  z0?: number,
+  x1?: number,
+  z1?: number,
+  stride?: number,
+  morph?: boolean,
+  typedIndices?: false,
+): HeightfieldMesh<number[]>;
 export function heightfieldMesh(
   field: Heightfield3D,
   x0 = 0,
@@ -93,8 +799,9 @@ export function heightfieldMesh(
   z1 = field.rows,
   stride = 1,
   morph = false,
-): HeightfieldMesh {
-  const { columns, rows, width, depth, heights } = field;
+  typedIndices = false,
+): HeightfieldMesh<Indices> {
+  const { columns, rows, width, depth } = field;
   if (
     ![columns, rows, x0, z0, x1, z1, stride].every(Number.isSafeInteger) ||
     x0 < 0 ||
@@ -104,54 +811,38 @@ export function heightfieldMesh(
     x0 >= x1 ||
     z0 >= z1 ||
     stride < 1 ||
-    !(width > 0 && depth > 0 && Number.isFinite(width) && Number.isFinite(depth)) ||
-    heights.length !== (columns + 1) * (rows + 1)
+    !(width > 0 && depth > 0 && Number.isFinite(width) && Number.isFinite(depth))
   )
     throw new RangeError("[math] invalid heightfield dimensions, tile or stride");
-  const positions: number[] = [],
-    normals: number[] = [],
-    indices: number[] = [],
-    uv: number[] = [];
-  let vertices = new Map<number, number>();
-  function sample(x: number, z: number) {
-    const i = x * (rows + 1) + z;
-    const value = Math.fround(heights[i]!);
-    if (!Number.isFinite(value)) throw new RangeError("[math] nonfinite heightfield sample " + i);
-    return value;
+  checkSamples(field);
+  function encode(indices: number[], count: number) {
+    if (!typedIndices) return indices;
+    // Reserve 0xffff for primitive restart.
+    return count <= 0xffff ? new Uint16Array(indices) : new Uint32Array(indices);
   }
+  const indices: number[] = [];
+  let vertices = new Map<number, number>();
   function vertex(x: number, z: number) {
     const key = x * (rows + 1) + z;
     const present = vertices.get(key);
     if (present !== undefined) return present;
     const index = vertices.size;
     vertices.set(key, index);
-    const px = (x / columns - 0.5) * width,
-      pz = (z / rows - 0.5) * depth;
-    positions.push(px, sample(x, z), pz);
-    uv.push(px, pz);
-    const left = Math.max(0, x - 1),
-      right = Math.min(columns, x + 1),
-      back = Math.max(0, z - 1),
-      front = Math.min(rows, z + 1);
-    const nx = ((sample(left, z) - sample(right, z)) * columns) / ((right - left) * width);
-    const nz = ((sample(x, back) - sample(x, front)) * rows) / ((front - back) * depth);
-    const length = Math.sqrt(nx * nx + 1 + nz * nz);
-    normals.push(nx / length, 1 / length, nz / length);
     return index;
   }
   // Preserve the original x-major vertex ordering for exact collision exports.
   if (stride === 1) for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) vertex(x, z);
   triangulate(x0, z0, x1, z1, stride, 1, vertex, indices);
-  const normalBuffer = new Float32Array(normals);
-  const mesh: HeightfieldMesh = {
-    positions: new Float32Array(positions),
-    normals: normalBuffer,
-    tangents: tangentFrame(normalBuffer),
-    uv: new Float32Array(uv),
-    indices,
-  };
-
-  let level = mesh;
+  const sources = new Uint32Array(vertices.size);
+  const uv = new Float32Array(vertices.size * 2);
+  for (const [key, index] of vertices) {
+    sources[index] = key;
+    uv[index * 2] = (Math.floor(key / (rows + 1)) / columns - 0.5) * width;
+    uv[index * 2 + 1] = ((key % (rows + 1)) / rows - 0.5) * depth;
+  }
+  const bounds = { x0, z0, x1, z1 };
+  const layout: Layout<Indices> = { bounds, sources, uv, indices: encode(indices, vertices.size) };
+  let level = layout;
   while (morph) {
     // Retain a strip around the next regular grid. Its outer fans and
     // partial cells stay intact while its inner edge follows the morph.
@@ -163,9 +854,11 @@ export function heightfieldMesh(
     if (x1 <= x0 || z1 <= z0) break;
     const at = (x: number, z: number) => vertices.get(x * (rows + 1) + z)!;
     const interior = new Uint8Array(vertices.size);
-    const positionDeltas = new Float32Array(level.positions.length);
-    const normalDeltas = new Float32Array(level.normals.length);
-    let deviation = 0;
+    const nx = (x1 - x0) / step,
+      nz = (z1 - z0) / step;
+    // All but the (nx + 1) * (nz + 1) coarse grid points move to an edge midpoint.
+    const midpoints = new Uint32Array(3 * (3 * nx * nz + nx + nz));
+    let target = 0;
     for (let x = x0; x <= x1; x += stride) {
       for (let z = z0; z <= z1; z += stride) {
         const i = at(x, z);
@@ -174,15 +867,9 @@ export function heightfieldMesh(
           dz = (z - z0) % step;
         if (!dx && !dz) continue;
         // An odd/odd point lies on 01 -> 10, never on a bilinear patch.
-        const a = 3 * at(x - dx, z + dz),
-          b = 3 * at(x + dx, z - dz);
-        const height = (level.positions[a + 1]! + level.positions[b + 1]!) / 2;
-        positionDeltas[3 * i + 1] = height - level.positions[3 * i + 1]!;
-        deviation = Math.max(deviation, Math.abs(positionDeltas[3 * i + 1]!));
-        for (let k = 0; k < 3; k++) {
-          const n = (level.normals[a + k]! + level.normals[b + k]!) / 2;
-          normalDeltas[3 * i + k] = n - level.normals[3 * i + k]!;
-        }
+        midpoints[target++] = i;
+        midpoints[target++] = at(x - dx, z + dz);
+        midpoints[target++] = at(x + dx, z - dz);
       }
     }
     const reduced: number[] = [];
@@ -201,32 +888,27 @@ export function heightfieldMesh(
       if (remap[old] === -1) remap[old] = count++;
       reduced[i] = remap[old]!;
     }
-    const nextPositions = new Float32Array(count * 3);
-    const nextNormals = new Float32Array(count * 3);
+    const parents = new Uint32Array(count);
     const nextUV = new Float32Array(count * 2);
     const retained = new Map<number, number>();
     for (const [key, old] of vertices) {
       const i = remap[old]!;
       if (i === -1) continue;
       retained.set(key, i);
-      for (let k = 0; k < 3; k++) {
-        nextPositions[3 * i + k] = level.positions[3 * old + k]! + positionDeltas[3 * old + k]!;
-        nextNormals[3 * i + k] = level.normals[3 * old + k]! + normalDeltas[3 * old + k]!;
-      }
-      nextUV[2 * i] = level.positions[3 * old]!;
-      nextUV[2 * i + 1] = level.positions[3 * old + 2]!;
+      parents[i] = old;
+      nextUV[2 * i] = level.uv[2 * old]!;
+      nextUV[2 * i + 1] = level.uv[2 * old + 1]!;
     }
-    const next: HeightfieldMesh = {
-      positions: nextPositions,
-      normals: nextNormals,
-      tangents: tangentFrame(nextNormals),
+    const next: Layout<Indices> = {
+      bounds,
+      sources: parents,
       uv: nextUV,
-      indices: reduced,
+      indices: encode(reduced, count),
     };
-    level.morph = { positionDeltas, normalDeltas, deviation, next };
+    level.morph = { midpoints, next };
     vertices = retained;
     level = next;
     stride = step;
   }
-  return mesh;
+  return levels(layout, surface(layout, field));
 }

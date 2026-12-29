@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
-import { CLIP_SUFFIX, MACHINE_SUFFIX } from "@takten/animation/documents";
+import { CLIP_SUFFIX, MACHINE_SUFFIX, TIMELINE_SUFFIX } from "@takten/animation/documents";
 import { VFX_SUFFIX, VFX_LIBRARY_SUFFIX, type VfxUse } from "@takten/animation/vfx";
 import { splitReference } from "@takten/assets";
 import type { ParticleProgramData } from "@takten/particles";
@@ -49,11 +49,12 @@ export const isReferred = (asset: Asset, texts: ReadonlyMap<string, string>): bo
 const PLAYED = [
   [CLIP_SUFFIX, "animation"],
   [MACHINE_SUFFIX, "stateMachine"],
+  [TIMELINE_SUFFIX, "timeline"],
   [".particle.json", "particle"],
 ] as const;
 
 /**
- * Clips, state machines and particle effects that the sources name, which no scene has to. Without those in
+ * Clips, state machines, timelines and particle effects that the sources name, which no scene has to. Without those in
  * subpackages, and those that name something there, also through other files: at the start of a game it is not there
  * yet.
  */

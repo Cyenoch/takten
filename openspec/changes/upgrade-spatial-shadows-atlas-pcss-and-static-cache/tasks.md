@@ -1,3 +1,5 @@
+> `deliver-spatial-lighting` owns the stationary local shadow cache. Scope further work here to the atlas, directional cache, receiver bias and PCSS.
+
 ## 1. Single 2D Shadow Atlas & Deterministic Tile Allocator
 
 - [ ] 1.1 Implement the quadtree 2D shadow atlas allocator (with guard bands, priority-ordered cascade/spot/point tile placement, and `PhysicalResourceLedger` accounting) in `packages/backends/render-pixi/src/three/` so all view shadows share one 2D depth atlas texture.

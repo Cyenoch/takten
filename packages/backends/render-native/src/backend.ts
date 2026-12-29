@@ -18,6 +18,7 @@ import type { NativeHostBindings, NativeHostHandle, NativeHostPtr } from "@takte
 import {
   BlendMode,
   DEFAULT_LAYERS,
+  emptyStats,
   isTargetPath,
   loadShader,
   Material,
@@ -39,6 +40,7 @@ import {
   type Layers,
   type RenderProof,
   type ShaderDef,
+  type SpatialAAPolicy,
   type SpatialRender,
   type TextureSize,
   type VariantRequest,
@@ -68,6 +70,9 @@ import {
   BUILTIN_SHADER_MATERIAL_NORMAL,
   BUILTIN_SHADER_MATERIAL_SCREEN,
   BUILTIN_SHADER_UI_SDF,
+  CMD_KIND_DRAW_INDEXED,
+  CMD_KIND_SET_RENDER_TARGET,
+  CMD_STRIDE_WORDS,
   FIRST_CUSTOM_SHADER_ID,
   NativeBatchBuffer,
   packRgbaU32,
@@ -94,6 +99,8 @@ const utf8 = new TextEncoder();
 
 export interface NativeRenderOptions {
   readonly layers?: Layers;
+  /** Per-view filter before UI. Auto selects FXAA on low and SMAA on medium and high. */
+  readonly aa?: SpatialAAPolicy;
   /** Compiled spatial shaders to prepare when opening the device. */
   readonly surfacePrograms?: readonly NativeSurfaceProgram[];
   /** Maximum logical pixel ratio cap. Default: 2. */
@@ -105,7 +112,11 @@ export interface NativeRenderOptions {
 /** Resolved GPU texture + normalized UV sub-rectangle (atlas-friendly, single GPU texture per page). */
 export interface NativeTextureEntry {
   readonly texId: number;
+  /** Bottom-up RGBA8 material textures store one image or an array of layers. */
+  readonly layers?: number;
   readonly renderTarget?: true;
+  /** Build-time material rasters have bottom-up rows and independent channels. */
+  readonly materialKind?: MaterialTextureKind;
   /** Ordinary image uploads can share the premultiplied sprite page with spatial draws. */
   readonly premultiplied?: boolean;
   /** Logical (untrimmed) sprite width in pixels. */
@@ -156,8 +167,6 @@ export interface NativeOffscreenPass {
 }
 
 interface ActiveViewPost {
-  readonly camWorld: World;
-  readonly camera: EntityId;
   readonly shaderDef: ShaderDef;
   readonly shaderId: number;
   readonly mapHandle: number;
@@ -223,6 +232,9 @@ interface SpriteRecord {
  * `nativeText`, `nativeUi`) — all submitted in a single `tn_submit_frame` FFI call per frame.
  */
 export class NativeRender extends RenderBase {
+  override get diagnosticBackend() {
+    return "native" as const;
+  }
   override readonly backend: GpuBackend | "none" = "webgpu";
   override readonly spatial: SpatialRender;
   override get pending(): boolean {
@@ -279,6 +291,7 @@ export class NativeRender extends RenderBase {
   private disposed = false;
   private disposing = false;
   private sortCount = 0;
+  private frameSeq = 0;
 
   constructor(
     app: App,
@@ -561,6 +574,37 @@ export class NativeRender extends RenderBase {
   ): void {
     const t = tex ?? this.textures.get(WHITE_TEX_ID)!;
     const m = mapTex ?? this.textures.get(WHITE_TEX_ID)!;
+    const offset = this.writeCustomUniforms(
+      batch,
+      t,
+      m,
+      wrapX,
+      wrapY,
+      flashRgba,
+      sizeW,
+      sizeH,
+      time,
+      params,
+      paramCount,
+      clampEdge,
+    );
+    batch.setCustom(offset, m.texId);
+  }
+
+  private writeCustomUniforms(
+    batch: NativeBatchBuffer,
+    t: NativeTextureEntry,
+    m: NativeTextureEntry,
+    wrapX: number,
+    wrapY: number,
+    flashRgba: number,
+    sizeW: number,
+    sizeH: number,
+    time: number,
+    params: Float32Array | undefined,
+    paramCount: number,
+    clampEdge: boolean,
+  ): number {
     const tHalfU = t.pageWidth > 1 ? 0.5 / t.pageWidth : 0;
     const tHalfV = t.pageHeight > 1 ? 0.5 / t.pageHeight : 0;
     const mHalfU = m.pageWidth > 1 ? 0.5 / m.pageWidth : 0;
@@ -574,7 +618,7 @@ export class NativeRender extends RenderBase {
     const flashB = ((flashRgba >>> 8) & 0xff) / 255;
     const flashA = (flashRgba & 0xff) / 255;
 
-    const uboOffset = batch.pushCustomUniforms(
+    return batch.pushCustomUniforms(
       t.u0,
       t.v0,
       t.u1,
@@ -608,7 +652,42 @@ export class NativeRender extends RenderBase {
       paramCount,
       clampEdge,
     );
-    batch.setCustom(uboOffset, m.texId);
+  }
+
+  writePostUniforms(
+    batch: NativeBatchBuffer,
+    view: View,
+    shader: ShaderDef,
+    mapHandle: number,
+    time: number,
+    source?: NativeTextureEntry,
+  ) {
+    const world = worldOfCamera(view, this.world);
+    const inputs = this.scene?.materials.postInputs(world, view.camera);
+    const needed = shaderParamSize(shader);
+    if (needed > this.paramScratch.length) {
+      this.paramScratch = new Float32Array(Math.max(needed, this.paramScratch.length * 2));
+    }
+    const count =
+      inputs?.length ??
+      readShaderParamsInto(world, view.camera, PostShader, shader, this.paramScratch);
+    const white = this.textures.get(WHITE_TEX_ID)!;
+    const map = this.resolveTexture(mapHandle, "PostShader.map") ?? white;
+    const offset = this.writeCustomUniforms(
+      batch,
+      source ?? white,
+      map,
+      TextureWrap.Clamp,
+      TextureWrap.Clamp,
+      0,
+      view.viewport.width,
+      view.viewport.height,
+      time,
+      inputs ?? this.paramScratch,
+      count,
+      true,
+    );
+    return { offset, map: map.texId };
   }
 
   /** Regular RGBA8 pages are premultiplied. Material textures retain the authored channels. */
@@ -639,7 +718,9 @@ export class NativeRender extends RenderBase {
     }
     this.textures.set(handle, {
       texId: handle,
+      layers: material?.layers,
       premultiplied: !material,
+      materialKind: material?.kind,
       width,
       height,
       frameWidth: width,
@@ -1490,7 +1571,7 @@ export class NativeRender extends RenderBase {
   private planTargets() {
     if (!this.targetTimeline?.()) {
       this.targetSamples.clear();
-      this.targetTimeline = trackRenderTimeline(this.app);
+      this.targetTimeline = this.scene?.trackTimeline() ?? trackRenderTimeline(this.app);
     }
     const held = new Map<number, { age: number }>();
     const writes: CameraOutput[] = [];
@@ -1534,8 +1615,11 @@ export class NativeRender extends RenderBase {
   }
 
   frame(alpha: number, realDt: number): void {
-    this.beginRenderFrameMetrics();
+    const frame = this.frameSeq++;
+    this.beginRenderFrameMetrics(frame, this.app);
     if (this.disposed) return;
+    const request = this.consumeDiagnosticRequest();
+    if (request) this.setFrameDiagnostic(undefined);
     if (!this.shadersRegistered) this.registerBuiltinShaders();
 
     const canvas = this.views;
@@ -1544,7 +1628,13 @@ export class NativeRender extends RenderBase {
       ? [...targets.writes.map((write) => write.target.view), ...canvas]
       : canvas;
     const scene = this.scene;
-    scene?.beginFrame(this, alpha, realDt);
+    const diagnostics = scene?.beginFrame(
+      this,
+      alpha,
+      realDt,
+      !!request || this.collecting,
+      request?.lighting,
+    );
 
     const { width, height, pixelRatio } = this.size;
     const batch = this.batch;
@@ -1598,7 +1688,7 @@ export class NativeRender extends RenderBase {
     const fullPxW = Math.max(1, Math.round(width * pixelRatio));
     const fullPxH = Math.max(1, Math.round(height * pixelRatio));
 
-    // Resolve active per-camera PostShader effects (zero RT allocation when absent or disabled).
+    // Spatial views run their custom reader inside the ordered linear camera chain.
     const viewPosts = this.viewPosts;
     viewPosts.length = 0;
     let anyPost = false;
@@ -1607,6 +1697,7 @@ export class NativeRender extends RenderBase {
       for (let vi = 0; vi < views.length; vi++) {
         viewPosts.push(undefined);
         const view = views[vi]!;
+        if (view.kind === "3d") continue;
         const cam = view.camera;
         if (isNullEntity(cam)) continue;
         const camWorld = worldOfCamera(view, this.world);
@@ -1628,8 +1719,6 @@ export class NativeRender extends RenderBase {
         const key = output ? -output.target.texture : vi - (targets?.writes.length ?? 0);
         const target = this.ensurePostTarget(key, view, output ? 1 : pixelRatio);
         viewPosts[vi] = {
-          camWorld,
-          camera: cam,
           shaderDef: def,
           shaderId,
           mapHandle,
@@ -1651,7 +1740,7 @@ export class NativeRender extends RenderBase {
     const emitPass = (): number => {
       let passCount = 0;
       batch.reset();
-      scene?.beginBatch(targets?.held);
+      scene?.beginBatch(batch, targets?.held);
       this.drawnPartsCache.length = 0;
 
       const hasOffscreenBakes = this.pendingOffscreenPasses.length > 0;
@@ -1665,9 +1754,7 @@ export class NativeRender extends RenderBase {
         if (v.kind === "3d") {
           this.viewUboOffsets.push(0);
           this.postRtUboOffsets.push(0);
-          this.postQuadUboOffsets.push(
-            viewPosts[i] ? batch.pushGlobals(v.viewport.width, v.viewport.height) : 0,
-          );
+          this.postQuadUboOffsets.push(0);
           continue;
         }
         const localMatrix =
@@ -1724,31 +1811,30 @@ export class NativeRender extends RenderBase {
         const post = viewPosts[vi];
         const output = targets?.writes[vi];
         this.writing = output;
+        // Snap shared edges once. Rounding widths independently can leave a strip of clear color.
         const vx = output ? 0 : Math.round(view.viewport.x * pixelRatio);
         const vy = output ? 0 : Math.round(view.viewport.y * pixelRatio);
         const vw =
-          output?.entry.pageWidth ?? Math.max(1, Math.round(view.viewport.width * pixelRatio));
+          output?.entry.pageWidth ??
+          Math.max(1, Math.round((view.viewport.x + view.viewport.width) * pixelRatio) - vx);
         const vh =
-          output?.entry.pageHeight ?? Math.max(1, Math.round(view.viewport.height * pixelRatio));
+          output?.entry.pageHeight ??
+          Math.max(1, Math.round((view.viewport.y + view.viewport.height) * pixelRatio) - vy);
         const isSubViewport = !output && (vx !== 0 || vy !== 0 || vw !== fullPxW || vh !== fullPxH);
         // Spatial sky and the post quad already supply premultiplied coverage.
         const background =
           view.kind === "3d" ? 0 : packRgbaU32(view.clearColor, output?.target.clearAlpha ?? 1);
 
-        if (post) {
+        if (post && view.kind === "2d") {
           // 1a. Render world items into offscreen scene RenderTarget.
           batch.setRenderTarget(post.target.texId, background, true);
           onSurface = false;
           passCount += 1;
-          if (view.kind === "3d") {
-            scene!.drawView(batch, view, 0, 0, vw, vh, output);
-          } else {
-            batch.setGlobals(this.postRtUboOffsets[vi]!);
-            for (let i = 0; i < worldItems.length; i++) {
-              const item = worldItems[i]!;
-              if (!showsLayer(view, item.layer)) continue;
-              item.emit(batch, this, view);
-            }
+          batch.setGlobals(this.postRtUboOffsets[vi]!);
+          for (let i = 0; i < worldItems.length; i++) {
+            const item = worldItems[i]!;
+            if (!showsLayer(view, item.layer)) continue;
+            item.emit(batch, this, view);
           }
 
           // 1b. Composite the post result onto its final destination.
@@ -1767,34 +1853,15 @@ export class NativeRender extends RenderBase {
           }
           batch.setGlobals(this.postQuadUboOffsets[vi]!);
 
-          const needed = shaderParamSize(post.shaderDef);
-          if (needed > this.paramScratch.length) {
-            this.paramScratch = new Float32Array(Math.max(needed, this.paramScratch.length * 2));
-          }
-          const inputs = scene?.materials.postInputs(post.camWorld, post.camera);
-          const paramCount =
-            inputs?.length ??
-            readShaderParamsInto(
-              post.camWorld,
-              post.camera,
-              PostShader,
-              post.shaderDef,
-              this.paramScratch,
-            );
-          this.bindCustomMaterial(
+          const uniforms = this.writePostUniforms(
             batch,
-            post.target,
-            this.resolveTexture(post.mapHandle, "PostShader.map"),
-            TextureWrap.Clamp,
-            TextureWrap.Clamp,
-            0,
-            view.viewport.width,
-            view.viewport.height,
+            view,
+            post.shaderDef,
+            post.mapHandle,
             elapsedTime,
-            inputs ?? this.paramScratch,
-            paramCount,
-            true,
+            post.target,
           );
+          batch.setCustom(uniforms.offset, uniforms.map);
           const qw = view.viewport.width;
           const qh = view.viewport.height;
           batch.pushQuad(
@@ -1835,7 +1902,7 @@ export class NativeRender extends RenderBase {
           } else switchToSurface();
           if (view.kind === "3d") {
             // The host restores the preceding 2D viewport on this destination.
-            scene!.drawView(batch, view, vx, vy, vw, vh, output);
+            scene!.drawView(batch, view, vx, vy, vw, vh, output, elapsedTime);
             continue;
           }
           batch.setGlobals(this.viewUboOffsets[vi]!);
@@ -1890,14 +1957,26 @@ export class NativeRender extends RenderBase {
     const clearG = ((clear >>> 8) & 0xff) / 255;
     const clearB = (clear & 0xff) / 255;
 
-    const rc = batch.submitTo(this.bindings, this.hostPtr, clearR, clearG, clearB, 1);
-    if (rc === 0) {
+    const rc = batch.submitTo(
+      this.bindings,
+      this.hostPtr,
+      clearR,
+      clearG,
+      clearB,
+      1,
+      fullPxW,
+      fullPxH,
+    );
+    const presented = rc === 0;
+    const submitted = presented || rc === 2;
+    if (submitted) {
       if (targets) {
+        // Offscreen schedules advance on successful submissions, even when the canvas is skipped.
         for (const sample of targets.held.values()) sample.age++;
         for (const { target, entry } of targets.writes) this.publishTarget(target, entry);
       }
-      this.publishCanvas();
-      scene?.presented();
+      if (presented) this.publishCanvas();
+      scene?.submitted(presented);
       this.pendingOffscreenPasses.length = 0;
     } else if (rc === 1) {
       this.options.onQuit?.();
@@ -1905,12 +1984,62 @@ export class NativeRender extends RenderBase {
       log.error("tn_submit_frame failed", { code: rc, error: this.host?.lastError() });
     }
 
-    if (this.collecting) {
-      this.stats.draws = batch.drawCalls;
-      this.stats.vertices = batch.indexCount + batch.spatialIndices;
-      this.stats.passes = passCount;
-      this.stats.uploadBytes = batch.activeUboBytes + batch.vertexBytes + batch.indexBytes;
-      this.stats.drawn = drawnCount + screenItems.length + (scene?.drawn ?? 0);
+    if (this.collecting || request) {
+      const stats = request ? emptyStats() : this.stats;
+      stats.draws = submitted ? batch.drawCalls : 0;
+      stats.vertices = submitted ? batch.indexCount + batch.spatialIndices : 0;
+      stats.passes = submitted ? passCount : 0;
+      stats.uploadBytes = batch.activeUboBytes + batch.vertexBytes + batch.indexBytes;
+      stats.drawn = submitted ? drawnCount + screenItems.length + (scene?.drawn ?? 0) : 0;
+      if (rc === 2) {
+        // The host skips all swapchain passes, including the final post quad.
+        // SpatialDiagnostics charges each spatial pass by its submission record.
+        const commands = batch.commandsU32;
+        let surface = true;
+        stats.passes = 0;
+        stats.drawn = scene?.drawn ?? 0;
+        for (const item of worldItems) {
+          if (
+            views.some(
+              (view, i) =>
+                view.kind === "2d" &&
+                (targets?.writes[i] || viewPosts[i]) &&
+                showsLayer(view, item.layer),
+            )
+          )
+            stats.drawn++;
+        }
+        for (let at = 0; at < batch.commandCount * CMD_STRIDE_WORDS; at += CMD_STRIDE_WORDS) {
+          if (commands[at] === CMD_KIND_SET_RENDER_TARGET) {
+            surface = commands[at + 1] === 0;
+            if (!surface) stats.passes++;
+          } else if (surface && commands[at] === CMD_KIND_DRAW_INDEXED) {
+            stats.draws--;
+            stats.vertices -= commands[at + 4]!;
+          }
+        }
+        if (!stats.passes) stats.uploadBytes = 0;
+      }
+      const spatial =
+        diagnostics && submitted ? scene?.measure(diagnostics, batch, stats, presented) : undefined;
+      if (diagnostics && submitted)
+        this.setLastFrameResources(this.ledger.snapshot(diagnostics.costs));
+      if (request && submitted) {
+        if (this.collecting) Object.assign(this.stats, stats);
+        this.setFrameDiagnostic({
+          backend: this.diagnosticBackend,
+          tier: this.quality,
+          frame,
+          step: this.app.stepIndex,
+          deviceGeneration: this.deviceGeneration,
+          gpuUnavailable: "unsupported",
+          stats,
+          spatial,
+          passes: [],
+          batchBreaks: [],
+          resources: this.renderResources(),
+        });
+      }
     }
   }
 

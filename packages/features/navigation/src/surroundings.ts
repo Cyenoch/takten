@@ -9,8 +9,10 @@ export interface LinkEnds {
   readonly entity: EntityId;
   readonly startX: number;
   readonly startY: number;
+  readonly startFloor: number;
   readonly endX: number;
   readonly endY: number;
+  readonly endFloor: number;
   readonly bidirectional: boolean;
   readonly layers: number;
   readonly enterCost: number;
@@ -48,6 +50,7 @@ export function sameLink(a: PlacedLink, b: PlacedLink | undefined): boolean {
 /** A world outline in which all ground becomes this area. */
 export interface Carved {
   readonly area: number;
+  readonly floor: number;
   readonly outline: readonly number[];
 }
 
@@ -90,7 +93,16 @@ export class NavSurroundings {
     this.links = this.sorted(this.linkQuery).map((e) => this.readLink(e));
     this.links = this.links.filter((l) => l.layers !== 0);
     for (const l of this.links) {
-      out.push(l.entity, l.startX, l.startY, l.endX, l.endY, l.bidirectional ? 1 : 0);
+      out.push(
+        l.entity,
+        l.startX,
+        l.startY,
+        l.startFloor,
+        l.endX,
+        l.endY,
+        l.endFloor,
+        l.bidirectional ? 1 : 0,
+      );
       out.push(l.layers, l.enterCost, l.travelCost, l.snap);
     }
     this.carved = [];
@@ -104,12 +116,12 @@ export class NavSurroundings {
           `[navigation] NavObstacle on entity ${e}: area is ${area}, but the last one is ${MAX_AREAS - 1}`,
         );
       }
-      this.carved.push({ area, outline });
+      this.carved.push({ area, outline, floor: this.world.getField(e, NavObstacle, "floor") });
     }
     const rank = ({ area }: Carved) => (area === AREA_BLOCKED ? MAX_AREAS : area);
     this.carved.sort((a, b) => rank(a) - rank(b));
-    for (const { area, outline } of this.carved) {
-      out.push(area, outline.length);
+    for (const { area, floor, outline } of this.carved) {
+      out.push(area, floor, outline.length);
       for (const v of outline) out.push(v);
     }
   }
@@ -155,8 +167,10 @@ export class NavSurroundings {
         entity: e,
         startX: start.x,
         startY: start.y,
+        startFloor: l.startFloor,
         endX: end.x,
         endY: end.y,
+        endFloor: l.endFloor,
         bidirectional: l.bidirectional,
         layers: l.enabled ? l.layers : 0,
         enterCost: l.enterCost,

@@ -228,6 +228,20 @@ editor.fileKind({
 - `AssetField` chooses a file, with pictures, new ones and drops. `assetNames(editor)` has every file of the assets folder, also what is not saved yet; `assetsOfKind(editor, "texture")` those of one kind.
 - `framesOf` cuts an image into columns and rows, `sheetOf` finds them again in a list of frames, and `SheetRows` are the two fields for that.
 
+### 3D sequences
+
+Open a spatial `.timeline.json` asset or create **3D sequence → Blank sequence**. Under **Sequence**, select the scene, any scene parameters, the game's step rate and the length in steps. The game binds the file with `Animations.bindSpatialSequence`. See [Spatial sequences](../../features/animation/README.md#spatial-sequences) for the document and runtime contract. The preview starts a separate game with the current project snapshot, isolated saves and game input disabled.
+
+Drag the ruler or enter a frame. Left and Right step one frame, Shift steps ten, Up and Down jump between cuts, Home and End select the first and last frames, and Space toggles playback. Scrubbing is silent. For a long jump, the monitor shows the displayed frame and the requested one until the scene is ready.
+
+Choose **Cut here** and select a camera under **Properties**. Use **Duplicate camera** for an independent path or reuse an existing camera. Edit position, aim, lens or focus at the playhead. **Track** takes a game-defined subject ID and turns the aim coordinates into offsets. Enable **Depth of field** to set aperture and blur. Auto focus follows the aim point. **All cameras** reveals paths outside the active cut.
+
+Use **Add** for actor or prop paths, actions, dialogue keys, sound clips, one-shot cues and events. A clip's start, length and source in-point use steps. A cue's source offset uses seconds. Decoded peaks include every channel and follow the source interval and rate. Choose **Contacts** to locate the current pose's solved points and inspect joint error, penetration and reachability.
+
+Shift-click to extend a selection, drag to move, Alt-drag to copy or use Alt with the arrow keys to nudge. Each gesture commits a single project edit. Escape cancels the gesture. Use the project's undo, redo and save commands. Zoom at the pointer with Command or Control and the wheel. Press 0 to fit the sequence.
+
+**Export MP4** uses the accepted editor revision, including unsaved edits, and reports progress or a failure. Cancel an active export from the same control. The finished path under `.takten/exports/movies/` appears with the frame count and rate. For encoder requirements and custom output settings, see [Spatial sequence movies](../cli/README.md#spatial-sequence-movies).
+
 ### Layered visual effects
 
 In projects that include `vfxKind` from `@takten/animation/authoring` (also in `animationKinds`), open a `.vfx.json` file or use **Layered Effect** in the command palette. Choose **Planar** for particle files and registered recipes or **Spatial** for models, textured planes and billboards. **Add layer** picks the source. The arrow beside **Source** opens the asset or the recipe registration entry in `src/authoring.ts`. A registration may import the recipe from another module.
@@ -298,6 +312,26 @@ Register `graphics3D()` before the renderer and include the authoring definition
 - Choose **3D** or **2D** in the viewport. Drag to orbit, right-drag to pan and scroll to dolly. Press **F** to frame the selection or **Shift+F** to frame everything. Switch between perspective and orthographic projection. Select an active game camera and toggle the camera button to preview its view and return to the inspection pose.
 - Click a surface or a marker for an empty transform, camera or light. Use **Q** to select, **W** to move, **E** to rotate and **R** to scale. Choose **Local** or **World**. Snap compares the handle with the nearest candidate within five logical pixels. Hold Command or Control to bypass it. A drag commits one undo step. Escape, lost capture, a competing revision or a transform that requires shear discards the preview.
 - Drag a GLB or voxel model from Assets onto the XZ plane at Y = 0. Drops outside the camera's clip range or beyond the horizon create nothing. Open the GLB to choose a scene, scrub two clips and blend their poses without starting the game. The Inspector offers clips and material slots for the selected model scene. Set the environment image on the camera's Environment 3D component.
+
+#### Terrain attachments
+
+An editor plugin can ground static display branches with the same local feet as the game. Register the synchronous viewport callback inside the plugin scope.
+
+```ts
+import type { EditorService } from "@takten/editor/api";
+import { terrainPreview3D } from "@takten/editor/viewport";
+import { terrainPlacements } from "@takten/graphics3d";
+
+export function registerGround(editor: EditorService) {
+  const preview = terrainPreview3D(editor.registry, (scene) => {
+    const tile = terrainPlacements(scene)[0];
+    if (tile) return { ...tile, feet: { crate: { x: 0, y: -0.4, z: 0 } } };
+  });
+  return editor.viewportOffsets3D(preview, "terrain");
+}
+```
+
+By default the factory selects the first terrain in each scene. A custom rule can select another tile, supply a survey and transform when no tile exists, or skip a document by returning `undefined`. Its optional `supports` callback receives the current preview app, field, source, pose and a world matrix lookup. Return a `contains(x, z)` predicate to exclude regions such as indoor floors, or additional `planes` to support props on a bridge. For a bridge on the same branch as its props, declare `supportParts` with the bridge’s presentation part IDs. The viewport reads the latest brush revision before drawing and applies the offset to handles and visual descendants. The Inspector keeps the authored transform. The same callback works with a headless merged preview.
 
 #### Paint and deliver a voxel model
 
@@ -406,6 +440,14 @@ Playing from history consumes the recorded inputs up to the last step and pauses
 `edits.ts` keeps what was set apart from what the game did with it later. The list outlives a reload of the page, which comes with every change of the code. Stopping and starting again ask about it first (`offer.ts`, `writeBack.tsx`), and it is only emptied once it is written or given up. After a reload there is no run to go back to, so the question stays until it is answered. `keep.ts` compares it with what the documents have now, and writes it into the entity or its prefab as one undo step. Fields that are state, e.g. a velocity, are never chosen by themselves. Two instances cannot write different values into the same field of one prefab: the dialog says so, and one of them has to be given up first. A value can only refer to an entity that is there where the value goes: one that the game created or that was deleted since is not in the scene, and a prefab only knows its own. The row says so and cannot be ticked. Prefabs are written before everything that uses them, and then every instance gets what was ticked for it, so no order of the rows changes the result.
 
 Lists, texts, what systems write themselves and files that steps read cannot be set in a running game.
+
+### Inspect a light during Play
+
+Pause on the step you want to compare. Open **Performance → Frame Debugger → Capture Frame**. Under **Lighting**, choose a camera or texture target. The heatmap shows local light candidates for each tile. Choose a depth band to narrow the candidates. Open **Light source** to search by ID, light type or exclusion reason.
+
+Click the heatmap, use the arrow keys for single pixels or enter X and Y in physical view pixels. **Sample pixel** requests a new capture at that position. The RGB controls show how much the selected lamp contributes and how much light its shadow blocks. The samples exclude editor helpers such as physics contact markers. Check **Intensity** for a lamp set to zero. Particle lights with a birth ID can be sampled again while the same particle is alive. Check **Geometry reference** for material, depth, range, cone, sky and probe weights. A mapped spot or point light shows the projected depth in one or six views. Bright pixels are closest to the light. The projection details show static and dynamic reuse. A dash marks unavailable timing. **Recapture** clears the sample and refreshes the tables independently of other tools sampling the same frame.
+
+Use the same camera, source and pixel in the [CLI lighting audit](../cli/README.md#check-a-light-at-a-pixel) to repeat the comparison.
 
 ## Layout
 

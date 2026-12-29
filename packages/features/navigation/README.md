@@ -41,7 +41,45 @@ nav.findPath(x0, y0, x1, y1, { radius: 6, partial: true }); // { points, partial
 nav.areas.set(2, { cost: 1 }); // the mud has dried: agents look for shorter ways within 10 steps
 ```
 
-Polygons instead of cells, with the same agents and queries:
+## Editable floors
+
+A grid can have several floors at the same horizontal coordinates. Set `floors` on the grid and give each walkable cell an area with `areaOf(col, row, floor)`. Floor indices start at zero. The default map has one floor. Layer bits still control who can use an area or a link.
+
+```ts
+const backend = gridNavigation({
+  cols: 32,
+  rows: 24,
+  cellSize: 1,
+  floors: 2,
+  areaOf: (col, row, floor) => floor === 0 || (col < 12 && row < 8),
+});
+// In an app using the backend above:
+const { grid } = app.get(NavigationGrid);
+world.add(stairs, NavLink, {
+  startX: 2.5,
+  startY: 4.5,
+  startFloor: 0,
+  endX: 6.5,
+  endY: 4.5,
+  endFloor: 1,
+  snap: 0,
+  manual: true,
+});
+setDestination(world, guard, 8.5, 2.5, 1);
+const path = app.get(Navigation).findPath(1.5, 1.5, 8.5, 2.5, { floor: 0, goalFloor: 1 });
+grid.setWalkable(6, 4, false, 1); // Remove the landing. The lower cell stays open.
+```
+
+- Use `grid.cellAt(x, y, floor)` to address a cell, and `floorOf(cell)`, `centerX(cell)` and `centerY(cell)` to locate it. Cell paths and flow fields use these same cell IDs. `maxCells` covers all floors combined. A reset replaces the entire shape.
+- Straight queries, snapping, carving and avoidance stay on one floor. Pass `{ floor }` in query options or use `nav.areaAt(x, y, radius, floor)`. Set `NavObstacle.floor` to place a shape. Planar collider and tile feeds affect the ground floor. The polygon mesh has one floor.
+- A world path starts on `floor`, with `goalFloor` defaulting to that floor. Each point records the floor after its leg. Only a directed crossing changes floors. A vertical lift can have identical horizontal endpoints. Its `enterCost` sets the toll, and `travelCost` scales horizontal distance. Use `snap: 0` for a link that needs both exact landings.
+- For a partial trip to another floor the search first finds a route onto that floor, then keeps the affordable prefix. A crossing is indivisible. A disconnected floor returns `null`. Sliced reachability accepts the same floor pair after the workspace argument.
+- An agent keeps its current floor until it reaches the far landing. For a manual link, `NavLinkEntered` gives the exit coordinates and floor. Once the game finishes the traversal, call `completeLink(world, agent)` and place the transform at the exit if it returns true. Stopping the agent or losing either attached landing cancels the crossing. Routes resume from the transform on the next step.
+- The grid and its links belong to the same ECS world, available as `grid.world`. Save the world to retain edits, crossing state and unfinished work. The navigation debug layer follows the selected agent's floor.
+
+## Polygon meshes
+
+Polygons use the same agents and queries:
 
 ```ts
 meshNavigation({
@@ -103,7 +141,8 @@ createApp().use(transformPlugin).use(physics2dPlugin({ ... })).use(navigationPlu
 - After a rollback, the same nodes are looked at again without counting, or the machines would serve different agents. `nav.stats.repeated` tells how many.
 - Flow fields spread from their goals by `flowBudget` nodes in a step (default 4000, shared between them). An agent waits until its field gets to it, and uses a path of its own if that takes longer than half a second.
 - `nav.stats` tells the nodes, flow nodes, searches, waiting agents, longest wait and new flow fields of the last step.
-- `nav.beginReachability(x0, y0, x1, y1, maxCost, workspace)` gives a sliced search with its own storage. Omit `workspace` for an independent query or pass the same object for successive searches to reuse storage. Starting a new search in that workspace retires its previous one. A grid workspace uses 36 bytes per configured cell, or 2.25 MiB at 256 × 256. Path hearing allocates up to two of these on demand, separate from agent and inspection queries.
+- `nav.beginReachability(x0, y0, x1, y1, maxCost, workspace)` gives a sliced search with its own storage. Omit `workspace` for an independent query or pass the same object for successive searches to reuse storage. Starting a new search in that workspace retires its previous one. Path hearing allocates up to two workspaces on demand, separate from agent and inspection queries.
+- A grid workspace uses 32 bytes per configured cell, or 2 MiB at 256 × 256. The first route through a corridor of gates adds 4 bytes per cell and keeps them for reuse. Walks between links share that workspace. A query that can use links also allocates typed arrays of 32 bytes per distinct landing point (including the start and goal) and 12 bytes per directed entrance (including the goal). It keeps path segments and pending walks for arrivals that allow different onward routes.
 - The budgets count searches, not the preparation of the map: on a mesh baking and the gates of its squares, on a large grid the gates of its blocks. On a mesh, call `prepare` before play. On a grid of 256x256 the first steps of 500 agents take up to 9 ms for it.
 - `NavObstacle.radius` makes a circle. With `points` it counts for nothing, in carving and in avoidance.
 - `nav.areaAt(x, y)` tells the area of the ground, with what obstacles make of it. Where several obstacles with an `area` overlap, the highest number counts, and nothing blocked opens. The area replaces that of the ground: on water that only some `layers` may enter, it lets in whoever may enter the new area.
@@ -123,12 +162,12 @@ createApp().use(transformPlugin).use(physics2dPlugin({ ... })).use(navigationPlu
 
   | `navigationPlugin({ capacity })` | Component      | Default | Bytes each | Default total |
   | -------------------------------- | -------------- | ------- | ---------- | ------------- |
-  | `agents`                         | `NavAgent`     | 1024    | 338        | 338 KB        |
+  | `agents`                         | `NavAgent`     | 1024    | 364        | 364 KB        |
   | `avoidance`                      | `NavAvoidance` | 1024    | 35         | 35 KB         |
-  | `obstacles`                      | `NavObstacle`  | 256     | 162        | 41 KB         |
-  | `links`                          | `NavLink`      | 256     | 65         | 16 KB         |
+  | `obstacles`                      | `NavObstacle`  | 256     | 164        | 41 KB         |
+  | `links`                          | `NavLink`      | 256     | 69         | 17 KB         |
 
-  On top come 32 KB for what agents know of the map, 2.6 KB for flow fields and the unfinished search, and 2 bytes per component for every entity of `maxEntities`. `meshNavigation({ maxPoints })` takes 16 bytes per point and limits only `source` and `bake`, not feeds.
+  On top come 32 KB for what agents know of the map, 2.8 KB for flow fields and the unfinished search, and 2 bytes per component for every entity of `maxEntities`. A grid reserves 2 bytes per cell of `maxCells`, one for the stored area and one for the effective area at the last steering step. `meshNavigation({ maxPoints })` takes 16 bytes per point and limits only `source` and `bake`, not feeds.
 
 - An obstacle outline has up to 8 points; use several obstacles for more.
 - `@takten/navigation/authoring` has the editor hints and presets. All layers and masks use the project's `navigation` list of names.

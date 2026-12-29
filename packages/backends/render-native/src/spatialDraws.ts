@@ -1,17 +1,25 @@
+import type { ModelPart3D } from "@takten/assets";
+import type { OutlineStyle3D } from "@takten/graphics3d";
 import { type Affine3D } from "@takten/math";
+import type { SpatialSurfaceCapture } from "@takten/render";
 
 import type { CameraOutput } from "./backend";
-import type { NativeSpatialGpu, SpatialMaterial } from "./spatialGpu";
+import { constantShadowCoverage, type NativeSpatialGpu, type SpatialMaterial } from "./spatialGpu";
+import { SHADOW_ONLY, STATIC_CASTER } from "./batch";
 
 interface Draw {
   mesh: number;
   transform: Readonly<Affine3D>;
   material: SpatialMaterial & { readonly order?: number };
   palette?: Float32Array;
-  cast: boolean;
+  shadowFlags: number;
+  caster: number;
   receive: boolean;
-  shadowOnly: boolean;
   edgeShadow: boolean;
+  outline?: OutlineStyle3D;
+  ranges?: readonly ModelPart3D[];
+  presentation: boolean;
+  detailCoverage: number;
   depth: number;
 }
 
@@ -28,21 +36,39 @@ export class SpatialDraws {
     material: Draw["material"],
     depth: number,
     palette?: Float32Array,
-    cast = false,
+    shadowFlags = 0,
     receive = false,
-    shadowOnly = false,
     edgeShadow = false,
+    caster = 0,
+    outline?: OutlineStyle3D,
+    ranges?: readonly ModelPart3D[],
+    presentation = false,
+    detailCoverage = 0,
   ) {
+    const shadowOnly = (shadowFlags & SHADOW_ONLY) !== 0;
+    if (
+      shadowFlags & STATIC_CASTER &&
+      (palette ||
+        (material.program && !constantShadowCoverage(material)) ||
+        material.cutaway?.shadow ||
+        material.morph ||
+        material.foliage ||
+        detailCoverage)
+    ) {
+      shadowFlags &= ~STATIC_CASTER;
+    }
     const draw = (this.pool[this.count] ??= {
       mesh,
       transform,
       material,
       depth,
       palette,
-      cast,
+      shadowFlags,
+      caster,
       receive,
-      shadowOnly,
       edgeShadow,
+      presentation,
+      detailCoverage,
     });
     this.count++;
     draw.mesh = mesh;
@@ -50,18 +76,20 @@ export class SpatialDraws {
     draw.material = material;
     draw.depth = depth;
     draw.palette = palette;
-    draw.cast = cast;
+    draw.shadowFlags = shadowFlags;
+    draw.caster = caster;
     draw.receive = receive;
-    draw.shadowOnly = shadowOnly;
     draw.edgeShadow = edgeShadow;
+    draw.outline = outline;
+    draw.ranges = ranges;
+    draw.presentation = presentation;
+    draw.detailCoverage = detailCoverage;
     if (!shadowOnly && material.alphaMode === "blend") {
       this.blended.push(draw);
       return;
     }
-    // The host emits separate color-only, color + shadow and shadow-only commands.
-    const groupId = mesh * 3 + (shadowOnly ? 2 : cast ? 1 : 0);
-    let group = this.solid.get(groupId);
-    if (!group) this.solid.set(groupId, (group = new Map()));
+    let group = this.solid.get(mesh);
+    if (!group) this.solid.set(mesh, (group = new Map()));
     let instances = group.get(material);
     if (!instances) group.set(material, (instances = []));
     instances.push(draw);
@@ -70,16 +98,24 @@ export class SpatialDraws {
   submit(
     gpu: NativeSpatialGpu,
     palettes: Map<Float32Array, number>,
+    allowCapture: boolean,
     canSample?: CameraOutput["canSample"],
+    surfaces?: SpatialSurfaceCapture,
   ) {
     // Palette data shares the frame buffer with instances. Write it before the
     // first draw so successive characters stay in one contiguous instance range.
+    let transitioning = false;
     for (let i = 0; i < this.count; i++) {
-      const palette = this.pool[i]!.palette;
+      const { palette, detailCoverage } = this.pool[i]!;
+      if (detailCoverage) transitioning = true;
       if (palette && !palettes.has(palette)) palettes.set(palette, gpu.palette(palette));
     }
+    gpu.reserveOrigins(this.count, transitioning);
+    let captured = false;
+    let skipped: Set<string> | undefined;
     const draw = (entry: Draw) => {
-      const { mesh, transform, material, palette, cast, receive, shadowOnly } = entry;
+      const { mesh, transform, palette, shadowFlags, receive } = entry;
+      let { material } = entry;
       if (canSample) {
         const program = material.program;
         if (program) {
@@ -91,19 +127,44 @@ export class SpatialDraws {
         if (material.normalMap && !canSample(material.normalMap)) return;
         if (material.emissiveMap && !canSample(material.emissiveMap)) return;
       }
+      const shader = material.program?.shader;
+      const reader = shader?.spatial.color || shader?.spatial.depth;
+      if (!(shadowFlags & SHADOW_ONLY) && (reader || material.softDepthRange)) {
+        if (allowCapture) captured = true;
+        else {
+          if (surfaces) (skipped ??= new Set()).add(reader ? shader.sourceFile : "softParticles");
+          if (reader) return;
+          material = { ...material, softDepthRange: 0 };
+        }
+      }
+      if (surfaces && !(shadowFlags & SHADOW_ONLY)) {
+        surfaces.particles += material.particleCount ?? 0;
+        const program = material.program?.shader;
+        if (program)
+          surfaces.material(program.lighting === "unlit" ? "managedUnlit" : "managedLit");
+        else if (material.kind === "basic") surfaces.material("unlit");
+        else surfaces.material(material.kind === "physical" ? "physical" : "lit");
+      }
       gpu.draw(
         mesh,
         transform,
         material,
         palette && palettes.get(palette),
-        cast,
+        shadowFlags,
         receive,
-        shadowOnly,
         entry.edgeShadow,
+        entry.caster,
+        entry.outline,
+        entry.ranges,
+        entry.presentation,
+        entry.detailCoverage,
       );
     };
     for (const group of this.solid.values()) {
       for (const instances of group.values()) {
+        // The host can instance every compatible caster in one draw per face.
+        // Blended color draws keep their independent back-to-front ordering.
+        if (instances.length > 1) instances.sort((a, b) => a.shadowFlags - b.shadowFlags);
         for (const entry of instances) draw(entry);
       }
     }
@@ -111,6 +172,7 @@ export class SpatialDraws {
       (a, b) => (a.material.order ?? 0) - (b.material.order ?? 0) || b.depth - a.depth,
     );
     for (const entry of this.blended) draw(entry);
+    return { captured, skipped: skipped && [...skipped] };
   }
 
   reset() {
