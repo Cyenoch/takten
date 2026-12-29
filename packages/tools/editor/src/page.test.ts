@@ -16,6 +16,7 @@ import { decodeLockedPageHostMessage, type PageAction } from "@takten/session/de
 import { codeWsProtocols } from "./authGuard";
 import type { EditorContentStateResponse } from "./contentTypes";
 import { buildEditorCsp, bundleScriptDigest } from "./page";
+import { newSequence } from "./plugins/animation/sequenceEditing";
 import { openEditor } from "./run";
 import { createEditorTestHost } from "./testing";
 import { OVERVIEW_HTML } from "./ui/overview/serve";
@@ -2274,6 +2275,89 @@ export const configure: GameModule["configure"] = options => Effect.succeed(
       await opened.stop?.();
     }
   } finally {
+    await env.dispose();
+  }
+});
+
+test("sequence export blocks a stale dynamic prefab and recovers after undo", async () => {
+  const dir = join(root, "sequence-prefab");
+  const file = "prefabs/marker.prefab";
+  const marker = (x: number) => ({ root: "marker", entities: { marker: { Transform2D: { x } } } });
+  const files = {
+    "takten.json": JSON.stringify({ name: "sequence-prefab", startScene: { id: "main" } }),
+    "scenes/main.scene": JSON.stringify({ entities: { fixed: { prefab: "prefabs/marker" } } }),
+    [file]: JSON.stringify(marker(-1)),
+    "assets/intro.timeline.json": JSON.stringify(newSequence({ id: "main" }, 60)),
+    "src/authoring.ts":
+      FILES["src/authoring.ts"] +
+      `
+import { animationKinds, animationCommands } from "@takten/animation/authoring";
+export const dataKinds = animationKinds({ registry, events: [] });
+export const commands = animationCommands;
+`,
+    "src/main.ts": `import { documents } from "@project/documents";
+import { Animations, animationPlugin } from "@takten/animation";
+import { assetsPlugin } from "@takten/assets";
+import { cameraPlugin, Camera3D } from "@takten/camera";
+import { createApp, type AppOptions } from "@takten/core";
+import { graphics3D } from "@takten/graphics3d";
+import { pixiRender } from "@takten/render-pixi";
+import { defineScene, Library, loadPrefab } from "@takten/scene/runtime";
+import { spritePlugin } from "@takten/sprite";
+import { addTransform3D, transformPlugin } from "@takten/transform";
+import { Effect } from "effect";
+export const inputs = [];
+export const scenes = [defineScene({
+  id: "main", layout: "scenes/main.scene",
+  onEnter(ctx) {
+    ctx.spawn(loadPrefab(documents["prefabs/marker.prefab"], ctx.world.getResource(Library).options));
+    ctx.world.flush();
+  },
+})];
+export const configure = (options: AppOptions) => Effect.succeed(
+  createApp({ ...options, presentationEntities: 16 })
+    .use(transformPlugin).use(assetsPlugin).use(spritePlugin).use(cameraPlugin)
+    .use(graphics3D({ storage: "presentation" })).use(animationPlugin()).use(pixiRender())
+    .presentationFrame("picture", app => {
+      const paths = app.get(Animations);
+      app.onDispose(paths.bindSpatialSequence(paths.timeline("intro.timeline.json"), () => app.stepIndex));
+      const camera = app.presentation.spawn();
+      addTransform3D(app.presentation, camera);
+      app.presentation.add(camera, Camera3D);
+      return () => {};
+    }),
+);
+`,
+  };
+  for (const [name, text] of Object.entries(files)) await Bun.write(join(dir, name), text);
+  const env = await createEditorTestHost(dir);
+  const { url, token, stop } = await openEditor(env.host, 0);
+  const { client, close } = await env.openSession();
+  try {
+    await using view = await openWebView({ width: 1280, height: 800 });
+    await view.navigate(`${url}#${token}`);
+    await view.evaluate(CLICK_HELPER);
+    await waitInView(view, 'window.__clickByLabel("Assets")');
+    await waitInView(
+      view,
+      `document.querySelector('[title="assets/intro.timeline.json"][role="treeitem"]')
+      ?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }))`,
+    );
+    const disabled = `[...document.querySelectorAll("button")].find(b => b.textContent.includes("Export MP4"))?.disabled`;
+    await waitInView(view, disabled + " === false");
+    await client.run("document.write", { file, document: marker(1) });
+    const conflict = await waitInView<string>(
+      view,
+      `[...document.querySelectorAll('[role="alert"]')]
+      .find(el => el.textContent.includes("${file}"))?.textContent`,
+    );
+    expect(conflict).toContain("save and reload");
+    expect(await view.evaluate(disabled)).toBe(true);
+    await client.request({ type: "undo" });
+    await waitInView(view, disabled + " === false");
+  } finally {
+    close();
+    await stop?.();
     await env.dispose();
   }
 });

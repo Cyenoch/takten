@@ -586,18 +586,17 @@ function bindCoverage({ uniforms }: WebGLProgramParametersWithUniforms) {
 type CompileHook = Material["onBeforeCompile"];
 type ProgramKey = Material["customProgramCacheKey"];
 const nativeHooks = new WeakMap<CompileHook, CompileHook>();
-const nativeKeys = new WeakMap<ProgramKey, ProgramKey>();
+const nativeKeys = new WeakMap<ProgramKey, { hook: CompileHook; key: ProgramKey }>();
 const nativeLights = coveredLights(ShaderChunk.lights_fragment_begin);
 const lightLoop = /^[ \t]*#include +<lights_fragment_begin>/m;
 
 /** A custom material may keep Three's own light loop and its native uniform arrays. */
 export function installNativeCoverage(material: Material) {
-  const previousCompile = nativeHooks.get(material.onBeforeCompile);
   const previousKey = nativeKeys.get(material.customProgramCacheKey);
-  if (previousCompile && previousKey) return;
+  if (previousKey?.hook === material.onBeforeCompile) return;
   // Inspectors may replace either hook between draws. Always compose with the author's hooks.
-  const compile = previousCompile ?? material.onBeforeCompile;
-  const key = previousKey ?? material.customProgramCacheKey;
+  const compile = nativeHooks.get(material.onBeforeCompile) ?? material.onBeforeCompile;
+  const key = previousKey?.key ?? material.customProgramCacheKey;
   const source = compile.toString();
   material.onBeforeCompile = function (shader, renderer) {
     compile.call(this, shader, renderer);
@@ -621,7 +620,7 @@ export function installNativeCoverage(material: Material) {
     const extra = key === Material.prototype.customProgramCacheKey ? "" : key.call(this);
     return source + "/localCoverage/" + extra;
   };
-  nativeKeys.set(material.customProgramCacheKey, key);
+  nativeKeys.set(material.customProgramCacheKey, { hook: material.onBeforeCompile, key });
   material.needsUpdate = true;
 }
 

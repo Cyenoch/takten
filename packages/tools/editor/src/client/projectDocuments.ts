@@ -11,6 +11,7 @@ import {
 } from "@takten/scene";
 
 import type { EditorService } from "./editor";
+import { Store } from "./store";
 
 /**
  * What `@project/documents` exports in the editor: the scenes and prefabs as they are being edited, not those on disk. The
@@ -20,6 +21,10 @@ export const documents: Record<string, SceneData> = {};
 export let navigation3D: import("@takten/build/runtime").GameStart["navigation3D"];
 export const prefabFiles: Record<string, string> = {};
 export const sceneEntities: Record<string, ReturnType<typeof sceneEntitiesFor<string>>> = {};
+
+/** Each publication replaces all four exports together, including while a preview is open. */
+const publication = new Store({ documents });
+export const onProjectDocumentsPublished = publication.subscribe;
 
 /** A game module can still hold the catalog from when the page loaded. */
 export function collisionOptions(
@@ -86,6 +91,7 @@ export function prepareProjectDocuments(
       Object.assign(documents, compiled);
       Object.assign(prefabFiles, prefabs);
       Object.assign(sceneEntities, entities);
+      publication.set({ documents: compiled });
     },
   };
 }

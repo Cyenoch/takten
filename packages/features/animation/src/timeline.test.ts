@@ -680,6 +680,50 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
     expect(abortPlayer.time).toBeCloseTo(0.95, 6);
   });
 
+  test("an inferred end includes the last marker and cue of a fractional clip", () => {
+    const target = { kind: "subclip", id: "actor", property: "timeline" };
+    const root = compileTimelineDoc({
+      subclips: [{ target, clip: "overlay", start: 0.1, duration: 0.7 }],
+    });
+    const events: string[] = [];
+    const player = createUnifiedTimelinePlayer(root, {
+      subclips: {
+        overlay: {
+          duration: 0.7,
+          markers: [{ time: 0.7, name: "last" }],
+          cues: [{ time: 0.7, target: { kind: "audio", id: "done.wav", property: "play" } }],
+        },
+      },
+      onMarker: (marker) => events.push(marker.name),
+      onCue: (cue) => events.push(cue.target.id),
+    });
+    player.advance(2);
+    expect(events).toEqual(["last", "done.wav"]);
+    expect(player.time).toBe(0.8);
+  });
+
+  test("a loop restart follows simultaneous cues even when the step spans the boundary", () => {
+    const target = { kind: "subclip", id: "actor", property: "timeline" };
+    const loop = { target, clip: "run", start: 0, speed: 1.1 };
+    const prop = { target: { ...target, id: "prop" }, clip: "prop", start: 0 };
+    for (const steps of [[4], [3, 1]]) {
+      const events: string[] = [];
+      const player = createUnifiedTimelinePlayer(
+        { duration: 10, subclips: [loop, prop] },
+        {
+          subclips: {
+            run: { duration: 3.3, loop: "loop", subclips: [{ target, clip: "feet", start: 0 }] },
+            feet: { duration: 3.3, markers: [{ time: 0, name: "step" }] },
+            prop: { duration: 10, markers: [{ time: 3, name: "hand-off" }] },
+          },
+          onMarker: (marker) => events.push(marker.name),
+        },
+      );
+      for (const dt of steps) player.advance(dt);
+      expect(events).toEqual(["step", "hand-off", "step"]);
+    }
+  });
+
   test("entering on a nested loop boundary fires its start once across split advances", () => {
     const target = { kind: "subclip", id: "actor", property: "timeline" };
     const markers: string[] = [];

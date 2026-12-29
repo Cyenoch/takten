@@ -28,6 +28,7 @@ const decodeInput = Schema.decodeUnknownSync(
       Schema.Struct({ kind: Schema.NonEmptyString, path: Schema.NonEmptyString }),
     ),
     documents: Schema.Record(Schema.String, Schema.Unknown),
+    documentModule: Schema.optionalKey(Schema.Literals(["documents", "prefabs"])),
     geometry3D: Schema.optionalKey(capturedGeometry),
     data: Schema.Record(Schema.String, dataRoot),
     modified: Schema.Array(Schema.String),

@@ -6,6 +6,7 @@ import {
   CharacterController2D,
   Collider2D,
   Frames,
+  Physics2D,
   Physics2DSettings,
   RigidBody2D,
   ShapeKind,
@@ -284,6 +285,7 @@ export const navigationPhysics2d: Plugin = {
 
 function createMover(app: App): NavMover {
   const { world } = app;
+  const physics = app.get(Physics2D);
   const settings = world.resource(Physics2DSettings);
   const agents = world.query(NavAgent, Transform2D);
   const [a] = agents.cursors;
@@ -311,6 +313,13 @@ function createMover(app: App): NavMover {
     }
   };
 
+  // The transform can retain the authored double on a stationary axis.
+  // Test the displacement in the solver's coordinates on each substep.
+  const stationary = (from: number, step: number) => {
+    const position = Math.fround(from);
+    return Math.fround(position + step) === position;
+  };
+
   return {
     atPoint(e, x, y, tx, ty) {
       if (world.has(e, CharacterController2D)) {
@@ -318,12 +327,15 @@ function createMover(app: App): NavMover {
         return (tx - x) ** 2 + (ty - y) ** 2 <= 1e-18;
       }
       if (!isBody(e)) return false;
-      // A float32 solver can round each substep back to the same position,
-      // even when the full step would move the body by one or more ulps.
-      const { substeps } = settings;
-      return (
-        Math.fround(x + (tx - x) / substeps) === x && Math.fround(y + (ty - y) / substeps) === y
-      );
+      const dx = (tx - x) / settings.substeps;
+      const dy = (ty - y) / settings.substeps;
+      const stillX = stationary(x, dx);
+      const stillY = stationary(y, dy);
+      if (stillX && stillY) return true;
+      if (world.getField(e, RigidBody2D, "type") !== BodyType.Dynamic) return false;
+      // Dynamic bodies integrate about the centre of mass before writing back the origin.
+      const center = physics.massOf(e);
+      return (stillX || stationary(center.x, dx)) && (stillY || stationary(center.y, dy));
     },
     read() {
       for (let i = 0, n = agents.count(); i < n; i++) {

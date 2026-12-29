@@ -280,6 +280,7 @@ interface DiscreteKey {
 }
 
 interface SubClipRuntime {
+  readonly end: number;
   readonly exclusiveEnd: boolean;
   readonly hasEvents: boolean;
   readonly spec: CompiledTimelineSubClip;
@@ -299,13 +300,14 @@ interface EventWindow {
   readonly end: Big;
   /** The window starts at this clip's entry, including a cut inherited from a parent. */
   readonly atEntry: boolean;
-  readonly includeStart: boolean;
+  readonly boundary: "open" | "include" | "restart";
   readonly includeEnd: boolean;
   readonly offset: Big;
   readonly rate: Big;
 }
 
 interface ScheduledDispatch {
+  readonly restart: boolean;
   readonly elapsed: Big;
   readonly rate: Big;
   readonly timelineFile: string;
@@ -582,7 +584,7 @@ export function compileTimeline(doc: TimelineDoc, file = "<timeline.json>"): Com
     const clipIn = Object.is(sc.clipIn ?? 0, -0) ? 0 : (sc.clipIn ?? 0);
     const speed = sc.speed ?? 1;
     if (sc.duration !== undefined) {
-      const end = start + sc.duration;
+      const end = ClipTime(start).plus(sc.duration).toNumber();
       if (end > maxTime) maxTime = end;
     } else if (start > maxTime) {
       maxTime = start;
@@ -642,7 +644,7 @@ function subClipEndTime(
   spec: CompiledTimelineSubClip,
   nested: CompiledTimeline | undefined,
 ): number {
-  if (spec.duration !== undefined) return spec.start + spec.duration;
+  if (spec.duration !== undefined) return ClipTime(spec.start).plus(spec.duration).toNumber();
   if (!nested) return Number.POSITIVE_INFINITY;
   const loop = spec.loop ?? nested.loop;
   if (loop === "loop") return Number.POSITIVE_INFINITY;
@@ -754,6 +756,7 @@ export class UnifiedTimelinePlayer {
           nested,
           colorBufs: nestedColors,
           children,
+          end: subClipEndTime(spec, nested),
           hasEvents: !!nested?.events.length || children.some((child) => child.hasEvents),
           exclusiveEnd: parent.spatial !== undefined,
         });
@@ -904,7 +907,8 @@ export class UnifiedTimelinePlayer {
     window: EventWindow,
     out: ScheduledDispatch[],
   ): void {
-    const { start, end, includeStart, includeEnd, rate, offset } = window;
+    const { start, end, boundary, includeEnd, rate, offset } = window;
+    const includeStart = boundary !== "open";
     const { events } = timeline;
     // Seek straight to the first event, retaining ties at a clip's entry.
     let first = 0;
@@ -919,6 +923,7 @@ export class UnifiedTimelinePlayer {
       const event = events[i]!;
       if (includeEnd ? end.lt(event.time) : end.lte(event.time)) break;
       out.push({
+        restart: boundary === "restart" && start.eq(event.time),
         elapsed: ClipTime(event.time).minus(offset),
         rate,
         timelineFile: timeline.file,
@@ -933,9 +938,9 @@ export class UnifiedTimelinePlayer {
       if (exit?.lt(start)) continue;
       const left = start.lt(entry) ? entry : start;
       const right = exit?.lt(end) ? exit : end;
-      const enters = left.gt(start) || includeStart;
+      const entryBoundary = left.gt(start) ? "include" : boundary;
       const exits = (right.lt(end) || includeEnd) && !(exclusiveEnd && exit?.eq(right));
-      if (left.eq(right) && !(enters && exits)) continue;
+      if (left.eq(right) && (entryBoundary === "open" || !exits)) continue;
 
       // local = (parent - start) × speed + clipIn - cycle
       const shift = ClipTime(spec.clipIn).minus(entry.times(spec.speed));
@@ -950,8 +955,9 @@ export class UnifiedTimelinePlayer {
       // A normal wrap defers time zero to the next advance. A parent entering
       // on the same boundary already fired that marker at its clip-in point.
       const atEntry = window.atEntry || left.eq(entry);
-      let enter = enters || (loops && localStart.eq(0) && !atEntry);
-      if (!enter && localStart.eq(duration)) continue;
+      let opening = entryBoundary;
+      if (loops && localStart.eq(0) && !atEntry) opening = "restart";
+      if (opening === "open" && localStart.eq(duration)) continue;
       while (localStart.lte(duration)) {
         const remaining = rawEnd.minus(cycle);
         const wraps = remaining.gt(duration);
@@ -962,7 +968,7 @@ export class UnifiedTimelinePlayer {
             start: localStart,
             end: wraps ? duration : remaining,
             atEntry,
-            includeStart: enter,
+            boundary: opening,
             includeEnd: wraps || exits,
             offset: sourceOffset.minus(cycle),
             rate: sourceRate,
@@ -972,7 +978,7 @@ export class UnifiedTimelinePlayer {
         if (!loops || !wraps) break;
         localStart = zero;
         cycle = cycle.plus(duration);
-        enter = true;
+        opening = "restart";
       }
     }
   }
@@ -987,7 +993,7 @@ export class UnifiedTimelinePlayer {
         start: ClipTime(start),
         end: ClipTime(end),
         atEntry: start === 0,
-        includeStart: inclusiveStart,
+        boundary: inclusiveStart ? "include" : "open",
         includeEnd: true,
         offset: zero,
         rate: one,
@@ -995,8 +1001,13 @@ export class UnifiedTimelinePlayer {
       queue,
     );
     // Compare the root times elapsed / rate without rounding a quotient.
-    // Stable sorting preserves declaration order at simultaneous markers.
-    queue.sort((a, b) => a.elapsed.times(b.rate).cmp(b.elapsed.times(a.rate)));
+    // A split advance dispatches the closing frame before the next loop's
+    // first frame. Preserve that order for a single advance across both.
+    queue.sort(
+      (a, b) =>
+        a.elapsed.times(b.rate).cmp(b.elapsed.times(a.rate)) ||
+        Number(a.restart) - Number(b.restart),
+    );
 
     for (let i = 0; i < queue.length; i++) {
       if (this._epoch !== epoch) return false;
@@ -1057,8 +1068,7 @@ export class UnifiedTimelinePlayer {
     scrub: boolean,
   ): void {
     for (let i = 0; i < subclips.length; i++) {
-      const { spec, nested, colorBufs, children, exclusiveEnd } = subclips[i]!;
-      const end = subClipEndTime(spec, nested);
+      const { spec, nested, colorBufs, children, end, exclusiveEnd } = subclips[i]!;
       const active =
         parentTime >= spec.start && (exclusiveEnd ? parentTime < end : parentTime <= end);
       const localTime = active ? mapSubClipLocalTime(parentTime, spec, nested) : 0;

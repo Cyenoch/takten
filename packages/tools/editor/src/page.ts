@@ -84,7 +84,7 @@ import { mountSandboxRoutes, type CreateSandboxServerOptions } from "./sandboxSe
 import { mountSourceRoutes } from "./sources";
 import { workerCode as buildWfcWorkerCode } from "./plugins/wfc/bundle";
 import { SaveReceiptRegistry } from "./saveReceipts";
-import { captureEditorPlay, playSelection } from "./playSnapshot";
+import { captureEditorPlay, playSelection, type LoadedEditorGame } from "./playSnapshot";
 import { runVfxBake, vfxBakeRequest } from "./vfxBake";
 import { editorStyles } from "./styles";
 import { transformTsxWithJsxDebugSource } from "./uiRoutes";
@@ -854,7 +854,7 @@ export const mountEditorPage = ({
     const initialProject = yield* projectService.current;
     let contentState: ProjectContentState = emptyProjectContentState(initialProject);
     let contentVersion = 0;
-    let loadedGame: { hash: string; graphics3D: boolean } | null = null;
+    let loadedGame: LoadedEditorGame | null = null;
     let lastBridgeContractHash: string | null = null;
     let shownBridgeContractHash: string | null = null;
     let lastRefScanCtxKey = "";
@@ -1072,7 +1072,14 @@ export const mountEditorPage = ({
         told = null;
         contentState = nextContent;
         contentVersion += 1;
-        loadedGame = { hash: game.hash, graphics3D: renderer.graphics3D === true };
+        loadedGame = {
+          hash: game.hash,
+          graphics3D: renderer.graphics3D === true,
+          // Re-exports may emit no code. The resolved inputs include them and lazy game modules.
+          documentModule: (["documents", "prefabs"] as const).find((name) =>
+            bundle.inputs.includes(join(project.root, ".takten", name + ".ts")),
+          ),
+        };
         lastBridgeContractHash = nextContent.bridgeContractHash;
         shownBridgeContractHash = nextContent.bridgeContractHash;
         await syncRefScanContext(nextContent);

@@ -307,7 +307,8 @@ function stairway(startX: number, endX: number, mode = NAV_PATH, backend = box2d
 for (const mode of [NAV_PATH, NAV_FLOW]) {
   const route = mode === NAV_PATH ? "path" : "field";
   test(`a Rapier body following a ${route} can reach fractional landings across substeps`, () => {
-    const { app, world, walker } = stairway(15.1, 25.2, mode, backendOf(newInstance()));
+    const { app, world, walker } = stairway(15.2, 25.4, mode, backendOf(newInstance()));
+    world.set(walker, Collider2D, { offsetX: 1 });
     world.add(walker, RigidBody2D, { type: BodyType.Dynamic });
     world.add(walker, Velocity2D);
     world.set(walker, NavAgent, { stopDistance: 0 });
@@ -375,19 +376,22 @@ test("a body continues a long route from a fractional landing", () => {
 
 test("a physics body can reach fractional landings and resume a manual return after restore", () => {
   const { app, world, stairs, walker } = stairway(15.1, 25.3);
+  // Box2D preserves the authored precision on the stationary axis.
+  world.set(stairs, NavLink, { startY: 5.1, endY: 5.1 });
+  world.set(walker, Transform2D, { y: 5.1 });
   world.add(walker, RigidBody2D, { type: BodyType.Kinematic });
   world.add(walker, Velocity2D);
-  setDestination(world, walker, 35, 5, 1);
+  setDestination(world, walker, 35, 5.1, 1);
   app.stepN(24);
   expect(world.get(walker, NavAgent)).toMatchObject({ floor: 1, status: NAV_ARRIVED });
   world.set(stairs, NavLink, { manual: true });
-  setDestination(world, walker, 5, 5, 0);
+  setDestination(world, walker, 5, 5.1, 0);
   app.stepN(10);
   expect(world.get(walker, NavAgent)).toMatchObject({ floor: 1, status: NAV_LINK });
   const waiting = world.snapshot();
   const descend = () => {
     expect(completeLink(world, walker)).toBeTrue();
-    world.set(walker, Transform2D, { x: 15.1, y: 5 });
+    world.set(walker, Transform2D, { x: 15.1, y: 5.1 });
     app.stepN(10);
     expect(world.get(walker, NavAgent)).toMatchObject({ floor: 0, status: NAV_ARRIVED });
     return world.stateHash();

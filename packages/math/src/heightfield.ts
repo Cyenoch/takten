@@ -65,9 +65,10 @@ function gridCoordinate(value: number, limit: number, error: number) {
   return Math.abs(value - nearest) <= error ? nearest : value;
 }
 
-// A ray travelling along an edge does not cross it at every clip endpoint.
-function edgeTime(origin: number, speed: number, t: number) {
-  return speed === 0 ? Infinity : (Math.round(origin + speed * t) - origin) / speed;
+// Keep the grid centre separate so a fractional ray origin survives subtraction
+// at the crest. A ray travelling along an edge never crosses it.
+function edgeTime(origin: number, speed: number, index: number, center: number) {
+  return speed === 0 ? Infinity : (index - center - origin) / speed;
 }
 
 /** Highest world Y at or below maxY. An optional output receives the upward world face normal. */
@@ -296,23 +297,26 @@ function trace(
 
   // Every triangle edge is an integer crossing of grid X, Z or X + Z.
   // Recompute from the integer index to avoid drift at seams.
-  const u = (px / width + 0.5) * columns;
-  const v = (pz / depth + 0.5) * rows;
+  const u = (px / width) * columns;
+  const v = (pz / depth) * rows;
+  const centerU = columns / 2;
+  const centerV = rows / 2;
+  const centerD = centerU + centerV;
   const du = (dx / width) * columns;
   const dv = (dz / depth) * rows;
   const diagonal = du + dv;
   if (!Number.isFinite(diagonal)) return;
   const errorU = (errorX * columns) / width;
   const errorV = (errorZ * rows) / depth;
-  let i = firstEdge(u + du * t, du, columns);
-  let j = firstEdge(v + dv * t, dv, rows);
-  let k = firstEdge(u + v + diagonal * t, diagonal, columns + rows);
+  let i = firstEdge(u + du * t + centerU, du, columns);
+  let j = firstEdge(v + dv * t + centerV, dv, rows);
+  let k = firstEdge(u + v + diagonal * t + centerD, diagonal, columns + rows);
   let before = 0;
   let previous = t;
   let face = normal;
   for (;;) {
-    const fx = gridCoordinate(u + du * t, columns, errorU);
-    const fz = gridCoordinate(v + dv * t, rows, errorV);
+    const fx = gridCoordinate(u + du * t + centerU, columns, errorU);
+    const fz = gridCoordinate(v + dv * t + centerV, rows, errorV);
     const level = py + dy * t;
     const height = sampleHeight(field, fx, fz, level, errorU, errorV);
     let gap = level - height;
@@ -327,11 +331,13 @@ function trace(
       // Edges bracket a single triangle. Pick it in the interior for a crossing,
       // then intersect the original ray so clipping cannot change its distance.
       const middle = previous + (t - previous) / 2;
-      const hx = touching ? fx : gridCoordinate(u + du * middle, columns, errorU);
-      const hz = touching ? fz : gridCoordinate(v + dv * middle, rows, errorV);
+      const hx = touching ? fx : gridCoordinate(u + du * middle + centerU, columns, errorU);
+      const hz = touching ? fz : gridCoordinate(v + dv * middle + centerV, rows, errorV);
       face ??= { x: 0, y: 1, z: 0 };
       // Projected coordinates can round onto a crest just after it was clipped.
-      const diagonalTime = touching ? edgeTime(u + v, diagonal, t) : Infinity;
+      const diagonalTime = touching
+        ? edgeTime(u + v, diagonal, Math.round(fx + fz), centerD)
+        : Infinity;
       const side = diagonalTime === Infinity ? 0 : (t - diagonalTime) * diagonal;
       const plane = incidentFace(
         field,
@@ -352,7 +358,12 @@ function trace(
         const nz = local.m02 * face.x + local.m12 + local.m22 * face.z;
         const offset = local.m03 * face.x + local.m13 + local.m23 * face.z;
         const speed = nx * d.x + ny * d.y + nz * d.z;
-        const numerator = plane - (nx * x + ny * y + nz * z + offset);
+        // A level grazing ray can run at the exact height of the crest.
+        // Otherwise keep the same dot-product order as a planar support.
+        const numerator =
+          dy === 0
+            ? plane - (ny * y + offset) - (nx * x + nz * z)
+            : plane - (nx * x + ny * y + nz * z + offset);
         // A fixed projection onto a vertex already has the exact plane height.
         const vertex = dx === 0 && dz === 0 && Number.isInteger(fx) && Number.isInteger(fz);
         const hit = vertex ? (field.heights[fx * (rows + 1) + fz]! - py) / dy : numerator / speed;
@@ -369,7 +380,11 @@ function trace(
           const perimeter = fx === 0 || fx === columns || fz === 0 || fz === rows;
           if (clipped && (t === near || t === far) && canRoundClip(local, face, perimeter)) {
             contact = t;
-          } else if (diagonalTime === t || edgeTime(u, du, t) === t || edgeTime(v, dv, t) === t) {
+          } else if (
+            diagonalTime === t ||
+            edgeTime(u, du, Math.round(fx), centerU) === t ||
+            edgeTime(v, dv, Math.round(fz), centerV) === t
+          ) {
             // A crest may only touch the ray at the edge. Test the authored
             // point before accepting the rounded edge time in place of the plane.
             const h = heightfieldAt(field, px + dx * t, pz + dz * t);
@@ -388,9 +403,9 @@ function trace(
     before = gap;
     if (t === end) return;
     previous = t;
-    const edgeX = du && i >= 0 && i <= columns ? (i - u) / du : Infinity;
-    const edgeZ = dv && j >= 0 && j <= rows ? (j - v) / dv : Infinity;
-    const edgeD = diagonal && k >= 0 && k <= columns + rows ? (k - (u + v)) / diagonal : Infinity;
+    const edgeX = i >= 0 && i <= columns ? edgeTime(u, du, i, centerU) : Infinity;
+    const edgeZ = j >= 0 && j <= rows ? edgeTime(v, dv, j, centerV) : Infinity;
+    const edgeD = k >= 0 && k <= columns + rows ? edgeTime(u + v, diagonal, k, centerD) : Infinity;
     // Preserve small world heights on almost upright sheets.
     const next = Math.min(end, edgeX, edgeZ, edgeD, t < 0 ? 0 : Infinity);
     if (next === edgeX) i += Math.sign(du);

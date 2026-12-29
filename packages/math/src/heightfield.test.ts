@@ -252,6 +252,24 @@ test("a grazing ray retains the incoming face at a clipped ridge with nonbinary 
   expect(heightfieldRayDistance(field, local, { ...ray, far: 1 - Number.EPSILON })).toBeUndefined();
 });
 
+test("the same ridge hit stays inside a closed ray interval on rectangular cells", () => {
+  const local = affine3D.identity();
+  for (const depth of [3, 5, 6, 10]) {
+    const field = { width: 2, depth, columns: 1, rows: 1, heights: [0, 1, 1, 0] };
+    for (const z of [-1, 1]) {
+      const origin = { x: 0, y: 1, z };
+      const direction = { x: 0, y: 0, z: -z };
+      const hit = (near: number, far: number) =>
+        heightfieldRayDistance(field, local, { origin, direction, near, far });
+      expect(hit(0, 2)).toBe(1);
+      expect(hit(1, 2)).toBe(1);
+      expect(hit(1, 1)).toBe(1);
+      expect(hit(0, 1 - Number.EPSILON)).toBeUndefined();
+      expect(hit(1 + Number.EPSILON, 2)).toBeUndefined();
+    }
+  }
+});
+
 test("a saddle uses the same diagonal from either direction, even at the clip endpoints", () => {
   const field = { width: 2, depth: 2, columns: 1, rows: 1, heights: [0, 1, 1, 0] };
   const local = affine3D.identity();

@@ -209,11 +209,18 @@ async function checkNativePrograms(s: Scene) {
   });
   try {
     const samples = [];
+    let savedRed = red;
+    let savedKey = right.material.customProgramCacheKey;
     for (const swap of [false, true, false, true]) {
-      left.material.onBeforeCompile = swap ? green : red;
+      left.material.onBeforeCompile = swap ? green : savedRed;
       right.material.onBeforeCompile = swap ? red : green;
+      if (swap) right.material.customProgramCacheKey = savedKey;
       left.material.needsUpdate = right.material.needsUpdate = true;
       const image = await capture(s);
+      if (!swap) {
+        savedRed = left.material.onBeforeCompile;
+        savedKey = right.material.customProgramCacheKey;
+      }
       const a = rgb(image, 48, 32);
       const b = rgb(image, 80, 32);
       const compiled = image.diagnostic.stats.programsCompiled;

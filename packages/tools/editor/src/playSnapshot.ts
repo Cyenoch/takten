@@ -21,12 +21,18 @@ export const playSelection = Schema.Struct({
   geometryFingerprint: Schema.optionalKey(Schema.String),
 });
 
+export interface LoadedEditorGame {
+  readonly hash: string;
+  readonly graphics3D: boolean;
+  readonly documentModule: "documents" | "prefabs" | undefined;
+}
+
 /** The browser already has the project's executable code. Only compatible data may
  * enter that page. An unbuilt code buffer must never masquerade as the loaded game. */
 export const captureEditorPlay = Effect.fn("Editor.capturePlay")(function* (
   session: LiveSession<LoadedAuthoring>,
   { source, expectedRevision, geometryFingerprint }: typeof playSelection.Type,
-  page: { hash: string; graphics3D: boolean } | null,
+  page: LoadedEditorGame | null,
 ) {
   const { root } = session.project;
   const select = Effect.tryPromise({
@@ -93,6 +99,7 @@ export const captureEditorPlay = Effect.fn("Editor.capturePlay")(function* (
       }
       return {
         ...receipt,
+        documentModule: page.documentModule,
         modified,
         snapshot: { ...content.snapshot, assetSubpackages },
         animations: Object.fromEntries(generated.animations),

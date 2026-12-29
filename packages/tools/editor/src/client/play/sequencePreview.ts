@@ -12,7 +12,13 @@ import { freezeRunDataSnapshot } from "../contentSnapshot";
 import type { EditorService } from "../editor";
 import { sequenceWords } from "../messages/sequence";
 import { createPlatform } from "../platform";
-import { collisionOptions, prepareProjectDocuments } from "../projectDocuments";
+import {
+  collisionOptions,
+  documents as publishedDocuments,
+  navigation3D as publishedNavigation,
+  onProjectDocumentsPublished,
+  prepareProjectDocuments,
+} from "../projectDocuments";
 import { closeEditorScope, openScopedEditor, runEditorPromise } from "../runtime";
 import { playInput } from "./playInput";
 import { buildPlaySubpackageWiring, createPlaySubpackageDataFiles } from "./run";
@@ -72,6 +78,29 @@ function prepare(
   return { dependencies, compiled, frozen, wiring };
 }
 
+/** Game imports read the page's published catalog, independently of createGameApp's scene input. */
+function conflictingDocument(
+  module: Input["documentModule"],
+  compiled: ReturnType<typeof prepareProjectDocuments>,
+): string | undefined {
+  if (!module) return;
+  // @project/prefabs exposes only the file names and layout lookups.
+  for (const file of Object.keys(compiled.documents)) {
+    const published = publishedDocuments[file];
+    if (
+      !published ||
+      (module === "documents" && !Equal.equals(published, compiled.documents[file]))
+    )
+      return file;
+  }
+  for (const file of Object.keys(publishedDocuments)) {
+    if (!Object.hasOwn(compiled.documents, file)) return file;
+  }
+  if (module === "documents" && !Equal.equals(publishedNavigation, compiled.navigation3D))
+    return "@project/documents.navigation3D";
+  return undefined;
+}
+
 async function capture(
   editor: EditorService,
   file: string,
@@ -92,6 +121,8 @@ async function capture(
     previous && Equal.equals(previous.dependencies, dependencies)
       ? previous
       : prepare(editor, input, dependencies);
+  const conflict = conflictingDocument(input.documentModule, prepared.compiled);
+  if (conflict) throw new Error(conflict + ": " + sequenceWords.documentConflict);
   return { path, input, accepted, prepared };
 }
 
@@ -185,6 +216,13 @@ export function openSequencePreview(
     if (connection === "open" && !status.busy) refresh();
   });
   const unsubscribeContent = editor.contentState.subscribe(refresh);
+  const unsubscribeDocuments = onProjectDocumentsPublished(() => {
+    if (state.kind === "active" || state.kind === "opening") {
+      const { input, prepared } = state.source;
+      if (!conflictingDocument(input.documentModule, prepared.compiled)) return;
+    }
+    refresh();
+  });
   refresh();
   return {
     seek(next, target) {
@@ -209,6 +247,7 @@ export function openSequencePreview(
     dispose() {
       unsubscribe();
       unsubscribeContent();
+      unsubscribeDocuments();
       suspend()?.scene.dispose();
     },
   };

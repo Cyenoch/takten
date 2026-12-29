@@ -8,6 +8,8 @@ const en = {
   conflict: "The project changed during this edit. Select the keys again.",
   draftConflict:
     "The sequence in the project differs from this timeline. Save or discard the source edit to preview and export.",
+  documentConflict:
+    "The game has a different version of this file. Revert the change or save and reload the editor to preview and export.",
   add: "Add",
   remove: "Delete selection",
   duplicate: "Duplicate camera",
@@ -123,6 +125,8 @@ const zh: typeof en = {
   newFile: "空白过场",
   conflict: "编辑期间项目已变更，请重新选择关键帧。",
   draftConflict: "项目中的过场与当前时间轴不同。请先保存或放弃源码编辑，再预览和导出。",
+  documentConflict:
+    "游戏读取的文件版本与当前项目不同。请撤销修改，或保存并重新加载编辑器后再预览和导出。",
   add: "添加",
   remove: "删除所选",
   duplicate: "复制机位",
