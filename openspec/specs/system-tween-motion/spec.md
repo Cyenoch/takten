@@ -365,3 +365,114 @@ Each instance SHALL use its chosen real or scaled presentation clock. Input orde
 
 - **WHEN** a hit arrives after part of its lifetime and a second hit predates the retained history
 - **THEN** the first samples at its elapsed age using the recorded anchor, the second reports its unavailable history or proven expiry, and neither restarts at the current position
+
+### Requirement: Support-relative skeletal contacts
+
+Skeletal playback SHALL fit an offset sole to a supplied support point and normal. A plant SHALL support a lock anchor, directional stride scale and a weighted release. The solver SHALL preserve bone lengths and the authored roll of the foot, carry declared auxiliary skin joints and report any unreachable remainder. Identical inputs SHALL produce identical results on a fresh sample.
+
+#### Scenario: Longer stride onto a moving tread
+
+- **WHEN** an actor lengthens a stride, plants on a tilted tread and its support moves as the actor turns
+- **THEN** the travelling foot extends along its direction of motion, the locked sole stays at the supplied support anchor, helper joints follow the ankle and releasing the foot restores the authored pose
+
+#### Scenario: Reach limit on a step
+
+- **WHEN** the next tread is outside the length of the leg
+- **THEN** the knee and ankle remain finite, segment lengths are preserved and the measured residual identifies the failed placement
+
+### Requirement: Coordinated action targets
+
+Skeletal playback SHALL match an authored action to a moving point, a local prop or a partner's sampled joint over a specified contact window. A correction MAY translate and rotate a pose root or adjust a limb while preserving the end orientation. It SHALL follow blending and root extraction, precede socket sampling and leave committed travel and animation cue ownership intact.
+
+#### Scenario: Carry and release
+
+- **WHEN** a held frame is retargeted to a raised handle, a grip follows a strap on the same rig, and the action fades out
+- **THEN** the actual hand and its socket follow the targets on that frame, the extracted displacement is unchanged and the underlying pose returns without an accumulated offset
+
+#### Scenario: Paired contact at a restored beat
+
+- **WHEN** a guard and an attacker evaluate in either order, their separation changes and playback restores to the contact beat
+- **THEN** the follower meets the same sampled point on its partner in both orders and the restored pose, sockets and simulation hash agree with continuous playback
+
+#### Scenario: Broken or cyclic partners
+
+- **WHEN** a target references another World, a recycled actor, an absent joint or a cyclic dependency
+- **THEN** the solver identifies the invalid participant or unresolved target and never substitutes a different actor
+
+### Requirement: Committed skeletal pose
+
+Simulation sockets and contacts SHALL reflect the completed tick, including empty inputs and held poses. Playback SHALL prepare snapshot state, including edits between steps, before the first `beforeStep` hook regardless of display reads or plugin order. Inputs from that hook onward belong to the new step. On snapshot or history restore, playback SHALL sample playheads and controls after runtime resources rebuild and before gameplay reads or changes inputs.
+
+#### Scenario: Restore a moving support
+
+- **WHEN** a game restores a step with a planted foot after its support moved, and the support cache was registered after animation
+- **THEN** the restored socket and the next step's hit and state hash match uninterrupted playback whether or not the game draws or inspects the pose before stepping
+
+#### Scenario: Restart in response to clip completion
+
+- **WHEN** a system restarts a clip after animation reports its end in the same step
+- **THEN** the actor and any follower use the restarted pose at commit and after restore, and unaffected layers retain their display interpolation during continuous playback
+
+### Requirement: Equipment clearance and contact inspection
+
+A skeletal control SHALL measure signed clearance of an offset probe against a support or obstacle plane, optionally rotating a joint within a declared angular limit. The sampled pose SHALL expose each contact's identifier, joint, achieved and requested points, influence, reachability, residual and remaining penetration in model space. Inspecting a pose SHALL produce no movement, events or extra corrections.
+
+#### Scenario: Weapon beside an obstruction
+
+- **WHEN** a carried tool approaches a closing panel during a retreat
+- **THEN** the wrist turns only as far as needed within its limit, the tool remains on the same grip, and the sample reports any depth left after correction
+
+#### Scenario: Scrub and interrupt
+
+- **WHEN** a preview samples a partially weighted plant, revisits an earlier frame, interrupts the action and replaces the presentation actor
+- **THEN** repeated samples match the same gameplay pose at that time, report the final geometry after all constraints, and leave the replacement free of the previous actor's contacts
+
+### Requirement: Fixed-step spatial timelines
+
+A spatial timeline SHALL identify its scene launch, positive step rate, duration and cuts on an integer step axis. The first cut MUST start at zero. Later cuts MUST be strictly ordered and select a complete named camera. A track or clip SHALL address a stable role and property. Invalid documents SHALL identify the source file and offending field before publication.
+
+#### Scenario: Overlapping or ambiguous edits
+
+- **WHEN** an edit introduces duplicate cut times, an unknown camera, competing lens tracks, a fractional event step or overlapping action clips on the same binding
+- **THEN** the rejected change identifies each failing path and the previous accepted sequence remains playable
+
+#### Scenario: Versioned playback
+
+- **WHEN** two Apps use the same asset path and an author changes the sequence for one App
+- **THEN** the edited App samples the new version, the other keeps its original sample and the changed input participates in the playback content identity
+
+### Requirement: Reusable spatial camera cuts
+
+The active shot SHALL sample position, aim and lens on the shared timeline. A camera MAY track a live actor or prop using an authored offset. Lens controls SHALL support either focal length with vertical sensor size or vertical field of view. Depth of field SHALL support a keyed focus distance or the aim distance, aperture and blur radius. Sampling SHALL be independent of prior camera choices.
+
+#### Scenario: Return to a tracked camera
+
+- **WHEN** the timeline cuts to an insert, returns to a moving camera and is sampled backward and forward across the cut
+- **THEN** each cut immediately selects its destination, the moving camera samples its own path at that step, and aim and focus use the selected step's subject position
+
+#### Scenario: Correct lens units
+
+- **WHEN** the sensor height and focal length are 24 and 12 millimetres and the camera aims at a point five metres away
+- **THEN** the perspective view has a vertical angle of 90 degrees and its default focus is five metres away
+- **AND** a keyed focus distance overrides that distance and a missing required subject produces a located error
+
+### Requirement: Actor, prop and sound timing
+
+Actor and prop paths, action spans, sound clips, subtitle references and one-shot events SHALL share the scene clock. Spans include their start and exclude their end. An absolute sample SHALL recover the clip's local position from its start, offset and rate. Only forward simulation consumes events. Seeking, inspection and skipping MUST NOT emit skipped sounds or duplicate consequences.
+
+#### Scenario: Inspect a handoff
+
+- **WHEN** an actor transfers a prop as a caption ends, a second action starts and a sound cue coincides with an event
+- **THEN** the new action takes effect on the transfer step, the old caption has ended, and the fixed step observes the marker before the sound cue in stable declaration order
+- **AND** repeated display samples of that step dispatch nothing
+
+#### Scenario: Retimed clips meet at a cut
+
+- **WHEN** an action ends at step 13 at 1.1× speed and a nested clip begins at source step 10 at 10× speed
+- **THEN** its marker immediately before step 43 runs before the next action begins
+- **AND** its marker and audio cue at step 43 stay silent, including when playback advances in multiple steps
+
+#### Scenario: Resume or skip during a take
+
+- **WHEN** the game restores the middle of a sequence and plays forward or completes its remaining gameplay transitions on skip
+- **THEN** a replay produces the uninterrupted state and event order, a skip reaches the same playable state and pending presentation effects are released on exit

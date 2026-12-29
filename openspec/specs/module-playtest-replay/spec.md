@@ -82,13 +82,19 @@ The render audit SHALL capture a diagnostic for each requested step in a contigu
 
 ### Requirement: First-phase input capture ordering and recorded one-shot commands
 
-The recorder SHALL capture configured input resources during `REPLAY_CAPTURE_PHASE` (`"first"`) after `beforeStep` hooks run and before gameplay systems consume inputs, and SHALL expose `REPLAY_CAPTURE_PHASE`, `REPLAY_CLEAR_PHASE`, and `defineRecordedCommand` so one-shot command resources are cleared in `REPLAY_CLEAR_PHASE` (`"last"`) after capture and before step-end state hashing.
+The recorder SHALL preserve edits to declared inputs between steps and capture sampled bytes in `REPLAY_CAPTURE_PHASE` (`"first"`) after `beforeStep` and before gameplay. Replay SHALL restore edits before preparing the completed tick and supply sampled bytes before enabled step hooks. The package SHALL expose both phase constants and `defineRecordedCommand` to clear one-shot commands in `REPLAY_CLEAR_PHASE` (`"last"`) before hashing.
 
 #### Scenario: One-shot recorded command round-trips across record and replay
 
 - **GIVEN** an App with a `defineRecordedCommand` plugin, a system that reads the command in `"update"`, and a recorder
 - **WHEN** a one-shot command is written before a step (including step 0 or mid-run), recorded, and replayed on a fresh App with `ReplayPlayer`
 - **THEN** the recorder captures the command in `"first"`, the command takes effect once and is cleared to zero in `"last"`, and `ReplayPlayer` reproduces every step hash with zero divergence.
+
+#### Scenario: A contact reads a recorded input
+
+- **WHEN** a game changes a contact target between steps, in a live input hook or at both times and reads the previous pose's socket in `preUpdate`
+- **THEN** binary and JSON playback, seeking and history replay observe the same target during preparation, the same sampled bytes in step hooks and the same socket and step hashes as live play
+- **AND** hot reload applies both inputs at the same points even when a layout change requires replay from step zero
 
 ### Requirement: Shared input lists with unregistered resources in minimal Apps
 
@@ -645,3 +651,78 @@ The host SHALL release both rematch requests together only after both players co
 
 - **WHEN** an old report, cancellation, disconnect request or socket completion arrives after a round or backend transition
 - **THEN** it cannot change readiness, subject, input ownership or admission in the current round
+
+### Requirement: Declared terrain inputs to recorded simulation
+
+Projects MAY declare that fixed steps sample terrain. CLI and Editor Play SHALL include declared heightfield names, grid dimensions, extents, heights, placement sources and effective world transforms in the recording identity. Tint, materials, render detail and terrain used only for display SHALL preserve simulation compatibility.
+
+#### Scenario: A changed terrain affects construction
+
+- **WHEN** a designer raises one vertex, resizes a survey, switches a terrain source, or moves the terrain through a parent or a mixed game and display anchor
+- **THEN** a recording made from the earlier simulation identifies different content
+- **AND** an unsaved Play capture and the same inputs saved and recorded from the command line identify the same content
+
+#### Scenario: A running simulation has already captured the ground
+
+- **WHEN** an author changes an input that affects terrain sampling during Play
+- **THEN** fixed steps and replay continue with the captured inputs or Play requests a restart before publishing the incompatible revision
+- **AND** undoing an incompatible edit restores compatibility without altering the original recording
+
+#### Scenario: Repaint without changing the simulation
+
+- **WHEN** the author changes only surface tint or another display property
+- **THEN** the recording remains compatible and the visual edit can be displayed in Play without restarting the simulation
+- **AND** a project that uses terrain only for display can still change its placement as artwork
+
+### Requirement: Fixed-step sequence movies
+
+A movie SHALL start a fresh game from the selected sequence's scene, parameters, seed and frozen project inputs with isolated storage. It SHALL present step zero and every subsequent step in the half-open sequence interval. Output frame `i` samples step `floor(i × step rate / frame rate)`. The final picture lasts through its frame interval. Each picture SHALL reflect the same displayed step and state as the game, with models, effects, fonts, captions and interface settled before capture.
+
+#### Scenario: Cold start and handoff
+
+- **WHEN** a 60 Hz sequence of 121 steps is rendered at 30 fps with a delayed font and an animated actor
+- **THEN** the 61 output pictures show steps 0 through 120 in increments of two, the first title uses the loaded font, the last picture precedes handoff and running the export again reproduces the captured simulation hashes
+
+#### Scenario: Incomplete presentation
+
+- **WHEN** a required model fails, a frame cannot settle or the game advances at a different rate from the sequence
+- **THEN** capture fails with the affected asset or step and leaves the player's storage untouched
+
+### Requirement: Same-run sequence sound
+
+The movie SHALL contain the stereo mix of the recorded run including ambient loops, spatial and one-shot sounds, bus automation and music layers. Onsets and clip offsets SHALL use the game's fixed-step clock with the device's scheduled delays, independently of capture speed, audio hardware, user gestures and picture cadence. The reported cue evidence SHALL identify actual played sources and their positions on the output timeline.
+
+#### Scenario: Cue between two pictures
+
+- **WHEN** a 60 Hz game starts a sound on step 3 between pictures of steps 2 and 4 at 30 fps and the encoder stalls
+- **THEN** the sound begins at sample 2400 of the 48 kHz mix plus its authored delay, the event appears once and the loop under it stays continuous
+
+#### Scenario: Late decode and changing mix
+
+- **WHEN** a sound loads during capture while music changes sections, a voice fades and a second voice changes pitch or pan
+- **THEN** the mix includes the loaded sound at its scheduled time and applies the changes from the same game run, or reports a decoding failure with the source path
+
+### Requirement: Restore a live sequence checkpoint
+
+Tools driving a fixed-step sequence without recorded input SHALL be able to restore the latest retained world and sandbox at or before the requested step. They SHALL own checkpoints per run and invalidate affected history on edits. A miss SHALL leave the live state intact. Restoring SHALL advance no simulation step and sample no input.
+
+#### Scenario: Rewind and resume a sequence
+
+- **WHEN** the author seeks before the first checkpoint, then back through an archived boundary and continues forward
+- **THEN** the miss reports no checkpoint, the restored world and sandbox belong to the same step and resumed playback matches the original run
+- **AND** a second sequence cannot consume the first sequence's history
+
+### Requirement: Declared scene-only support geometry
+
+Projects MAY declare scene-derived geometry read by their fixed-step support queries. CLI and Editor Play SHALL include this projection in recording identity even if no separate asset file supplies it. Every asset-backed placement SHALL still resolve its declared source or fail with the missing path.
+
+#### Scenario: Reposition a walkway
+
+- **WHEN** the effective transform of a declared walkway changes through its parent
+- **THEN** an earlier recording identifies different content and Play preserves its captured layout until restart
+- **AND** restoring the original transform restores compatibility
+
+#### Scenario: Refinish a walkway
+
+- **WHEN** a display-only property changes and all declared support geometry and other simulation inputs stay identical
+- **THEN** the recording and the current Play capture remain compatible

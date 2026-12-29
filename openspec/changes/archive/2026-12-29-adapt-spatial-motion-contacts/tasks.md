@@ -13,5 +13,5 @@
 
 ## 3. Migrate and verify
 
-- [ ] 3.1 Drive stair, pickup, latch and paired guard actions from contact data in the consuming project. Verify the public runtime with changed treads, grip height, prop dimensions and actor separation, including audio alignment and inspection.
-- [ ] 3.2 Record headless integration, restore and scene-change results, CPU and memory measurements, source package checks and strict validation in a verification report.
+- [x] 3.1 Drive stair, pickup, latch and paired guard actions from contact data in the consuming project. Verify the public runtime with changed treads, grip height, prop dimensions and actor separation, including audio alignment and inspection.
+- [x] 3.2 Record headless integration, restore and scene-change results, CPU and memory measurements, source package checks and strict validation in a verification report.

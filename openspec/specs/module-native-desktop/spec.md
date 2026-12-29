@@ -110,3 +110,37 @@ The native runtime SHALL deliver movement, relative pointer motion, buttons, whe
 
 - **WHEN** a player captures the mouse, moves, aims, fires and then loses focus
 - **THEN** the view tracks the relative input, the requested sound plays through the selected audio device and capture is released on loss of focus
+
+### Requirement: Native camera submission and optical resources
+
+The native renderer SHALL submit each refreshed camera's admitted spatial effects through the versioned frame interface and execute the shared WGSL on its device. Runtime and host SHALL reject incompatible layouts before invoking layout-dependent symbols. A frame SHALL account for the actual pass and texture costs of its selected views. Preparation, display and release SHALL share the same resource ownership.
+
+#### Scenario: A stale host
+
+- **WHEN** a runtime opens a library with an earlier camera layout
+- **THEN** startup reports the expected and provided ABI before submitting any frame or invoking a symbol that requires the new layout
+
+#### Scenario: Two active cameras and a held portrait
+
+- **WHEN** two cameras use different optics and a portrait holds its published target between updates
+- **THEN** the active views produce independent results, share immutable resources and report view costs without charging the held portrait for a new pass
+- **AND** lowering quality, disabling effects, resizing or releasing the last view retires unused work and storage
+
+#### Scenario: Interrupted camera preparation
+
+- **WHEN** a lens pipeline or input fails to prepare or the device is replaced during setup
+- **THEN** the failed preparation identifies the affected operation, releases partial allocations once and leaves subsequent views free of stale resources
+
+### Requirement: Native geometry with shared vertex storage
+
+A native client SHALL be able to prepare multiple triangle index sets for one resident vertex allocation. The host SHALL validate every set against the source vertex count and layout, preserve its skin binding and make each mesh independently releasable. The backend SHALL charge vertex storage once through the final reference and account for each retained index buffer.
+
+#### Scenario: Retire the initial mesh first
+
+- **WHEN** two indexed views share a skinned vertex buffer and the first mesh is destroyed
+- **THEN** the second still draws its selected triangles with its own shadow identity and the vertex storage remains charged until its final owner retires
+
+#### Scenario: Reject an incomplete or out-of-range triangle
+
+- **WHEN** preparing a new indexed view references a missing mesh, a partial triangle or a vertex beyond the source allocation
+- **THEN** the error identifies the bad reference, the source remains usable and the rejected view consumes no resident allocation

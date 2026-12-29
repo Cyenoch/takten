@@ -503,3 +503,109 @@ A spatial read of a cached texture, atlas region, sky or filtered environment SH
 
 - **WHEN** a source changes, its owner unloads it, or the device is restored
 - **THEN** subsequent reads use the current image on the active device and superseded allocations retire after their final reader releases them
+
+### Requirement: Spatial camera color and coverage
+
+Spatial cameras SHALL process completed premultiplied linear scene color through admitted depth of field and Bloom, one combined exposure and one tone curve. Display effects SHALL respect authored order after this stage. Color adjustment, lookup tables and vignette SHALL preserve coverage and use one final sRGB output transfer before compositing. A camera with two active non-neutral tone curves SHALL fail with the camera and fields identified.
+
+#### Scenario: Change exposure without changing the light source
+
+- **WHEN** an HDR camera views patches of linear intensity 4 and 0.85 with a hard Bloom threshold of 1 and exposure changes
+- **THEN** only the brighter patch seeds the glow in each frame and exposure affects the scene and glow together
+- **AND** an LDR view reports a skipped HDR-only threshold and can draw Bloom with a reachable threshold
+
+#### Scenario: Color table, vignette and transparency
+
+- **WHEN** two cameras reverse the order of a color adjustment and a tinted vignette, using identity and non-identity horizontal strip LUTs at zero, partial and full intensity
+- **THEN** red and green endpoints sample slice texel centers, adjacent blue slices interpolate and changing order changes the expected edge colors
+- **AND** transparent black stays zero, coverage 0.25 and 1 composites correctly on black and white, and the UI stays independent of both effects
+- **AND** an unavailable table is reported, an invalid layout identifies the camera and texture, and the first frame after loading uses the table
+
+#### Scenario: One curve on a camera
+
+- **WHEN** a spatial camera enables both environment ACES and a second color-adjustment tone curve
+- **THEN** the camera reports the conflict and selecting either curve alone succeeds
+
+### Requirement: Shared single-frame spatial quality decisions
+
+WebGL2, WebGPU and native SHALL resolve the requested spatial anti-aliasing policy against the current view's effective geometric samples and quality tier. A refreshed view SHALL report actual samples, HDR, requested and active filtering and admitted or skipped effects with their reasons. A filter SHALL operate on the view's display color before screen UI, independently of previous camera poses.
+
+#### Scenario: Single-sample motion and a cut
+
+- **WHEN** a high-contrast diagonal moves across subpixel positions in single-sample auto mode, the camera cuts and an earlier sample is rendered again
+- **THEN** low uses FXAA and medium and high use SMAA 1x, opaque and transparent edges receive fractional coverage and the repeated sample matches its original capture on that device
+- **AND** the old silhouette leaves no trail after the cut
+
+#### Scenario: Actual samples and explicit override
+
+- **WHEN** a destination reader changes the effective geometry sample count from four to one and back on a medium-tier auto view
+- **THEN** the view reports hardware MSAA, then SMAA, then hardware MSAA on the corresponding frames
+- **AND** an explicit FXAA or SMAA request runs its filter regardless of geometric sample count and an off policy allocates no display filter
+
+#### Scenario: Device-specific quality choice
+
+- **WHEN** a player selects an explicit quality tier, then returns to automatic selection
+- **THEN** the render contract exposes both the requested mode and the effective tier for the current device
+- **AND** changing this presentation preference preserves simulation state and the current game save
+
+#### Scenario: Resource pressure
+
+- **WHEN** multisampled views compete for an additional depth pass and the final view exceeds its scene-input budget
+- **THEN** the last view reports the skipped depth operation, retains its color effects and never samples another view's depth
+- **AND** removing a reader makes the newly admitted effect visible on its next refresh
+
+### Requirement: Signed scene depth and explicit unlit tint
+
+An unlit spatial surface SHALL be able to sample opaque view depth at normalized top-left coordinates relative to the current fragment in world units. The current pixel's `depthGap` SHALL retain its nonnegative result. Reading `surfaceTint` SHALL give the surface control of linear RGB modulation while preserving host coverage and alpha handling.
+
+#### Scenario: The neighboring opaque surface is closer
+
+- **WHEN** the same shader samples a post in front of the current fragment and a bed behind it with perspective or orthographic projection
+- **THEN** `sourceGap` reports a negative distance to the post and a positive distance to the bed in each projection
+- **AND** the material declares the depth read independently of reading scene color
+
+#### Scenario: A custom reflection is brighter than its base
+
+- **WHEN** the surface combines its material and vertex RGB with incident light using `surfaceTint`
+- **THEN** the renderer applies the shader's composed RGB once with the original material and vertex opacity
+- **AND** the compiler rejects these unlit inputs on an opaque PBR surface
+
+### Requirement: Spatial lighting resources across devices
+
+WebGL2, WebGPU and native wgpu SHALL shade the same authored lighting inputs in linear space within published device and quality limits. A renderer SHALL keep light lists, shadow coverage and probe samples scoped to the receiving view, targets and device. Runtime toggles SHALL avoid recompiling physical materials when the shader layout stays fixed. Allocations and uploads SHALL be measurable and released with their owner.
+
+#### Scenario: Swapping differently sized views
+
+- **WHEN** two cameras with different layers, projection, viewport rectangles and targets alternate, and their order changes on the next frame
+- **THEN** each retains the same direct and indirect result as an isolated capture, for conventional or reversed depth, and no previous-view data remains after retirement
+
+#### Scenario: Dense lamps on a small device
+
+- **WHEN** a view contains more lights than a single mask word and integrates local shadows, decals, environment and material maps
+- **THEN** supported layouts stay within hardware limits, all admitted lights are evaluated in the relevant regions and unavailable capabilities have explicit diagnostics
+
+#### Scenario: Static and dynamic depth overlap
+
+- **WHEN** a static edge and moving geometry cover complementary parts of a filter footprint
+- **THEN** each shadow tap uses the nearest valid occluder before filtering and samples stay within the correct light face
+
+### Requirement: Per-view exterior distance and composition
+
+WebGL2, WebGPU and native views SHALL preserve pixel-accurate nearest surface locations and selection identity through the outline distance transform. Sampling SHALL stay within each view and respect standard and reversed depth. The result SHALL blend with premultiplied output after tone mapping and before camera display effects and the HUD. The pass SHALL share the view's depth and pose work and avoid CPU readback.
+
+#### Scenario: HiDPI and split views
+
+- **WHEN** two adjacent views draw a twelve-pixel outline at coordinates above 256 and at the viewport boundary
+- **THEN** the line has a smooth one-pixel outer falloff and rounded corners, stays inside each picture and reaches its full width on straight edges on both Web renderers
+- **AND** a transparent portrait composited on light and dark backgrounds retains the authored color and coverage
+
+#### Scenario: Release and restore
+
+- **WHEN** an active view changes size, a second target holds a previously outlined image, and the renderer is recreated
+- **THEN** each refreshed view reflects its current selection and dimensions, and the held picture retains its previous display until invalidated or refreshed
+- **AND** the physical resource report includes the live selection targets and releases them when their owners retire
+
+#### Scenario: No visible candidates
+
+- **WHEN** a view draws with no eligible selected geometry
+- **THEN** it incurs no selection draws, distance-transform passes or selection target allocation

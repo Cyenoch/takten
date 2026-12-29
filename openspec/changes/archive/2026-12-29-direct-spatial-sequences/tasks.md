@@ -27,4 +27,4 @@
 ## 5. Verify integration
 
 - [x] 5.1 Compare an edited opening in game, bidirectional preview and a repeat export at shot boundaries and contact steps. Record the tested renderers, timing, memory and any unavailable observations.
-- [ ] 5.2 Run strict specification validation and repository checks on the integrated change and resolve independent review findings.
+- [x] 5.2 Run strict specification validation and repository checks on the integrated change and resolve independent review findings.

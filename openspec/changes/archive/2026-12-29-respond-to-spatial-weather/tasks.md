@@ -14,4 +14,4 @@
 
 - [x] 3.1 Connect the game clock, shared wind, support and building queries, shore ripples, impacts and weather shading. Remove duplicated roof and water tables. Test outdoor balconies, an open terrace, bridge, tents, courtyard, collapse and restoration using the actual scene inputs.
 - [x] 3.2 Bind the actor's foot contacts and verify moving through snow and shallow water. Check a saved storm, restart, restored geometry, a paused edit and scene exit through game entry points.
-- [ ] 3.3 Measure cold and warm presentation work and memory, inspect matched captures on available targets, record device gaps and run strict OpenSpec validation.
+- [x] 3.3 Measure cold and warm presentation work and memory, inspect matched captures on available targets, record device gaps and run strict OpenSpec validation.

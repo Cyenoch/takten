@@ -773,3 +773,149 @@ The spatial editor SHALL resolve a displayed hit to the current authored instanc
 
 - **WHEN** an author replaces a branch before a delayed pick completes and next edits the replacement collider
 - **THEN** the old pick cannot select the new branch and the physical edit requires reconstruction before playback continues
+
+### Requirement: Inspect the effective spatial camera configuration
+
+The Frame Debugger SHALL show each captured view's backend, tier, sample count, HDR mode and requested and resolved anti-aliasing by camera, World, seat, destination and step. It SHALL show applied and skipped effects with reasons, distinguish shared material, decal and particle admission from per-view work, and identify held outputs without crediting a new pass.
+
+#### Scenario: A constrained second camera
+
+- **WHEN** an author inspects a perspective camera and a held texture camera, then refreshes the latter as an orthographic camera with depth of field requested
+- **THEN** the selected image retains its own identity, the held capture claims no new effects and the refreshed view identifies orthographic projection as the reason depth of field was skipped
+- **AND** the first camera keeps its own resolved anti-aliasing, effects and surface evidence
+
+#### Scenario: Explain lost detail
+
+- **WHEN** a lit material receives a normal-mapped mark, a color-only receiver accepts an optional normal fallback and a particle output exceeds its quality budget
+- **THEN** the captured diagnostics and the editor identify the actual material paths, the color-only decal decision and the limiting particle budget
+- **AND** refreshing after hiding the projector and clearing the emitter removes their previous work from the capture
+
+### Requirement: Terrain brush and stroke history
+
+The editor SHALL offer raising, lowering, leveling, smoothing and surface tint painting for a selected Terrain3D backed by an opted-in terrain data file. It SHALL show the terrain hit and stroke radius, preview a stroke on the selected surface, and accept each changing stroke as one reversible edit through the project command session.
+
+#### Scenario: Brush over a transformed tile
+
+- **WHEN** an author selects a tile, changes the brush settings and drags over a slope
+- **THEN** the preview and the committed stroke target the same local samples within the tile bounds
+- **AND** samples outside the brush footprint keep their original values
+
+#### Scenario: Save and reopen
+
+- **WHEN** an author paints a surface, undoes the stroke once, redoes it, saves and reopens
+- **THEN** the data and rendered surface match each history state and the reopened file matches the saved result
+
+#### Scenario: Cancel or lose a target
+
+- **WHEN** the author cancels a drag, switches documents, or loses the editable source before commit
+- **THEN** the tentative surface is discarded and the project history contains no partial stroke
+
+#### Scenario: Invalid terrain data
+
+- **WHEN** a terrain authoring file has invalid dimensions, samples or color values
+- **THEN** validation identifies the file and invalid field before publication
+
+### Requirement: Project-defined 3D display offsets in the edit viewport
+
+An editor plugin MAY supply world-space translations for named entities in the open document. The viewport SHALL apply the nearest explicit translation to each spatial branch for display, picking and transform handles. The project owns the grounding policy. The editor SHALL preserve the authored transforms, Inspector values, simulation state and command history when computing the preview.
+
+#### Scenario: Sculpt beneath an anchored object
+
+- **WHEN** a project applies its terrain sampling rule to a prop and the author raises the ground during a stroke
+- **THEN** the prop and its visual children move with the temporary surface and can be picked at the displayed positions
+- **AND** a branch with an explicit zero translation stays fixed
+- **AND** cancelling, undoing or redoing the stroke shows the corresponding height without an extra transform edit
+
+#### Scenario: Move an offset object
+
+- **WHEN** the author drags a transform handle on an offset object under a transformed parent
+- **THEN** the gesture starts at the displayed position and commits only the authored local change
+- **AND** cancelling the drag, undoing it or rebuilding the preview never bakes the display translation into the object
+
+#### Scenario: Change documents or remove the preview rule
+
+- **WHEN** the open document changes, a provider stops returning an offset, or the plugin scope closes
+- **THEN** the next draw uses only the current document's active offsets, including when entity IDs are reused
+- **AND** Play and projects without a provider use their ordinary display transforms
+
+#### Scenario: A prop shares a transformed parent with its ground
+
+- **WHEN** a project grounds a branch relative to a terrain under a common ancestor
+- **THEN** the preview can add just the difference between the terrain and that ancestor's reference plane at the prop's support point
+- **AND** moving or undoing the common transform preserves the prop's authored clearance and the relative poses of its visual children
+
+### Requirement: Spatial lighting inspection
+
+Authors SHALL be able to inspect captured lighting for each view, including light admission, cluster overlap, shadow coverage and invalidations, indirect sampling and resource cost. Inspection SHALL distinguish unavailable measurements from measured zero. A disabled inspector SHALL require no dedicated debug pass or readback. The CLI SHALL expose the same captured observations for reproducible rendering checks.
+
+#### Scenario: Investigating a dark doorway
+
+- **WHEN** an author opens the lighting details for a captured view and selects a region or lamp
+- **THEN** the tool reports relevant admitted and excluded lights, their visibility and shadow status, cache state and available probe evidence with their source view, including after pausing
+
+#### Scenario: Comparing actual renders
+
+- **WHEN** an automated capture changes the state of a door, a lamp or a probe volume at fixed exposure
+- **THEN** the resulting image and observations can be compared with an uncached reference, with graphics timing, submission counts and upload volume kept distinct
+
+### Requirement: Direct a spatial sequence on the shared timeline
+
+The Editor SHALL open and create spatial sequences from project assets. On the shared timeline an author SHALL be able to place cuts, choose and reuse cameras, edit camera and subject paths, lens, depth of field and tracking, and retime actor actions, props, audio, subtitle references and events. Each accepted gesture SHALL be one revision-checked project history entry.
+
+#### Scenario: Cut back to a camera and adjust its focus
+
+- **WHEN** an author cuts back to an earlier camera, keys its focal length, moves a group of keys and reopens the saved sequence
+- **THEN** the active camera at each cut, lens samples, key times and referenced actions match the edits
+- **AND** undo and redo move the group together without affecting other tracks
+
+#### Scenario: Cancel or lose a gesture
+
+- **WHEN** an author cancels a drag, loses pointer capture, collides with an existing key or receives a competing revision
+- **THEN** the workspace returns to the accepted document, explains any conflict and leaves the rejected change out of history
+
+### Requirement: Inspect a sequence in the game scene
+
+The Editor SHALL preview the bound game scene at the sequence's fixed rate. Scrubbing and single-frame navigation SHALL be silent, isolate game input and saves, and show the active shot and poses at the drawn frame. Inspection SHALL report solved contact positions, error and remaining penetration at that frame and distinguish missing samples from a measured zero.
+
+#### Scenario: Drag across a cut in both directions
+
+- **WHEN** an author drags the ruler across a cut, steps back by keyboard and returns to the cut
+- **THEN** the drawn scene, camera, actors, props and subtitle match the same game step, without replaying a one-shot or advancing another session
+- **AND** an outstanding seek identifies the requested frame independently of the frame on screen
+
+#### Scenario: Review a contact after an edit
+
+- **WHEN** an author adjusts a subject path, seeks to a contact and then undoes the adjustment
+- **THEN** the diagnostic names the joint and contact and follows the solved pose for each version
+- **AND** closing the document releases its preview and prevents pending work from publishing into a different scene
+
+### Requirement: Align sequence audio and export the reviewed version
+
+The Editor SHALL display waveforms derived from the actual sound assets at the authored times, identify unavailable sources and keep event markers and subtitle intervals on the same scale. Export SHALL capture the selected project revision, report progress, support cancellation and distinguish the delivered file from a failed or cancelled job.
+
+#### Scenario: Align a sound with a subtitle
+
+- **WHEN** an author trims a sound, moves a cue, zooms the timeline and changes the subtitle interval
+- **THEN** waveform peaks follow the source offset and playback rate, silence remains silent and the cue and subtitle stay aligned with the chosen frames
+
+#### Scenario: Export from the timeline
+
+- **WHEN** an author starts export, cancels and starts again from a newer revision
+- **THEN** the cancelled request cannot replace the new job's progress or output
+- **AND** success reports the path and frame count from the finished movie and a rejected request reports its error
+
+### Requirement: Spatial support preview
+
+An editor project SHALL be able to register a support rule for authored spatial objects through the viewport extension API. The rule SHALL derive preview contacts from the current document, live transforms and unsaved source data using the runtime attachment calculation. Selection and handles SHALL follow the resulting display pose while the Inspector and history retain authored coordinates.
+
+#### Scenario: Sculpt under one branch
+
+- **WHEN** a user sculpts under one anchored prop and leaves another outside the edited region
+- **THEN** the near prop and its displayed children follow the live support as a unit and the remote prop retains its result
+- **AND** cancellation or undo restores the prior placement without a second history entry
+
+#### Scenario: Edit, play and reconstruct
+
+- **WHEN** a user moves a common ancestor, enters Play with unsaved edits, exits and switches documents
+- **THEN** the visible support for the same input agrees between Edit and Play and the next document uses its own attachment plan
+- **AND** a late-loading visual uses its current support when it appears

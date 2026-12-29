@@ -13,7 +13,7 @@
 ## 3. Consumer migration and integration
 
 - [x] 3.1 Migrate a station, a two-storey inn, a terrace and modular construction to the shared model. Verify section switching, independent shadow and weather coverage, contact heights and transmission after dismantling, rebuilding and restoring.
-- [ ] 3.2 Verify the integrated renderer and navigation changes with strict OpenSpec validation, workspace checks, the game suite and matched camera comparisons across WebGL2, WebGPU and native.
+- [x] 3.2 Verify the integrated renderer and navigation changes with strict OpenSpec validation, workspace checks, the game suite and matched camera comparisons across WebGL2, WebGPU and native.
 
 ## 4. Editable grid navigation
 
