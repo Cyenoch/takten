@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.9](https://github.com/Cyenoch/takten/compare/@takten/render-native@0.1.0-alpha.8...@takten/render-native@0.1.0-alpha.9) (2026-12-30)
+
+
+### Features
+
+* preserve 2D artwork and bindings across import and recovery ([7d7d188](https://github.com/Cyenoch/takten/commit/7d7d1883894e0eb2e97833bf8945e0177cce8259))
+
 ## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/render-native@0.1.0-alpha.7...@takten/render-native@0.1.0-alpha.8) (2026-12-29)
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.9](https://github.com/Cyenoch/takten/compare/@takten/render@0.1.0-alpha.8...@takten/render@0.1.0-alpha.9) (2026-12-30)
+
+
+### Bug Fixes
+
+* **render:** follow the host viewport during headless play ([f41a1ea](https://github.com/Cyenoch/takten/commit/f41a1eab1a8f41a55935cb7d40ff17e938ca99c2))
+
 ## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/render@0.1.0-alpha.7...@takten/render@0.1.0-alpha.8) (2026-12-30)
 
 
