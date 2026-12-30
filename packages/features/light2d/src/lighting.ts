@@ -108,51 +108,72 @@ const touches = (r: Rect, x: number, y: number, range: number): boolean =>
   x + range >= r.x && x - range <= r.x + r.width && y + range >= r.y && y - range <= r.y + r.height;
 
 const viewInv = mat2d.identity();
-const viewCorner = v2.vec2();
-const viewCentre = v2.vec2();
-const viewDelta = v2.vec2();
-
 interface ViewArea {
   x: number;
   y: number;
   radius: number;
-  readonly box: { x: number; y: number; width: number; height: number };
 }
 
-/** World-space centre and half diagonal of what a view shows, and its bounding box. */
+/** Clip the near edge to the light disc. The closest direction to the beam is
+ * either the axis itself or one of the two ends of the clipped segment. */
+function coneReachesEdge(
+  distance: number,
+  from: number,
+  to: number,
+  forward: number,
+  along: number,
+  radiusSquared: number,
+  outer: number,
+): boolean {
+  const extent = Math.sqrt(radiusSquared - distance * distance);
+  const lo = Math.max(from, -extent);
+  const hi = Math.min(to, extent);
+  if (lo >= hi) return false;
+  if (forward > 0) {
+    // At the apex the ray must point into the viewport, including at a corner.
+    if (distance === 0) {
+      if ((lo < 0 || along >= 0) && (hi > 0 || along <= 0)) return true;
+    } else {
+      const hit = (along * distance) / forward;
+      if (hit >= lo && hit <= hi) return true;
+    }
+  }
+  const dot = distance * forward;
+  return (
+    dot + lo * along > outer * Math.sqrt(distance * distance + lo * lo) ||
+    dot + hi * along > outer * Math.sqrt(distance * distance + hi * hi)
+  );
+}
+
+/** View2D uses uniform zoom. Test the light disc in viewport space even when the camera rotates. */
+function reachesView({ matrix: m, viewport: v }: View2D, light: Light): boolean {
+  const x = m.a * light.x + m.c * light.y + m.tx - v.x;
+  const y = m.b * light.x + m.d * light.y + m.ty - v.y;
+  const dx = Math.max(0, -x, x - v.width);
+  const dy = Math.max(0, -y, y - v.height);
+  const scaleSquared = m.a * m.a + m.b * m.b;
+  const radiusSquared = light.range * light.range * scaleSquared;
+  if (dx * dx + dy * dy >= radiusSquared) return false;
+  if (light.outer < -1 || (x > 0 && x < v.width && y > 0 && y < v.height)) return true;
+
+  const scale = Math.sqrt(scaleSquared);
+  const ax = (m.a * light.dirX + m.c * light.dirY) / scale;
+  const ay = (m.b * light.dirX + m.d * light.dirY) / scale;
+  return (
+    ((x <= 0 || x >= v.width) &&
+      coneReachesEdge(dx, -y, v.height - y, x <= 0 ? ax : -ax, ay, radiusSquared, light.outer)) ||
+    ((y <= 0 || y >= v.height) &&
+      coneReachesEdge(dy, -x, v.width - x, y <= 0 ? ay : -ay, ax, radiusSquared, light.outer))
+  );
+}
+
 function computeViewArea(view: View2D, out: ViewArea): ViewArea {
   mat2d.invert(viewInv, view.matrix);
   const { x, y, width, height } = view.viewport;
-  mat2d.transformPoint(viewCorner, viewInv, x, y);
-  let minX = viewCorner.x;
-  let maxX = viewCorner.x;
-  let minY = viewCorner.y;
-  let maxY = viewCorner.y;
-  const firstX = viewCorner.x;
-  const firstY = viewCorner.y;
-
-  const visit = (px: number, py: number) => {
-    mat2d.transformPoint(viewCorner, viewInv, px, py);
-    if (viewCorner.x < minX) minX = viewCorner.x;
-    if (viewCorner.x > maxX) maxX = viewCorner.x;
-    if (viewCorner.y < minY) minY = viewCorner.y;
-    if (viewCorner.y > maxY) maxY = viewCorner.y;
-  };
-  visit(x + width, y);
-  visit(x + width, y + height);
-  visit(x, y + height);
-
-  mat2d.transformPoint(viewCentre, viewInv, x + width / 2, y + height / 2);
-  viewDelta.x = firstX - viewCentre.x;
-  viewDelta.y = firstY - viewCentre.y;
-
-  out.x = viewCentre.x;
-  out.y = viewCentre.y;
-  out.radius = v2.length(viewDelta);
-  out.box.x = minX;
-  out.box.y = minY;
-  out.box.width = maxX - minX;
-  out.box.height = maxY - minY;
+  mat2d.transformPoint(out, viewInv, x + width / 2, y + height / 2);
+  out.radius =
+    Math.sqrt((width * width + height * height) * (viewInv.a * viewInv.a + viewInv.b * viewInv.b)) /
+    2;
   return out;
 }
 
@@ -181,7 +202,6 @@ export class Lighting {
     x: 0,
     y: 0,
     radius: 0,
-    box: { x: 0, y: 0, width: 0, height: 0 },
   };
   private readonly visibleScratch: Light[] = [];
   private readonly masksScratch: number[] = [];
@@ -218,7 +238,6 @@ export class Lighting {
 
   update(alpha: number, tier: QualityTier): void {
     if (this.atlas.tier !== tier) this.atlas = new ShadowAtlas(tier);
-    this.atlas.beginFrame();
     this.collectLights(alpha);
     let anyShadows = false;
     for (let i = 0; i < this.lightCount; i++) {
@@ -246,15 +265,23 @@ export class Lighting {
   }
 
   /** Groups in draw order that cover every layer the view shows; undefined when nothing needs light. */
-  forView(view: View2D): LightGroup[] | undefined {
+  forView(view: View2D, receiverMask = 0xffffffff): LightGroup[] | undefined {
     const { gain, limit } = this;
     if (this.lightCount === 0 && this.ambientCount === 0 && gain === 1) return undefined;
+    this.atlas.beginView();
+    const defs = this.layers.defs;
+    let eligible = 0;
+    for (let i = 0; i < defs.length && i < 32; i++) {
+      if (defs[i]?.space === "world" && showsLayer(view, i)) eligible |= 1 << i;
+    }
+    eligible &= receiverMask;
     const area = computeViewArea(view, this.viewAreaScratch);
     const visible = this.visibleScratch;
     visible.length = 0;
     for (let i = 0; i < this.lightCount; i++) {
       const l = this.lightPool[i] as Light;
-      if (l.kind === "directional" || touches(area.box, l.x, l.y, l.range)) {
+      if (!(l.layerMask & eligible)) continue;
+      if (l.kind === "directional" || reachesView(view, l)) {
         visible.push(l);
       }
     }
@@ -280,7 +307,6 @@ export class Lighting {
 
     const groups = this.groupLayerScratch;
     let groupCount = 0;
-    const defs = this.layers.defs;
     for (let i = 0; i < defs.length; i++) {
       if (defs[i]?.space !== "world" || !showsLayer(view, i)) continue;
       let key = "";
@@ -427,7 +453,7 @@ export class Lighting {
       dst.shadowMask = l.shadowMask;
       dst.shadowStrength = l.shadowStrength;
       dst.shadowSoftness = l.shadowSoftness;
-      dst.castShadows = l.castShadows && l.shadowStrength > 0;
+      dst.castShadows = l.castShadows && l.shadowStrength > 0 && l.shadowMask !== 0;
       dst.height = l.height;
     };
     return (alpha) => {
@@ -516,10 +542,10 @@ export class Lighting {
       casting.sort((a, b) => {
         const wa = a.kind === "directional" ? Infinity : a.energy * a.range;
         const wb = b.kind === "directional" ? Infinity : b.energy * b.range;
-        return wb - wa;
+        return wa === wb ? a.entity - b.entity : wb - wa;
       });
     }
-    for (let i = 0; i < casting.length; i++) {
+    for (let i = 0; i < Math.min(casting.length, atlas.rows); i++) {
       const light = casting[i] as Light;
       const { x, y, range, shadowMask } = light;
       let info = this.shadowRowPool[this.shadowRowPoolLen];

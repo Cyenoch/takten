@@ -48,7 +48,7 @@ const tiled = (
     },
   });
 
-const ldtk = (solid: readonly number[], previous?: ImportResult["documents"]) =>
+const ldtk = (solid: readonly number[], previous?: ImportResult["documents"], opacities = [1]) =>
   importLdtk({
     project: "world.ldtk",
     tileset: SET,
@@ -94,7 +94,13 @@ const ldtk = (solid: readonly number[], previous?: ImportResult["documents"]) =>
                 layerDefUid: 11,
                 visible: true,
                 intGridCsv: [1, 2],
-                autoLayerTiles: [{ px: [0, 0], src: [0, 0], f: 0, t: 5, a: 1 }],
+                autoLayerTiles: opacities.map((a, i) => ({
+                  px: [i * 8, 0],
+                  src: [0, 0],
+                  f: 0,
+                  t: 5,
+                  a,
+                })),
               },
             ],
           },
@@ -219,6 +225,18 @@ test("edits without a place any more are reported", async () => {
   ]);
   expect(setOf(second).sources["1"]?.tiles).toEqual({ "0,0": { zIndex: 1 } });
   expect(Object.keys(setOf(second).patterns ?? {})).toEqual(["high"]);
+});
+
+test("LDtk opacity alternatives retain their meaning when the tile order or palette changes", () => {
+  const first = ldtk([], undefined, [0.3, 0.7]);
+  const alternatives = (result: ImportResult) =>
+    setOf(result).sources[2]!.tiles!["1,1"]!.alternatives!;
+  expect(alternatives(first)[1]?.tint).toBe("#ffffff4d");
+  const reordered = ldtk([], first.documents, [0.7, 0.3]);
+  expect(alternatives(reordered)).toEqual(alternatives(first));
+  const revised = ldtk([], reordered.documents, [0.1, 0.3]);
+  expect(alternatives(revised)[1]?.tint).toBe("#ffffff4d");
+  expect(alternatives(revised)[2]?.tint).not.toBe("#ffffff1a");
 });
 
 test("LDtk: colliders and the texture of a built-in atlas are the editor's, solid values the import's", () => {

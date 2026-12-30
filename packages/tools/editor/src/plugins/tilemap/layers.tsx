@@ -210,7 +210,7 @@ export function Layers({
         />
         <span {...stylex.props(styles.toEnd)} />
         {target && settings}
-        {target && editor.hasCommand("tilemap.addLayer") && (
+        {target && !target.imported && editor.hasCommand("tilemap.addLayer") && (
           <NewLayer target={target} slot={drafts.layer} />
         )}
       </div>
@@ -269,7 +269,8 @@ function LayerRow({
   onFocusNeighbour(delta: -1 | 1): void;
 }) {
   const editor = useEditor();
-  const info = editable ? targetOf(editor, entity) : null;
+  const target = editable ? targetOf(editor, entity) : null;
+  const info = target?.imported ? null : target;
   const count = info ? mapLayerCount(editor, info.file) : 0;
   const canMoveCommand = editor.hasCommand("tilemap.moveLayer");
   const canDeleteCommand = editor.hasCommand("tilemap.deleteLayer");

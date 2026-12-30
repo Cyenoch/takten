@@ -152,3 +152,60 @@ On 2026-12-02, the web build ran end-to-end on Mac WebKit (portrait and landscap
 On 2026-12-23, the Douyin CLI generated a preview QR code for the sound checks with its built-in Mini Game test ID. The WeChat CLI rejected the default guest ID with `APPID_ERROR`. Phone playback, the DevTools menus and the local download-domain setting still need verification.
 
 After modifying `src/simulation.ts` or engine simulation code, `bun test` will flag stale hashes in `src/expected.ts`.
+
+## Recorded 2D workloads
+
+Open the [three-frame sample](bench/room-sample.takten-frames) in **Performance → Device Frames**. It is an intentional excerpt from the first warmed desktop WebKit run of this public example on 2026-12-30, seed 7, WebGL2, 960 × 540 at DPR 2. It keeps original frames 94, 409 and 693 with all 688 replay steps. Missing ranges 95–408 and 410–692 exercise the gap display. The capture includes opaque run and revision identifiers, relative scene and texture names and measured counters. The export omits local paths, usernames, host addresses, credentials, logs and network traffic. It contains only public example inputs. The recorded revision precedes subsequent edits, so use a fresh run below for live source navigation.
+
+Run these commands from the engine root with Bun and Node installed. All benchmark files go outside the game project so their bytes cannot change the input revision. The first two commands run in separate terminals.
+
+```fish
+bun packages/tools/cli/src/main.ts dev examples/device-check --source disk --no-server --no-services --port 3100
+bun examples/device-check/bench/battle.ts http://localhost:3100 /tmp/takten-rooms device-check
+bun packages/tools/cli/src/main.ts replay /tmp/takten-rooms/baseline/1.takten-repro examples/device-check --source disk --json
+```
+
+The runner uses the public Play controls and a 960 × 540 window. Seed 7 enters a room with 600 moving sprites, 40 labels, eight shadow-casting lights and emitters. After warm-up, the recorded phases are 300 battle frames, 54 transition frames and 246 restart frames. The clicks include zero-step layout submissions. The room switch is an input command in the replay. **Enter battle** and **Leave battle** exercise the same switches manually. **Start checks** also runs the 2,000-sprite case and the separate physics checks.
+
+The production workload requires a local Eggsplode checkout with the development commands `arena-ready` and `arena-status`. Serve a second checkout on another port and append its URL to the runner command to alternate the two builds. The runner fixes the engine seed to 1, enters solo play through the lobby, checks the starting weapon and player count, then moves through D, S, A and W in 60-frame blocks. It checks kills, hits taken, input bytes and state hashes. The game maps a development seed to unsigned 32 bits and reserves zero by mapping it to 1. A resumed game uses the save's seed.
+
+```fish
+bun packages/tools/cli/src/main.ts dev ../eggsplode --source disk --no-server --no-services --port 3101
+bun examples/device-check/bench/battle.ts http://localhost:3101 /tmp/takten-eggs
+bun packages/tools/cli/src/main.ts replay /tmp/takten-eggs/baseline/1.takten-repro ../eggsplode --source disk --json
+```
+
+Each folder contains `summary.json`, five original `.takten-frames` files and their embedded `.takten-repro` recordings. Round −1 measures the first navigation including any initial development build. Round 0 is a warm control with capture off. Rounds 1–5 each record 600 submissions. Input time is the elapsed time at the first click, response time is the return of the click call after its requested frames. Play advances as fast as the host can render. Use normal host scheduling for phone interval qualification.
+
+### Reconciliation across runtimes
+
+```fish
+bun build examples/device-check/bench/recovery.ts --target=node --format=esm --outfile=/tmp/takten-recovery.mjs
+bun /tmp/takten-recovery.mjs > /tmp/takten-jsc.json
+node /tmp/takten-recovery.mjs /tmp/takten-jsc.json > /tmp/takten-v8.json
+```
+
+Both runtimes instantiate the same Box2D binary and run the two-seat input schedule in `src/simulation.ts`. Each delay of 0, 1 or 10 steps has sixty ten-step bursts. Compare the last confirmed hash and ordered contact pairs at **every** step. The first mismatch reports the runtime, delay, platform entity, step and both records. The output includes the binary digest, corrected step counts, reconciliation time and whole-burst time in milliseconds.
+
+### Device Frames
+
+Open the project in the editor before starting the dev server so generated project files are included in the recording revision. Use `--source session` for an editor snapshot or `--source disk` with a saved project and no pending edits. Keep that revision open for navigation.
+
+Use a pinned development page (`?debug&seed=7` for real-time play, `?play&debug&seed=7` for tool-driven play). Mini-game diagnostics require a dedicated output directory.
+
+```fish
+bun packages/tools/cli/src/main.ts build examples/device-check --target wechat --device-frames --out /tmp/takten-wechat-dev
+bun packages/tools/cli/src/main.ts build examples/device-check --target douyin --device-frames --out /tmp/takten-douyin-dev
+```
+
+Call `engineDevice.attach("battle")` in the device console. Mark phase boundaries with `engineDevice.phase("transition")` and `engineDevice.phase("restart")`. Save the string from `engineDevice.stop()` as a UTF-8 `.takten-frames` file and open it in **Performance → Device Frames → Open trace**. The last finished string remains in `engineDevice.export()` after disconnection. A timeline seek ends capture. A corrected prediction retains its observed costs and loses its exact replay link. A matching project revision, code, content and layout are required to follow a recorded actor into Play. Presentation actors stay identified by World and generation on the original frame.
+
+For a remote handoff, supply a fresh, random 32–128 character URL-safe pairing token through `TAKTEN_FRAME_PAIR` and set `TAKTEN_FRAME_EDITOR` to the local editor's HTTP origin including its port before starting the dev server. On the editor machine, enter the dev server's loopback WebSocket origin and the token in **Device Frames**, then choose **Attach**. Within 120 seconds call `engineDevice.pair(origin, token)` on the device, using the device-reachable WebSocket origin. Web clients must share the dev server's origin. Native socket clients may omit Origin. **Stop and read** transfers one completed capture. **Detach**, expiry and either socket closing end the single-use pairing. A fresh server session and token are required for a new pair.
+
+Trace v1 caps a window at 600 frames, 30 seconds and 8 MiB including replay. The transport queues at most two messages and 8 MiB per peer. Each row keeps up to 64 passes, splits and uploads each. Missing frame IDs and unattributed uploads stay visible. Replay requires a continuous recording from step zero within 72,000 steps and 2 MiB. Pending GPU results have at most 250 ms after the final frame and must match renderer submission, generation and timeline. Explicit stop finalizes immediately. Only valid timings enter GPU quantiles.
+
+### Phone qualification
+
+Start a fresh pinned run for **20 rooms · 10 min**. Each room lasts at least 30 seconds. Suspend and return once in each room, then tap once. Disconnect and restore the network during the run. Save the report and `engineDevice.reproduction()` immediately after completion. Check the screen, audio and input on each return. The mixer state and one stopped voice are recorded separately from what the listener heard. The host must provide heap samples for the memory gate.
+
+Use `decodeDeviceTrace` from `@takten/build/reproduction` on each trace and `gameplayIdentity` from `@takten/build` on the pinned reference. Supply `GameplayEvidence` to `qualifyGameplay(candidate, baseline)` with the matching target audit, full soak reproduction JSON, per-transition steps and hashes, hardware, OS, runtime, thermal range, build mode, physics identity and first input observations. The result retains the raw runs, per-phase nearest-rank P50/P95/P99, median and range across runs, missing observations, incomparable keys and per-metric verdicts. Budget v1 uses 16.7/33.4 ms at 60 Hz or 33.4/66.7 ms at 30 Hz for P95/P99. Startup, acknowledged input, peak JS heap and correction P95 may grow by 10% over the baseline. Each host and device class is assessed independently. A build, an emulator or a missing reading leaves physical qualification open.

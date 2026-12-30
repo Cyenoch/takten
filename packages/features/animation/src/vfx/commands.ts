@@ -64,6 +64,7 @@ const node = S.Union([
   shaderNode("viewAngle"),
   shaderNode("texture"),
   shaderNode("source"),
+  shaderNode("outline"),
   shaderNode("refraction"),
   shaderNode("depthFade"),
   shaderNode("uvFlow"),

@@ -1,27 +1,39 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync } from "node:fs";
 import { join, posix, relative, resolve } from "node:path";
-import { BuildServiceKey, type OwnedFileInfo } from "@takten/build";
+import { DataReader } from "@takten/assets";
+import { dataEqual, serializeDataJson, type DataRoot } from "@takten/commands";
+import { parseDocument, serializeDocument } from "@takten/scene";
+import { remapImportedLayers } from "@takten/tilemap/editing";
+import {
+  BuildServiceKey,
+  listProjectFiles,
+  loadAuthoring,
+  type OwnedFileInfo,
+} from "@takten/build";
 import { parseTilemap } from "@takten/tilemap";
 import {
   importLdtk,
   importTiled,
+  readRevision,
   type ImportedMap,
   type ImportIssue,
   type ImportResult,
 } from "@takten/tilemap/import";
 import {
-  assertWritable,
   configFile,
   definePlugin,
+  sha256Hex,
   problemFile,
   ProblemError,
   spellingOnDisk,
-  writeIfChanged,
   type Problem,
   type Project,
 } from "@takten/tools-host";
 import { Effect, Layer, Schema } from "effect";
 
+import { lockProject } from "@takten/session";
+import { mapAtlases } from "./atlas";
+import { publishMaps, recoverMaps } from "./publish";
 import { filesIn, misspelt, refusedError, takeSpelling, untilUnchanged } from "../importFiles";
 
 export const name = "maps";
@@ -31,6 +43,8 @@ export const Config = Schema.Struct({
   from: Schema.String.check(Schema.isMinLength(1)).pipe(
     Schema.withDecodingDefaultKey(Effect.succeed("maps")),
   ),
+  /** Approves only the exact conversion report and input revision shown by a refused import. */
+  acceptConversion: Schema.optionalKey(Schema.String),
   /** Which IntGrid values of LDtk are walls, by layer. */
   solid: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.Int))),
 });
@@ -57,6 +71,7 @@ const list = (issues: readonly ImportIssue[]) =>
   issues.map(({ where, message }) => `\n- ${where}: ${message}`).join("");
 
 interface Imported {
+  readonly atlases: ReturnType<typeof mapAtlases>;
   /** By path in the assets folder. */
   readonly files: Texts;
   /** Paths in the assets folder. */
@@ -67,12 +82,14 @@ interface Imported {
 }
 
 async function importMaps(
-  { root, assetsDir }: Project,
+  project: Project,
   from: string,
   solid: MapsConfig["solid"],
   sources: Texts,
   previous: Texts,
 ): Promise<Imported> {
+  const { root, assetsDir } = project;
+  const atlases = mapAtlases(project, from);
   const images = new Set<string>();
   /** `path` is relative to the project, like those of the maps. */
   const texture = (path: string): string => {
@@ -105,10 +122,25 @@ async function importMaps(
         `${source}: what was added in the engine's editor has no place any more; bring it back in the map, or remove the addition:${list(result.lost)}`,
       );
     }
-    const objects = result.maps.map((map, i): [string, string] => [
-      `${objectsOf(map, i)}${OBJECTS}`,
-      `${JSON.stringify(map, null, 2)}\n`,
-    ]);
+    const objects = result.maps.map((map, i): [string, string] => {
+      const path = objectsOf(map, i) + OBJECTS;
+      const owner = source === "Tiled" ? maps[i] : source;
+      const before = previous[path];
+      const baseline = sha256Hex(serializeDataJson(map as unknown as DataRoot));
+      const incoming = { ...map, imported: { source: owner, baseline, coverage: result.coverage } };
+      const serialized = JSON.stringify(incoming, null, 2) + "\n";
+      if (before !== undefined) {
+        const existing = JSON.parse(before);
+        if (dataEqual(existing, JSON.parse(serialized))) return [path, before];
+        const { imported: prior, ...data } = existing;
+        if (sha256Hex(serializeDataJson(data)) !== (prior?.baseline ?? baseline))
+          lost.push(
+            path +
+              ": unexplained local changes to map objects; keep a copy before replacing the sidecar",
+          );
+      }
+      return [path, serialized];
+    });
     for (const [path, text] of [...Object.entries(result.documents), ...objects]) {
       // Names of levels come from the file.
       if (!posix.normalize(path).startsWith(`${from}/`)) {
@@ -122,11 +154,17 @@ async function importMaps(
     );
   };
 
-  const tiled = pick(sources, /\.t[ms]j$/);
+  const tiled = pick(sources, /\.t[ms]?j$/);
   const maps = Object.keys(tiled).filter((path) => path.endsWith(".tmj"));
   if (maps.length > 0) {
     const tileset = `${from}/tiled.tileset.json`;
-    const result = await importTiled({ files: tiled, tileset, texture, previous });
+    const result = await importTiled({
+      files: tiled,
+      tileset,
+      texture,
+      previous,
+      bakeAtlas: atlases.bakeAtlas,
+    });
     // It makes one map of each file, in their order.
     add("Tiled", result, (_, i) => (maps[i] as string).replace(/\.tmj$/, ""));
   }
@@ -136,6 +174,7 @@ async function importMaps(
     const result = importLdtk({
       project,
       files: ldtk,
+      bakeAtlas: atlases.bakeAtlas,
       tileset,
       texture,
       previous,
@@ -143,14 +182,21 @@ async function importMaps(
     });
     add(project, result, ({ name }) => posix.join(posix.dirname(project), name));
   }
-  return { files: Object.fromEntries(files), images, issues, lost };
+  return { files: Object.fromEntries(files), images, issues, lost, atlases };
 }
 
-/** Documents of imported maps, which have objects next to them. */
+function revisionOf(path: string, text: string) {
+  const r = new DataReader(JSON.parse(text), path);
+  return r.has("imported") ? readRevision(r) : undefined;
+}
+
+/** Retain legacy maps identified by a sidecar and newer maps with embedded ownership. */
 const importedMaps = (documents: Texts) =>
   Object.entries(documents).flatMap(([path, text]) => {
     const objects = path.replace(/\.tilemap\.json$/, OBJECTS);
-    return objects === path || documents[objects] === undefined ? [] : [{ path, objects, text }];
+    if (objects === path) return [];
+    const revision = revisionOf(path, text);
+    return revision || documents[objects] !== undefined ? [{ path, objects, text, revision }] : [];
   });
 
 const refused = (project: Project, refusals: readonly { path?: string; message: string }[]) =>
@@ -182,15 +228,63 @@ function assertTileSetsThere(project: Project, documents: Texts): void {
 
 /** A map that is gone or has another name leaves its documents behind, with what was added to them. */
 function assertNoneLeft(project: Project, documents: Texts, files: Texts): void {
-  const refusals = importedMaps(documents).flatMap(({ path, objects, text }) => {
+  const refusals = importedMaps(documents).flatMap(({ path, objects, text, revision }) => {
     if (files[path] !== undefined) return [];
     const { layers } = parseTilemap(text, path);
+    if (revision?.overrides.length) {
+      const { id, x, y, base, value } = revision.overrides[0]!;
+      return [
+        {
+          path,
+          message:
+            revision.source +
+            " layer " +
+            id +
+            " (" +
+            x +
+            "," +
+            y +
+            "): base " +
+            base +
+            ", incoming missing layer, local " +
+            value +
+            ". Detach or restore the missing source.",
+        },
+      ];
+    }
     const layer = layers.find(({ zIndex, ySort }) => zIndex !== 0 || ySort);
     if (!layer) return [];
-    const message = `no map becomes it any more, but its layer "${layer.name}" has a zIndex or ySort from the engine's editor; rename it and ${objects} like the map, or delete both; without the second file, the first one is a map of your own`;
+    const message = `no map becomes it any more, but its layer "${layer.name}" has a zIndex or ySort from the engine's editor; rename it and ${objects} like the map, or delete both`;
     return [{ path, message }];
   });
   if (refusals.length > 0) throw refused(project, refusals);
+}
+
+async function layerReferences(project: Project, previous: Texts, files: Texts) {
+  const moves = new Map<string, { before: readonly string[]; after: readonly string[] }>();
+  for (const { path, revision } of importedMaps(previous)) {
+    if (!revision) continue;
+    const before = revision.ids;
+    const after = files[path] === undefined ? [] : revisionOf(path, files[path])!.ids;
+    if (before.some((id, i) => id !== after[i])) moves.set(path, { before, after });
+  }
+  const prior: Record<string, string> = {},
+    next: Record<string, string> = {};
+  if (!moves.size) return { prior, next };
+  const paths = listProjectFiles(project.root, /\.(scene|prefab)$/);
+  if (!paths.length) return { prior, next };
+  const { registry } = await loadAuthoring(project);
+  const docs = new Map(
+    paths.map((path) => {
+      const text = readFileSync(join(project.root, path), "utf8");
+      prior[path] = text;
+      return [path, parseDocument(text, path, registry)];
+    }),
+  );
+  for (const [path, doc] of remapImportedLayers(docs, registry, moves)) {
+    next[path] = doc === docs.get(path) ? prior[path]! : serializeDocument(doc, path, registry);
+  }
+  return { prior, next };
 }
 
 /** Turns the maps of Tiled and LDtk into documents in the assets folder. The map of the other editor stays the source. */
@@ -198,7 +292,7 @@ export const mapsPlugin = definePlugin({
   name,
   Config,
   requires: [BuildServiceKey],
-  layer: ({ from, solid }: MapsConfig) =>
+  layer: ({ from, solid, acceptConversion }: MapsConfig) =>
     Layer.effectDiscard(
       Effect.gen(function* () {
         const build = yield* BuildServiceKey;
@@ -214,7 +308,7 @@ export const mapsPlugin = definePlugin({
             const { root, assetsDir } = project;
             const dir = resolve(root, from);
             const folder = relative(root, dir).replaceAll("\\", "/");
-            if (!existsSync(dir) || folder === "" || folder.startsWith("..")) {
+            if (folder === "" || folder.startsWith("..")) {
               throw new Error(
                 `[maps] ${configFile(root)}: "from" is ${from}, which is not a folder in the project`,
               );
@@ -227,7 +321,7 @@ export const mapsPlugin = definePlugin({
                 Object.entries(texts).map(([path, text]) => [`${folder}/${path}`, text]),
               );
             const update = async () => {
-              const sources = inFolder(await readTexts(dir, "**/*.{tmj,tsj,ldtk,ldtkl}"));
+              const sources = inFolder(await readTexts(dir, "**/*.{tmj,tsj,tj,ldtk,ldtkl}"));
               for (const path of new Bun.Glob("**/*.tmx").scanSync({ cwd: dir, onlyFiles: true })) {
                 if (existsSync(join(dir, path.replace(/tmx$/, "tmj")))) continue;
                 throw new Error(`${path} is XML; save the map as JSON (.tmj) in Tiled`);
@@ -264,10 +358,12 @@ export const mapsPlugin = definePlugin({
                   inProject(path),
                   { kind: "referenced-by-map", folder },
                 ]),
-                ...Object.keys(imported.files).map((path): [string, OwnedFileInfo] => [
-                  inProject(path),
-                  { kind: "generated-from", source: folder, tool: "maps" },
-                ]),
+                ...[...Object.keys(imported.files), ...imported.atlases.requests.keys()].map(
+                  (path): [string, OwnedFileInfo] => [
+                    inProject(path),
+                    { kind: "generated-from", source: folder, tool: "maps" },
+                  ],
+                ),
                 ...Object.keys(sources).map((path): [string, OwnedFileInfo] => [
                   path,
                   { kind: "source-of-generated", tool: "maps" },
@@ -280,26 +376,71 @@ export const mapsPlugin = definePlugin({
                 );
               }
               assertNoneLeft(project, documents, imported.files);
-              for (const [path, text] of Object.entries(imported.files)) {
-                await assertWritable(join(assetsDir, path), text);
+              if (issues.length) {
+                const review = sha256Hex(
+                  JSON.stringify([
+                    1,
+                    sources,
+                    solid,
+                    issues,
+                    [...imported.atlases.requests.keys()],
+                  ]),
+                );
+                if (review !== acceptConversion)
+                  throw refused(project, [
+                    {
+                      message:
+                        "Review these map conversions before publishing. Set acceptConversion to " +
+                        review +
+                        " to accept this source revision:" +
+                        list(issues),
+                    },
+                  ]);
               }
-              // From here on, nothing is refused.
+              const atlases = await imported.atlases.render();
+              const references = await layerReferences(project, documents, imported.files);
+              const verify = () => {
+                if (!imported.atlases.unchanged())
+                  throw new Error("Map images changed during import. Review the updated atlas.");
+                for (const [path, text] of Object.entries(sources))
+                  if (readFileSync(join(root, path), "utf8") !== text)
+                    throw new Error(path + " changed during import; review the new source");
+              };
+              verify();
               for (const path of oldNames.values()) takeSpelling(assetsDir, path, record);
-              for (const [path, text] of Object.entries(imported.files)) {
-                const file = join(assetsDir, path);
-                const expected = documents[path] ?? null;
-                if ((await writeIfChanged(file, text, { expected })) !== "unchanged") {
-                  record?.({ file, content: text, expected });
-                }
+              if (Object.keys(imported.files).length || Object.keys(references.next).length) {
+                mkdirSync(assetsDir, { recursive: true });
+                await publishMaps(
+                  root,
+                  assetsDir,
+                  folder,
+                  documents,
+                  imported.files,
+                  verify,
+                  record,
+                  references,
+                  atlases,
+                );
               }
               const key = hashOf(sources, { ...documents, ...imported.files });
-              done = { key, images: imported.images };
+              done = atlases.length ? undefined : { key, images: imported.images };
             };
+            const release = await lockProject(root, 30000, undefined, "imports");
             try {
+              await recoverMaps(root, assetsDir, folder);
+              if (!existsSync(dir))
+                throw new Error(
+                  configFile(root) +
+                    ': "from" is ' +
+                    from +
+                    ", which is not a folder in the project",
+                );
               await untilUnchanged(update);
             } catch (cause) {
               if (cause instanceof ProblemError) throw cause;
               throw new Error(`[maps] ${dir}: ${(cause as Error).message}`, { cause });
+            } finally {
+              release();
             }
           },
           {

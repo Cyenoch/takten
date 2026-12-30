@@ -216,11 +216,15 @@ export interface ImportStepOptions {
 }
 
 /** Report completed changes using absolute paths and the exact bytes written by the importer. */
-export type RecordImport = (
-  change:
-    | { file: string; content: string | Uint8Array | null; expected?: string | null }
-    | { from: string; to: string },
-) => void;
+export interface RecordImport {
+  (
+    change:
+      | { file: string; content: string | Uint8Array | null; expected?: string | Uint8Array | null }
+      | { from: string; to: string },
+  ): void;
+  /** Validate an entire transaction against the captured build inputs before the first write. */
+  preflight?(changes: readonly { file: string; expected: string | Uint8Array | null }[]): void;
+}
 
 type ImportStep = (project: Project, record?: RecordImport) => Promise<void>;
 type ImportMode = "project" | "isolated";
@@ -293,12 +297,15 @@ export type ServerBuildOptions = {
 export type OnRefused = (problems: readonly Problem[]) => void;
 
 interface BuildRunOptions {
+  readonly deviceFrames?: boolean;
   readonly release?: boolean;
   readonly verifyInputs?: () => void;
   readonly recordImport?: RecordImport;
 }
 
 export interface StageOptions {
+  /** Opt-in developer-tools package, never an upload or release. */
+  readonly deviceFrames?: boolean;
   /** Of the mini-game build that is replaced. */
   readonly previousAppid?: string | undefined;
   readonly release?: boolean;
@@ -1190,11 +1197,15 @@ const createBuildService = (
     const stage = <T extends Target>(
       target: T,
       dir: string,
-      { previousAppid, release = false, signal }: StageOptions = {},
+      { previousAppid, release = false, signal, deviceFrames = false }: StageOptions = {},
       recordImport?: RecordImport,
     ): Effect.Effect<StagedBuild<T>, unknown> =>
       Effect.gen(function* () {
         const project = yield* currentProject();
+        if (deviceFrames && (release || !isMiniGameTarget(target)))
+          return yield* Effect.fail(
+            new Error("[trace] device frames require a development mini-game package"),
+          );
         const problems: Problem[] = [];
         const warnings: Problem[] = [];
         const {
@@ -1465,11 +1476,25 @@ const createBuildService = (
               const subConfig = resolveCodeSubpackages(project);
               const codeEntries = subConfig.entries;
               const noAssets = { files: {}, regions: {} };
+              let deviceContent;
+              if (deviceFrames) {
+                const { hashCode } = await import("./codeHash");
+                const { savedBuildInputs } = await import("./snapshot");
+                const contentHash = (
+                  compiledDocuments as GeneratedDocuments | null
+                )?.contentHashFrom(project.config.startScene);
+                if (!contentHash) throw new Error("[trace] missing project content identity");
+                deviceContent = {
+                  contentHash,
+                  codeHash: (await hashCode(project, new Map(), batchModMap)).hash,
+                  revision: savedBuildInputs(project).receipt.revision,
+                };
+              }
               const prePassSpecs: EntryModuleSpec[] = [
                 {
                   key: "main",
                   path: generatedEntry(project, target),
-                  source: gameEntry(project, target, noAssets),
+                  source: gameEntry(project, target, noAssets, { deviceContent }),
                 },
                 ...(!isMiniGameTarget(target)
                   ? []
@@ -1564,6 +1589,7 @@ const createBuildService = (
                       }
                     : await packageMiniGame(project, platform, dir, published, {
                         ...releaseInputs,
+                        deviceContent,
                         previousAppid,
                         modules: batchModMap,
                       });
@@ -1938,11 +1964,15 @@ const createBuildService = (
       run: <T extends Target>(
         target: T,
         out?: string,
-        { release = false, verifyInputs, recordImport }: BuildRunOptions = {},
+        { release = false, verifyInputs, recordImport, deviceFrames }: BuildRunOptions = {},
       ) =>
         Effect.gen(function* () {
           const { root } = yield* currentProject();
           const outDir = out === undefined ? join(root, "dist", target) : resolve(out);
+          if (deviceFrames && outDir === join(root, "dist", target))
+            return yield* Effect.fail(
+              new Error("[trace] choose a separate development output directory"),
+            );
           return yield* replaceOutput(
             outDir,
             target,
@@ -1958,7 +1988,12 @@ const createBuildService = (
                   dir: stagedDir,
                   problems,
                   ...report
-                } = yield* stage(target, staging, { previousAppid, release, signal }, recordImport);
+                } = yield* stage(
+                  target,
+                  staging,
+                  { previousAppid, release, signal, deviceFrames },
+                  recordImport,
+                );
                 if (problems.length > 0) {
                   const list = problems.map(formatProblem).join("\n");
                   return yield* Effect.fail(

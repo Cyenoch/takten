@@ -1,0 +1,29 @@
+{
+  "name": "@takten/example-linked-rooms",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "dependencies": {
+    "@takten/assets": "workspace:*",
+    "@takten/camera": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/ecs": "workspace:*",
+    "@takten/input": "workspace:*",
+    "@takten/media": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/procgen": "workspace:*",
+    "@takten/render": "workspace:*",
+    "@takten/render-pixi": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/shapes": "workspace:*",
+    "@takten/sprite": "workspace:*",
+    "@takten/tilemap": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/build": "workspace:*",
+    "@takten/commands": "workspace:*"
+  }
+}

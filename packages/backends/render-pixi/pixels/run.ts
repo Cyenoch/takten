@@ -657,6 +657,9 @@ const built = await Bun.build({
 if (!built.success) throw new AggregateError(built.logs, "[pixels] failed to bundle page.ts");
 const scripts = new Map(built.outputs.map((output) => [basename(output.path), output]));
 const published = await publishAtlas(join(temp, "project"), join(temp, "files"), false);
+const atlasPlan = selected("work-atlas")
+  ? await (await import("./atlasPlan")).atlasFixture(temp)
+  : undefined;
 const astc = await publishAtlas(join(temp, "astc-project"), join(temp, "files/astc"), true);
 const probeChecks = selected("spatial-lighting-probes");
 if (
@@ -695,6 +698,7 @@ using server = Bun.serve({
         : new Response("", { status: 404 });
     },
     "/published.json": Response.json(published),
+    "/atlas-plan.json": Response.json(atlasPlan ?? null),
     "/fox-pose.json": () => new Response(Bun.file(join(temp, "fox-pose.json"))),
     "/encounter.json": Response.json(fixture ?? null),
     "/astc.json": Response.json({

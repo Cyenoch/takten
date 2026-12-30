@@ -226,6 +226,8 @@ export function animationKinds(
       suffix: SKIN_SUFFIX,
       normalize: (raw, file) => normalizeSkin(raw, file) as unknown as DataRoot,
       serialize: (data) => serializeSkin(data as unknown as SkinDoc, "the skin"),
+      assets: (data) =>
+        findAssets(data, (path) => path[0] === "binding" && path.at(-1) === "texture"),
     },
     {
       suffix: SKIN_SET_SUFFIX,

@@ -25,6 +25,8 @@ for (const occluder of occludersFromGrid(map.width, map.height, 16, (x, y) => ma
 
 `occludersFromOutline(points)` does the same for one outline of any length. Up to 12 points it stays one closed occluder; longer outlines and holes become open lines without gaps.
 
+For a purely visual lighting rig, use `presentationLight2dPlugin` in an app with `presentationEntities`. Spawn the lights and occluders in `app.presentation`. Each sprite reads its normal from its own world, even when both worlds assign the same entity ID.
+
 ## How it works
 
 - **One light buffer per view**, smaller than the picture, starts at the ambient colour. All lights with the same blend mode and texture are one instanced draw call. The buffer is multiplied with the picture.
@@ -39,9 +41,13 @@ for (const occluder of occludersFromGrid(map.width, map.height, 16, (x, y) => ma
 | medium | 1/2, 16 bit  | 512 directions  | 32                  | softer with distance, 6 taps  | at 1/2 size  |
 | high   | 1/2, 16 bit  | 1024 directions | 64                  | softer with distance, 16 taps | at full size |
 
+Each camera and render target gets its own shadow budget. Only lights touching the view and a visible world receiver layer enter the selection. A point light must reach the viewport within both its range and its cone. The lowest visible layer also receives light on a nonblack clear colour with nonzero alpha. Directional lights take priority, then point lights in descending order of energy × range, with the lower full entity ID winning a tie. Overflow lights still illuminate the view. Row reservations end at the next view. Point rows can be reused across views while the light identity, centre, range, occluder mask and nearby edges match. Directional rows depend on the view and are recast.
+
 ## Normal maps
 
 A `SpriteNormal` gives one to a sprite, a nine-slice, a `TilingSprite` or a skinned mesh, and a tile set names one per source (`normal` next to `texture`). They turn with flips, rotated tiles and bones. Sprites, skins and tiles without one are flat and cover what is behind them.
+
+A sprite material supplies coverage through the alpha of its premultiplied `effect(uv)` result. Both passes use the same original-image UVs, frame and trim, wrap mode, `map`, `screenUv`, `uSize`, interpolated `uTime`, parameters and globals. A mask or cutout must affect the returned alpha. A scene read can use a completed camera target as the map. The normal pass multiplies that alpha by sprite opacity and composites the encoded surfaces in draw order. It renders the members of a fading `SortGroup` together and applies the group opacity once to that result. At zero coverage the previous surface survives. The normal map uses the original surface coordinates and turns with the sprite.
 
 What has a normal map is drawn a second time, into a buffer as large as the light's, and so is everything in front of it that can cover it. Layers that are lit without one pay nothing. A full-screen tile map with a normal map and four lamps at 1688 x 780 pixels, in milliseconds per frame on the GPU of a busy Apple silicon Mac:
 

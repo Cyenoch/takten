@@ -78,6 +78,16 @@ const styles = stylex.create({
     gap: space.l,
     padding: space.xl,
   },
+  owner: {
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    alignContent: "flex-start",
+    gap: space.l,
+    padding: space.l,
+    minWidth: 0,
+  },
+  sourcePath: { overflowWrap: "anywhere" },
   problem: { width: "100%", color: color.error },
   tools: { flexShrink: 0, display: "flex", gap: space.xs, padding: size.inset },
   list: {
@@ -154,6 +164,8 @@ export const palette = (state: ToolStore, drafts: TilemapDrafts) =>
     useUi((s) => s.selection);
     const choices = useStore(editor.workspace, (s) => s.choices);
     const target = selectedTarget(editor);
+    const overrideFile = useStore(state, (s) => s.overrideFile);
+    const locked = target?.imported && target.file !== overrideFile;
     const path = editor.selected.length === 1 && editor.selected[0]?.components.TileLayer?.map;
     const file = typeof path === "string" ? editor.assetFileOf(path) : "";
     const map = data.get(file) as unknown as TilemapDef | GeneratedMapDef | undefined;
@@ -175,7 +187,29 @@ export const palette = (state: ToolStore, drafts: TilemapDrafts) =>
           target={target}
           settings={target && <LayerSettings target={target} />}
         />
-        {open.kind === "ok" && open.live ? null : target ? (
+        {open.kind === "ok" && open.live ? null : locked && target && open.kind === "ok" ? (
+          <div {...stylex.props(styles.owner)}>
+            <span {...stylex.props(styles.sourcePath)}>{target.imported}</span>
+            <Button onClick={() => state.set({ overrideFile: target.file })}>
+              {words.override}
+            </Button>
+            <Button
+              onClick={() => {
+                const suffix = ".tilemap.json";
+                const base = freeName(target.file.slice(0, -suffix.length) + "-local", (name) =>
+                  data.has(name + suffix),
+                );
+                return editor.run("tilemap.detach", {
+                  file: target.file,
+                  to: base + suffix,
+                  references: [{ file: open.file, entity: target.entity }],
+                });
+              }}
+            >
+              {words.detach}
+            </Button>
+          </div>
+        ) : target ? (
           <Brushes key={target.tilesetFile} state={state} target={target} />
         ) : map && "generator" in map ? (
           <GeneratedMapPanel key={file} file={file} map={map} />
@@ -232,6 +266,7 @@ function LayerFields({
 }) {
   const data = useSession((s) => s.data.get(file)) as unknown as {
     layers: readonly TilemapLayerDef[];
+    imported?: TilemapDef["imported"];
   };
   const layer = data.layers[index] as TilemapLayerDef;
   const field = <K extends keyof TilemapLayerDef>(
@@ -246,7 +281,7 @@ function LayerFields({
     return {
       label,
       value: (layer[key] ?? fallback) as never,
-      readOnly: false,
+      readOnly: !!data.imported && key !== "zIndex" && key !== "ySort",
       set: (value) => void editor.runAll("tilemap.layer", [command(value)]),
       drag: () => {
         const drag = editor.connection.drag("tilemap.layer");
@@ -324,6 +359,11 @@ function Brushes({ state, target }: { readonly state: ToolStore; readonly target
       shown={tab}
       end={
         <>
+          {target.imported && (
+            <Button pressed onClick={() => state.set({ overrideFile: null })}>
+              {words.override}
+            </Button>
+          )}
           {tab !== "terrains" && <Brush state={state} target={target} />}
           {tab === "tiles" && sources.length > 1 && (
             <Select

@@ -71,6 +71,7 @@ export type PlayEditScope =
   | { readonly kind: "step-override"; readonly step: number };
 
 export interface TimelineOptions extends RecorderOptions {
+  readonly trial?: import("./actionTrial").ActionTrial;
   readonly registry?: ComponentRegistry;
   readonly resolveAsset?: ResolveAsset;
   /** How states are kept for scrubbing, e.g. with a clock of its own. Default: as often as the steps are slow. */
@@ -174,7 +175,9 @@ function inputLabels(app: App, options: TimelineOptions) {
     spatial3D: boolean;
   }[] = [];
   let offset = 0;
+  let commandOffset: number | undefined;
   for (const resource of resolveInputs(app.world, options.inputs, options.strictInputs)) {
+    if (resource === options.trial?.resource) commandOffset = offset;
     const actions = actionsForResource(resource);
     if (actions) {
       const { stride } = actions.layout;
@@ -193,7 +196,7 @@ function inputLabels(app: App, options: TimelineOptions) {
     }
     offset += resource.byteLength;
   }
-  if (!players.length) return;
+  if (!players.length && commandOffset === undefined) return;
   let previous: Uint8Array | undefined;
   let label = "";
   return (bytes: Uint8Array) => {
@@ -201,6 +204,14 @@ function inputLabels(app: App, options: TimelineOptions) {
     if (bytes === previous) return label;
     previous = bytes;
     const labels: string[] = [];
+    if (commandOffset !== undefined) {
+      const code = new DataView(bytes.buffer, bytes.byteOffset + commandOffset, 4).getUint32(
+        0,
+        true,
+      );
+      const action = options.trial?.selection.fixture.actions[code - 1];
+      if (action) labels.push(action);
+    }
     for (const [index, { offset, block, input, defs, spatial3D }] of players.entries()) {
       block.set(bytes.subarray(offset, offset + block.length));
       const active: string[] = [];
@@ -378,6 +389,10 @@ export class Timeline {
       build: (b) => b.beforeStep("editor.writes", () => (app) => this.beforeStep(app)),
     };
     this.plugins = [this.recorder.plugin, writes];
+  }
+
+  get trial() {
+    return this.options.trial;
   }
 
   get recordingOptions(): RecorderOptions {
@@ -891,6 +906,7 @@ export class Timeline {
     this.app.sandbox.restoreAll(cursor.sandbox);
     this.liveTail = original.tail;
     this.original = null;
+    this.trial?.restore();
     this.app.notifyTimelineSeek(cursor.step - from);
   }
 
@@ -903,7 +919,7 @@ export class Timeline {
     if (this.step !== from) this.app.notifyTimelineSeek(this.step - from);
   }
 
-  takeOver(): void {
+  takeOver(trialInputs?: Map<number, number>): void {
     if (!this.replay || this.divergence || this._fault) return;
     this.beginAttempt();
     this.preStep = null;
@@ -929,6 +945,7 @@ export class Timeline {
     } else {
       this.master = master;
     }
+    if (trialInputs) this.trial?.branch(trialInputs, at);
     this.enterLive();
     if (!atEnd) this.onRewind(at);
   }

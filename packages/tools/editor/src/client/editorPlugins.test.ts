@@ -392,6 +392,8 @@ describe("browser editor Effect PluginHost & ScopedRegistry", () => {
                 cpuMs: 0,
                 stats: emptyStats(),
                 backend: "none",
+                quality: preview.current.quality,
+                deviceGeneration: 0,
                 gpuMs: null,
                 overdraw: null,
               }),

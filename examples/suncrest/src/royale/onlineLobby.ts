@@ -116,7 +116,7 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
     }
     return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(schema))(response.data);
   });
-  let connection: { session: WorldClient; client: Client } | undefined;
+  let connection: { session: WorldClient; client: Client; roomIncarnation: string } | undefined;
   const run = Effect.gen(function* () {
     const commands = yield* Queue.unbounded<LobbyCommand>();
     const events = yield* Queue.unbounded<"lost" | "activated" | "ended">();
@@ -352,11 +352,12 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
         Guest,
       );
     let guest = saved?._tag === "Some" ? saved.value : yield* authenticate();
-    let incarnation = saved?._tag === "Some" ? saved.value.roomIncarnation : undefined;
+    const savedRoom = saved?._tag === "Some" ? saved.value.roomIncarnation : undefined;
     const update = (cmd: LobbyCommand) => post("lobby", cmd, LobbyView, guest.token);
     const connect = Effect.fn("Suncrest.connect")(function* (
       requestId?: string,
     ): Effect.fn.Return<AdmittedRoom, RoomFailure, Scope.Scope> {
+      const incarnation = requestId ? undefined : (connection?.roomIncarnation ?? savedRoom);
       const ticket = yield* post(
         requestId ? "matches" : "rooms/valley/resume",
         requestId ? { requestId } : { roomIncarnation: incarnation },
@@ -405,12 +406,11 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
           onSpawn: (id) => markSceneOwned(app.world, id),
         });
         const client = world.bindClient(session);
-        connection = { session, client };
+        connection = { session, client, roomIncarnation: ticket.roomIncarnation };
         session.onEvent((event) => {
           if (connection?.session !== session) return;
           if (event.type === "lost") Queue.offerUnsafe(events, "lost");
           if (event.type !== "activated") return;
-          incarnation = ticket.roomIncarnation;
           const ended = client.checkpoint()?.correction === "death";
           Queue.offerUnsafe(events, ended ? "ended" : "activated");
         });
@@ -439,7 +439,21 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
       },
       () => Effect.map(Clock.currentTimeMillis, (t) => t + 30000),
     );
-    const restore = recover.pipe(Effect.provideService(Platform, platform));
+    const restore = Effect.fnUntraced(function* (fromStorage = false) {
+      attempts = 0;
+      const result = yield* Effect.result(recover.pipe(Effect.provideService(Platform, platform)));
+      if (result._tag === "Success") return true;
+      connection?.session.close();
+      connection = undefined;
+      yield* clear();
+      if (fromStorage && result.failure._tag === "Denied" && result.failure.reason === "session") {
+        guest = yield* authenticate();
+        return false;
+      }
+      return yield* Effect.fail(
+        new Error("Match ended or recovery expired / 对局已结束或重连超时"),
+      );
+    });
     const activate = Effect.fnUntraced(function* (ended: boolean) {
       if (!connection) return;
       if (ended) yield* clear();
@@ -450,7 +464,7 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
             token: guest.token,
             playerId: guest.playerId,
             roomId: "valley",
-            roomIncarnation: incarnation,
+            roomIncarnation: connection.roomIncarnation,
             region: region.region,
           }),
         );
@@ -458,22 +472,8 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
       playing.set(true);
       message.set("");
     });
-    if (incarnation) {
-      const result = yield* Effect.result(restore);
-      if (result._tag === "Success")
-        yield* activate(connection?.client.checkpoint()?.correction === "death");
-      else {
-        yield* clear();
-        connection?.session.close();
-        connection = undefined;
-        incarnation = undefined;
-        if (result.failure._tag === "Denied" && result.failure.reason === "session")
-          guest = yield* authenticate();
-        else
-          return yield* Effect.fail(
-            new Error("Match ended or recovery expired / 对局已结束或重连超时"),
-          );
-      }
+    if (savedRoom && (yield* restore(true))) {
+      yield* activate(connection?.client.checkpoint()?.correction === "death");
     }
     if (!playing.peek()) {
       let state = yield* update({ kind: "status" });
@@ -526,30 +526,28 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
           break;
         }
         const lost = connection?.session.status === "lost" && state.requestId;
-        if (lost) {
-          connection?.session.close();
-          connection = undefined;
-        }
         const result = yield* Effect.result(
           lost ? releasePending(lost) : update(cmd === "lost" ? { kind: "status" } : cmd),
         );
         if (playing.peek()) break;
         if (result._tag === "Failure") {
-          if (
-            connection &&
-            connection.session.status !== "lost" &&
-            result.failure.message === "Roster locked"
-          ) {
+          if (result.failure instanceof Rejected && result.failure.message === "Roster locked") {
+            // The server can freeze this seat before its first baseline reaches the client.
+            if (!connection) return yield* Effect.fail(result.failure);
+            if (connection.session.status === "lost") {
+              yield* restore();
+              yield* activate(connection.client.checkpoint()?.correction === "death");
+              break;
+            }
             state = { ...state, seconds: 0 };
             continue;
           }
           message.set(result.failure.message);
-          if (result.failure.message === "Roster locked") return yield* Effect.fail(result.failure);
           yield* Effect.sleep(1000);
           continue;
         }
         state = result.success;
-        if (!state.requestId && connection) {
+        if ((lost || !state.requestId) && connection) {
           connection.session.close();
           connection = undefined;
         }
@@ -562,14 +560,7 @@ export function onlineLobby<Client extends { checkpoint(): { correction: string 
         return;
       }
       if (event === "lost" && connection?.session.status === "lost") {
-        attempts = 0;
-        const result = yield* Effect.result(restore);
-        if (result._tag === "Failure") {
-          yield* clear();
-          return yield* Effect.fail(
-            new Error("Match ended or recovery expired / 对局已结束或重连超时"),
-          );
-        }
+        yield* restore();
         message.set("");
       }
     }

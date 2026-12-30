@@ -13,7 +13,19 @@ import { UiApi, type InspectedNode } from "@takten/ui";
 import { Match, Member, Life } from "./match";
 import { Motion, Intent } from "./control";
 
-test("a fresh App resumes its frozen seat with only platform storage, retries a lost upgrade and clears expired ownership", async () => {
+test(
+  "a frozen seat survives an early disconnect, app restart and transient upgrade failure",
+  () => exerciseRejoin(false),
+  30_000,
+);
+
+test(
+  "an expired seat before the first baseline explains the failure and offers a return to the lobby",
+  () => exerciseRejoin(true),
+  30_000,
+);
+
+async function exerciseRejoin(expireFirst: boolean) {
   const seedGame = await createTestGame(import.meta.dir, { record: false });
   await seedGame.close();
   const { configure } = await import("../main");
@@ -138,7 +150,7 @@ test("a fresh App resumes its frozen seat with only platform storage, retries a 
         });
       const key = sessionKey(true);
       const a = yield* boot();
-      const link = yield* attached(a);
+      const initial = yield* attached(a);
       a.frame(16);
       const stage = a.app.presentation;
       const stageCam = stage.query(Camera3D, CameraRig3D).first();
@@ -152,6 +164,39 @@ test("a fresh App resumes its frozen seat with only platform storage, retries a 
       expect(fovDeg).toBeGreaterThanOrEqual(33);
       expect(fovDeg).toBeLessThanOrEqual(41);
       yield* manager.startRoom(room.roomId, "server");
+      // The roster is frozen, but the first baseline has not yet reached the player.
+      expect(room.timing.committed).toBe(0);
+      expired = expireFirst;
+      initial.drop();
+      initial.pump();
+      if (expired) {
+        try {
+          const ui = a.app.get(UiApi);
+          yield* Effect.promise(async () => {
+            await expect
+              .poll(
+                () => {
+                  a.frame();
+                  return !!find(ui.inspect(), "Return to Lobby / 返回大厅");
+                },
+                { timeout: 4000 },
+              )
+              .toBe(true);
+          });
+          expect(
+            find(ui.inspect(), "Match ended or recovery expired / 对局已结束或重连超时"),
+          ).toBeDefined();
+          expect(yield* storage!.get(key)).toBeNull();
+          expect(a.platform.sockets).toHaveLength(1);
+        } finally {
+          yield* Effect.promise(async () => a.close());
+        }
+        return;
+      }
+      const link = yield* attached(a, 1);
+      expect(requests.filter((path) => path.endsWith("/matches"))).toHaveLength(1);
+      expect(requests.filter((path) => path.endsWith("/resume"))).toHaveLength(1);
+      expect(room.timing.committed).toBe(0);
       yield* TestClock.adjust(17);
       const first = yield* waitForSeat(a, link);
       const flight = render.views.find((view) => view.kind === "3d");
@@ -197,7 +242,7 @@ test("a fresh App resumes its frozen seat with only platform storage, retries a 
         retried.pump();
         yield* TestClock.adjust(17);
       }
-      expect(requests.filter((p) => p.endsWith("/resume"))).toHaveLength(3);
+      expect(requests.filter((p) => p.endsWith("/resume"))).toHaveLength(4);
       expect(w.getField(id, Member, "controller")).toBe("human");
       const ui = b.app.get(UiApi);
       function find(node: InspectedNode, label: string): InspectedNode | undefined {
@@ -265,4 +310,4 @@ test("a fresh App resumes its frozen seat with only platform storage, retries a 
       yield* Effect.promise(async () => b.close());
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
-}, 30000);
+}

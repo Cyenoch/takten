@@ -4,9 +4,11 @@ import { assetsPlugin } from "@takten/assets";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { light2dPlugin, Lighting, NO_HIT, PointLight2D } from "@takten/light2d";
+import { gridNavigation, Navigation, NavigationGrid, navigationPlugin } from "@takten/navigation";
 import {
   box,
   Collider2D,
+  Physics2D,
   physics2dPlugin,
   RigidBody2D,
   StaticGround2D,
@@ -16,16 +18,21 @@ import { box2dForTests } from "@takten/physics2d-box2d/testing";
 import { defineLayers, view2D } from "@takten/render";
 import { addTransform, Transform2D, transformPlugin } from "@takten/transform";
 
+import { backendOf } from "../../../backends/physics2d-rapier/src/backend";
+import { newInstance } from "../../../backends/physics2d-rapier/src/testing/instances";
 import {
   cellsIn,
   createLayer,
   EMPTY,
+  feedNavigation,
   paintCells,
   parseCell,
   spawnTilemap,
   TileFocus,
   TileLayer,
+  TileNavigation,
   tilemapLight2dPlugin,
+  tilemapNavigationPlugin,
   tilemapPhysics2dPlugin,
   tilemapPlugin,
   Tilemaps,
@@ -49,14 +56,20 @@ const tiles: TileSetDef = {
   },
 };
 
-function start(cells: Iterable<{ x: number; y: number }>) {
+function start(cells: Iterable<{ x: number; y: number }>, backend = box2dForTests()) {
   const app = buildTestApp(
     createApp({ rollback: true, maxEntities: 8192 })
       .use(transformPlugin)
       .use(assetsPlugin)
-      .use(physics2dPlugin({ backend: box2dForTests(), settings: { gravityY: 600 } }))
+      .use(physics2dPlugin({ backend, settings: { gravityY: 600 } }))
       .use(light2dPlugin)
+      .use(
+        navigationPlugin({
+          backend: gridNavigation({ cols: 1, rows: 1, cellSize: SIZE, maxCells: 256 }),
+        }),
+      )
       .use(tilemapPlugin())
+      .use(tilemapNavigationPlugin)
       .use(tilemapPhysics2dPlugin)
       .use(tilemapLight2dPlugin),
   );
@@ -103,6 +116,81 @@ function start(cells: Iterable<{ x: number; y: number }>) {
   };
   return { app, world, tilemaps, root, walls, litUntil, lamp, colliders };
 }
+
+test.each(["Box2D", "Rapier"])(
+  "%s: building across a chunk edge publishes the same wall to lighting, navigation and physics",
+  (backend) => {
+    const { app, world, tilemaps, walls, litUntil, lamp, colliders } = start(
+      [{ x: 31, y: 0 }],
+      backend === "Box2D" ? box2dForTests() : backendOf(newInstance()),
+    );
+    const wallHit = () => app.get(Physics2D).raycast(520, -8, 520, 8);
+    const floor = parseCell("1:1,0");
+    feedNavigation(app, [walls]);
+    tilemaps.setCell(walls, 31, 0, floor);
+    lamp(500, 8);
+    app.step();
+    const initial = world.snapshot();
+    const build = (reverse: boolean) => {
+      for (const x of reverse ? [33, 32] : [32, 33]) {
+        tilemaps.setCell(walls, x, 0, x === 32 ? WALL : floor);
+      }
+      app.step();
+      expect(tilemaps.layer(walls).drawnBox).toEqual({ x: 31, y: 0, width: 3, height: 1 });
+      expect(app.get(NavigationGrid).grid.cols).toBe(3);
+      expect(app.get(Navigation).findPath(504, 8, 536, 8)).toBeNull();
+      expect(colliders()).toHaveLength(1);
+      expect(wallHit()).not.toBeNull();
+      expect(litUntil()).toBeCloseTo(28, 0);
+      return world.stateHash();
+    };
+    const built = build(false);
+    const occupied = world.snapshot();
+    tilemaps.setCell(walls, 32, 0, floor);
+    app.step();
+    expect(litUntil()).toBe(Infinity);
+    expect(colliders()).toHaveLength(0);
+    expect(wallHit()).toBeNull();
+    expect(app.get(Navigation).findPath(504, 8, 536, 8)?.cost).toBe(32);
+    world.restore(occupied);
+    expect(colliders()).toHaveLength(1);
+    expect(litUntil()).toBeCloseTo(28, 0);
+    world.restore(initial);
+    expect(build(true)).toBe(built);
+  },
+);
+
+test.each(["destroy", "remove navigation"])(
+  "update commands commit the open path before snapshot: %s",
+  (action) => {
+    const { app, world, tilemaps, walls } = start([{ x: 1, y: 0 }]);
+    const map = tilemaps.define({
+      layers: [
+        { name: "floor", tileset: tilemaps.defineTileSet(tiles), chunks: { "0,0": ["3*1:1,0"] } },
+      ],
+    });
+    const floor = spawnTilemap(app, { map }).layers[0]!;
+    feedNavigation(app, [floor, walls]);
+    const path = () => app.get(Navigation).findPath(8, 8, 40, 8);
+    const hit = () => app.get(Physics2D).raycast(24, -8, 24, 8) !== null;
+    app.step();
+    expect(hit()).toBe(true);
+    expect(path()).toBeNull();
+    const blocked = world.snapshot();
+    app.schedule.addSystem("update", "removeWall", () => {
+      if (action === "destroy") world.commands.destroy(walls);
+      else world.commands.remove(walls, TileNavigation);
+    });
+    app.step();
+    const open = world.snapshot();
+    expect(hit()).toBe(action !== "destroy");
+    expect(path()?.cost).toBe(32);
+    world.restore(blocked);
+    expect(path()).toBeNull();
+    world.restore(open);
+    expect(path()?.cost).toBe(32);
+  },
+);
 
 test("walls cast shadows, which go with the last tile or the layer and come back with a restore", () => {
   // The wall is alone in its chunk, from x 512 to 528.

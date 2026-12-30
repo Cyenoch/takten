@@ -1,12 +1,11 @@
 import { Camera2D, cameraView } from "@takten/camera";
-import type { App } from "@takten/core";
-import type { EntityId } from "@takten/ecs";
+import type { EntityId, World } from "@takten/ecs";
 import type { View2D } from "@takten/render";
 import { GlobalTransform2D } from "@takten/transform";
 
 /** What the game's camera `entity` shows on a screen of `size`: its frame in the edit view, as in Play. */
 export function gameCameraView(
-  { world }: App,
+  world: World,
   entity: EntityId,
   size: { readonly width: number; readonly height: number },
 ): View2D {

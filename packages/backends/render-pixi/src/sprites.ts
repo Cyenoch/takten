@@ -7,14 +7,14 @@ import { DrawnTransforms, GlobalTransform2D, PrevGlobalTransform2D } from "@takt
 import { AfterImages } from "./afterImages";
 import { worldOf, type PixiSync, type PixiSyncContext } from "./backend";
 import "./batcher";
-import { BatchSprite } from "./batchNodes";
+import { PlainSprite } from "./shadedSprites";
 import { BLENDS } from "./blend";
 import { flip, Part, spriteReach } from "./drawList";
 import { Outlines } from "./outlines";
 
 interface Node {
   readonly slot: number;
-  readonly sprite: BatchSprite;
+  readonly sprite: PlainSprite;
   seenAt: number;
 }
 
@@ -37,7 +37,7 @@ export function createSpriteSync(context: PixiSyncContext): PixiSync {
   const shader = world.field(Material, "shader");
   const blend = world.field(Material, "blend");
   const nodes = new Map<number, Node>();
-  const pool: BatchSprite[] = [];
+  const pool: PlainSprite[] = [];
   const m = mat2d.identity();
   const drawn = new DrawnTransforms(world);
   const outlines = new Outlines(app, drawList, world);
@@ -47,7 +47,7 @@ export function createSpriteSync(context: PixiSyncContext): PixiSync {
   const nodeFor = (slot: number): Node => {
     let node = nodes.get(slot);
     if (!node) {
-      node = { slot, sprite: pool.pop() ?? new BatchSprite(), seenAt: 0 };
+      node = { slot, sprite: pool.pop() ?? new PlainSprite(), seenAt: 0 };
       nodes.set(slot, node);
     }
     return node;
@@ -77,8 +77,12 @@ export function createSpriteSync(context: PixiSyncContext): PixiSync {
       const reach = spriteReach(anchorX, anchorY, texture, size);
       // Also out of view, where tools still ask for its size.
       sprite.texture = texture;
+      sprite.ownerEntity = e;
+      sprite.ownerWorld = world === app.world ? "game" : "presentation";
+      sprite.textureHandle = handle;
       sprite.anchor.set(anchorX, anchorY);
       if (!drawList.show(sprite, e, s.layer, s.zIndex, m, Part.Sprite, reach)) continue;
+      if (sprite.def) drawList.mixSprites(s.layer);
       sprite.tint = s.tint;
       sprite.alpha = s.alpha;
       sprite.blendMode = hasMaterial ? (BLENDS[blend.get(e)] ?? "normal") : "normal";

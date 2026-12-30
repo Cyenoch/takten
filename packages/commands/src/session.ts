@@ -33,6 +33,7 @@ import {
   knownTableNames,
 } from "./contentRefs";
 import {
+  assetIssueFor,
   contentTargetKey,
   dataEqual,
   diffData,
@@ -59,6 +60,7 @@ import {
 } from "./impact";
 import {
   applyMoves,
+  assertMoveOwnership,
   invertMoves,
   moveOnDisk,
   sameNameOn,
@@ -172,6 +174,7 @@ export interface Files {
 }
 
 interface Entry extends HistoryEntry {
+  ops: readonly DocumentOp[];
   applied: boolean;
   authored: readonly DocumentOp[];
   diskRefEdits?: ReadonlyMap<string, readonly RefEdit[]>;
@@ -1089,6 +1092,11 @@ export class EditSession {
         this.revision++;
         entry.versions = versions;
         entry.saved = saved;
+        if (
+          !moves.length &&
+          entry.commands.some((call) => this.commands.get(call.name)?.restoreReferences)
+        )
+          entry.ops = undoing ? invertOps(changes) : changes;
         entry.authored = this.authored(entry);
         this.noteMoves(moves);
         entry.time = this.time;
@@ -1281,6 +1289,47 @@ export class EditSession {
     return checks;
   }
 
+  /** A batch may attach a file and change its profile in either order. Check only the final pair. */
+  private assertAssetBindings(before: Files, next: Files, goal?: Files): void {
+    if (!this.kinds.some((kind) => kind.assetIssues)) return;
+    const changedAssets =
+      before.data !== next.data &&
+      changedFiles(before.data, next.data).some((file) => this.kindOf(file)?.assetIssues);
+    const documents = changedAssets
+      ? next.documents
+      : new Map([...next.documents].filter(([file, doc]) => before.documents.get(file) !== doc));
+    const issues: DocumentIssue[] = [];
+    // Only source documents contain component fields, including nested prefab overrides.
+    const users = {
+      documents,
+      data: new Map(),
+      registry: editingRegistry(this.baseRegistry, next.data, this.kinds),
+      kindOf: this.kindOf,
+    };
+    eachReference(users, (ref) => {
+      if (ref.kind !== "asset") return;
+      const { file, field } = ref.use;
+      const check = assetIssueFor(this.kinds, field);
+      if (!check) return;
+      const [asset] = filesAt(ref, this.assetsDir);
+      if (!asset) return;
+      const message = check(next.data.get(asset));
+      if (!message) return;
+      const known = (state: Files) =>
+        getAt(state.documents.get(file), ref.path) === ref.written &&
+        check(state.data.get(asset)) === message;
+      if (known(before) || (goal && known(goal))) return;
+      issues.push({ file, path: jsonPointer(ref.path), message: `${asset}: ${message}` });
+    });
+    if (issues.length) {
+      throw new CommandError({
+        code: "INVALID_DOCUMENT",
+        message: new DocumentError({ issues }).message,
+        issues,
+      });
+    }
+  }
+
   /**
    * Ensures removing any defined content target (table row ID or source message key) leaves zero
    * residual references in documents/data and satisfies the external disk/code-coverage guard.
@@ -1294,6 +1343,7 @@ export class EditSession {
     allowIncompleteCoverageTargets?: ReadonlySet<string>,
     checks = this.removalChecks(before, next),
   ): void {
+    this.assertAssetBindings(before, next, goal);
     if (checks.length) {
       const final = this.projectView(next);
       const historyGoal = goal && this.projectView(goal);
@@ -1518,10 +1568,32 @@ export class EditSession {
       throw conflict(GONE, [issueAt(written.failed, GONE)]);
     }
     // The same object as before the step, so that a host can write the same text again.
-    const documents = new Map(written.documents);
+    let documents = new Map(written.documents);
     for (const file of new Set(ops.map((op) => op.file))) {
       const known = goal.documents.get(file);
       if (known && dataEqual(documents.get(file), known)) documents.set(file, known);
+    }
+    if (kind === "undo") {
+      for (const call of [...entry.commands].reverse()) {
+        const restore = this.commands.get(call.name)?.restoreReferences;
+        if (!restore) continue;
+        const draft = new Draft(
+          documents,
+          data,
+          editingRegistry(this.baseRegistry, data, this.kinds),
+          this.cache,
+          this.kindOf,
+          this.assetsDir,
+          null,
+        );
+        restore(draft, this.projectView(current), this.projectView(goal), call.input);
+        const restored = new Map(draft.documents);
+        for (const file of changedFiles(documents, draft.documents)) {
+          const doc = draft.documents.get(file);
+          if (doc) restored.set(file, normalizeDocument(doc, file, draft.registry));
+        }
+        documents = restored;
+      }
     }
     const next = { documents, data };
     const sameName = sameNameOn(this.disk);
@@ -1875,6 +1947,9 @@ export class EditSession {
     try {
       command.apply(draft, parsed.success);
       const { moves, diskMoves } = draft;
+      // A generated input's owner can explain a refused move before its dependent fields change.
+      if (!isFromDisk(source) && this.disk && diskMoves.length)
+        assertMoveOwnership(this.disk, diskMoves);
       const current = moveFiles(base, moves);
       const ops: DocumentOp[] = [];
       for (const file of changedFiles(current.documents, draft.documents)) {
@@ -1893,6 +1968,7 @@ export class EditSession {
       for (const file of changedData) {
         const now = current.data.get(file);
         const next = this.normalizeData(file, now, draft.data.get(file));
+        if (!isFromDisk(source)) this.kindOf(file)?.checkWrite?.(file, now, next, name);
         for (const op of diffData(file, now, next)) ops.push(op);
         if (next) data.set(file, next);
         else data.delete(file);

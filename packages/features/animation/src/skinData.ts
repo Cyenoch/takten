@@ -25,7 +25,10 @@ export interface Skin {
 }
 
 /** Turns compiled data into a skin. */
-export function loadSkin(name: string, doc: SkinData): Skin {
+export function loadSkin(
+  name: string,
+  doc: Pick<SkinData, "vertices" | "triangles" | "binds">,
+): Skin {
   const ids = Object.keys(doc.vertices).sort();
   const vertices = ids.map((id) => doc.vertices[id] as SkinData["vertices"][string]);
   const bones = [...new Set(vertices.flatMap((v) => Object.keys(v.bones)))].sort();

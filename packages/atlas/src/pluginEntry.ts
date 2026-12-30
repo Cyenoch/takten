@@ -64,3 +64,4 @@ export {
   type GenerateAtlasTypesOptions,
   syncAtlasTypesFile,
 } from "./typegen";
+export { planAtlasGroups, type AtlasUsage, type AtlasReplay } from "./plan";

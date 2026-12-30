@@ -2,6 +2,7 @@ import type { BitmapFont } from "./bmfont";
 
 /** A scalable font in one weight and slant. */
 export interface OutlineFace {
+  readonly fallback?: "font-unavailable" | "missing-glyph";
   readonly kind: "outline";
   /** CSS font-family list, fallbacks included. */
   readonly family: string;
@@ -10,6 +11,7 @@ export interface OutlineFace {
 }
 
 export interface BitmapFace {
+  readonly fallback?: "font-unavailable" | "missing-glyph";
   readonly kind: "bitmap";
   readonly font: BitmapFont;
 }

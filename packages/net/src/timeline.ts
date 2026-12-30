@@ -122,7 +122,14 @@ export class Timeline {
       }
       while (this.step < present) this.advance();
     };
+    const observers = this.config.corrections;
+    const clock = observers.size ? this.app.profilerClock : undefined;
+    const started = clock?.();
     this.config.correct(again);
+    if (clock && started !== undefined) {
+      const elapsed = clock() - started;
+      for (const observe of observers) observe(present - from, elapsed);
+    }
     this.rollbacks++;
     this.resimulated += present - from;
     return present - from;

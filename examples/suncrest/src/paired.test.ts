@@ -8,7 +8,7 @@ const startDevelopment = Effect.fnUntraced(function* (roomPeers?: 2) {
   const tools = yield* createHostEffect();
   yield* tools.host.loadAll(buildTools.map((plugin) => ({ plugin })));
   yield* tools.project.open(resolve(import.meta.dir, ".."));
-  return yield* startDevServer(tools, {
+  const dev = yield* startDevServer(tools, {
     port: 0,
     hostname: "127.0.0.1",
     watchEngine: false,
@@ -18,13 +18,14 @@ const startDevelopment = Effect.fnUntraced(function* (roomPeers?: 2) {
       throw error;
     },
   });
+  return { dev, server: tools.server };
 });
 
 test("ordinary development acknowledges the proxy origin and serves the online lobby", async () => {
   await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        const dev = yield* startDevelopment();
+        const { dev } = yield* startDevelopment();
         const response = yield* Effect.promise(() =>
           fetch(new URL("/api/session", dev.url), {
             method: "POST",
@@ -42,13 +43,13 @@ test("ordinary development acknowledges the proxy origin and serves the online l
 }, 45000);
 
 test("paired development interrupts a load and starts a new generation with two authenticated peers", async () => {
-  // Keep both clients side by side while software rendering shares the CPU with the room.
-  await using page = await openWebView({ width: 720, height: 256 });
+  // Stay above the 660px stacking breakpoint while both views share the software renderer.
+  await using page = await openWebView({ width: 680, height: 212 });
   async function launch(interrupt: boolean) {
     const scope = Scope.makeUnsafe();
     let navigationSettled: Promise<void> | undefined;
     try {
-      const dev = await Effect.runPromise(Scope.provide(scope)(startDevelopment(2)));
+      const { dev, server } = await Effect.runPromise(Scope.provide(scope)(startDevelopment(2)));
       const room = dev.roomDev!;
       const phase = interrupt ? "loading" : "playing";
       // Subscribe before navigation: both clients can mount and pass `loading` before `navigate` settles.
@@ -96,37 +97,34 @@ test("paired development interrupts a load and starts a new generation with two 
             return !peer.dispatchEvent(new peer.Event("beforeunload", { cancelable: true }));
           })()`);
         await expect.poll(guarded, { timeout: 5000 }).toBe(true);
-        // Hold the resume request until the disconnected tab has processed the loss.
-        // The previous checkpoint still reports a competing squad throughout this gap.
-        await page.evaluate(`(() => {
-          const peer = document.getElementById("frame-B").contentWindow;
-          const send = peer.fetch.bind(peer);
-          peer.fetch = async (url, init) => {
-            if (String(url).endsWith("/resume")) {
-              await new Promise(resolve => { peer.resumeNow = resolve; });
-              peer.fetch = send;
-            }
-            return send(url, init);
-          };
-        })()`);
-        expect(room.disconnectPeer(room.generation, "B").closed).toBe(true);
+        // Refuse resume at the HTTP boundary until the game sees the lost connection.
+        // Removing this exact route exposes the ordinary proxy and its real ticket flow.
+        const outage = Scope.makeUnsafe();
+        const requested = Deferred.makeUnsafe<void>();
+        const deadline = performance.now() + 30_000;
+        try {
+          await Effect.runPromise(
+            server
+              .route("/api/rooms/valley/resume", () => {
+                Deferred.doneUnsafe(requested, Effect.void);
+                return Response.json({ reason: "Temporarily unavailable" }, { status: 503 });
+              })
+              .pipe(Scope.provide(outage)),
+          );
+          expect(room.disconnectPeer(room.generation, "B").closed).toBe(true);
+          await Effect.runPromise(Deferred.await(requested).pipe(Effect.timeout("10 seconds")));
+          expect(room.status().peers.B).toMatchObject({ phase: "reconnecting", seat: B.seat });
+          expect(await guarded()).toBe(false);
+        } finally {
+          await Effect.runPromise(Scope.close(outage, Exit.void));
+        }
+        // The client and server share a 30-second recovery window, including the outage.
         await expect
-          .poll(() => room.status().peers.B.phase, { timeout: 3000, interval: 10 })
-          .toBe("reconnecting");
-        await expect
-          .poll(
-            () =>
-              page.evaluate(
-                'typeof document.getElementById("frame-B").contentWindow.resumeNow === "function"',
-              ),
-            { timeout: 5000 },
-          )
-          .toBe(true);
-        expect(await guarded()).toBe(false);
-        await page.evaluate('document.getElementById("frame-B").contentWindow.resumeNow()');
-        await expect
-          .poll(() => room.status().peers.B, { timeout: 10000 })
-          .toMatchObject({ phase: "playing", seat: B.seat });
+          .poll(() => room.status().peers, { timeout: Math.max(1, deadline - performance.now()) })
+          .toMatchObject({
+            A: { phase: "playing", seat: A.seat, roomId: A.roomId },
+            B: { phase: "playing", seat: B.seat, roomId: B.roomId },
+          });
         await expect.poll(guarded, { timeout: 5000 }).toBe(true);
       }
       return room.generation;
@@ -137,4 +135,4 @@ test("paired development interrupts a load and starts a new generation with two 
   }
   const first = await launch(true);
   expect(await launch(false)).not.toBe(first);
-}, 120000);
+}, 150_000);

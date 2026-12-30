@@ -173,7 +173,9 @@ Request a frame diagnostic and inspect `spatial.views[i].quality` for the refres
 
 ## Materials and shaders
 
-`Material` sets a blend mode, a custom shader, or both. It works on sprites (also nine-slice and tiled), shapes, meshes, instances and skinned meshes. With only a blend mode they are still batched. Plain sprites that follow each other with the same shader, `map` and image file are one draw call, also with different parameters; anything else with a shader is one each. In the shader, `custom` holds the numbers of `Instances.setCustom`; elsewhere it is 0.
+`spriteSurface(part, surface, texture)` resolves one costume part and its atlas cell. Pass the color path including any `#xywh` and trim, the complete normal and emission-mask atlas paths, and a texture resolver. The returned `sprite`, `normal` and `map` values go to `Sprite`, `SpriteNormal` and `Material.map`. The pose owns flipping. Keep normal X pointing right and Y pointing up. The packed map carries premultiplied emissive RGB and alpha coverage. The [Afterglow skiff](../../examples/afterglow/src/gate.ts) binds the two parts independently.
+
+`Material` sets a blend mode, a custom shader, or both. It works on sprites (also nine-slice and tiled), shapes, meshes, instances and skinned meshes. With only a blend mode they are still batched. Consecutive sprites with one program, source, map and blend mode share an instanced draw. Set `spriteBatch: "mixed"` on a local treatment with up to 16 scalar or vector floats to include intervening ordinary sprites and multiple resident sources. See [mixed batches](../backends/render-pixi/README.md#ordered-sprite-materials) for eligibility and diagnostic fields. In the shader, `custom` holds the numbers of `Instances.setCustom`; elsewhere it is 0.
 
 ```ts
 const dissolve = defineShader({

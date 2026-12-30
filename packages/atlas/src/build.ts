@@ -135,7 +135,7 @@ export interface PackAtlasesOptions {
   readonly frameTrim?: Readonly<Record<string, AtlasFrameTrimOverride>>;
 }
 
-const GROUP_SHARED_KEYS: readonly (keyof ResolvedPackOptions)[] = [
+export const GROUP_SHARED_KEYS: readonly (keyof ResolvedPackOptions)[] = [
   "maxWidth",
   "maxHeight",
   "padding",

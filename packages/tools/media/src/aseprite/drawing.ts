@@ -118,6 +118,7 @@ export async function readDrawing(
     played.map(({ name }) => name),
   );
 
+  layers.sort((a, b) => (a.track < b.track ? -1 : a.track > b.track ? 1 : 0));
   const pictures = new Map<string, Uint8Array>();
   const looks: string[] = [];
   const paths: string[][] = [];
@@ -132,6 +133,7 @@ export async function readDrawing(
       look.push(hashOf(data));
       own.push(path);
     }
+    // Compare the same named layers even when the artist changes their stacking order.
     looks.push(look.join("-"));
     paths.push(own);
   }

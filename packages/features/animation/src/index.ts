@@ -1,3 +1,4 @@
+export * from "./attachments";
 export {
   animationLayers,
   animationTime,
@@ -183,3 +184,4 @@ export {
   type CameraTimelineTarget,
   type SubClipTimelineAdapterOptions,
 } from "./timelineAdapters";
+export type * from "./trial";

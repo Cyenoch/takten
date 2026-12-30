@@ -1,4 +1,4 @@
-import type { AnimationEventDef } from "@takten/animation";
+import type { ActionTrial2D, AnimationEventDef } from "@takten/animation";
 import type { CodeSubpackageLoaders, GameModule } from "@takten/build/runtime";
 import type { DataKind } from "@takten/commands";
 import type { ParticleEffectsInput } from "@takten/particles";
@@ -19,7 +19,9 @@ export interface ProjectModules {
   /** Names of the commands that the session runs: the built-in ones and the project's. */
   readonly commands: readonly string[];
   /** Exports of the project's entry module. */
-  readonly game: Readonly<Record<string, unknown>>;
+  readonly game: Readonly<Record<string, unknown>> & {
+    readonly loadActionTrials?: () => Promise<readonly ActionTrial2D[]>;
+  };
   /** Of `takten.json`. */
   readonly startScene: SceneTarget;
   /** Of `@takten/build`, for recordings. */
@@ -54,6 +56,7 @@ export interface EditableProject extends Pick<
   readonly dataKinds: readonly DataKind[];
   readonly commands: ReadonlySet<string>;
   readonly navigation3D?: readonly import("@takten/navigation/spatial").MapRecipe3D[];
+  readonly actionTrials?: readonly ActionTrial2D[];
   readonly animationEvents: readonly AnimationEventDef[];
   readonly particleEffects?: ParticleEffectsInput;
   readonly vfxSubjects?: Readonly<Record<string, import("@takten/animation/vfx").VfxSubject>>;
@@ -67,6 +70,7 @@ export interface EditableProject extends Pick<
 export function editableProject(
   modules: ProjectModules,
   generatedFiles: readonly string[],
+  actionTrials?: readonly ActionTrial2D[],
 ): EditableProject {
   const { registry, dataKinds = [], animationEvents = [] } = modules.authoring;
   const { inputs, configure } = modules.game;
@@ -95,6 +99,7 @@ export function editableProject(
     dataKinds,
     commands,
     animationEvents,
+    actionTrials,
     navigation3D: modules.authoring.navigation3D,
     particleEffects: modules.authoring.particleEffects,
     vfxSubjects: modules.authoring.vfxSubjects,

@@ -1,5 +1,6 @@
 import * as stylex from "@stylexjs/stylex";
-import { readVfx, type VfxDoc } from "@takten/animation/vfx";
+import { readVfx, VFX_TIERS, type VfxDoc } from "@takten/animation/vfx";
+import type { QualityTier } from "@takten/render";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -11,6 +12,7 @@ import { orthographicCamera } from "../../vfxFraming";
 import { VfxBake } from "./vfxBake";
 import { TracePanel, recordHit, framing } from "./vfxTrace";
 import { Costs } from "./vfxInspector";
+import { frameCoverage } from "./vfxRenderer";
 import {
   display,
   openStage,
@@ -55,6 +57,21 @@ const styles = stylex.create({
     userSelect: "text",
   },
   error: { color: color.error },
+  matrix: {
+    position: "absolute",
+    inset: 0,
+    overflow: "auto",
+    backgroundColor: color.canvas,
+    display: "flex",
+    gap: space.m,
+    paddingInline: space.m,
+    paddingBlockStart: 52,
+    fontSize: size.small,
+    fontVariantNumeric: "tabular-nums",
+    userSelect: "text",
+  },
+  column: { flex: "1 0 178px", overflowWrap: "anywhere" },
+  capture: { display: "block", width: "100%", marginBlock: space.s },
   time: {
     textAlign: "center",
     minWidth: "15ch",
@@ -115,6 +132,62 @@ interface PreviewProps {
   doc: VfxDoc;
   layer?: string | undefined;
   inspectionHost: HTMLElement | null;
+}
+
+interface HeldFrame {
+  tier: QualityTier;
+  png: string;
+  cost: ReturnType<Stage["evidence"]>;
+  omitted: Record<string, string>;
+}
+
+function QualityMatrix({ frames }: { frames: readonly HeldFrame[] }) {
+  return (
+    <div {...stylex.props(styles.matrix)}>
+      {VFX_TIERS.map((tier) => {
+        const frame = frames.find((f) => f.tier === tier);
+        if (!frame)
+          return (
+            <div key={tier} {...stylex.props(styles.column)}>
+              {words[tier]} · {words.loading}
+            </div>
+          );
+        const { cost, omitted } = frame;
+        return (
+          <div key={tier} {...stylex.props(styles.column)}>
+            <strong>
+              {words[tier]} · {cost.backend}
+            </strong>
+            <img alt={words[tier]} src={frame.png} {...stylex.props(styles.capture)} />
+            <div>
+              {words.draws} {cost.stats.draws} · {words.sharedPasses}{" "}
+              {cost.shared?.passes ?? cost.stats.passes}
+            </div>
+            <div>
+              CPU {cost.cpuMs.toFixed(2)} ms · GPU{" "}
+              {cost.gpuMs === null ? words.unavailable : cost.gpuMs.toFixed(2) + " ms"}
+            </div>
+            {Object.entries(omitted).map(([name, why]) => (
+              <div key={name}>
+                {name} · {why}
+              </div>
+            ))}
+            {cost.shared?.topBatchBreaks.map(({ reason, count }) => (
+              <div key={reason}>
+                {reason} × {count}
+              </div>
+            ))}
+            {cost.passes?.map((pass, index) => (
+              <div key={index}>
+                {pass.id} · {pass.draws} · CPU {pass.cpuMs.toFixed(2)} ms · GPU{" "}
+                {pass.gpuMs === undefined ? "—" : pass.gpuMs.toFixed(2) + " ms"}
+              </div>
+            ))}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 export function VfxStage({
@@ -187,6 +260,8 @@ export function VfxStage({
   const seed = useStore(clock, (s) => s.seed);
   const quality = useStore(clock, (s) => s.quality);
   const status = useStore(clock, (s) => s.status);
+  const [compare, setCompare] = useState(false);
+  const [frames, setFrames] = useState<HeldFrame[]>([]);
   useLayoutEffect(() => {
     const lifetime = new AbortController();
     const { signal } = lifetime;
@@ -244,6 +319,59 @@ export function VfxStage({
     return () => controller.abort();
   }, [stage, editor, clock, file, revision, base, doc, quality, seed, trace, particle]);
 
+  // Reuse the active stage so all captures share its device, viewport and camera.
+  useLayoutEffect(() => {
+    if (!compare || !stage) return;
+    const { quality: original, time, muted, solo } = clock.state;
+    const ids = [...doc.layers.map((l) => l.id), ...(stage.subject?.contributions ?? [])].filter(
+      (id) => (solo ? id === solo : !muted.has(id)),
+    );
+    const held: HeldFrame[] = [];
+    setFrames([]);
+    clock.set({ playing: false });
+    function capture() {
+      const state = clock.state;
+      if (state.time !== time || state.playing || state.muted !== muted || state.solo !== solo) {
+        setCompare(false);
+        return;
+      }
+      if (
+        held.length === VFX_TIERS.length ||
+        state.status.kind !== "ready" ||
+        state.displayed !== time ||
+        !state.sample ||
+        state.sample.quality !== state.quality ||
+        !state.evidence ||
+        !surface.current ||
+        held.some((f) => f.tier === state.quality)
+      )
+        return;
+      const { omitted } = frameCoverage(
+        ids,
+        state.sample,
+        state.evidence.backend,
+        stage?.subject,
+        state.contributions,
+      );
+      held.push({
+        tier: state.quality,
+        cost: state.evidence,
+        png: surface.current.toDataURL(),
+        omitted,
+      });
+      setFrames([...held]);
+      const next = VFX_TIERS.find((t) => !held.some((f) => f.tier === t));
+      clock.set({ quality: next ?? original });
+    }
+    const unsubscribe = clock.subscribe(capture);
+    capture();
+    return () => {
+      unsubscribe();
+      setFrames([]);
+      clock.set({ quality: original });
+    };
+  }, [compare, stage, clock, doc, revision, seed, trace, particle]);
+
   const panel = inspecting && (
     <TracePanel
       stage={stage}
@@ -285,7 +413,14 @@ export function VfxStage({
         }}
         {...stylex.props(styles.canvas, styles.surface)}
       />
+      {compare && <QualityMatrix frames={frames} />}
       <div {...stylex.props(styles.overlay, styles.bar)}>
+        {stage &&
+          Object.values(doc.definitions ?? {}).some((d) => d.kind === "material" && d.shader) && (
+            <Button look="quiet" pressed={compare} onClick={() => setCompare(!compare)}>
+              {words.compareTiers}
+            </Button>
+          )}
         <Button look="quiet" pressed={inspecting} onClick={() => setInspecting(!inspecting)}>
           {words.inspect}
         </Button>
@@ -306,17 +441,19 @@ export function VfxStage({
             onChange={(seed) => clock.set({ seed })}
           />
         </FieldRow>
-        <div {...stylex.props(styles.scale)}>
-          <Select
-            label={words.quality}
-            value={quality}
-            items={(["low", "medium", "high"] as const).map((value) => ({
-              value,
-              title: words[value],
-            }))}
-            onChange={(quality) => clock.set({ quality, playing: false })}
-          />
-        </div>
+        {!compare && (
+          <div {...stylex.props(styles.scale)}>
+            <Select
+              label={words.quality}
+              value={quality}
+              items={(["low", "medium", "high"] as const).map((value) => ({
+                value,
+                title: words[value],
+              }))}
+              onChange={(quality) => clock.set({ quality, playing: false })}
+            />
+          </div>
+        )}
         {space === "spatial" && (
           <IconButton
             label={words.reset}
@@ -337,7 +474,7 @@ export function VfxStage({
           {status.kind === "error" ? words.failed + " · " + status.message : words.loading}
         </div>
       )}
-      {layer && !inspecting && (
+      {layer && !inspecting && !compare && (
         <div {...stylex.props(styles.overlay, styles.cost)}>
           <Costs clock={clock} layer={layer} space={space} />
         </div>

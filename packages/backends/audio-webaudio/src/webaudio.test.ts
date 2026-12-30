@@ -198,9 +198,7 @@ test("before the first gesture one-shots are dropped and loops wait; a gesture u
   );
 });
 
-async function pausedSource() {
-  const ctx = new FakeContext();
-  const gestures = new EventTarget();
+function queuedContext(ctx: FakeContext) {
   // Browser control messages run in order. The public state changes on completion.
   let pending = Promise.resolve(undefined);
   const change = (state: string) => {
@@ -212,6 +210,13 @@ async function pausedSource() {
   };
   const resume = spyOn(ctx, "resume").mockImplementation(() => change("running"));
   spyOn(ctx, "suspend").mockImplementation(() => change("suspended"));
+  return { resume, settle: async () => await pending };
+}
+
+async function pausedSource() {
+  const ctx = new FakeContext();
+  const gestures = new EventTarget();
+  const { resume, settle } = queuedContext(ctx);
   const backend = webAudio({
     createContext: () => ctx as unknown as AudioContext,
     loadBytes: () => Effect.succeed(new Uint8Array(0)),
@@ -230,7 +235,7 @@ async function pausedSource() {
   app.setExecutionPhase("paused_idle");
   app.frame(0);
   gestures.dispatchEvent(new Event("pointerdown"));
-  await pending;
+  await settle();
   const mixer = app.get(AudioMixer);
   return {
     app,
@@ -239,7 +244,7 @@ async function pausedSource() {
     mixer,
     sound,
     audition: (ended: () => void) => mixer.audition(entity, "2d", "game", ended),
-    settle: async () => await pending,
+    settle,
     dispose: () => Effect.runPromise(Scope.close(app.scope!, Exit.void)),
   };
 }
@@ -410,17 +415,44 @@ test("silence that the encoder added is cut off, if the host kept it", async () 
   );
 });
 
+test("show and a gesture share a pending resume until the next suspend", async () => {
+  await runTest(
+    Effect.gen(function* () {
+      const { ctx, tap, setHidden } = yield* setup();
+      const { resume, settle } = queuedContext(ctx);
+      tap();
+      yield* Effect.promise(settle);
+      setHidden(true);
+      yield* Effect.promise(settle);
+      setHidden(false);
+      tap();
+      expect(resume).toHaveBeenCalledTimes(2);
+      setHidden(true);
+      setHidden(false);
+      tap();
+      yield* Effect.promise(settle);
+      expect(resume).toHaveBeenCalledTimes(3);
+      expect(ctx.state).toBe("running");
+    }),
+  );
+});
+
 test("hiding the page suspends; showing it resumes only what a gesture had unlocked", async () => {
   await runTest(
     Effect.gen(function* () {
       const { ctx, setHidden, tap } = yield* setup();
+      const resume = spyOn(ctx, "resume");
       setHidden(true);
       setHidden(false);
       expect(ctx.state).toBe("suspended");
+      expect(resume).toHaveBeenCalledTimes(0);
       tap();
+      expect(resume).toHaveBeenCalledTimes(1);
       setHidden(true);
       expect(ctx.state).toBe("suspended");
       setHidden(false);
+      tap();
+      expect(resume).toHaveBeenCalledTimes(2);
       expect(ctx.state).toBe("running");
     }),
   );

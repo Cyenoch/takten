@@ -117,6 +117,9 @@ Try this prompt on a new `my-game` project:
 
 ## Examples
 
+For a playable 2D game, run `bun run takten dev examples/cloudstep` after `bun install`.
+The [2D catalog](examples/README.md) includes editable routes, recorded inputs and render budgets.
+
 To try Suncrest, run these commands from the repository root with Bun 1.5.0.
 
 ```sh
@@ -128,6 +131,9 @@ In the editor window, press **Play**. Pause the game and scrub the timeline to i
 
 | Project                                         | What to try                                                                                                           |
 | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| [Reefguard](examples/reefguard/README.md)       | Defend a sunken court together, swap weapons and dodge the reef king's volleys.                                       |
+| [Cloudstep](examples/cloudstep/README.md)       | Chain a late jump and a buffered leap, cut down a hornet and ride a lift to a mountaintop gate.                       |
+| [Reedport](examples/reedport/README.md)         | Redirect 120 couriers, build a harbor across a map boundary and reopen the settlement from a save.                    |
 | [Suncrest](examples/suncrest/README.md)         | 3D sunlit-highland battle royale across the Hydro Basin with 31 rivals, skeletal animation, 3D navigation and Rapier. |
 | [Device Check](examples/device-check/README.md) | Test input, audio, and rendering on phones and mini-game hosts.                                                       |
 
@@ -258,7 +264,7 @@ packages/
   features/    one package per feature contract (transform, sprite, camera, graphics3d, physics2d, tilemap, ...)
   backends/    implementations of feature contracts (render-pixi, physics2d-box2d, physics2d-rapier, audio-*, ...)
   tools/       host, build, session, cli, editor, desktop, media, voxel, release, relay, save-server
-examples/      suncrest, device-check
+examples/      reefguard, cloudstep, reedport, suncrest, device-check and focused fixtures
 docs/          generated component/command docs (llms.txt, commands/, components/) and the specification catalog (specs/)
 openspec/      canonical specifications (specs/) and change proposals (changes/)
 ```

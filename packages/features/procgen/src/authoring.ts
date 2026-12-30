@@ -4,6 +4,7 @@ import { defineBuiltinAuthoring } from "@takten/scene";
 import { addWfcSamples, createWfcRules } from "./sampleCommands";
 import { readWfc, type WfcDef } from "./wfcDef";
 
+export { scatterObjects } from "./editing/scatterObjects";
 export { explainTiles, generateTiles, wfcExplainInput } from "./command";
 export { addWfcSamples, createWfcRules } from "./sampleCommands";
 

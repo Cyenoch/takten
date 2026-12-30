@@ -116,6 +116,23 @@ export function stepFailure(cause: unknown, stuck: readonly Stuck[]): CommandErr
   });
 }
 
+export function assertMoveOwnership(
+  disk: Pick<ProjectDisk, "ownerOf">,
+  moves: readonly FileMove[],
+) {
+  const owned = moves.flatMap(({ from }) => {
+    const message = disk.ownerOf?.(from);
+    return message === undefined ? [] : [{ file: from, path: "", message }];
+  });
+  if (owned.length > 0) {
+    throw new CommandError({
+      code: "NOT_ALLOWED",
+      message: `cannot rename ${owned.map(({ file, message }) => `${file}: ${message}`).join("; ")}`,
+      issues: owned,
+    });
+  }
+}
+
 export function diskMoves(
   disk: Omit<ProjectDisk, "unsaved">,
   moves: readonly FileMove[],
@@ -161,17 +178,7 @@ export function diskMoves(
   };
   return {
     run() {
-      const owned = moves.flatMap(({ from }) => {
-        const message = disk.ownerOf?.(from);
-        return message === undefined ? [] : [{ file: from, path: "", message }];
-      });
-      if (owned.length > 0) {
-        throw new CommandError({
-          code: "NOT_ALLOWED",
-          message: `cannot rename ${owned.map(({ file, message }) => `${file}: ${message}`).join("; ")}`,
-          issues: owned,
-        });
-      }
+      assertMoveOwnership(disk, moves);
       const taken = moves.filter(({ from, to }) => disk.isOther(from, to));
       if (taken.length > 0) {
         throw new CommandError({

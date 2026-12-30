@@ -10,6 +10,7 @@ import {
   defineAtlasConfig,
   generateAtlasTypes,
   packAtlases,
+  planAtlasGroups,
   syncAtlasTypesFile,
 } from "../src/pluginEntry";
 
@@ -42,6 +43,41 @@ describe("createAtlasPlugin (Bun.build integration)", () => {
 
   afterAll(async () => {
     if (root) await rm(root, { recursive: true, force: true });
+  });
+
+  test("recorded atlas neighbours respect page budgets, sampling and independent unloading", async () => {
+    const input = {
+      rootDir: join(root, "public"),
+      cacheDir: join(root, "plan-cache"),
+      config: {
+        alpha: ["icons/alpha.webp"],
+        beta: ["icons/beta.webp"],
+        first: ["anim/f1.webp"],
+        second: ["anim/f2.webp"],
+      },
+    };
+    const room = { residency: "room", filter: "linear", colorSpace: "srgb" } as const;
+    const usage = {
+      residentBytes: 16384,
+      entries: {
+        alpha: room,
+        beta: room,
+        first: { ...room, filter: "nearest" },
+        second: { ...room, residency: "hud" },
+      },
+      sequences: [["alpha#0", "beta#0", "alpha#0", "first#0", "second#0"]],
+    } as const;
+    const result = await planAtlasGroups(input, usage);
+    expect(result.after.transitions).toBe(2);
+    expect(result.decisions.map((d) => d.reason)).toEqual(["joined", "filter", "residency"]);
+    expect(result.after.measured).toBeUndefined();
+    const capped = await planAtlasGroups(input, {
+      ...usage,
+      residentBytes: result.before.residentBytes,
+    });
+    expect(capped.after).toEqual(capped.before);
+    expect(capped.decisions[0]?.reason).toBe("budget");
+    expect(capped.config).toEqual(input.config);
   });
 
   test("injects virtual:atlas module, emits valid ambient .d.ts passing real tsc, and works at runtime", async () => {

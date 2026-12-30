@@ -711,6 +711,38 @@ The next step dresses the parts; what plays goes on. It is simulation state, so 
 
 For a presentation entity, set `SkinSet.set` in `app.presentation` or add an asset key such as `"SkinSet.set": { "keys": { "0": "hero/iron.skinset.json" } }` to a clip. The animation frame applies the selection before drawing. Use a single texture writer for each part.
 
+### Attachment frames
+
+Name sockets on a skin set part. For a sprite, measure from the top left of its trimmed image. For a bone, measure from the joint in local space. Angles are in radians.
+
+```json
+{
+  "parts": {
+    "hand": {
+      "texture": "hero/glove.png",
+      "sockets": { "grip": { "x": 4, "y": 8, "rotation": 0.1 } }
+    }
+  }
+}
+```
+
+```ts
+import { AttachmentSampler2D, attachmentBox2D } from "@takten/animation";
+
+const sampler = new AttachmentSampler2D(app);
+const axe = { id: "axe", socket: "grip", x: 1, order: -1 };
+const held = sampler.sample(hero, "hand", alpha, axe, frameForTexture);
+const box = attachmentBox2D(held, { width: 16, height: 40 }, 0.5, 0.9);
+```
+
+Pass `app.presentation` as the second constructor argument for a display rig. Use the renderer's interpolation `alpha`. The sprite callback receives the current texture handle and returns the original image `width` and `height`, optional `trimX` and `trimY` and, for frame-specific points, a replacement `sockets` map. The sampler reads the displayed skin and applies the anchor, sprite flips and parent transform once. For a bone, omit the callback. A missing socket reports the item's ID and requested socket.
+
+For a part already parented to the rig, call `resolveAttachment2D(frame, item)` directly with the local sockets and pivot in original pixels. Omit `frame.matrix` to keep the attachment local. Supply a matrix to transform into a different space. Use the returned `visible` and `zIndex` (host order plus item order) for drawing. The box helper converts an image with a fractional anchor into a center-rotated TSX rectangle. Apply its signed `scaleY` for reflections. For a sheared ancestor, use the full matrix to draw the quad.
+
+The game owns outfit selection, occlusion, entity creation and resource release. Sample again after a frame or skin change and after restore. Destroy the equipped view on detach or despawn. Keep gameplay choices in the World for rollback. A sampler retains no item handles. Eggsplode uses the same socket data for combat and inventory, with eyebrow clearance applied to the chosen item before sampling.
+
+See [Bind a 2D arm and rehearse an action](../../tools/editor/characters.md) for the editor workflow.
+
 ### Ragdolls
 
 ```ts
@@ -785,10 +817,13 @@ const { documents, issues } = importDragonBones({
 - Each armature becomes a prefab with its bones, sprites, meshes and inverse kinematics. It starts with its default animation.
 - Each animation becomes a clip: movement, rotation, scale, curves, displays, colours and draw order. `<armature>-rest.clip.json` is what fields return to.
 - With several skins, each becomes a skin set, the default one too.
-- Export the images as single files: an atlas of DragonBones is not read.
-- Importing again overwrites the documents. Keep your own components in a prefab that contains the imported one.
+- Supply raw atlas JSON as `atlas` to address trimmed, unrotated regions of its image, relative to the output folder. Rotated regions require a new export. Separate images also work.
+- Animated IK strength uses DragonBones percentage precision. Direction changes at keys. Frame events and sound names become ordered presentation markers, with `sound:` prefixed to sounds. Repeated names at a timestamp remain separate.
+- Set `bakeDeformationHz` explicitly to sample default-skin mesh deformations into discrete native skin keys. The importer applies offsets before bone blending, including the linear part of the slot pose. Choose a rate matching playback. Between samples the last skin holds. A bake allows up to 240 Hz, 10,000 intervals per track and a million output vertices per armature.
+- Source events follow the main, bone and display timelines in source order at equal times. Pass local marker and sound tracks in the cues option, keyed by armature and animation names. Removed clips, missing parts, shortened durations and marker ID collisions reject the conversion. Keep project components on a containing prefab and replace generated documents only after reviewing the issues.
+- A weighted sleeve sampled with DragonBonesJS 64b6c69 at 0, 0.25, 0.5 and 59/60 seconds has vertex 2 at (50, 5), (55, 7), (60, 9) and (60, 9). At the loop boundary it returns to (50, 5). For animated IK the JS adapter reads the key weight instead of the tween result, leaving a 0 → 1 test at 0 throughout. Takten interpolates the quantized source values as in the [DragonBones C++ timeline](https://github.com/DragonBones/DragonBonesCPP/blob/master/DragonBones/src/dragonBones/animation/TimelineState.cpp). Check the intended joint pose when matching the [JS player](https://github.com/DragonBones/DragonBonesJS/blob/64b6c69/DragonBones/src/dragonBones/animation/TimelineState.ts).
 
-`issues` names everything else by armature and place: skew, mesh deformation, nested armatures, bounding boxes, blend modes, colour offsets, changes of inverse kinematics, and events and sounds, which you add to the clips. Bones that do not inherit the position, rotation or scale above them get `Inherit2D`. Where such a bone is below a mirrored one, the two may differ, and the import says so.
+`issues` names everything else by armature and place: skew, unbaked mesh deformation, unsupported nested armatures, bounding boxes, blend modes and additive colour offsets. Review each location before accepting the documents. Export to frames for skew or blend fidelity and author trigger bounds separately where the exported geometry cannot be represented. Bones that do not inherit the position, rotation or scale above them get `Inherit2D`. Where such a bone is below a mirrored one, the two may differ, and the import says so.
 
 Compared with the official runtime on six of its samples, in the first 12 animations of each armature, up to 2 seconds, every fifth step: visibility, draw order and alpha were the same. Bones, pictures and meshes were the same to 0.5 pixels in `body` (bones that ignore rotation and scale, inverse kinematics, meshes of another pose), `mecha_1406`, `mecha_1502b` and `mecha_1002_101d_show`. In `mecha_1004d` and `mecha_2903`, bones are within 0.6 pixels of their place, but skewed ones have another shape. Mesh deformation is left out, so it was not compared.
 
@@ -796,4 +831,8 @@ Between two frames, the import follows the easing curve itself, and the official
 
 ### Spine
 
-The [Spine Runtimes License](https://esotericsoftware.com/spine-runtimes-license) lets others integrate or build on the runtimes only under conditions, among them that each user of the product has a Spine Editor license of their own, with an exception for licensed developers. An engine cannot promise that for its users, so it neither contains nor ports runtime code. Reading exported files without the runtimes is not mentioned there or in the [editor license](https://esotericsoftware.com/spine-editor-license), so there is no importer either.
+Takten uses rendered images and markers for authorized Spine exports. The [Spine Runtimes License](https://esotericsoftware.com/spine-runtimes-license) (November 14, 2026) requires a license for each user unless the licensed developer meets [Editor License §2](https://esotericsoftware.com/spine-editor-license) (December 11, 2026). Distribution requires the notice, and editor substitution is restricted. Takten ships no Spine decoder or runtime.
+
+Use the [PNG sequence export](https://esotericsoftware.com/spine-export) with a fixed canvas. Pass ordered frames to `imageSequenceClip` from `@takten/animation/import`. Each frame gives a texture path, a positive duration in whole milliseconds and optional marker names at its start. Save the returned clip through the ordinary clip editor. This route also accepts independently authored frames.
+
+    imageSequenceClip([{ texture: "hero/0.png", milliseconds: 70 }, { texture: "hero/1.png", milliseconds: 190, markers: ["step"] }])

@@ -1,4 +1,11 @@
 export {
+  bindLevelObjects,
+  prefabFamily,
+  type LevelRegion,
+  type LevelBinding,
+  type LevelObject,
+} from "./levelObjects";
+export {
   changedKeys,
   compareKeys,
   isObject,

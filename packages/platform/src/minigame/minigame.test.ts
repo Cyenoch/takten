@@ -476,6 +476,17 @@ describe.each(["wechat", "douyin"] as const)("%s platform", (name) => {
     });
   });
 
+  test("layers in one game share a storage handle across teardown, separate hosts stay isolated", async () => {
+    const host = fakeHost(name);
+    const first = host.start();
+    const other = host.start();
+    expect(other.storage).toBe(first.storage);
+    await Effect.runPromise(first.storage.set("profile", "ann"));
+    first.closeScope();
+    expect(await Effect.runPromise(other.storage.get("profile"))).toBe("ann");
+    expect(await Effect.runPromise(fakeHost(name).start().storage.get("profile"))).toBeNull();
+  });
+
   test("storage keeps strings, and an empty one is not a missing one", () => {
     const host = fakeHost(name);
     let infoCalls = 0;

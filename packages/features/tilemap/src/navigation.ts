@@ -1,4 +1,12 @@
-import { defineBinaryResource, defineComponent, i16, u32, u8, type EntityId } from "@takten/ecs";
+import {
+  defineBinaryResource,
+  defineComponent,
+  defineRuntimeResource,
+  i16,
+  u32,
+  u8,
+  type EntityId,
+} from "@takten/ecs";
 import type { App, Plugin } from "@takten/core";
 import { mat2d, xxHash32Words, type Mat2d, type Rect, type Vec2 } from "@takten/math";
 import {
@@ -7,6 +15,7 @@ import {
   Navigation,
   NavigationGrid,
   NavigationMesh,
+  type NavArea,
   type NavigationGridApi,
   type NavMeshFeed,
   type NavMeshSource,
@@ -45,6 +54,15 @@ const NavigationSetup = defineBinaryResource("TileNavigationSetup", {
   minY: i16(0),
   maxX: i16(-1),
   maxY: i16(-1),
+});
+
+/** Work recorded for the last step. Diagnostic only, cleared on restore. */
+export const TileGridWork = defineRuntimeResource("TileGridWork", {
+  create: () => ({ chunks: 0, rebuilds: 0 }),
+  onRestore(work) {
+    work.chunks = 0;
+    work.rebuilds = 0;
+  },
 });
 
 /** World box around the cells of some layers, for layers that do not move. */
@@ -148,50 +166,72 @@ const unionRange = (ranges: readonly ChunkRange[]): ChunkRange | undefined =>
         maxY: Math.max(...ranges.map((r) => r.maxY)),
       };
 
-/** Makes the grid cover the layers, or a part of an endless one, with cells as large as the backend was given. */
+/** A walkable empty area reserves the original floor, even after its outer walls are removed. */
+function finiteBounds(layers: readonly LiveLayer[], empty: number): Rect | undefined {
+  let box: Rect | undefined;
+  for (const layer of layers) {
+    const used =
+      empty === AREA_BLOCKED ? layer.drawnBox : unionBox(layer.authoredBox, layer.drawnBox);
+    if (used) {
+      const bounds = layer.grid.boundsOf(used.x, used.y, used.width, used.height);
+      box = unionBox(box, worldBounds(layer, bounds));
+    }
+  }
+  return box;
+}
+
+/** A changed origin or stride invalidates every cell index. Otherwise keep the dirty-chunk path. */
 function setUpGrid(
   { grid }: NavigationGridApi,
   layers: readonly LiveLayer[],
   empty: number,
   part: ChunkRange,
-): void {
+  refresh: "all" | "resized",
+  work: { rebuilds: number },
+): boolean {
   const { cellSize } = grid;
-  const cellsOf = (layer: LiveLayer): Rect | undefined => {
-    if (!layer.endless) return layer.drawnBox;
-    if (part.maxX < part.minX) return undefined;
-    return {
-      x: part.minX * CHUNK_SIZE,
-      y: part.minY * CHUNK_SIZE,
-      width: (part.maxX - part.minX + 1) * CHUNK_SIZE,
-      height: (part.maxY - part.minY + 1) * CHUNK_SIZE,
-    };
-  };
   const endless = layers.find((l) => l.endless);
-  const box = (endless ? [endless] : layers)
-    .map((layer) => {
-      const used = cellsOf(layer);
-      return (
-        used && worldBounds(layer, layer.grid.boundsOf(used.x, used.y, used.width, used.height))
-      );
-    })
-    .reduce(unionBox, undefined);
-  // Without a focus there is nothing to read of a layer without an end.
-  if (endless && !box) return;
-  // Without any tiles, the grid stays where it is.
-  if (box) {
-    grid.reset({
-      cols: Math.ceil(box.width / cellSize),
-      rows: Math.ceil(box.height / cellSize),
-      cellSize,
-      originX: box.x,
-      originY: box.y,
-    });
+  let box: Rect | undefined;
+  if (!endless) {
+    box = finiteBounds(layers, empty);
+  } else if (part.maxX >= part.minX) {
+    if (refresh === "resized") return false;
+    box = worldBounds(
+      endless,
+      endless.grid.boundsOf(
+        part.minX * CHUNK_SIZE,
+        part.minY * CHUNK_SIZE,
+        (part.maxX - part.minX + 1) * CHUNK_SIZE,
+        (part.maxY - part.minY + 1) * CHUNK_SIZE,
+      ),
+    );
   }
-  const { originX, originY } = grid;
+  // NavGrid requires positive dimensions. An empty map has a single blocked cell.
+  const cols = box ? Math.ceil(box.width / cellSize) : 1;
+  const rows = box ? Math.ceil(box.height / cellSize) : 1;
+  const originX = box?.x ?? 0;
+  const originY = box?.y ?? 0;
+  if (
+    cols !== grid.cols ||
+    rows !== grid.rows ||
+    originX !== grid.originX ||
+    originY !== grid.originY ||
+    grid.floors !== 1
+  ) {
+    grid.reset({ cols, rows, cellSize, originX, originY });
+  } else if (refresh === "resized" && box) {
+    return false;
+  }
+  work.rebuilds++;
+  if (!box) {
+    grid.setArea(0, 0, AREA_BLOCKED);
+    return true;
+  }
   const sample = sampler(layers, empty);
   grid.fill((col, row) =>
     sample(originX + (col + 0.5) * cellSize, originY + (row + 0.5) * cellSize),
   );
+  return true;
 }
 
 /** Whether a convex polygon, clockwise on screen, has a point inside or on its edge. */
@@ -242,7 +282,12 @@ function sourceReader(app: App): () => Source[] {
       const index = world.getField(e, TileLayer, "index");
       const map = world.getField(e, TileLayer, "map");
       if (map === 0 || tilemaps.isRemoved(map)) continue;
-      sources.push({ layer: tilemaps.layer(e), index, ...world.get(e, TileNavigation) });
+      sources.push({
+        layer: tilemaps.layer(e),
+        index,
+        order: world.getField(e, TileNavigation, "order"),
+        empty: world.getField(e, TileNavigation, "empty"),
+      });
     }
     return sources.sort(
       (a, b) => a.order - b.order || a.index - b.index || a.layer.entity - b.layer.entity,
@@ -255,117 +300,97 @@ export const tilemapNavigationPlugin: Plugin = {
   name: "tilemap.navigation",
   requires: ["tilemap", "navigation"],
   build(b) {
-    b.component(TileNavigation).resource(NavigationSetup);
+    b.component(TileNavigation).resource(NavigationSetup, TileGridWork);
 
-    // Before the first agent walks. Changes to areas made later in the game stay, until other layers come.
-    b.system("first", "tilemap.navigationSetup", (app) => {
-      const { world } = app;
-      const { areas } = app.get(Navigation);
-      const setup = world.resource(NavigationSetup);
-      const readSources = sourceReader(app);
-      const focusRanges = focusReader(world);
-      /** Moves the part of an endless layer that the grid covers, when a focus is about to leave it. */
-      const follow = (layer: LiveLayer | undefined): boolean => {
-        const wanted = layer && unionRange(focusRanges(layer));
-        if (!wanted) return false;
-        const covered =
-          isInRange(setup, wanted.minX, wanted.minY) && isInRange(setup, wanted.maxX, wanted.maxY);
-        if (covered) return false;
-        // One chunk more on every side, so that it does not move with every border that is crossed.
-        Object.assign(setup, grownRange(wanted, 1));
-        return true;
-      };
-      return () => {
-        const sources = readSources();
-        const words = sources.flatMap(({ layer, order, empty }) => [
-          layer.entity,
-          layer.map,
-          layer.index,
-          order,
-          empty,
-        ]);
-        const hash = words.length === 0 ? 0 : xxHash32Words(Uint32Array.from(words)) || 1;
-        const onGrid = app.tryGet(NavigationGrid) !== undefined;
-        const moved = onGrid && follow(sources.find((s) => s.layer.endless)?.layer);
-        if (hash === setup.layers && !moved) return;
-        const hadSources = setup.layers !== 0;
-        setup.layers = hash;
-        for (const { layer } of sources) {
-          for (const { area, cost = 1, layers = 1 } of layer.tileset.areas) {
-            areas.set(area, { cost, layers });
-          }
-        }
-        const grid = app.tryGet(NavigationGrid);
-        if (grid) {
-          if (sources.length > 0) {
-            setUpGrid(
-              grid,
-              sources.map((s) => s.layer),
-              sources[0]?.empty ?? AREA_BLOCKED,
-              setup,
-            );
-          } else if (hadSources) {
-            grid.grid.fill(() => AREA_BLOCKED);
-          }
-        }
-      };
-    });
-
-    b.system(TILEMAP_PHASE, "tilemap.navigation", (app) => {
-      const readSources = sourceReader(app);
-      const mesh = app.tryGet(NavigationMesh);
-      if (mesh) {
-        mesh.addFeed(meshFeed(readSources, focusReader(app.world)));
-        return () => {};
-      }
-
-      const dirty = app.world.resource(DirtyChunks);
-      const setup = app.world.resource(NavigationSetup);
-      return () => {
-        if (dirty.count === 0 && !dirty.all) return;
-        const sources = readSources();
-        if (sources.length === 0) {
-          if (setup.layers !== 0) {
-            setup.layers = 0;
-            app.get(NavigationGrid).grid.fill(() => AREA_BLOCKED);
-          }
-          return;
-        }
-        const layers = sources.map((s) => s.layer);
-        const sample = sampler(layers, sources[0]?.empty ?? AREA_BLOCKED);
-        const { grid } = app.get(NavigationGrid);
-        const update = ({ x, y, width, height }: Rect) => {
-          const { cols, rows, cellSize, originX, originY } = grid;
-          const toCol = (v: number) => Math.floor((v - originX) / cellSize);
-          const toRow = (v: number) => Math.floor((v - originY) / cellSize);
-          for (
-            let row = Math.max(0, toRow(y));
-            row <= Math.min(rows - 1, toRow(y + height));
-            row++
-          ) {
-            for (
-              let col = Math.max(0, toCol(x));
-              col <= Math.min(cols - 1, toCol(x + width));
-              col++
-            ) {
-              const cell = row * cols + col;
-              grid.setArea(col, row, sample(grid.centerX(cell), grid.centerY(cell)));
-            }
-          }
-        };
-        if (dirty.all) {
-          update({ x: -1e9, y: -1e9, width: 2e9, height: 2e9 });
-          return;
-        }
-        for (let i = 0; i < dirty.count; i++) {
-          const layer = layers.find((l) => l.entity === dirty.layer.get(i));
-          const chunk = layer?.chunk(dirty.cx.get(i), dirty.cy.get(i));
-          if (layer && chunk) update(worldBounds(layer, chunk.bounds));
-        }
-      };
-    });
+    // Agents steer during update. Recheck after its deferred commands have been applied.
+    b.system("first", "tilemap.navigationSetup", (app) => navigationSync(app, "first"));
+    b.system(TILEMAP_PHASE, "tilemap.navigation", (app) => navigationSync(app, TILEMAP_PHASE));
   },
 };
+
+function navigationSync(app: App, phase: "first" | typeof TILEMAP_PHASE) {
+  const { world } = app;
+  const { areas } = app.get(Navigation);
+  const work = world.getResource(TileGridWork);
+  const setup = world.resource(NavigationSetup);
+  const readSources = sourceReader(app);
+  const focusRanges = focusReader(world);
+  /** Moves the part of an endless layer that the grid covers, when a focus is about to leave it. */
+  const follow = (layer: LiveLayer | undefined): boolean => {
+    const wanted = layer && unionRange(focusRanges(layer));
+    if (!wanted) {
+      if (setup.maxX < setup.minX) return false;
+      Object.assign(setup, { minX: 0, minY: 0, maxX: -1, maxY: -1 });
+      return true;
+    }
+    const covered =
+      isInRange(setup, wanted.minX, wanted.minY) && isInRange(setup, wanted.maxX, wanted.maxY);
+    if (covered) return false;
+    // One chunk more on every side, so that it does not move with every border that is crossed.
+    Object.assign(setup, grownRange(wanted, 1));
+    return true;
+  };
+  const api = app.tryGet(NavigationGrid);
+  const dirty = world.resource(DirtyChunks);
+  if (phase === TILEMAP_PHASE) {
+    app.tryGet(NavigationMesh)?.addFeed(meshFeed(readSources, focusRanges));
+  }
+  return () => {
+    if (phase === "first") {
+      work.rebuilds = 0;
+      work.chunks = 0;
+    }
+    const sources = readSources();
+    const words = sources.flatMap(({ layer, order, empty }) => [
+      layer.entity,
+      layer.map,
+      layer.index,
+      order,
+      empty,
+    ]);
+    const hash = words.length === 0 ? 0 : xxHash32Words(Uint32Array.from(words)) || 1;
+    const changed = hash !== setup.layers;
+    const moved = api && follow(sources.find((s) => s.layer.endless)?.layer);
+    const replaced = phase === TILEMAP_PHASE && dirty.all;
+    if (changed || replaced) {
+      setup.layers = hash;
+      const definitions = new Map<number, NavArea>();
+      for (const { layer } of sources) {
+        for (const { area, cost = 1, layers = 1 } of layer.tileset.areas) {
+          definitions.set(area, { cost, layers });
+        }
+      }
+      areas.replaceTerrain(definitions);
+    }
+    if (!api || (!changed && sources.length === 0)) return;
+    const full = changed || moved || replaced;
+    if (!full && (phase === "first" || dirty.count === 0)) return;
+    const layers = sources.map((s) => s.layer);
+    const empty = sources[0]?.empty ?? AREA_BLOCKED;
+    if (setUpGrid(api, layers, empty, setup, full ? "all" : "resized", work)) return;
+    const sample = sampler(layers, empty);
+    const { grid } = api;
+    const update = ({ x, y, width, height }: Rect) => {
+      const { cols, rows, cellSize, originX, originY } = grid;
+      const toCol = (v: number) => Math.floor((v - originX) / cellSize);
+      const toRow = (v: number) => Math.floor((v - originY) / cellSize);
+      for (let row = Math.max(0, toRow(y)); row <= Math.min(rows - 1, toRow(y + height)); row++) {
+        for (let col = Math.max(0, toCol(x)); col <= Math.min(cols - 1, toCol(x + width)); col++) {
+          const cell = row * cols + col;
+          grid.setArea(col, row, sample(grid.centerX(cell), grid.centerY(cell)));
+        }
+      }
+    };
+    for (let i = 0; i < dirty.count; i++) {
+      const layer = layers.find((l) => l.entity === dirty.layer.get(i));
+      const chunk = layer?.chunk(dirty.cx.get(i), dirty.cy.get(i));
+      if (layer && chunk) {
+        update(worldBounds(layer, chunk.bounds));
+        work.chunks++;
+      }
+    }
+  };
+}
 
 function meshFeed(
   readSources: () => readonly Source[],

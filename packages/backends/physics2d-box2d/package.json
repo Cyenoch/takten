@@ -10,6 +10,10 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./testing/device": {
+      "types": "./src/testing/deviceScene.ts",
+      "default": "./src/testing/deviceScene.ts"
+    },
     "./testing": {
       "types": "./src/testing/index.ts",
       "default": "./src/testing/index.ts"

@@ -1,7 +1,7 @@
 import type { Effect } from "effect";
 
 import type { WebGL2Problem } from "../graphics";
-import type { ConfirmType, DeviceTier } from "../types";
+import type { ConfirmType, DeviceTier, LoadedImage } from "../types";
 
 /** The part of `wx` / `tt` this package calls. Both hosts share these names. */
 
@@ -256,10 +256,20 @@ export interface HostGamepadEvent {
   readonly gamepad?: HostGamepadLike;
 }
 
+/** Both hosts decode a texture source, with event listeners on Douyin and callbacks on WeChat. */
+type HostImage = LoadedImage["source"] & {
+  readonly width: number;
+  readonly height: number;
+  src: string;
+} & (
+    | { addEventListener(type: "load" | "error", listener: () => void): void }
+    | { onload: (() => void) | null; onerror: (() => void) | null }
+  );
+
 export interface MiniGameApi {
   /** The first call returns the on-screen canvas, later calls return offscreen ones. */
   createCanvas(): HTMLCanvasElement;
-  createImage(): HTMLImageElement;
+  createImage(): HostImage;
   createInnerAudioContext(): HostInnerAudio;
   /** Douyin's typings say it returns nothing; its documentation shows a SocketTask. */
   connectSocket(options: {

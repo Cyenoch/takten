@@ -245,6 +245,11 @@ export function discoverPublishablePackages(stageDir = STAGE_DIR): readonly Publ
 
     const absManifest = join(REPO_ROOT, relManifest);
     const manifest = JSON.parse(readFileSync(absManifest, "utf8")) as SourceManifest;
+    // The in-repo device check shares engine fixtures through source package resolution.
+    // Exclude those entry points before computing both build paths and the staged manifest.
+    const exports = Object.fromEntries(
+      Object.entries(manifest.exports ?? {}).filter(([key]) => key !== "./testing/device"),
+    );
     const slug = slugOf(manifest.name);
     const dir = dirname(absManifest);
 
@@ -253,7 +258,7 @@ export function discoverPublishablePackages(stageDir = STAGE_DIR): readonly Publ
       slug,
       dir,
       relDir,
-      manifest,
+      manifest: { ...manifest, exports },
       stageDir: join(stageDir, slug),
       rootDir: PKG_ROOT_DIR_PACKAGES.has(manifest.name) ? "pkg" : "src",
       runtimeEnv: BUN_ENGINE_PACKAGES.has(manifest.name) ? "bun" : "universal",

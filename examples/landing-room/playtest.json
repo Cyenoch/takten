@@ -1,0 +1,54 @@
+{
+  "seed": 7,
+  "player": "player",
+  "spawn": "spawn",
+  "camera": "camera",
+  "enemy": "Enemy",
+  "movement": { "rate": 60, "speed": 180, "gravity": 1440, "jumpVelocity": -408 },
+  "targets": [
+    {
+      "id": "ledge",
+      "color": "55d59e",
+      "runs": [
+        {
+          "wait": 3,
+          "move": -26,
+          "jumps": [1],
+          "steps": 48
+        }
+      ]
+    },
+    {
+      "id": "lift",
+      "color": "f1bd54",
+      "period": 96,
+      "runs": [
+        {
+          "wait": 20,
+          "move": 27,
+          "jumps": [1],
+          "steps": 48
+        },
+        {
+          "wait": 60,
+          "move": 27,
+          "jumps": [1],
+          "steps": 48
+        }
+      ]
+    },
+    {
+      "id": "loft",
+      "color": "aa8aff",
+      "doubleJump": true,
+      "runs": [
+        {
+          "wait": 3,
+          "move": 41,
+          "jumps": [1, 18],
+          "steps": 56
+        }
+      ]
+    }
+  ]
+}

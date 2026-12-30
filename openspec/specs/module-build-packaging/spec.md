@@ -1025,3 +1025,96 @@ A build SHALL support a two-kilometre square with a 500 by 500 cell fixed height
 
 - **WHEN** terrain, buildings and rock formations produce many contour and detail vertices at shared elevations
 - **THEN** a map reopened from the compact asset recovers each original coordinate and triangle at the authored sampling density
+
+### Requirement: Compiled public region origins
+
+Region-enabled builds SHALL derive each target's public API origin, approved room origins and route prefixes from the selected project revision. Tools SHALL normalize trusted addresses and reject ambiguous or unsafe entries. Production clients SHALL accept only complete addresses matching the compiled set. Only isolated loopback development and tests may use plaintext origins.
+
+#### Scenario: Build clients without a runtime URL parser
+
+- **WHEN** Web, WeChat and Douyin select the same region with one HTTPS API origin and two WSS origins, including a nondefault port
+- **THEN** all three agree on canonical addresses and can validate the exact encoded room path even when the mini-game runtime lacks a URL parser
+- **AND** a lookalike domain, extra path, query, fragment, user information or alternate port fails before sending credentials
+
+#### Scenario: Reject a bad public declaration
+
+- **WHEN** a candidate contains a duplicate region, ambiguous host, malformed port, wildcard, plaintext production origin or empty WSS list
+- **THEN** CLI and MCP checks name the revision, target, region, file and field and the previous complete release remains available
+
+#### Scenario: Qualify mini-game domains independently
+
+- **WHEN** a mini-game target has HTTPS registration evidence alone
+- **THEN** the report identifies missing WSS evidence for that target and cannot claim an approved socket path from a successful Web build or another host
+
+### Requirement: Separate regional public and secret configuration
+
+Only approved public fields SHALL reach the client manifest. The server SHALL check deployed origins against the compiled region and validate separate redacted signing configuration before serving. Configuration diagnostics SHALL identify the missing or invalid field and omit its sensitive value.
+
+#### Scenario: Build and start with separate configuration
+
+- **WHEN** a project builds with server credentials available and starts with a mismatched regional room origin, a missing key ID, identical signing keys, a short or placeholder secret or a partial provider pair
+- **THEN** startup fails at the named setting before admission, and bundles, generated references, diagnostics and logs contain no credential values
+
+#### Scenario: Use a local starter and a production game
+
+- **WHEN** the starter uses its same-origin Web proxy and an explicit headless test origin, then a regional client is built for release
+- **THEN** local requests reach the intended loopback service and the release contains only selected public endpoints with no dev override or server imports
+
+### Requirement: Manifest-bound bundled room container export
+
+An opted-in bundled JavaScript server build SHALL publish a self-contained Docker context with its server manifest, named script, complete runtime file inventory, Dockerfile, ignore rules, runtime configuration reference and generic stop settings. Every payload SHALL be attributable to one saved revision with a canonical relative path, exact size and digest.
+
+#### Scenario: Rebuild a spatial server
+
+- **WHEN** the same saved project with a migration, authored scenes, navigation and a WASM solver is exported twice
+- **THEN** the two contexts agree byte for byte, the entry command names the manifest script, each runtime file is accounted for once and the migration and physical identities match the ordinary server release
+- **AND** totals include the templates and manifest separately from the runtime payload
+
+#### Scenario: Refuse an incomplete or unsafe context
+
+- **WHEN** a runtime file is absent, changed, duplicated, linked outside staging or dependent on a workspace install, or a generation is cancelled while publishing
+- **THEN** the export fails with dependency or cancellation context, releases its staging resources and preserves the previous complete output
+
+### Requirement: Isolated non-root room image
+
+The generated image SHALL run the declared script with a pinned Bun runtime as a non-root user. It SHALL contain only the allowed runtime closure and permit cold room creation without workspace files, preloaded caches, automatic package installation or outbound downloads. Secret values and deployment-specific routing SHALL stay outside the generated context.
+
+#### Scenario: Create the first room from a clean image
+
+- **WHEN** a clean runtime receives its configured environment and a writable data mount, then admits two authenticated clients
+- **THEN** the process runs with a nonzero user ID, the first room resolves the expected collision, navigation and solver data, and the first committed step agrees with the same server bundle outside the image
+- **AND** the image contains no project checkout, dependency tree, development key, private map or client-only asset
+
+#### Scenario: Detect a bad mount or missing configuration
+
+- **WHEN** the runtime lacks a required secret or cannot write the configured database location
+- **THEN** startup fails before admission with the failing setting or path and no credential disclosure
+
+### Requirement: Container health and bounded stop contract
+
+The generated health probe SHALL observe liveness at the effective port. The container SHALL deliver SIGTERM to the server process and provide a stop allowance covering the documented drain, settlement and cleanup budgets. Readiness SHALL be observed independently of liveness.
+
+#### Scenario: Drain an active image
+
+- **WHEN** a running image receives SIGTERM during a match on a nondefault port
+- **THEN** readiness becomes unavailable while the liveness probe succeeds, new matches are refused and the active room can finish
+- **AND** the committed result survives restart, the process exits within its allowance and the previous listener is released
+
+#### Scenario: Exceed a settlement deadline
+
+- **WHEN** a persistence operation cannot finish inside its settlement budget
+- **THEN** the owner reports a timed-out settlement within the stop allowance and the qualification record cannot indicate a clean shutdown
+
+### Requirement: Host qualification for recorded 2D workloads
+
+Release evidence SHALL separate builds, headless execution, emulators and physical runs for Web, WeChat and Douyin. Each target SHALL have a versioned budget declared before collection and a verdict per metric. Missing required evidence or changed comparability inputs SHALL prevent a passing qualification.
+
+#### Scenario: Compare like devices
+
+- **WHEN** a candidate exceeds its declared frame tail, memory, first-input or startup limit on a required phone while both mini-game builds succeed
+- **THEN** the result identifies the failing device, metric, actual value and budget, preserving other hosts’ independent results
+
+#### Scenario: Resume through repeated rounds
+
+- **WHEN** a device runs ten minutes and 20 room transitions including loss of connectivity, recovery and host suspend
+- **THEN** the report records stable resource counts after teardown, one input and audio resumption per cycle, memory trends, failed or missing observations and the matching recording

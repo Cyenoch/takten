@@ -204,6 +204,7 @@ export function serveMcpEffect(
             "impact",
             "run",
             "run_start",
+            "playtest",
             "screenshot",
             "check",
             "audit_render",

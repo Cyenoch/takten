@@ -708,6 +708,16 @@ The defaults are `--size 1920x1080` and `--seed 2026`. The CLI and editor export
 
 The game starts at step zero in isolated storage. The exporter runs every step through the last one before handoff, including steps between output pictures. The MP4 contains H.264 video in BT.709 and 48 kHz stereo AAC. Use `--json` for the selected revision, launch, frame and sample counts, each picture's step and state hash, and each audio source's scheduled step and sample. Interrupting a capture removes its temporary files.
 
+### Verify a 2D platform room
+
+Run `takten playtest [dir] --json` or call MCP `playtest`. Both read [playtest.json](../../../examples/landing-room/playtest.json) from the same snapshot as the game. Use `--mode inspect` to get the request and revision. Pass `--source` and `--expected-revision` to pin the next operation. The MCP fields are `source` and `expectedRevision`.
+
+The default `search` starts each candidate from spawn using the game's `move.left`, `move.right` and `jump` bindings. Use `--target ledge --claim 33` to verify the first step of a three-step landing. A `witnessed` goal includes actual contact steps, input, verified replay, hashes and Web screenshots at spawn and landing. Decode `attempts[].recording` and `images[].png` from base64. Keep recordings and receipts outside the project. Replay a recording against its original revision with `takten replay file.replay [dir] --expected-revision <revision> --json`.
+
+Read `result.verdict` on CLI and `structuredContent.verdict` on MCP. A successful tool call can report a failed goal. `failed` identifies a reproducible miss or contradiction. `--mode finite` restricts the model to the exact declared candidates and can prove `impossible-within-list` after exhausting them. `--mode headless` omits required visual evidence, so the report stays `incomplete`. The same verdict covers missing captures, unavailable replay, or exhaustion of the shared search budget (512 steps by default, `--budget` up to 2048) or the 8 MiB encoded artifact limit. See the [reference room and repair exercise](../../../examples/landing-room/README.md).
+
+The room declares the fixed step rate, horizontal speed, gravity and jump velocity. `attempts[].controls` records a fresh replay up to each claimed jump with that press omitted. Those steps count toward the same budget. A lift must move up one pixel per step, reverse halfway through its declared period and return to its starting position before the report confirms its phase. Each checkpoint's `visible` list identifies the submitted entity, projected pixel and matching colour for the target and patrolling enemies.
+
 ### Scripted screenshots and `@takten/build/play`
 
 `takten screenshot ./shots/arena.ts` (or `takten screenshot [dir] --script ./shots/arena.ts --out-dir ./artifacts`) runs a strongly-typed TypeScript scenario against `PlayedGame`:

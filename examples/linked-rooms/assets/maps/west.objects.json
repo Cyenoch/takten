@@ -1,0 +1,68 @@
+{
+  "name": "west",
+  "x": 0,
+  "y": 0,
+  "width": 176,
+  "height": 192,
+  "region": "west",
+  "depth": 0,
+  "data": {},
+  "layerData": {},
+  "objects": [
+    {
+      "layer": "Things",
+      "layersBelow": 0,
+      "id": "hero",
+      "pivot": [0.5, 0.5],
+      "name": "",
+      "type": "Spawn",
+      "shape": "rectangle",
+      "x": 44,
+      "y": 96,
+      "width": 16,
+      "height": 16,
+      "rotation": 0,
+      "points": [],
+      "tile": "",
+      "visible": true,
+      "tint": 4294967295,
+      "data": {}
+    },
+    {
+      "layer": "Things",
+      "layersBelow": 0,
+      "id": "plate",
+      "pivot": [0.5, 0.5],
+      "name": "",
+      "type": "Switch",
+      "shape": "rectangle",
+      "x": 110,
+      "y": 96,
+      "width": 16,
+      "height": 16,
+      "rotation": 0,
+      "points": [],
+      "tile": "",
+      "visible": true,
+      "tint": 4294967295,
+      "data": {
+        "target": {
+          "levelIid": "east",
+          "entityIid": "gate",
+          "layerIid": "east-objects"
+        }
+      }
+    }
+  ],
+  "imported": {
+    "source": "maps/rooms.ldtk",
+    "baseline": "c83fc2d529097f0ccf2fb290f055eeb72b3bd26ee7f5676c40666089eaa9ff22",
+    "coverage": {
+      "version": 1,
+      "status": "exact",
+      "sources": ["maps/rooms.ldtk"],
+      "conversions": [],
+      "differences": []
+    }
+  }
+}

@@ -657,8 +657,12 @@ export class TilemapsService implements TilemapsApi {
 
   replaceTileSet(path: string, def: TileSetDef): void {
     this.tilesets.replace(path, () => this.readTileSet(new DataReader(def, `"${path}"`)));
-    for (const [entity, layer] of this.live) {
-      if (layer.source.tileset !== path) continue;
+    // A restored layer can own committed ground before its first live read.
+    for (let i = this.layerOf.count() - 1; i >= 0; i--) {
+      const entity = this.layerOf.seek(i);
+      const { map, index } = this.app.world.get(entity, TileLayer);
+      if (map === 0 || this.isRemoved(map) || this.maps.get(map)?.layers[index]?.tileset !== path)
+        continue;
       this.live.delete(entity);
       this.contentChanged(entity);
     }

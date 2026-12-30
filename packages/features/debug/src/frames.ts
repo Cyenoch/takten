@@ -43,6 +43,8 @@ export interface FrameRecord {
 
 /** Detached spatial frame record assembled on request from preallocated `FrameHistory` columns. */
 export interface FrameRecord3D {
+  readonly deviceGeneration: number;
+  readonly simulationMs: number;
   readonly frame: number;
   readonly step: number;
   readonly stepCount: number;
@@ -66,6 +68,7 @@ export interface FrameRecord3D {
 }
 
 export interface FrameProvenanceInput {
+  readonly simulationMs?: number;
   readonly epoch: number;
   readonly timestampMs: number;
   readonly cycleId?: number;
@@ -107,6 +110,7 @@ export class FrameHistory {
   private readonly stepCounts: Uint16Array;
   private readonly intervals: Float32Array;
   private readonly cpus: Float32Array;
+  private readonly simulation: Float32Array;
   private readonly staleFlags: Uint8Array;
   private readonly epochs: Uint32Array;
   private readonly timestamps: Float64Array;
@@ -145,6 +149,7 @@ export class FrameHistory {
     this.stepCounts = new Uint16Array(capacity);
     this.intervals = new Float32Array(capacity);
     this.cpus = new Float32Array(capacity);
+    this.simulation = new Float32Array(capacity);
     this.staleFlags = new Uint8Array(capacity);
     this.epochs = new Uint32Array(capacity);
     this.timestamps = new Float64Array(capacity);
@@ -256,14 +261,20 @@ export class FrameHistory {
     this.stepCounts[slot] = stepCount;
     this.intervals[slot] = intervalMs;
     this.cpus[slot] = cpuMs;
+    this.simulation[slot] = provenance?.simulationMs ?? 0;
     this.staleFlags[slot] = 0;
     this.epochs[slot] = provenance?.epoch ?? 0;
     this.timestamps[slot] = provenance?.timestampMs ?? 0;
     this.cycleIds[slot] = provenance?.cycleId ?? -1;
-    this.gpuTimes[slot] = provenance?.gpuMs ?? Number.NaN;
+    const gpu = provenance?.gpuMs;
+    this.gpuTimes[slot] = gpu !== undefined && gpu >= 0 && Number.isFinite(gpu) ? gpu : Number.NaN;
     this.gpuGenerations[slot] = provenance?.deviceGeneration ?? 0;
     this.gpuReasons[slot] =
-      provenance?.gpuMs !== undefined ? undefined : provenance?.gpuUnavailable;
+      gpu === undefined
+        ? provenance?.gpuUnavailable
+        : Number.isNaN(this.gpuTimes[slot])
+          ? "invalid"
+          : undefined;
     this.owners[slot] = provenance?.owner ?? "manual";
     this.requests[slot] = provenance?.frameRequests ?? 0;
     this.appFrameCounts[slot] = provenance?.appFrames ?? 1;
@@ -405,6 +416,9 @@ export class FrameHistory {
     const resources: RenderResources = storedResources
       ? {
           deviceGeneration: storedResources.deviceGeneration,
+          ...(storedResources.estimatedPeakBytes !== undefined && {
+            estimatedPeakBytes: storedResources.estimatedPeakBytes,
+          }),
           targets: { ...storedResources.targets },
           framebuffers: { ...storedResources.framebuffers },
           materials: { ...storedResources.materials },
@@ -441,6 +455,8 @@ export class FrameHistory {
 
     return {
       frame: id,
+      deviceGeneration: this.gpuGenerations[s]!,
+      simulationMs: this.simulation[s]!,
       step: this.steps[s] as number,
       stepCount: this.stepCounts[s] as number,
       epoch: this.epochs[s] as number,
@@ -489,6 +505,7 @@ export class FrameHistory {
 
   /** Index (`0 .. length - 1`) of a frame id, or `-1` if it was overwritten. */
   indexOfId(id: number): number {
+    if (!Number.isSafeInteger(id)) return -1;
     const index = id - (this.count - this.filled);
     return index >= 0 && index < this.filled ? index : -1;
   }
@@ -530,6 +547,12 @@ export class FrameHistory {
       if (v > max) max = v;
     }
     return max;
+  }
+
+  /** Export only this frame's columns. Computing rolling means here would scan the ring per row. */
+  costsAt(index: number): number[] {
+    const base = this.slot(index) * this.entryCount;
+    return Array.from(this.entryMs.subarray(base, base + this.entryCount));
   }
 
   /** Systems and frame callbacks for frame `index`, slowest first, with their usual per-frame cost. */

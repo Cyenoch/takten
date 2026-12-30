@@ -200,9 +200,22 @@ test("enginePlay validates the complete call before advancing or emitting action
       Effect.scoped(
         Effect.gen(function* () {
           const platform = headlessForTests({}, yield* Scope.Scope);
-          yield* play(gameModule, start, { contentHash: "c", codeHash: "k" }, 9).pipe(
+          let viewportOfInput: (() => ReturnType<typeof platform.getViewport>) | undefined;
+          const capture: GameModule = {
+            ...gameModule,
+            configure(options, launch) {
+              return Effect.gen(function* () {
+                const owner = yield* Platform;
+                viewportOfInput = () => owner.input.getViewport();
+                return yield* gameModule.configure(options, launch);
+              });
+            },
+          };
+          yield* play(capture, start, { contentHash: "c", codeHash: "k" }, 9).pipe(
             Effect.provideService(Platform, platform),
           );
+          platform.setViewport({ width: 412, height: 736, devicePixelRatio: 2 });
+          expect(viewportOfInput!()).toBe(platform.getViewport());
           const frames = async (input: unknown, n: number) =>
             JSON.parse(await globals.enginePlay!("frames", [input, n]));
           const inputBlocks = [

@@ -1,0 +1,14 @@
+{
+  "grid": {
+    "shape": "square",
+    "width": 12,
+    "height": 12
+  },
+  "sources": {
+    "1": {
+      "texture": "fields.png",
+      "columns": 5,
+      "rows": 1
+    }
+  }
+}

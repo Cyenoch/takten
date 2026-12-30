@@ -1,11 +1,12 @@
 import { xxHash32Words, type EntityId } from "@takten/ecs";
 import { Camera2D } from "@takten/camera";
-import { AmbientLight2D, LightOccluder2D, PointLight2D } from "@takten/light2d";
+import { AmbientLight2D, LightOccluder2D, PointLight2D, SpriteNormal } from "@takten/light2d";
 import { ParticleEmitter, Particles, particlesPlugin } from "@takten/particles";
 import {
   Bloom,
   BlendMode,
   ColorAdjust,
+  defineLayers,
   defineShader,
   Material,
   RenderTarget2D,
@@ -28,6 +29,7 @@ const [WIDTH, HEIGHT] = [1280, 720];
 
 const PULSE = defineShader({
   name: "pulse",
+  spriteBatch: "mixed",
   uniforms: { amount: "float", color: "vec3" },
   fragment: `vec4 effect(vec2 uv) {
   vec4 c = source(uv);
@@ -44,6 +46,7 @@ interface Stress {
   /** How many of the sprites have a custom shader; with `mixed` they are spread evenly between the others. */
   readonly shaded?: number;
   readonly mixed?: boolean;
+  readonly independent?: boolean;
   /** Those with a shader have two image files in turn, so that no two neighbours can be drawn together. */
   readonly twoImages?: boolean;
   /** 2,000 particles and bloom. */
@@ -72,14 +75,18 @@ async function stress(options: Stress) {
   s.render.setQuality("high");
   const every = shaded > 0 ? Math.floor(count / shaded) : 0;
   const x = (i: number, step: number) => (i * 67 + step * ((i % 5) + 1)) % WIDTH;
+  const treatment = options.independent
+    ? defineShader({ ...PULSE, name: "separate-pulse", spriteBatch: undefined })
+    : PULSE;
+  const handle = shaded ? shaderHandle(s.assets, treatment) : 0;
   const moving: EntityId[] = [];
   for (let i = 0; i < count; i++) {
     const custom = mixed ? i % every === 0 : i < shaded;
     const image = i % 2 && (!custom || twoImages) ? "white" : "quad";
     const e = s.sprite(image, x(i, 0), (i * 31) % HEIGHT, 16, 16, tiles ? 1 : 0);
     if (custom) {
-      s.world.add(e, Material, { shader: shaderHandle(s.assets, PULSE) });
-      setUniforms(s.world, e, Material, PULSE, { amount: (i % 10) / 10, color: [1, 0.5, 0] });
+      s.world.add(e, Material, { shader: handle });
+      setUniforms(s.world, e, Material, treatment, { amount: (i % 10) / 10, color: [1, 0.5, 0] });
     }
     moving.push(e);
   }
@@ -408,7 +415,430 @@ async function shadedRuns() {
   s.dispose();
 }
 
+/** The ECS changes only Material, leaving the same texture, transform and sprite in place. */
+async function switchTreatment() {
+  const s = await makeApp(128, 64);
+  const { world, assets } = s;
+  try {
+    const e = s.sprite("white", 64, 32, 80, 60);
+    const white = assets.texture("white");
+    const mask = assets.texture("frame");
+    const full = shaderHandle(assets, PLAIN);
+    const masked = shaderHandle(assets, maskProgram);
+    world.add(e, Material, { shader: full, map: white });
+    setUniforms(world, e, Material, PLAIN, { strength: 1 });
+    await Effect.runPromise(assets.whenLoaded());
+    const sample = async () => {
+      s.frame();
+      return (await s.pixels("display")).at(64, 32);
+    };
+    s.frame();
+    const original = await sample();
+    world.set(e, Material, { shader: masked });
+    setUniforms(world, e, Material, maskProgram, { opacity: 1, tint: [1, 0, 0] });
+    const changed = await sample();
+    world.set(e, Material, { map: mask });
+    const cut = await sample();
+    check(
+      "program and map edits take effect on the next frame",
+      close(
+        [original, changed, cut],
+        [
+          [255, 255, 255],
+          [255, 0, 0],
+          [0, 0, 0],
+        ],
+      ),
+      { original, changed, cut },
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
+async function mixedWork() {
+  const measure = async (shaded: number, extra: Partial<Stress> = {}) => {
+    const { s, move } = await stress({ sprites: 4000, effects: true, shaded, ...extra });
+    const stop = s.render.collectStats();
+    const counter = new GpuWorkCounter();
+    try {
+      for (let i = 0; i < 90; i++) {
+        move();
+        s.app.frame(0);
+      }
+      counter.take();
+      s.render.requestFrameDiagnostic();
+      move();
+      s.app.frame(0);
+      const calls = counter.take().draws;
+      const { draws, drawn, vertices, uploadBytes } = s.render.stats;
+      const report = s.render.consumeFrameDiagnostic()!;
+      check(
+        `mixed ${shaded} ${JSON.stringify(extra)}: backend draws`,
+        calls === draws && calls > 0 && drawn >= 4000,
+        { calls, draws, drawn, vertices, uploadBytes, breaks: report.batchBreaks.length },
+      );
+      const pixels = (await s.pixels()).all();
+      return { draws, pixels };
+    } finally {
+      counter.stop();
+      stop();
+      s.dispose();
+    }
+  };
+  const contiguous = await measure(500);
+  const mixed = await measure(500, { mixed: true });
+  const independent = await measure(500, { mixed: true, independent: true });
+  const single = await measure(2000);
+  const two = await measure(2000, { twoImages: true });
+  const reference = await measure(2000, { twoImages: true, independent: true });
+  const equal = (a: Uint8ClampedArray, b: Uint8ClampedArray) =>
+    a.every((v, i) => Math.abs(v - b[i]!) <= 1);
+  check(
+    `every eighth: ${mixed.draws} vs ${contiguous.draws} draws`,
+    mixed.draws <= contiguous.draws + 32,
+    { independent: independent.draws },
+  );
+  check(`two sources: ${two.draws} vs ${single.draws} draws`, two.draws <= single.draws + 8, {
+    independent: reference.draws,
+  });
+  check(
+    "interleaved and alternating inputs match individual ordered shaders",
+    equal(mixed.pixels, independent.pixels) && equal(two.pixels, reference.pixels),
+    {},
+  );
+}
+
+const maskProgram = defineShader({
+  name: "ordered-mask",
+  spriteBatch: "mixed",
+  uniforms: { opacity: "float", tint: "vec3" },
+  fragment: `vec4 effect(vec2 uv) {
+    if (uv.y < 0.08) discard;
+    return source(uv) * vec4(tint,1.0) * (opacity * map(uv).a);
+  }`,
+  wgsl: `fn effect(uv: vec2<f32>) -> vec4<f32> {
+    if (uv.y < 0.08) { discard; }
+    return source(uv) * vec4<f32>(tint,1.0) * (opacity * map(uv).a);
+  }`,
+});
+
+export async function coverageCost() {
+  const s = await makeApp(WIDTH, HEIGHT);
+  const { world, assets } = s;
+  s.render.setQuality("high");
+  const floor = s.sprite("white", WIDTH / 2, HEIGHT / 2, WIDTH, HEIGHT);
+  world.add(floor, SpriteNormal, { texture: assets.texture("slopes") });
+  const lamp = world.spawn();
+  addTransform(world, lamp, { x: 480, y: 360 });
+  world.add(lamp, PointLight2D, { range: 660, energy: 0.6 });
+  const front = s.sprite("white", WIDTH / 2, HEIGHT / 2, 640, 360, 0, { zIndex: 1, alpha: 0.75 });
+  const shader = shaderHandle(assets, maskProgram);
+  const map = assets.texture("frame");
+  const rows = [];
+  try {
+    await Effect.runPromise(assets.whenLoaded());
+    const moving = [front];
+    let step = 0;
+    const move = () => {
+      world.setField(front, Transform2D, "x", 480 + (step++ % 300));
+      s.app.stepN(1);
+    };
+    for (const cutout of [false, true]) {
+      if (cutout) {
+        world.add(front, Material, { shader, map });
+        setUniforms(world, front, Material, maskProgram, { opacity: 1, tint: [1, 1, 1] });
+      }
+      step = 0;
+      const scene = { s, moving, move };
+      const { draws } = workOf(scene);
+      rows.push({ cutout, draws, ...(await timeOf(scene)) });
+    }
+    check(
+      "coverage costs include both visible surfaces",
+      rows.every((row) => row.draws > 0),
+      rows,
+    );
+    return rows;
+  } finally {
+    s.dispose();
+  }
+}
+
+async function orderedBarriers() {
+  const scene = async (mixed: boolean) => {
+    const s = await makeApp(256, 192, {
+      layers: defineLayers({ name: "actors", space: "world", sort: "y" }, "target"),
+    });
+    const { assets, world, render } = s;
+    try {
+      const camera = world.spawn();
+      addTransform(world, camera, { x: 128, y: 96 });
+      world.add(camera, Camera2D, { layerMask: 2, order: -2 });
+      const target = targetTexture(assets, "mask-source");
+      world.add(camera, RenderTarget2D, { texture: target, width: 64, height: 64, clearAlpha: 0 });
+      world.set(s.camera, Camera2D, { layerMask: 1 });
+      s.sprite("frame", 128, 96, 64, 64, 1);
+      const mask = assets.texture("frame");
+      const white = assets.texture("white");
+      const shader = shaderHandle(
+        assets,
+        mixed ? maskProgram : { ...maskProgram, spriteBatch: undefined },
+      );
+      const custom = shaderHandle(assets, PLAIN);
+      const images = [
+        "white",
+        "quad",
+        "halves",
+        "odd",
+        "columns",
+        "yellow",
+        "ball",
+        "magenta",
+        "cobbles",
+      ];
+      const actors = images.map((image, i) => {
+        const e = s.sprite(image, 24 + i * 25, 86 + i, 52, 56, 0, {
+          alpha: 0.65,
+          flipX: i % 2 === 0,
+          zIndex: -1,
+        });
+        world.add(e, Material, { shader, map: mask });
+        setUniforms(world, e, Material, maskProgram, {
+          opacity: 0.5 + i * 0.05,
+          tint: [0.8, 0.9, 0.4],
+        });
+        return e;
+      });
+      const overlapping = Array.from({ length: 10 }, (_, i) => {
+        const e = s.sprite(i % 2 ? "white" : "quad", 100 + 6 * i, 75 + i * 5, 64, 66, 0, {
+          alpha: 0.45,
+          tint: i % 3 ? 0xffcccc : 0xcbceff,
+        });
+        if (i === 1 || i === 6) {
+          world.add(e, Flash2D, { amount: 0.6, color: 0x00ff00 });
+        } else if (i === 8) {
+          world.add(e, Material, { shader: custom });
+          setUniforms(world, e, Material, PLAIN, { strength: 0.7 });
+        } else {
+          world.add(e, Material, {
+            shader,
+            map: i === 3 ? white : i === 7 ? target : mask,
+            blend: i === 5 ? BlendMode.Add : BlendMode.Normal,
+          });
+          setUniforms(world, e, Material, maskProgram, {
+            opacity: 1 - i * 0.06,
+            tint: [0.25 + i * 0.07, 0.7, 1],
+          });
+        }
+        return e;
+      });
+      await Effect.runPromise(assets.whenLoaded());
+      const frames: Uint8ClampedArray[] = [];
+      for (const step of [0, 1, 2]) {
+        if (step === 2) await s.loseGpu();
+        if (step === 1) {
+          world.setField(overlapping[1]!, Transform2D, "y", 109);
+          world.setField(overlapping[6]!, Transform2D, "y", 78);
+          world.setField(actors[0]!, Sprite, "texture", assets.texture("quad"));
+        }
+        s.frame();
+        s.frame();
+        render.requestFrameDiagnostic();
+        s.frame();
+        const diag = render.consumeFrameDiagnostic()!;
+        if (mixed && step === 0) {
+          const records = diag.batchBreaks.filter((row) => row.entity !== undefined);
+          const reasons = new Set(records.map((r) => r.reason));
+          const capacity = records.find((row) => row.reason === "texture_limit");
+          check(
+            `frame inspector: ${capacity?.sourceSlots} source slots, mask, blend, destination and independent program`,
+            !!capacity &&
+              capacity.entity === actors[capacity.sourceSlots!] &&
+              capacity.world === "game" &&
+              capacity.view?.entity === s.camera &&
+              capacity.texture === world.getField(capacity.entity!, Sprite, "texture") &&
+              capacity.material === maskProgram.name &&
+              reasons.has("material_map") &&
+              reasons.has("target_read") &&
+              reasons.has("blend_mode") &&
+              records.some(
+                (r) => r.ineligible === "independent_program" && r.entity === overlapping[8],
+              ),
+            records,
+          );
+        }
+        frames.push((await s.pixels()).all());
+      }
+      return frames;
+    } finally {
+      s.dispose();
+    }
+  };
+  const reference = await scene(false);
+  const batched = await scene(true);
+  for (let i = 0; i < batched.length; i++) {
+    const pixels = batched[i]!;
+    let max = 0;
+    for (let j = 0; j < pixels.length; j++)
+      max = Math.max(max, Math.abs(pixels[j]! - reference[i]![j]!));
+    check(
+      `ordered treatment pixels across Y crossings and recovery ${i}`,
+      max <= 1 && pixels.some((v, j) => j % 4 !== 3 && v > 40),
+      { max },
+    );
+  }
+  check(
+    "the crossing changes the image, device recovery preserves it",
+    batched[0]!.some((v, i) => v !== batched[1]![i]) &&
+      batched[1]!.every((v, i) => v === batched[2]![i]),
+    {},
+  );
+}
+
+async function atlasReplay() {
+  const {
+    before,
+    after,
+    decisions,
+  }: Awaited<ReturnType<typeof import("./atlasPlan").atlasFixture>> = await (
+    await fetch("/atlas-plan.json")
+  ).json();
+  const measure = async ({ published }: typeof before) => {
+    const s = await makeApp(320, 160, { published });
+    const stop = s.render.collectStats();
+    try {
+      const shader = shaderHandle(s.assets, PLAIN);
+      const sequence = ["ball", "magenta", "ball", "magenta", "ball", "white", "yellow"];
+      for (const [i, image] of sequence.entries()) {
+        const e = s.sprite(image + ".png", 18 + 43 * i, 96, 48, 48, 0, {
+          anchorX: 0.27,
+          anchorY: 0.68,
+          flipX: i % 2 === 0,
+        });
+        s.world.add(e, Material, { shader });
+        setUniforms(s.world, e, Material, PLAIN, { strength: 1 });
+      }
+      await Effect.runPromise(s.assets.whenLoaded());
+      let uploadBytes = 0;
+      for (let i = 0; i < 3; i++) {
+        s.frame();
+        uploadBytes += s.render.stats.uploadBytes;
+      }
+      const draws = s.render.stats.draws;
+      const pixels = (await s.pixels()).all();
+      return { draws, uploadBytes, pixels };
+    } finally {
+      stop();
+      s.dispose();
+    }
+  };
+  const a = await measure(before);
+  const b = await measure(after);
+  const reasons = new Set(decisions.map((d) => d.reason));
+  const detail = { decisions, before: before.pages, after: after.pages };
+  check(
+    `repack: ${before.transitions} -> ${after.transitions} transitions, ${a.draws} -> ${b.draws} draws, ${a.uploadBytes} -> ${b.uploadBytes} upload bytes, ${before.residentBytes} -> ${after.residentBytes} resident bytes`,
+    a.draws === 7 &&
+      b.draws === 3 &&
+      a.uploadBytes > 0 &&
+      b.uploadBytes > 0 &&
+      before.transitions > after.transitions &&
+      after.residentBytes <= 65536 &&
+      reasons.has("filter") &&
+      reasons.has("residency"),
+    detail,
+  );
+  check(
+    "reloaded atlas matches ordered pivots, trim and filtered edges",
+    a.pixels.some((v, i) => i % 4 !== 3 && v > 0) &&
+      a.pixels.every((v, i) => Math.abs(v - b.pixels[i]!) <= 1),
+    detail,
+  );
+}
+
+async function shadedSurfaceCrowd() {
+  const s = await makeApp(1024, 512, { maxEntities: 5000 });
+  const stop = s.render.collectStats();
+  try {
+    const { world, assets, render } = s;
+    render.setQuality("high");
+    const floor = s.sprite("white", 512, 256, 1024, 512);
+    world.add(floor, SpriteNormal, { texture: assets.texture("slopes") });
+    world.add(world.spawn(), AmbientLight2D, { color: 0x101010 });
+    const lamp = world.spawn();
+    addTransform(world, lamp, { x: 512, y: 256 });
+    world.add(lamp, PointLight2D, { range: 1024 });
+    const shader = shaderHandle(assets, PLAIN);
+    const mixedShader = shaderHandle(assets, {
+      ...PLAIN,
+      name: "mixedCoverage",
+      spriteBatch: "mixed",
+    });
+    await Effect.runPromise(assets.whenLoaded());
+    s.frame();
+    s.frame();
+    const control = (await s.pixels()).all();
+    const crowd = [];
+    for (let i = 0; i < 4096; i++) {
+      const e = s.sprite("white", (i % 128) * 8 + 4, Math.floor(i / 128) * 16 + 8, 8, 16, 0, {
+        zIndex: 1,
+      });
+      crowd.push(e);
+      world.add(e, Material, { shader });
+      setUniforms(world, e, Material, PLAIN, { strength: 0 });
+    }
+    await Effect.runPromise(render.prepare());
+    s.frame();
+    s.frame();
+    const { draws, drawn } = render.stats;
+    const actual = (await s.pixels()).all();
+    check(
+      `4,096 transparent materials over a normal map: ${draws} draws`,
+      drawn >= 4097 && draws < 20 && actual.every((v, i) => v === control[i]),
+      { draws, drawn },
+    );
+    for (let i = 0; i < crowd.length; i += 2) {
+      world.remove(crowd[i]!, Material);
+    }
+    s.frame();
+    s.frame();
+    const { draws: count, drawn: alternatingDrawn } = render.stats;
+    const alternating = (await s.pixels()).all();
+    for (let i = 1; i < crowd.length; i += 2)
+      world.set(crowd[i]!, Material, { shader: mixedShader });
+    s.frame();
+    s.frame();
+    const { draws: mixedCount, drawn: mixedDrawn } = render.stats;
+    const mixedPixels = (await s.pixels()).all();
+    for (let i = 1; i < crowd.length; i += 2) world.set(crowd[i]!, Sprite, { visible: false });
+    s.frame();
+    s.frame();
+    const reference = (await s.pixels()).all();
+    check(
+      `4,096 alternating independent and ordinary sprites: ${count} draws`,
+      alternatingDrawn >= 4097 &&
+        alternating.some((v, i) => v !== control[i]) &&
+        alternating.every((v, i) => v === reference[i]),
+      { count, alternatingDrawn },
+    );
+    check(
+      `4,096 alternating mixed and ordinary sprites: ${mixedCount} draws`,
+      mixedDrawn >= 4097 && mixedCount < 20 && mixedPixels.every((v, i) => v === reference[i]),
+      { mixedCount, mixedDrawn },
+    );
+  } finally {
+    stop();
+    s.dispose();
+  }
+}
+
 export const WORK_SUITES: Record<string, () => Promise<unknown>> = {
+  "work-surface-crowd": shadedSurfaceCrowd,
+  "work-switch": switchTreatment,
+  "work-atlas": atlasReplay,
+  "work-barriers": orderedBarriers,
+  "work-mixed": mixedWork,
   "work-steady": steadyFrames,
   "work-reordered": reordered,
   "work-shaded-plain": shadedLikePlain,

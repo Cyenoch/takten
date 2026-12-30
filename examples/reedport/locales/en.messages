@@ -1,0 +1,22 @@
+{
+  "north": "North",
+  "south": "South",
+  "bridge": "Build  {cost}",
+  "remove": "Remove  +{refund}",
+  "port": "Port  {cost}",
+  "save": "Save",
+  "load": "Load",
+  "saved": "Saved",
+  "loaded": "Loaded",
+  "empty": "No save",
+  "wait": "Working…",
+  "error": "Storage error",
+  "retry": "Restart",
+  "won": "Fleet supplied",
+  "lost": "Fleet departed",
+  "guide": "Build a bridge, then fund the port",
+  "deliver": "Supply the port",
+  "stock": "{wood} wood    {goods} / {goal} crates    {time}s",
+  "short": "Need more wood",
+  "cut": "Rebuild a crossing"
+}

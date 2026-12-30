@@ -14,7 +14,7 @@ import { Effect, Schema } from "effect";
 
 import type { TilemapDef } from "../map";
 import type { TileSetDef } from "../tilesetDef";
-import { generatedMapOf, tilemapOf } from "./kinds";
+import { generatedMapOf, tilemapOf, requireNativeMap } from "./kinds";
 import { mapPathOf } from "./layers";
 
 /** Entity ids have only letters, digits, hyphens and underscores. */
@@ -189,6 +189,7 @@ export const addTileLayerCommand = defineCommand(
   }),
   (draft, { file, name, tileset, scene, like }) => {
     const data = draft.dataFile(file);
+    requireNativeMap(file, data, 0);
     const generated = generatedMapOf(data, file);
     if (generated) {
       throw new CommandError({

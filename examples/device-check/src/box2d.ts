@@ -1,13 +1,8 @@
 import type { App } from "@takten/core";
 import type { PlatformApi } from "@takten/platform";
 
-// By path: the scene of the check is not exported.
-import box2dWasm from "../../../packages/backends/physics2d-box2d/box2d.wasm";
-import { IMPORTS } from "../../../packages/backends/physics2d-box2d/src/native";
-import {
-  deviceScene,
-  EXPECTED_HASHES,
-} from "../../../packages/backends/physics2d-box2d/src/testing/deviceScene";
+import { IMPORTS } from "@takten/physics2d-box2d";
+import { box2dWasm, deviceScene, EXPECTED_HASHES } from "@takten/physics2d-box2d/testing/device";
 import { Display } from "./display";
 import { HOST_LIMIT, within } from "./limit";
 import { spread, type Result } from "./results";

@@ -29,7 +29,7 @@ export interface VisualEffectsApi {
   /** Silent replay of authored inspection inputs, independent of the game clock. */
   trace(
     handle: number,
-    options: VfxOptions,
+    options: VfxOptions | ((parameters: import("./types").VfxValues) => VfxOptions),
     trace: import("./types").VfxTrace,
   ): import("./types").VfxInspection;
   start(handle: number, options: VfxStartOptions): VfxInstance;

@@ -103,10 +103,13 @@ export function navigationPlugin({
         capabilities,
         (app) => {
           const { world } = app;
-          const table = new NavAreas(world.resource(NavAreaTable), () => device.invalidate());
+          const table = new NavAreas(
+            world.resource(NavAreaTable),
+            () => device.invalidate(),
+            areas,
+          );
           const surroundings = new NavSurroundings(world);
           const device: NavigationDevice = backend.create(app, table, surroundings);
-          for (const [area, settings] of Object.entries(areas)) table.set(Number(area), settings);
           world.setResource(NavigationCache, device);
           return {
             device,

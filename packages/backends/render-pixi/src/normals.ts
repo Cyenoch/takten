@@ -1,4 +1,6 @@
-import type { EntityId, World } from "@takten/ecs";
+import type { App } from "@takten/core";
+import type { EntityId } from "@takten/ecs";
+import type { ShaderDef } from "@takten/render";
 import { SpriteNormal } from "@takten/light2d";
 import {
   Buffer,
@@ -16,9 +18,14 @@ import {
 } from "pixi.js";
 
 import { ColorMesh } from "./batchNodes";
+import type { Drawable } from "./device";
 import { Part, place, type DrawList, type DrawnNode } from "./drawList";
 import { FadingGroup } from "./groupFade";
 import { SURFACE_VERTEX, surfaceFragment } from "./lightShaders";
+import { createGlobalUniformGroup, globalUboOf } from "./globalUbo";
+import { meshUniforms } from "./meshNode";
+import { normalUniforms } from "./shadedShader";
+import { ShadedSprite, PlainSprite, SurfaceSprite } from "./shadedSprites";
 import { programs, setTexture, textureResources } from "./programs";
 
 /** A node that draws its own surface, like tiles, which share their geometry with the picture. */
@@ -85,8 +92,7 @@ const repeats = (node: Container): node is ColorMesh =>
 const repeatedUniforms = () => ({
   uTextureMatrix: { value: new Matrix(), type: "mat3x3<f32>" as const },
   uTextureLimits: { value: new Float32Array(4), type: "vec4<f32>" as const },
-  uNormalMatrix: { value: new Matrix(), type: "mat3x3<f32>" as const },
-  uNormalLimits: { value: new Float32Array(4), type: "vec4<f32>" as const },
+  ...normalUniforms(),
   uWrap: { value: new Float32Array(2), type: "vec2<f32>" as const },
 });
 
@@ -94,7 +100,8 @@ const repeatedUniforms = () => ({
 class Run {
   readonly mesh: Mesh<Geometry, Shader>;
   private readonly repeated = new UniformGroup(repeatedUniforms(), { ubo: true });
-  private readonly shader: Shader;
+  readonly shader: Shader;
+  private readonly surface = new UniformGroup(normalUniforms(), { ubo: true });
   private readonly vertices = new Buffer({
     data: new Float32Array(0),
     usage: BufferUsage.VERTEX | BufferUsage.COPY_DST,
@@ -105,24 +112,40 @@ class Run {
     usage: BufferUsage.INDEX | BufferUsage.COPY_DST,
     shrinkToFit: false,
   });
-  private data = new Float32Array(64 * STRIDE);
-  private indices = new Uint32Array(96);
+  private data: Float32Array<ArrayBuffer>;
+  private indices: Uint32Array<ArrayBuffer>;
   private vertexCount = 0;
   private indexCount = 0;
   private texture: TextureSource | undefined;
   private normal: TextureSource | undefined;
 
-  constructor(private readonly repeats: boolean) {
+  constructor(
+    private readonly repeats: boolean,
+    readonly def?: ShaderDef,
+  ) {
+    this.data = new Float32Array((def ? 4 : 64) * STRIDE);
+    this.indices = new Uint32Array(def ? 6 : 96);
+    const values = def && meshUniforms(def);
     this.shader = new Shader({
       ...programs(
-        repeats ? "surfaces-repeated" : "surfaces",
-        { vertex: SURFACE_VERTEX, fragment: surfaceFragment(repeats) },
-        (code) => code.surfaceWgsl(repeats ? repeatedUniforms() : undefined),
+        def ? `surface-${def.name}` : repeats ? "surfaces-repeated" : "surfaces",
+        { vertex: SURFACE_VERTEX, fragment: surfaceFragment(repeats, def) },
+        (code) =>
+          code.surfaceWgsl(
+            def ? normalUniforms() : repeats ? repeatedUniforms() : undefined,
+            def,
+            values,
+          ),
       ),
       resources: {
         ...textureResources("uTexture", Texture.EMPTY.source),
         ...textureResources("uNormalMap", Texture.EMPTY.source),
-        ...(repeats && { repeated: this.repeated }),
+        ...(repeats && { repeated: def ? this.surface : this.repeated }),
+        ...(values && {
+          meshValues: new UniformGroup(values, { ubo: true }),
+          ...textureResources("uMap", Texture.EMPTY.source),
+        }),
+        ...(def?.globals && { taktenGlobals: createGlobalUniformGroup(def.globals) }),
       },
     });
     const { vertices: buffer } = this;
@@ -155,6 +178,25 @@ class Run {
     uniforms.uNormalLimits.set(map.uClampFrame);
     uniforms.uWrap[0] = wrapX;
     uniforms.uWrap[1] = wrapY;
+  }
+
+  material(node: ColorMesh, normal: Normal | undefined): void {
+    const map = (normal?.texture ?? Texture.EMPTY).textureMatrix;
+    this.surface.uniforms.uNormalMatrix = map.mapCoord;
+    this.surface.uniforms.uNormalLimits.set(map.uClampFrame);
+    const { resources } = this.shader;
+    // Reuse the colour mesh's frozen uniforms, including repeats and its map sampler.
+    const colour = node.shader!.resources;
+    resources.meshValues = colour.meshValues;
+    resources.uMap = colour.uMap;
+    resources.uMapSampler = colour.uMapSampler;
+  }
+
+  bindGlobals(renderer: Renderer): void {
+    if (this.def?.globals) {
+      const group = globalUboOf(renderer)?.groupFor(this.def.globals);
+      if (group) this.shader.resources.taktenGlobals = group;
+    }
   }
 
   /** What has no normal map goes with any. */
@@ -228,6 +270,35 @@ class Run {
   }
 }
 
+/** Each view borrows the same objects from the start. Trim only after all views have drawn. */
+class SurfacePool<T extends { destroy(): void }> {
+  private readonly items: T[] = [];
+  private peak = 0;
+  private cursor = 0;
+
+  constructor(private readonly create: () => T) {}
+
+  beginFrame(): number {
+    while (this.items.length > this.peak) this.items.pop()!.destroy();
+    this.peak = 0;
+    return this.items.length;
+  }
+
+  beginView(): void {
+    this.cursor = 0;
+  }
+
+  take(index = this.cursor++): T {
+    this.peak = Math.max(this.peak, index + 1);
+    return (this.items[index] ??= this.create());
+  }
+
+  destroy(): void {
+    for (const item of this.items) item.destroy();
+    this.items.length = 0;
+  }
+}
+
 const covers = (part: number): boolean =>
   part === Part.Sprite || (part >= Part.Skin && part < Part.Instances) || part >= Part.Tiles;
 
@@ -237,35 +308,72 @@ const covers = (part: number): boolean =>
  */
 export class NormalPass {
   private readonly root = new Container({ sortableChildren: true });
-  private readonly runs: Run[] = [];
-  /** One for each picture that repeats. */
-  private readonly repeated: Run[] = [];
+  private readonly runs = new SurfacePool(() => new Run(false));
+  private readonly repeated = new SurfacePool(() => new Run(true));
+  private readonly materials = new Map<ShaderDef, SurfacePool<Run>>();
+  private readonly sprites = new SurfacePool(() => new SurfaceSprite());
+  private readonly fades = new SurfacePool(() => new FadingGroup());
+  private readonly pools = [this.runs, this.repeated, this.sprites, this.fades];
+  private readonly activeMaterials: Run[] = [];
   private readonly mapped;
-  private readonly normalOf: (e: EntityId) => Normal | undefined;
-  private readonly hasMappedNode: (node: Container, owner: EntityId, part: number) => boolean;
+  private readonly visualMapped;
+  private readonly normalOf: (e: EntityId, presentation: boolean) => Normal | undefined;
+  private readonly hasMappedNode: (
+    node: Container,
+    owner: EntityId,
+    part: number,
+    presentation: boolean,
+  ) => boolean;
 
   constructor(
-    world: World,
+    app: App,
     textureOf: (handle: number) => Texture | undefined,
     private readonly drawList: DrawList,
   ) {
-    this.mapped = world.query(SpriteNormal);
-    this.normalOf = (e) => {
-      if (!world.isAlive(e) || !world.has(e, SpriteNormal)) return undefined;
+    const game = app.components.has(SpriteNormal.name) ? app.world : undefined;
+    const visual = app.hasPresentation ? app.presentation : undefined;
+    this.mapped = game?.query(SpriteNormal);
+    this.visualMapped = visual?.query(SpriteNormal);
+    this.normalOf = (e, presentation) => {
+      const world = presentation ? visual : game;
+      if (!world || !world.isAlive(e) || !world.has(e, SpriteNormal)) return undefined;
       const { texture: handle, strength, specular } = world.get(e, SpriteNormal);
       const texture = textureOf(handle);
       return texture && { texture, strength, specular };
     };
-    this.hasMappedNode = (node, owner, part) =>
+    this.hasMappedNode = (node, owner, part, presentation) =>
       node.visible &&
+      node.renderable &&
+      node.alpha > 0 &&
       covers(part) &&
       (ownSurfaces.get(node)?.mapped === true ||
-        (this.mapped.count() > 0 && this.normalOf(owner) !== undefined));
+        (this.used && this.normalOf(owner, presentation) !== undefined));
+  }
+
+  /** Keep the maximum concurrent runs seen across the previous frame's views. */
+  beginFrame(): void {
+    for (const pool of this.pools) pool.beginFrame();
+    for (const [def, pool] of this.materials) {
+      if (!pool.beginFrame()) this.materials.delete(def);
+    }
+    this.activeMaterials.length = 0;
+  }
+
+  private materialRun(def: ShaderDef, warmup = false): Run {
+    let pool = this.materials.get(def);
+    if (!pool) this.materials.set(def, (pool = new SurfacePool(() => new Run(true, def))));
+    return warmup ? pool.take(0) : pool.take();
+  }
+
+  warmup(def: ShaderDef, target: Texture): Drawable {
+    const run = this.materialRun(def, true);
+    const { geometry, state } = run.mesh;
+    return { geometry, shader: run.shader, state, target };
   }
 
   /** Whether any sprite has a normal map. */
   get used(): boolean {
-    return this.mapped.count() > 0;
+    return !!this.mapped?.count() || !!this.visualMapped?.count();
   }
 
   /** Pure read-only check whether any drawn object in `layers` carries a normal map. */
@@ -281,11 +389,17 @@ export class NormalPass {
     if (!this.hasNormals(layers)) return false;
     const shown = this.collect(layers);
     if (shown.size === 0) return false;
-    for (const child of this.root.children) child.visible = shown.has(child);
+    for (const child of this.root.children) {
+      child.visible = shown.has(child);
+      if (child.visible && child instanceof FadingGroup) {
+        for (const member of child.children) member.visible = shown.has(member);
+      }
+    }
     return true;
   }
 
   draw(renderer: Renderer, target: Texture, transform: Matrix): void {
+    for (const run of this.activeMaterials) run.bindGlobals(renderer);
     renderer.render({
       container: this.root,
       target,
@@ -296,7 +410,8 @@ export class NormalPass {
   }
 
   dispose(): void {
-    for (const run of [...this.runs, ...this.repeated]) run.destroy();
+    for (const pool of this.pools) pool.destroy();
+    for (const pool of this.materials.values()) pool.destroy();
     this.root.destroy();
   }
 
@@ -304,45 +419,78 @@ export class NormalPass {
   private collect(layers: readonly number[]): Set<Container> {
     const shown = new Set<Container>();
     const runs: Run[] = [];
-    let repeated = 0;
+    for (const pool of this.pools) pool.beginView();
+    for (const pool of this.materials.values()) pool.beginView();
+    this.activeMaterials.length = 0;
+    let previousGroup: FadingGroup | undefined;
+    let parent: Container = this.root;
     let run: Run | undefined;
     const add = (picture: Container) => {
       picture.zIndex = shown.size;
       shown.add(picture);
-      if (picture.parent !== this.root) this.root.addChild(picture);
+      if (picture.parent !== parent) parent.addChild(picture);
     };
     for (const drawn of layers.flatMap((l) => this.drawList.drawnIn(l))) {
       const { node, owner, part } = drawn;
-      if (!node.visible || !covers(part)) continue;
-      const fade = node.parent instanceof FadingGroup ? node.parent.opacity : 1;
+      if (!node.visible || !node.renderable || node.alpha <= 0 || !covers(part)) continue;
       const own = ownSurfaces.get(node);
+      const normal = own ? undefined : this.normalOf(owner, drawn.presentation);
+      // The buffer starts out flat.
+      if (!shown.size && !own?.mapped && !normal) continue;
+      const group = node.parent instanceof FadingGroup ? node.parent : undefined;
+      if (group !== previousGroup) {
+        run = undefined;
+        parent = this.root;
+        if (group) {
+          const fade = this.fades.take();
+          fade.use(group.opacity);
+          add(fade);
+          parent = fade;
+        }
+        previousGroup = group;
+      }
       if (own) {
-        // The buffer starts out flat.
-        if (shown.size === 0 && !own.mapped) continue;
         const picture = own.picture();
         place(picture, node.localTransform);
-        picture.alpha = node.alpha * fade;
+        picture.alpha = node.alpha;
         add(picture);
         run = undefined;
         continue;
       }
-      const normal = this.normalOf(owner);
-      if (shown.size === 0 && !normal) continue;
+      if ((node instanceof ShadedSprite || node instanceof PlainSprite) && node.def) {
+        const sprite = this.sprites.take();
+        sprite.use(node, normal?.texture ?? Texture.EMPTY);
+        sprite.strength = normal?.strength ?? 0;
+        sprite.specular = normal?.specular ?? 0;
+        place(sprite, node.localTransform);
+        sprite.alpha = node.alpha;
+        add(sprite);
+        run = undefined;
+        continue;
+      }
       const shape = shapeOf(drawn);
       if (!shape) continue;
       const { texture } = shape;
+      if (node instanceof ColorMesh && node.customShaderDef) {
+        const material = this.materialRun(node.customShaderDef);
+        material.begin();
+        material.material(node, normal);
+        material.add(shape, node.localTransform, texture, normal, node.alpha);
+        material.end();
+        this.activeMaterials.push(material);
+        add(material.mesh);
+        run = undefined;
+        continue;
+      }
       const wraps = repeats(node) ? node : undefined;
       if (wraps || !run?.takes(texture, normal)) {
-        run = wraps
-          ? (this.repeated[repeated] ??= new Run(true))
-          : (this.runs[runs.length - repeated] ??= new Run(false));
-        if (wraps) repeated++;
+        run = wraps ? this.repeated.take() : this.runs.take();
         runs.push(run);
         run.begin();
         add(run.mesh);
       }
       if (wraps) run.repeat(texture, normal, wraps.wrapX, wraps.wrapY);
-      run.add(shape, node.localTransform, texture, normal, node.alpha * fade);
+      run.add(shape, node.localTransform, texture, normal, node.alpha);
     }
     for (const used of runs) used.end();
     return shown;

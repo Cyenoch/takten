@@ -233,7 +233,7 @@ export function WriteBackDialog({
           writing={writing}
           offer={offer}
           primary={primary}
-          exportRun={run ? () => onExport(run) : null}
+          exportRun={run && !run.trial ? () => onExport(run) : null}
         />
       )}
     </Dialog>

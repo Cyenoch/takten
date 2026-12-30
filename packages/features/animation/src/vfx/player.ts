@@ -193,7 +193,7 @@ type Active =
       visible: boolean;
     }
   | { kind: "compute"; plays: ResidentParticles[] }
-  | { kind: "particles"; group: ControlledBurst }
+  | { kind: "particles"; group: ControlledBurst; origin?: readonly [number, number] }
   | { kind: "spatial"; copies: SpatialCopy[]; dropped: number; reason: string | undefined };
 
 // Ten seconds of accumulated frame deltas can straddle a decimal boundary by a few ulps.
@@ -397,7 +397,13 @@ export function createPlayer(
             const m = anchorAt!(origin + clip.start + seconds);
             return { a: m.m00, b: m.m10, c: m.m01, d: m.m11, tx: m.m03, ty: m.m13 };
           });
-        return { kind: "particles", group };
+        const first = copies[0]!;
+        return {
+          kind: "particles",
+          group,
+          ...(copies.length === 1 &&
+            !anchorAt && { origin: [first.x ?? 0, first.y ?? 0] as const }),
+        };
       }
       const admitted: SpatialCopy[] = [];
       try {
@@ -732,6 +738,15 @@ export function createPlayer(
         if (active.kind !== "spatial") cost.triangles = null;
         if (active.kind === "particles") {
           const g = active.group;
+          const { layer } = layers[index]!;
+          if (layer.countScale === 0 || options.overrides?.[layer.id]?.countScale === 0) {
+            cost.requested = 0;
+            cost.reason = "zero count scale";
+            continue;
+          }
+          cost.activeSeconds = Math.max(0, previous - layer.start);
+          if (cost.requested === 1 && active.origin) cost.origin = active.origin;
+          cost.updates = (cost.updates ?? 0) + g.updates;
           cost.admitted += g.admitted;
           cost.particles += g.particles;
           cost.dropped += g.dropped;

@@ -9,10 +9,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import sharp from "sharp";
+import { AsepriteFile, createPixels } from "aseprite-io";
+import { savedBuildInputs } from "@takten/build";
 import { openSession } from "@takten/session";
 import { formatCell, parseTilemap, parseTileSet } from "@takten/tilemap";
 import { Effect } from "effect";
 
+import { publishMaps } from "../src/maps/publish";
 import { testProjects } from "./project";
 
 const newProject = testProjects();
@@ -21,6 +25,13 @@ setDefaultTimeout(60_000);
 
 const SET = "maps/tiled.tileset.json";
 const MAP = "maps/caves/one.tilemap.json";
+
+const mapAuthoring = `import { ComponentRegistry } from "@takten/scene";
+import { authoring, tilemapKind, tilesetKind } from "@takten/tilemap/authoring";
+import { authoring as transform } from "@takten/transform/authoring";
+export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).use(transform, authoring);
+export const dataKinds = [tilesetKind, tilemapKind];
+`;
 
 /** A map of Tiled with one layer and one object. Its atlas has two columns. */
 const tiled = (
@@ -87,15 +98,18 @@ const ldtk = (level: string) =>
 
 async function project(name: string, files: Readonly<Record<string, string>>, config = {}) {
   const all = { "assets/rock.png": "", ...files };
-  const { host, build, generate, root } = await newProject(
-    name,
-    { use: "@takten/media/maps", config },
-    all,
-  );
+  const {
+    host,
+    build,
+    generate,
+    root,
+    project: opened,
+  } = await newProject(name, { use: "@takten/media/maps", config }, all);
   const file = (path: string) => join(root, path);
   const asset = (path: string) => Bun.file(join(root, "assets", path));
   return {
     root,
+    project: opened,
     host,
     generate: () => generate(),
     build,
@@ -108,6 +122,521 @@ async function project(name: string, files: Readonly<Record<string, string>>, co
     },
   };
 }
+
+test.each([
+  ["maps/caves/one.tmj", tiled([1, 2]), MAP, "ground"],
+  ["maps/world.ldtk", ldtk("Start"), "maps/Start.tilemap.json", "Walls"],
+])("%s protects imported layers during preview and commit", async (source, text, path, layer) => {
+  const game = await project(layer, { [source]: text, "src/authoring.ts": mapAuthoring });
+  await game.generate();
+  const file = "assets/" + path;
+  const original = await game.asset(path).text();
+  const session = await Effect.runPromise(openSession(game.host));
+  const { client } = session;
+  try {
+    const input = { file, layer, rows: [{ x: 0, y: 0, tiles: "." }] };
+    const erase = { name: "tilemap.paint", input };
+    const local = { name: "data.set", input: { file, path: ["layers", "0", "zIndex"], value: 3 } };
+    const refusal = { code: "NOT_ALLOWED", message: expect.stringContaining(source) };
+    const paste = {
+      name: "tilemap.paint",
+      input: { file, layer, rows: [{ x: 0, y: 0, tiles: ". ." }] },
+    };
+    await expect(
+      client.request({ type: "preview", label: "paste", commands: [paste] }),
+    ).rejects.toMatchObject({ ...refusal, message: expect.stringContaining(layer) });
+    await expect(
+      client.request({ type: "preview", label: "paste", commands: [local, erase] }),
+    ).rejects.toMatchObject(refusal);
+    const expectedRevision = (await client.request({ type: "list" })).revision;
+    await expect(
+      client.request({ type: "edit", expectedRevision, label: "paste", commands: [local, erase] }),
+    ).rejects.toMatchObject(refusal);
+    await expect(client.request({ type: "run", ...erase })).rejects.toMatchObject(refusal);
+    await expect(
+      client.request({
+        type: "run",
+        name: "document.write",
+        input: { file, document: { layers: [{ name: layer, tileset: SET }] } },
+      }),
+    ).rejects.toMatchObject(refusal);
+    await expect(
+      client.request({ type: "run", name: "tilemap.deleteLayer", input: { file, index: 0 } }),
+    ).rejects.toMatchObject(refusal);
+    await expect(
+      client.request({
+        type: "run",
+        name: "data.set",
+        input: { file, path: ["layers", "0", "visible"], value: false },
+      }),
+    ).rejects.toMatchObject(refusal);
+    expect(client.state.catalog.sources?.[file]).toMatchObject({
+      owner: source,
+      commands: expect.arrayContaining(["tilemap.override", "tilemap.detach"]),
+    });
+    expect((await client.request({ type: "list" })).unsaved).toEqual([]);
+    expect(await game.asset(path).text()).toBe(original);
+  } finally {
+    session.close();
+  }
+});
+
+test("generated atlas rejects source field edits through preview, commit and reimport, but keeps local metadata", async () => {
+  const source = "maps/caves/one.tmj",
+    file = "assets/" + SET;
+  const game = await project("atlas-owner", {
+    [source]: tiled([1, 2]),
+    "src/authoring.ts": mapAuthoring,
+    "assets/local.png": "",
+  });
+  await game.generate();
+  const session = await Effect.runPromise(openSession(game.host));
+  const { client } = session;
+  try {
+    const change = {
+      name: "data.set",
+      input: { file, path: ["sources", "1", "texture"], value: "local.png" },
+    };
+    await expect(
+      client.request({ type: "preview", commands: [change], label: "texture" }),
+    ).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+    await expect(client.request({ type: "run", ...change })).rejects.toMatchObject({
+      code: "NOT_ALLOWED",
+    });
+    await client.request({
+      type: "run",
+      name: "data.set",
+      input: { file, path: ["sources", "1", "normal"], value: "local.png" },
+    });
+    await client.request({ type: "save" });
+  } finally {
+    session.close();
+  }
+  await game.generate();
+  expect((await game.set()).sources[1]?.normal).toBe("local.png");
+  const changed = await game.asset(SET).json();
+  changed.sources[1].texture = "local.png";
+  await game.save(file, JSON.stringify(changed));
+  await expect(game.generate()).rejects.toThrow(/tileset.json.*source-owned/);
+  expect(await game.asset(SET).json()).toEqual(changed);
+  delete changed.imported;
+  await game.save(file, JSON.stringify(changed));
+  await expect(game.generate()).rejects.toThrow(/tileset.json.*source-owned/);
+  expect(await game.asset(SET).json()).toEqual(changed);
+});
+
+test("an override survives reimport and competing replacement or deletion waits for review", async () => {
+  const source = "maps/caves/one.tmj",
+    file = "assets/" + MAP;
+  const ground = (data: number[], name = "ground") => {
+    const doc = JSON.parse(tiled(data));
+    doc.layers[0].id = 19;
+    doc.layers[0].name = name;
+    return JSON.stringify(doc);
+  };
+  const game = await project("override", {
+    [source]: ground([1, 2]),
+    "src/authoring.ts": mapAuthoring,
+  });
+  await game.generate();
+  const override = async (layer: string, tiles: string) => {
+    const session = await Effect.runPromise(openSession(game.host));
+    try {
+      await session.client.request({
+        type: "run",
+        name: "tilemap.override",
+        input: { file, layer, rows: [{ x: 0, y: 0, tiles }] },
+      });
+      await session.client.request({ type: "save" });
+    } finally {
+      session.close();
+    }
+  };
+  await override("ground", "1:1,0");
+  for (let pass = 0; pass < 2; pass++) {
+    await game.generate();
+    expect(await game.cells()).toEqual(["1:1,0", "1:1,0"]);
+  }
+  expect(await Bun.file(join(game.root, source)).text()).toBe(ground([1, 2]));
+  await game.save(source, ground([1, 3], "floor"));
+  await game.generate();
+  expect(await game.cells()).toEqual(["1:1,0", "1:0,1"]);
+  await override("floor", ".");
+  const prior = await game.asset(MAP).text();
+  await game.save(source, ground([3, 3], "floor"));
+  await expect(game.generate()).rejects.toThrow(
+    /floor.*id:19.*0,0.*base 1:0,0, incoming 1:0,1, local \./,
+  );
+  expect(await game.asset(MAP).text()).toBe(prior);
+  await game.save(source, ground([3, 3], "floor").replace('"id":19', '"id":20'));
+  await expect(game.generate()).rejects.toThrow(/incoming missing layer/);
+  expect(await game.asset(MAP).text()).toBe(prior);
+});
+
+test("reordered names retain local overrides by Tiled ID", async () => {
+  const source = "maps/caves/one.tmj",
+    file = "assets/" + MAP;
+  const ordered = (ids: number[]) => {
+    const doc = JSON.parse(tiled([1, 2]));
+    doc.layers = ids.map((id) => ({ ...doc.layers[0], id }));
+    return JSON.stringify(doc);
+  };
+  const game = await project("reordered", {
+    [source]: ordered([7, 8]),
+    "src/authoring.ts": mapAuthoring,
+  });
+  await game.generate();
+  const session = await Effect.runPromise(openSession(game.host));
+  try {
+    await session.client.request({
+      type: "run",
+      name: "tilemap.override",
+      input: { file, layer: "ground", rows: [{ x: 0, y: 0, tiles: "." }] },
+    });
+    await session.client.request({ type: "save" });
+  } finally {
+    session.close();
+  }
+  await game.save(source, ordered([8, 7]));
+  await game.generate();
+  const { layers } = parseTilemap(await game.asset(MAP).text(), MAP);
+  expect(layers.map((l) => formatCell(l.get(0, 0)))).toEqual(["1:0,0", "."]);
+});
+
+test("reimport follows layer identity through prefabs and selected scene overrides", async () => {
+  const source = "maps/caves/one.tmj";
+  const ordered = (ids: number[]) => {
+    const doc = JSON.parse(tiled([1, 2]));
+    doc.layers = ids.map((id) => ({ ...doc.layers[0], id }));
+    return JSON.stringify(doc);
+  };
+  const scene = "scenes/main.scene",
+    prefab = "prefabs/floor.prefab";
+  const game = await project("reference-remap", {
+    [source]: ordered([7, 8]),
+    "src/authoring.ts": mapAuthoring,
+    [prefab]: JSON.stringify({
+      root: "body",
+      entities: { body: { Transform2D: {}, TileLayer: { map: MAP } } },
+    }),
+    [scene]: JSON.stringify({
+      entities: {
+        first: { prefab: "prefabs/floor" },
+        second: { prefab: "prefabs/floor", overrides: { body: { TileLayer: { index: 1 } } } },
+      },
+    }),
+  });
+  await game.generate();
+  await game.save(source, ordered([8, 7]));
+  await game.generate();
+  const read = (path: string) => Bun.file(join(game.root, path)).text();
+  const snapshot = () => Promise.all([prefab, scene, "assets/" + MAP].map(read));
+  const accepted = await snapshot();
+  expect(JSON.parse(accepted[0]!)).toMatchObject({
+    entities: { body: { TileLayer: { index: 1 } } },
+  });
+  expect(JSON.parse(accepted[1]!)).toMatchObject({
+    entities: { second: { overrides: { body: { TileLayer: { index: 0 } } } } },
+  });
+  await game.generate();
+  expect(await snapshot()).toEqual(accepted);
+  await game.save(source, ordered([8]));
+  await expect(game.generate()).rejects.toThrow(/id:7.*referenced/);
+  expect(await snapshot()).toEqual(accepted);
+});
+
+test("a detached scene reference and map undo together, then survive reload and reimport", async () => {
+  const source = "maps/caves/one.tmj",
+    file = "assets/" + MAP,
+    scene = "scenes/main.scene",
+    to = "assets/local.tilemap.json";
+  const game = await project("detach", {
+    [source]: tiled([1, 2]),
+    "src/authoring.ts": mapAuthoring,
+    [scene]: JSON.stringify({ entities: { floor: { Transform2D: {}, TileLayer: { map: MAP } } } }),
+  });
+  await game.generate();
+  const session = await Effect.runPromise(openSession(game.host));
+  const { client } = session;
+  try {
+    await client.request({
+      type: "run",
+      name: "tilemap.detach",
+      input: { file, to, references: [{ file: scene, entity: "floor" }] },
+    });
+    expect(client.state.data.has(to)).toBeTrue();
+    await client.request({ type: "undo" });
+    expect(client.state.data.has(to)).toBeFalse();
+    expect(client.state.documents.get(scene)).toMatchObject({
+      entities: { floor: { TileLayer: { map: MAP } } },
+    });
+    await client.request({ type: "redo" });
+    await client.request({
+      type: "run",
+      name: "tilemap.paint",
+      input: { file: to, layer: "ground", rows: [{ x: 0, y: 0, tiles: "." }] },
+    });
+    await client.request({ type: "save" });
+  } finally {
+    session.close();
+  }
+  await game.save(source, tiled([3, 3]).replace('"name":"rock"', '"name":"basalt"'));
+  await game.generate();
+  const localSet = (await game.asset("local.tilemap.json").json()).layers[0].tileset;
+  expect(localSet).not.toBe(SET);
+  expect((await game.set(localSet)).sources[1]?.name).toBe("rock");
+  expect((await game.set()).sources[1]).toBeUndefined();
+  expect(await game.cells()).toEqual(["2:0,1", "2:0,1"]);
+  expect(await game.cells("local.tilemap.json")).toEqual([".", "1:1,0"]);
+  expect(await Bun.file(join(game.root, scene)).json()).toMatchObject({
+    entities: { floor: { TileLayer: { map: "local.tilemap.json" } } },
+  });
+});
+
+test("a legacy map with unexplained cells stays byte-identical through generation and build", async () => {
+  const game = await project("legacy", { "maps/caves/one.tmj": tiled([1, 2]) });
+  await game.generate();
+  const { layers } = await game.asset(MAP).json();
+  layers[0].chunks["0,0"] = ["2*1:1,0"];
+  const edited = JSON.stringify({ layers });
+  await game.save("assets/" + MAP, edited);
+  await expect(game.generate()).rejects.toThrow(/legacy map without provenance/);
+  await expect(Effect.runPromise(game.build.run("web"))).rejects.toThrow(
+    /legacy map without provenance/,
+  );
+  expect(await game.asset(MAP).text()).toBe(edited);
+});
+
+test("snapshot conflicts and recording failures leave map outputs untouched, including binary files", async () => {
+  const game = await project("stale-map-input", { "maps/caves/one.tmj": tiled([1, 2]) });
+  await game.generate();
+  const assets = join(game.root, "assets"),
+    path = "assets/maps/atlases/" + "a".repeat(64) + ".png";
+  await Bun.write(join(game.root, path), Uint8Array.of(0, 1, 2));
+  const captured = savedBuildInputs(game.project);
+  const text = (await game.asset(MAP).text()) + " ";
+  await game.save("assets/" + MAP, text);
+  const prior = { [MAP]: text },
+    next = { [MAP]: text + "  " };
+  await expect(
+    publishMaps(game.root, assets, "maps", prior, next, () => {}, captured.recordImport),
+  ).rejects.toThrow("stale input");
+  expect(await game.asset(MAP).text()).toBe(text);
+  await expect(
+    publishMaps(
+      game.root,
+      assets,
+      "maps",
+      prior,
+      next,
+      () => {},
+      () => {
+        throw Error("record failed");
+      },
+    ),
+  ).rejects.toThrow("record failed");
+  expect(await game.asset(MAP).text()).toBe(text);
+  const binary = savedBuildInputs(game.project);
+  const before = Uint8Array.of(2, 3, 4);
+  await Bun.write(join(game.root, path), before);
+  await expect(
+    publishMaps(game.root, assets, "maps", prior, next, () => {}, binary.recordImport, undefined, [
+      { path, before, after: Uint8Array.of(4, 5, 6) },
+    ]),
+  ).rejects.toThrow("stale input");
+  expect(await Bun.file(join(game.root, path)).bytes()).toEqual(before);
+  expect(await game.asset(MAP).text()).toBe(text);
+});
+
+test("a source change during publication restores every earlier map write before retry", async () => {
+  const source = "maps/caves/one.tmj";
+  const game = await project("interrupted", { [source]: tiled([1, 2]) });
+  await game.generate();
+  const prior = Object.fromEntries(
+    await Promise.all(
+      [SET, MAP, "maps/caves/one.objects.json"].map(
+        async (path) => [path, await game.asset(path).text()] as const,
+      ),
+    ),
+  );
+  const changed = Object.fromEntries(
+    Object.entries(prior).map(([path, text]) => [path, text + " "]),
+  );
+  const verify = () => {
+    if (readFileSync(join(game.root, "assets", SET), "utf8") === changed[SET]) {
+      writeFileSync(join(game.root, source), tiled([3, 2]));
+      throw new Error("the source changed after preview");
+    }
+  };
+  await expect(
+    publishMaps(game.root, join(game.root, "assets"), "maps", prior, changed, verify),
+  ).rejects.toThrow("changed after preview");
+  for (const [path, text] of Object.entries(prior))
+    expect(await game.asset(path).text()).toBe(text);
+  await game.generate();
+  await game.generate();
+  expect(await game.cells()).toEqual(["1:0,1", "1:1,0"]);
+});
+
+test("the next import recovers maps and references after process exit during publication", async () => {
+  const source = "maps/caves/one.tmj";
+  const game = await project("map-process-exit", { [source]: tiled([1, 2]) });
+  await game.generate();
+  const scene = "scenes/main.scene";
+  const original = await Bun.file(join(game.root, scene)).text();
+  const path = join(import.meta.dir, "../src/maps/publish.ts");
+  const interrupted = Bun.spawnSync([
+    process.execPath,
+    "-e",
+    [
+      "import {publishMaps} from " + JSON.stringify(path) + ";",
+      "const root=" + JSON.stringify(game.root) + ";",
+      "const map=" + JSON.stringify(MAP) + ";",
+      'const text=await Bun.file(root+"/assets/"+map).text();',
+      "const scene=" + JSON.stringify(scene) + ";",
+      'const prior=await Bun.file(root+"/"+scene).text();',
+      'await publishMaps(root, root+"/assets", "maps",{[map]:text},{[map]:"interrupted"},()=>{if(Bun.file(root+"/assets/"+map).size===11)process.exit(42);},undefined,{prior:{[scene]:prior},next:{[scene]:"unfinished"}});',
+    ].join("\n"),
+  ]);
+  expect(interrupted.exitCode).toBe(42);
+  expect(await game.asset(MAP).text()).toBe("interrupted");
+  expect(await Bun.file(join(game.root, scene)).text()).toBe("unfinished");
+  renameSync(join(game.root, "maps"), join(game.root, "hidden"));
+  await expect(game.generate()).rejects.toThrow(/folder in the project/);
+  expect(await Bun.file(join(game.root, scene)).text()).toBe(original);
+  expect(existsSync(join(game.root, ".takten/map-recovery.json"))).toBeFalse();
+  renameSync(join(game.root, "hidden"), join(game.root, "maps"));
+  await game.generate();
+  await game.generate();
+  expect(await game.cells()).toEqual(["1:0,0", "1:1,0"]);
+  expect(await Bun.file(join(game.root, scene)).text()).toBe(original);
+});
+
+test("a missing external LDtk background preserves the accepted level", async () => {
+  const source = "maps/world.ldtk";
+  const game = await project("ldtk-missing", { [source]: ldtk("Start") });
+  await game.generate();
+  const level = game.asset("maps/Start.objects.json"),
+    before = await level.text();
+  const doc = JSON.parse(ldtk("Start"));
+  doc.levels[0].bgRelPath = "../assets/sky.png";
+  await game.save(source, JSON.stringify(doc));
+  await expect(game.generate()).rejects.toThrow(/sky.png.*not there/);
+  expect(await level.text()).toBe(before);
+});
+
+test("a map conversion with an omitted visual is refused before changing any outputs", async () => {
+  const source = "maps/caves/one.tmj";
+  const game = await project("loss", { [source]: tiled([1, 2]) });
+  await game.generate();
+  const before = await game.asset(MAP).text();
+  const doc = JSON.parse(tiled([2, 3]));
+  doc.layers[0].parallaxx = 0.25;
+  await game.save(source, JSON.stringify(doc));
+  await expect(game.generate()).rejects.toThrow(
+    /acceptConversion.*[a-f0-9]{64}.*[\s\S]*ground.*parallax/,
+  );
+  expect(await game.asset(MAP).text()).toBe(before);
+});
+
+test("Tiled color keys, Aseprite atlases and separate animation frames produce native pixels and durations", async () => {
+  const source = "maps/caves/one.tmj";
+  const doc = JSON.parse(tiled([1, 2]));
+  doc.tilewidth = doc.tileheight = 1;
+  const images = ["red.png", "green.png"];
+  const set = {
+    firstgid: 1,
+    name: "rock",
+    tilewidth: 1,
+    tileheight: 1,
+    columns: 2,
+    tilecount: 2,
+    image: "../../assets/key.png",
+    transparentcolor: "#ff0000",
+  };
+  doc.tilesets = [set];
+  const game = await project("keyed-image", { [source]: JSON.stringify(doc) });
+  const red = [255, 0, 0, 255],
+    green = [0, 255, 0, 255];
+  const png = (pixels: number[]) =>
+    sharp(Buffer.from(pixels), { raw: { width: pixels.length / 4, height: 1, channels: 4 } })
+      .png()
+      .toBuffer();
+  const image = async () => {
+    const source = (await game.set()).sources["1"]!;
+    return [
+      ...(await sharp(join(game.root, "assets", source.texture!))
+        .ensureAlpha()
+        .raw()
+        .toBuffer()),
+    ];
+  };
+  await Bun.write(game.asset("key.png"), await png([...red, ...green]));
+  await game.generate();
+  expect(await image()).toEqual([255, 0, 0, 0, ...green]);
+  expect((await game.asset("maps/caves/one.objects.json").json()).imported.coverage).toMatchObject({
+    version: 1,
+    status: "converted",
+    conversions: [{ where: 'tile set "rock"' }],
+  });
+  await Bun.write(game.asset("key.png"), await png([...green, ...red]));
+  await game.generate();
+  expect(await image()).toEqual([...green, 255, 0, 0, 0]);
+  const drawing = new AsepriteFile(2, 1, "rgba");
+  drawing.setCel(
+    drawing.addLayer("grass"),
+    drawing.addFrame(100),
+    createPixels([...green, ...red], 2, 1, "rgba"),
+  );
+  await Bun.write(game.asset("key.aseprite"), drawing.write());
+  doc.tilesets[0].image = "../../assets/key.aseprite";
+  delete doc.tilesets[0].transparentcolor;
+  await game.save(source, JSON.stringify(doc));
+  await game.generate();
+  expect(await image()).toEqual([...green, ...red]);
+  const frames = images.map((file, id) => ({
+    id,
+    image: "../../assets/" + file,
+    imagewidth: 1,
+    imageheight: 1,
+    ...(id === 0 && {
+      animation: [
+        { tileid: 0, duration: 90 },
+        { tileid: 1, duration: 220 },
+      ],
+    }),
+  }));
+  const next = JSON.parse(tiled([1, 2]));
+  next.tilewidth = next.tileheight = 1;
+  next.tilesets = [
+    {
+      firstgid: 1,
+      name: "collection",
+      tilewidth: 1,
+      tileheight: 1,
+      columns: 0,
+      tilecount: 2,
+      tiles: frames,
+    },
+  ];
+  await Bun.write(game.asset("red.png"), await png(red));
+  await Bun.write(game.asset("green.png"), await png(green));
+  await game.save(source, JSON.stringify(next));
+  await game.generate();
+  const frameSet = Object.values((await game.set()).sources).find(
+    (s) => s.name === "collection 0",
+  )!;
+  expect(frameSet.tiles?.["0,0"]?.animation?.frames).toEqual([
+    { tile: [0, 0], seconds: 0.09 },
+    { tile: [1, 0], seconds: 0.22 },
+  ]);
+  expect([
+    ...(await sharp(join(game.root, "assets", frameSet.texture!))
+      .ensureAlpha()
+      .raw()
+      .toBuffer()),
+  ]).toEqual([...red, ...green]);
+});
 
 test("a Tiled map becomes documents with the paths of the game, and keeps the editor's additions when it changes", async () => {
   const game = await project("tiled", { "maps/caves/one.tmj": tiled([1, 2]) });
@@ -152,12 +681,7 @@ test("offline imports read nested map sources and preserve edits in their matchi
 
 test("the editor does not rename or delete files that the next import would bring back, until the map names another image", async () => {
   const files = {
-    "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
-import { authoring, tilemapKind, tilesetKind } from "@takten/tilemap/authoring";
-import { authoring as transform } from "@takten/transform/authoring";
-export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).use(transform, authoring);
-export const dataKinds = [tilesetKind, tilemapKind];
-`,
+    "src/authoring.ts": mapAuthoring,
     "assets/stone.png": "",
     "maps/caves/one.tmj": tiled([1, 2]),
   };

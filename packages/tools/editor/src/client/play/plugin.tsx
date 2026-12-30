@@ -40,7 +40,7 @@ import { latestEdits, stageClearEdits, type EditScopeMode, type PlayEdits } from
 import type { EditorRunEnvState } from "./liveDevGuard";
 import { PLAY_SPEEDS, PlayRun } from "./run";
 import { WriteBack, type Leaving } from "./offer";
-import { parseTaktenRepro, type TaktenRepro } from "./reproExport";
+import { parseTaktenRepro, trialExportRestriction, type TaktenRepro } from "./reproExport";
 import {
   BACK_ICON,
   FIRST_ICON,
@@ -69,7 +69,10 @@ export class PlayServiceKey extends Context.Service<PlayServiceKey, PlayService>
   "@takten/editor/PlayService",
 ) {}
 
-type StartOptions = PlaySelection & { readonly initialRunEnv?: EditorRunEnvState };
+type StartOptions = PlaySelection & {
+  readonly trial?: import("./actionTrial").TrialSelection;
+  readonly initialRunEnv?: EditorRunEnvState;
+};
 type OpenOptions = StartOptions & { readonly repro?: TaktenRepro };
 type RunDecision = "takeOver" | "returnToOriginal" | "inspectPendingEdits" | "reconnectLiveDev";
 
@@ -365,7 +368,8 @@ export class PlayService {
         return;
       }
       const scene = this.where === "first" ? undefined : this.where;
-      void this.editor.attempt(this.launch(new AbortController(), scene, options, run));
+      const restart = run.trial ? { trial: run.trial.selection } : options;
+      void this.editor.attempt(this.launch(new AbortController(), scene, restart, run));
     });
   }
 
@@ -418,7 +422,10 @@ export class PlayService {
   }
 
   /** Reserve the request before reading the file so slow reads cannot win a later import. */
-  async importReproJson(source: string | (() => Promise<string | null>)): Promise<void> {
+  async importReproJson(
+    source: string | (() => Promise<string | null>),
+    expectedRevision?: string,
+  ): Promise<void> {
     const { offer, writing } = this.writing.state;
     if (writing || (offer && offer.leaving?.to !== "import")) return;
     const previous = this.reading;
@@ -437,7 +444,7 @@ export class PlayService {
       if (request.signal.aborted || text === null) return;
       const repro = parseTaktenRepro(text);
       this.reading = null;
-      await this.launch(request, reproScene(repro), { repro });
+      await this.launch(request, reproScene(repro), { repro, expectedRevision });
     } finally {
       if (this.reading === request) this.reading = null;
     }
@@ -1056,6 +1063,7 @@ export function PlayDebugControls({ play, run }: { play: PlayService; run: PlayR
               {
                 id: "export",
                 title: t.play.exportRepro,
+                disabled: !!run.trial,
                 icon: "save",
                 run: () => exportRecording(run),
               },
@@ -1335,7 +1343,7 @@ export const playPlugin = definePlugin({
             id: "play.exportRepro",
             icon: "save",
             title: t.play.sandbox.exportRepro,
-            blocked: needRun,
+            blocked: () => (current()?.trial ? trialExportRestriction : needRun()),
             run: () => {
               const run = current();
               if (!run) return;

@@ -26,6 +26,10 @@
       "types": "./src/syncTest.ts",
       "default": "./src/syncTest.ts"
     },
+    "./testing/device": {
+      "types": "./src/timeline.ts",
+      "default": "./src/timeline.ts"
+    },
     "./testing": {
       "types": "./src/replicationTesting.ts",
       "default": "./src/replicationTesting.ts"

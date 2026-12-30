@@ -684,9 +684,15 @@ export async function startEditor(modules: ProjectModules): Promise<void> {
         }),
       );
 
+      const { loadActionTrials } = modules.game;
+      const actionTrials = loadActionTrials ? yield* Effect.promise(loadActionTrials) : undefined;
       const editor = new EditorService({
         connection,
-        project: editableProject(modules, JSON.parse(root.dataset.files as string) as string[]),
+        project: editableProject(
+          modules,
+          JSON.parse(root.dataset.files as string) as string[],
+          actionTrials,
+        ),
         service: new ServiceClient(token),
         buildId: pageBuildId,
       });

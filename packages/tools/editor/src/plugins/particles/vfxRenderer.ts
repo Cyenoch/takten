@@ -62,7 +62,8 @@ export function frameCoverage(
     else if (subject?.contributions.includes(id))
       omitted[id] = status ?? "subject did not report this contribution";
     else if (!cost) omitted[id] = "not selected by the " + backend + " profile";
-    else if (!cost.admitted && cost.dropped && cost.reason) omitted[id] = cost.reason;
+    else if (!cost.admitted && (cost.dropped || !cost.requested) && cost.reason)
+      omitted[id] = cost.reason;
     else omitted[id] = status ?? "no active copies at this time";
   }
   return { layers, omitted };
@@ -113,6 +114,7 @@ export const createVfxStage = Effect.fn("Vfx.stage")(function* (
     .use(assetsPlugin)
     .use(spritePlugin);
   if (spatial) builder.use(cameraPlugin).use(graphics3D({ storage: "presentation" }));
+  if (subject?.stage) for (const plugin of subject.stage.plugins) builder.use(plugin);
   const camera = new PerspectiveCamera(43, 1, 0.01, 1000);
   let framing: VfxCamera = options.camera ?? { position: [0, 6, 8], target: [0, 0, 0], fov: 43 };
   if ("fov" in framing) camera.fov = framing.fov;
@@ -127,6 +129,7 @@ export const createVfxStage = Effect.fn("Vfx.stage")(function* (
   const previewBuilder = builder
     .use(
       pixiRender({
+        ...(subject?.stage && { layers: subject.stage.layers }),
         transparent: !!options.transparent,
         ...(options.target === "webgpu" ? { backend: "webgpu", particleCompute: spatial } : {}),
       }),
@@ -135,7 +138,7 @@ export const createVfxStage = Effect.fn("Vfx.stage")(function* (
     .use(pixiParticles())
     .use(visualEffectsPlugin({ platform, sources, ...(spatial && { spatial: spatialEffects }) }));
   const clearColor = 0x171923;
-  if (!spatial)
+  if (!spatial && !subject?.stage)
     previewBuilder.presentationFrame(
       "editor.vfx.camera",
       (app) => () => {
@@ -258,9 +261,13 @@ export const createVfxStage = Effect.fn("Vfx.stage")(function* (
       render.setQuality(quality);
       const handle = await runEditorPromise(effects.prepare(doc, file), signal);
       signal.throwIfAborted();
-      const preview = effects.trace(handle, { seed, layer: 0 }, trace);
+      const preview = effects.trace(
+        handle,
+        (parameters) => ({ seed, ...subject?.stage?.options(parameters) }),
+        trace,
+      );
       try {
-        if (draw && shaders.size) {
+        if (draw && (shaders.size || subject?.stage)) {
           updateCamera?.();
           draw(preview.current, new Set(), shaders);
           await runEditorPromise(app.get(Assets).whenLoaded(), signal);
@@ -294,6 +301,8 @@ export const createVfxStage = Effect.fn("Vfx.stage")(function* (
         cpuMs,
         stats: { ...render.stats },
         backend: render.backend,
+        deviceGeneration: render.deviceGeneration,
+        quality: render.quality,
         gpuMs: shared?.totalGpuMs ?? null,
         overdraw: null,
         ...(shared &&

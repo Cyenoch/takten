@@ -29,7 +29,6 @@ export const performancePlugin = definePlugin({
             area: "bottom",
             order: 1.5,
             ownScroll: true,
-            empty: () => play.state.state.run === null,
             render: () => createElement(PerformancePanel, { play }),
           },
           "editor-performance",

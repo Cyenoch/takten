@@ -539,6 +539,7 @@ test("the pointer's point in the world is what the player saw there, in either h
       clearColor: 0,
     });
   app.get(Render).setViews([half(0, 1000, 2), half(400, -300, 4)]);
+  app.frame(0);
   const { pointer } = readInput(app, aim);
   const block = playerInput(app, aim, 0);
   app.step();
@@ -562,6 +563,9 @@ test("the pointer's point in the world is what the player saw there, in either h
   // The camera moves on under a mouse that rests.
   app.get(Render).setViews([half(0, 1000, 2), half(400, -200, 4)]);
   app.step();
+  expect(pointer.world()).toEqual({ x: -300, y: 60 });
+  app.frame(0);
+  app.step();
   expect(pointer.world()).toEqual({ x: -200, y: 60 });
   // Another camera draws over both halves.
   const overlay = view2D({
@@ -574,9 +578,11 @@ test("the pointer's point in the world is what the player saw there, in either h
   });
   const views = [half(0, 1000, 2), half(400, -200, 4)];
   app.get(Render).setViews([...views, overlay]);
+  app.frame(0);
   app.step();
   expect(pointer.world()).toEqual({ x: 200, y: 40 });
   app.get(Render).setViews([...views, { ...overlay, seat: 1 }]);
+  app.frame(0);
   app.step();
   expect(pointer.world()).toEqual({ x: -200, y: 60 });
   expect(move(400, 200)).toEqual({ x: -250, y: 50 });

@@ -65,6 +65,7 @@ import {
 import { resolveDevServerServices, type DevServerServices } from "./services";
 import { bundleIncrementalSystemModules, type DevSystemHmrPlan } from "./systemHmr";
 import { registerBackendRoutes } from "./backendRoutes";
+import { registerDeviceRoutes } from "./deviceRoutes";
 
 const EVENTS = "/_engine/events";
 /** Updates sent to open game pages. */
@@ -159,6 +160,8 @@ const devClient = (version: string) => `<script>
     </script>`;
 
 export interface DevServerOptions extends EffectListenOptions {
+  /** Original project revision when serving pinned disk or session inputs. */
+  readonly revision?: string;
   /** Called when a build fails, and again only if the error is another one or a build has worked since. The browser shows it too. */
   readonly onError: (error: unknown) => void;
   /** See `StartFrom`. */
@@ -326,6 +329,7 @@ function registerGameRoutes(
     onError,
     scene,
     watchEngine = true,
+    revision,
     onEngineChange,
     onWatchSettled,
     onFullReload,
@@ -487,6 +491,7 @@ function registerGameRoutes(
           {
             hotUi: true,
             hotSystems: true,
+            revision,
           },
         );
         const project = yield* services.project.current;
@@ -1880,6 +1885,7 @@ export function startDevServer(
     approveServices = false,
     roomPeers,
     roomDevMeta,
+    revision,
     serviceRoot,
     ...listen
   }: DevServerOptions,
@@ -1887,7 +1893,19 @@ export function startDevServer(
   return Effect.gen(function* () {
     const services = yield* resolveDevServerServices(host);
     const project = yield* services.project.current;
-    const baseEnv = env ?? process.env;
+    const {
+      TAKTEN_FRAME_PAIR: pairing,
+      TAKTEN_FRAME_EDITOR: editorOrigin,
+      ...baseEnv
+    } = env ?? process.env;
+    if (pairing) {
+      const origin = parseLoopbackOrigin(editorOrigin ?? "");
+      if (!origin)
+        return yield* Effect.fail(
+          new Error("[trace] set TAKTEN_FRAME_EDITOR to the local editor origin"),
+        );
+      yield* registerDeviceRoutes(services.server, pairing, origin);
+    }
 
     let roomDev: RoomDevController | undefined;
     if (roomPeers !== undefined) {
@@ -1931,6 +1949,7 @@ export function startDevServer(
     yield* registerAssetRoutes(services);
     yield* registerGameRoutes(services, {
       onError,
+      revision,
       scene,
       watchEngine,
       onEngineChange,

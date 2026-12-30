@@ -23,7 +23,7 @@ import {
   TileNavigation,
   type TileSetDef,
 } from "../index";
-import { inspectLayerDelete, movedIndex, tilemapOf } from "./index";
+import { inspectLayerDelete, movedIndex, remapImportedLayers, tilemapOf } from "./index";
 
 const me = "user:a";
 const MAP_PATH = "maps/cave.tilemap.json";
@@ -115,6 +115,120 @@ function makeSession(
   });
   return { session, registry, serializeAll };
 }
+
+const imported = (ids: number[]) => ({
+  layers: ids.map((id) => CAVE.layers[id - 1]),
+  imported: { ids: ids.map((id) => "id:" + id), baseline: 1, source: "cave.tmj", overrides: [] },
+});
+test("undoing detach resolves the original layer ID after reorder and refuses a deleted layer", () => {
+  const { session } = makeSession(
+    { [SCENE]: { entities: { floor: { Transform2D: {}, TileLayer: { map: MAP_PATH } } } } },
+    { [MAP_FILE]: imported([1, 2]) },
+  );
+  const to = "assets/saved.tilemap.json";
+  session.run(
+    "tilemap.detach",
+    { file: MAP_FILE, to, references: [{ file: SCENE, entity: "floor" }] },
+    me,
+  );
+  const reload = (ids: number[]) =>
+    session.run("document.write", { file: MAP_FILE, document: imported(ids) }, "file:maps");
+  reload([2, 1]);
+  session.undo(me);
+  const ref = () => session.resolve(SCENE).entities.get("floor")!.components.TileLayer!;
+  expect(ref().map).toBe(MAP_PATH);
+  expect(ref().index).toBe(1);
+  session.redo(me);
+  expect(ref().map).toBe("saved.tilemap.json");
+  expect(ref().index ?? 0).toBe(0);
+  reload([2]);
+  expect(() => session.undo(me)).toThrow(/id:1/);
+  expect(ref().map).toBe("saved.tilemap.json");
+});
+
+test("detach undo follows inherited layer IDs across reimports and rejects missing overrides atomically", () => {
+  const { session, registry, serializeAll } = makeSession(
+    {
+      [PREFAB]: {
+        root: "body",
+        entities: { body: { Transform2D: {}, TileLayer: { map: MAP_PATH } } },
+      },
+      "prefabs/derived.prefab": {
+        base: "prefabs/prop",
+        overrides: { body: { TileLayer: { index: 1 } } },
+      },
+      [SCENE]: {
+        entities: {
+          plain: { prefab: "prefabs/prop" },
+          second: { prefab: "prefabs/prop", overrides: { body: { TileLayer: { index: 1 } } } },
+          derived: { prefab: "prefabs/derived" },
+          unrelated: {
+            prefab: "prefabs/prop",
+            overrides: { body: { TileLayer: { map: OTHER_PATH } } },
+          },
+          direct: { Transform2D: {}, TileLayer: { map: MAP_PATH } },
+        },
+      },
+    },
+    { [MAP_FILE]: imported([1, 2]) },
+  );
+  const indices = () =>
+    ["plain/body", "second/body", "derived/body", "unrelated/body", "direct"].map(
+      (id) => session.resolve(SCENE).entities.get(id)!.components.TileLayer!.index ?? 0,
+    );
+  const reload = (from: number[], to: number[]) => {
+    const documents = remapImportedLayers(
+      session.documents,
+      registry,
+      new Map([
+        [MAP_PATH, { before: imported(from).imported.ids, after: imported(to).imported.ids }],
+      ]),
+    );
+    for (const [file, document] of documents)
+      if (document !== session.documents.get(file))
+        session.run("document.write", { file, document }, "file:maps");
+    session.run("document.write", { file: MAP_FILE, document: imported(to) }, "file:maps");
+  };
+  session.run(
+    "tilemap.detach",
+    {
+      file: MAP_FILE,
+      to: "assets/saved.tilemap.json",
+      references: [{ file: PREFAB, entity: "body" }],
+    },
+    me,
+  );
+  reload([1, 2], [2, 1]);
+  expect(indices()).toEqual([0, 1, 1, 0, 1]);
+  session.undo(me);
+  expect(indices()).toEqual([1, 0, 0, 0, 1]);
+  session.redo(me);
+  expect(indices()).toEqual([0, 1, 1, 0, 1]);
+  reload([2, 1], [1]);
+  const before = serializeAll();
+  expect(() => session.undo(me)).toThrow(/id:2/);
+  expect(serializeAll()).toEqual(before);
+});
+
+test("overlapping rows record one final override from the original source", () => {
+  const map = {
+    ...CAVE,
+    imported: { ids: ["a", "b", "c"], baseline: 1, source: "cave.tmj", overrides: [] },
+  };
+  const { session } = makeSession({ [SCENE]: { entities: {} } }, { [MAP_FILE]: map });
+  const override = (...tiles: string[]) =>
+    session.run(
+      "tilemap.override",
+      { file: MAP_FILE, layer: "floor", rows: tiles.map((tiles) => ({ x: 0, y: 0, tiles })) },
+      me,
+    );
+  override("1:1,0");
+  override("1:0,0", ".");
+  expect(session.data.get(MAP_FILE)).toMatchObject({
+    imported: { overrides: [{ id: "a", x: 0, y: 0, base: "1:0,0", value: "." }] },
+  });
+  expect(tilemapOf(session.data.get(MAP_FILE)!).layers[0]!.get(0, 0)).toBe(0);
+});
 
 test("movedIndex maps every position cleanly for forward and backward moves", () => {
   expect([0, 1, 2, 3].map((i) => movedIndex(i, 0, 2))).toEqual([2, 0, 1, 3]);

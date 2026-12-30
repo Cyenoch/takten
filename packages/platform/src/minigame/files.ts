@@ -107,7 +107,7 @@ export const createFiles = (
         const failed = () =>
           resume(Effect.fail(new PlatformError({ detail: `${tag} cannot load image ${url}` })));
         // Douyin documents only the listener form, WeChat only the properties.
-        if (typeof image.addEventListener === "function") {
+        if ("addEventListener" in image) {
           image.addEventListener("load", loaded);
           image.addEventListener("error", failed);
         } else {

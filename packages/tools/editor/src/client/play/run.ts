@@ -54,6 +54,7 @@ import {
 
 import type { SandboxControlResult } from "../../sandboxServer";
 import { stepOf, type ConsoleLog } from "../console/log";
+import { ActionTrial, trialInputs, type TrialSelection } from "./actionTrial";
 import { playInput, type PlaySelection } from "./playInput";
 import { freezeRunDataSnapshot, type RunDataSnapshot } from "../contentSnapshot";
 import type { EditorService } from "../editor";
@@ -755,6 +756,9 @@ export function createPlaySubpackageDataFiles(
 
 /** Browser Editor Play wrapper: binds `PlaySession` to the Viewport rAF loop and selection gizmos. */
 export class PlayRun {
+  get trial() {
+    return this.timeline.trial;
+  }
   physicsInspector?: PhysicsInspector;
   navigationInspector?: Store<{
     enabled: boolean;
@@ -915,6 +919,23 @@ export class PlayRun {
     this.session.takeOver();
   }
 
+  async branchTrial(inputs: TrialSelection["inputs"]) {
+    const trial = this.trial;
+    if (!trial || this.timeline.inAttempt) throw new Error("Return to the original trial first");
+    const next = trialInputs(trial.selection.fixture, inputs);
+    const actions = trial.selection.fixture.actions;
+    let at = this.timeline.first;
+    for (; at < this.timeline.end; at++) {
+      if (trial.get(at + 1)?.input !== actions[(next.get(at + 1) ?? 0) - 1]) break;
+    }
+    if (at >= this.timeline.end) throw new Error("Change a recorded input before branching");
+    this.pause();
+    const fault = await this.seekAsync(at);
+    this.lastTickMs = nowMs();
+    if (fault || this.isDisposed || this.timeline.step !== at || !this.session.takeOver(next))
+      throw new Error("Cannot branch this recording at step " + at);
+  }
+
   returnToOriginal(): void {
     this.session.returnToOriginal();
   }
@@ -1044,6 +1065,7 @@ export class PlayRun {
     edits: PlayEdits,
     options?: PlaySelection & {
       readonly initialRunEnv?: EditorRunEnvState;
+      readonly trial?: TrialSelection;
       readonly repro?: TaktenRepro;
     },
   ): Promise<PlayRun> {
@@ -1116,6 +1138,9 @@ export class PlayRun {
               services: createReproServices(repro, currentStep),
             };
           }
+          const trial = options?.trial ? new ActionTrial(options.trial) : undefined;
+          const isolated =
+            prepared?.services ?? (trial ? createReproServices(undefined, currentStep) : undefined);
           const wiring = buildPlaySubpackageWiring(frozen, documents, project.codeLoaders);
           const basePlatform = yield* createPlatform(
             prepared?.mount ?? container,
@@ -1124,6 +1149,7 @@ export class PlayRun {
             {
               ...wiring.platformOptions,
               codeHash: project.codeHash,
+              ...(trial && { inputEnabled: () => false }),
               dataFiles: { ...wiring.platformOptions.dataFiles, ...input.animations },
               assetUrls: input.assetUrls,
             },
@@ -1132,7 +1158,8 @@ export class PlayRun {
           const sandboxFileStore = createSandboxFileStore();
           const sandboxClipboard = createSandboxClipboard();
           const timeline = new Timeline({
-            inputs: project.game.inputs,
+            ...(trial && { trial }),
+            inputs: trial ? [...project.game.inputs, trial.resource] : project.game.inputs,
             ...hashes,
             registry,
           });
@@ -1146,9 +1173,10 @@ export class PlayRun {
               if (!runRef) timeline.dispose();
             }),
           );
-          const initialRunEnv: EditorRunEnvState = repro
-            ? { mode: "sandbox", rpcBackend: "schema-mock" }
-            : (options?.initialRunEnv ?? defaultRunEnvState(hasProjectServer));
+          const initialRunEnv: EditorRunEnvState =
+            repro || trial
+              ? { mode: "sandbox", rpcBackend: "schema-mock" }
+              : (options?.initialRunEnv ?? defaultRunEnvState(hasProjectServer));
           const liveDevGuard = createLiveDevGuard({
             initialState: initialRunEnv,
             currentStep,
@@ -1161,31 +1189,32 @@ export class PlayRun {
             getRules: () => runRef?.getNetworkRules() ?? [],
             recordCall: (entry) => liveDevGuard.recordCall(entry),
           });
-          const httpSend =
-            prepared?.services.httpSend ?? createPlayHttpSend(sandboxHttp, liveDevGuard);
+          const httpSend = isolated?.httpSend ?? createPlayHttpSend(sandboxHttp, liveDevGuard);
           const guardedConnectSocket = liveDevGuard.guardConnectSocket(basePlatform.connectSocket);
           const sandboxed = wrapPlatformWithSandbox(basePlatform, {
             storage: sandboxStorage,
             fileStore: sandboxFileStore,
             clipboard: sandboxClipboard,
             httpSend,
-            connectSocket: prepared?.services.connectSocket ?? guardedConnectSocket,
+            connectSocket: isolated?.connectSocket ?? guardedConnectSocket,
           });
-          if (prepared && typeof globalThis.fetch === "function") {
-            const restore = installSandboxFetchGuard(
-              sandboxHttp,
-              globalThis,
-              prepared.services.httpSend,
-            );
+          if (isolated && typeof globalThis.fetch === "function") {
+            const restore = installSandboxFetchGuard(sandboxHttp, globalThis, isolated.httpSend);
             yield* Effect.addFinalizer(() => Effect.sync(restore));
           }
-          const dbBridge = createSandboxDbBridge({
-            postControl: (cmd, signal) =>
-              editor.service.post("/_sandbox/ctl", cmd, signal) as Promise<SandboxControlResult>,
-            onSnapshot: () => {
-              if (runRef && !runRef.isDisposed) runRef.bumpRevision();
-            },
-          });
+          const dbBridge = isolated
+            ? undefined
+            : createSandboxDbBridge({
+                postControl: (cmd, signal) =>
+                  editor.service.post(
+                    "/_sandbox/ctl",
+                    cmd,
+                    signal,
+                  ) as Promise<SandboxControlResult>,
+                onSnapshot: () => {
+                  if (runRef && !runRef.isDisposed) runRef.bumpRevision();
+                },
+              });
           const { platform: playPlatform, plugin: dataFiles } = createPlaySubpackageDataFiles(
             editor,
             sandboxed.platform,
@@ -1194,14 +1223,28 @@ export class PlayRun {
             simulation,
           );
           const loaded = new Set<string>();
-          if (scene !== undefined && file !== undefined) {
-            const visitedScenes = new Set<string>([file]);
-            const { subpackages: directPkgs, jsonAssets } = collectRequiredSubpackagesForScene(
-              file,
-              documents,
-              frozen,
-            );
+          // Replay can switch scenes without waiting for the director to fetch the next room.
+          if (repro) {
+            const packages = new Set([
+              ...Object.values(wiring.platformOptions.subpackages ?? {}),
+              ...(wiring.platformOptions.codeSubpackages ?? []),
+            ]);
+            for (const name of packages) {
+              if (project.game.startupSubpackages?.includes(name)) continue;
+              yield* playPlatform.loadSubpackage(name);
+              loaded.add(name);
+            }
+          }
+          if (trial || (scene !== undefined && file !== undefined)) {
+            const visitedScenes = new Set<string>(file ? [file] : []);
+            const { subpackages: directPkgs, jsonAssets } = file
+              ? collectRequiredSubpackagesForScene(file, documents, frozen)
+              : { subpackages: [], jsonAssets: [] };
             const pendingPkgs = [...directPkgs];
+            for (const path of trial?.selection.fixture.assets?.(trial.selection) ?? []) {
+              const pkg = frozen.assetSubpackages[path] ?? frozen.subpackages[path];
+              if (pkg) pendingPkgs.push(pkg);
+            }
             const scannedJson = new Set<string>();
             const pendingJson = [...jsonAssets];
             while (pendingPkgs.length > 0 || pendingJson.length > 0) {
@@ -1297,7 +1340,7 @@ export class PlayRun {
                         reg.register(sandboxStorage),
                         reg.register(sandboxFileStore),
                         reg.register(sandboxClipboard),
-                        ...(prepared ? [reg.register(prepared.services.participant)] : []),
+                        ...(isolated ? [reg.register(isolated.participant)] : []),
                       ];
                       yield* Effect.addFinalizer(() =>
                         Effect.sync(() => {
@@ -1305,7 +1348,7 @@ export class PlayRun {
                         }),
                       );
                     }
-                    if (!repro && typeof globalThis.fetch === "function") {
+                    if (!isolated && typeof globalThis.fetch === "function") {
                       const restoreFetch = installSandboxFetchGuard(sandboxHttp, globalThis);
                       yield* Effect.addFinalizer(() => Effect.sync(restoreFetch));
                     }
@@ -1322,6 +1365,7 @@ export class PlayRun {
             {
               app: {
                 ...collisionOptions(project, registry),
+                ...(trial && { seed: trial.selection.seed }),
                 ...(options?.repro !== undefined
                   ? { seed: options.repro.seed, stepRate: options.repro.stepRate }
                   : {}),
@@ -1330,12 +1374,14 @@ export class PlayRun {
               plugins: [
                 logPlugin,
                 dataFiles,
+                ...(trial ? [trial.plugin] : []),
                 ...timeline.plugins,
                 editorDebugPlugin(playPlatform, { uiDebug }),
                 uiPickOverlayPlugin(uiDebug, uiPick),
                 sandboxPlugin,
               ],
               documents: effectiveWiring.playDocuments,
+              loadAllScenes: repro !== undefined,
               validateBuilder: compiled.validateBuilder,
               ...(compiled.navigation3D && { navigation3D: compiled.navigation3D }),
               ...(effectiveWiring.scenesInSubpackages
@@ -1496,6 +1542,8 @@ export class PlayRun {
             });
           };
 
+          trial?.open(game.app);
+          if (trial && appAssets) yield* appAssets.whenLoaded();
           const run = new PlayRun(
             editor,
             game.app,
@@ -1513,12 +1561,12 @@ export class PlayRun {
               fileStore: sandboxFileStore,
               clipboard: sandboxClipboard,
               liveDevGuard,
-              ...(!repro && { dbBridge }),
+              ...(dbBridge && { dbBridge }),
             },
             undefined,
             undefined,
-            repro ? undefined : replayNetworkCall,
-            !repro && hasProjectServer,
+            isolated ? undefined : replayNetworkCall,
+            !isolated && hasProjectServer,
             initialRunEnv,
             uiDebug,
             uiPick,
@@ -1564,7 +1612,7 @@ export class PlayRun {
             yield* Effect.promise((signal) =>
               run.session.importReproRecording(repro, recording, signal),
             );
-          } else {
+          } else if (dbBridge) {
             yield* Effect.promise((signal) =>
               dbBridge.resetRun(
                 crypto.randomUUID(),
@@ -1590,6 +1638,8 @@ export class PlayRun {
               inspect(ctx.targetStep);
             });
             inspect(0);
+          }
+          if (!repro) {
             yield* drawFirstFrame(playPlatform.clock, () => {
               run.stepFrame(0);
               const { fault, drawError } = run.state.state;
@@ -1899,6 +1949,17 @@ export class PlayRun {
     const [view] = render.views;
     if (view?.kind === "3d") return;
     const pixel = view ? 1 / Math.hypot(view.matrix.a, view.matrix.b) : 1;
+    const action = this.trial?.get(this.app.stepIndex);
+    for (const volume of action?.colliders ?? [])
+      render.debug.circle(volume.x, volume.y, volume.radius, {
+        color: canvasColor.collision,
+        width: 2 * pixel,
+      });
+    for (const volume of action?.damage ?? [])
+      render.debug.circle(volume.x, volume.y, volume.radius, {
+        color: canvasColor.accent,
+        width: 2 * pixel,
+      });
     drawGhostTrajectory(render.debug, this.session.ghostTrajectory(), pixel);
     drawPhysicsOverlaps(render.debug, this.session.pausedOverlaps(), pixel);
     const open = this.editor.document;

@@ -1,4 +1,5 @@
 import { beforeAll, expect, test } from "bun:test";
+import type { TrialSelection } from "./actionTrial";
 import { join } from "node:path";
 import { Assets, assetsPlugin } from "@takten/assets";
 import { AudioMixer, audioPlugin } from "@takten/audio";
@@ -175,6 +176,8 @@ async function fixture({
   const closed: number[] = [];
   let opened = 0;
   const actions = new Map<string, () => void>();
+  const sandboxRequests: object[] = [];
+  const blocked = new Map<string, () => string | null>();
   const errors: unknown[] = [];
   const content = {
     buildId: "test",
@@ -289,6 +292,7 @@ async function fixture({
     open: (path: string) => host.ui.set({ file: path }),
     service: {
       post: async (path: string, command: object) => {
+        if (path === "/_sandbox/ctl") sandboxRequests.push(command);
         if (path !== "/api/content/play") return { ...command, dbCheckpointId: 1 };
         const { source, geometryFingerprint } = command as {
           source: "disk" | "session";
@@ -322,9 +326,10 @@ async function fixture({
         },
       );
     },
-    action: (action: { id: string; run(): void }) =>
+    action: (action: { id: string; run(): void; blocked?: () => string | null }) =>
       Effect.sync(() => {
         actions.set(action.id, action.run);
+        if (action.blocked) blocked.set(action.id, action.blocked);
       }),
     panel: () => Effect.void,
     sendAll: modules.EditorService.prototype.sendAll,
@@ -404,6 +409,8 @@ async function fixture({
       notices,
       pick,
       waitForOffer,
+      sandboxRequests,
+      blocked,
       toggleRunEnv: actions.get("play.toggleRunEnv")!,
       repro,
       content,
@@ -750,6 +757,154 @@ test("stopping during startup releases the game and its music while an asset is 
   } finally {
     asset.resolve();
   }
+});
+
+test("Play branches an action trial at step six and restores the original input without enabling writes", async () => {
+  await using h = await fixture();
+  const { play } = h;
+  play.stop();
+  await h.run.dispose();
+  expect(h.sandboxRequests.length).toBeGreaterThan(0);
+  h.sandboxRequests.length = 0;
+  const trial: TrialSelection = {
+    scene: file,
+    actor: "box",
+    target: "ball",
+    seed: 1,
+    inputs: [{ step: 8, action: "interrupt" }],
+    fixture: {
+      title: "Interrupt",
+      actors: ["box"],
+      targets: ["ball"],
+      scenes: [file],
+      actions: ["interrupt"],
+      inputs: [],
+      open() {
+        let attempted = false;
+        return {
+          prepare(step, action) {
+            attempted = action === "interrupt";
+            return { canCancel: step >= 8 };
+          },
+          observe(step) {
+            if (!attempted) return {};
+            return { cancel: step >= 8 ? "accepted" : "rejected" };
+          },
+        };
+      },
+    },
+  };
+  await play.start(file, { trial });
+  const run = play.state.state.run!;
+  run.pause();
+  run.stepBy(12);
+  await run.seekAsync(8);
+  expect(run.trial?.get(8)?.cancel).toBe("accepted");
+  await run.branchTrial([{ step: 7, action: "interrupt" }]);
+  expect(run.timeline.step).toBe(6);
+  await run.whenSeekReady();
+  run.stepFrame(run.app.stepDt * 6);
+  run.pause();
+  expect(run.timeline.step).toBeGreaterThanOrEqual(8);
+  expect(run.trial?.firstChange).toBe(7);
+  expect(run.trial?.scheduledInputs).toEqual([{ step: 7, action: "interrupt" }]);
+  expect(run.trial?.get(7)?.cancel).toBe("rejected");
+  expect(run.trial?.get(8)?.input).toBeUndefined();
+  expect(run.trial?.source(8)?.cancel).toBe("accepted");
+  expect(play.writeBackRestriction()).toContain("temporary scene");
+  run.switchToLiveDev();
+  expect(run.state.state.runEnv.mode).toBe("sandbox");
+  play.returnToOriginal();
+  await run.whenSeekReady();
+  expect(run.timeline.inAttempt).toBe(false);
+  expect(run.trial?.firstChange).toBeUndefined();
+  expect(run.trial?.scheduledInputs).toEqual(trial.inputs);
+  expect(run.trial?.get(7)?.input).toBeUndefined();
+  expect(run.trial?.get(8)?.cancel).toBe("accepted");
+  await run.seekAsync(8);
+  expect(run.trial?.get(8)?.cancel).toBe("accepted");
+  expect(run.timeline.divergence).toBeNull();
+  expect(h.sandboxRequests).toEqual([]);
+  expect(h.blocked.get("play.exportRepro")!()).toContain("trial");
+  expect(() => run.exportRepro()).toThrow(/trial/);
+  expect(play.writeBackRestriction()).toContain("temporary scene");
+});
+
+test("failed, interrupted and completed action trials preserve the draft pose, undo and scoped services", async () => {
+  const audio = silentAudio();
+  let send!: PlatformHttpSend;
+  await using h = await fixture({
+    audio,
+    onConfigure: () =>
+      Effect.gen(function* () {
+        send = (yield* Platform).httpSend;
+      }),
+  });
+  const { play, host, project } = h;
+  play.stop();
+  await h.run.dispose();
+  project.runBatch([{ name: "component.set", input: { file, ...edit(73) } }], "user:test");
+  host.connection.set({ documents: project.documents });
+  const draft = project.documents.get(file);
+  const revision = host.connection.revision;
+  const disposed: string[] = [];
+  for (const mode of ["failed", "interrupted", "completed"]) {
+    const trial: TrialSelection = {
+      scene: file,
+      actor: "box",
+      target: "ball",
+      seed: 1,
+      inputs: [{ step: 2, action: "swing" }],
+      fixture: {
+        title: "Swing",
+        actors: ["box"],
+        targets: ["ball"],
+        scenes: [file],
+        actions: ["swing"],
+        inputs: [],
+        open(app) {
+          app.onDispose(() => {
+            disposed.push(mode);
+          });
+          if (mode === "failed") throw new Error("missing target");
+          return { prepare: () => ({ damage: [] }), observe: () => ({ pose: "swing" }) };
+        },
+      },
+    };
+    audio.clear();
+    const opening = play.start(file, { trial });
+    if (mode === "failed") await expect(opening).rejects.toThrow("missing target");
+    else {
+      await opening;
+      const run = play.state.state.run!;
+      run.switchToLiveDev();
+      expect(run.state.state.runEnv.mode).toBe("sandbox");
+      expect(run.writeBackRestriction()).toContain("temporary scene");
+      const write = await Effect.runPromiseExit(
+        send({ method: "POST", url: "/api/save", data: "trial" }),
+      );
+      expect(Exit.isFailure(write)).toBe(true);
+      if (mode === "completed") {
+        run.pause();
+        run.stepBy(3);
+        expect(run.trial?.get(2)).toEqual({ step: 2, input: "swing", damage: [], pose: "swing" });
+        expect(run.trial?.get(2)?.camera).toBeUndefined();
+      }
+      play.stop();
+      await run.dispose();
+      expect(run.app.world.disposed).toBe(true);
+    }
+    expect(disposed.at(-1)).toBe(mode);
+    expect(audio.calls.some((call) => call.type === "musicStop")).toBe(true);
+    expect(play.state.state.run).toBeNull();
+    expect(host.running.state.edits).toBeNull();
+    expect(host.connection.revision).toBe(revision);
+    expect(project.documents.get(file)).toBe(draft);
+    expect(project.resolve(file).entities.get("box")?.components.Transform2D?.x).toBe(73);
+  }
+  project.undo("user:test");
+  expect(project.documents.get(file)).toEqual(source);
+  expect(h.closed).toEqual([1, 2, 3, 4]);
 });
 
 test("a game save uses the sandbox if prepared or executed there", async () => {

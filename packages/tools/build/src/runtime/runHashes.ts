@@ -4,6 +4,7 @@ import { Schema } from "effect";
 
 /** Identifies what a recording was made with. */
 export interface RunHashes {
+  readonly revision?: string;
   readonly contentHash: string;
   readonly codeHash: string;
 }

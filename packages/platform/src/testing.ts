@@ -1,6 +1,8 @@
 import { Context, Effect, Layer, Scope } from "effect";
 
 import { PlatformError } from "./errors";
+import { browserSocket, createSocket } from "./socket";
+import { Platform, type SocketOptions } from "./types";
 import {
   Headless,
   headlessPlatform,
@@ -10,6 +12,22 @@ import {
 
 export { createMiniGameHttp, type MiniGameHttp } from "./minigame/http";
 export type { HostRequest, MiniGameApi, MiniGameHost } from "./minigame/api";
+
+/** Use the host's WebSocket against a real test server with the normal event and shutdown rules. */
+export function connectTestSocket(url: string, { protocols = [] }: SocketOptions = {}) {
+  return Effect.acquireRelease(
+    Effect.sync(() => createSocket(url, browserSocket(url, protocols))),
+    (socket) => Effect.sync(() => socket.shutdown()),
+  );
+}
+
+/** An isolated headless platform for loopback integration tests. */
+export function loopbackPlatform() {
+  return Layer.effect(
+    Platform,
+    Effect.map(Platform, (base) => ({ ...base, connectSocket: connectTestSocket })),
+  ).pipe(Layer.provide(headlessPlatform()));
+}
 
 // Non-literal specifiers keep `tsconfig.games.json` (`types: []`) green when other test helpers import this module.
 const FS_PROMISES_MODULE: string = "node:fs/promises";

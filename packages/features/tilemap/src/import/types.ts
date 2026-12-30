@@ -7,9 +7,24 @@ export interface ImportIssue {
   readonly count: number;
 }
 
+/** Source rectangles in row-major order. Without rectangles, use the complete source image. */
+export interface AtlasBake {
+  readonly images: readonly string[];
+  readonly frames?: readonly {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  }[];
+  readonly columns?: number;
+  readonly colorKey?: string;
+}
+
 /** What both imports take. */
 export interface ImportOptions {
-  /** The path the game uses for an image. It gets the path as resolved against the file that names it. */
+  /** A tools-only rasterizer. Returns a native texture path for the requested pixels. */
+  readonly bakeAtlas?: (request: AtlasBake) => string;
+  /** The asset path for an image resolved against the file that names it. */
   readonly texture?: (path: string) => string;
   /**
    * The documents of an earlier import as they are now, by path. What belongs to the editor is taken over from them,
@@ -29,13 +44,36 @@ export interface ImportResult {
   /** Text of every `*.tileset.json` and `*.tilemap.json` file by path, ready to be written. */
   readonly documents: Readonly<Record<string, string>>;
   readonly maps: readonly ImportedMap[];
+  /** Conversion receipt for the provided source set, before any files are published. */
+  readonly coverage: {
+    readonly version: 1;
+    readonly status: "exact" | "converted" | "blocked";
+    readonly sources: readonly string[];
+    readonly conversions: readonly ImportIssue[];
+    readonly differences: readonly ImportIssue[];
+  };
   readonly issues: readonly ImportIssue[];
   /** What the editor had added to something that is not there any more. It is gone once the documents are written. */
   readonly lost: readonly ImportIssue[];
 }
 
-/** What else a map had. Spawning it is up to the game, e.g. one scene per object type. */
+/** The contents of the object sidecar, including source-space visuals. */
 export interface ImportedMap {
+  readonly region?: string;
+  readonly visuals?: readonly {
+    readonly layer: string;
+    readonly layersBelow: number;
+    readonly offset: readonly [number, number];
+    readonly parallax: readonly [number, number];
+    readonly origin: readonly [number, number];
+    readonly blend: string;
+    readonly visible: boolean;
+    readonly tint: number;
+    readonly image?: string;
+    readonly repeat?: readonly [boolean, boolean];
+  }[];
+  readonly backgroundImage?: string;
+  readonly backgroundPlacement?: unknown;
   readonly name: string;
   /** Its document, or undefined when it has no tile layers. */
   readonly path: string | undefined;
@@ -61,6 +99,9 @@ export type ImportedData = Readonly<Record<string, unknown>>;
 
 /** An object or entity. Positions are pixels in the space of the map's tile layers, y down. */
 export interface ImportedObject {
+  readonly template?: string;
+  readonly art?: unknown;
+  readonly pivot?: readonly [number, number];
   readonly layer: string;
   /** How many tile layers of the document are behind it. */
   readonly layersBelow: number;

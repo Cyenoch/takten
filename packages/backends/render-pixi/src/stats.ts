@@ -9,6 +9,7 @@ import {
 import { Texture, type TextureSource, type WebGLRenderer, type WebGPURenderer } from "pixi.js";
 
 import type { PassTimestampRange } from "./diagnostics";
+import { textureUploadOwners } from "./textures";
 
 export { summarizeRenderDiagnostic };
 
@@ -69,6 +70,14 @@ export abstract class FrameCounter {
   protected targetSwitches = 0;
   protected maskSwitches = 0;
   protected uploadBytes = 0;
+  private uploads: { owner: string; bytes: number; id: number }[] | undefined;
+
+  protected uploaded(source: unknown, bytes: number) {
+    this.uploadBytes += bytes;
+    if (!source || typeof source !== "object" || !bytes) return;
+    const owner = textureUploadOwners.get(source);
+    if (owner && (this.uploads?.length ?? 0) < 64) (this.uploads ??= []).push({ ...owner, bytes });
+  }
   protected programsCompiled = 0;
   private readonly restore: (() => void)[] = [];
 
@@ -125,6 +134,7 @@ export abstract class FrameCounter {
     this.targetSwitches = 0;
     this.maskSwitches = 0;
     this.uploadBytes = 0;
+    this.uploads = undefined;
     this.programsCompiled = 0;
   }
 
@@ -138,6 +148,7 @@ export abstract class FrameCounter {
     stats.targetSwitches = this.targetSwitches;
     stats.maskSwitches = this.maskSwitches;
     stats.uploadBytes = this.uploadBytes;
+    stats.textureUploads = this.uploads;
     stats.programsCompiled = this.programsCompiled;
     stats.textureBytes = 0;
     stats.targetBytes = 0;
@@ -256,15 +267,21 @@ export class GlFrameCounter extends FrameCounter {
       this.uploadBytes += length ? length * data.BYTES_PER_ELEMENT : data.byteLength;
     });
     this.before(gl, "compressedTexImage2D", (...args: unknown[]) => {
-      this.uploadBytes += (args[6] as Uint8Array).byteLength;
+      this.uploaded(args[6], (args[6] as Uint8Array).byteLength);
     });
     this.before(gl, "texImage2D", (...args) => {
       const sized = args.length > 6;
-      this.uploadBytes += pixelBytes(gl, sized ? args.slice(3, 5) : [], args.slice(sized ? 6 : 3));
+      this.uploaded(
+        args[sized ? 8 : 5],
+        pixelBytes(gl, sized ? args.slice(3, 5) : [], args.slice(sized ? 6 : 3)),
+      );
     });
     this.before(gl, "texSubImage2D", (...args) => {
       const sized = args.length > 7;
-      this.uploadBytes += pixelBytes(gl, sized ? args.slice(4, 6) : [], args.slice(sized ? 6 : 4));
+      this.uploaded(
+        args[sized ? 8 : 6],
+        pixelBytes(gl, sized ? args.slice(4, 6) : [], args.slice(sized ? 6 : 4)),
+      );
     });
   }
 

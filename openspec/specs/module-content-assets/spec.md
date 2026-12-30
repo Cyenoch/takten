@@ -740,3 +740,45 @@ A delivered model SHALL retain author-selected names on a mesh-bearing node or i
 
 - **WHEN** a replacement for a selected model drops a named part used by a direct selection
 - **THEN** the binding error identifies the asset and part and the replacement cannot silently select a different surface
+
+### Requirement: Layered machine source closure
+
+Document and typed machine sources SHALL resolve an ordered, bounded set of layers against one revision of the actor, clips, parameters, joints and reference takes. Masks SHALL expand descendants before exclusions and combine joint weights with the clip mask. Invalid references, conflicting drivers and capacity failures SHALL identify the responsible asset, actor or layer and field before publication.
+
+#### Scenario: Compile a repeated machine
+
+- **WHEN** two layers reference the same machine under distinct IDs and a shoulder mask includes descendants but excludes a hand
+- **THEN** both keep independent bindings, the excluded hand retains its underlying local channels and equivalent typed and document sources produce the same mask after reimport with reordered joint indices
+
+#### Scenario: Reject an invalid layer
+
+- **WHEN** an author supplies duplicate IDs, nested or recursive layers, a forward or cyclic sync, a nonnumeric weight parameter, weight outside 0..1, an invalid joint, an extra root track or a zero-scale additive reference
+- **THEN** the offending layer and path are reported before activation and the previous playable generation survives
+
+#### Scenario: Exhaust the actor budget
+
+- **WHEN** a profile allows a base and two added machines per actor and the selected closure needs three added layers or exceeds total binding slots
+- **THEN** the report identifies required and available capacity without publishing a partial binding
+
+### Requirement: Loss review for derived map revisions
+
+Every regeneration route SHALL check the last accepted generation against current files, preview destructive changes and publish one complete accepted revision including overrides, metadata, sidecars and references.
+
+#### Scenario: Protect an older project
+
+- **WHEN** a previously generated map has unexplained local differences or lacks provenance and differs from a clean rebuild
+- **THEN** automatic generation preserves the existing bytes, explains the uncertainty and offers adoption as local work or reviewed replacement
+
+#### Scenario: Interrupt or race a rebuild
+
+- **WHEN** another writer updates a dependency after preview or publication is interrupted between files
+- **THEN** a stale apply fails before publication and recovery exposes either the prior complete revision or the accepted complete successor, with a retry producing one result
+
+### Requirement: Measured sprite atlas grouping
+
+Atlas planning SHALL offer repeatable groupings from recorded co-use, sampling and residency constraints. Authors SHALL see projected page bytes, boundaries and measured before-and-after results before retaining a plan.
+
+#### Scenario: Trade upload cost for fewer changes
+
+- **WHEN** two often-adjacent sprites can share a page but a third uses incompatible sampling or independent unloading
+- **THEN** the preview explains the separation, keeps the declared memory budget and reports measured page transitions, uploads and draw changes after replay

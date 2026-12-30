@@ -2,8 +2,16 @@ import { PlayedGame, type ProjectSnapshot } from "@takten/build";
 import type { ToolHost } from "@takten/tools-host";
 import { Effect, Schema } from "effect";
 
-import { openSnapshot, runFields, runReceipt, snapshotFields, sourceHelp } from "../snapshot";
+import {
+  openSnapshot,
+  receiptFields,
+  runFields,
+  runReceipt,
+  snapshotFields,
+  sourceHelp,
+} from "../snapshot";
 import { sceneInput } from "../sceneSelection";
+import { maxSteps, modes, playtest, playtestDescription } from "../playtest";
 import { ScopedRuns } from "./openRuns";
 import { defineTool, structured, png, text, type McpTool } from "./server";
 
@@ -28,6 +36,37 @@ export function playTools(host: ToolHost): {
 } {
   const runs = new ScopedRuns<ActiveRun>(IDLE_MS);
   const tools = [
+    defineTool(
+      "playtest",
+      playtestDescription,
+      Schema.Struct({
+        ...snapshotFields,
+        mode: Schema.optionalKey(Schema.Literals(modes)),
+        budget: Schema.optionalKey(
+          Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: maxSteps })),
+        ),
+        target: Schema.optionalKey(Schema.NonEmptyString),
+        claim: Schema.optionalKey(
+          Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: maxSteps })),
+        ),
+      }),
+      (options) => playtest(host, options).pipe(Effect.map((result) => structured(result))),
+      Schema.Struct({
+        ...receiptFields,
+        room: Schema.Unknown,
+        mode: Schema.Literals(modes),
+        budget: Schema.Int,
+        steps: Schema.Int,
+        goals: Schema.Array(Schema.Unknown),
+        verdict: Schema.Literals([
+          "inspected",
+          "incomplete",
+          "witnessed",
+          "failed",
+          "impossible-within-list",
+        ]),
+      }),
+    ),
     defineTool(
       "run_start",
       "Starts the game and returns a handle pinned to its initial snapshot until run_close. Advance with run_frames. " +

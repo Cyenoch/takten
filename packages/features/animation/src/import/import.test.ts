@@ -2,12 +2,13 @@ import { expect, test } from "bun:test";
 import type { EntityId } from "@takten/ecs";
 import { mat2d } from "@takten/math";
 import { runTest } from "@takten/core/testing";
-import { compileScene, decodeDocument, spawnScene } from "@takten/scene";
+import { compileScene, decodeDocument, spawnScene, resolveDocument } from "@takten/scene";
 import { Sprite } from "@takten/sprite";
 import { GlobalTransform2D, worldMatrixNow } from "@takten/transform";
 
 import {
   AnimationPart,
+  IkChain2D,
   AnimationPlayer,
   SkinSet,
   SkinnedMesh2D,
@@ -16,8 +17,10 @@ import {
   skinVertices,
 } from "../index";
 import { showPose } from "../editing";
-import { registry, setup } from "../testing";
-import { importDragonBones } from "./index";
+import { compileClip } from "../documents";
+import { registry, schema, setup } from "../testing";
+import { eachCue } from "../time";
+import { importDragonBones, imageSequenceClip } from "./index";
 
 /** Bones, a mesh whose vertices follow two of them, a mirrored picture and one to switch to, and a second skin. */
 const ARM = {
@@ -459,13 +462,239 @@ test("DragonBones: files with bones in any order, flat bones and skins of their 
   expect(issues.map(({ where, message }) => `${where}: ${message}`)).toEqual([
     'arm: mesh "leaf": it was left out: "flat" is scaled to nothing',
     'arm: skin "gold", slot "badge": "star" was left out: the default skin has no image in its place',
-    'arm: animation "blink": the event "shut" at 0 s was left out; add it to the clip',
-    'arm: animation "blink": the event "open" at 0 s was left out; add it to the clip',
   ]);
   const { app, part } = await spawn(documents);
   app.step();
   const [, , x, y] = skinVertices(app, part("slot sleeve"));
   expect([x, y].map((v) => Math.round(v as number))).toEqual([50, 5]);
+});
+
+test("DragonBones preserves simultaneous markers, trimmed atlas regions and sampled IK weight", async () => {
+  const { documents, issues } = importDragonBones({
+    text: JSON.stringify({
+      version: "5.5",
+      frameRate: 30,
+      armature: [
+        {
+          ...LEG,
+          animation: [
+            {
+              name: "walk",
+              playTimes: 0,
+              duration: 30,
+              frame: [
+                {
+                  actions: [
+                    { type: 10, name: "contact" },
+                    { type: "sound", name: "tap" },
+                    { type: 10, name: "contact" },
+                  ],
+                },
+              ],
+              ik: [
+                {
+                  name: "step",
+                  frame: [
+                    { duration: 15, weight: 0, tweenEasing: 0 },
+                    { duration: 15, weight: 1 },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }),
+    folder: "arm",
+    atlas: JSON.stringify({
+      imagePath: "arm.png",
+      width: 64,
+      height: 64,
+      SubTexture: [
+        {
+          name: "skin",
+          x: 4,
+          y: 6,
+          width: 20,
+          height: 16,
+          frameX: -2,
+          frameY: -1,
+          frameWidth: 24,
+          frameHeight: 20,
+        },
+      ],
+    }),
+  });
+  expect(issues).toEqual([]);
+  expect(documents["arm/leg.prefab"]).toContain("arm/arm.png#xywh=4,6,20,16&trim=2,1,24,20");
+  const { app, world, part, root, anim } = await spawn(documents, "arm/leg.prefab");
+  for (const t of [0, 0.25, 0.5]) {
+    showPose(app, root, "arm/leg-walk.clip.json", t);
+    expect(world.getField(part("calf"), IkChain2D, "weight")).toBeCloseTo(2 * t);
+  }
+  const clip = anim.clipOf(world.getField(root, AnimationPlayer, "clip"));
+  const heard: string[] = [];
+  eachCue(clip.cues, clip.length, clip.loop, clip.length - 1, 2, 1, (cue) => {
+    if (cue.kind === "marker") heard.push(cue.name);
+  });
+  expect(heard).toEqual(["contact", "sound:tap", "contact"]);
+});
+
+test("nested displays resolve as attached prefab instances with their own player and reject cycles", () => {
+  const parent = {
+    name: "carrier",
+    bone: [{ name: "hip" }],
+    slot: [{ name: "lamp", parent: "hip" }],
+    skin: [
+      {
+        slot: [
+          {
+            name: "lamp",
+            display: [{ name: "arm", type: "armature", transform: { x: 15, y: -7 } }],
+          },
+        ],
+      },
+    ],
+  };
+  const { documents, issues } = importDragonBones({
+    text: JSON.stringify({ version: "5.5", armature: [parent, ARM] }),
+    folder: "arm",
+  });
+  expect(issues).toEqual([]);
+  const docs = new Map(
+    Object.entries(documents)
+      .filter(([file]) => file.endsWith(".prefab"))
+      .map(([file, text]) => [file, decodeDocument(JSON.parse(text), file, registry)]),
+  );
+  const result = resolveDocument(docs, registry, "arm/carrier.prefab");
+  expect(result.diagnostics).toEqual([]);
+  expect(result.entities.get("slot-lamp")).toMatchObject({
+    parent: "hip",
+    components: { Transform2D: { x: 15, y: -7 } },
+  });
+  expect(result.entities.get("slot-lamp-child/arm")).toMatchObject({
+    parent: "slot-lamp",
+    components: { AnimationPlayer: { clip: "arm/arm-bend.clip.json" } },
+  });
+  expect(() => importArm({ ...parent, name: "arm" })).toThrow("nested armature cycle");
+});
+
+test("a reviewed weighted deform is sampled at the game rate before skinning", async () => {
+  const raw = {
+    ...ARM,
+    animation: [
+      {
+        name: "bend",
+        duration: 30,
+        playTimes: 0,
+        ffd: [
+          {
+            slot: "sleeve",
+            name: "sleeve",
+            frame: [
+              { duration: 15, tweenEasing: 0, offset: 2, vertices: [0, 0] },
+              { duration: 15, offset: 2, vertices: [10, 4] },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const { documents, issues } = importDragonBones({
+    text: JSON.stringify({ frameRate: 30, version: "5.5", armature: [raw] }),
+    folder: "arm",
+    bakeDeformationHz: 60,
+  });
+  expect(issues).toEqual([]);
+  const { app, part, root } = await spawn(documents);
+  // Weighted slot sampled with DragonBonesJS 64b6c69, including the last displayed frame.
+  for (const [t, x, y] of [
+    [0, 50, 5],
+    [0.25, 55, 7],
+    [0.5, 60, 9],
+    [59 / 60, 60, 9],
+  ] as const) {
+    showPose(app, root, "arm/arm-bend.clip.json", t);
+    const vertices = skinVertices(app, part("slot sleeve"));
+    expect(vertices[2]).toBeCloseTo(x, 2);
+    expect(vertices[3]).toBeCloseTo(y, 2);
+  }
+});
+
+test("DragonBones merges display frame events after armature events at the same source time", () => {
+  const { documents, issues } = importArm({
+    ...ARM,
+    animation: [
+      {
+        name: "bend",
+        duration: 30,
+        frame: [{ duration: 6 }, { duration: 24, event: "hit" }],
+        slot: [
+          {
+            name: "badge",
+            displayFrame: [
+              { duration: 6, value: 0 },
+              { duration: 24, value: 0, event: "hit", sound: "thud" },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  expect(issues).toEqual([]);
+  const clip = JSON.parse(documents["arm/arm-bend.clip.json"]!);
+  expect(Object.values(clip.markers ?? {})).toEqual(
+    ["hit", "hit", "sound:thud"].map((name) => ({ keys: { 0.2: name } })),
+  );
+});
+
+test("local cues follow source names on reimport and report shortened or deleted targets", () => {
+  const read = (duration: number) =>
+    importDragonBones({
+      folder: "arm",
+      text: JSON.stringify({
+        version: "5.5",
+        frameRate: 30,
+        armature: [
+          {
+            ...ARM,
+            animation: duration
+              ? [
+                  { name: "idle", duration: 15 },
+                  { name: "bend", duration, frame: [{ event: "source" }] },
+                ]
+              : [],
+          },
+        ],
+      }),
+      cues: [
+        { armature: "arm", animation: "bend", markers: { step: { keys: { "0.25": "hit" } } } },
+      ],
+    });
+  for (const duration of [15, 30]) {
+    const clip = JSON.parse(read(duration).documents["arm/arm-bend.clip.json"]!);
+    expect(clip.markers).toMatchObject({
+      step: { keys: { "0.25": "hit" } },
+      cue0000000000: { keys: { 0: "source" } },
+    });
+  }
+  expect(() => read(4)).toThrow(/bend.*step.*past the end/);
+  expect(() => read(0)).toThrow(/bend.*missing.*local cues/);
+});
+
+test("image sequence keeps exact frame starts and repeated marker names", () => {
+  const doc = imageSequenceClip([
+    { texture: "walk/0.png", milliseconds: 70 },
+    { texture: "walk/1.png", milliseconds: 190, markers: ["step", "step"] },
+  ]);
+  const compiled = compileClip(doc, "walk.clip.json", schema);
+  expect(compiled.tracks?.["Sprite.texture"]?.keys).toEqual({
+    0: "walk/0.png",
+    0.07: "walk/1.png",
+  });
+  expect(doc.length).toBe(0.26);
+  expect(doc.tracks?.["Sprite.texture"]?.keys).toEqual({ 0: "walk/0.png", 0.07: "walk/1.png" });
+  expect(Object.values(doc.markers ?? {}).map((m) => m.keys[0.07])).toEqual(["step", "step"]);
 });
 
 test("DragonBones: what has no equivalent is named, and files of other versions are refused", () => {
@@ -501,7 +730,6 @@ test("DragonBones: what has no equivalent is named, and files of other versions 
     'arm: slot "gun": "gun" was left out: there is no armature here',
     'arm: animation "bend", slot "sleeve": the deformation of the mesh "sleeve" was left out',
     'arm: animation "bend", ik "reach": its changes were left out',
-    'arm: animation "bend": the event "hit" at 0.16667 s was left out; add it to the clip',
   ]);
   const old = JSON.stringify({ version: "4.0", armature: [] });
   expect(() => importDragonBones({ text: old, folder: "old" })).toThrow(/version "4.0"/);

@@ -15,6 +15,7 @@ import {
 import { Button } from "@takten/ui-kit";
 
 import { copyText } from "./host";
+import { ROOM, roomInput } from "./load";
 import type { Request } from "./person";
 import { createRun, type CheckRun } from "./run";
 
@@ -88,18 +89,29 @@ function Report({ text }: { readonly text: string }): UiChild {
   );
 }
 
-type Page = "start" | "question" | "running" | "report";
+type Page = "battle" | "start" | "question" | "running" | "report";
 
-function Screen(run: CheckRun): UiChild {
+function Screen(run: CheckRun, app: App): UiChild {
+  const battle = signal(false);
+  const switchRoom = () => {
+    battle.set(!battle());
+    roomInput.send(app.world, battle() ? ROOM.battle : ROOM.empty);
+  };
   const page = (): Page => {
+    if (battle()) return "battle";
     if (run.report() !== undefined) return "report";
     if (run.person.request() !== undefined) return "question";
     return run.current() === undefined ? "start" : "running";
   };
   return Box({ width: "100%", height: "100%", padding: "md", align: "center", justify: "center" }, [
     Switch(page, {
+      battle: () => Button({ focusId: "room", onPress: switchRoom }, "Leave battle"),
       start: () =>
-        Button({ variant: "primary", size: "lg", onPress: () => run.start() }, "Start checks"),
+        Column({ gap: "md", align: "center" }, [
+          Button({ variant: "primary", size: "lg", onPress: () => run.start() }, "Start checks"),
+          Button({ focusId: "soak", onPress: () => run.soak() }, "20 rooms · 10 min"),
+          Button({ focusId: "room", onPress: switchRoom }, "Enter battle"),
+        ]),
       question: () =>
         // A new one for every question, also if two follow each other.
         For(
@@ -107,7 +119,11 @@ function Screen(run: CheckRun): UiChild {
           (request) => Question(request()),
           { by: (request) => request.text },
         ),
-      running: () => Text(() => `Checking: ${run.current() ?? ""}`, { color: "textMuted" }),
+      running: () =>
+        Box(
+          { background: "surface", radius: "md", padding: "sm", maxWidth: "100%" },
+          Text(() => run.current() ?? "", { color: "text", textAlign: "center" }),
+        ),
       report: () => Report({ text: run.report() ?? "" }),
     }),
   ]);
@@ -119,7 +135,7 @@ export const viewPlugin = (platform: PlatformApi): Plugin => ({
   build(b) {
     b.startup((app: App) => {
       const run = createRun(app, platform);
-      app.get(UiApi).mount(() => Screen(run));
+      app.get(UiApi).mount(() => Screen(run, app));
     });
   },
 });

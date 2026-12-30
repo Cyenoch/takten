@@ -1,0 +1,105 @@
+{
+  "entities": {
+    "camera": {
+      "Transform2D": {
+        "x": 200,
+        "y": 112.5
+      },
+      "Camera2D": {
+        "viewHeight": 225,
+        "clearColor": "#09162a",
+        "pixelSize": 1,
+        "pixelSnap": true,
+        "fovMode": "min-span"
+      }
+    },
+    "ruins": {
+      "Transform2D": {
+        "x": 200,
+        "y": 112.5
+      },
+      "Sprite": {
+        "texture": "ruins.png",
+        "layer": "sea",
+        "zIndex": 0
+      }
+    },
+    "diver-0": {
+      "Transform2D": {
+        "x": 200,
+        "y": 180
+      },
+      "Sprite": {
+        "texture": "diver.png",
+        "layer": "actors",
+        "zIndex": 0
+      },
+      "Diver": {
+        "seat": 0
+      }
+    },
+    "diver-1": {
+      "Transform2D": {
+        "x": 224,
+        "y": 180
+      },
+      "Sprite": {
+        "texture": "amber.png",
+        "layer": "actors",
+        "zIndex": 0,
+        "visible": false
+      },
+      "Diver": {
+        "seat": 1
+      }
+    },
+    "pillar-0": {
+      "Transform2D": {
+        "x": 117,
+        "y": 79
+      },
+      "Sprite": {
+        "texture": "pillar.png",
+        "layer": "actors",
+        "zIndex": 0
+      },
+      "Cover": {}
+    },
+    "pillar-1": {
+      "Transform2D": {
+        "x": 283,
+        "y": 79
+      },
+      "Sprite": {
+        "texture": "pillar.png",
+        "layer": "actors",
+        "zIndex": 0
+      },
+      "Cover": {}
+    },
+    "pillar-2": {
+      "Transform2D": {
+        "x": 117,
+        "y": 152
+      },
+      "Sprite": {
+        "texture": "pillar.png",
+        "layer": "actors",
+        "zIndex": 0
+      },
+      "Cover": {}
+    },
+    "pillar-3": {
+      "Transform2D": {
+        "x": 283,
+        "y": 152
+      },
+      "Sprite": {
+        "texture": "pillar.png",
+        "layer": "actors",
+        "zIndex": 0
+      },
+      "Cover": {}
+    }
+  }
+}

@@ -11,6 +11,8 @@ import {
 } from "./createGameApp";
 import { goOnWith, hotPage, keptRun } from "./hotReload";
 import { movieTiming } from "./movie";
+import { exposeDeviceCapture, deviceStart } from "./deviceCapture";
+import { Debug } from "@takten/debug";
 import { play } from "./play";
 import type { Start } from "./start/start";
 import { startBehindScreen, startGameLoop } from "./startGame";
@@ -45,7 +47,14 @@ export const runDev = Effect.fn("Dev.run")(function* (
       movie === null
         ? undefined
         : yield* Schema.decodeUnknownEffect(Schema.fromJsonString(movieTiming))(movie);
-    return yield* play(game, start, hashes, seed === null ? undefined : Number(seed), timing);
+    return yield* play(
+      game,
+      start,
+      hashes,
+      seed === null ? undefined : Number(seed),
+      timing,
+      query.has("debug") ? location.href : undefined,
+    );
   }
   const platform = yield* Platform;
   const launch = resolveGameLaunch(game, start);
@@ -69,7 +78,7 @@ export const runDev = Effect.fn("Dev.run")(function* (
       const created = yield* createGameApp(
         game,
         {
-          ...start,
+          ...(query.has("debug") ? deviceStart(start, platform) : start),
           ...on,
           app: kept ? { seed: kept.seed } : seed === null ? {} : { seed: Number(seed) },
           plugins: [recorder.plugin],
@@ -84,6 +93,18 @@ export const runDev = Effect.fn("Dev.run")(function* (
   );
   Object.assign(globalThis, { engineHot: hotPage(app, recorder) });
   if (query.has("debug")) {
+    if (app.tryGet(Debug))
+      yield* exposeDeviceCapture(
+        {
+          app,
+          launch,
+          revision: hashes.revision,
+          host: platform.name,
+          now: () => platform.clock.now(),
+          recording: () => recorder.recording(),
+        },
+        platform,
+      );
     const engine: DebugHandle = {
       app,
       platform,

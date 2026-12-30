@@ -144,7 +144,7 @@ Each slot keeps its last 3 versions (`history` in `defineSave`, 0 to 20). `histo
 - **Mirror failures.** A `PlatformError` can occur after the requested payload transaction commits, or during profile registration, empty-slot indexing, or quota eviction before the payload transaction commits. Reload before deciding whether to retry. A `kv.update()` callback can commit before a mirror `PlatformError` as well. Reload before retrying a non-idempotent update.
 - `compression: lzw` makes typical JSON several times smaller. Exports are not compressed. Keep passing it as long as there are saves written with it.
 
-Writing from two tabs at the very same moment is only excluded where the host can lock. Browsers can (Web Locks, on HTTPS and localhost); other hosts can pass `lock`. The write that happens when a page is hidden waits its turn as well. If the page is closed before that, the changes since the last autosave are lost, but nothing is overwritten. Without a lock two writes within the same few milliseconds can still overwrite each other.
+The Web storage adapter supplies `storage.withLock` through Web Locks on HTTPS and localhost. Mini-game instances using the same WeChat or Douyin API share one storage handle, so their saves run in sequence even when developer tools expose browser APIs. A custom host can supply `lock` to override its storage adapter. A write on page hide waits for an active writer. Closing the page during that wait can lose changes since the last autosave. Without a shared lock, simultaneous writes from independent handles can still overwrite each other.
 
 ## Errors
 

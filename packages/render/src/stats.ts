@@ -14,6 +14,12 @@ export interface RenderStats {
   maskSwitches: number;
   /** Vertices, indices, images and glyphs sent to the GPU. */
   uploadBytes: number;
+  /** Transfers whose source image was identified by the asset loader. */
+  textureUploads?: readonly {
+    readonly owner: string;
+    readonly bytes: number;
+    readonly id: number;
+  }[];
   /** Memory of images on the GPU, without what the driver adds to it. */
   textureBytes: number;
   /** Memory of the textures that are drawn into, without depth and stencil. The canvas is not one of them. */
@@ -32,6 +38,7 @@ export const emptyStats = (): RenderStats => ({
   targetSwitches: 0,
   maskSwitches: 0,
   uploadBytes: 0,
+  textureUploads: undefined,
   textureBytes: 0,
   targetBytes: 0,
   programsCompiled: 0,

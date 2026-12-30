@@ -27,7 +27,7 @@ export class ShadowAtlas {
   /** Rows computed since the start, for statistics and tests. */
   computed = 0;
   private readonly slots = new Map<string, Slot>();
-  private frame = 0;
+  private view = 0;
 
   constructor(readonly tier: QualityTier) {
     const { bins, rows } = SHADOW_TIERS[tier];
@@ -37,8 +37,8 @@ export class ShadowAtlas {
     this.dirtyTo = rows;
   }
 
-  beginFrame(): void {
-    this.frame++;
+  beginView(): void {
+    this.view++;
   }
 
   /** Marks rows for computing again whose inputs are no longer enough to tell that nothing changed. */
@@ -48,11 +48,11 @@ export class ShadowAtlas {
     }
   }
 
-  /** Index of the light's row, or -1 when all are taken by lights of this frame. */
+  /** Index of the light's row, or -1 when all are taken by lights of this view. */
   row(key: string, inputs: readonly number[], compute: (row: Float32Array) => void): number {
     const slot = this.slots.get(key) ?? this.claim(key);
     if (!slot) return -1;
-    slot.usedAt = this.frame;
+    slot.usedAt = this.view;
     const { index } = slot;
     if (slot.inputs?.length !== inputs.length || inputs.some((v, i) => v !== slot.inputs?.[i])) {
       compute(this.data.subarray(index * this.bins, (index + 1) * this.bins));
@@ -73,7 +73,7 @@ export class ShadowAtlas {
     let index = this.slots.size;
     if (index === this.rows) {
       let oldest: string | undefined;
-      let usedAt = this.frame;
+      let usedAt = this.view;
       for (const [k, slot] of this.slots) {
         if (slot.usedAt < usedAt) {
           oldest = k;
@@ -84,7 +84,7 @@ export class ShadowAtlas {
       index = (this.slots.get(oldest) as Slot).index;
       this.slots.delete(oldest);
     }
-    const slot: Slot = { index, inputs: undefined, usedAt: this.frame };
+    const slot: Slot = { index, inputs: undefined, usedAt: this.view };
     this.slots.set(key, slot);
     return slot;
   }

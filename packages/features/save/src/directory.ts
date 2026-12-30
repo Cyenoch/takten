@@ -12,7 +12,7 @@ export interface SaveHost {
   readonly lifecycle?: Pick<PlatformLifecycle, "onHide">;
   /**
    * Runs `task` while nobody else who uses this storage holds the lock.
-   * Default: the Web Locks API, where it exists. Pass `"none"` for isolated synchronous in-memory sandboxes.
+   * Defaults to the storage adapter’s lock. Pass `"none"` for isolated synchronous in-memory sandboxes.
    */
   readonly lock?: "none" | (<T>(name: string, task: () => Promise<T>) => Promise<T>);
 }
@@ -347,44 +347,16 @@ export function withStorageLock<A, E, R>(
   task: (locked: boolean) => Effect.Effect<A, E, R>,
   lockName = "engine-save",
 ): Effect.Effect<A, E, R> {
-  const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
-  const acquire: CrossTabAcquire | undefined =
-    lock === "none"
-      ? undefined
-      : lock
-        ? (_signal, onGranted, onError) => {
-            try {
-              return lock(
-                lockName,
-                () =>
-                  new Promise<void>((resolve) => {
-                    onGranted(resolve);
-                  }),
-              ).catch(onError);
-            } catch (error) {
-              onError(error);
-              return Promise.resolve();
-            }
-          }
-        : locks
-          ? (signal, onGranted, onError) => {
-              try {
-                return locks
-                  .request(
-                    lockName,
-                    { signal },
-                    () =>
-                      new Promise<void>((resolve) => {
-                        onGranted(resolve);
-                      }),
-                  )
-                  .catch(onError);
-              } catch (error) {
-                onError(error);
-                return Promise.resolve();
-              }
-            }
-          : undefined;
+  const request = lock === "none" ? undefined : (lock ?? storage.withLock?.bind(storage));
+  const acquire: CrossTabAcquire | undefined = request
+    ? async (signal, onGranted, onError) => {
+        try {
+          await request(lockName, () => new Promise<void>(onGranted), signal);
+        } catch (error) {
+          onError(error);
+        }
+      }
+    : undefined;
   const guarded = acquire ? withCrossTabLock(acquire, task(true)) : task(false);
   return semaphoreOf(storage).withPermits(1)(guarded);
 }

@@ -22,7 +22,7 @@ A game SHALL be able to create a box, plane, sphere, cylinder, camera-facing tex
 
 ### Requirement: Surface and lighting controls
 
-Authors SHALL be able to use unlit and metallic-roughness surfaces, base color and texture, masked and blended alpha, normal and emissive maps, clearcoat, ambient, directional, point and spot lights, image-based lighting and directional shadows. Each camera SHALL select its environment, exposure and tone mapping. Layer and quality choices SHALL control lighting and shadows per view. Changes to one instance's material SHALL be local to that instance.
+Authors SHALL have unlit and metallic-roughness surfaces, base color and texture, masked and blended alpha, normal and emissive maps, clearcoat, ambient, directional, point and spot lights, image-based lighting and directional shadows. Cameras SHALL select environment, exposure and tone mapping. Layer and quality control lighting and shadows per view. A sparse instance override SHALL affect only selected fields and slots, inheriting all other source data.
 
 #### Scenario: Repeated model under moving lights
 
@@ -38,6 +38,16 @@ Authors SHALL be able to use unlit and metallic-roughness surfaces, base color a
 
 - **WHEN** cameras with different exposures show a glossy coated object beside a matte object and the environment changes
 - **THEN** highlights and reflections follow the new environment and each camera's exposure, while the HUD and unrelated cameras keep their own appearance
+
+#### Scenario: Highlight one textured actor
+
+- **WHEN** a game tints one glTF instance and fades another with an explicitly blended slot, then changes the first override
+- **THEN** only selected fields change, textures, UVs, skinning, normals and emission survive and an unknown slot reports the actor and field
+
+#### Scenario: Light a procedural surface
+
+- **WHEN** a light moves across a textured surface with emission off and UVs repeated on one axis and mirrored on the other
+- **THEN** the shadow darkens the patterned ground, the atlas matches an isolated image at mip boundaries and another instance retains its own sampler
 
 ### Requirement: Repeated rigid geometry
 
@@ -857,3 +867,119 @@ Outline3D SHALL draw the exterior of selected opaque and masked geometry in an s
 - **WHEN** outlines of different colors reach the same exterior pixel
 - **THEN** the nearest silhouette supplies its style, with equal distances resolved by higher priority, then game World before presentation World and lower owner ID
 - **AND** selected interiors retain their original appearance
+
+### Requirement: One composed skeletal sample per actor
+
+Every current view, shadow, attachment and displayed pick at the same sample SHALL share the final layered actor pose. A held view SHALL preserve its last published sample. Diagnostics SHALL distinguish pose evaluations, palette uploads and draws per actual primitive. Layer count SHALL add no duplicate model instances.
+
+#### Scenario: Two views during a reaction
+
+- **WHEN** a camera and a live portrait see a reacting actor while a third view holds a previous image
+- **THEN** one current evaluation supplies both live views, the hand socket, shadow and live pick, while the held pick matches its older image
+- **AND** the draw report charges visible primitives by pass and a hidden actor with no pose consumers adds no skeleton clone or upload
+
+#### Scenario: Late model and changed skin
+
+- **WHEN** a model finishes loading after a crossfade starts and a compatible skin is selected during replay
+- **THEN** the model joins the current layered phase, retains actor-local weights and has no stale palette or attachment after restore
+
+### Requirement: Same-frame socket effects
+
+The system SHALL expose named frame positions for input, scene bindings, pose inputs, animation, direct model clocks, socket consumers, visual effects and transforms before collecting views. Effects started from a solved socket SHALL appear on that display regardless of plugin registration order.
+
+#### Scenario: First displayed shot
+
+- **WHEN** a moving operator changes stance and fires, and a socket callback creates the tracer and starts the flash
+- **THEN** the first displayed tracer and the age-zero flash share that frame's world-space muzzle
+- **AND** presentation anchors include current parent and local transforms while simulation anchors use displayed interpolation
+- **AND** current shield breaks appear on the same display, with transforms available to cameras before drawing
+
+#### Scenario: Pause and advance a live play
+
+- **WHEN** execution pauses during a play, advances one manual step and resumes
+- **THEN** paused displays hold the play, the manual step advances it once and normal playback resumes without a duplicate trigger or elapsed-time burst
+- **AND** a timeline seek discards obsolete plays
+
+### Requirement: Bounded dormant actors
+
+An actor needed by any active view SHALL remain resident. Hidden actors SHALL stop drawing and uploading palettes while retaining private resources within declared limits. Eviction SHALL select idle, unreferenced actors deterministically and preserve their logical bindings. Destruction or replacement SHALL retire the affected identity.
+
+#### Scenario: Hide and reveal a crowd
+
+- **WHEN** 32 warmed actors alternate visible and hidden 100 times within budget, with one visible only in a second camera
+- **THEN** no skeleton is cloned again, hidden actors submit no work and the second view keeps the correct sampled pose
+- **AND** explicitly hiding the entire world on the title screen removes its spatial and shadow draws
+
+#### Scenario: Evict and reload under pressure
+
+- **WHEN** idle actors exceed a time, count or byte limit and one source changes while a reload is pending
+- **THEN** the least recently used eligible actor retires first with full identity breaking ties, live readers retain shared assets and a late completion cannot resurrect a destroyed or replaced instance
+
+### Requirement: Stable instance capacity and transparent order
+
+Batches SHALL retain sufficient capacity across small count fluctuations, expose allocation and upload costs and preserve per-view ordering, shadow participation and full picking identity. A draw incompatible with the batch SHALL report the reason for separate submission.
+
+#### Scenario: Cross a capacity boundary
+
+- **WHEN** a warmed 64-slot plant batch alternates between 63 and 65 visible instances, including deletion and slot reuse
+- **THEN** only the first increase grows storage, the report separates capacity from live instances and draws, and every pick identifies the correct current plant
+
+#### Scenario: Interleave blended materials
+
+- **WHEN** two cameras see 98 overlapping translucent objects with alternating materials, reflected geometry and a separately posed actor
+- **THEN** each view matches individually depth-sorted reference pixels and selection, including after the camera order reverses
+
+#### Scenario: Replay a full battle
+
+- **WHEN** the fixed 32-unit trace runs at 1280 by 720 with unchanged visibility, shadows, events and quality
+- **THEN** mean draws are at most 65 at idle, 90 in combat and 95 during cutaways, with submitted instances and triangles reported separately
+
+### Requirement: Receiver-filtered spatial decals
+
+Projected decals SHALL apply within a bounded local negative-Z box using the visible receiver's depth, layer, receiver mask and facing threshold. They SHALL observe authored order with stable identity ties. Lighting and normal contributions SHALL survive the selected path or require an explicit authored alternative. Depth bias SHALL preserve world coordinates.
+
+#### Scenario: Footprints across an outpost
+
+- **WHEN** ten ordered decals overlap slopes, a masked wall and open sky over a 130 metre depth range
+- **THEN** the visible eligible ground carries the ordered result, the wall back and sky stay clean and changing bias leaves the reconstructed footprint position fixed
+
+#### Scenario: Missing receiver support
+
+- **WHEN** a target can only overlay color for a decal requiring a normal change
+- **THEN** preparation selects the named acceptable alternative or identifies the decal and missing capability before drawing
+
+### Requirement: Per-view cutaway coverage
+
+Each view SHALL accept one set of independent foci and cut only marked groups between their assigned focus and the camera within the requested screen radius. Each focus SHALL have a nonzero 32-bit group mask. Each group SHALL belong to at most one focus. Hard clipping, stable dithering and stencil coverage SHALL agree across depth, color and displayed picking. Shadows SHALL follow the declared keep or match policy. Loss of a valid focus SHALL restore intact coverage.
+
+#### Scenario: Look through different parts of one roof
+
+- **WHEN** two seats orbit a marked roof from four headings with different foci and an unmarked low wall in front
+- **THEN** each seat sees and picks through its own opening, surviving fragments still occlude, the wall stays intact and the held portrait keeps its published coverage
+- **AND** keep casts the intact roof shadow and match casts the cut silhouette
+
+#### Scenario: Remove the focus
+
+- **WHEN** a focus moves behind the eye or disappears during a fade, then the camera has no marked occluder
+- **THEN** the surface returns to full coverage and a clear view adds neither another camera nor a color capture
+
+#### Scenario: Independent openings in one view
+
+- **WHEN** a view submits roof, foliage and foreground groups with different positions, radii and fade durations, then reorders them and loses one focus
+- **THEN** surviving groups keep their own coverage and fade progress, the missing group closes, and clearing the set restores every surface
+
+#### Scenario: Ambiguous group assignment
+
+- **WHEN** two foci request a common group or one surface spans two focus masks
+- **THEN** the renderer identifies the view and conflicting groups before drawing, even if a focus cannot be projected
+
+#### Scenario: Reject an invalid focus set
+
+- **WHEN** a submission includes a zero, fractional, nonfinite or out-of-range mask
+- **THEN** the renderer reports the view and invalid value and preserves the previous set and its fade progress
+- **AND** signed and unsigned representations of the same 32 bits select the same groups
+
+#### Scenario: Require stencil
+
+- **WHEN** an authored stencil cutaway runs on a target without stencil
+- **THEN** only a declared dither alternative may replace it, otherwise preparation reports the view, group and unavailable feature

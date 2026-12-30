@@ -1,4 +1,4 @@
-import { NULL_ENTITY, Read, With } from "@takten/ecs";
+import { Read, With } from "@takten/ecs";
 import { assetsPlugin } from "@takten/assets";
 import { cameraPlugin } from "@takten/camera";
 import { createApp, type AppOptions, type Plugin } from "@takten/core";
@@ -37,13 +37,13 @@ const gameplayPlugin: Plugin = {
     b.system("update", "hero.move", (app) => {
       const { world } = app;
       const input = readInput(app, actions);
-      const heroes = world.query(With(Hero), With(CharacterController2D));
+      const heroes = world.query(Hero, CharacterController2D);
+      const [h, controller] = heroes.cursors;
       const move = { x: 0, y: 0 };
 
       return () => {
-        const hero = heroes.first();
-        if (hero === NULL_ENTITY) return;
-        const h = { ...world.get(hero, Hero) };
+        if (heroes.count() === 0) return;
+        const hero = heroes.seek(0);
         input.vector("move", move);
 
         const len = detHypot(move.x, move.y);
@@ -67,8 +67,8 @@ const gameplayPlugin: Plugin = {
           vy = h.faceY * DASH_SPEED;
         }
 
-        world.set(hero, Hero, h);
-        world.set(hero, CharacterController2D, { vx, vy });
+        controller.vx = vx;
+        controller.vy = vy;
         moveAndSlide(app, hero);
       };
     });
@@ -76,13 +76,13 @@ const gameplayPlugin: Plugin = {
     b.system("update", "gems.collect", (app) => {
       const { world } = app;
       const heroes = world.query(Read(Transform2D), With(Hero));
+      const [heroPos] = heroes.cursors;
       const gems = world.query(Read(Transform2D), Gem, Sprite);
       const [gemTransform, gemData, gemSprite] = gems.cursors;
 
       return () => {
-        const hero = heroes.first();
-        if (hero === NULL_ENTITY) return;
-        const heroPos = world.get(hero, Transform2D);
+        if (heroes.count() === 0) return;
+        heroes.seek(0);
         const state = world.resource(ArenaState);
         const total = gems.count();
         state.totalGems = total;

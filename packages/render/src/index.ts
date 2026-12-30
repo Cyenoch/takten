@@ -117,6 +117,7 @@ export {
   type Layers,
 } from "./layers";
 export { BlendMode, blendModes, type BlendName, type BlendOptions, Material } from "./material";
+export { spriteSurface, type SpriteSurface } from "./spriteSurface";
 export { MeshWriter, TextureWrap, type MeshData } from "./mesh";
 export {
   Bloom,

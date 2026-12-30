@@ -130,7 +130,10 @@ export class Fonts implements FaceMeasure {
 
   private facesFor(font: number, bold: boolean, italic: boolean): GlyphFace[] {
     const order = STYLE_ORDER[`${bold}|${italic}`] ?? [];
-    const fonts = [this.lookup(font), this.lookup(this.defaultFont)].flatMap((regular) => [
+    const primary = this.lookup(font || this.defaultFont);
+    const familiesInOrder =
+      font && font !== this.defaultFont ? [primary, this.lookup(this.defaultFont)] : [primary];
+    const fonts = familiesInOrder.flatMap((regular) => [
       ...order.map((style) => this.lookup(regular?.styles[style])),
       regular,
     ]);
@@ -140,9 +143,18 @@ export class Fonts implements FaceMeasure {
       if (!loaded) continue;
       if ("family" in loaded) families.add(loaded.family);
       // After a scalable font the browser looks for characters itself.
-      else if (families.size === 0) faces.push(loaded.face);
+      else if (families.size === 0) {
+        const fallback = !primary ? "font-unavailable" : faces.length ? "missing-glyph" : undefined;
+        faces.push(fallback ? { ...loaded.face, fallback } : loaded.face);
+      }
     }
     const family = [...families, SYSTEM_FAMILIES].join(", ");
-    return [...faces, { kind: "outline", family, bold, italic }];
+    const fallback =
+      !primary && (font || this.defaultFont)
+        ? "font-unavailable"
+        : faces.length
+          ? "missing-glyph"
+          : undefined;
+    return [...faces, { kind: "outline", family, bold, italic, ...(fallback && { fallback }) }];
   }
 }

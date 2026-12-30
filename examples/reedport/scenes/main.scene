@@ -1,0 +1,428 @@
+{
+  "entities": {
+    "camera": {
+      "Transform2D": {
+        "x": 258,
+        "y": 126
+      },
+      "Camera2D": {
+        "viewHeight": 288,
+        "clearColor": "#217992",
+        "pixelSize": 1,
+        "pixelSnap": true,
+        "fovMode": "min-span"
+      }
+    },
+    "bay": {
+      "Transform2D": {
+        "x": 258,
+        "y": 126
+      },
+      "Sprite": {
+        "texture": "bay.png",
+        "layer": "sea",
+        "zIndex": 0
+      }
+    },
+    "delta": {
+      "Transform2D": {},
+      "TileLayer": {
+        "map": "delta.tilemap.json",
+        "index": 0,
+        "layer": "land",
+        "collision": false
+      },
+      "TileNavigation": {}
+    },
+    "target": {
+      "Transform2D": {
+        "x": 222,
+        "y": 162,
+        "scaleX": 3,
+        "scaleY": 2
+      },
+      "Sprite": {
+        "texture": "marker.png",
+        "layer": "cursor",
+        "zIndex": 0
+      },
+      "Marker": {}
+    },
+    "warehouse": {
+      "Transform2D": {
+        "x": 450,
+        "y": 108
+      },
+      "Sprite": {
+        "texture": "mill.png",
+        "layer": "actors",
+        "zIndex": 0,
+        "visible": false
+      },
+      "Port": {}
+    },
+    "house-0": {
+      "Transform2D": {
+        "x": 60,
+        "y": 60
+      },
+      "Sprite": {
+        "texture": "house.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "house-1": {
+      "Transform2D": {
+        "x": 96,
+        "y": 60
+      },
+      "Sprite": {
+        "texture": "house.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "house-2": {
+      "Transform2D": {
+        "x": 156,
+        "y": 60
+      },
+      "Sprite": {
+        "texture": "house.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "house-3": {
+      "Transform2D": {
+        "x": 72,
+        "y": 120
+      },
+      "Sprite": {
+        "texture": "house.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "house-4": {
+      "Transform2D": {
+        "x": 132,
+        "y": 120
+      },
+      "Sprite": {
+        "texture": "house.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "house-5": {
+      "Transform2D": {
+        "x": 168,
+        "y": 180
+      },
+      "Sprite": {
+        "texture": "house.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "house-6": {
+      "Transform2D": {
+        "x": 72,
+        "y": 180
+      },
+      "Sprite": {
+        "texture": "house.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "house-7": {
+      "Transform2D": {
+        "x": 108,
+        "y": 180
+      },
+      "Sprite": {
+        "texture": "house.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "house-8": {
+      "Transform2D": {
+        "x": 276,
+        "y": 60
+      },
+      "Sprite": {
+        "texture": "house.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "house-9": {
+      "Transform2D": {
+        "x": 324,
+        "y": 60
+      },
+      "Sprite": {
+        "texture": "house.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "house-10": {
+      "Transform2D": {
+        "x": 312,
+        "y": 120
+      },
+      "Sprite": {
+        "texture": "house.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "house-11": {
+      "Transform2D": {
+        "x": 276,
+        "y": 180
+      },
+      "Sprite": {
+        "texture": "house.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "house-12": {
+      "Transform2D": {
+        "x": 336,
+        "y": 180
+      },
+      "Sprite": {
+        "texture": "house.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-0": {
+      "Transform2D": {
+        "x": 48,
+        "y": 72
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-1": {
+      "Transform2D": {
+        "x": 60,
+        "y": 84
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-2": {
+      "Transform2D": {
+        "x": 96,
+        "y": 108
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-3": {
+      "Transform2D": {
+        "x": 120,
+        "y": 60
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-4": {
+      "Transform2D": {
+        "x": 132,
+        "y": 48
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-5": {
+      "Transform2D": {
+        "x": 180,
+        "y": 48
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-6": {
+      "Transform2D": {
+        "x": 156,
+        "y": 168
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-7": {
+      "Transform2D": {
+        "x": 168,
+        "y": 108
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-8": {
+      "Transform2D": {
+        "x": 180,
+        "y": 132
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-9": {
+      "Transform2D": {
+        "x": 60,
+        "y": 144
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-10": {
+      "Transform2D": {
+        "x": 132,
+        "y": 192
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-11": {
+      "Transform2D": {
+        "x": 180,
+        "y": 192
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-12": {
+      "Transform2D": {
+        "x": 252,
+        "y": 60
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-13": {
+      "Transform2D": {
+        "x": 264,
+        "y": 48
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-14": {
+      "Transform2D": {
+        "x": 288,
+        "y": 60
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-15": {
+      "Transform2D": {
+        "x": 348,
+        "y": 60
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-16": {
+      "Transform2D": {
+        "x": 348,
+        "y": 108
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-17": {
+      "Transform2D": {
+        "x": 264,
+        "y": 144
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-18": {
+      "Transform2D": {
+        "x": 288,
+        "y": 180
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    },
+    "pine-19": {
+      "Transform2D": {
+        "x": 348,
+        "y": 180
+      },
+      "Sprite": {
+        "texture": "pine.png",
+        "layer": "actors",
+        "zIndex": 0
+      }
+    }
+  }
+}

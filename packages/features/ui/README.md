@@ -78,6 +78,12 @@ Rows of `For` keep their boxes, state and running transitions when the list is r
 
 Every style key is a prop, and `style`, `hoverStyle`, `pressStyle`, `focusStyle` and `disabledStyle` take whole styles.
 
+### Rehearse host geometry and localized text
+
+Use the TSX Preview resolution menu for desktop, narrow phone (390×844) and rotated phone (844×390) profiles. Both phone profiles model a 3× display with a reserved menu capsule. Safe Area toggles both insets and capsule. The state factory can read `ctx.viewport`, `ctx.textScale` and `ctx.locale`. Text scale uses `ui.zoom` to scale the UI and its hit areas together. For projects with I18n, switch languages or choose `en-XA` for longer labels.
+
+The findings menu and `ui.inspect()` report `text-overflow`, `outside-safe-area`, `host-overlap` and `clipped-target` on the affected control. Check `debugSource` for file, line and column or use `focusId` and `sourceId`. `font-unavailable` means the requested face has yet to load or failed. `missing-glyph` identifies the character that required a fallback from a bitmap font. For outline fonts the host chooses from the CSS family list. The media fonts plugin checks declared files for coverage. Verify final system glyphs in a host capture. Recheck the same action after rotation, a suspended press and a switch to keyboard navigation.
+
 **Themes** are tokens for colours, spacing, radii, font sizes, shadows, motion and control heights: `darkTheme`, `lightTheme`, `createTheme(base, overrides)`. `ui.theme.set(...)` changes all of it at once, `ThemeProvider` a part. Text in both themes has at least 4.5:1 contrast, which a test checks. A colour token can carry an opacity: `accent/40`.
 
 ## Motion

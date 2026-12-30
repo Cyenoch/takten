@@ -1,0 +1,275 @@
+{
+  "entities": {
+    "camera": {
+      "Transform2D": {
+        "x": 160,
+        "y": 90
+      },
+      "Camera2D": {
+        "viewHeight": 180,
+        "clearColor": "#413560",
+        "pixelSize": 1,
+        "pixelSnap": true,
+        "fovMode": "height",
+        "minVisibleWorldSpan": 132,
+        "follow": "courier",
+        "bounded": true,
+        "minX": 0,
+        "maxX": 800,
+        "minY": 0,
+        "maxY": 180,
+        "deadZoneY": 180,
+        "offsetX": 33
+      }
+    },
+    "sky": {
+      "Transform2D": {
+        "x": 400,
+        "y": 90
+      },
+      "Sprite": {
+        "texture": "horizon.png",
+        "layer": "sky",
+        "zIndex": 0
+      },
+      "TilingSprite": {
+        "mirrorX": true,
+        "mirrorY": true
+      }
+    },
+    "mist": {
+      "Transform2D": {
+        "x": 400,
+        "y": 251
+      },
+      "Sprite": {
+        "texture": "mist.png",
+        "layer": "ground",
+        "zIndex": 1
+      },
+      "TilingSprite": {
+        "height": 160,
+        "mirrorX": true
+      }
+    },
+    "courier": {
+      "Transform2D": {
+        "x": 30,
+        "y": 146
+      },
+      "Sprite": {
+        "texture": "courier.png",
+        "layer": "actors",
+        "zIndex": 0
+      },
+      "RigidBody2D": {
+        "type": "kinematic"
+      },
+      "Velocity2D": {},
+      "CharacterController2D": {
+        "skin": 0.1,
+        "platformLeave": "nothing"
+      },
+      "CharacterMotor2D": {
+        "jumpSpeed": 274,
+        "bufferSteps": 7,
+        "graceSteps": 6,
+        "releaseSpeed": 132
+      },
+      "Collider2D": {
+        "shape": "capsule",
+        "radius": 4,
+        "halfHeight": 3
+      }
+    },
+    "start": {
+      "Transform2D": {
+        "x": 48,
+        "y": 207
+      },
+      "Sprite": {
+        "texture": "isle.png",
+        "layer": "ground",
+        "zIndex": 0
+      },
+      "Collider2D": {
+        "halfWidth": 48,
+        "halfHeight": 53,
+        "offsetY": 0,
+        "oneWay": false
+      }
+    },
+    "ramp": {
+      "Transform2D": {
+        "x": 128,
+        "y": 170
+      },
+      "Sprite": {
+        "texture": "ramp.png",
+        "layer": "ground",
+        "zIndex": 0
+      },
+      "Collider2D": {
+        "shape": "polygon",
+        "vertices": {
+          "0": -32,
+          "1": -16,
+          "2": 32,
+          "3": -48,
+          "4": 32,
+          "5": 48,
+          "6": -32,
+          "7": 48
+        }
+      }
+    },
+    "crest": {
+      "Transform2D": {
+        "x": 184,
+        "y": 158
+      },
+      "Sprite": {
+        "texture": "crest.png",
+        "layer": "ground",
+        "zIndex": 0
+      },
+      "Collider2D": {
+        "halfWidth": 24,
+        "halfHeight": 36,
+        "offsetY": 0,
+        "oneWay": false
+      }
+    },
+    "pier": {
+      "Transform2D": {
+        "x": 310,
+        "y": 116
+      },
+      "Sprite": {
+        "texture": "raft.png",
+        "layer": "ground",
+        "zIndex": 0
+      },
+      "Collider2D": {
+        "halfWidth": 44,
+        "halfHeight": 3,
+        "offsetY": -5,
+        "oneWay": true
+      }
+    },
+    "garden": {
+      "Transform2D": {
+        "x": 420,
+        "y": 145
+      },
+      "Sprite": {
+        "texture": "isle.png",
+        "layer": "ground",
+        "zIndex": 0
+      },
+      "Collider2D": {
+        "halfWidth": 48,
+        "halfHeight": 53,
+        "offsetY": 0,
+        "oneWay": false
+      }
+    },
+    "post": {
+      "Transform2D": {
+        "x": 393,
+        "y": 84
+      },
+      "Sprite": {
+        "texture": "flag.png",
+        "layer": "actors",
+        "zIndex": -1
+      },
+      "Checkpoint": {}
+    },
+    "hornet": {
+      "Transform2D": {
+        "x": 439,
+        "y": 86
+      },
+      "Sprite": {
+        "texture": "hornet.png",
+        "layer": "actors",
+        "zIndex": 0
+      },
+      "Wasp": {}
+    },
+    "motor": {
+      "Transform2D": {
+        "x": 545,
+        "y": 134
+      },
+      "Lift": {}
+    },
+    "lift": {
+      "Transform2D": {
+        "x": 545,
+        "y": 134
+      },
+      "Sprite": {
+        "texture": "lift.png",
+        "layer": "ground",
+        "zIndex": 0
+      },
+      "Collider2D": {
+        "halfWidth": 31,
+        "halfHeight": 3,
+        "offsetY": -4,
+        "oneWay": true
+      },
+      "RigidBody2D": {
+        "type": "kinematic"
+      },
+      "Velocity2D": {},
+      "KinematicDrive2D": {
+        "driver": "motor"
+      }
+    },
+    "temple": {
+      "Transform2D": {
+        "x": 712,
+        "y": 132
+      },
+      "Sprite": {
+        "texture": "temple.png",
+        "layer": "ground",
+        "zIndex": 0
+      },
+      "Collider2D": {
+        "halfWidth": 88,
+        "halfHeight": 72,
+        "offsetY": 0,
+        "oneWay": false
+      }
+    },
+    "gate": {
+      "Transform2D": {
+        "x": 732,
+        "y": 43
+      },
+      "Sprite": {
+        "texture": "gate.png",
+        "layer": "actors",
+        "zIndex": -1
+      },
+      "Exit": {}
+    },
+    "slash": {
+      "Transform2D": {
+        "x": 0,
+        "y": 0
+      },
+      "Sprite": {
+        "texture": "cut.png",
+        "layer": "actors",
+        "zIndex": 3,
+        "visible": false
+      },
+      "Slash": {}
+    }
+  }
+}

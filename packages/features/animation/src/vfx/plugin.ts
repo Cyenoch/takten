@@ -226,7 +226,14 @@ export function service(app: App, assets: AssetsApi, options: PluginOptions) {
   const api: VisualEffectsApi = {
     prepare,
     trace(handle, options, trace) {
-      const input = { ...options, ...(trace.parameters && { parameters: trace.parameters }) };
+      const resolved =
+        typeof options === "function"
+          ? options({
+              ...binding.getReady(handle)?.resources.graphs.parameters,
+              ...trace.parameters,
+            })
+          : options;
+      const input = { ...resolved, ...(trace.parameters && { parameters: trace.parameters }) };
       const { player, instance } = start(handle, input, "replay");
       try {
         return createControl(app, instance, input, spatial, player).trace(trace);

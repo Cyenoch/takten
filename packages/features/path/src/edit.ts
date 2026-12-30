@@ -1,6 +1,12 @@
+import { DataReader } from "@takten/assets";
 import { bakeCurve2d, locateOnCurve2d, type CurvePoint, type Vec2 } from "@takten/math";
+import { readPath, type PathDef, type PathMarker } from "./paths";
 
-import type { PathDef, PathMarker } from "./paths";
+/** The editor and loaded path use the same geometry and validation. */
+export function previewTerrain(path: PathDef) {
+  if (!path.terrain) return undefined;
+  return readPath(new DataReader(path, "path")).terrain;
+}
 
 /*
  * The edits of a path tool. Each returns a new definition and leaves the old one alone, which is the undo. Markers stay

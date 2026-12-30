@@ -1,8 +1,13 @@
 import { defineComponent, f32, Read } from "@takten/ecs";
 import { buildApp, createApp, type App, type AppBuildError, type Plugin } from "@takten/core";
 import { detCos, detSin } from "@takten/math";
+import { blockInput, netPlugin, Net } from "@takten/net";
+import { Timeline } from "@takten/net/testing/device";
 import {
   box,
+  BodyType,
+  ContactBegin2D,
+  ContactEnd2D,
   circle,
   Collider2D,
   physics2dPlugin,
@@ -41,11 +46,13 @@ const pile: Plugin = {
 /** A World of its own, without a picture. */
 export function createSimulation<E, R>(
   backend: Physics2DBackend<E, R>,
+  network?: Plugin,
 ): Effect.Effect<App, AppBuildError | E, Scope.Scope | R> {
   const builder = createApp({ maxEntities: 256, deterministic: true, rollback: true, seed: 7 })
     .use(transformPlugin)
     .use(physics2dPlugin({ backend, settings: { gravityY: 980 } }))
     .use(pile);
+  if (network) builder.use(network);
   return Effect.map(buildApp(builder), (app) => {
     const { world } = app;
     for (const [x, y, w, h] of [
@@ -110,4 +117,71 @@ export function* runSimulation(
     if (step % HASH_EVERY === 0) hashes.push(world.stateHash().toString(16).padStart(8, "0"));
   }
   return hashes;
+}
+
+/** Same two seat inputs whether they arrive before simulation or after prediction. */
+export const recoveryGame = Effect.fn("DeviceCheck.recovery")(function* <E, R>(
+  backend: Physics2DBackend<E, R>,
+) {
+  const input = blockInput({ name: "platform-v1", seats: 2, byteLength: 1, sample: () => {} });
+  const app = yield* createSimulation(backend, {
+    name: "check.recovery",
+    build(builder) {
+      builder.use(netPlugin({ mode: "rollback", seats: 2, input, version: "device-v1" }));
+      builder.system("update", "check.platform", (game) => {
+        const control = input.read(game, 0);
+        const remote = input.read(game, 1);
+        const platforms = game.world.query(Read(RigidBody2D), Velocity2D);
+        return () =>
+          platforms.each((_id, body, velocity) => {
+            if (body.type === BodyType.Kinematic) {
+              velocity.vx = control[0] === 1 ? 120 : -120;
+              velocity.vy = remote[0] === 1 ? 25 : -25;
+            }
+          });
+      });
+    },
+  });
+  const { world } = app;
+  const platform = world.spawn();
+  addTransform(world, platform, { x: 0, y: 150 });
+  world.add(platform, Collider2D, box(90, 6));
+  world.add(platform, RigidBody2D, { type: BodyType.Kinematic });
+  world.add(platform, Velocity2D);
+  const timeline = new Timeline(app, app.get(Net));
+  const confirmed: { hash: number; contacts: string[] }[] = [];
+  let contacts: string[] = [];
+  app.onStepEvent(ContactBegin2D, ({ a, b }) => contacts.push("+" + a + ":" + b));
+  app.onStepEvent(ContactEnd2D, ({ a, b }) => contacts.push("-" + a + ":" + b));
+  app.onAfterStep(() => {
+    confirmed[app.stepIndex - 1] = { hash: world.stateHash(), contacts };
+    contacts = [];
+  });
+  return { timeline, confirmed, platform };
+});
+
+/** The remote command switches direction every ten ticks. Wrong guesses are replaced in-place. */
+export function recoveryBurst(timeline: Timeline, late: 0 | 1 | 10, now: () => number) {
+  const start = timeline.step;
+  const remote = new Uint8Array([1, 1 + ((start / 10) % 2)]);
+  const local = new Uint8Array([1, 1 + (Math.floor(start / 30) % 2)]);
+  const [a, b] = timeline.streams;
+  const begin = now();
+  for (let i = 0; i < late; i++) {
+    a!.push(local);
+    timeline.advance();
+  }
+  for (let i = 0; i < late; i++) b!.push(remote);
+  const correcting = now();
+  const steps = timeline.reconcile();
+  const ms = now() - correcting;
+  for (let i = late; i < 10; i++) {
+    a!.push(local);
+    b!.push(remote);
+    timeline.advance();
+  }
+  const end = now();
+  if (steps !== late || timeline.confirmed !== start + 10)
+    throw new Error(`[recovery] step ${start}: expected ${late}, corrected ${steps}`);
+  return { start, steps, ms, wholeMs: end - begin };
 }

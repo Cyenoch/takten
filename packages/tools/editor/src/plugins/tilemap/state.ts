@@ -14,6 +14,7 @@ import { Store } from "../../client/api";
 export type TileMode = StrokeShape | "select" | "pick";
 
 export interface TileToolState {
+  readonly overrideFile: string | null;
   readonly mode: TileMode;
   readonly erase: boolean;
   readonly paints: "tiles" | "terrain";
@@ -38,6 +39,7 @@ export interface TileToolState {
 
 export const createToolState = () =>
   new Store<TileToolState>({
+    overrideFile: null,
     mode: "pencil",
     erase: false,
     paints: "tiles",

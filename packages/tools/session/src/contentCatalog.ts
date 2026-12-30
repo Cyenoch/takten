@@ -1,4 +1,4 @@
-import type { DataKind } from "@takten/commands";
+import type { DataKind, DataRoot } from "@takten/commands";
 import { documentKind, entitiesOf, prefabFile, textOf } from "@takten/scene";
 import type { ClientState } from "./client";
 
@@ -18,13 +18,25 @@ export interface ContentSource {
 export type ContentSources = Readonly<Record<string, ContentSource>>;
 
 /** Resolve on the session host, where path predicates and registered commands are available. */
-export function dataSource(file: string, format: DataKind): ContentSource {
+export function dataSource(file: string, format: DataKind, data: DataRoot): ContentSource {
+  const imported = format.importSource?.(data);
+  if (imported)
+    return {
+      kind: "generated",
+      ...imported,
+      edit: "explicit promotion",
+      format: format.suffix,
+      inputs: [imported.owner],
+      regenerate: "takten types",
+    };
   const kind = format.rowOrdered
     ? "table"
     : format.suffix.endsWith(".messages")
       ? "messages"
       : "asset";
-  const commands = (format.commands ?? []).map((command) => command.name);
+  const commands = (format.commands ?? [])
+    .map((command) => command.name)
+    .filter((name) => !format.importCommands?.includes(name));
   commands.push(kind === "table" ? "table.patch" : kind === "messages" ? "i18n.patch" : "data.set");
   return {
     kind,

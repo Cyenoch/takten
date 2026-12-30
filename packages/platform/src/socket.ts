@@ -152,3 +152,25 @@ export function createSocketSet(): {
     },
   };
 }
+
+export function browserSocket(
+  url: string,
+  protocols: readonly string[],
+): (sink: SocketSink) => SocketTransport {
+  return (sink) => {
+    const socket = new WebSocket(url, [...protocols]);
+    socket.binaryType = "arraybuffer";
+    socket.onopen = () => sink.opened(socket.protocol);
+    socket.onmessage = ({ data }: MessageEvent<ArrayBuffer | string>) => sink.message(data);
+    // Browsers keep the cause to themselves; a close with 1006 follows and is ignored.
+    socket.onerror = () => sink.failed("");
+    socket.onclose = ({ code, reason }) => sink.closed(code, reason);
+    return {
+      get bufferedAmount() {
+        return socket.bufferedAmount;
+      },
+      send: (data) => socket.send(data),
+      close: (code, reason) => socket.close(code, reason),
+    };
+  };
+}

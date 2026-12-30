@@ -11,6 +11,8 @@ import {
   NavigationGrid,
   NavigationMesh,
   navigationPlugin,
+  type NavArea,
+  COST_STRAIGHT,
 } from "@takten/navigation";
 import type { Rect } from "@takten/math";
 import {
@@ -44,6 +46,8 @@ import {
   tilemapGround,
   tilemapNavigationPlugin,
   tilemapPhysics2dPlugin,
+  TileGridWork,
+  TileNavigation,
   Tilemaps,
   tilemapPlugin,
   withChanges,
@@ -58,6 +62,7 @@ import { createGroundReader } from "./navigationMesh";
 
 const SIZE = 16;
 interface RowOptions {
+  readonly ground?: NavArea;
   readonly empty?: number;
   /** Pixels that each layer is further to the right than the one before. */
   readonly offset?: number;
@@ -236,7 +241,7 @@ describe("in a game", () => {
         .use(physics2dPlugin({ backend: box2dForTests(), settings: { gravityY: 600 } }))
         .use(
           navigationPlugin({
-            backend: gridNavigation({ cols: 64, rows: 8, cellSize: SIZE, maxCells: 1024 }),
+            backend: gridNavigation({ cols: 64, rows: 8, cellSize: SIZE, maxCells: 501 * 12 }),
           }),
         )
         .use(tilemapPlugin())
@@ -259,7 +264,7 @@ describe("in a game", () => {
     app.step();
     const before = world.snapshot();
     const hash = world.stateHash();
-    const areaOf = () => app.get(NavigationGrid).grid.areaAt(33, 0);
+    const areaOf = () => app.get(Navigation).areaAt(33.5 * SIZE, 4.5 * SIZE);
 
     const destroy = () => {
       tilemaps.setCell(walls, 33, 4, EMPTY);
@@ -437,7 +442,7 @@ describe("in a game", () => {
     kind: string,
     tileDefs: Readonly<Record<string, TileDef>>,
     rows: readonly string[],
-    { empty, offset = 0, cellSize = SIZE }: RowOptions = {},
+    { empty, offset = 0, cellSize = SIZE, ground }: RowOptions = {},
   ) {
     const app = buildTestApp(
       createApp({ rollback: true })
@@ -445,6 +450,7 @@ describe("in a game", () => {
         .use(assetsPlugin)
         .use(
           navigationPlugin({
+            areas: ground ? { 1: ground } : {},
             backend:
               kind === "mesh"
                 ? meshNavigation()
@@ -489,6 +495,200 @@ describe("in a game", () => {
     };
     return { app, tilemaps, layers, areaAt };
   }
+
+  function pricedFloor(ground?: NavArea) {
+    const { app, tilemaps } = row("grid", {}, ["3*1:0,0"], ground ? { ground } : {});
+    const nav = app.get(Navigation);
+    const grid = app.get(NavigationGrid);
+    const road = (cost: number) => {
+      const tileset = tilemaps.defineTileSet({ ...tiles, areas: { road: { area: 1, cost } } });
+      const map = tilemaps.define({
+        layers: [{ name: "road", tileset, chunks: { "0,0": ["1:1,0"] } }],
+      });
+      return { tileset, map };
+    };
+    const add = (cost: number) => {
+      const { tileset, map } = road(cost);
+      const layer = spawnTilemap(app, { map }).layers[0]!;
+      feedNavigation(app, [layer]);
+      app.step();
+      return { tileset, layer };
+    };
+    const cost = () => nav.findPath(8, 8, 40, 8)?.cost;
+    const distance = () => grid.flowField(2)?.dist[0];
+    return { app, world: app.world, tilemaps, nav, road, add, cost, distance };
+  }
+
+  test("removing a priced layer restores the floor under it and its cached routes", () => {
+    const { app, world, add, cost, distance } = pricedFloor();
+    expect(cost()).toBe(32);
+    const { layer } = add(3);
+    expect(cost()).toBe(96);
+    expect(distance()).toBe(6 * COST_STRAIGHT);
+    const priced = world.snapshot();
+    world.remove(layer, TileNavigation);
+    app.step();
+    expect(cost()).toBe(32);
+    expect(distance()).toBe(2 * COST_STRAIGHT);
+    const plain = world.snapshot();
+    world.restore(priced);
+    expect(cost()).toBe(96);
+    world.restore(plain);
+    expect(cost()).toBe(32);
+  });
+
+  test("configured and runtime area fields survive layer replacement and rollback", () => {
+    const { app, world, nav, add, cost } = pricedFloor({ cost: 2, layers: 3 });
+    const base = add(3);
+    const top = add(4);
+    expect(cost()).toBe(128);
+    nav.areas.set(1, { layers: 5 });
+    const saved = world.snapshot();
+    const remove = () => {
+      world.remove(top.layer, TileNavigation);
+      app.step();
+      expect(nav.areas.layers(1)).toBe(5);
+      expect(cost()).toBe(96);
+      world.remove(base.layer, TileNavigation);
+      app.step();
+      expect(nav.areas.layers(1)).toBe(5);
+      expect(cost()).toBe(64);
+      return world.stateHash();
+    };
+    const hash = remove();
+    world.restore(saved);
+    nav.areas.set(1, { cost: 4 });
+    world.remove(top.layer, TileNavigation);
+    app.step();
+    expect(cost()).toBe(128);
+    world.restore(saved);
+    expect(remove()).toBe(hash);
+  });
+
+  test("a tile set replacement also reaches a restored layer before its first read", () => {
+    const game = pricedFloor();
+    game.add(1);
+    const reopened = pricedFloor();
+    const { tileset } = reopened.road(1);
+    reopened.world.restore(game.world.snapshot());
+    reopened.tilemaps.replaceTileSet(tileset, { ...tiles, areas: { road: { area: 1, cost: 3 } } });
+    reopened.app.step();
+    expect(reopened.cost()).toBe(96);
+  });
+
+  test("replacing a tile set updates the winning area without changing the map handle", () => {
+    const { app, tilemaps, nav, add, cost, distance } = pricedFloor();
+    const { tileset } = add(1);
+    expect(cost()).toBe(32);
+    expect(distance()).toBe(2 * COST_STRAIGHT);
+    const pending = nav.beginReachability(8, 8, 40, 8, 50);
+    tilemaps.replaceTileSet(tileset, { ...tiles, areas: { road: { area: 1, cost: 3 } } });
+    app.step();
+    expect(cost()).toBe(96);
+    expect(distance()).toBe(6 * COST_STRAIGHT);
+    expect(pending.lost).toBe(true);
+    tilemaps.replaceTileSet(tileset, tiles);
+    app.step();
+    expect(cost()).toBe(32);
+  });
+
+  test("growing a floor gives the same grid and route as building it at full size", () => {
+    const floor = row("grid", {}, ["2*1:0,0"]);
+    const sample = ({ app }: typeof floor) => {
+      const { grid } = app.get(NavigationGrid);
+      return [grid.cols, grid.areaAt(2, 0), app.get(Navigation).findPath(8, 8, 40, 8)?.cost];
+    };
+    const built = sample(row("grid", {}, ["3*1:0,0"]));
+    expect(built).toEqual([3, 1, 32]);
+    floor.tilemaps.setCell(floor.layers[0]!, 2, 0, WALL);
+    floor.app.step();
+    expect(sample(floor)).toEqual(built);
+  });
+
+  test("an edited floor retires pending paths, clears completely and regrows across a chunk edge", () => {
+    const { app, tilemaps, layers } = row("grid", {}, ["3*1:0,0"]);
+    const layer = layers[0]!;
+    const nav = app.get(Navigation);
+    const { grid } = app.get(NavigationGrid);
+    const search = nav.beginReachability(8, 8, 40, 8, 100);
+    expect(search.advance(0)).toBeUndefined();
+    tilemaps.setCell(layer, 2, 0, EMPTY);
+    app.step();
+    expect(search.lost).toBe(true);
+    expect(nav.findPath(8, 8, 40, 8)).toBeNull();
+    const shrunk = app.world.snapshot();
+    const rebuild = () => {
+      tilemaps.setCell(layer, 0, 0, EMPTY);
+      tilemaps.setCell(layer, 1, 0, EMPTY);
+      app.step();
+      expect(nav.findPath(8, 8, 8, 8)).toBeNull();
+      for (const x of [-33, -32, -31]) tilemaps.setCell(layer, x, -1, WALL);
+      app.step();
+      expect([grid.originX, grid.originY, grid.cols, grid.rows]).toEqual([-528, -16, 3, 1]);
+      expect(nav.findPath(-520, -8, -488, -8)?.cost).toBe(32);
+      return app.world.stateHash();
+    };
+    const built = rebuild();
+    app.world.restore(shrunk);
+    expect([grid.originX, grid.cols]).toEqual([0, 2]);
+    expect(rebuild()).toBe(built);
+  });
+
+  test("different construction orders commit the same occupied cells and state", () => {
+    const { app, tilemaps, layers } = row("grid", {}, ["1:0,0"]);
+    const before = app.world.snapshot();
+    const positions = Array.from({ length: 220 }, (_, i) => i - 110);
+    const build = () => {
+      for (const x of positions) tilemaps.setCell(layers[0]!, x, 0, WALL);
+      for (let x = -106; x < 110; x += 7) tilemaps.setCell(layers[0]!, x, 0, EMPTY);
+      app.step();
+      return app.world.stateHash();
+    };
+    const expected = build();
+    app.world.restore(before);
+    positions.reverse();
+    expect(build()).toBe(expected);
+  });
+
+  test("walkable empty cells reserve the authored floor while other layers expand or shrink", () => {
+    const { app, tilemaps, layers } = row("grid", {}, ["3*1:0,0", "1:0,0"], {
+      empty: 1,
+      offset: 16,
+    });
+    const { grid } = app.get(NavigationGrid);
+    tilemaps.setCell(layers[0]!, 2, 0, EMPTY);
+    tilemaps.setCell(layers[1]!, -2, 0, WALL);
+    app.step();
+    expect([grid.originX, grid.cols]).toEqual([-16, 4]);
+    expect(app.get(Navigation).findPath(-8, 8, 40, 8)?.cost).toBe(48);
+    tilemaps.reset(layers[1]!);
+    app.step();
+    expect([grid.originX, grid.cols, grid.areaAt(2, 0)]).toEqual([0, 3, 1]);
+  });
+
+  test("a door invalidates a cached route and clearance without rebuilding a distant chunk", () => {
+    const { app, tilemaps, layers } = row("grid", { "1,0": { area: "blocked" } }, ["32*1:0,0"]);
+    const api = app.get(NavigationGrid);
+    const nav = app.get(Navigation);
+    const floor = layers[0]!;
+    for (let x = 0; x < 64; x++) {
+      for (let y = 0; y < 3; y++) tilemaps.setCell(floor, x, y, WALL);
+    }
+    app.step();
+    const goal = api.grid.cellAt(88, 24);
+    const start = api.grid.cellAt(24, 24);
+    const cost = () => api.flowField(goal, { radiusCells: 1 })?.dist[start];
+    expect(cost()).toBeLessThan(Infinity);
+    tilemaps.setCell(floor, 3, 0, parseCell("1:1,0"));
+    app.step();
+    expect(app.world.getResource(TileGridWork)).toEqual({ chunks: 1, rebuilds: 0 });
+    expect(cost()).toBe(Infinity);
+    expect(nav.findPath(24, 24, 88, 24)?.cost).toBe(64);
+    expect(nav.findPath(24, 24, 88, 24, { radius: 9 })).toBeNull();
+    tilemaps.setCell(floor, 3, 0, WALL);
+    app.step();
+    expect(cost()).toBeLessThan(Infinity);
+  });
 
   test.each(["grid", "mesh"])("%s: tiles are ground unless something says otherwise", (kind) => {
     const defs = { "1,0": { area: "blocked" }, "2,0": { area: "mud" } };

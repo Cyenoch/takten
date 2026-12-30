@@ -12,7 +12,7 @@ import {
 
 export interface ReaderKindOptions extends Pick<
   DataKind,
-  "suffix" | "renameName" | "assets" | "commands" | "checkEdit"
+  "suffix" | "renameName" | "assets" | "commands" | "checkEdit" | "assetIssues"
 > {
   /** The function the game reads the file with. Only its checks are used, not what it returns. */
   readonly read: (r: DataReader) => unknown;
@@ -65,6 +65,7 @@ export function readerKind({
   read,
   renameName,
   assets,
+  assetIssues,
   commands,
   checkEdit,
 }: ReaderKindOptions): DataKind {
@@ -85,6 +86,7 @@ export function readerKind({
     serialize: (data) => `${write(data)}\n`,
     ...(renameName && { renameName }),
     ...(assets && { assets }),
+    ...(assetIssues && { assetIssues }),
     ...(commands && { commands }),
     ...(checkEdit && { checkEdit }),
   };

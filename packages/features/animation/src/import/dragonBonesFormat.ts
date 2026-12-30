@@ -119,7 +119,14 @@ export interface RawFrame {
   /** The display in files of some versions. */
   readonly displayIndex?: number;
   readonly zOrder?: readonly number[];
-  readonly actions?: readonly { readonly type?: number; readonly name?: string }[];
+  readonly vertices?: readonly number[];
+  readonly offset?: number;
+  readonly weight?: number;
+  readonly bendPositive?: RawFlag;
+  readonly event?: string;
+  readonly sound?: string;
+  readonly events?: readonly { readonly name: string }[];
+  readonly actions?: readonly { readonly type?: number | string; readonly name?: string }[];
 }
 
 export interface RawAnimation {
@@ -139,11 +146,17 @@ export interface RawAnimation {
   }[];
   readonly slot?: readonly {
     readonly name: string;
+    readonly frame?: readonly RawFrame[];
     readonly displayFrame?: readonly RawFrame[];
     readonly colorFrame?: readonly RawFrame[];
   }[];
-  readonly ffd?: readonly { readonly name: string; readonly slot?: string }[];
-  readonly ik?: readonly { readonly name: string }[];
+  readonly ffd?: readonly {
+    readonly name: string;
+    readonly slot?: string;
+    readonly skin?: string;
+    readonly frame?: readonly RawFrame[];
+  }[];
+  readonly ik?: readonly { readonly name: string; readonly frame?: readonly RawFrame[] }[];
   /** Timelines of DragonBones 5.6. */
   readonly timeline?: readonly { readonly name?: string; readonly type?: number }[];
 }

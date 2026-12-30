@@ -5,7 +5,7 @@ import { buildApp, type App } from "@takten/core";
 import { logger } from "@takten/log";
 import { mat2d, type Mat2d, type Rect, type Vec2 } from "@takten/math";
 import { Platform, type PlatformApi } from "@takten/platform";
-import { FRAME_ORDER, Render, type DebugDraw, type RenderApi, type View2D } from "@takten/render";
+import { FRAME_ORDER, Render, worldOfCamera, type DebugDraw, type RenderApi } from "@takten/render";
 import { PixiRender } from "@takten/render-pixi";
 import { UiApi } from "@takten/ui";
 import {
@@ -1076,16 +1076,18 @@ export class EditView implements Viewport {
     // Like the game view in other editors: the screen is laid out at the size the game runs at (see `start`) and
     // shown where the game's camera puts it. Without a camera, the screen's corner is the world's origin.
     const { width, height } = this.editor.project.viewSize;
-    const game = shown && shown.camera !== NULL_ENTITY ? this.gameView(shown.camera) : null;
+    const game =
+      shown && shown.camera !== NULL_ENTITY
+        ? gameCameraView(
+            worldOfCamera(shown, this.app.world),
+            shown.camera,
+            this.editor.project.viewSize,
+          )
+        : null;
     const toWorld = game ? mat2d.invert(mat2d.identity(), game.matrix) : mat2d.identity();
     const corner = (x: number, y: number) => mat2d.transformPoint({ x: 0, y: 0 }, toWorld, x, y);
     this.gameFrame = [corner(0, 0), corner(width, 0), corner(width, height), corner(0, height)];
     this.render.setScreenLayerTransform?.(mat2d.multiply(toWorld, view.matrix, toWorld));
-  }
-
-  /** What the game's camera shows on a screen of the size the game runs at. */
-  private gameView(camera: EntityId): View2D {
-    return gameCameraView(this.app, camera, this.editor.project.viewSize);
   }
 
   /** What handles and tools are there for right now. The first gets the pointer first. */
@@ -1452,9 +1454,13 @@ export class EditView implements Viewport {
       { signal },
     );
     container.addEventListener("keyup", ({ key: name }) => this.nudge.release(name), { signal });
-    const onBlur = () => {
+    const onBlur = (event: FocusEvent) => {
       this.nudge.end();
-      this.cancelGesture();
+      // The canvas loses focus before the click reaches a handle's input or button.
+      const toValues =
+        event.currentTarget === container &&
+        this.valuesBox?.contains(event.relatedTarget as Node | null);
+      if (this.gesture || !toValues) this.cancelGesture();
       this.rightPressed = null;
       space = false;
       this.markDirty(false);

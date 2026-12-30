@@ -172,7 +172,10 @@ test("a scene whose path has not loaded is not entered: the old scene stays, and
           .use(pathPlugin({ files: { fetchText: () => Deferred.await(file) } })),
       );
       const { world } = app;
-      const registry = new ComponentRegistry().use(transformAuthoring, authoring);
+      const registry = new ComponentRegistry({ names: { layer: ["ground"] } }).use(
+        transformAuthoring,
+        authoring,
+      );
       const scene = (name: string, entities: object) =>
         parseDocument(JSON.stringify({ entities }), name, registry);
       const documents = new Map([
@@ -235,7 +238,10 @@ test("a path file is usable once loaded, and errors name the file and the place"
 
 for (const order of ["animation first", "path first"]) {
   test(`a follower whose distance is animated is there in the same step (${order})`, () => {
-    const registry = new ComponentRegistry().use(transformAuthoring, authoring);
+    const registry = new ComponentRegistry({ names: { layer: ["ground"] } }).use(
+      transformAuthoring,
+      authoring,
+    );
     const animation = animationPlugin();
     const plugins = [animation, pathPlugin()];
     if (order === "path first") plugins.reverse();

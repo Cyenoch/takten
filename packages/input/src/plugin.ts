@@ -81,7 +81,7 @@ export function inputPlugin(
                 actions.layout;
               if (worldPointer3D < 0) {
                 const render = app.get(Render);
-                const view = viewAt(render.views, x, y, player);
+                const view = viewAt(render.displayedViews, x, y, player);
                 const planar = view && render.screenToWorld(x, y, requireView2D(view));
                 return planar ? { planar } : {};
               }

@@ -198,7 +198,8 @@ export function compileMachine<P extends ParameterDocs>(
 }
 
 export function compileSkin(doc: SkinDoc, file: string): SkinData {
-  return { version, kind: "skin", ...normalizeSkin(doc, file) };
+  const { binding: _binding, ...mesh } = normalizeSkin(doc, file);
+  return { version, kind: "skin", ...mesh };
 }
 
 export function compileSkinSet(doc: SkinSetDoc, file: string): SkinSetData {

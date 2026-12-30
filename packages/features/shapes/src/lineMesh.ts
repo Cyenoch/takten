@@ -1,4 +1,4 @@
-import { v2, WHITE, type Vec2 } from "@takten/math";
+import { detAtan2, detCos, detHypot, detSin, v2, WHITE, type Vec2 } from "@takten/math";
 import { MeshWriter, type MeshData } from "@takten/render";
 
 import { LineCap, LineJoint } from "./components";
@@ -21,6 +21,8 @@ export interface LineShape {
   readonly stops?: readonly number[];
   /** Length of one repeat of the texture; left out, it covers the whole line once. */
   readonly tileLength?: number;
+  /** Use the path distance at each join for a continuous texture across the bend. */
+  readonly continuousUV?: boolean;
 }
 
 interface LinePoint extends Vec2 {
@@ -52,7 +54,7 @@ function measure(points: ArrayLike<number>, closed: boolean): { list: LinePoint[
     if (!Number.isFinite(x + y)) throw new Error(`point ${k} is (${x}, ${y})`);
     const last = list[list.length - 1];
     if (last) {
-      const step = Math.hypot(x - last.x, y - last.y);
+      const step = detHypot(x - last.x, y - last.y);
       if (step < SAME_POINT) continue;
       at += step;
     }
@@ -87,6 +89,37 @@ function withStops(
  * dark spots, except at corners too tight for their width.
  */
 export function lineMesh(line: LineShape): MeshData {
+  return buildStroke(line);
+}
+
+/** Follow both outer edges of an open stroke using the very same joins and caps as its mesh. */
+export function strokeOutline(line: LineShape): { mesh: MeshData; points: number[] } {
+  if (line.closed) throw new Error("strokeOutline needs an open line");
+  const edges = {
+    left: [] as number[],
+    right: [] as number[],
+    start: [] as number[],
+    end: [] as number[],
+  };
+  const mesh = buildStroke(line, edges);
+  const points: number[] = [];
+  for (const index of [
+    ...edges.left,
+    ...edges.end,
+    ...edges.right.reverse(),
+    ...edges.start.reverse(),
+  ]) {
+    const x = mesh.positions[index * 2]!;
+    const y = mesh.positions[index * 2 + 1]!;
+    if (points.at(-2) !== x || points.at(-1) !== y) points.push(x, y);
+  }
+  return { mesh, points };
+}
+
+function buildStroke(
+  line: LineShape,
+  edges?: { left: number[]; right: number[]; start: number[]; end: number[] },
+): MeshData {
   const mesh = new MeshWriter();
   const { closed, widthAt, colorAt, tileLength } = line;
   if (!(line.width >= 0)) throw new Error(`width must be >= 0, got ${line.width}`);
@@ -100,11 +133,15 @@ export function lineMesh(line: LineShape): MeshData {
     return v2.normalize({ x: 0, y: 0 }, { x: b.x - a.x, y: b.y - a.y });
   });
   const halfWidth = ({ at }: LinePoint) => (line.width * (widthAt?.(at / total) ?? 1)) / 2;
-  const uPerUnit = 1 / (tileLength ?? total);
+  const uPerUnit =
+    line.continuousUV && closed && tileLength
+      ? Math.max(1, Math.round(total / tileLength)) / total
+      : 1 / (tileLength ?? total);
 
   /** Adds a vertex at `p` + (x, y); UVs follow from how far that is along and across direction `d`. */
   const add = (p: LinePoint, d: Vec2, half: number, x: number, y: number): number => {
-    const along = x * d.x + y * d.y;
+    const join = closed || (p.at > 0 && p.at < total);
+    const along = line.continuousUV && join ? 0 : x * d.x + y * d.y;
     const across = half === 0 ? 0 : (d.x * y - d.y * x) / half;
     const color = colorAt?.(p.at / total) ?? WHITE;
     return mesh.vertex(p.x + x, p.y + y, (p.at + along) * uPerUnit, (1 + across) / 2, color);
@@ -121,13 +158,15 @@ export function lineMesh(line: LineShape): MeshData {
     x: number,
     y: number,
     angle: number,
+    arc?: number[],
   ): void => {
     const pieces = Math.max(1, Math.ceil((Math.abs(angle) / Math.PI) * line.roundPieces));
     let previous = from;
     for (let i = 1; i <= pieces; i++) {
-      const cos = Math.cos((angle * i) / pieces);
-      const sin = Math.sin((angle * i) / pieces);
+      const cos = detCos((angle * i) / pieces);
+      const sin = detSin((angle * i) / pieces);
       const vertex = i === pieces ? to : add(p, d, half, x * cos - y * sin, x * sin + y * cos);
+      if (i !== pieces) arc?.push(vertex);
       mesh.triangle(center, previous, vertex);
       previous = vertex;
     }
@@ -139,9 +178,22 @@ export function lineMesh(line: LineShape): MeshData {
     const side = (s: 1 | -1) =>
       add(p, d, half, -d.y * half * s + d.x * reach, d.x * half * s + d.y * reach);
     const edge = { left: side(-1), right: side(1) };
+    edges?.left.push(edge.left);
+    edges?.right.push(edge.right);
     if (kind !== LineCap.Round || half === 0) return edge;
     const middle = add(p, d, half, 0, 0);
-    fan(p, d, half, middle, edge.left, edge.right, d.y * half, -d.x * half, end * Math.PI);
+    fan(
+      p,
+      d,
+      half,
+      middle,
+      edge.left,
+      edge.right,
+      d.y * half,
+      -d.x * half,
+      end * Math.PI,
+      end === 1 ? edges?.end : edges?.start,
+    );
     return { ...edge, middle };
   };
 
@@ -163,6 +215,8 @@ export function lineMesh(line: LineShape): MeshData {
         left: add(p, d1, half, -right1.x, -right1.y),
         right: add(p, d1, half, right1.x, right1.y),
       };
+      edges?.left.push(edge.left);
+      edges?.right.push(edge.right);
       return { before: edge, after: edge };
     }
     // Where both sides of a corner would meet, as an offset from `p` to the right; -miter is on the left.
@@ -177,7 +231,7 @@ export function lineMesh(line: LineShape): MeshData {
     const inner0 = meets
       ? add(p, d0, half, inside * miter.x, inside * miter.y)
       : add(p, d0, half, inside * right0.x, inside * right0.y);
-    // The pieces have vertices of their own even where they meet: each measures the texture along itself.
+    // Each side keeps its own projection for ordinary lines. Terrain shares the station at the turn.
     const inner1 = meets
       ? add(p, d1, half, inside * miter.x, inside * miter.y)
       : add(p, d1, half, inside * right1.x, inside * right1.y);
@@ -186,24 +240,41 @@ export function lineMesh(line: LineShape): MeshData {
 
     // The miter reaches sqrt(2 / (1 + cos)) half widths out.
     const sharp = line.joint === LineJoint.Miter && 2 <= spread * line.miterLimit * line.miterLimit;
+    const outer = inside === 1 ? edges?.left : edges?.right;
+    const inner = inside === 1 ? edges?.right : edges?.left;
+    inner?.push(inner0, inner1);
     let outer0: number;
     let outer1: number;
     if (sharp) {
       outer0 = add(p, d0, half, -inside * miter.x, -inside * miter.y);
       outer1 = add(p, d1, half, -inside * miter.x, -inside * miter.y);
+      outer?.push(outer0);
     } else {
       const x = -inside * right0.x;
       const y = -inside * right0.y;
       outer0 = add(p, d0, half, x, y);
       outer1 = add(p, d1, half, -inside * right1.x, -inside * right1.y);
+      outer?.push(outer0);
       if (fill) {
         const center = middle0 ?? inner0;
         if (line.joint === LineJoint.Round) {
-          fan(p, d0, half, center, outer0, outer1, x, y, inside * Math.abs(Math.atan2(sin, cos)));
+          fan(
+            p,
+            d0,
+            half,
+            center,
+            outer0,
+            outer1,
+            x,
+            y,
+            inside * Math.abs(detAtan2(sin, cos)),
+            outer,
+          );
         } else {
           mesh.triangle(center, outer0, outer1);
         }
       }
+      outer?.push(outer1);
     }
     const edge = (inner: number, outer: number, middle: number | undefined): Edge => ({
       left: inside === 1 ? outer : inner,

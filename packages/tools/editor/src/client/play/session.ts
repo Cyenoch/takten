@@ -427,6 +427,7 @@ export class PlaySession {
   /** @internal The guard also consults this after the session has released its timeline. */
   externalWriteRestriction(): string | null {
     if (this.disposed) return this.disposed.writeRestriction;
+    if (this.timeline.trial) return "Action trials use isolated services";
     if (this.twoPlayerSandbox) return "Synchronized multiplayer owns the simulation";
     if (this.remoteRoomObserver) return this.remoteRoomObserver.readOnlyReason();
     if (this.sandbox.kind !== "ready") return "Service synchronization pending";
@@ -437,6 +438,11 @@ export class PlaySession {
   }
 
   writeBackRestriction(): string | null {
+    if (this.timeline.trial) return "Action trials use a temporary scene";
+    return this.replayRestriction();
+  }
+
+  private replayRestriction(): string | null {
     if (this.twoPlayerSandbox) return "Synchronized multiplayer owns the simulation";
     if (this.isRemoteReadOnly()) return this.remoteRoomObserver!.readOnlyReason();
     if (this.importedRepro && this.importedRepro.environment.multiplayerMode !== "solo")
@@ -467,7 +473,7 @@ export class PlaySession {
     return null;
   }
 
-  private playback(): PlaybackActions {
+  private playback(restriction = this.writeBackRestriction()): PlaybackActions {
     const { timeline, lifecycle, remoteRoomObserver, twoPlayerSandbox } = this;
     const remote = remoteRoomObserver?.state;
     return playbackActions({
@@ -477,7 +483,7 @@ export class PlaySession {
       authority: remote ? "remote" : twoPlayerSandbox ? "rollback" : "local",
       history: timeline.inHistory || remote?.kind === "local-readonly-replay",
       hasLiveTail: timeline.hasLiveTail,
-      restriction: this.writeBackRestriction(),
+      restriction,
       diverged: timeline.divergence !== null,
       first: remote ? 0 : timeline.first,
       step: remote?.localStep ?? timeline.step,
@@ -491,13 +497,16 @@ export class PlaySession {
     this.dbBridge?.beginAttempt();
   }
 
-  takeOver(): void {
-    if (!this.playback().canTakeOver) return;
+  takeOver(trialInputs?: Map<number, number>): boolean {
+    if (trialInputs && (!this.timeline.trial || this.timeline.inAttempt)) return false;
+    const restriction = trialInputs ? this.replayRestriction() : this.writeBackRestriction();
+    if (!this.playback(restriction).canTakeOver) return false;
     this.beginAttempt();
-    this.timeline.takeOver();
+    this.timeline.takeOver(trialInputs);
     this.app.notifyTimelineSeek(0);
     this.settle();
     this.resume();
+    return true;
   }
 
   returnToOriginal(): void {
@@ -751,12 +760,14 @@ export class PlaySession {
   }
 
   switchToSandbox(rpcBackend: "schema-mock" | "inproc-fullstack"): void {
+    if (this.timeline.trial) return;
     this.liveDevGuard.transition({ type: "ENTER_SANDBOX", rpcBackend });
     this.show();
   }
 
   reconnectLiveDev(): boolean {
     if (
+      this.timeline.trial ||
       this.disposed ||
       this.lifecycle.kind === "faulted" ||
       this.importedRepro ||
@@ -813,7 +824,13 @@ export class PlaySession {
   }
 
   restartLiveDev(): void {
-    if (this.disposed || this.importedRepro || this.twoPlayerSandbox || this.remoteRoomObserver)
+    if (
+      this.disposed ||
+      this.timeline.trial ||
+      this.importedRepro ||
+      this.twoPlayerSandbox ||
+      this.remoteRoomObserver
+    )
       return;
     this.liveDevGuard.transition({ type: "RESTART_LIVE" });
     this.host.onRestartLive?.();

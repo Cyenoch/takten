@@ -170,7 +170,7 @@ describe("Content Browser responsive multi-pane and AudioWaveformPreview", () =>
     });
     const catalog = {
       ...describeCatalog(registry, session.commands.values()),
-      sources: { [file]: dataSource(file, kind) },
+      sources: { [file]: dataSource(file, kind, session.data.get(file)!) },
     };
     const errors: string[] = [];
     const editor = {

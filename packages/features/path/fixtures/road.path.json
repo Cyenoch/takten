@@ -1,0 +1,7 @@
+{
+  "points": [
+    { "x": 24, "y": 40, "out": { "x": 64, "y": -28 } },
+    { "x": 276, "y": 48, "in": { "x": -86, "y": 30 } }
+  ],
+  "terrain": { "kind": "road", "width": 12, "endWidth": 28, "cap": "round", "repeat": 32 }
+}

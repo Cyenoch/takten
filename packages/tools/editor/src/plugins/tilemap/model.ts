@@ -1,8 +1,15 @@
-import type { DataRoot } from "@takten/commands";
-import type { JsonObject, ResolvedEntity } from "@takten/scene";
+import type { DataRoot, DataSet } from "@takten/commands";
+import {
+  DocumentError,
+  prefabFamily,
+  type DocumentSet,
+  type JsonObject,
+  type ResolvedEntity,
+} from "@takten/scene";
 import {
   createTileSet,
   type Tilemap,
+  type TilemapDef,
   type TilemapLayer,
   type TileSet,
   type TileSetDef,
@@ -15,6 +22,36 @@ export { freeName } from "@takten/commands";
 
 export const MAP_SUFFIX = ".tilemap.json";
 export const SET_SUFFIX = ".tileset.json";
+
+export interface PlacementSource {
+  readonly documents: DocumentSet;
+  readonly data: DataSet;
+  readonly key: string;
+}
+
+export function matchesPlacement(source: PlacementSource, current: PlacementSource) {
+  return (
+    source.documents === current.documents &&
+    source.data === current.data &&
+    source.key === current.key
+  );
+}
+
+export function placementVariants(documents: DocumentSet, prefab: string) {
+  const base = prefabFamily(documents, prefab);
+  const variants: string[] = [];
+  for (const file of documents.keys()) {
+    if (!file.endsWith(".prefab")) continue;
+    const ref = file.slice(0, -7);
+    try {
+      if (prefabFamily(documents, ref) === base) variants.push(ref);
+    } catch (error) {
+      // A broken inheritance chain cannot be a selectable variant.
+      if (!(error instanceof DocumentError)) throw error;
+    }
+  }
+  return variants.sort();
+}
 
 /** What a file was read as, for as long as it stays the same. */
 function perFile<T>(read: (data: DataRoot, file: string, editor: EditorService) => T) {
@@ -58,6 +95,7 @@ export function tilesetProblem(editor: EditorService, file: string): string | nu
 
 /** A tile layer of the open document that can be painted on. */
 export interface LayerTarget {
+  readonly imported?: string;
   readonly entity: string;
   /** As components name it. */
   readonly path: string;
@@ -129,7 +167,20 @@ export function targetOf(editor: EditorService, entity: ResolvedEntity): LayerTa
   if (!layer) return null;
   const tilesetFile = editor.assetFileOf(layer.tileset);
   const tileset = tilesetOf(editor, tilesetFile);
-  return tileset && { entity: entity.id, path, file, index, layer, tilesetFile, tileset };
+  const imported = (editor.connection.state.data.get(file) as unknown as TilemapDef).imported
+    ?.source;
+  return (
+    tileset && {
+      entity: entity.id,
+      path,
+      file,
+      index,
+      layer,
+      tilesetFile,
+      tileset,
+      ...(imported && { imported }),
+    }
+  );
 }
 
 /** The selected layer while it can be edited. */

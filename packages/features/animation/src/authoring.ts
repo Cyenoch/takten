@@ -20,6 +20,7 @@ import {
 } from "./index";
 
 export { editVfx, type VfxChange } from "./vfx/commands";
+export { surfacePresets, surfacePreset, type SurfacePreset } from "./vfx/surfacePresets";
 export { animationCommands } from "./commands";
 export { animationKinds, vfxKind, vfxLibraryKind } from "./kinds";
 

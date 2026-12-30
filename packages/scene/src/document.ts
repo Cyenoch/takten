@@ -232,13 +232,40 @@ class Reader {
     if (Object.hasOwn(source, "prefab")) {
       out["prefab"] = this.prefabRef([...path, "prefab"], source["prefab"]);
       for (const key of sortedKeys(source)) {
+        if (key === "placement") {
+          const value = this.object([...path, key], source[key]);
+          const { kind, source: owner, id, baseline } = value;
+          if (
+            (kind !== "map" && kind !== "scatter") ||
+            typeof owner !== "string" ||
+            !owner ||
+            typeof id !== "string" ||
+            !isLocalId(id) ||
+            !isObject(baseline) ||
+            !Object.entries(baseline).every(
+              ([root, components]) =>
+                isLocalId(root) &&
+                isObject(components) &&
+                Object.values(components).every(
+                  (fields) => isObject(fields) && isDocumentValue(fields),
+                ),
+            ) ||
+            Object.keys(value).some((key) => !["kind", "source", "id", "baseline"].includes(key))
+          )
+            this.fail(
+              [...path, key],
+              "expected placement kind, source, object ID and baseline fields",
+            );
+          else out.placement = { kind, source: owner, id, baseline };
+          continue;
+        }
         if (["parent", "prefab", "overrides", "added", "removed"].includes(key)) continue;
         this.fail([...path, key], `an instance changes components through "overrides" and "added"`);
       }
       this.layer(path, source, out);
       return out;
     }
-    for (const key of ["overrides", "added", "removed"]) {
+    for (const key of ["overrides", "added", "removed", "placement"]) {
       if (Object.hasOwn(source, key))
         this.fail([...path, key], `only an instance can have "${key}"`);
     }

@@ -17,12 +17,12 @@ import { uiPlugin } from "@takten/ui";
 import { Effect } from "effect";
 
 import { displayPlugin } from "./display";
-import { driftPlugin } from "./load";
+import { driftPlugin, roomInput } from "./load";
 import { speakers } from "./speakers";
 import { viewPlugin } from "./view";
 
-/** It is a person who goes through the checks, so there is nothing to record. */
-export const inputs = [];
+/** Room transitions are consumed at the same step during replay. */
+export const inputs = [roomInput.resource];
 
 export const configure = Effect.fn("DeviceCheck.configure")(function* (options: AppOptions) {
   const platform = yield* Platform;

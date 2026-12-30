@@ -7,6 +7,7 @@ export const SCENE_SUFFIX = ".scene";
 const RESERVED = new Set([
   "parent",
   "prefab",
+  "placement",
   "overrides",
   "added",
   "removed",

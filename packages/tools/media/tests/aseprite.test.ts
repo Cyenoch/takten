@@ -332,6 +332,133 @@ describe("a new import", () => {
     expect(await sounds()).toEqual({ 0.25: "step.mp3", 0.27: "cloth.mp3", 0.45: "end.mp3" });
   });
 
+  test("a tagged slice bound to an event follows frame timing across layer reorder and blocks deletion", async () => {
+    const source = "art/hero.aseprite";
+    const art = (order: string[], duration: number, removed = false) => {
+      const file = new AsepriteFile(SIZE, SIZE, "rgba");
+      file.addFrame(duration);
+      file.addFrame(100);
+      for (const name of order) {
+        const layer = file.addLayer(name);
+        file.setCel(layer, 0, filled(name === "hat" ? RED : GREEN));
+        file.setCel(layer, 1, filled(BLUE));
+      }
+      file.addTag("run", 0, 1);
+      if (!removed)
+        file.addSlice({
+          name: "hand",
+          hasNinePatch: false,
+          hasPivot: true,
+          keys: [{ frame: 0, x: 1, y: 1, width: 2, height: 2, pivot: { x: 1, y: 1 } }],
+        });
+      return file.write();
+    };
+    const game = await project(
+      "slice-event",
+      { [source]: art(["hat", "body"], 100) },
+      { separate: ["*"] },
+    );
+    await game.generate();
+    const ref = "hero.aseprite/body/run/1.png#slice=hand";
+    const doc = await game.clip(RUN);
+    await Bun.write(
+      game.asset(RUN),
+      JSON.stringify({ ...doc, markers: { contact: { keys: { "0.1": ref } } } }),
+    );
+    await Bun.write(join(game.root, source), art(["body", "hat"], 220));
+    await game.generate();
+    const before = await Bun.file(game.asset(RUN)).text();
+    expect(JSON.parse(before)).toMatchObject({
+      length: 0.32,
+      markers: { contact: { keys: { "0.22": ref } } },
+    });
+    const { slices } = await import(join(game.root, ".takten/aseprite.ts"));
+    expect(slices["hero.aseprite"].hand["hero.aseprite/body/run/1.png"].pivot).toEqual({
+      x: 2,
+      y: 2,
+    });
+    await Bun.write(join(game.root, source), art(["body", "hat"], 240, true));
+    await expect(game.generate()).rejects.toThrow(/contact.*slice=hand/);
+    expect(await Bun.file(game.asset(RUN)).text()).toBe(before);
+  });
+
+  test("inserted frame moves both slice path and event time and a deleted target fails before writing", async () => {
+    const art = (insert: boolean, drop = false) => {
+      const file = new AsepriteFile(SIZE, SIZE, "rgba"),
+        layer = file.addLayer("body");
+      for (const color of insert ? [RED, GREEN, BLUE] : [RED, BLUE])
+        file.setCel(layer, file.addFrame(100), filled(color));
+      file.addTag("run", 0, insert ? 2 : 1);
+      file.addSlice({
+        name: "hand",
+        hasNinePatch: false,
+        hasPivot: false,
+        keys: [
+          { frame: 0, x: 0, y: 0, width: 2, height: 2 },
+          ...(drop ? [{ frame: 2, x: 0, y: 0, width: 0, height: 0 }] : []),
+        ],
+      });
+      return file.write();
+    };
+    const source = "art/hero.aseprite";
+    const game = await project("slice-insertion", { [source]: art(false) });
+    await game.generate();
+    const before = {
+      ...(await game.clip(RUN)),
+      markers: { contact: { keys: { 0.1: "hero.aseprite/run/1.png#slice=hand" } } },
+    };
+    await Bun.write(game.asset(RUN), JSON.stringify(before));
+    await Bun.write(join(game.root, source), art(true, true));
+    await expect(game.generate()).rejects.toThrow(/contact.*2.png#slice=hand/);
+    expect(await game.clip(RUN)).toEqual(before);
+    await Bun.write(join(game.root, source), art(true));
+    await game.generate();
+    expect((await game.clip(RUN)).markers.contact.keys).toEqual({
+      0.2: "hero.aseprite/run/2.png#slice=hand",
+    });
+  });
+
+  test.each(["forward", "ping-pong"] as const)(
+    "slice keys follow each source frame and pass of a repeated %s tag",
+    async (direction) => {
+      const source = "art/hero.aseprite";
+      const art = (colors: readonly Rgba[], repeat = 2) => {
+        const file = new AsepriteFile(SIZE, SIZE, "rgba");
+        const layer = file.addLayer("body");
+        for (const color of colors) file.setCel(layer, file.addFrame(100), filled(color));
+        file.addTag("run", 0, colors.length - 1, direction, repeat);
+        file.addSlice({
+          name: "hand",
+          hasNinePatch: false,
+          hasPivot: false,
+          keys: [{ frame: 0, x: 0, y: 0, width: 2, height: 2 }],
+        });
+        return file.write();
+      };
+      const game = await project("passes-" + direction, { [source]: art([RED, BLUE]) });
+      await game.generate();
+      const ref = (n: number) => "hero.aseprite/run/" + n + ".png#slice=hand";
+      const keys =
+        direction === "forward" ? { 0.1: ref(1), 0.3: ref(1) } : { 0.1: ref(1), 0.2: ref(0) };
+      await Bun.write(
+        game.asset(RUN),
+        JSON.stringify({ ...(await game.clip(RUN)), markers: { contact: { keys } } }),
+      );
+      await Bun.write(join(game.root, source), art([RED, GREEN, BLUE]));
+      await game.generate();
+      expect((await game.clip(RUN)).markers.contact.keys).toEqual(
+        direction === "forward" ? { 0.2: ref(2), 0.5: ref(2) } : { 0.2: ref(2), 0.4: ref(0) },
+      );
+      const before = await Bun.file(game.asset(RUN)).text();
+      await Bun.write(join(game.root, source), art([RED, GREEN, BLUE], 1));
+      await expect(game.generate()).rejects.toThrow(/contact.*pass/);
+      expect(await Bun.file(game.asset(RUN)).text()).toBe(before);
+      await Bun.write(join(game.root, source), art([RED, GREEN, BLUE, BLUE]));
+      await expect(game.generate()).rejects.toThrow(/contact.*ambiguous/);
+      expect(await Bun.file(game.asset(RUN)).text()).toBe(before);
+    },
+  );
+
   test("keeps tracks that somebody added, also with pictures of the same drawing", async () => {
     const { generate, redraw, clip, asset } = await edited("ghost");
     const doc = await clip(RUN);
@@ -510,6 +637,34 @@ describe("a new import", () => {
     // The layer goes, but nobody takes the track along without a word.
     await expect((await make("body")).generate()).rejects.toThrow("a.aseprite/hat/0.png");
     expect((await clip(path)).tracks["hat:Sprite.texture"]).toEqual(hat);
+  });
+
+  test("a stopped publication restores clip bindings and binary frames before the next preview", async () => {
+    const { root, asset, generate, redraw } = await edited("aborted-publication");
+    const frame = "hero.aseprite/run/0.png";
+    const before = [RUN, frame].map((path) => readFileSync(asset(path)));
+    const script = join(import.meta.dir, "../src/publish.ts");
+    const interrupted = Bun.spawnSync([
+      process.execPath,
+      "-e",
+      [
+        "import {publishImport} from " + JSON.stringify(script) + ";",
+        "const root=" + JSON.stringify(root) + ";",
+        "const outputs=await Promise.all(" +
+          JSON.stringify([RUN, frame]) +
+          '.map(async name=>({path:"assets/"+name,before:await Bun.file(root+"/assets/"+name).bytes(),after:"interrupted"})));',
+        'await publishImport({root,journal:"aseprite-recovery.json",accepts:()=>true},outputs,()=>{if(Bun.file(root+"/"+outputs[0].path).size===11)process.exit(42)});',
+      ].join("\n"),
+    ]);
+    expect(interrupted.exitCode).toBe(42);
+    expect(readFileSync(asset(frame), "utf8")).toBe("interrupted");
+    await redraw(Uint8Array.of(0));
+    await expect(generate()).rejects.toThrow(/hero.aseprite/);
+    expect([RUN, frame].map((path) => readFileSync(asset(path)))).toEqual(before);
+    expect(existsSync(join(root, ".takten/aseprite-recovery.json"))).toBeFalse();
+    await redraw(drawing(FRAMES, [["other", 0, 2]]));
+    await expect(generate()).rejects.toThrow(/no tag.*run/);
+    expect([RUN, frame].map((path) => readFileSync(asset(path)))).toEqual(before);
   });
 
   test("writes nothing if one of its pictures is read-only", async () => {

@@ -1,0 +1,10 @@
+{
+  "base": "prefabs/chest",
+  "overrides": {
+    "body": {
+      "Primitive2D": {
+        "fill": "#f9cd61ff"
+      }
+    }
+  }
+}

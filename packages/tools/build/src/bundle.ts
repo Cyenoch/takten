@@ -215,7 +215,11 @@ export function gameEntry(
     modelLayers,
     navigationInspection,
     nativeWasm = [],
-  }: Partial<LooseRun> & { readonly nativeWasm?: readonly string[] } = {},
+    deviceContent,
+  }: Partial<LooseRun> & {
+    readonly nativeWasm?: readonly string[];
+    readonly deviceContent?: RunHashes;
+  } = {},
 ): string {
   const { imports, wrapScope } = entryPrelude(
     project,
@@ -256,7 +260,12 @@ import { ${target}Platform } from "@takten/platform/${target}";
 import { open, runMiniGame } from ${JSON.stringify(MINI_GAME_RUN)};${imports}
 const boot = open(${target}Platform(), globalThis.__taktenStart);
 const platform = withAssetPaths(boot.host, published${assetPaths.remote ? ", boot.scope" : ""});
-runMiniGame(boot, platform, startGame(game, start, boot.start));
+${
+  deviceContent
+    ? `import {startDeviceGame} from ${JSON.stringify(resolveBuildSibling(import.meta.dir, "runtime/deviceGame.ts"))};
+runMiniGame(boot,platform,startDeviceGame(game,start,boot.start,${JSON.stringify(deviceContent)},import.meta.env.BUILD_ID));`
+    : "runMiniGame(boot, platform, startGame(game, start, boot.start));"
+}
 `;
     case "native": {
       // Bun AOT interprets modules discovered through a dynamic file path. A static source
@@ -292,7 +301,7 @@ import { openHeadless } from ${JSON.stringify(HEADLESS)};
 import { headlessGeometryCheck } from ${JSON.stringify(resolveBuildSibling(import.meta.dir, "runtime/physicsGeometry.ts"))};
 ${inputScript === undefined ? "" : `import * as inputModule from ${JSON.stringify(inputScript)};`}
 ${replayAuthoring ?? ""}
-export const { run, syncTest, replay, bakeNavigation } = openHeadless(
+export const { run, landing, syncTest, replay, bakeNavigation } = openHeadless(
   game,
   (readFile) => headlessPlatform({ readFile }),
   (platform${wrapScope}) => withAssetPaths(platform, published${wrapScope}),

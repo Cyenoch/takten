@@ -32,6 +32,8 @@ export interface VfxFrame {
     cpuMs: number;
     stats: RenderStats;
     backend: RenderApi["backend"];
+    deviceGeneration: number;
+    quality: RenderApi["quality"];
     gpuMs: number | null;
     overdraw: null;
     shared?: RenderDiagnosticSummary;
@@ -48,6 +50,8 @@ export interface VfxReport {
   coverage: { samples: number; rendered: number; layers: string[] };
   capabilities: {
     backend: RenderApi["backend"];
+    device: { host: string; renderer: string | null };
+    particleLimit: number;
     limits: (typeof effectLimits)[keyof typeof effectLimits];
     hitTest: boolean;
     contributions: readonly string[];

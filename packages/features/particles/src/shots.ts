@@ -35,6 +35,8 @@ import {
 } from "./program/compute";
 
 export interface ControlledBurst {
+  /** Fixed updates completed across the group's batches, excluding zero-time births. */
+  readonly updates: number;
   /** Views collected for this group, including children and surviving trails. */
   readonly views: readonly EffectView[];
   /** Keep live particles and trails, suppress future births including death children. */
@@ -135,11 +137,6 @@ class Batch implements PlaybackBatch {
 
   advance(start: (burst: Burst, late: number, batch: Batch) => void): void {
     if (this.tick === -1) {
-      if (this.amount === 0) {
-        this.admitted = this.requests.length;
-        this.tick = 0;
-        return;
-      }
       for (const copy of this.requests) start(copy, 0, this);
     }
     const first = this.copies[0]!;
@@ -260,6 +257,10 @@ class Group implements ControlledBurst {
     queue: Due[],
   ) {
     this.state = { kind: "idle", queue };
+  }
+
+  get updates() {
+    return this.batches.reduce((total, batch) => total + Math.max(0, batch.tick), 0);
   }
 
   get admitted(): number {
@@ -617,6 +618,7 @@ export function createShots(app: App, shared: Presentation) {
         for (const [index, options] of copies.entries()) {
           checkOptions(definition, options, `control copies[${index}]`);
           const amount = options.countScale ?? 1;
+          if (amount === 0) continue;
           const priority = options.priority ?? definition.priority;
           const lift = burstLift(definition.lift, options.lift);
           const silentLift: ParticleLift | undefined = lift && {

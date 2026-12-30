@@ -78,38 +78,104 @@ function successors(old: readonly string[], next: readonly string[]): number[] {
   });
 }
 
-/** Where a time of the old clip is in the new one. */
-function moveTimes(previous: Imported | undefined, next: DrawnClip): (ms: number) => number {
-  const old = Object.entries(previous?.frames ?? {})
-    .map(([time, look]) => ({ start: Number(time) * 1000, look }))
-    .sort((a, b) => a.start - b.start);
-  if (!previous || old.length === 0) return (ms) => ms;
-  const to = successors(
-    old.map(({ look }) => look),
-    next.looks,
-  );
-  const { shown, length } = next.timeline;
-  const oldLength = previous.length * 1000;
-  return (ms) => {
-    if (ms >= oldLength - 0.001) return length + Math.max(0, ms - oldLength);
-    const i = Math.max(
-      0,
-      old.findLastIndex(({ start }) => start <= ms + 0.001),
-    );
-    const frame = shown[to[i] as number];
-    if (!frame) return ms;
-    const into = Math.max(0, ms - (old[i]?.start ?? 0));
-    // Not into the next frame if this one is shorter now.
-    return frame.start + (into < frame.duration ? into : frame.duration - 1);
-  };
+type Conflict = { readonly path: string; readonly message: string };
+
+/** Group display slots by source frame. Tag turns and repeats can show one frame many times. */
+function slotsBy<T>(ids: readonly T[]): Map<T, number[]> {
+  const groups = new Map<T, number[]>();
+  ids.forEach((id, slot) => {
+    const slots = groups.get(id);
+    if (slots) slots.push(slot);
+    else groups.set(id, [slot]);
+  });
+  return groups;
 }
 
-function moveKeys(track: JsonValue, move: (ms: number) => number): JsonValue {
+/** An untouched texture track records frame identities even when two source frames look alike. */
+function framePlan(previous: JsonObject, imported: Imported, next: DrawnClip) {
+  const frames = Object.entries(imported.frames).sort(([a], [b]) => Number(a) - Number(b));
+  const tracks = section(previous, "tracks");
+  const originals = new Map<string, string[]>();
+  for (const [id, hash] of Object.entries(imported.tracks)) {
+    const track = section(tracks, id);
+    if (hashOf(stringifyCanonical(track)) !== hash) continue;
+    const keys = section(track, "keys");
+    const images = frames.map(([time]) => keys[time]);
+    if (images.every((path) => typeof path === "string")) originals.set(id, images);
+  }
+  const old = [
+    ...slotsBy<string | number>(
+      originals.values().next().value ?? frames.map((_, i) => i),
+    ).values(),
+  ];
+  const incoming = [...slotsBy(next.timeline.shown.map(({ frame }) => frame)).values()];
+  const before = old.map((slots) => frames[slots[0]!]![1]);
+  const after = incoming.map((slots) => next.looks[slots[0]!]!);
+  const positions = successors(before, after);
+  const oldByLook = slotsBy(before);
+  const newByLook = slotsBy(after);
+  const targets: (number | string)[] = [];
+  const paths = new Map<string, string | null>();
+  old.forEach((slots, i) => {
+    const look = before[i]!;
+    const matches = newByLook.get(look);
+    const count = oldByLook.get(look)!.length;
+    const fallback = incoming[positions[i]!]!;
+    const dest = matches?.length === 1 && count === 1 ? incoming[matches[0]!]! : fallback;
+    const ambiguous = matches && (matches.length !== count || next.looks[dest[0]!] !== look);
+    slots.forEach((slot, pass) => {
+      targets[slot] = ambiguous
+        ? "ambiguous source frame after reimport"
+        : (dest[pass] ??
+          "the drawing no longer has playback pass " + (pass + 1) + " of this frame");
+    });
+    for (const [id, images] of originals) {
+      const path = images[slots[0]!]!;
+      const target = next.tracks[id]?.[dest[0]!];
+      if (target)
+        paths.set(
+          path,
+          ambiguous || (paths.has(path) && paths.get(path) !== target) ? null : target,
+        );
+    }
+  });
+  const starts = frames.map(([time]) => Number(time) * 1000);
+  const oldLength = imported.length * 1000;
+  const { shown, length } = next.timeline;
+  function move(ms: number): number | string {
+    if (!starts.length) return ms;
+    if (ms >= oldLength - 0.001) return length + Math.max(0, ms - oldLength);
+    let low = 0,
+      high = starts.length;
+    while (low + 1 < high) {
+      const mid = (low + high) >>> 1;
+      if (starts[mid]! <= ms + 0.001) low = mid;
+      else high = mid;
+    }
+    const target = targets[low]!;
+    if (typeof target === "string") return target;
+    const frame = shown[target]!;
+    const into = Math.max(0, ms - starts[low]!);
+    return frame.start + (into < frame.duration ? into : frame.duration - 1);
+  }
+  return { paths, move };
+}
+
+function moveKeys(
+  track: JsonValue,
+  move: (ms: number) => number | string,
+  path: string[],
+  conflicts: Conflict[],
+): JsonValue {
   if (!isObject(track) || !isObject(track["keys"])) return track;
   const keys: Record<string, JsonValue> = {};
   const inOrder = Object.entries(track["keys"]).sort(([a], [b]) => Number(a) - Number(b));
   for (const [time, value] of inOrder) {
     let ms = move(Number(time) * 1000);
+    if (typeof ms === "string") {
+      conflicts.push({ path: jsonPointer([...path, "keys", time]), message: ms });
+      continue;
+    }
     // Two frames became one; both keys stay.
     while (Object.hasOwn(keys, seconds(ms))) ms++;
     keys[seconds(ms)] = value;
@@ -124,6 +190,27 @@ function additionsOf(doc: JsonObject, imported: Imported | undefined): JsonObjec
     ([path]) => !Object.hasOwn(imported?.tracks ?? {}, path),
   );
   return { ...rest, tracks: Object.fromEntries(added) };
+}
+
+/** Slice references identify a frame of an imported layer, even when its old index still exists. */
+function remapSlices(
+  additions: JsonObject,
+  paths: ReadonlyMap<string, string | null>,
+  conflicts: Conflict[],
+): JsonObject {
+  const replace = (value: JsonValue, path: string[]): JsonValue => {
+    if (isObject(value))
+      return Object.fromEntries(
+        Object.entries(value).map(([key, v]) => [key, replace(v, [...path, key])]),
+      );
+    if (typeof value !== "string") return value;
+    const at = value.indexOf("#slice=");
+    const to = at < 0 ? undefined : paths.get(value.slice(0, at));
+    if (to === null)
+      conflicts.push({ path: jsonPointer(path), message: "ambiguous source frame for " + value });
+    return to ? to + value.slice(at) : value;
+  };
+  return replace(additions, []) as JsonObject;
 }
 
 /** Every text in it, with the keys that lead there. */
@@ -147,14 +234,13 @@ function drawnTracks({ tracks, timeline }: DrawnClip): [path: string, track: Jso
  * What others have added to `previous` and has no place in the next clip. `isGone` says whether a path is a picture that
  * no drawing has now.
  */
-export function withoutPlace(
-  next: DrawnClip,
-  previous: JsonObject,
+function withoutPlace(
+  drawn: ReturnType<typeof drawnTracks>,
+  additions: JsonObject,
   isGone: (path: string) => boolean,
 ): { readonly path: string; readonly message: string }[] {
-  const additions = additionsOf(previous, importOf(previous));
   const tracks = section(additions, "tracks");
-  const taken = drawnTracks(next).filter(
+  const taken = drawn.filter(
     ([path, track]) =>
       tracks[path] !== undefined && stringifyCanonical(tracks[path]) !== stringifyCanonical(track),
   );
@@ -172,10 +258,17 @@ export function withoutPlace(
 }
 
 /** The document of a clip. What others have added to `previous` stays, on the frame it was on; see `withoutPlace`. */
-export function clipDocument(next: DrawnClip, previous: JsonObject): JsonObject {
+export function clipDocument(
+  next: DrawnClip,
+  previous: JsonObject,
+  isGone: (path: string) => boolean,
+): { document: JsonObject; conflicts: Conflict[] } {
   const { timeline, looks } = next;
   const imported = importOf(previous);
-  const additions = additionsOf(previous, imported);
+  const plan = imported && framePlan(previous, imported, next);
+  const conflicts: Conflict[] = [];
+  const local = additionsOf(previous, imported);
+  const additions = plan ? remapSlices(local, plan.paths, conflicts) : local;
   const starts = timeline.shown.map(({ start }) => seconds(start));
   const atFrames = (values: readonly string[]): JsonObject =>
     Object.fromEntries(values.map((value, i) => [starts[i], value]));
@@ -183,26 +276,32 @@ export function clipDocument(next: DrawnClip, previous: JsonObject): JsonObject 
   // An equal one that somebody else has added stays theirs.
   const own = drawn.filter(([path]) => !Object.hasOwn(section(additions, "tracks"), path));
 
-  const move = moveTimes(imported, next);
+  conflicts.push(...withoutPlace(drawn, additions, isGone));
   // Tracks of every type have `keys` by their time.
   const moved = Object.entries(additions).map(([name, entries]): [string, JsonValue] => {
-    if (!isObject(entries)) return [name, entries];
-    const tracks = Object.entries(entries).map(([id, track]) => [id, moveKeys(track, move)]);
+    if (!plan || !isObject(entries)) return [name, entries];
+    const tracks = Object.entries(entries).map(([id, track]) => [
+      id,
+      moveKeys(track, plan.move, [name, id], conflicts),
+    ]);
     return [name, Object.fromEntries(tracks) as JsonObject];
   });
   const { loop: _, ...doc } = Object.fromEntries(moved) as JsonObject;
   const length = seconds(timeline.length);
   return {
-    ...doc,
-    ...(timeline.loop && { loop: "loop" }),
-    length,
-    tracks: { ...section(doc, "tracks"), ...Object.fromEntries(drawn) },
-    imported: {
+    conflicts,
+    document: {
+      ...doc,
+      ...(timeline.loop && { loop: "loop" }),
       length,
-      tracks: Object.fromEntries(
-        own.map(([path, track]) => [path, hashOf(stringifyCanonical(track))]),
-      ),
-      frames: atFrames(looks),
+      tracks: { ...section(doc, "tracks"), ...Object.fromEntries(drawn) },
+      imported: {
+        length,
+        tracks: Object.fromEntries(
+          own.map(([path, track]) => [path, hashOf(stringifyCanonical(track))]),
+        ),
+        frames: atFrames(looks),
+      },
     },
   };
 }

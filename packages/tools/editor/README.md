@@ -228,6 +228,10 @@ editor.fileKind({
 - `AssetField` chooses a file, with pictures, new ones and drops. `assetNames(editor)` has every file of the assets folder, also what is not saved yet; `assetsOfKind(editor, "texture")` those of one kind.
 - `framesOf` cuts an image into columns and rows, `sheetOf` finds them again in a list of frames, and `SheetRows` are the two fields for that.
 
+### 2D characters
+
+[Bind a 2D arm and rehearse an action](characters.md) covers layered art, weight painting, rig prefabs and game-supplied action tracks in Play.
+
 ### 3D sequences
 
 Open a spatial `.timeline.json` asset or create **3D sequence → Blank sequence**. Under **Sequence**, select the scene, any scene parameters, the game's step rate and the length in steps. The game binds the file with `Animations.bindSpatialSequence`. See [Spatial sequences](../../features/animation/README.md#spatial-sequences) for the document and runtime contract. The preview starts a separate game with the current project snapshot, isolated saves and game input disabled.
@@ -247,6 +251,10 @@ Shift-click to extend a selection, drag to move, Alt-drag to copy or use Alt wit
 In projects that include `vfxKind` from `@takten/animation/authoring` (also in `animationKinds`), open a `.vfx.json` file or use **Layered Effect** in the command palette. Choose **Planar** for particle files and registered recipes or **Spatial** for models, textured planes and billboards. **Add layer** picks the source. The arrow beside **Source** opens the asset or the recipe registration entry in `src/authoring.ts`. A registration may import the recipe from another module.
 
 Choose **Program** to edit a local emitter, behavior or material graph. **Stage** selects the ordered modules. **Extract stack** replaces the current stage with a reference. Choose **Add module** on another emitter and search for **Reuse stack** to share it. Edits to the source affect every use, while each use can bind its own values or exposed inputs. Projects that include `vfxLibraryKind` can also open and create shared `.vfxlib.json` files. **Simulation passes** shows each read and write generation, target and maximum visits per tick.
+
+Use **Insert** to add a sprite outline, masked dissolve, lens distortion or hit flash. The outline samples four neighboring texels inside the padded sprite. Dissolve uses a packed emission and mask map. Distortion reads its source texture, so bind a completed camera target to refract the background. Hit flash adds RGB proportional to the original alpha. Each preset becomes an editable planar graph with independent input overrides.
+
+Choose **Compare quality** to hold the current time, camera, seed and layer selection across three renders. The columns show each picture, backend, measured costs, batch breaks and omitted contributions. The original tier returns after sampling. The [Afterglow tutorial](../../../examples/afterglow/README.md) uses the same `VfxSubject.stage` plugins, render layers and parameter bindings in Play and inspection.
 
 Search **Add node** for an operation or a subgraph. Drag from a value handle to an input, or choose the source in the inspector. Select a node with the picker or the pointer, use arrow keys to move it and choose **Output** to publish its value. Drag the background to pan and scroll to zoom. Escape cancels a drag. Changes go through the same revision-checked [vfx.edit](../../../docs/commands/vfx.edit.md) command as CLI and MCP. The editor uses controlled React Flow for the canvas. The project stores node IDs, expressions and positions, and owns validation and history.
 
@@ -303,7 +311,15 @@ editor.viewportHandles(
 - `adds: true` draws it fainter, for what a drag or a click makes. A click asks `commandsAt` with the place of the handle. `tether` draws a line to another point, e.g. from the handle of a curve to its point.
 - `commandsAt` is asked of the handle that was pressed, as it was then, with the place of the pointer now. So it starts from the old list each time and does not add a point for every move.
 - `content` reads the file again whenever it is drawn, and shows nothing if its point is gone. Keep the same component while the handle is dragged. A button in it that removes the point calls `viewport.showValues(null)` first, because the next point gets its index.
-- The session only has data files of the kinds in `dataKinds` of the project (`src/authoring.ts`). For paths that is `pathKind` of `@takten/path/authoring`, which no example has yet.
+- The session only has data files of the kinds in `dataKinds` of the project (`src/authoring.ts`). For paths, register `pathKind` and `authoring` from `@takten/path/authoring`.
+
+### Curve terrain in 2D
+
+Create **Path Terrain** and choose **New: Hill**, **New: Road** or **New: Bank** in its **Path** field. To draw from scratch, leave the field empty, press **Shift+P** and place points. **Enter** creates the file and assigns it in one undo step. **Escape** discards the draft. Select **Terrain profile** beside **Path** to edit width, texture repeats, joins, collision and navigation.
+
+To reuse a motion path, select its file in **Assets** and set **Surface** before assigning it to terrain. **Path Follow** accepts both kinds of path and keeps **New: Empty** for drawing motion paths. Use **Make Unique Copy** to edit one instance of a shared path.
+
+For textured Play previews, register `pathTerrainPlugin` after the path, shapes and physics plugins, and `pixiShapes()` after `pixiRender()`. Assign **Fill texture** and **Edge texture** on the terrain entity. See the [path setup](../../features/path/README.md).
 
 ### Spatial editing
 

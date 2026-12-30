@@ -503,9 +503,7 @@ describe("Compositor RenderGraph, dead pass culling & steady-state zero recompil
       // Without drawn normal-mapped sprites in layer 0, normal pass must be culled:
       // only world -> lightDraw -> lightComposite execute (3 calls, 0 normal clear [0.5, 0.5, 0, 1]).
       expect(
-        new NormalPass(app.world, () => Texture.WHITE, compositor["options"].drawList).hasNormals([
-          0,
-        ]),
+        new NormalPass(app, () => Texture.WHITE, compositor["options"].drawList).hasNormals([0]),
       ).toBe(false);
       expect(renderCalls).toHaveLength(3);
       compositor.dispose();

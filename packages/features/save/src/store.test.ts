@@ -1735,7 +1735,7 @@ describe("two writers", () => {
   }
 
   /** Two tabs: the same texts, but nothing else in common except what the host offers for locking. */
-  function tabs(lock: boolean, lifecycle?: SaveHost["lifecycle"]) {
+  function tabs(lock: boolean | "storage", lifecycle?: SaveHost["lifecycle"]) {
     const memory = memoryStorage();
     let queue: Promise<unknown> = Promise.resolve();
     const exclusive: SaveHost["lock"] = (_name, task) => {
@@ -1744,8 +1744,8 @@ describe("two writers", () => {
       return result;
     };
     const tab = (): SaveHost => ({
-      storage: { ...memory.storage },
-      ...(lock && { lock: exclusive }),
+      storage: { ...memory.storage, ...(lock === "storage" && { withLock: exclusive }) },
+      ...(lock === true && { lock: exclusive }),
     });
     const errors: unknown[] = [];
     const first = open({ ...tab(), ...(lifecycle && { lifecycle }) }, "ann", {
@@ -1794,17 +1794,22 @@ describe("two writers", () => {
     expect(await runSave(b.load(Progress, "main"))).toMatchObject({ value: { wins: 0 } });
   });
 
-  test("started at the same moment, exactly one of them wins where the host can lock", async () => {
-    const [a, b] = tabs(true);
-    await runSave(a.save(Run, "a", { coins: 0 }));
-    await runSave(b.load(Run, "a"));
-    const results = await Promise.allSettled([
-      runSave(a.save(Run, "a", { coins: 1 })),
-      runSave(b.save(Run, "a", { coins: 2 })),
-    ]);
-    expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected"]);
-    expect(await runSave(b.load(Run, "a"))).toMatchObject({ status: "ok", value: { coins: 1 } });
-  });
+  test.each([true, "storage", "shared handle"] as const)(
+    "simultaneous writes have one winner with mutual exclusion (%s)",
+    async (lock) => {
+      const shared = memoryStorage();
+      const [a, b] = lock === "shared handle" ? [open(shared), open(shared)] : tabs(lock);
+      await runSave(a.save(Run, "a", { coins: 0 }));
+      await runSave(b.load(Run, "a"));
+      const results = await Promise.allSettled([
+        runSave(a.save(Run, "a", { coins: 1 })),
+        runSave(b.save(Run, "a", { coins: 2 })),
+      ]);
+      expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected"]);
+      expect(results[1]).toMatchObject({ reason: { code: "CONFLICT" } });
+      expect(await runSave(b.load(Run, "a"))).toMatchObject({ status: "ok", value: { coins: 1 } });
+    },
+  );
 
   for (const hideFirst of [true, false]) {
     test(`a tab hidden ${hideFirst ? "just before" : "just after"} another one saves: exactly one of them wins`, async () => {
@@ -2708,36 +2713,32 @@ describe("documents", () => {
           yield* Effect.promise(() => Promise.resolve());
           expect(lateReleased).toBe(true);
 
-          // 2) Native Web Locks receives AbortSignal and aborts when interrupted.
-          const nav = globalThis as { navigator?: { locks?: unknown } };
-          const originalNav = nav.navigator;
+          // A lock belongs to the adapter. An independent store with another handle keeps working.
           let aborted = false;
-          nav.navigator = {
-            locks: {
-              request: (
-                _name: string,
-                options: { signal?: AbortSignal },
-                _cb: () => Promise<unknown>,
-              ) =>
-                new Promise<void>((_resolve, reject) => {
-                  options.signal?.addEventListener("abort", () => {
-                    aborted = true;
-                    reject(new DOMException("aborted", "AbortError"));
-                  });
-                }),
-            },
+          const webStorage: SaveHost["storage"] = {
+            ...memory.storage,
+            withLock: (_name, _task, signal) =>
+              new Promise<void>((_resolve, reject) => {
+                signal.addEventListener("abort", () => {
+                  aborted = true;
+                  reject(new DOMException("aborted", "AbortError"));
+                });
+              }),
           };
-          try {
-            const webStore = yield* openSaves({ storage: memory.storage }, "ann", {
-              onError: failOnError,
-            });
-            const waiting = yield* Effect.forkChild(webStore.load(Run, "a"));
-            yield* Effect.yieldNow;
-            yield* Fiber.interrupt(waiting);
-            expect(aborted).toBe(true);
-          } finally {
-            nav.navigator = originalNav;
-          }
+          const webStore = yield* openSaves({ storage: webStorage }, "ann", {
+            onError: failOnError,
+          });
+          const waiting = yield* Effect.forkChild(webStore.load(Run, "a"));
+          yield* Effect.yieldNow;
+          const isolated = yield* openSaves({ storage: memory.storage }, "ann", {
+            onError: failOnError,
+          });
+          expect(yield* isolated.load(Run, "a")).toMatchObject({
+            status: "ok",
+            value: { coins: 2 },
+          });
+          yield* Fiber.interrupt(waiting);
+          expect(aborted).toBe(true);
         }),
       ),
     );

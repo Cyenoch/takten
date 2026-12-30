@@ -1,7 +1,38 @@
 import { expect, test } from "bun:test";
+import type { SourceDocument } from "@takten/scene";
 
 import { describePainting } from "./describe";
-import { dropIndex } from "./model";
+import { dropIndex, matchesPlacement, placementVariants } from "./model";
+
+test("a placement preview expires after a scene deletion or external region import", () => {
+  const scene = "scenes/main.scene";
+  const source = {
+    key: "west-plate",
+    documents: new Map([[scene, { entities: { "west-plate": { prefab: "plate" } } }]]),
+    data: new Map([["west.objects.json", { objects: [{ id: "plate", x: 110 }] }]]),
+  };
+  expect(matchesPlacement(source, { ...source })).toBe(true);
+  expect(
+    matchesPlacement(source, { ...source, documents: new Map([[scene, { entities: {} }]]) }),
+  ).toBe(false);
+  expect(
+    matchesPlacement(source, {
+      ...source,
+      data: new Map([["west.objects.json", { objects: [{ id: "plate", x: 120 }] }]]),
+    }),
+  ).toBe(false);
+});
+
+test("unrelated missing and cyclic bases do not hide valid placement variants", () => {
+  const documents = new Map<string, SourceDocument>([
+    ["gate.prefab", { root: "door" }],
+    ["gold.prefab", { base: "gate" }],
+    ["broken.prefab", { base: "absent" }],
+    ["loop.prefab", { base: "loop" }],
+  ]);
+  expect(placementVariants(documents, "gate")).toEqual(["gate", "gold"]);
+  expect(() => placementVariants(documents, "broken")).toThrow("absent.prefab");
+});
 
 test("dropIndex puts dragged layers at the exact target index", () => {
   // Moving down: [0, 1, 2, 3]

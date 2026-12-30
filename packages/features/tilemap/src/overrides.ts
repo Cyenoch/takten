@@ -40,7 +40,8 @@ export class Overrides {
 
   set(layer: EntityId, x: number, y: number, cell: number): void {
     const { words } = this;
-    const at = this.find(layer, positionWord(x, y));
+    const position = positionWord(x, y) >>> 0;
+    let at = this.find(layer, position);
     if (words[at] === NULL_ENTITY) {
       if (this.count >= this.maxEdits) {
         throw new Error(
@@ -49,8 +50,28 @@ export class Overrides {
       }
       this.world.markMutated();
       words[0] = this.count + 1;
+      // Snapshot bytes must be independent of edit order. Keep each probe run ordered
+      // by home slot (relative to the gap across wraparound), then by layer and cell.
+      const home = this.home(layer, position);
+      let gap = (at - 2) / WORDS;
+      while (gap !== home) {
+        const previous = (gap - 1) & this.mask;
+        const from = 2 + previous * WORDS;
+        const otherLayer = words[from]!;
+        const otherPosition = words[from + 1]!;
+        const otherHome = this.home(otherLayer, otherPosition);
+        if (((gap - otherHome) & this.mask) > ((gap - home) & this.mask)) break;
+        if (
+          otherHome === home &&
+          (otherLayer < layer || (otherLayer === layer && otherPosition < position))
+        )
+          break;
+        words.copyWithin(at, from, from + WORDS);
+        gap = previous;
+        at = from;
+      }
       words[at] = layer;
-      words[at + 1] = positionWord(x, y);
+      words[at + 1] = position;
     } else {
       if (words[at + 2] === cell) return;
       this.world.markMutated();

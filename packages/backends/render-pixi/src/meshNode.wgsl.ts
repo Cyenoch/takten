@@ -11,9 +11,7 @@ export function meshWgsl(
   values: Readonly<Record<string, UniformData>>,
   def?: ShaderDef,
 ): string {
-  const paramField = paramUniformName(def);
-  const params = def && wgslParams(def, (i) => `meshValues.${paramField}[${i}]`);
-  const globals = wgslGlobalParams(def?.globals, 3);
+  const { params, globals, sampling } = meshSamplingWgsl(def);
   return `${GLOBALS}
 ${LOCALS}
 ${uniformBlock("meshValues", values, 2, 0)}
@@ -51,7 +49,29 @@ struct MeshOut {
   out.position = vec4<f32>(p, 0.0, 1.0);
   return out;
 }
-${WRAP_WGSL}
+${sampling}
+@fragment fn mainFragment(in: MeshOut) -> @location(0) vec4<f32> {
+  ${
+    params
+      ? `screenUv = in.vScreenUv;
+  custom = in.vCustom;
+  uSize = meshValues.uSize;
+  uTime = meshValues.uTime;
+${params.assign}
+${globals.assign}`
+      : ""
+  }
+  let c = ${def ? "effect" : "source"}(in.vUv) * in.vColor;
+  let flash = meshValues.uFlash;
+  return vec4<f32>(mix(c.rgb, flash.rgb * c.a, flash.a), c.a);
+}`;
+}
+
+export function meshSamplingWgsl(def?: ShaderDef, globalGroup = 3) {
+  const paramField = paramUniformName(def);
+  const params = def && wgslParams(def, (i) => `meshValues.${paramField}[${i}]`);
+  const globals = wgslGlobalParams(def?.globals, globalGroup);
+  const sampling = `${WRAP_WGSL}
 fn source(p: vec2<f32>) -> vec4<f32> {
   let mapped = meshValues.uSourceRect.xy + p * meshValues.uSourceRect.zw;
   let w = wrapped(mapped, meshValues.uWrap);
@@ -74,19 +94,6 @@ ${globals.declare}
 ${def.wgsl}`
     : ""
 }
-@fragment fn mainFragment(in: MeshOut) -> @location(0) vec4<f32> {
-  ${
-    params
-      ? `screenUv = in.vScreenUv;
-  custom = in.vCustom;
-  uSize = meshValues.uSize;
-  uTime = meshValues.uTime;
-${params.assign}
-${globals.assign}`
-      : ""
-  }
-  let c = ${def ? "effect" : "source"}(in.vUv) * in.vColor;
-  let flash = meshValues.uFlash;
-  return vec4<f32>(mix(c.rgb, flash.rgb * c.a, flash.a), c.a);
-}`;
+`;
+  return { sampling, params, globals };
 }

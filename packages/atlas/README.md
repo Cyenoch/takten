@@ -61,3 +61,26 @@ if (atlas.has(dynamicId)) {
 // Full ordered list
 const frames = atlas.frames("explosion");
 ```
+
+## Preview a measured grouping
+
+`planAtlasGroups` in `@takten/atlas/plugin` takes the same build inputs as `packAtlases`, plus a residency budget, sampling policy for each entry and recorded frame IDs. Start a new sequence at each camera, frame or material barrier. Give independently unloaded entries distinct residency names.
+
+```ts
+import { planAtlasGroups } from "@takten/atlas/plugin";
+
+const room = { filter: "linear", colorSpace: "srgb", residency: "room" } as const;
+const preview = await planAtlasGroups(
+  { rootDir: "assets", config: { hero: ["hero.png"], hat: ["hat.png"], hud: ["hud.png"] } },
+  {
+    residentBytes: 8 * 1024 * 1024,
+    entries: { hero: room, hat: room, hud: { ...room, residency: "hud" } },
+    sequences: [["hero#0", "hat#0", "hero#0", "hud#0"]],
+  },
+  replay,
+);
+```
+
+Supply an optional `replay(packed)` that returns measured `{ draws, uploadBytes }` for the same scene and device. Without it, `measured` is undefined. The planner tries frequently adjacent entries first, preserving existing groups and shared packing settings. It keeps changes that lower page transitions within the RGBA8 budget. `before` and `after` show page dimensions, encoded and resident bytes, transitions and any measurements. `decisions` explains rejected pairs. Review these before saving `preview.config` or publishing the pages and manifest from `preview.packed` together.
+
+The `work-atlas` pixel check replays seven draws after packing and reloading a trimmed sprite with its neighbour. Page transitions fell from six to two and draws from seven to three. Resident bytes rose from 20,944 to 21,664. Three frames including initial uploads cost 42,184 → 42,904 bytes on WebGL2 and 307,396 → 308,116 on WebGPU. All channels matched within one unit with non-central anchors, mirrored frames and linear filtering.

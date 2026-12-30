@@ -393,6 +393,7 @@ function writeJson(dir: string, name: string, value: unknown): Promise<number> {
 }
 
 export interface MiniGameOptions extends ReleaseInputs {
+  readonly deviceContent?: import("./runtime/runHashes").RunHashes;
   /** From the build being replaced, for projects that set it in the host's developer tools. */
   readonly previousAppid: string | undefined;
   /** Immutable in-memory `@project/*` modules for this release batch (never touches disk `.takten/`). */
@@ -405,7 +406,7 @@ export async function packageMiniGame(
   target: MiniGameTarget,
   dir: string,
   assets: PublishedAssets,
-  { previousAppid, modules: batchModules, ...renderer }: MiniGameOptions,
+  { previousAppid, modules: batchModules, deviceContent, ...renderer }: MiniGameOptions,
 ): Promise<PackagedCode> {
   const { config } = project;
   const subConfig = resolveCodeSubpackages(project);
@@ -413,7 +414,7 @@ export async function packageMiniGame(
   const subpkgNames = Object.keys(codeEntries);
   const runtime = runtimeSubpackage(project, subConfig);
   const runtimeFile = `subpackages/${runtime}/game.js`;
-  const main = gameEntry(project, target, assets);
+  const main = gameEntry(project, target, assets, { deviceContent });
   const sources: Record<string, string> = {
     "game.js": miniGameBootstrap(project, target, runtime),
   };

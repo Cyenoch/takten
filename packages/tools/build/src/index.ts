@@ -391,6 +391,12 @@ export {
   type UiClickTarget,
   type WaitUntilOptions,
 } from "./playedGame";
+export {
+  gameplayBudgets,
+  gameplayIdentity,
+  qualifyGameplay,
+  type GameplayEvidence,
+} from "./gameplayBudget";
 export { openPlayHost } from "./playHost";
 export {
   captureBuildInputs,
@@ -437,12 +443,14 @@ export {
 export {
   bakeNavigationHeadless,
   looseFiles,
+  openLandingSearch,
   openReplay,
   replayHeadless,
   runHeadless,
   syncTestHeadless,
   type HeadlessRun,
 } from "./headless";
+export type { LandingContact, LandingTrace } from "./runtime/landing";
 export { inspectNavigationMap, type NavigationEvidence } from "./runtime/inspectNavigation3d";
 export type { BuildServices, DevServerServices } from "./services";
 export {

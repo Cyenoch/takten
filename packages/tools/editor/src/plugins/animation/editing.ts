@@ -119,7 +119,10 @@ export class ClipEditing {
   private lastPlayerTarget: string | null = null;
   private lastPlayerClip: string | null = null;
 
-  constructor(readonly editor: EditorService) {}
+  constructor(
+    readonly editor: EditorService,
+    private readonly trialActive: () => boolean = () => false,
+  ) {}
 
   /** Follows the selection and the files until the function that it returns is called. */
   follow(): () => void {
@@ -219,6 +222,7 @@ export class ClipEditing {
   }
 
   private sync(): void {
+    if (this.trialActive()) return;
     const { file, root } = this.target ?? { file: null, root: null };
     const { state } = this.state;
     const targetKey = file !== null && root !== null ? `${file}\0${root}` : null;
