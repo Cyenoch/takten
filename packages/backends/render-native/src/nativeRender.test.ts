@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { AssetLoadError, Assets, assetsPlugin, type AssetStatus } from "@takten/assets";
 import { Camera3D, cameraPlugin } from "@takten/camera";
-import { buildApp, createApp, CurrentApp, Time, type App } from "@takten/core";
+import { buildApp, createApp, Time, type App } from "@takten/core";
 import { runTest } from "@takten/core/testing";
 import { defineBlueprint, entry, World } from "@takten/ecs";
 import {
@@ -17,12 +17,14 @@ import { affine3D } from "@takten/math";
 import { headlessPlatform } from "@takten/platform/headless";
 import {
   NativeHost,
+  nativePlatform,
   type NativeHostBindings,
   type NativeHostHandle,
 } from "@takten/platform/native";
 import {
   BlendMode,
   DEFAULT_LAYERS,
+  defineLayers,
   defineShader,
   Material,
   PostShader,
@@ -31,12 +33,21 @@ import {
   setUniforms,
   ShaderParamData,
   SortOrigin,
+  targetTexture,
   view2D,
   view3D,
 } from "@takten/render";
 import type { CompiledPrefab } from "@takten/scene/runtime";
 import { Flash2D, NineSlice, SliceFill, Sprite, spritePlugin, TilingSprite } from "@takten/sprite";
-import { CHUNK_SIZE, TileLayer, Tilemaps, type LiveLayer } from "@takten/tilemap";
+import {
+  CHUNK_SIZE,
+  parseCell,
+  spawnPresentationTilemap,
+  spawnTilemap,
+  TileLayer,
+  tilemapPlugin,
+  Tilemaps,
+} from "@takten/tilemap";
 import {
   addTransform,
   addTransform3D,
@@ -863,103 +874,402 @@ vec4 effect(vec2 uv) {
     render.dispose();
   });
 
-  test("tilemap contributor applies a genuine 0.5-pixel UV inset without double division", async () => {
+  async function renderTiles(
+    define: (maps: Tilemaps["Service"], assets: Assets["Service"]) => number,
+    draw: (app: App, map: number) => void,
+    layers = DEFAULT_LAYERS,
+  ) {
     const fake = makeFakeRenderBindings();
-    const world = new World({
-      components: [
-        Transform2D,
-        GlobalTransform2D,
-        PrevGlobalTransform2D,
-        Inherit2D,
-        Sprite,
-        NineSlice,
-        TilingSprite,
-        Flash2D,
-        Material,
-        SortOrigin,
-        TileLayer,
-      ],
-      relations: [ChildOf],
-      resources: [DrawnOffsets, Time, ShaderParamData],
-    });
-    const tileEntity = world.spawn();
-    addTransform(world, tileEntity, { x: 0, y: 0 });
-    world.add(tileEntity, TileLayer, {
-      visible: true,
-      alpha: 1,
-      layer: 0,
-      zIndex: 0,
-      tint: 0xffffff,
-    });
-
-    const fakeApp = { world, hasPresentation: false } as unknown as App;
-    const render = new NativeRender(fakeApp, fake.bindings, 1, { layers: DEFAULT_LAYERS });
-    render.resize(800, 600, 1);
-    render.uploadTexture(2, new Uint8Array(256 * 128 * 4), 256, 128, true);
-
-    const cells = new Uint32Array(CHUNK_SIZE * CHUNK_SIZE);
-    cells[0] = 1;
-    const fakeLayer = {
-      tileset: {
-        grid: {
-          cellToLocal(out: { x: number; y: number }, col: number, row: number) {
-            out.x = col * 16;
-            out.y = row * 16;
-          },
-        },
-        tile: () => ({
-          source: { texture: "tiles.png" },
-          frame: { x: 16, y: 32, width: 16, height: 16 },
-          offsetX: 0,
-          offsetY: 0,
-          transform: 0,
-          tint: 0xffffffff,
-        }),
-      },
-      chunksIn: () => [{ cx: 0, cy: 0, cells }],
-    } as unknown as LiveLayer;
-
-    let pluginLayer: Layer.Layer<never, never, Assets | CurrentApp | Render | Tilemaps> | undefined;
-    nativeTilemap().build({
-      layer(l: Layer.Layer<never, never, Assets | CurrentApp | Render | Tilemaps>) {
-        pluginLayer = l;
-      },
-    } as any);
-
-    await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          yield* Layer.build(
-            pluginLayer!.pipe(
-              Layer.provide(
-                Layer.mergeAll(
-                  Layer.succeed(CurrentApp, fakeApp),
-                  Layer.succeed(Render, render),
-                  Layer.succeed(Tilemaps, {
-                    tryLayer: (e: unknown) => (e === tileEntity ? fakeLayer : undefined),
-                    tryPresentationLayer: () => undefined,
-                  } as any),
-                  Layer.succeed(Assets, {
-                    byPath: () => 2,
-                  } as any),
-                ),
-              ),
-            ),
-          );
-          render.frame(1, 1 / 60);
-        }),
-      ),
+    fake.bindings.uploadImageBytes = (
+      _host,
+      _id,
+      _bytes,
+      _linear,
+      _premul,
+      _x,
+      _y,
+      _w,
+      _h,
+      size,
+    ) => {
+      size.set([256, 128]);
+      return 0;
+    };
+    await runTest(
+      Effect.gen(function* () {
+        const app = yield* buildApp(
+          createApp({ maxEntities: 16, presentationEntities: 8, stepRate: 60 })
+            .layer(
+              headlessPlatform({
+                readFile: async () => new Uint8Array(1),
+                decodeImage: async (bytes) => ({
+                  source: bytes as unknown as TexImageSource,
+                  width: 256,
+                  height: 128,
+                }),
+              }),
+            )
+            .use(transformPlugin)
+            .use(assetsPlugin)
+            .use(spritePlugin)
+            .use(nativeRender({ layers }))
+            .use<never, never, Tilemaps>(tilemapPlugin())
+            .use(nativeTilemap()),
+        );
+        const map = define(app.get(Tilemaps), app.get(Assets));
+        yield* app.get(Assets).whenLoaded();
+        draw(app, map);
+      }),
+      nativePlatform({ bindings: fake.bindings }),
     );
+    return fake.submits.map(({ vtxF32 }) => vtxF32);
+  }
 
-    expect(fake.submits.length).toBe(1);
-    const vtx = fake.submits[0]!.vtxF32;
-    // Top-left vertex UV = ((16 + 0.5) / 256, (32 + 0.5) / 128)
-    expect(vtx[2]).toBeCloseTo(16.5 / 256, 6);
-    expect(vtx[3]).toBeCloseTo(32.5 / 128, 6);
-    // Bottom-right vertex (vertex 2) UV = ((16 + 16 - 0.5) / 256, (32 + 16 - 0.5) / 128)
-    expect(vtx[2 * VERTEX_STRIDE_WORDS + 2]).toBeCloseTo(31.5 / 256, 6);
-    expect(vtx[2 * VERTEX_STRIDE_WORDS + 3]).toBeCloseTo(47.5 / 128, 6);
-    render.dispose();
+  test("tilemap draws offset rectangular tiles with composed flips and half-pixel atlas insets", async () => {
+    // Source corners in clockwise order, inset half a pixel within the atlas frame.
+    const tl = [16.5 / 256, 32.5 / 128];
+    const tr = [39.5 / 256, 32.5 / 128];
+    const br = [39.5 / 256, 43.5 / 128];
+    const bl = [16.5 / 256, 43.5 / 128];
+    const cells = [
+      ["1:0,0", [tl, tr, br, bl]],
+      ["1:0,0x", [tr, tl, bl, br]],
+      ["1:0,0y", [bl, br, tr, tl]],
+      ["1:0,0xy", [br, bl, tl, tr]],
+      ["1:0,0t", [tl, bl, br, tr]],
+      ["1:0,0tx", [bl, tl, tr, br]],
+      ["1:0,0ty", [tr, br, bl, tl]],
+      ["1:0,0txy", [br, tr, tl, bl]],
+      ["1:0,0/1t", [tr, br, bl, tl]], // The alternative flips X before the cell transposes.
+    ] as const;
+    const frames = await renderTiles(
+      (maps) => {
+        const tileset = maps.defineTileSet({
+          grid: { shape: "square", width: 16, height: 16 },
+          sources: {
+            "1": {
+              texture: "tiles.png",
+              columns: 1,
+              rows: 1,
+              margin: [16, 32],
+              tileSize: [24, 12],
+              transposeAnchor: "bottomLeft",
+              // Reach the viewport from a chunk two widths to the left.
+              tiles: {
+                "0,0": {
+                  offset: [2 * CHUNK_SIZE * 16 + 3, -2],
+                  alternatives: { "1": { flipX: true } },
+                },
+              },
+            },
+          },
+        });
+        const row = cells.map(([cell]) => cell).join(" ");
+        return maps.define({
+          layers: [{ name: "ground", tileset, offset: [5, -3], chunks: { "-2,0": [row] } }],
+        });
+      },
+      (app, map) => {
+        const { root } = spawnTilemap(app, { map, x: 10, y: 20 });
+        app.world.set(root, Transform2D, { scaleX: 2, scaleY: 3 });
+        app.get(Render).setViews([
+          view2D({
+            x: 160,
+            y: 0,
+            zoom: 1,
+            rotation: 0,
+            viewport: { x: 0, y: 0, width: 320, height: 128 },
+            clearColor: 0,
+          }),
+        ]);
+        app.step();
+        app.step();
+        app.frame(0);
+      },
+    );
+    const vertices = frames[0]!;
+    const vertex = (cell: number, corner: number) => {
+      const start = (4 * cell + corner) * VERTEX_STRIDE_WORDS;
+      return Array.from(vertices.subarray(start, start + 4));
+    };
+    expect(vertex(0, 0)).toEqual([18, 11, ...tl]);
+    expect(vertex(0, 2)).toEqual([66, 47, ...br]);
+    // Transposing a Tiled picture keeps its bottom-left corner fixed.
+    expect(vertex(4, 0)).toEqual([146, -25, ...tl]);
+    expect(vertex(4, 2)).toEqual([170, 47, ...br]);
+    cells.forEach(([, corners], cell) => {
+      corners.forEach((uv, corner) => expect(vertex(cell, corner).slice(2)).toEqual(uv));
+    });
+  });
+
+  test("tilemap combines source and component visibility, tint, opacity and depth", async () => {
+    const [first, second, bright, invalid] = await renderTiles(
+      (maps) => {
+        const tileset = maps.defineTileSet({
+          grid: { shape: "square", width: 16, height: 16 },
+          sources: {
+            "1": {
+              texture: "tiles.png",
+              columns: 2,
+              rows: 1,
+              tiles: { "1,0": { tint: "#ff808080" } },
+            },
+          },
+        });
+        const base = { tileset, chunks: { "0,0": ["1:0,0"] } };
+        return maps.define({
+          layers: [
+            { ...base, name: "front", tint: "#ff0000", zIndex: 3 },
+            { ...base, name: "back", tint: "#0000ff" },
+            { tileset, name: "glass", tint: "#8080ff41", chunks: { "0,0": ["1:1,0"] } },
+            { ...base, name: "hidden", visible: false },
+            { ...base, name: "transparent", tint: "#ffffff00" },
+          ],
+        });
+      },
+      (app, map) => {
+        const { layers } = spawnTilemap(app, { map });
+        app.world.set(layers[0]!, TileLayer, { zIndex: -1 });
+        app.world.set(layers[1]!, TileLayer, { zIndex: 1 });
+        app.world.set(layers[2]!, TileLayer, { tint: 0x81ff40, alpha: 0.5 });
+        app.step();
+        app.frame(0);
+        app.world.set(layers[0]!, TileLayer, { zIndex: -3 });
+        app.world.set(layers[2]!, TileLayer, { visible: false });
+        app.frame(0);
+        app.world.set(layers[2]!, TileLayer, { visible: true, alpha: 2 });
+        app.frame(0);
+        app.world.set(layers[2]!, TileLayer, { alpha: NaN });
+        app.frame(0);
+      },
+    );
+    const colors = (vertices: Float32Array) => {
+      const stride = 4 * VERTEX_STRIDE_WORDS;
+      return Array.from({ length: vertices.length / stride }, (_, i) =>
+        Array.from(vertices.subarray(i * stride + 4, i * stride + 8)),
+      );
+    };
+    const red = [1, 0, 0, 1];
+    const blue = [0, 0, 1, 1];
+    // Pixi packs the combined layer as #40804020 before the tile's own tint.
+    const glass = [64 / 255, (128 / 255) ** 2, (64 * 128) / 255 ** 2, (32 * 128) / 255 ** 2];
+    expect(colors(first!)).toEqual([glass.map(Math.fround), blue, red]);
+    expect(colors(second!)).toEqual([red, blue]);
+    expect(colors(bright!)[1]![3]).toBeCloseTo((65 * 128) / 255 ** 2, 6);
+    expect(colors(invalid!)).toEqual([red, blue]);
+  });
+
+  test("tile rows and tile z offsets interleave with actors after movement and live edits", async () => {
+    const frames = await renderTiles(
+      (maps) => {
+        const tileset = maps.defineTileSet({
+          grid: { shape: "square", width: 32, height: 32 },
+          sources: {
+            "1": {
+              texture: "tiles.png",
+              columns: 4,
+              rows: 1,
+              tiles: {
+                "0,0": { ySortOffset: -4 },
+                "1,0": { ySortOffset: 1, zIndex: 3 },
+                "2,0": { zIndex: -1 },
+                "3,0": { zIndex: 1 },
+              },
+            },
+          },
+        });
+        const base = { tileset, offset: [0, 6] as const };
+        return maps.define({
+          layers: [
+            { ...base, name: "trees", ySort: true, chunks: { "0,0": ["1:0,0 1:1,0"] } },
+            { ...base, name: "walls", chunks: { "0,0": [". . 1:2,0 1:3,0"] } },
+          ],
+        });
+      },
+      (app, map) => {
+        const { layers } = spawnTilemap(app, { map, x: 16, y: 10 });
+        const actor = app.world.spawn();
+        addTransform(app.world, actor, { x: 80, y: 34 });
+        app.world.add(actor, Sprite, { texture: app.get(Assets).byPath("texture", "tiles.png") });
+        const drawAt = (y: number) => {
+          app.world.set(actor, Transform2D, { y });
+          app.step();
+          app.step();
+          app.frame(0);
+        };
+        drawAt(34);
+        drawAt(27);
+        drawAt(36);
+        drawAt(37);
+        const checkpoint = app.world.snapshot();
+        app.get(Tilemaps).setCell(layers[0]!, 1, 0, parseCell("1:0,0"));
+        drawAt(34);
+        app.world.restore(checkpoint);
+        drawAt(34);
+        app.world.set(layers[0]!, Transform2D, { scaleY: 2 });
+        drawAt(34);
+      },
+      defineLayers({ name: "world", sort: "y" }),
+    );
+    // Left edge of each quad in draw order. The tree bases are at y=28 and y=36.
+    const actor = 80 - 256 / 2;
+    expect(frames.map(quadLeftEdges)).toEqual([
+      [80, 16, actor, 48, 112],
+      [80, actor, 16, 48, 112],
+      [80, 16, 48, actor, 112], // An equal line uses entity order, as it does for two sprites.
+      [80, 16, 48, actor, 112],
+      [80, 16, 48, actor, 112], // Both bases now stand at y=28.
+      [80, 16, actor, 48, 112], // Restore the prior cell.
+      [80, actor, 16, 48, 112], // Scale moves the lines without editing the cells.
+    ]);
+  });
+
+  test("a quarter turn keeps local depth order when both rows project to the same Y", async () => {
+    const [frame] = await renderTiles(
+      (maps) => {
+        const tileset = maps.defineTileSet({
+          grid: { shape: "square", width: 16, height: 16 },
+          sources: {
+            1: {
+              texture: "tiles.png",
+              columns: 2,
+              rows: 1,
+              tiles: { "0,0": { ySortOffset: 20 } },
+            },
+          },
+        });
+        return maps.define({
+          layers: [{ name: "trees", tileset, ySort: true, chunks: { "0,0": ["1:0,0", "1:1,0"] } }],
+        });
+      },
+      (app, map) => {
+        const { layers } = spawnTilemap(app, { map, x: 100, y: 100 });
+        app.world.set(layers[0]!, Transform2D, { rotation: Math.PI / 2 });
+        app.stepN(2);
+        app.frame(0);
+      },
+      defineLayers({ name: "world", sort: "y" }),
+    );
+    expect(quadLeftEdges(frame!)).toEqual([84, 100]);
+  });
+
+  function quadLeftEdges(vertices: Float32Array) {
+    const stride = 4 * VERTEX_STRIDE_WORDS;
+    return Array.from({ length: vertices.length / stride }, (_, i) => vertices[i * stride]);
+  }
+
+  test("tilemap keeps camera, frozen target and screen depth lists separate", async () => {
+    const frames = await renderTiles(
+      (maps, assets) => {
+        targetTexture(assets, "map");
+        const tileset = maps.defineTileSet({
+          grid: { shape: "square", width: 16, height: 16 },
+          sources: {
+            "1": {
+              texture: "tiles.png",
+              columns: 2,
+              rows: 1,
+              tiles: { "0,0": { ySortOffset: 4 } },
+            },
+          },
+        });
+        return maps.define({
+          layers: [
+            { name: "field", tileset, ySort: true, chunks: { "0,0": ["1:0,0"], "3,0": ["1:0,0"] } },
+            { name: "hud", tileset, ySort: true, chunks: { "0,0": ["1:0,0 1:1,0"] } },
+          ],
+        });
+      },
+      (app, map) => {
+        const { layers } = spawnPresentationTilemap(app, { map });
+        app.presentation.set(layers[1]!, TileLayer, { layer: 1 });
+        const render = app.get(Render);
+        const camera = (x: number, layerMask = 1) =>
+          view2D({
+            x,
+            y: 8,
+            zoom: 1,
+            rotation: 0,
+            clearColor: 0,
+            layerMask,
+            viewport: { x: 0, y: 0, width: 128, height: 64 },
+          });
+        const near = camera(8);
+        const far = camera(1544);
+        const target = {
+          view: far,
+          texture: targetTexture(app.get(Assets), "map"),
+          everyFrames: 0,
+          clearAlpha: 1,
+        };
+        render.setViews([near, far], [target]);
+        app.step();
+        app.frame(0);
+        render.setViews([near], [target]);
+        app.frame(0);
+        render.setViews([camera(8, 0)], [target]);
+        app.frame(0);
+        render.setScreenLayersHidden!(true);
+        app.frame(0);
+      },
+      defineLayers({ name: "field", sort: "y" }, { name: "hud", space: "screen" }),
+    );
+    expect(frames.map(quadLeftEdges)).toEqual([[1536, 0, 1536, 16, 0], [0, 16, 0], [16, 0], []]);
+  });
+
+  test("tilemap samples Tiled and continuous animations between steps and across the loop", async () => {
+    const frames = await renderTiles(
+      (maps) => {
+        const sequence = [
+          { tile: [0, 0], seconds: 0.125 },
+          { tile: [1, 0], seconds: 0.125 },
+        ] as const;
+        const tileset = maps.defineTileSet({
+          grid: { shape: "square", width: 16, height: 16 },
+          sources: {
+            "1": {
+              texture: "tiles.png",
+              columns: 3,
+              rows: 1,
+              tiles: {
+                "0,0": { animation: { frames: sequence, timing: "inclusiveMilliseconds" } },
+                "1,0": { animation: { frames: sequence } },
+                "2,0": { animation: { frames: sequence, phase: "random" } },
+              },
+            },
+          },
+        });
+        return maps.define({
+          layers: [{ name: "floor", tileset, chunks: { "0,0": ["1:0,0 1:1,0 2*1:2,0"] } }],
+        });
+      },
+      (app, map) => {
+        spawnPresentationTilemap(app, { map });
+        for (let i = 0; i < 90; i++) app.step();
+        app.frame(0); // 1500 ms, exactly six loops
+        app.frame(0.001); // 1501 ms, between simulation steps
+        for (let i = 0; i < 7; i++) app.step();
+        app.frame(1 / 120 - 0.001); // 1625 ms
+        app.frame(0.001);
+        for (let i = 0; i < 7; i++) app.step();
+        app.frame(1 / 120 - 0.001); // 1750 ms
+        app.frame(0.001);
+      },
+    );
+    const first = 0.5 / 256;
+    const second = 16.5 / 256;
+    const samples = frames.map((vertices) =>
+      [0, 1, 2, 3].map((cell) => vertices[cell * 4 * VERTEX_STRIDE_WORDS + 2]),
+    );
+    // The last two cells start 7/8 and 3/8 of a loop ahead.
+    expect(samples).toEqual([
+      [second, first, second, first],
+      [first, first, second, first],
+      [first, second, first, second],
+      [second, second, first, second],
+      [second, first, second, first],
+      [first, first, second, first],
+    ]);
   });
 
   test("encodes CMD_KIND_SET_RENDER_TARGET and breaks draw batch coalescing across targets", () => {
@@ -1529,7 +1839,7 @@ vec4 effect(vec2 uv) {
     expect(decoded).toContainEqual([CMD_KIND_SCISSOR, 100, 50, 400, 300, 0]);
 
     // Tilemap visibleWorldRect must unproject [vx, vx+vw] x [vy, vy+vh], centered at (0, 0).
-    const rect = visibleWorldRect(subView, 1, 0, 0, 1, 0, 0);
+    const rect = visibleWorldRect(subView, 1, 0, 0, 1, 0, 0, 0);
     expect(rect.x + rect.width / 2).toBeCloseTo(0, 4);
     expect(rect.y + rect.height / 2).toBeCloseTo(0, 4);
     render.dispose();

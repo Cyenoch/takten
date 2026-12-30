@@ -19,6 +19,7 @@ import {
   finish,
   movePlayer,
   PIPES,
+  runProjectTests,
   SCENE,
   typeErrors,
 } from "./testbed";
@@ -37,11 +38,7 @@ const { engine, succeed, newProject, newProjectByCommand } = cliIn(() => temp);
 /** What `bun test` says in the folder of a project. */
 async function bunTest(project: string, source?: string) {
   if (source !== undefined) await Bun.write(join(project, "src/main.test.ts"), source);
-  const child = Bun.spawn([process.execPath, "test", "--timeout=30000"], {
-    cwd: project,
-    ...PIPES,
-  });
-  const { stderr, code } = await finish(child);
+  const { stderr, code } = await runProjectTests(project);
   return { output: stderr, code };
 }
 

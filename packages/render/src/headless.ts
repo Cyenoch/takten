@@ -11,7 +11,7 @@ import {
   type LoaderBinding,
 } from "@takten/assets";
 import type { Plugin } from "@takten/core";
-import { PlatformError, type PlatformApi } from "@takten/platform";
+import { listenScoped, PlatformError, type PlatformApi, type Viewport } from "@takten/platform";
 import { Cache, Duration, Effect, Exit, Layer } from "effect";
 
 import { isCanvasTextureHandle, isCanvasTexturePath } from "./canvasTexture";
@@ -32,13 +32,14 @@ import { isTargetPath, type TargetView } from "./target";
 
 export interface HeadlessRenderOptions {
   readonly layers?: Layers;
+  /** Set an explicit surface independent of host resizes. */
   readonly size?: RenderSize;
   /**
    * Reads the size of every requested image and checks every shader, so that a missing or damaged file fails
    * as it would with a real renderer. Without it nothing is read: textures count as loaded, but only regions
-   * have a size.
+   * have a size. A platform with a viewport also supplies the canvas size unless `size` is set.
    */
-  readonly platform?: HeadlessFiles;
+  readonly platform?: HeadlessFiles & Partial<Pick<PlatformApi, "getViewport" | "onResize">>;
 }
 
 type HeadlessFiles = Pick<PlatformApi, "fetchBytes" | "fetchText" | "texturePath">;
@@ -107,8 +108,9 @@ class HeadlessRender extends RenderBase {
     size: RenderSize,
     private readonly loader: AssetLoader<TextureSize | undefined, unknown>,
     graphics3D: boolean,
+    maxPixelRatio: number,
   ) {
-    super(layers, size);
+    super(layers, size, maxPixelRatio);
     this.spatial = graphics3D
       ? { kind: "inspection", model: (handle) => this.models?.get(handle) }
       : { kind: "disabled" };
@@ -216,13 +218,27 @@ export function headlessRender(options: HeadlessRenderOptions = {}): Plugin<neve
           Render,
           Effect.gen(function* () {
             const loader = yield* makeSizeLoader(options.platform);
+            const host = options.size ? undefined : options.platform;
+            const viewport = host?.getViewport?.();
             const render = new HeadlessRender(
               options.layers ?? DEFAULT_LAYERS,
-              options.size ?? { width: 1280, height: 720, pixelRatio: 1 },
+              viewport
+                ? {
+                    width: viewport.width,
+                    height: viewport.height,
+                    pixelRatio: viewport.devicePixelRatio,
+                  }
+                : (options.size ?? { width: 1280, height: 720, pixelRatio: 1 }),
               loader,
               graphics3D,
+              viewport ? 2 : Infinity,
             );
             yield* Effect.addFinalizer(() => Effect.sync(() => render.disposeLoaders()));
+            if (viewport && host?.onResize) {
+              yield* listenScoped(host.onResize.bind(host), (v: Viewport) =>
+                render.resize(v.width, v.height, v.devicePixelRatio),
+              );
+            }
             return render;
           }),
         ),

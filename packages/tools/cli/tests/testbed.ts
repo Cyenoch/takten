@@ -74,6 +74,13 @@ export async function engineIn(cwd: string, ...args: string[]) {
   return finish(Bun.spawn([join(import.meta.dir, "../src/main.ts"), ...args], { cwd, ...PIPES }));
 }
 
+/** A fresh Bun process builds the project on first use and has its own test timeout. */
+export function runProjectTests(project: string, ...files: string[]) {
+  return finish(
+    Bun.spawn([process.execPath, "test", "--timeout=30000", ...files], { cwd: project, ...PIPES }),
+  );
+}
+
 /** CLI command fixtures edit a local player and often replace the entry module entirely. */
 async function scaffoldBlank(root: string): Promise<string> {
   await createProject(root, "blank");

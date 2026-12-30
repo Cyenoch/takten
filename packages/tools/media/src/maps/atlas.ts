@@ -15,18 +15,17 @@ export function mapAtlases({ root, assetsDir }: Project, folder: string) {
   const requests = new Map<string, AtlasBake>();
   const bakeAtlas = (request: AtlasBake) => {
     const hashes = request.images.map((image) => {
-      if (requests.has(image)) return image;
       if (!inputs.has(image)) inputs.set(image, digest(readFileSync(join(assetsDir, image))));
       return inputs.get(image);
     });
-    const path = folder + "/atlases/" + digest(JSON.stringify([1, request, hashes])) + ".png";
+    const version = request.colorKey ? 2 : 1;
+    const path = folder + "/atlases/" + digest(JSON.stringify([version, request, hashes])) + ".png";
     requests.set(path, request);
     return path;
   };
   const unchanged = () =>
     [...inputs].every(([path, hash]) => digest(readFileSync(join(assetsDir, path))) === hash);
   const render = async () => {
-    const generated = new Map<string, Buffer>();
     const outputs: Output[] = [];
     let pixels = 0;
     for (const [path, request] of requests) {
@@ -48,7 +47,7 @@ export function mapAtlases({ root, assetsDir }: Project, folder: string) {
       let outputWidth = width,
         outputHeight = height;
       for (const [i, image] of images.entries()) {
-        const bytes = generated.get(image) ?? readFileSync(join(assetsDir, image));
+        const bytes = readFileSync(join(assetsDir, image));
         let input: ReturnType<typeof sharp>;
         if (/\.(ase|aseprite)$/i.test(image)) {
           const drawing = readAseprite(bytes);
@@ -76,7 +75,7 @@ export function mapAtlases({ root, assetsDir }: Project, folder: string) {
             throw new Error(image + ": invalid transparent color " + colorKey);
           const key = Number.parseInt(colorKey.slice(1), 16);
           for (let n = 0; n < data.length; n += 4)
-            if (data.readUIntBE(n, 3) === key) data[n + 3] = 0;
+            if (data[n + 3] === 255 && data.readUIntBE(n, 3) === key) data[n + 3] = 0;
         }
         if (!atlas) {
           atlas = data;
@@ -98,7 +97,6 @@ export function mapAtlases({ root, assetsDir }: Project, folder: string) {
       })
         .png()
         .toBuffer();
-      generated.set(path, png);
       const file = join(assetsDir, path);
       const before = existsSync(file) ? readFileSync(file) : null;
       if (before && !before.equals(png))

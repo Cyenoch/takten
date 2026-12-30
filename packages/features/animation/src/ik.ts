@@ -8,7 +8,7 @@ import {
   type EntityId,
   type World,
 } from "@takten/ecs";
-import { angleDelta, mat2d, v2, wrapAngle } from "@takten/math";
+import { angleDelta, detAtan2, detCos, detHypot, detSin, mat2d, v2, wrapAngle } from "@takten/math";
 import {
   ChildOf,
   Inherit2D,
@@ -22,7 +22,7 @@ import { directionOf, solveCcd, solveFabrik, solveTwoBone, type ChainPoints } fr
 import { isPhysical } from "./physicalBone";
 import { Bone2D } from "./skeleton";
 
-export const IK_SOLVERS = { twoBone: 0, fabrik: 1, ccd: 2 } as const;
+export const IK_SOLVERS = { twoBone: 0, fabrik: 1, ccd: 2, twoBoneSequential: 3 } as const;
 
 /**
  * Put on the last bone of a chain: turns the chain so that the end of this bone reaches `target`, after the clips of
@@ -35,9 +35,9 @@ export const IkChain2D = defineComponent(
     target: eid(),
     /** Bones in the chain, counted from this one upwards. */
     bones: u8(2),
-    /** One of `IK_SOLVERS`. `twoBone` is exact and the cheapest; only `ccd` respects bone limits. */
+    /** `twoBoneSequential` aims from the weighted elbow. Only `ccd` respects bone limits. */
     solver: u8(IK_SOLVERS.twoBone),
-    /** `twoBone`: bends to the other side. */
+    /** Two-bone solvers: bend to the other side. */
     flip: bool(false),
     /** 0 keeps the animated pose, 1 reaches the target. */
     weight: f64(1),
@@ -87,7 +87,9 @@ function chainOf(world: World, tip: EntityId, count: number): EntityId[] {
 export function solveChain(world: World, tip: EntityId): void {
   const ik = world.get(tip, IkChain2D);
   if (!world.has(ik.target, Transform2D) || ik.weight === 0) return;
-  if (ik.bones === 0 || (ik.solver === IK_SOLVERS.twoBone && ik.bones !== 2)) {
+  const sequential = ik.solver === IK_SOLVERS.twoBoneSequential;
+  const twoBone = ik.solver === IK_SOLVERS.twoBone || sequential;
+  if (ik.bones === 0 || (twoBone && ik.bones !== 2)) {
     throw new Error(`[animation] IkChain2D on ${tip}: its solver cannot use ${ik.bones} bones`);
   }
   const chain = chainOf(world, tip, ik.bones);
@@ -126,7 +128,9 @@ export function solveChain(world: World, tip: EntityId): void {
     return { bone, rotation: t.rotation, sense, follows: followedBy(world, chain, i) };
   });
   const length = world.getField(tip, Bone2D, "length");
-  points.push(mat2d.transformPoint(v2.vec2(), at, length, 0));
+  // A single joint only aims. Its local X axis gives the direction even at zero length.
+  const reach = length === 0 && ik.bones === 1 ? 1 : length;
+  points.push(mat2d.transformPoint(v2.vec2(), at, reach, 0));
 
   /** Turn of every bone relative to the one above it. */
   const turns = joints.map(() => 0);
@@ -152,11 +156,33 @@ export function solveChain(world: World, tip: EntityId): void {
     });
   } else {
     const directions = joints.map((_, i) => directionOf(points, i));
-    if (ik.solver === IK_SOLVERS.twoBone) solveTwoBone(points, target, ik.flip);
+    if (twoBone) solveTwoBone(points, target, ik.flip);
     else solveFabrik(points, target, ik.iterations);
     const turned = directions.map((from, i) => angleDelta(from, directionOf(points, i)));
+    if (sequential) {
+      const start = points[0]!,
+        elbow = points[1]!;
+      const upperLength = detHypot(elbow.x - start.x, elbow.y - start.y);
+      // A fully folded chain has no preferred bend side.
+      if (
+        target.x === start.x &&
+        target.y === start.y &&
+        points[2]!.x === start.x &&
+        points[2]!.y === start.y
+      )
+        turned[0] = -directions[0]!;
+      if (turned[0] === -Math.PI) turned[0] = Math.PI;
+      // The shoulder turns only partway. Aim at the actual target from that intermediate elbow.
+      const direction = directions[0]! + turned[0]! * ik.weight;
+      const x = start.x + upperLength * detCos(direction);
+      const y = start.y + upperLength * detSin(direction);
+      // Coincident endpoints have no bearing. Keep the actual reach and read the tip's axis.
+      const heading = length === 0 ? detAtan2(at.b, at.a) : directions[1]!;
+      turned[1] = detAtan2(target.y - y, target.x - x) - heading;
+    }
     joints.forEach(({ sense, follows }, i) => {
-      turns[i] = wrapAngle((turned[i] as number) - (turned[follows] ?? 0)) * sense;
+      const turn = wrapAngle((turned[i] as number) - (turned[follows] ?? 0));
+      turns[i] = (sequential && turn === -Math.PI ? Math.PI : turn) * sense;
     });
   }
   joints.forEach(({ bone, rotation }, i) => {

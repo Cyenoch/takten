@@ -1213,7 +1213,9 @@ export function createTilemapSync(context: PixiSyncContext): PixiSync {
   return {
     update(alpha) {
       frame++;
-      const { elapsed, dt } = world.resource(Time);
+      // Accumulating dt can put a frame just before a whole-millisecond tile boundary.
+      const { step, dt } = world.resource(Time);
+      const seconds = (step + alpha) * dt;
       for (let i = 0, n = q.count(); i < n; i++) {
         const entity = q.seek(i);
         const live = layerFor(entity);
@@ -1223,7 +1225,7 @@ export function createTilemapSync(context: PixiSyncContext): PixiSync {
         m.tx += m.a * offsetX + m.c * offsetY;
         m.ty += m.b * offsetX + m.d * offsetY;
         const set = shadersOf(live.tileset);
-        set.begin(frame, elapsed + alpha * dt);
+        set.begin(frame, seconds);
         const node = nodeFor(entity, live, set);
         node.seenAt = frame;
         const shown = visible && t.visible && t.alpha > 0 && m.a * m.d !== m.b * m.c;

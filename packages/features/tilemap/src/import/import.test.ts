@@ -17,6 +17,47 @@ function load({ documents }: ImportResult, map: string, tileset: string) {
   return { layers, tiles: createTileSet(parseTileSet(documents[tileset] as string, tileset)) };
 }
 
+test("Tiled millisecond boundaries are opt-in and do not change native animation sampling", () => {
+  const frames = [
+    { tile: [0, 0], seconds: 0.125 },
+    { tile: [1, 0], seconds: 0.375 },
+  ] as const;
+  const definition = (duration: number) =>
+    ({
+      grid: { shape: "square", width: 8, height: 8 },
+      sources: {
+        1: {
+          columns: 2,
+          rows: 1,
+          tiles: {
+            "0,0": { animation: { frames } },
+            "1,0": {
+              animation: {
+                frames: [{ tile: [0, 0], seconds: duration }, frames[1]],
+                timing: "inclusiveMilliseconds",
+              },
+            },
+          },
+        },
+      },
+    }) as const;
+  expect(() => createTileSet(definition(0.1255))).toThrow(/seconds.*whole milliseconds/);
+  const tiles = createTileSet(definition(0.125));
+  const sample = (time: number) => {
+    const out = new Float32Array(6);
+    tiles.animationOffsets(time, out);
+    return [out[2], 8 + out[4]!];
+  };
+  expect(sample(-0.001)).toEqual([0, 0]);
+  expect(sample(-0.501)).toEqual([0, 0]);
+  expect(sample(0)).toEqual([0, 0]);
+  expect(sample(0.125)).toEqual([8, 0]);
+  expect(sample(0.126)).toEqual([8, 8]);
+  expect(sample(0.5)).toEqual([0, 8]);
+  expect(sample(Infinity)).toEqual([8, 8]);
+  expect(sample(NaN)).toEqual([8, 8]);
+});
+
 test("Tiled: tiles, flips, groups, tile properties, terrains and objects", async () => {
   const result = await importTiled({
     tileset: "maps/all.tileset.json",
@@ -140,9 +181,166 @@ test("Tiled: tiles, flips, groups, tile properties, terrains and objects", async
     { layer: "sky", image: "maps/sky.png", layersBelow: 1, repeat: [false, false] },
   ]);
   expect(result.issues.map((i) => i.where)).toEqual([
-    'cave layer "back/walls"',
-    'cave layer "sky"',
+    'maps/cave.tmj layer "back/walls"',
+    'maps/cave.tmj layer "sky"',
   ]);
+});
+
+test("a rectangular Tiled quarter turn keeps the bottom left and moves projected collision with the image", async () => {
+  const result = await importTiled({
+    tileset: "all.tileset.json",
+    files: {
+      "ramp.tmj": JSON.stringify({
+        type: "map",
+        orientation: "isometric",
+        width: 2,
+        height: 1,
+        tilewidth: 32,
+        tileheight: 16,
+        tilesets: [
+          {
+            firstgid: 1,
+            name: "rock",
+            image: "rock.png",
+            tilewidth: 32,
+            tileheight: 24,
+            columns: 1,
+            tilecount: 1,
+            tileoffset: { x: 3, y: -2 },
+            grid: { orientation: "isometric", width: 32, height: 16 },
+            tiles: [
+              {
+                id: 0,
+                objectgroup: {
+                  objects: [
+                    {
+                      id: 4,
+                      x: 8,
+                      y: 0,
+                      rotation: 90,
+                      template: "slope.tj",
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+        layers: [{ type: "tilelayer", name: "floor", width: 2, height: 1, data: [1, 0xa0000001] }],
+      }),
+      "slope.tj": JSON.stringify({
+        type: "template",
+        object: {
+          polygon: [
+            { x: 0, y: 0 },
+            { x: 8, y: 0 },
+            { x: 0, y: 8 },
+          ],
+        },
+      }),
+    },
+  });
+  const { layers, tiles } = load(result, "ramp.tilemap.json", "all.tileset.json");
+  const flat = layers[0]!.get(0, 0),
+    turned = layers[0]!.get(1, 0);
+  expect(tiles.tile(flat)).toMatchObject({ offsetX: 3, offsetY: -6 });
+  expect(tiles.tile(turned)).toMatchObject({ offsetX: -1, offsetY: -10 });
+  expect(tiles.transformOf(turned)).toBe(5);
+  // The projected origin lies eight pixels right of the original image center.
+  const vertices = (cell: number) => tiles.collidersOf(cell)[0]!.polygon.map(Math.round);
+  expect(vertices(flat)).toEqual([11, -6, 7, 2, 7, -14]);
+  expect(vertices(turned)).toEqual([-1, -2, -9, -6, 7, -6]);
+  expect(result.coverage.status).toBe("exact");
+});
+
+test("Tiled template tiles keep their own GIDs, scaled offsets, flip and hex turn around the object anchor", async () => {
+  const result = await importTiled({
+    tileset: "all.tileset.json",
+    files: {
+      "maps/room.tmj": JSON.stringify({
+        type: "map",
+        orientation: "hexagonal",
+        staggeraxis: "x",
+        staggerindex: "odd",
+        hexsidelength: 8,
+        width: 1,
+        height: 1,
+        tilewidth: 16,
+        tileheight: 16,
+        tilesets: [
+          {
+            firstgid: 1,
+            name: "floor",
+            image: "floor.png",
+            tilewidth: 16,
+            tileheight: 16,
+            columns: 1,
+            tilecount: 1,
+          },
+        ],
+        layers: [
+          { type: "tilelayer", name: "floor", width: 1, height: 1, data: [1] },
+          {
+            type: "objectgroup",
+            name: "actors",
+            offsetx: 2,
+            offsety: -3,
+            objects: [
+              {
+                id: 7,
+                template: "../props/pot.tx",
+                x: 20,
+                y: 30,
+                rotation: 90,
+                width: 16,
+                height: 24,
+                class: "Jar",
+              },
+              {
+                id: 8,
+                template: "../props/pot.tj",
+                x: 0,
+                y: 40,
+                gid: 0x10000001,
+                width: 16,
+                height: 16,
+              },
+            ],
+          },
+        ],
+      }),
+      "props/pot.tj": JSON.stringify({
+        type: "template",
+        tileset: { firstgid: 1, source: "art/pot.tsx" },
+        object: { gid: 0xa0000001, type: "Pot" },
+      }),
+      "props/art/pot.tsj": JSON.stringify({
+        type: "tileset",
+        name: "pot",
+        image: "pot.png",
+        tilewidth: 8,
+        tileheight: 8,
+        columns: 1,
+        tilecount: 1,
+        tileoffset: { x: 1, y: -2 },
+        objectalignment: "right",
+      }),
+    },
+  });
+  const { tiles } = load(result, "maps/room.tilemap.json", "all.tileset.json");
+  const [pot, floor] = result.maps[0]!.objects;
+  expect(pot).toMatchObject({
+    template: "props/pot.tj",
+    type: "Jar",
+    tile: "2:0,0x",
+    x: 28,
+    y: 21,
+  });
+  expect(tiles.tile(parseCell(pot!.tile)).source.texture).toBe("props/art/pot.png");
+  expect(pot!.rotation).toBeCloseTo((5 * Math.PI) / 6, 12);
+  expect(floor).toMatchObject({ tile: "1:0,0", x: 10, y: 29 });
+  expect(floor!.rotation).toBeCloseTo((2 * Math.PI) / 3, 12);
+  expect(result.coverage.status).toBe("exact");
 });
 
 test("hex half turns compose, while individual hex rotations and group blends require review", async () => {
@@ -197,14 +395,120 @@ test("hex half turns compose, while individual hex rotations and group blends re
     { layer: "mist", blend: "multiply", parallax: [0.25, 1] },
     { layer: "mist/ground", parallax: [0.25, 1] },
   ]);
-  expect(result.coverage.differences).toContainEqual(
-    expect.objectContaining({
-      where: 'hex layer "mist/ground"',
-      count: 2,
+  expect(result.coverage.differences).toMatchObject([
+    { where: 'hex.tmj layer "mist"', message: expect.stringContaining("multiply") },
+    { where: 'hex.tmj layer "mist/ground"', message: expect.stringContaining("0.25") },
+    {
+      where: 'hex.tmj layer "mist/ground" cell (1,0)',
       message: expect.stringContaining("60 degrees"),
-    }),
-  );
+    },
+    {
+      where: 'hex.tmj layer "mist/ground" cell (2,0)',
+      message: expect.stringContaining("120 degrees"),
+    },
+  ]);
 });
+
+test("Tiled effective parallax can cancel, and a keyed image keeps its placement and blend", async () => {
+  const read = (layers: object[]) =>
+    importTiled({
+      tileset: "set.tileset.json",
+      bakeAtlas: ({ colorKey, images }) => images[0]! + (colorKey ?? "") + ".png",
+      files: {
+        "room.tmj": JSON.stringify({
+          type: "map",
+          orientation: "orthogonal",
+          width: 1,
+          height: 1,
+          tilewidth: 8,
+          tileheight: 8,
+          parallaxoriginx: 100,
+          parallaxoriginy: -10,
+          layers: [{ type: "group", name: "back", parallaxx: 2, offsetx: 4, layers }],
+        }),
+      },
+    });
+  const cancelled = await read([
+    { type: "tilelayer", name: "ground", width: 1, height: 1, data: [0], parallaxx: 0.5 },
+  ]);
+  expect(cancelled.coverage.status).toBe("exact");
+  expect(cancelled.maps[0]!.visuals).toBeUndefined();
+  const result = await read([
+    {
+      type: "imagelayer",
+      name: "sky",
+      image: "sky.png",
+      imagewidth: 8,
+      imageheight: 16,
+      transparentcolor: "#FF0000",
+      repeatx: true,
+      offsetx: -8,
+      offsety: 12,
+      parallaxx: 0.25,
+      mode: "screen",
+    },
+  ]);
+  expect(result.maps[0]!.visuals?.at(-1)).toMatchObject({
+    layer: "back/sky",
+    offset: [-4, 12],
+    origin: [100, -10],
+    blend: "screen",
+    parallax: [0.5, 1],
+    repeat: [true, false],
+    image: "sky.png#ff0000.png",
+  });
+  expect(result.coverage.status).toBe("blocked");
+  expect(result.issues.map((i) => i.where)).toEqual(Array(3).fill('room.tmj layer "back/sky"'));
+});
+
+test.each(["x", "y"])(
+  "staggered %s Wang edges and corners use the diamond neighbors even for sparse image IDs",
+  async (axis) => {
+    const result = await importTiled({
+      tileset: "all.tileset.json",
+      files: {
+        "field.tmj": JSON.stringify({
+          type: "map",
+          orientation: "staggered",
+          staggeraxis: axis,
+          staggerindex: "odd",
+          width: 1,
+          height: 1,
+          tilewidth: 32,
+          tileheight: 16,
+          tilesets: [
+            {
+              firstgid: 1,
+              name: "grass",
+              tilewidth: 32,
+              tileheight: 16,
+              columns: 0,
+              tilecount: 1,
+              tiles: [{ id: 7, image: "grass.png", imagewidth: 32, imageheight: 16 }],
+              wangsets: [
+                {
+                  name: "ground",
+                  type: "mixed",
+                  colors: [{ name: "grass", color: "#33bb00" }],
+                  wangtiles: [{ tileid: 7, wangid: [1, 1, 0, 0, 0, 0, 0, 0] }],
+                },
+              ],
+            },
+          ],
+          layers: [{ type: "tilelayer", name: "field", width: 1, height: 1, data: [8] }],
+        }),
+      },
+    });
+    const { layers, tiles } = load(result, "field.tilemap.json", "all.tileset.json");
+    expect(tiles.tile(layers[0]!.get(0, 0)).terrain).toEqual({
+      set: "ground",
+      terrain: "grass",
+      sides: { topRight: "grass" },
+      corners: { right: "grass" },
+    });
+    expect(result.coverage.status).toBe("exact");
+  },
+);
 
 test("Tiled projects isometric collision around the lower cell and merges template properties", async () => {
   const result = await importTiled({
@@ -275,6 +579,52 @@ test("Tiled projects isometric collision around the lower cell and merges templa
     data: { gold: 4, key: 1 },
     x: 16,
     y: 8,
+  });
+});
+
+test("mixed image animation frames identify the tile requiring a common canvas before publication", async () => {
+  const result = await importTiled({
+    tileset: "art.tileset.json",
+    files: {
+      "town.tmj": JSON.stringify({
+        type: "map",
+        orientation: "orthogonal",
+        width: 1,
+        height: 1,
+        tilewidth: 8,
+        tileheight: 8,
+        tilesets: [
+          {
+            firstgid: 1,
+            name: "smoke",
+            tilewidth: 16,
+            tileheight: 8,
+            columns: 0,
+            tilecount: 2,
+            tiles: [
+              {
+                id: 0,
+                image: "small.png",
+                imagewidth: 8,
+                imageheight: 8,
+                animation: [{ tileid: 3, duration: 120 }],
+              },
+              { id: 3, image: "wide.png", imagewidth: 16, imageheight: 8 },
+            ],
+          },
+        ],
+        layers: [{ type: "tilelayer", name: "roof", width: 1, height: 1, data: [1] }],
+      }),
+    },
+  });
+  expect(result.coverage).toMatchObject({
+    status: "blocked",
+    differences: [
+      {
+        where: 'town.tmj tile set "smoke" tile 0',
+        message: expect.stringMatching(/tile 3.*8x8/),
+      },
+    ],
   });
 });
 

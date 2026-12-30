@@ -62,11 +62,13 @@ export const configure = Effect.fn("Suncrest.configure")(function* (
   room?: {
     options: WorldJoinOptions | "paired" | "online";
     onValley?: (view: ValleyClient) => void;
+    render?: "inspection";
   },
   mode?: Entry | "field",
 ) {
   const platform = yield* Platform;
   const headless = platform.name === "headless";
+  const inspect = headless || room?.render === "inspection";
   if (!room && !mode && platform.name === "web" && typeof location !== "undefined") {
     const query = new URLSearchParams(location.search);
     if (
@@ -147,17 +149,16 @@ export const configure = Effect.fn("Suncrest.configure")(function* (
       }),
     )
     .use(
-      headless
+      inspect
         ? headlessRender({ platform, layers })
         : pixiRender({ layers, spatialPicking: room?.options !== "paired" }),
     )
-    .use(textPlugin(headless ? {} : { platform }))
+    .use(textPlugin(inspect ? {} : { platform }))
     .use(ui)
     .use(inputPlugin(controls, matchInput(ui.input, platform.input)));
   if (!room && mode !== "field")
     builder.use(playable(mode)).use(localPlayer).use(valleyPresentation(platform));
-  if (!headless) builder.use(pixiText()).use(pixiUi());
-  if (!headless) builder.use(prepareValley(platform));
+  if (!inspect) builder.use(pixiText()).use(pixiUi()).use(prepareValley(platform));
   if (room) return builder.use(valleyPeer(platform, room.options, room.onValley));
   return builder;
 });

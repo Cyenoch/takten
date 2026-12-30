@@ -7,7 +7,7 @@ import { openEditor } from "@takten/editor";
 import { openWebView } from "@takten/tools-host";
 import { Effect } from "effect";
 
-import { cliIn, finish, openTestTools, PIPES, SCENE } from "./testbed";
+import { cliIn, openTestTools, runProjectTests, SCENE } from "./testbed";
 
 setDefaultTimeout(90_000);
 let temp: string;
@@ -75,7 +75,7 @@ test("the edited game loads the table and moves from the override", async () => 
     game.platform.input.emit({type:"keydown",code:"KeyD"});
     game.step();
     expect(x()).toBe(20);
-  } finally { game.close(); }
+  } finally { await game.close(); }
 });`,
   );
   let before = await contents(project);
@@ -103,9 +103,7 @@ test("the edited game loads the table and moves from the override", async () => 
   ]);
   await onlyChanged(table);
   await succeed("check", project);
-  const run = await finish(
-    Bun.spawn([process.execPath, "test", "src/edits.test.ts"], { cwd: project, ...PIPES }),
-  );
+  const run = await runProjectTests(project, "src/edits.test.ts");
   expect(run.code, run.stderr).toBe(0);
 });
 
@@ -202,7 +200,7 @@ test("discard a live change", async () => {
     if(!player) throw new Error("missing player");
     game.app.world.setField(player, Transform2D, "x", 777);
     expect(game.app.world.get(player, Transform2D).x).toBe(777);
-  } finally {game.close();}
+  } finally { await game.close(); }
 });`,
   );
   const main = join(project, "src/main.ts");
@@ -241,9 +239,7 @@ test("discard a live change", async () => {
     return { outputs, hash: result.hash, initial: result.initialHash };
   };
   const initial = await regenerate();
-  const live = await finish(
-    Bun.spawn([process.execPath, "test", "src/live.test.ts"], { cwd: project, ...PIPES }),
-  );
+  const live = await runProjectTests(project, "src/live.test.ts");
   expect(live.code, live.stderr).toBe(0);
   expect(await contents(project)).toEqual(sources);
   expect(await regenerate()).toEqual(initial);

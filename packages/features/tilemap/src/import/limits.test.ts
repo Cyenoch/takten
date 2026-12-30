@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { deflateSync } from "node:zlib";
 
-import { formatCell, parseTilemap } from "../index";
+import { createTileSet, formatCell, parseTilemap, parseTileSet } from "../index";
 import { importLdtk, importTiled } from "./index";
 
 const tiled = (map: object, layer: object = {}, tileset: object = {}, limits: object = {}) =>
@@ -42,6 +42,54 @@ const zlib = (gids: Uint32Array) => ({
   data: deflateSync(new Uint8Array(gids.buffer)).toString("base64"),
 });
 const zeros = (bytes: number) => zlib(new Uint32Array(bytes / 4));
+
+test("Tiled collision keeps gid zero rectangles and locates unknown object fields", async () => {
+  const rectangle = { id: 7, x: 0, y: 0, width: 8, height: 8, gid: 0 };
+  const read = (object: object) =>
+    tiled(
+      {},
+      {},
+      {
+        tiles: [{ id: 0, objectgroup: { objects: [object] } }],
+      },
+    );
+  const result = await read(rectangle);
+  expect(result.coverage.status).toBe("exact");
+  const set = createTileSet(parseTileSet(result.documents["a.tileset.json"]!, "a.tileset.json"));
+  const cell = parseTilemap(result.documents["a.tilemap.json"]!, "a.tilemap.json").layers[0]!.get(
+    0,
+    0,
+  );
+  expect(set.collidersOf(cell)).toHaveLength(1);
+  expect((await read({ ...rectangle, bezier: true })).issues).toMatchObject([
+    { where: 'a.tmj tile set "rock" tile 0 object 7', message: expect.stringContaining("bezier") },
+  ]);
+});
+
+test("unconverted Tiled Aseprite textures block exact delivery at their source", async () => {
+  const atlas = await tiled({}, {}, { image: "rock.aseprite" });
+  expect(atlas.coverage).toMatchObject({
+    status: "blocked",
+    differences: [
+      { where: 'a.tmj tile set "rock"', message: expect.stringContaining("rock.aseprite") },
+    ],
+  });
+  const collection = await tiled(
+    {},
+    {},
+    {
+      image: undefined,
+      columns: 0,
+      tilecount: 1,
+      tiles: [{ id: 0, image: "leaf.ASE" }],
+    },
+  );
+  expect(collection.issues).toMatchObject([
+    { where: 'a.tmj tile set "rock" tile 0', message: expect.stringContaining("leaf.ASE") },
+  ]);
+  const converted = await tiled({}, {}, { image: "rock.aseprite" }, { texture: () => "rock.png" });
+  expect(converted.issues).toEqual([]);
+});
 const far = Array.from({ length: 50 }, (_, i) => ({
   x: i * 64,
   y: 0,
@@ -88,8 +136,115 @@ test.each([
     /"a\.tmj" layers\[0\].*maxLayers/,
   ],
   ["a huge atlas", () => tiled({}, {}, { tilecount: 1e9 }), /"a\.tmj" tilesets\[0\]\.tilecount/],
+  [
+    "an animation beyond the last tile of a partial row",
+    () =>
+      tiled(
+        {},
+        {},
+        {
+          columns: 3,
+          tiles: [{ id: 0, animation: [{ tileid: 2, duration: 100 }] }],
+        },
+      ),
+    /tilesets\[0\]\.tiles\[0\]\.animation\[0\]\.tileid/,
+  ],
+  [
+    "a dangling image animation without a rasterizer",
+    () =>
+      tiled(
+        {},
+        {},
+        {
+          image: undefined,
+          columns: 0,
+          tiles: [{ id: 0, image: "pot.png", animation: [{ tileid: 42, duration: 100 }] }],
+        },
+      ),
+    /tilesets\[0\]\.tiles\[0\]\.animation\[0\]\.tileid.*42/,
+  ],
+  [
+    "a repeated atlas tile",
+    () => tiled({}, {}, { tiles: [{ id: 0 }, { id: 0 }] }),
+    /tilesets\[0\]\.tiles\[1\]\.id.*duplicate/,
+  ],
+  [
+    "an image crop outside the source",
+    () =>
+      tiled(
+        {},
+        {},
+        {
+          image: undefined,
+          columns: 0,
+          tiles: [
+            {
+              id: 0,
+              image: "pot.png",
+              imagewidth: 8,
+              imageheight: 8,
+              x: 4,
+              y: 1,
+              width: 5,
+              height: 2,
+            },
+          ],
+        },
+      ),
+    /tilesets\[0\]\.tiles\[0\].*outside/,
+  ],
+  [
+    "a missing template",
+    () =>
+      tiled({
+        layers: [
+          {
+            type: "objectgroup",
+            name: "door",
+            objects: [{ id: 7, x: 2, y: 3, template: "props/door.tx" }],
+          },
+        ],
+      }),
+    /a.tmj.*objects.*template.*props.*door.tj/,
+  ],
+  [
+    "an invalid color key",
+    () => tiled({}, {}, { transparentcolor: "#zzz" }),
+    /a.tmj.*transparentcolor.*RGB/,
+  ],
+  [
+    "a fractional animation duration",
+    () => tiled({}, {}, { tiles: [{ id: 0, animation: [{ tileid: 0, duration: 12.5 }] }] }),
+    /a.tmj.*animation.*duration/,
+  ],
 ])("Tiled: %s is refused", async (_, run, message) => {
   await expect(run()).rejects.toThrow(message);
+});
+
+test("Tiled uses integer half-gaps for the hex grid while the source art keeps its original dimensions", async () => {
+  const result = await tiled(
+    {
+      orientation: "hexagonal",
+      staggeraxis: "x",
+      staggerindex: "odd",
+      tilewidth: 17,
+      tileheight: 15,
+      hexsidelength: 8,
+    },
+    { data: [1, 1, 1, 1] },
+    { tilewidth: 17, tileheight: 15 },
+  );
+  const set = createTileSet(parseTileSet(result.documents["a.tileset.json"]!, "a.tileset.json"));
+  const cell = parseTilemap(result.documents["a.tilemap.json"]!, "a.tilemap.json").layers[0]!.get(
+    1,
+    1,
+  );
+  expect(set.grid.cellToLocal({ x: 0, y: 0 }, 1, 1)).toEqual({ x: 20, y: 28 });
+  expect(set.tile(cell)).toMatchObject({
+    frame: { width: 17, height: 15 },
+    offsetX: 0.5,
+    offsetY: -0.5,
+  });
 });
 
 const ldtk =

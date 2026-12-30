@@ -268,7 +268,9 @@ class LdtkImporter {
       );
     }
     const backgroundImage = isSet(r, "bgRelPath")
-      ? this.output.texture(this.options.project, r.at("bgRelPath").string())
+      ? output.texture(
+          output.sourceImage(this.options.project, r.at("bgRelPath").string(), `level "${name}"`),
+        )
       : undefined;
     const layers: TilemapLayer[] = [];
     const layerIds: string[] = [];
@@ -518,14 +520,16 @@ class LdtkImporter {
           );
       }
       const texture = isSet(r, "relPath")
-        ? this.output.texture(this.options.project, r.at("relPath").string())
+        ? this.output.texture(
+            this.output.sourceImage(this.options.project, r.at("relPath").string(), where),
+          )
         : target.textureBefore(name);
       if (texture === "") {
         this.output.issues.add(
           where,
           "its image is built into LDtk, so the tiles are invisible; set a texture",
         );
-      } else if (/\.(aseprite|ase)$/i.test(texture)) {
+      } else if (!isSet(r, "relPath") && /\.(aseprite|ase)$/i.test(texture)) {
         this.output.issues.add(
           where,
           `its image is an Aseprite file, which the engine cannot load; export "${texture}" as PNG and change the texture`,

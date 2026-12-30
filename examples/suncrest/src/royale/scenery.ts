@@ -25,7 +25,11 @@ import {
   VisibilityRange3D,
 } from "@takten/graphics3d";
 import { Render, surfaceHandle, type UniformWriter } from "@takten/render";
-import { presentationPartId, type SceneContext } from "@takten/scene/runtime";
+import {
+  onInitialPresentation,
+  presentationPartId,
+  type SceneContext,
+} from "@takten/scene/runtime";
 import { Tables, type TablesApi } from "@takten/tables";
 import { Transform3D } from "@takten/transform";
 import type { Models } from "../models";
@@ -225,11 +229,12 @@ export function scenery(app: App, context: SceneContext, models: Models, map: Va
     }
     pending.clear();
   }
+  // Include the terrain shader and visibility ranges in the renderer's startup pass.
+  onInitialPresentation(context, bindParts);
   const loose = app.world.query(Read(Pickup));
   const boxes = app.world.query(Read(RecoveryRight));
   const pool: EntityId[] = [];
-  return (canSee: CanSee, overview: boolean) => {
-    bindParts();
+  function drawPickups(canSee: CanSee, overview: boolean) {
     let count = 0;
     const place = (id: EntityId, source: number, offset: number) => {
       const { x, y, z } = app.world.get(id, Transform3D);
@@ -260,5 +265,6 @@ export function scenery(app: App, context: SceneContext, models: Models, map: Va
       boxes.each((id) => place(id, handles.get("death-box")!, 0));
     }
     for (let i = count; i < pool.length; i++) world.setField(pool[i]!, Model3D, "visible", false);
-  };
+  }
+  return { bindParts, drawPickups };
 }

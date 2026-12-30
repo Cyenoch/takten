@@ -1,162 +1,54 @@
-import { DataReader } from "@takten/assets";
+import type { DataReader } from "@takten/assets";
 import { detCos, detSin, multiplyColors, parseColor, WHITE } from "@takten/math";
-
-import { FLIP_X, FLIP_Y, MAX_ATLAS_CELLS, TRANSPOSE, formatCell, packCell } from "../cell";
+import { FLIP_X, FLIP_Y, TRANSPOSE, cellSource, cellTransform, formatCell } from "../cell";
 import { createGrid, type GridDef } from "../grid";
 import { createLayer, type TilemapLayer } from "../map";
-import type { TerrainMatch, TileDef, TileTerrainDef, TileValue } from "../tilesetDef";
 import {
   baseName,
   changeSuffix,
   ChunkedCells,
   freeName,
-  ImportOutput,
-  MAX_TILE,
   readIntegers,
-  resolvePath,
-  SOLID,
-  tileCell,
-  withOffset,
   withOpacity,
   type CellBudget,
-  type Mutable,
   type TileSetBuilder,
 } from "./builder";
-import type {
-  ImportedData,
-  ImportedMap,
-  ImportedObject,
-  ImportOptions,
-  ImportResult,
-} from "./types";
+import {
+  GID_MASK,
+  TiledSource,
+  classOf,
+  flag,
+  list,
+  number,
+  readColor,
+  readPoints,
+  readProperties,
+  text,
+  words,
+  type TiledImportOptions,
+  type Unsupported,
+} from "./tiledSource";
+import { TiledTilesets, type TiledTiles } from "./tiledTileset";
+import type { ImportedData, ImportedMap, ImportedObject, ImportResult } from "./types";
 
-export interface TiledImportOptions extends ImportOptions {
-  /**
-   * Text of the maps (`*.tmj`, `*.json`) and of the external tile sets they use (`*.tsj`), by path. For `rock.tsx` in
-   * a map, export it and give `rock.tsj`. Image paths are resolved against these, so use paths as the game's assets
-   * have them.
-   */
-  readonly files: Readonly<Record<string, string>>;
-  /** Path for the tile set document that all maps share, e.g. "caves.tileset.json". */
-  readonly tileset: string;
-}
-
-/** Tiled can keep XML references in a JSON map or template. */
-function tilesetPath(owner: string, source: string) {
-  return resolvePath(owner, source).replace(/\.tsx$/i, ".tsj");
-}
-
-/** What a field is when the engine needs nothing for it, and what to report otherwise. */
-type Unsupported = Readonly<Record<string, readonly [normal: unknown, message: string]>>;
+export type { TiledImportOptions } from "./tiledSource";
 
 const FLIPPED_X = 0x80000000;
 const FLIPPED_Y = 0x40000000;
 const FLIPPED_DIAGONALLY = 0x20000000;
 const ROTATED_120 = 0x10000000;
-const GID_MASK = 0x0fffffff;
-
 const MAP_FIELDS =
   words(`backgroundcolor class compressionlevel height hexsidelength infinite layers nextlayerid
   nextobjectid orientation properties staggeraxis staggerindex tiledversion tileheight tilesets tilewidth type version
-  width`);
+  width parallaxoriginx parallaxoriginy`);
 const MAP_UNSUPPORTED: Unsupported = {
   renderorder: ["right-down", "tiles are drawn right-down, whatever the render order"],
-  parallaxoriginx: [0, "the parallax origin was left out"],
-  parallaxoriginy: [0, "the parallax origin was left out"],
 };
 
 const LAYER_FIELDS =
   words(`chunks class compression data draworder encoding height id layers locked name objects
-  offsetx offsety opacity properties startx starty tintcolor type visible width x y color image repeatx repeaty`);
-const LAYER_UNSUPPORTED: Unsupported = {
-  parallaxx: [
-    1,
-    "parallax is recorded in visuals; add the Parallax component to the layer's entity",
-  ],
-  parallaxy: [
-    1,
-    "parallax is recorded in visuals; add the Parallax component to the layer's entity",
-  ],
-  mode: [
-    "normal",
-    "the blend mode is recorded in visuals; add the Blend component to the layer's entity",
-  ],
-};
-
-const OBJECT_FIELDS =
-  words(`class ellipse gid height id name opacity point polygon polyline properties rotation text
-  type visible width x y`);
-const OBJECT_UNSUPPORTED: Unsupported = {
-  capsule: [false, "a capsule became a rectangle"],
-};
-
-const TILESET_FIELDS =
-  words(`backgroundcolor class columns firstgid grid image imageheight imagewidth margin name
-  objectalignment source spacing tilecount tiledversion tileheight tileoffset tiles tilewidth type version
-  wangsets`);
-const TILESET_UNSUPPORTED: Unsupported = {
-  fillmode: ["stretch", "the fill mode was left out"],
-  properties: [[], "properties of the tile set itself were left out"],
-  terrains: [
-    [],
-    "terrains from before Tiled 1.5 were left out; open and save the file in a newer version",
-  ],
-  tilerendersize: ["tile", "tiles are drawn in their own size, not in that of the grid"],
-  transformations: [
-    { hflip: false, vflip: false, rotate: false, preferuntransformed: false },
-    "terrains do not flip or rotate tiles by themselves; add alternatives for that",
-  ],
-  transparentcolor: ["", "a transparent color was left out; use an image with transparency"],
-};
-
-const TILE_FIELDS =
-  words(`animation class id image imageheight imagewidth objectgroup probability properties type x y
-  width height`);
-const TILE_UNSUPPORTED: Unsupported = {
-  terrain: [undefined, "terrains from before Tiled 1.5 were left out"],
-};
-
-/** Where an object's position is in its picture, as a part of the size. */
-const ALIGNMENTS: Readonly<Record<string, readonly [number, number]>> = {
-  topleft: [0, 0],
-  top: [0.5, 0],
-  topright: [1, 0],
-  left: [0, 0.5],
-  center: [0.5, 0.5],
-  right: [1, 0.5],
-  bottomleft: [0, 1],
-  bottom: [0.5, 1],
-  bottomright: [1, 1],
-};
-
-function words(text: string): readonly string[] {
-  return text.split(/\s+/);
-}
-
-const text = (r: DataReader, key: string): string => r.optional(key, (v) => v.string(), "");
-const number = (r: DataReader, key: string, fallback = 0): number =>
-  r.optional(key, (v) => v.number(), fallback);
-const flag = (r: DataReader, key: string, fallback = false): boolean =>
-  r.optional(key, (v) => v.boolean(), fallback);
-const list = (r: DataReader, key: string): readonly DataReader[] =>
-  r.optional(key, (v) => v.list(), []);
-const classOf = (r: DataReader): string => text(r, "type") || text(r, "class");
-
-const readPoints = (r: DataReader): number[] =>
-  r.list().flatMap((p) => [p.at("x").number(), p.at("y").number()]);
-
-function readProperties(r: DataReader): Record<string, unknown> {
-  return Object.fromEntries(
-    list(r, "properties").map((p) => [p.at("name").string(), p.at("value").value]),
-  );
-}
-
-/** Tiled writes the alpha first: "#aarrggbb". */
-function readColor(r: DataReader, key: string): string | undefined {
-  const color = text(r, key).replace("#", "").toLowerCase();
-  if (color === "") return undefined;
-  return color.length === 8 ? `#${color.slice(2)}${color.slice(0, 2)}` : `#${color}`;
-}
+  offsetx offsety opacity properties startx starty tintcolor type visible width x y color image repeatx repeaty
+  imagewidth imageheight mode parallaxx parallaxy`);
 
 function readGrid(r: DataReader): GridDef {
   const orientation = r
@@ -167,8 +59,16 @@ function readGrid(r: DataReader): GridDef {
   if (orientation === "isometric") return { shape: "isometric", ...size };
   const index = r.at("staggerindex").oneOf(["odd", "even"]);
   const offset = r.at("staggeraxis").oneOf(["x", "y"]) === "y" ? "Rows" : "Columns";
-  const side = number(r, "hexsidelength");
-  return orientation === "hexagonal" && side > 0
+  const side =
+    orientation === "hexagonal" ? r.optional("hexsidelength", (v) => v.integer(0), 0) : 0;
+  // Tiled derives each pitch from two equal integer gaps around the straight edge.
+  size.width -= (size.width - (offset === "Columns" ? side : 0)) % 2;
+  size.height -= (size.height - (offset === "Rows" ? side : 0)) % 2;
+  if (size.width < 1 || size.height < 1)
+    r.fail("staggered tile dimensions must span at least one pixel");
+  if (side >= (offset === "Columns" ? size.width : size.height))
+    r.at("hexsidelength").fail("the straight edge must leave room for the two sloping edges");
+  return side > 0
     ? { shape: "hexagonal", ...size, offset: `${index}${offset}`, side }
     : { shape: "isometric", ...size, offset: `${index}${offset}` };
 }
@@ -233,13 +133,13 @@ async function readGids(block: DataReader, layer: DataReader): Promise<Uint32Arr
   return gids;
 }
 
-/** The tiles of one Tiled tile set in the document. */
-interface TiledTiles {
-  readonly name: string;
-  /** Undefined for a number without a tile. */
-  cell(tile: number, transform: number): number | undefined;
-  readonly alignment: readonly [number, number] | undefined;
-  isSquare(tile: number): boolean;
+interface TileBinding {
+  readonly first: number;
+  readonly tiles: TiledTiles;
+}
+
+function hexTurn(gid: number): number {
+  return (gid & FLIPPED_DIAGONALLY ? 60 : 0) + (gid & ROTATED_120 ? 120 : 0);
 }
 
 interface GroupState {
@@ -251,386 +151,12 @@ interface GroupState {
   readonly visible: boolean;
 }
 
-class TiledImporter {
-  private readonly output: ImportOutput;
-  private readonly tilesets = new Map<string, TiledTiles>();
-
-  constructor(private readonly options: TiledImportOptions) {
-    this.output = new ImportOutput(options, "tiled");
-  }
-
-  async run(): Promise<ImportResult> {
-    for (const path of Object.keys(this.options.files)) {
-      const r = this.open(path);
-      if (text(r, "type") !== "map") continue;
-      const budget = this.output.budget();
-      // That of infinite maps says nothing: they have chunks.
-      if (!flag(r, "infinite")) {
-        this.output
-          .budget()
-          .claim(r.at("width"), r.at("width").integer(0) * r.at("height").integer(0));
-      }
-      await new MapImporter(this, this.output, path, r, budget).run();
-    }
-    return this.output.done();
-  }
-
-  open(path: string): DataReader {
-    const file = this.options.files[path];
-    if (file === undefined)
-      throw new Error(`[tilemap] the import needs "${path}"; add it to \`files\``);
-    return new DataReader(JSON.parse(file), `"${path}"`);
-  }
-
-  /** Reports every field that is neither converted nor harmless, including those of later versions of Tiled. */
-  check(r: DataReader, where: string, known: readonly string[], unsupported: Unsupported): void {
-    for (const [key, value] of Object.entries(r.value as object)) {
-      if (known.includes(key)) continue;
-      const rule = unsupported[key];
-      if (!rule)
-        this.output.issues.add(where, `"${key}" was left out: the importer does not know it`);
-      else if (JSON.stringify(value) !== JSON.stringify(rule[0]))
-        this.output.issues.add(where, rule[1]);
-    }
-  }
-
-  tileset(entry: DataReader, mapPath: string, target: TileSetBuilder): TiledTiles {
-    const source = text(entry, "source");
-    const path = source === "" ? mapPath : tilesetPath(mapPath, source);
-    const r = source === "" ? entry : this.open(path);
-    const key = `${target.path}|${path}|${source === "" ? entry.at("firstgid").integer(1) : ""}`;
-    let tiles = this.tilesets.get(key);
-    if (!tiles) {
-      tiles = this.readTileset(r, path, key, target);
-      this.tilesets.set(key, tiles);
-    }
-    return tiles;
-  }
-
-  private readTileset(
-    r: DataReader,
-    path: string,
-    key: string,
-    target: TileSetBuilder,
-  ): TiledTiles {
-    const { issues } = this.output;
-    const name = r.at("name").string();
-    const where = `tile set "${name}"`;
-    const bake = this.options.bakeAtlas;
-    const colorKey = readColor(r, "transparentcolor");
-    this.check(
-      r,
-      where,
-      bake && r.has("image") ? [...TILESET_FIELDS, "transparentcolor"] : TILESET_FIELDS,
-      TILESET_UNSUPPORTED,
-    );
-    const width = r.at("tilewidth").integer(1);
-    const height = r.at("tileheight").integer(1);
-    const columns = r.optional("columns", (v) => v.integer(0, MAX_ATLAS_CELLS), 0);
-    const count = r.at("tilecount").integer(0, MAX_TILE + 1);
-    const shift: readonly [number, number] = r.optional(
-      "tileoffset",
-      (o) => [o.at("x").number(), o.at("y").number()],
-      [0, 0],
-    );
-    const isometricShapes = r.optional(
-      "grid",
-      (g) => text(g, "orientation") === "isometric",
-      false,
-    );
-    /** Tiled puts pictures on the lower left corner of the cell, the engine on its centre. */
-    const offsetOf = (w: number, h: number): readonly [number, number] => [
-      (w - target.grid.width) / 2 + shift[0],
-      (target.grid.height - h) / 2 + shift[1],
-    ];
-    const alignment = r.optional("objectalignment", (a) => ALIGNMENTS[a.string()], undefined);
-    const readTile = (
-      t: DataReader,
-      w: number,
-      h: number,
-      size?: number,
-      indices?: ReadonlyMap<number, number>,
-    ): Mutable<TileDef> => {
-      const at = `${where} tile ${t.at("id").integer(0)}`;
-      this.check(t, at, TILE_FIELDS, TILE_UNSUPPORTED);
-      const tile: Mutable<TileDef> = {};
-      const weight = number(t, "probability", 1);
-      if (weight !== 1) tile.weight = weight;
-      const data = this.tileData(t, at, target);
-      if (Object.keys(data).length > 0) tile.data = data;
-      if (t.has("objectgroup")) {
-        const grid = isometricShapes ? r.at("grid") : undefined;
-        tile.collision = this.colliders(
-          t.at("objectgroup"),
-          at,
-          [w, h],
-          offsetOf(w, h),
-          target,
-          grid,
-        );
-      }
-      if (t.has("animation")) {
-        if (size === undefined) {
-          issues.add(at, "an animation of separate images was left out; it needs an atlas");
-        } else {
-          tile.animation = {
-            frames: t
-              .at("animation")
-              .list()
-              .map((f) => {
-                const source = f.at("tileid").integer(0);
-                const id = indices
-                  ? (indices.get(source) ?? f.fail("missing animation frame " + source))
-                  : source;
-                return {
-                  tile: [id % size, Math.floor(id / size)] as const,
-                  seconds: f.at("duration").number() / 1000,
-                };
-              }),
-          };
-        }
-      }
-      return tile;
-    };
-
-    if (!r.has("image")) {
-      const sources = new Map<number, number>();
-      const sizes = new Map<number, boolean>();
-      const collection = list(r, "tiles");
-      const images = new Map(collection.map((t) => [t.at("id").integer(0), t]));
-      if (images.size !== collection.length) r.at("tiles").fail("duplicate tile ID");
-      for (const [id, t] of images) {
-        const w = number(t, "width", number(t, "imagewidth", width));
-        const h = number(t, "height", number(t, "imageheight", height));
-        const margin = [number(t, "x"), number(t, "y")] as const;
-        let texture = this.output.texture(path, t.at("image").string());
-        let cols = 1,
-          rows = 1;
-        let indices: Map<number, number> | undefined;
-        if (bake && t.has("animation")) {
-          const ids = [
-            ...new Set([
-              id,
-              ...t
-                .at("animation")
-                .list()
-                .map((frame) => frame.at("tileid").integer(0)),
-            ]),
-          ];
-          const frames = ids.map(
-            (tile) => images.get(tile) ?? t.fail("missing image tile " + tile),
-          );
-          const sameSize = frames.every(
-            (frame) =>
-              number(frame, "width", number(frame, "imagewidth", width)) === w &&
-              number(frame, "height", number(frame, "imageheight", height)) === h,
-          );
-          if (sameSize && ids.length <= MAX_TILE + 1) {
-            this.output.conversions.add(
-              where + " tile " + id,
-              "image animation packed into a native atlas",
-            );
-            cols = Math.ceil(Math.sqrt(ids.length));
-            rows = Math.ceil(ids.length / cols);
-            texture = bake({
-              images: frames.map((frame) => this.output.texture(path, frame.at("image").string())),
-              columns: cols,
-              frames: frames.map((frame) => ({
-                x: number(frame, "x"),
-                y: number(frame, "y"),
-                width: w,
-                height: h,
-              })),
-            });
-            indices = new Map(ids.map((tile, i) => [tile, i]));
-          }
-        }
-        const tiles = { "0,0": readTile(t, w, h, indices ? cols : undefined, indices) };
-        sizes.set(id, w === h);
-        sources.set(
-          id,
-          target.source(`${key}/${id}`, `${name} ${id}`, () => ({
-            texture,
-            columns: cols,
-            rows,
-            tileSize: [w, h],
-            margin: indices ? [0, 0] : margin,
-            tiles: withOffset(tiles, 1, 1, offsetOf(w, h)),
-          })),
-        );
-      }
-      if (r.has("wangsets") && list(r, "wangsets").length > 0) {
-        issues.add(where, "terrains of a collection of images were left out");
-      }
-      return {
-        name,
-        alignment,
-        isSquare: (tile) => sizes.get(tile) === true,
-        cell: (tile, transform) => {
-          const source = sources.get(tile);
-          return source && packCell({ source, column: 0, row: 0, transform });
-        },
-      };
-    }
-
-    const tiles: Record<string, Mutable<TileDef>> = {};
-    const tileAt = (id: number): Mutable<TileDef> =>
-      (tiles[`${id % columns},${Math.floor(id / columns)}`] ??= {});
-    for (const t of list(r, "tiles")) {
-      Object.assign(tileAt(t.at("id").integer(0)), readTile(t, width, height, columns));
-    }
-    for (const w of list(r, "wangsets")) this.terrainSet(w, where, target, tileAt);
-    const margin = number(r, "margin");
-    const spacing = number(r, "spacing");
-    const image = this.output.texture(path, r.at("image").string());
-    if (colorKey && bake)
-      this.output.conversions.add(where, "color key " + colorKey + " decoded to alpha");
-    const source = target.source(key, name, () => ({
-      texture: colorKey && bake ? bake({ images: [image], colorKey }) : image,
-      columns,
-      rows: Math.ceil(count / columns),
-      tileSize: [width, height],
-      margin: [margin, margin],
-      spacing: [spacing, spacing],
-      tiles: withOffset(tiles, columns, count, offsetOf(width, height)),
-    }));
-    return {
-      name,
-      alignment,
-      isSquare: () => width === height,
-      cell: (tile, transform) =>
-        tile < count ? tileCell(source, columns, tile, transform) : undefined,
-    };
-  }
-
-  private tileData(t: DataReader, at: string, target: TileSetBuilder): Record<string, TileValue> {
-    const data: Record<string, TileValue> = {};
-    const type = classOf(t);
-    const properties = { ...(type !== "" && { class: type }), ...readProperties(t) };
-    for (const [name, value] of Object.entries(properties)) {
-      if (typeof value !== "number" && typeof value !== "string" && typeof value !== "boolean") {
-        this.output.issues.add(
-          at,
-          `property "${name}" was left out: tiles have no properties of class type`,
-        );
-      } else if (target.declare(name, value, at)) data[name] = value;
-    }
-    return data;
-  }
-
-  private colliders(
-    group: DataReader,
-    at: string,
-    [w, h]: readonly [number, number],
-    [offsetX, offsetY]: readonly [number, number],
-    target: TileSetBuilder,
-    grid?: DataReader,
-  ): TileDef["collision"] {
-    const gridWidth = grid?.at("width").integer(1) ?? w;
-    const gridHeight = grid?.at("height").integer(1) ?? h;
-    const project = (x: number, y: number) =>
-      grid ? ([((x - y) * gridWidth) / (2 * gridHeight), (x + y) / 2] as const) : ([x, y] as const);
-    const layers: Record<string, { polygon: number[]; oneWay?: boolean }[]> = {};
-    for (const o of list(group, "objects")) {
-      const kind = ["ellipse", "point", "polyline", "capsule", "gid", "text"].find((k) => o.has(k));
-      if (kind !== undefined) {
-        this.output.issues.add(at, `a collider was left out: ${kind} objects cannot be one`);
-        continue;
-      }
-      const [ow, oh] = [number(o, "width"), number(o, "height")];
-      const points = o.has("polygon") ? readPoints(o.at("polygon")) : [0, 0, ow, 0, ow, oh, 0, oh];
-      const angle = (number(o, "rotation") * Math.PI) / 180;
-      const [cos, sin] = [detCos(angle), detSin(angle)];
-      const [ox, oy] = project(o.at("x").number(), o.at("y").number());
-      const x = ox - w / 2 + offsetX + (grid ? Math.floor(gridWidth / 2) : 0);
-      const y = oy - h / 2 + offsetY + (grid ? h - gridHeight : 0);
-      const polygon: number[] = [];
-      for (let i = 0; i < points.length; i += 2) {
-        const [px, py] = project(points[i] as number, points[i + 1] as number);
-        polygon.push(x + cos * px - sin * py, y + sin * px + cos * py);
-      }
-      const layer = classOf(o) || SOLID;
-      target.collision[layer] = {};
-      const oneWay = readProperties(o)["oneWay"] === true;
-      (layers[layer] ??= []).push({ polygon, ...(oneWay && { oneWay }) });
-    }
-    return layers;
-  }
-
-  private terrainSet(
-    r: DataReader,
-    tilesetName: string,
-    target: TileSetBuilder,
-    tileAt: (id: number) => Mutable<TileDef>,
-  ): void {
-    const { issues } = this.output;
-    let name = r.at("name").string();
-    const where = `${tilesetName} terrain set "${name}"`;
-    const { grid } = target;
-    if (grid.offset !== undefined) {
-      issues.add(where, "terrains are converted for orthogonal and isometric maps only");
-      return;
-    }
-    while (target.terrains[name]) name += " 2";
-    const type = r.at("type").oneOf(["corner", "edge", "mixed"]);
-    const match: TerrainMatch =
-      type === "corner" ? "corners" : type === "edge" ? "sides" : "cornersAndSides";
-    const names: string[] = [];
-    const terrains: Record<string, { color?: string }> = {};
-    for (const c of r.at("colors").list()) {
-      let terrain = c.at("name").string() || `color ${names.length + 1}`;
-      while (terrains[terrain]) terrain += " 2";
-      names.push(terrain);
-      const color = readColor(c, "color");
-      terrains[terrain] = color === undefined ? {} : { color };
-      if (number(c, "probability", 1) !== 1) {
-        issues.add(where, "probabilities of colors were left out; those of tiles are used");
-      }
-    }
-    target.terrains[name] = { match, terrains };
-
-    const { sideNames, cornerNames } = createGrid(grid);
-    for (const t of r.at("wangtiles").list()) {
-      const id = t.at("tileid").integer(0);
-      const colors = t
-        .at("wangid")
-        .list()
-        .map((v) => v.integer(0, names.length));
-      // Eight places clockwise from the top; the engine's sides start on the right, its corners at the lower right.
-      const around = (places: readonly string[], first: number): Record<string, string> =>
-        Object.fromEntries(
-          places.flatMap((place, i) => {
-            const color = colors[(first + 2 * i) % 8] ?? 0;
-            return color === 0 ? [] : [[place, names[color - 1] as string]];
-          }),
-        );
-      const sides = match === "corners" ? {} : around(sideNames, 2);
-      const corners = match === "sides" ? {} : around(cornerNames, 3);
-      const used = [...Object.values(sides), ...Object.values(corners)];
-      if (used.length === 0) continue;
-      const countOf = (terrain: string) => used.filter((u) => u === terrain).length;
-      const centre = names.reduce((a, b) => (countOf(b) > countOf(a) ? b : a));
-      const tile = tileAt(id);
-      if (tile.terrain) {
-        issues.add(where, "some tiles are in another terrain set already; they stay only there");
-        continue;
-      }
-      tile.terrain = { set: name, terrain: centre, sides, corners } satisfies TileTerrainDef;
-      if (countOf(centre) < used.length) {
-        issues.add(
-          where,
-          "Tiled does not say which terrain the middle of a tile belongs to; tiles with several got the most common one",
-        );
-      }
-    }
-  }
-}
-
 class MapImporter {
   private readonly name: string;
   private readonly grid: GridDef;
+  private readonly hexagonal: boolean;
   private readonly target: TileSetBuilder;
-  private readonly tilesets: readonly { readonly first: number; readonly tiles: TiledTiles }[];
+  private readonly tilesets: readonly TileBinding[];
   private readonly layers: TilemapLayer[] = [];
   /** Names of `layers` in the file, where several can have the same, by their own. */
   private readonly givenNames = new Map<string, string>();
@@ -640,26 +166,27 @@ class MapImporter {
   private readonly layerData: Record<string, ImportedData> = {};
 
   constructor(
-    private readonly importer: TiledImporter,
-    private readonly output: ImportOutput,
+    private readonly source: TiledSource,
+    private readonly sets: TiledTilesets,
     private readonly path: string,
     private readonly r: DataReader,
     private readonly budget: CellBudget,
   ) {
     this.name = baseName(path);
     this.grid = readGrid(r);
-    this.target = output.tilesetFor(this.grid);
+    this.hexagonal = text(r, "orientation") === "hexagonal";
+    this.target = source.output.tilesetFor(this.grid);
     this.tilesets = list(r, "tilesets")
       .map((t) => ({
-        first: t.at("firstgid").integer(1),
-        tiles: importer.tileset(t, path, this.target),
+        first: t.at("firstgid").integer(1, GID_MASK),
+        tiles: sets.tileset(t, path, this.target),
       }))
       .sort((a, b) => b.first - a.first);
   }
 
   async run(): Promise<void> {
     const { r, grid } = this;
-    this.importer.check(r, this.name, MAP_FIELDS, MAP_UNSUPPORTED);
+    this.source.check(r, this.path, MAP_FIELDS, MAP_UNSUPPORTED);
     await this.readLayers(r.at("layers").list(), {
       prefix: "",
       parallax: [1, 1],
@@ -676,7 +203,7 @@ class MapImporter {
       r.at("height").integer(0),
     );
     const type = text(r, "class");
-    this.output.addMap(
+    this.source.output.addMap(
       {
         name: this.name,
         path: this.layers.length > 0 ? changeSuffix(this.path, ".tilemap.json") : undefined,
@@ -702,9 +229,15 @@ class MapImporter {
     for (const l of layers) {
       this.budget.claimLayer(l);
       const name = group.prefix + l.at("name").string();
-      const where = `${this.name} layer "${name}"`;
       const type = l.at("type").oneOf(["tilelayer", "objectgroup", "imagelayer", "group"]);
-      this.importer.check(l, where, LAYER_FIELDS, LAYER_UNSUPPORTED);
+      const layerName = type === "tilelayer" ? freeName(name, this.layers) : name;
+      const where = `${this.path} layer "${layerName}"`;
+      this.source.check(
+        l,
+        where,
+        type === "imagelayer" ? [...LAYER_FIELDS, "transparentcolor"] : LAYER_FIELDS,
+        {},
+      );
       const state: GroupState = {
         prefix: type === "group" ? `${name}/` : name,
         parallax: [
@@ -720,20 +253,34 @@ class MapImporter {
         visible: group.visible && flag(l, "visible", true),
       };
       const data = readProperties(l);
-      const layerName = type === "tilelayer" ? freeName(name, this.layers) : name;
       const blend = text(l, "mode") || "normal";
-      if (type === "imagelayer" || blend !== "normal" || state.parallax.some((f) => f !== 1)) {
+      const moves = type !== "group" && state.parallax.some((f) => f !== 1);
+      if (type === "imagelayer" || blend !== "normal" || moves) {
+        const origin = [
+          number(this.r, "parallaxoriginx"),
+          number(this.r, "parallaxoriginy"),
+        ] as const;
+        if (blend !== "normal")
+          this.source.output.issues.add(
+            where,
+            `${type} blend "${blend}" is recorded in visuals but draws as normal; precompose the affected layers or set up scene compositing`,
+          );
+        if (moves)
+          this.source.output.issues.add(
+            where,
+            `effective parallax (${state.parallax}) about (${origin}) is recorded in visuals but the map follows the camera at (1,1); configure a scene backdrop or export at unit parallax`,
+          );
         this.visuals.push({
           layer: layerName,
           layersBelow: this.layers.length,
           parallax: state.parallax,
-          origin: [number(this.r, "parallaxoriginx"), number(this.r, "parallaxoriginy")],
+          origin,
           blend,
           offset: [state.x, state.y],
           visible: state.visible,
           tint: state.tint,
           ...(type === "imagelayer" && {
-            image: this.output.texture(this.path, l.at("image").string()),
+            image: this.source.image(l, this.path, where),
             repeat: [flag(l, "repeatx"), flag(l, "repeaty")] as const,
           }),
         });
@@ -742,7 +289,7 @@ class MapImporter {
       if (text(l, "class") !== "") data["class"] = l.at("class").string();
       if (Object.keys(data).length > 0) this.layerData[layerName] = data;
       if (type === "imagelayer")
-        this.output.issues.add(
+        this.source.output.issues.add(
           where,
           "image placement is recorded in visuals; use a Sprite or TilingSprite to display it",
         );
@@ -759,6 +306,7 @@ class MapImporter {
     state: GroupState,
   ): Promise<void> {
     const cells = new ChunkedCells(this.budget, l);
+    const turns = new Map<number, string>();
     for (const block of blocksOf(l)) {
       const [left, top, width] = [
         number(block, "x"),
@@ -768,8 +316,21 @@ class MapImporter {
       this.budget.claim(block.at("width"), tilesIn(block));
       const gids = await readGids(block, l);
       for (let i = 0; i < gids.length; i++) {
-        const cell = this.cellOf(gids[i] as number, where);
-        if (cell) cells.set(left + (i % width), top + Math.floor(i / width), cell);
+        const gid = gids[i]!;
+        if (!(gid & GID_MASK)) continue;
+        const x = left + (i % width),
+          y = top + Math.floor(i / width);
+        const turn = this.hexagonal ? hexTurn(gid) : 0;
+        if (turn === 60 || turn === 120) {
+          // Bound diagnostics for large maps: first affected cell and total per angle and layer.
+          if (!turns.has(turn)) turns.set(turn, `${where} cell (${x},${y})`);
+          this.source.output.issues.add(
+            turns.get(turn)!,
+            `tile image and collision omit a turn of ${turn} degrees; supply a rotated tile and matching collision polygon`,
+          );
+        }
+        const cell = this.cellOf(gid, where, this.binding(gid));
+        if (cell) cells.set(x, y, cell);
       }
     }
     const { x, y, tint, visible } = state;
@@ -778,36 +339,24 @@ class MapImporter {
     this.layers.push(cells.into(empty));
   }
 
-  /** 0 for no tile. */
-  private cellOf(gid: number, where: string): number {
+  private binding(gid: number) {
+    return this.tilesets.find((t) => t.first <= (gid & GID_MASK));
+  }
+
+  /** 0 for no tile. Template objects have their own GID namespace. */
+  private cellOf(gid: number, where: string, entry: TileBinding | undefined): number {
     const id = gid & GID_MASK;
     if (id === 0) return 0;
-    const hexagonal = this.grid.shape === "hexagonal";
     let transform =
       (gid & FLIPPED_X ? FLIP_X : 0) |
       (gid & FLIPPED_Y ? FLIP_Y : 0) |
-      (gid & FLIPPED_DIAGONALLY ? TRANSPOSE : 0);
-    if (hexagonal && gid & (FLIPPED_DIAGONALLY | ROTATED_120)) {
-      transform &= ~TRANSPOSE;
-      if ((gid & (FLIPPED_DIAGONALLY | ROTATED_120)) === (FLIPPED_DIAGONALLY | ROTATED_120))
-        transform ^= FLIP_X | FLIP_Y;
-      else
-        this.output.issues.add(
-          where,
-          "a tile turned by a multiple of 60 degrees is not turned; add a picture for it",
-        );
-    }
-    const entry = this.tilesets.find((t) => t.first <= id);
-    const cell = entry?.tiles.cell(id - entry.first, transform);
+      (!this.hexagonal && gid & FLIPPED_DIAGONALLY ? TRANSPOSE : 0);
+    if (this.hexagonal && hexTurn(gid) === 180) transform ^= FLIP_X | FLIP_Y;
+    const cell =
+      entry && id >= entry.first ? entry.tiles.cell(id - entry.first, transform) : undefined;
     if (!entry || cell === undefined) {
-      this.output.issues.add(where, `tile ${id} was left out: no tile set has it`);
+      this.source.output.issues.add(where, `tile ${id} was left out: no tile set has it`);
       return 0;
-    }
-    if (transform & TRANSPOSE && !entry.tiles.isSquare(id - entry.first)) {
-      this.output.issues.add(
-        where,
-        "a turned tile that is not square sits on the middle of its cell, not its corner",
-      );
     }
     return cell;
   }
@@ -829,40 +378,10 @@ class MapImporter {
   ): ImportedObject {
     const id = String(o.at("id").integer(0));
     const where = `${layerAt} object ${id}`;
-    const template = o.has("template")
-      ? resolvePath(this.path, o.at("template").string())
-      : undefined;
-    if (template) {
-      const document = this.importer.open(template);
-      document.at("type").oneOf(["template"]);
-      const base = document.at("object");
-      if (base.has("template")) base.fail("a template cannot inherit another template");
-      const properties = new Map(
-        [...list(base, "properties"), ...list(o, "properties")].map((p) => [
-          p.at("name").string(),
-          p.value,
-        ]),
-      );
-      const merged = {
-        ...(base.value as Record<string, unknown>),
-        ...(o.value as Record<string, unknown>),
-        properties: [...properties.values()],
-      } as Record<string, unknown>;
-      delete merged.template;
-      if (base.has("gid") && !o.has("gid")) {
-        const ref = document.at("tileset");
-        const file = tilesetPath(template, ref.at("source").string());
-        const target = list(this.r, "tilesets").find(
-          (t) => t.has("source") && tilesetPath(this.path, t.at("source").string()) === file,
-        );
-        if (!target)
-          return ref.fail("template tile set " + file + " must be included in " + this.path);
-        const gid = base.at("gid").integer(1);
-        merged.gid = gid - ref.at("firstgid").integer(1) + target.at("firstgid").integer(1);
-      }
-      o = new DataReader(merged, where + " template " + template);
-    }
-    this.importer.check(o, where, OBJECT_FIELDS, OBJECT_UNSUPPORTED);
+    const instance = this.source.object(o, this.path, where);
+    const { template } = instance;
+    o = instance.object;
+    if (flag(o, "capsule")) this.source.output.issues.add(where, "a capsule became a rectangle");
     const diamond = this.grid.shape === "isometric" && this.grid.offset === undefined;
     // On isometric maps both axes of objects run along the grid, in units of the tile height.
     const along = this.grid.width / this.grid.height / 2;
@@ -870,16 +389,38 @@ class MapImporter {
     const projectAll = (points: readonly number[]) =>
       points.flatMap((x, i) => (i % 2 === 0 ? project(x, points[i + 1] as number) : []));
 
-    const gid = number(o, "gid");
-    const [width, height] = [number(o, "width"), number(o, "height")];
+    const gid = o.optional("gid", (v) => v.integer(0, 0xffffffff), 0);
+    let [width, height] = [number(o, "width"), number(o, "height")];
+    let cell = 0,
+      turn = 0,
+      shiftX = 0,
+      shiftY = 0;
     let [x, y] = project(o.at("x").number(), o.at("y").number()) as [number, number];
     let points: readonly number[] = [];
     let shape: ImportedObject["shape"] = "rectangle";
     let pivot: readonly [number, number] = [0, 0];
     if (gid !== 0) {
       shape = "tile";
-      const tiles = this.tilesets.find((t) => t.first <= (gid & GID_MASK))?.tiles;
-      pivot = tiles?.alignment ?? (diamond ? [0.5, 1] : [0, 1]);
+      const binding =
+        instance.tileset && template
+          ? {
+              first: instance.tileset.at("firstgid").integer(1, GID_MASK),
+              tiles: this.sets.tileset(instance.tileset, template, this.target),
+            }
+          : this.binding(gid);
+      pivot = binding?.tiles.alignment ?? (diamond ? [0.5, 1] : [0, 1]);
+      // The GID turns the picture about its center, after placing it at the object's anchor.
+      const angle = this.hexagonal ? hexTurn(gid) : 0;
+      if (angle !== 180) turn = angle;
+      cell = this.cellOf(gid, where, binding);
+      if (binding && cell) {
+        const [w, h] = this.target.sources[cellSource(cell)]!.tileSize!;
+        width ||= w;
+        height ||= h;
+        const halfDiff = cellTransform(cell) & TRANSPOSE ? (height - width) / 2 : 0;
+        shiftX = (binding.tiles.shift[0] * width) / w + halfDiff;
+        shiftY = (binding.tiles.shift[1] * height) / h + halfDiff;
+      }
     } else if (o.has("polygon") || o.has("polyline")) {
       shape = o.has("polygon") ? "polygon" : "polyline";
       points = projectAll(readPoints(o.at(shape)));
@@ -888,18 +429,21 @@ class MapImporter {
       shape = "polygon";
       points = projectAll([0, 0, width, 0, width, height, 0, height]);
       if (flag(o, "ellipse"))
-        this.output.issues.add(where, "an ellipse on an isometric map became its box");
+        this.source.output.issues.add(where, "an ellipse on an isometric map became its box");
     } else if (flag(o, "ellipse")) shape = "ellipse";
 
     const rotation = (number(o, "rotation") * Math.PI) / 180;
     const data = readProperties(o);
     if (o.has("text")) {
       data["text"] = o.at("text").value;
-      this.output.issues.add(where, "a text object became a rectangle with the text in its data");
+      this.source.output.issues.add(
+        where,
+        "a text object became a rectangle with the text in its data",
+      );
     }
     if (shape === "rectangle" || shape === "ellipse" || shape === "tile") {
       // Tiled turns objects around their position, the engine around their centre.
-      const [dx, dy] = [(0.5 - pivot[0]) * width, (0.5 - pivot[1]) * height];
+      const [dx, dy] = [(0.5 - pivot[0]) * width + shiftX, (0.5 - pivot[1]) * height + shiftY];
       const [cos, sin] = [detCos(rotation), detSin(rotation)];
       x += cos * dx - sin * dy;
       y += sin * dx + cos * dy;
@@ -916,9 +460,9 @@ class MapImporter {
       y: y + state.y,
       width,
       height,
-      rotation,
+      rotation: rotation + (turn * Math.PI) / 180,
       points,
-      tile: gid === 0 ? "" : formatCell(this.cellOf(gid, where)),
+      tile: cell ? formatCell(cell) : "",
       visible: state.visible && flag(o, "visible", true),
       tint: multiplyColors(state.tint, withOpacity(number(o, "opacity", 1))),
       data,
@@ -931,6 +475,20 @@ class MapImporter {
  * it, and all of them share one tile set document per grid. Broken files throw; what has no equivalent is listed in
  * `issues`.
  */
-export function importTiled(options: TiledImportOptions): Promise<ImportResult> {
-  return new TiledImporter(options).run();
+export async function importTiled(options: TiledImportOptions): Promise<ImportResult> {
+  const source = new TiledSource(options);
+  const sets = new TiledTilesets(source);
+  for (const path of Object.keys(options.files)) {
+    const r = source.open(path);
+    if (text(r, "type") !== "map") continue;
+    const budget = source.output.budget();
+    // That of infinite maps says nothing: they have chunks.
+    if (!flag(r, "infinite")) {
+      source.output
+        .budget()
+        .claim(r.at("width"), r.at("width").integer(0) * r.at("height").integer(0));
+    }
+    await new MapImporter(source, sets, path, r, budget).run();
+  }
+  return source.output.done();
 }

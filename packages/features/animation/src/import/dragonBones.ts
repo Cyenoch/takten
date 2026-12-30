@@ -1,10 +1,12 @@
-import { Curve, wrapKeys, type CurveKey } from "../curve";
-import { DataReader, regionPath } from "@takten/assets";
+import { createDeformationBaker } from "./dragonBonesDeform";
+import { readDragonBonesAtlas, type DragonBonesAtlas } from "./dragonBonesAtlas";
 import { markerTracks } from "./sequence";
-import { detCos, detHypot, detSin, hashString, mat2d, type Mat2d } from "@takten/math";
+import { detCos, detHypot, hashString, mat2d, type Mat2d } from "@takten/math";
+import { blendModes, type BlendName } from "@takten/render";
 import { authoring as renderAuthoring } from "@takten/render/authoring";
 import {
   ComponentRegistry,
+  isObject,
   normalizeDocument,
   stringifyCanonical,
   type JsonObject,
@@ -21,17 +23,29 @@ import { serializeSkin, type SkinDoc } from "../skinDoc";
 import { serializeSkinSet, type SkinSetDoc, type SkinSetPartDoc } from "../skinSetDoc";
 import {
   isOn,
+  type RawAction,
+  type RawActions,
   type RawAnimation,
   type RawArmature,
   type RawBone,
   type RawColor,
   type RawDisplay,
   type RawFile,
-  type RawFlag,
   type RawFrame,
   type RawTransform,
+  type RawTimeline,
+  type RawSlot,
+  type RawIk,
 } from "./dragonBonesFormat";
-import { numberTrack, round, seen, switchTrack, timed, type FrameTimes } from "./dragonBonesKeys";
+import {
+  nearestAngle,
+  numberTrack,
+  round,
+  seen,
+  switchTrack,
+  timed,
+  type FrameTimes,
+} from "./dragonBonesKeys";
 
 export interface DragonBonesImportOptions {
   /** Text of the `*_ske.json` file, exported as JSON of version 5.5. */
@@ -69,8 +83,6 @@ export interface DragonBonesImportResult {
 }
 
 const DEG = Math.PI / 180;
-/** A scale or sine further than this from what DragonBones shows is worth an issue. */
-const VISIBLE = 0.005;
 
 type Json = Record<string, unknown>;
 type Fail = (what: string, message: string) => void;
@@ -80,65 +92,46 @@ type Fail = (what: string, message: string) => void;
  * animations into clips. Throws if the file is not a DragonBones 5.5 one.
  */
 export function importDragonBones(options: DragonBonesImportOptions): DragonBonesImportResult {
-  const raw = JSON.parse(options.text) as RawFile;
+  const source: unknown = JSON.parse(options.text);
+  if (!isObject(source)) throw new Error("[animation] expected a DragonBones JSON object");
+  const raw = source as RawFile;
   const version = raw.compatibleVersion ?? raw.version ?? "";
-  if (!raw.armature || !/^5\.[56]/.test(version)) {
+  if (!Array.isArray(raw.armature) || !/^5\.[56](?:\.\d+)?$/.test(version)) {
+    const skeleton = source["skeleton"];
+    if (isObject(skeleton) && typeof skeleton["spine"] === "string") {
+      throw new Error(
+        `[animation] Spine ${skeleton["spine"]} JSON requires a separate runtime. ` +
+          "Export an authorized PNG sequence and pass its frames and markers to imageSequenceClip.",
+      );
+    }
     throw new Error(
       `[animation] expected DragonBones JSON of version 5.5, got version "${version}"; export it again`,
     );
   }
-  if (options.atlas !== undefined) {
-    const atlas = new DataReader(JSON.parse(options.atlas), "DragonBones atlas");
-    const url = options.folder + "/" + atlas.at("imagePath").string();
-    const images = new Map<string, string>();
-    for (const r of atlas.at("SubTexture").list()) {
-      const name = r.at("name").string();
-      if (images.has(name)) r.fail("duplicate region " + name);
-      if (isOn(r.at("rotated").value as RawFlag, false))
-        r.fail(name + ": export an unrotated texture atlas or separate images");
-      const x = r.at("x").integer(0),
-        y = r.at("y").integer(0),
-        width = r.at("width").integer(1),
-        height = r.at("height").integer(1);
-      if (
-        (atlas.has("width") && x + width > atlas.at("width").integer(1)) ||
-        (atlas.has("height") && y + height > atlas.at("height").integer(1))
-      )
-        r.fail(name + ": region exceeds the atlas");
-      const trim =
-        r.has("frameWidth") || r.has("frameHeight")
-          ? {
-              origWidth: r.at("frameWidth").integer(1),
-              origHeight: r.at("frameHeight").integer(1),
-              trimX: -r.optional("frameX", (v) => v.integer(), 0),
-              trimY: -r.optional("frameY", (v) => v.integer(), 0),
-            }
-          : undefined;
-      images.set(name, regionPath(url, x, y, width, height, trim));
-    }
-    options = {
-      ...options,
-      texture: (name) => {
-        const image = images.get(name);
-        if (!image) throw new Error("DragonBones atlas: missing region " + name);
-        return image;
-      },
-    };
-  }
+  const atlas =
+    options.atlas === undefined ? undefined : readDragonBonesAtlas(options.atlas, options.folder);
   const documents: Record<string, string> = {};
   const issues: ImportIssue[] = [];
   const files = new Names();
-  const prefabs = new Map<string, string>();
+  const prefabs = new Map<string, ArmatureImport>();
   for (const armature of raw.armature) {
-    if (prefabs.has(armature.name)) throw new Error("duplicate armature " + armature.name);
-    prefabs.set(armature.name, files.unique(armature.name, ".prefab"));
+    if (!armature.name || prefabs.has(armature.name))
+      throw new Error("missing or duplicate armature " + armature.name);
+    const frameRate = armature.frameRate ?? raw.frameRate ?? 24;
+    if (!Number.isFinite(frameRate) || frameRate <= 0)
+      throw new Error(armature.name + ": invalid frameRate");
+    const fail: Fail = (what, message) =>
+      void issues.push({ where: `${armature.name}: ${what}`, message });
+    const name = files.unique(armature.name, ".prefab");
+    prefabs.set(
+      armature.name,
+      new ArmatureImport(armature, name, frameRate, options, files, fail, prefabs, atlas),
+    );
   }
   const bound = new Set<string>();
   for (const { armature, animation } of options.cues ?? []) {
     const id = JSON.stringify([armature, animation]);
-    const matches = raw.armature
-      .find((a) => a.name === armature)
-      ?.animation?.filter((a) => a.name === animation);
+    const matches = prefabs.get(armature)?.raw.animation?.filter((a) => a.name === animation);
     if (matches?.length !== 1 || bound.has(id))
       throw new Error(
         armature + " / " + animation + ": missing or ambiguous animation for local cues",
@@ -154,24 +147,14 @@ export function importDragonBones(options: DragonBonesImportOptions): DragonBone
     for (const skin of armature.skin ?? [])
       for (const slot of skin.slot ?? [])
         for (const display of slot.display ?? []) {
-          if (display?.type !== "armature") continue;
-          const child = raw.armature?.find((a) => a.name === (display.path || display.name));
-          if (child) visit(child, [...stack, armature.name]);
+          if (!display || displayType(display) !== "armature") continue;
+          const child = prefabs.get(display.path || display.name);
+          if (child) visit(child.raw, [...stack, armature.name]);
         }
+    prefabs.get(armature.name)!.run();
   };
-  for (const armature of raw.armature) {
-    visit(armature, []);
-    const frameRate = armature.frameRate ?? raw.frameRate ?? 24;
-    if (!Number.isFinite(frameRate) || frameRate <= 0)
-      throw new Error(armature.name + ": invalid frameRate");
-    const fail: Fail = (what, message) =>
-      void issues.push({ where: `${armature.name}: ${what}`, message });
-    const name = prefabs.get(armature.name)!;
-    Object.assign(
-      documents,
-      new ArmatureImport(armature, name, frameRate, options, files, fail, prefabs).run(),
-    );
-  }
+  for (const armature of raw.armature) visit(armature, []);
+  for (const armature of prefabs.values()) Object.assign(documents, armature.documents);
   return { documents, issues };
 }
 
@@ -256,32 +239,42 @@ interface Display {
 interface Slot {
   readonly name: string;
   readonly zIndex: number;
+  readonly blend: BlendName | undefined;
   readonly shown: number;
   readonly color: RawColor;
   readonly displays: readonly Display[];
 }
 
 class ArmatureImport {
-  private readonly documents: Record<string, string> = {};
+  readonly documents: Record<string, string> = {};
   private readonly entities: Record<string, Json> = {};
   private readonly ids = new Names();
   private readonly parts = new Set<string>();
   private readonly bones = new Map<string, Bone>();
+  private readonly ikJoints = new Set<Bone>();
+  private readonly constraints = new Map<string, { tip: Bone; constraint: RawIk; two: boolean }>();
   private readonly slots: Slot[] = [];
   private readonly meshes = new Map<RawDisplay, { doc: SkinDoc; place: Mat2d }>();
-  private bakedVertices = 0;
+  private readonly bake: ReturnType<typeof createDeformationBaker> | undefined;
   private readonly registry: ComponentRegistry;
   private readonly root: string;
+  private readonly clips = new Map<string, { file: string; doc: ClipDoc }>();
+  private readonly nestedClips = new Map<string, string>();
+  private readonly nested = new Map<
+    string,
+    { child: ArmatureImport; part: string; initial: string; parent: string }
+  >();
 
   constructor(
-    private readonly raw: RawArmature,
+    readonly raw: RawArmature,
     private readonly name: string,
     private readonly frameRate: number,
     private readonly options: DragonBonesImportOptions,
     /** Of everything that is imported together. */
     private readonly files: Names,
     private readonly fail: Fail,
-    private readonly prefabs: ReadonlyMap<string, string>,
+    private readonly prefabs: ReadonlyMap<string, ArmatureImport>,
+    private readonly atlas: DragonBonesAtlas | undefined,
   ) {
     const { layer } = options;
     // The first name stands for the project's first layer, which documents leave out.
@@ -289,10 +282,31 @@ class ArmatureImport {
     this.registry = new ComponentRegistry({ names: { layer: layers } });
     this.registry.use(transformAuthoring, renderAuthoring, spriteAuthoring, authoring);
     this.root = this.ids.unique(name);
+    if (options.bakeDeformationHz !== undefined) {
+      this.bake = createDeformationBaker(options.bakeDeformationHz, fail, (name, text) => {
+        const file = this.newFile(name, "skin");
+        this.documents[file] = text;
+        return file;
+      });
+    }
   }
 
-  run(): Readonly<Record<string, string>> {
+  run(): void {
     this.entities[this.root] = { Transform2D: {}, SortGroup: {} };
+    for (const [kind, entries] of [
+      ["bone", this.raw.bone],
+      ["slot", this.raw.slot],
+      ["ik", this.raw.ik],
+      ["skin", this.raw.skin],
+    ] as const) {
+      const names = new Set<string>();
+      for (const entry of entries ?? []) {
+        const name = kind === "skin" ? entry.name || "default" : entry.name;
+        if (!name || names.has(name))
+          throw new Error(this.raw.name + ": missing or duplicate " + kind + " name " + name);
+        names.add(name);
+      }
+    }
     for (const bone of this.raw.bone ?? []) this.addBone(bone);
     this.addIk();
     this.addSlots();
@@ -303,7 +317,6 @@ class ArmatureImport {
     this.documents[file] = stringifyCanonical(
       normalizeDocument(doc, file, this.registry) as unknown as JsonObject,
     );
-    return this.documents;
   }
 
   private path(file: string): string {
@@ -318,7 +331,9 @@ class ArmatureImport {
 
   private texture({ path, name }: RawDisplay): string {
     const image = path || name;
-    return this.options.texture?.(image) ?? this.path(`${image}.png`);
+    return (
+      this.atlas?.get(image).path ?? this.options.texture?.(image) ?? this.path(`${image}.png`)
+    );
   }
 
   /** Part names keep the name from DragonBones, except for what track paths cannot hold. */
@@ -333,13 +348,14 @@ class ArmatureImport {
   // ---- Bones ----
 
   private local(what: string, raw: RawTransform = {}): Local {
-    const { x = 0, y = 0, skX = 0, skY = 0, scX = 1, scY = 1 } = raw;
-    const skew = (skX - skY) * DEG;
-    if (Math.abs(detSin(skew)) > VISIBLE) {
-      this.fail(what, `a skew of ${round(skX - skY)} degrees was left out`);
+    const { x = 0, y = 0, scX = 1, scY = 1 } = raw;
+    const { rotation, degrees } = angles(raw);
+    const skew = degrees * DEG;
+    if (degrees % 180 !== 0) {
+      this.fail(what, `a skew of ${round(degrees)} degrees was left out`);
     }
     // A skew of half a turn is how DragonBones writes a mirrored part.
-    return { x, y, rotation: skY * DEG, scaleX: scX, scaleY: detCos(skew) < 0 ? -scY : scY };
+    return { x, y, rotation: rotation * DEG, scaleX: scX, scaleY: detCos(skew) < 0 ? -scY : scY };
   }
 
   private addBone(raw: RawBone, below: readonly string[] = []): void {
@@ -424,7 +440,7 @@ class ArmatureImport {
     const frames = (this.raw.animation ?? [])
       .flatMap((a) => a.bone ?? [])
       .filter(({ name }) => name === bone.raw.name)
-      .flatMap((timeline) => timeline.scaleFrame ?? []);
+      .flatMap((timeline) => timeline.scaleFrame ?? combinedFrames(timeline.frame ?? []).scales);
     return (
       [{}, ...frames].some(
         ({ x = 1, y = 1 }: { x?: number; y?: number }) => isSuch(scaleX * x) || isSuch(scaleY * y),
@@ -449,10 +465,13 @@ class ArmatureImport {
         return;
       }
       if (isOn(ik.scale, false)) this.fail(what, "it does not stretch the bones here");
+      this.constraints.set(ik.name, { tip: bone, constraint: ik, two });
+      this.ikJoints.add(bone);
+      if (two) this.ikJoints.add(bone.parent!);
       entity["IkChain2D"] = {
         target: target.id,
         bones: two ? 2 : 1,
-        solver: two ? "twoBone" : "fabrik",
+        solver: two ? "twoBoneSequential" : "fabrik",
         flip: !isOn(ik.bendPositive, true),
         weight: ik.weight ?? 1,
         order,
@@ -462,6 +481,44 @@ class ArmatureImport {
 
   // ---- Slots and skins ----
 
+  private addNested(
+    child: ArmatureImport,
+    display: RawDisplay,
+    slot: RawSlot,
+    bone: Bone,
+    what: string,
+  ): void {
+    const anchor = this.ids.unique("slot " + slot.name);
+    this.entities[anchor] = {
+      parent: bone.id,
+      Transform2D: roundLocal(this.local(what, display.transform)),
+    };
+    const initial = child.initialClip(display.actions ?? slot.actions, what);
+    const part = this.part("slot " + slot.name);
+    const linked = initial !== undefined && !!this.raw.animation?.length;
+    if (linked) this.nested.set(slot.name, { child, part, initial, parent: slot.parent });
+    const added: Json = { AnimationPart: { id: part } };
+    const overrides: Json = {};
+    // A static armature still owns its parts. Its parent must stop the bone search here.
+    if (initial === undefined) added["AnimationPlayer"] = { playing: false };
+    else if (linked) overrides["AnimationPlayer"] = { playing: false };
+    else if (display.actions || slot.actions)
+      overrides["AnimationPlayer"] = { clip: child.clips.get(initial)!.file };
+    this.entities[this.ids.unique(anchor + "-child")] = {
+      parent: anchor,
+      prefab: this.path(child.name),
+      added: { [child.root]: added },
+      ...(Object.keys(overrides).length && { overrides: { [child.root]: overrides } }),
+    };
+    if (slot.color && (alphaOf(slot.color) !== 1 || tintOf(slot.color) !== "#ffffff"))
+      this.fail(what, "nested tint requires a rendered sequence");
+    if ((this.raw.slot?.length ?? 0) > 1 && child.slots.some((s) => s.displays.length))
+      this.fail(
+        what,
+        "nested draw order uses the child slot indices; review overlap with sibling slots",
+      );
+  }
+
   private addSlots(): void {
     const { slot: slots = [], skin: skins = [] } = this.raw;
     const skin = this.defaultSkin();
@@ -470,36 +527,43 @@ class ArmatureImport {
       const what = `slot "${raw.name}"`;
       const bone = this.boneAt(raw.parent, what);
       const { displayIndex: shown = 0, color = {}, blendMode = "normal" } = raw;
-      if (blendMode !== "normal") this.fail(what, `the blend mode "${blendMode}" was left out`);
+      if (raw.zIndex) this.fail(what, "explicit zIndex was left out; review slot order");
+      this.checkColor(what, color);
+      const mode = typeof blendMode === "string" ? blendMode.toLowerCase() : BLENDS[blendMode];
+      const blend = mode && Object.hasOwn(blendModes, mode) ? (mode as BlendName) : undefined;
+      if (!blend) this.fail(what, `the blend mode "${blendMode}" was left out`);
       const all = skin?.slot?.find((s) => s.name === raw.name)?.display ?? [];
       const displays = all.flatMap((display, index): Display[] => {
-        const type = display?.type ?? "image";
         if (!display) return [];
+        const type = displayType(display);
         if (type === "armature") {
+          if (blend && blend !== "normal")
+            this.fail(what, `the blend mode "${blendMode}" was left out`);
           const child = this.prefabs.get(display.path || display.name);
           if (child) {
             if (
               all.length !== 1 ||
               shown !== index ||
-              this.raw.animation?.some((a) => a.slot?.some((s) => s.name === raw.name))
+              this.raw.animation?.some((a) =>
+                a.slot?.some(
+                  (s) =>
+                    s.name === raw.name &&
+                    ((s.displayFrame ?? s.frame)?.some((frame) => displayOf(frame) !== index) ||
+                      s.colorFrame?.length ||
+                      s.frame?.some((f) => f.color)),
+                ),
+              )
             ) {
               this.fail(what, "animated nested display selection requires a rendered sequence");
               return [];
             }
-            const anchor = this.ids.unique("slot " + raw.name);
-            this.entities[anchor] = {
-              parent: bone.id,
-              Transform2D: roundLocal(this.local(what, display.transform)),
-              SortGroup: {},
-            };
-            this.entities[this.ids.unique(anchor + "-child")] = {
-              parent: anchor,
-              prefab: this.path(child),
-            };
-            if (alphaOf(color) !== 1 || tintOf(color) !== "#ffffff")
-              this.fail(what, "nested tint requires a rendered sequence");
+            this.addNested(child, display, raw, bone, what);
             return [];
           }
+        }
+        if (type === "boundingbox") {
+          this.fail(what, '"' + display.name + '" needs manually authored collision bounds');
+          return [];
         }
         if (type !== "image" && type !== "mesh") {
           this.fail(what, `"${display.name}" was left out: there is no ${type} here`);
@@ -516,7 +580,7 @@ class ArmatureImport {
           },
         ];
       });
-      const slot = { name: raw.name, zIndex, shown, color };
+      const slot = { name: raw.name, zIndex, shown, color, blend };
       const added = displays.filter((display) => this.addDisplay(slot, display, bone, what));
       this.slots.push({ ...slot, displays: added });
     });
@@ -543,28 +607,39 @@ class ArmatureImport {
       tint: tintOf(slot.color),
       ...(layer !== undefined && { layer }),
     };
-    this.checkColor(what, slot.color);
+    const material =
+      slot.blend && slot.blend !== "normal" ? { Material: { blend: slot.blend } } : {};
     if (component === "Sprite") {
+      const local = this.local(`${what}, "${raw.name}"`, raw.transform);
+      local.scaleX /= this.atlas?.scale ?? 1;
+      local.scaleY /= this.atlas?.scale ?? 1;
       this.entities[id] = {
         parent: bone.id,
-        Transform2D: { ...roundLocal(this.local(`${what}, "${raw.name}"`, raw.transform)) },
+        Transform2D: roundLocal(local),
+        ...material,
         AnimationPart: { id: part },
         Sprite: { ...draw, ...anchorOf(raw) },
       };
       return true;
     }
-    const file = this.addMesh(raw, bone, slot.name, this.defaultSkin()?.slot ?? []);
+    const file = this.addMesh(raw, bone, slot.name);
     if (file === undefined) return false;
     this.entities[id] = {
       parent: this.root,
       Transform2D: {},
       AnimationPart: { id: part },
       SkinnedMesh2D: { ...draw, skin: file, skeleton: this.root },
+      ...material,
     };
     return true;
   }
 
-  private checkColor(what: string, { aO = 0, rO = 0, gO = 0, bO = 0 }: RawColor): void {
+  private checkColor(
+    what: string,
+    { aO = 0, rO = 0, gO = 0, bO = 0, aM = 100, rM = 100, gM = 100, bM = 100 }: RawColor,
+  ): void {
+    if ([aM, rM, gM, bM].some((v) => v < 0 || v > 100))
+      this.fail(what, "colour multipliers were clamped to 0–100%");
     if (aO || rO || gO || bO)
       this.fail(what, "colour offsets were left out; a tint only multiplies");
   }
@@ -574,24 +649,62 @@ class ArmatureImport {
     display: RawDisplay,
     slotBone: Bone,
     slot: string,
-    slots: NonNullable<NonNullable<RawArmature["skin"]>[number]["slot"]>,
+    skinName = this.defaultSkin()?.name || "default",
   ): string | undefined {
     const what = `mesh "${display.name}"`;
-    let raw: RawDisplay | undefined = display;
-    if (display.share !== undefined) {
-      const all = [...slots.filter((s) => s.name === slot), ...slots].flatMap(
-        (s) => s.display ?? [],
+    let raw = display;
+    if (display.share) {
+      const source = display.skin || "default";
+      const skin = this.raw.skin?.find((s) => (s.name || "default") === source);
+      const matches = (skin?.slot ?? []).flatMap((s) =>
+        (s.display ?? []).filter(
+          (d): d is RawDisplay =>
+            !!d && displayType(d) === "mesh" && d.name === display.share && !!d.vertices,
+        ),
       );
-      raw =
-        all.find((d) => d?.type === "mesh" && d.vertices && d.name === display.share) ?? undefined;
+      const where = `skin "${skinName}", slot "${slot}", ${what}`;
+      const reference = `shared mesh "${display.share}" from skin "${source}"`;
+      if (matches.length !== 1) {
+        this.fail(where, reference + (matches.length ? " is ambiguous" : " is missing"));
+        return undefined;
+      }
+      raw = matches[0]!;
+      this.fail(where, reference + " was expanded into independent geometry");
     }
-    const { vertices, uvs, triangles, weights, slotPose, bonePose } = raw ?? {};
-    if (!raw || !vertices || !uvs || !triangles || (weights && !(slotPose && bonePose))) {
+    const { vertices, uvs, triangles, weights, slotPose, bonePose } = raw;
+    if (!vertices || !uvs || !triangles || (weights && !(slotPose && bonePose))) {
       this.fail(what, "it was left out: its geometry is missing");
       return undefined;
     }
+    const region = this.atlas?.get(display.path || display.name).region;
     const bones = this.raw.bone ?? [];
     const count = vertices.length / 2;
+    const invalid = (field: string): never => {
+      throw new Error(this.raw.name + ": " + what + " has invalid " + field);
+    };
+    if (
+      !Number.isInteger(count) ||
+      count > 65535 ||
+      !vertices.every(Number.isFinite) ||
+      uvs.length !== vertices.length ||
+      !uvs.every(Number.isFinite)
+    )
+      invalid("vertices or UVs");
+    if (
+      triangles.length % 3 !== 0 ||
+      !triangles.every((i) => Number.isInteger(i) && i >= 0 && i < count)
+    )
+      invalid("triangles");
+    if (
+      weights &&
+      (slotPose?.length !== 6 ||
+        !slotPose.every(Number.isFinite) ||
+        !bonePose ||
+        bonePose.length % 7 !== 0 ||
+        !bonePose.every(Number.isFinite))
+    )
+      invalid("bind matrices");
+    const parts = new Map<number, string>();
     const id = (v: number) => `v${String(v).padStart(String(count - 1).length, "0")}`;
     const out: Record<string, SkinDoc["vertices"][string]> = {};
 
@@ -599,45 +712,53 @@ class ArmatureImport {
     const leaveFlat = (bone: Bone): undefined =>
       this.fail(what, `it was left out: "${bone.raw.name}" is scaled to nothing`) as undefined;
     for (let at = 0; at < (bonePose?.length ?? 0); at += 7) {
-      const bone = this.boneAt((bones[bonePose?.[at] as number] as RawBone).name, what);
+      const index = bonePose![at]!;
+      if (!bones[index] || parts.has(index)) invalid("bonePose at " + at);
+      const bone = this.boneAt(bones[index]!.name, what);
+      parts.set(index, bone.part);
       const bind = matrixAt(bonePose as readonly number[], at + 1);
       if (mat2d.isFlat(bind)) return leaveFlat(bone);
       if (!isClose(bind, bone.matrix)) binds[bone.part] = bind;
     }
     const place = weights
       ? matrixAt(slotPose as readonly number[], 0)
-      : times(slotBone.matrix, matrixOf(this.local(what, raw.transform)));
+      : times(slotBone.matrix, matrixOf(this.local(what, display.transform)));
 
     let next = 0;
     let dropped = 0;
     for (let v = 0; v < count; v++) {
       const at = apply(place, vertices[v * 2] as number, vertices[v * 2 + 1] as number);
-      let shares: (readonly [bone: number, weight: number])[] = [];
+      const shares: [part: string, weight: number][] = [];
       if (weights) {
         const n = weights[next++] as number;
-        for (let i = 0; i < n; i++)
-          shares.push([weights[next++] as number, weights[next++] as number]);
-        shares = shares.filter(([, weight]) => round(weight) > 0).sort((a, b) => b[1] - a[1]);
+        if (!Number.isInteger(n) || n < 1 || next + n * 2 > weights.length)
+          invalid("weight count at vertex " + v);
+        const used = new Set<string>();
+        for (let i = 0; i < n; i++) {
+          const part = parts.get(weights[next++]!) ?? invalid("bone index at vertex " + v);
+          const weight = weights[next++]!;
+          if (!Number.isFinite(weight) || weight < 0 || used.has(part))
+            invalid("influence at vertex " + v);
+          used.add(part);
+          if (weight > 0) shares.push([part, weight]);
+        }
+        if (!shares.length) invalid("zero weights at vertex " + v);
+        shares.sort((a, b) => b[1] - a[1]);
         if (shares.length > MAX_VERTEX_BONES) dropped++;
       }
       const used = shares.slice(0, MAX_VERTEX_BONES);
       if (used.length === 0 && mat2d.isFlat(slotBone.matrix)) return leaveFlat(slotBone);
+      const u = uvs[v * 2] as number;
+      const t = uvs[v * 2 + 1] as number;
       out[id(v)] = {
         x: round(at.x),
         y: round(at.y),
-        u: round(uvs[v * 2] as number),
-        v: round(uvs[v * 2 + 1] as number),
-        bones:
-          used.length === 0
-            ? { [slotBone.part]: 1 }
-            : Object.fromEntries(
-                used.map(([bone, weight]) => [
-                  this.boneAt((bones[bone] as RawBone).name, what).part,
-                  round(weight),
-                ]),
-              ),
+        u: round(region?.origWidth ? (region.trimX! + u * region.width) / region.origWidth : u),
+        v: round(region?.origHeight ? (region.trimY! + t * region.height) / region.origHeight : t),
+        bones: used.length === 0 ? { [slotBone.part]: 1 } : Object.fromEntries(used),
       };
     }
+    if (weights && next !== weights.length) invalid("trailing weights");
     if (dropped > 0) {
       this.fail(
         what,
@@ -680,8 +801,8 @@ class ArmatureImport {
         displays.forEach((raw, index) => {
           if (!raw) return;
           const known = slot?.displays.find((d) => d.index === index);
-          const type = raw.type ?? "image";
-          if (!known || type !== (known.raw.type ?? "image")) {
+          const type = displayType(raw);
+          if (!known || type !== displayType(known.raw)) {
             this.fail(
               what,
               `"${raw.name}" was left out: the default skin has no ${type} in its place`,
@@ -695,16 +816,28 @@ class ArmatureImport {
             (this.raw.slot ?? []).find((s) => s.name === name)?.parent as string,
             what,
           );
-          const look = (display: RawDisplay, file?: string): SkinSetPartDoc =>
+          const texture = this.texture(raw);
+          const look = (display: RawDisplay, texture: string, file?: string): SkinSetPartDoc =>
             known.component === "Sprite"
-              ? { texture: this.texture(display), ...anchorOf(display) }
-              : { texture: this.texture(display), ...(file !== undefined && { skin: file }) };
+              ? { texture, ...anchorOf(display) }
+              : { texture, ...(file !== undefined && { skin: file }) };
           const before = (this.entities[known.id]?.["SkinnedMesh2D"] as Json | undefined)?.["skin"];
-          const file =
-            type === "mesh" ? this.addMesh(raw, slotBone, name, skin.slot ?? []) : undefined;
+          const file = type === "mesh" ? this.addMesh(raw, slotBone, name, skin.name) : undefined;
           if (type === "mesh" && file === undefined) return;
-          original[known.part] = look(known.raw, before as string | undefined);
-          parts[known.part] = look(raw, file);
+          if (
+            file &&
+            this.options.bakeDeformationHz &&
+            this.raw.animation?.some((a) =>
+              a.ffd?.some((t) => t.slot === name && t.name === known.raw.name),
+            )
+          )
+            this.fail(what, "baked deformation keys replace this alternate mesh during playback");
+          original[known.part] = look(
+            known.raw,
+            this.texture(known.raw),
+            before as string | undefined,
+          );
+          parts[known.part] = look(raw, texture, file);
         });
       }
     }
@@ -722,25 +855,64 @@ class ArmatureImport {
 
   // ---- Animations ----
 
+  private initialClip(
+    actions: RawActions | undefined = this.raw.defaultActions,
+    at = "defaultActions",
+  ): string | undefined {
+    let initial = this.raw.animation?.[0]?.name;
+    for (const action of actionsOf(actions)) {
+      const name = action.gotoAndPlay ?? action.name;
+      if (name && this.clips.has(name) && (action.gotoAndPlay !== undefined || isPlay(action.type)))
+        initial = name;
+      else this.fail(at, "unknown or unsupported initial action " + name);
+    }
+    return initial;
+  }
+
+  /** A looping parent starts the child once per pass. Close the curve without a second cue at zero. */
+  private nestedClip(name: string, parent: FrameTimes, at: string): string {
+    const {
+      file,
+      doc: { loop, ...doc },
+    } = this.clips.get(name)!;
+    if (!parent.loops) return file;
+    if (doc.length !== parent.length || loop !== "loop") {
+      this.fail(at, "the nested animation restarts with its parent; export matching loop periods");
+      return file;
+    }
+    const existing = this.nestedClips.get(file);
+    if (existing) return existing;
+    const tracks: Record<string, TrackDoc> = {};
+    for (const [path, track] of Object.entries(doc.tracks ?? {})) {
+      const first = track.keys[0];
+      tracks[path] =
+        first === undefined || track.keys[parent.length] !== undefined
+          ? track
+          : { ...track, keys: { ...track.keys, [parent.length]: first } };
+    }
+    const path = this.newFile(name + "-nested", "clip");
+    this.documents[path] = serializeClip({ ...doc, tracks }, path, { registry: this.registry });
+    this.nestedClips.set(file, path);
+    return path;
+  }
+
   private addAnimations(): void {
-    const { animation: animations = [], defaultActions = [] } = this.raw;
+    const { animation: animations = [] } = this.raw;
     if (animations.length === 0) return;
-    if (new Set(animations.map((a) => a.name)).size !== animations.length)
-      throw new Error(this.raw.name + ": duplicate animation name");
-    const clips = animations.map((raw) => ({ raw, doc: this.clip(raw) }));
-    const paths = new Map<string, string>();
     /** What any clip changes, as it is in the rest pose. */
     const rest: Record<string, TrackDoc> = {};
-    for (const { raw, doc } of clips) {
+    for (const raw of animations) {
+      if (this.clips.has(raw.name)) throw new Error(this.raw.name + ": duplicate animation name");
+      const doc = this.clip(raw);
       const file = this.newFile(raw.name, "clip");
-      paths.set(raw.name, file);
+      this.clips.set(raw.name, { file, doc });
       this.documents[file] = serializeClip(doc, file, { registry: this.registry });
       for (const path of Object.keys(doc.tracks ?? {}))
         rest[path] = { keys: { 0: this.restOf(path) } };
     }
     const file = this.newFile("rest", "clip");
     this.documents[file] = serializeClip({ tracks: rest }, file, { registry: this.registry });
-    const first = paths.get(defaultActions[0]?.gotoAndPlay ?? "") ?? [...paths.values()][0];
+    const first = this.clips.get(this.initialClip()!)!.file;
     (this.entities[this.root] as Json)["AnimationPlayer"] = { clip: first, reset: file };
   }
 
@@ -756,30 +928,45 @@ class ArmatureImport {
 
   private clip(raw: RawAnimation): ClipDoc {
     const { duration = 1, playTimes = 1 } = raw;
-    const { frameRate } = this;
+    const scale = raw.scale ?? 1;
+    if (!Number.isFinite(scale) || scale <= 0)
+      throw new Error(this.raw.name + " / " + raw.name + ": invalid animation scale");
+    const frameRate = this.frameRate / scale;
     const what = (more: string) => `animation "${raw.name}", ${more}`;
     if (playTimes > 1)
       this.fail(`animation "${raw.name}"`, `it plays once, not ${playTimes} times`);
     const loops = playTimes === 0;
     const length = round(Math.max(duration, 1) / frameRate);
+    if (!Number.isSafeInteger(duration) || duration < 0 || !Number.isFinite(length) || length <= 0)
+      throw new Error(this.raw.name + ": " + what("invalid duration"));
     const frames: FrameTimes = { frameRate, length, loops };
+    const checkTiming = (at: string, timeline: RawTimeline) => {
+      if (timeline.offset || (timeline.scale ?? 1) !== 1)
+        this.fail(at, "the offset and scale of its time were left out");
+    };
     const tracks: Record<string, TrackDoc> = {};
     const add = (path: string, track: TrackDoc | undefined) => {
       if (track) tracks[path] = track;
     };
+    // IK writes rotations after sampling. Each solve must start from the authored pose.
+    for (const bone of this.ikJoints)
+      tracks[bone.part + ":Transform2D.rotation"] = { keys: { 0: bone.rest.rotation } };
     for (const timeline of raw.bone ?? []) {
       const at = what(`bone "${timeline.name}"`);
       const { part, rest } = this.boneAt(timeline.name, at);
+      const combined = combinedFrames(timeline.frame ?? []);
       const {
-        translateFrame: moves = [],
-        rotateFrame: turns = [],
-        scaleFrame: scales = [],
+        translateFrame: moves = combined.moves,
+        rotateFrame: turns = combined.turns,
+        scaleFrame: scales = combined.scales,
       } = timeline;
-      if (timeline.frame) this.fail(at, "frames of an older format were left out");
-      if (timeline.offset || (timeline.scale ?? 1) !== 1) {
-        this.fail(at, "the offset and scale of its time were left out");
-      }
-      if (turns.some(({ skew = 0 }) => Math.abs(detSin(skew * DEG)) > VISIBLE)) {
+      if (
+        timeline.frame &&
+        (timeline.translateFrame || timeline.rotateFrame || timeline.scaleFrame)
+      )
+        this.fail(at, "separate tracks take precedence over combined keys");
+      checkTiming(at, timeline);
+      if (turns.some(({ skew = 0 }) => skew !== 0)) {
         this.fail(at, "its skew is not animated");
       }
       const curve = (
@@ -789,20 +976,31 @@ class ArmatureImport {
       ) =>
         add(
           `${part}:Transform2D.${field}`,
-          numberTrack(of, of.map(value), rest[field], frames, (m) => this.fail(at, m)),
+          numberTrack(
+            of,
+            of.map(value),
+            rest[field],
+            frames,
+            (m) => this.fail(at, m),
+            field === "rotation",
+          ),
         );
       curve("x", moves, ({ x = 0 }) => rest.x + x);
       curve("y", moves, ({ y = 0 }) => rest.y + y);
       const angles = anglesOf(turns);
-      curve("rotation", turns, (_, i) => rest.rotation + (angles[i] as number));
+      curve("rotation", turns, (_, i) => rest.rotation + angles[i]!);
       curve("scaleX", scales, ({ x = 1 }) => rest.scaleX * x);
       curve("scaleY", scales, ({ y = 1 }) => rest.scaleY * y);
     }
     for (const timeline of raw.slot ?? []) {
       const at = what(`slot "${timeline.name}"`);
       const slot = this.slots.find((s) => s.name === timeline.name);
-      if (!slot) continue;
-      const { displayFrame: switches = timeline.frame ?? [], colorFrame: colors = [] } = timeline;
+      if (!slot) throw new Error(this.raw.name + ": " + at + " is missing");
+      checkTiming(at, timeline);
+      const {
+        displayFrame: switches = timeline.frame ?? [],
+        colorFrame: colors = timeline.frame ?? [],
+      } = timeline;
       for (const { part, component, index } of slot.displays) {
         const values = switches.map((frame) => displayOf(frame) === index);
         add(
@@ -814,45 +1012,50 @@ class ArmatureImport {
           `${part}:${component}.alpha`,
           numberTrack(colors, alphas, alphaOf(slot.color), frames, (m) => this.fail(at, m)),
         );
-        add(`${part}:${component}.tint`, this.tintTrack(colors, tintOf(slot.color), at));
+        add(`${part}:${component}.tint`, this.tintTrack(colors, tintOf(slot.color), at, frameRate));
       }
       for (const frame of colors) this.checkColor(at, colorOf(frame));
     }
-    this.addOrder(raw, tracks);
-    for (const { name, slot, skin, frame = [] } of raw.ffd ?? []) {
+    if (raw.zOrder) checkTiming(what("zOrder"), raw.zOrder);
+    this.addOrder(raw, tracks, frameRate);
+    for (const timeline of raw.ffd ?? []) {
+      const { name, slot, skin, frame = [] } = timeline;
+      checkTiming(what("deform " + name), timeline);
       const display = this.slots
         .find((s) => s.name === slot)
         ?.displays.find((d) => d.raw.name === name);
       const mesh = display && this.meshes.get(display.raw);
-      const hz = this.options.bakeDeformationHz;
       if (
         display &&
         mesh &&
+        isOn(display.raw.inheritDeform, true) &&
         frame.length &&
-        hz !== undefined &&
+        this.bake &&
         (!skin || skin === (this.defaultSkin()?.name || "default"))
       ) {
         const path = display.part + ":SkinnedMesh2D.skin";
         if (tracks[path]) throw new Error(what("duplicate deformation of " + name));
-        tracks[path] = this.bakeMesh(what(name), mesh.doc, mesh.place, frame, frames, hz);
+        tracks[path] = this.bake(what(name), mesh, frame, frames);
         continue;
       }
       this.fail(what(`slot "${slot}"`), `the deformation of the mesh "${name}" was left out`);
     }
-    for (const { name, frame = [] } of raw.ik ?? []) {
-      const constraint = this.raw.ik?.find((ik) => ik.name === name);
-      const tip = constraint && this.bones.get(constraint.bone);
+    for (const timeline of raw.ik ?? []) {
+      const { name, frame = [] } = timeline;
+      checkTiming(what("ik " + name), timeline);
       const at = what('ik "' + name + '"');
-      if (!tip || !constraint || !this.entities[tip.id]?.["IkChain2D"]) {
+      const imported = this.constraints.get(name);
+      if (!imported) {
         this.fail(at, "its changes were left out");
         continue;
       }
+      const { tip, constraint, two } = imported;
       const weights = frame.map((k) => Math.round((k.weight ?? 1) * 100) / 100);
       add(
         tip.part + ":IkChain2D.weight",
         numberTrack(frame, weights, constraint.weight ?? 1, frames, (m) => this.fail(at, m)),
       );
-      if (constraint.chain)
+      if (two)
         add(
           tip.part + ":IkChain2D.flip",
           switchTrack(
@@ -866,29 +1069,71 @@ class ArmatureImport {
     for (const { name = "", type } of raw.timeline ?? []) {
       this.fail(what(`timeline "${name}"`), `type ${type} of DragonBones 5.6 was left out`);
     }
+    return {
+      length,
+      ...(loops && { loop: "loop" as const }),
+      tracks,
+      ...this.actions(raw, frames, what),
+    };
+  }
+
+  private actions(
+    raw: RawAnimation,
+    frames: FrameTimes,
+    what: (item: string) => string,
+  ): Pick<ClipDoc, "markers" | "clips" | "sounds"> {
+    const { frameRate, length } = frames;
+    const clips = new Map<string, { part: string; keys: Record<number, string> }>();
+    for (const [slot, { child, part, initial }] of this.nested) {
+      const selected = child.nestedClip(
+        child.clips.has(raw.name) ? raw.name : initial,
+        frames,
+        this.raw.name + " / " + what(slot),
+      );
+      clips.set(slot, { part, keys: { 0: selected } });
+    }
     const cues: { time: number; name: string }[] = [];
     // DragonBones merges main, bone, then slot actions, preserving source order at equal times.
-    const timelines = [
-      raw.frame ?? [],
-      ...(raw.bone ?? []).map((b) => b.frame ?? []),
-      ...(raw.slot ?? []).map((s) => s.displayFrame ?? s.frame ?? []),
-    ];
-    const actions = timelines
-      .flatMap((frames) => timed(frames, frameRate))
-      .sort((a, b) => a.time - b.time);
-    for (const { time, frame } of actions) {
-      if (frame.event) cues.push({ time, name: frame.event });
-      if (frame.sound) cues.push({ time, name: "sound:" + frame.sound });
-      for (const { name } of frame.events ?? []) cues.push({ time, name });
-      for (const { type = 0, name = "" } of frame.actions ?? []) {
-        const kind = typeof type === "string" ? type.toLowerCase() : type;
-        if (kind === 10 || kind === "frame") cues.push({ time, name });
-        else if (kind === 11 || kind === "sound") cues.push({ time, name: "sound:" + name });
-        else
-          this.fail(
-            'animation "' + raw.name + '"',
-            'the action "' + name + '" at ' + time + " s was left out; add it to the clip",
-          );
+    const actions = [
+      ...timed(raw.frame ?? [], frameRate),
+      ...(raw.bone ?? []).flatMap((b) =>
+        timed(b.frame ?? [], frameRate).map((key) => ({
+          ...key,
+          bone: b.name,
+          slot: this.slots.find((s) => s.name === b.name)?.name,
+        })),
+      ),
+      ...(raw.slot ?? []).flatMap((s) =>
+        timed(s.displayFrame ?? s.frame ?? [], frameRate).map((key) => ({ ...key, slot: s.name })),
+      ),
+    ].sort((a, b) => a.time - b.time);
+    for (const key of actions) {
+      const { time, frame } = key;
+      for (const { kind, name, slot, bone, payload } of frameActions(frame)) {
+        if (!name.trim() || time > length)
+          throw new Error(what("invalid action at " + time + " s"));
+        if (payload)
+          this.fail(what("action " + name + " at " + time + " s"), "marker payload was left out");
+        if (kind === "frame" || kind === "sound") {
+          cues.push({ time, name: kind === "sound" ? "sound:" + name : name });
+          continue;
+        }
+        const target = slot ?? ("slot" in key ? key.slot : undefined);
+        const parent = bone ?? ("bone" in key ? key.bone : undefined);
+        let started = false;
+        if (isPlay(kind))
+          for (const [id, { child, parent: owner }] of this.nested) {
+            if (target ? target !== id : parent !== owner) continue;
+            const next = child.clips.get(name);
+            if (!next) continue;
+            const { keys } = clips.get(id)!;
+            if (time && keys[time])
+              this.fail(what(id), "multiple playback actions at " + time + " s; the last one wins");
+            keys[time] = time === 0 ? child.nestedClip(name, frames, what(id)) : next.file;
+            started = true;
+          }
+        if (!started)
+          this.fail(what("action " + name), "playback action at " + time + " s was left out");
       }
     }
     const local = this.options.cues?.find(
@@ -910,115 +1155,48 @@ class ArmatureImport {
         throw new Error(what("local cue " + id + " is past the end of the animation"));
     }
     return {
-      length,
-      ...(loops && { loop: "loop" as const }),
-      tracks,
+      ...(clips.size && {
+        clips: Object.fromEntries(
+          [...clips.values()].map((track, i) => ["attachment" + String(i).padStart(6, "0"), track]),
+        ),
+      }),
       ...(Object.keys(markers).length && { markers }),
       ...(local?.sounds && { sounds: local.sounds }),
     };
-  }
-
-  private bakeMesh(
-    at: string,
-    doc: SkinDoc,
-    place: Mat2d,
-    frames: readonly RawFrame[],
-    timing: FrameTimes,
-    hz: number,
-  ): TrackDoc<string> {
-    const vertices = Object.entries(doc.vertices);
-    const samples = Math.ceil(timing.length * hz);
-    this.bakedVertices += vertices.length * (samples + 1);
-    if (
-      !Number.isInteger(hz) ||
-      hz < 1 ||
-      hz > 240 ||
-      !Number.isFinite(samples) ||
-      samples > 10000 ||
-      this.bakedVertices > 1000000 ||
-      frames.length * vertices.length > 1000000
-    )
-      throw new Error(at + ": invalid bake rate or deformation budget exceeded");
-    for (const frame of frames) {
-      const { offset = 0, vertices: values = [] } = frame;
-      if (
-        !Number.isInteger(offset) ||
-        offset < 0 ||
-        offset + values.length > vertices.length * 2 ||
-        !values.every(Number.isFinite)
-      )
-        throw new Error(at + ": invalid deform offsets");
-    }
-    const curves = Array.from({ length: vertices.length * 2 }, (_, i) => {
-      const values = frames.map((f) => f.vertices?.[i - (f.offset ?? 0)] ?? 0);
-      const track = numberTrack(frames, values, 0, timing, (m) => this.fail(at, m));
-      if (!track) return undefined;
-      const keys = Object.entries(track.keys)
-        .map(([time, value]): CurveKey => ({
-          time: Number(time),
-          ease: "linear",
-          ...(typeof value === "number" ? { value } : value),
-        }))
-        .sort((a, b) => a.time - b.time);
-      return new Curve(timing.loops ? wrapKeys(keys, timing.length) : keys, false, 1);
-    });
-    const keys: Record<number, string> = {};
-    const unique = new Map<string, string>();
-    let previous: string | undefined;
-    for (let i = 0; i <= samples; i++) {
-      const time = round(Math.min(timing.length, i / hz));
-      const posed = Object.fromEntries(
-        vertices.map(([id, vertex], v) => {
-          const x = curves[v * 2]?.sample(time) ?? 0,
-            y = curves[v * 2 + 1]?.sample(time) ?? 0;
-          return [
-            id,
-            {
-              ...vertex,
-              x: round(vertex.x + place.a * x + place.c * y),
-              y: round(vertex.y + place.b * x + place.d * y),
-            },
-          ];
-        }),
-      );
-      const text = serializeSkin({ ...doc, vertices: posed }, at);
-      let file = unique.get(text);
-      if (!file) {
-        file = this.newFile(at + "-" + i, "skin");
-        this.documents[file] = text;
-        unique.set(text, file);
-      }
-      if (file !== previous) keys[time] = file;
-      previous = file;
-    }
-    return { keys };
   }
 
   private tintTrack(
     colors: readonly RawFrame[],
     rest: string,
     at: string,
+    frameRate: number,
   ): TrackDoc<string> | undefined {
     const tints = colors.map((frame) => tintOf(colorOf(frame)));
     if (tints.every((tint) => tint === rest)) return undefined;
-    if (colors.some(({ curve, tweenEasing }) => curve || tweenEasing)) {
+    if (colors.some(({ curve, tweenEasing }) => curve || (tweenEasing && tweenEasing !== -2))) {
       this.fail(at, "its colour changes linearly");
     }
     const keys: Record<string, string | { value: string; ease: "step" }> = {};
-    for (const { time, frame, index } of seen(colors, this.frameRate)) {
+    for (const { time, frame, index } of seen(colors, frameRate)) {
       const value = tints[index] as string;
-      const tweens = frame.curve !== undefined || typeof frame.tweenEasing === "number";
+      const tweens =
+        frame.curve !== undefined ||
+        (typeof frame.tweenEasing === "number" && frame.tweenEasing !== -2);
       keys[time] = tweens ? value : { value, ease: "step" };
     }
     return { keys };
   }
 
-  private addOrder({ zOrder }: RawAnimation, tracks: Record<string, TrackDoc>): void {
+  private addOrder(
+    { zOrder }: RawAnimation,
+    tracks: Record<string, TrackDoc>,
+    frameRate: number,
+  ): void {
     const frames = zOrder?.frame ?? [];
     const orders = frames.map(({ zOrder: moves = [] }) => orderAfter(moves, this.slots.length));
     this.slots.forEach(({ displays, zIndex }, i) => {
       const values = orders.map((order) => order.indexOf(i));
-      const track = switchTrack(frames, values, zIndex, this.frameRate);
+      const track = switchTrack(frames, values, zIndex, frameRate);
       if (!track) return;
       for (const { part, component } of displays) tracks[`${part}:${component}.zIndex`] = track;
     });
@@ -1030,6 +1208,45 @@ const splitPath = (path: string): [part: string, field: string] => {
   const colon = path.indexOf(":");
   return [path.slice(0, colon), path.slice(colon + 1)];
 };
+
+const BLENDS: Readonly<Record<number, string>> = {
+  0: "normal",
+  1: "add",
+  5: "erase",
+  10: "multiply",
+  12: "screen",
+  13: "subtract",
+};
+
+const displayType = ({ type = "image" }: RawDisplay) =>
+  typeof type === "number"
+    ? (["image", "armature", "mesh", "boundingbox", "path"][type] ?? String(type))
+    : type.toLowerCase();
+
+const isPlay = (type: RawAction["type"]) =>
+  type === undefined || type === 0 || (typeof type === "string" && type.toLowerCase() === "play");
+
+const actionsOf = (raw: RawActions | undefined): readonly RawAction[] =>
+  typeof raw === "string" ? [{ name: raw }] : (raw ?? []);
+
+function* frameActions(frame: RawFrame) {
+  for (const [source, fallback] of [
+    [frame.event, 10],
+    [frame.sound, 11],
+    [frame.action, 0],
+    [frame.events, 10],
+    [frame.actions, 0],
+  ] as const) {
+    for (const action of actionsOf(source)) {
+      const { type = fallback, gotoAndPlay, slot, bone } = action;
+      const value =
+        gotoAndPlay !== undefined ? 0 : typeof type === "string" ? type.toLowerCase() : type;
+      const kind = value === 10 ? "frame" : value === 11 ? "sound" : value;
+      const payload = action.ints?.length || action.floats?.length || action.strings?.length;
+      yield { kind, name: gotoAndPlay ?? action.name ?? "", slot, bone, payload };
+    }
+  }
+}
 
 const anchorOf = ({ pivot }: RawDisplay) =>
   pivot
@@ -1050,8 +1267,26 @@ const tintOf = ({ rM = 100, gM = 100, bM = 100 }: RawColor): string =>
     .map((value) => value.toString(16).padStart(2, "0"))
     .join("")}`;
 
+function combinedFrames(frames: readonly RawFrame[]) {
+  return {
+    moves: frames.map((f) => ({ ...f, x: f.transform?.x, y: f.transform?.y })),
+    turns: frames.map((f) => {
+      const { rotation, degrees } = angles(f.transform);
+      return { ...f, rotate: rotation, skew: degrees, clockwise: f.tweenRotate };
+    }),
+    scales: frames.map((f) => ({ ...f, x: f.transform?.scX, y: f.transform?.scY })),
+  };
+}
+
+function angles(raw: RawTransform = {}) {
+  const modern = raw.rotate !== undefined || raw.skew !== undefined;
+  const rotation = modern ? (raw.rotate ?? 0) : (raw.skY ?? 0);
+  const degrees = modern ? (raw.skew ?? 0) : (raw.skX ?? 0) - rotation;
+  return { rotation, degrees };
+}
+
 const sameTransform = (a: RawTransform = {}, b: RawTransform = {}): boolean =>
-  (["x", "y", "skX", "skY", "scX", "scY"] as const).every((key) => {
+  (["x", "y", "skX", "skY", "scX", "scY", "rotate", "skew"] as const).every((key) => {
     const standard = key === "scX" || key === "scY" ? 1 : 0;
     return Math.abs((a[key] ?? standard) - (b[key] ?? standard)) < 0.01;
   });
@@ -1063,7 +1298,7 @@ function anglesOf(frames: readonly RawFrame[]): number[] {
   let turns = 0;
   return frames.map(({ rotate = 0, clockwise = 0 }, i) => {
     let angle = rotate * DEG;
-    if (i > 0 && turns === 0) angle -= turn * Math.round((angle - before) / turn);
+    if (i > 0 && turns === 0) angle = nearestAngle(angle, before);
     else if (i > 0) {
       if (turns > 0 ? angle >= before : angle <= before) turns -= Math.sign(turns);
       angle += turn * turns;

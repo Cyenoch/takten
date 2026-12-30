@@ -95,20 +95,22 @@ jobs:
           --path-ignore-patterns="**/$PAIRED_CLI_TEST"
 
   test-paired-web:
-    # Both suites drive live rooms. Give each pair the entire runner for software rendering.
+    # Two live WebGL clients share the runner with the authoritative room. Keep
+    # Mesa's raster workers bounded so the server and both pages can service sockets.
     name: Test paired Web clients
     runs-on: ubuntu-24.04-arm
     container:
       image: debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
       options: --shm-size=1g
     env:
-      BUN_CHROME_PATH: /usr/bin/chromium-headless-shell
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      LP_NUM_THREADS: "2"
     timeout-minutes: 10
     steps:
       - name: Install headless Chromium and runner tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates chromium-headless-shell fonts-liberation git procps unzip
+          apt-get install -y --no-install-recommends ca-certificates chromium-headless-shell fonts-liberation git libegl1 procps unzip xauth xvfb
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -116,7 +118,10 @@ jobs:
         with:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
-      - run: bun scripts/test.ts --partition=workspace --parallel=1 "./$PAIRED_WEB_TEST" "./$PAIRED_CLI_TEST"
+      - name: Run paired rooms on Mesa
+        run: |
+          export BUN_CHROME_PATH="$PWD/.github/chromium-mesa.sh"
+          xvfb-run -a bun scripts/test.ts --partition=workspace --parallel=1 "./$PAIRED_WEB_TEST" "./$PAIRED_CLI_TEST"
 
   test-editor:
     name: Test editor & effect-check

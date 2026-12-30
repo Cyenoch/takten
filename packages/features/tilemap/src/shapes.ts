@@ -18,6 +18,8 @@ export function transformPolygon(
   transform: number,
   cx: number,
   cy: number,
+  targetX = cx,
+  targetY = cy,
 ): readonly number[] {
   if (transform === 0) return points;
   const out: number[] = [];
@@ -25,7 +27,7 @@ export function transformPolygon(
     let x = (points[i] as number) - cx;
     let y = (points[i + 1] as number) - cy;
     if (transform & TRANSPOSE) [x, y] = [y, x];
-    out.push(cx + (transform & FLIP_X ? -x : x), cy + (transform & FLIP_Y ? -y : y));
+    out.push(targetX + (transform & FLIP_X ? -x : x), targetY + (transform & FLIP_Y ? -y : y));
   }
   return clockwise(out);
 }

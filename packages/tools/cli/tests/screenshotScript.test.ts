@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
 
-import { cliIn, configure, finish, PIPES, typeErrors } from "./testbed";
+import { cliIn, configure, runProjectTests, typeErrors } from "./testbed";
 
 setDefaultTimeout(60_000);
 
@@ -81,13 +81,8 @@ test("PlayedGame drives input, waits conditionally, and captures PNG via @takten
   );
 
   expect(await typeErrors(join(project, "tsconfig.json"))).toEqual([]);
-  const result = await finish(
-    Bun.spawn([process.execPath, "test", "--timeout=30000", "src/play.test.ts"], {
-      cwd: project,
-      ...PIPES,
-    }),
-  );
-  expect(result.code).toBe(0);
+  const result = await runProjectTests(project, "src/play.test.ts");
+  expect(result.code, result.stderr).toBe(0);
 
   // Client shipping code must still reject importing @takten/build/play.
   await Bun.write(

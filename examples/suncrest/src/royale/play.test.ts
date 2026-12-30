@@ -215,16 +215,18 @@ test("project start enters the valley, launches from the carrier and hands off t
     expect(presentation.query(Interior3D).count()).toBe(20);
     // Headless GameRun omits presentation components. Publish the real compiled
     // scene explicitly with null asset handles to exercise its part bindings.
-    const { provideScenes, enterScene } = await import("@takten/scene/runtime");
+    const { provideScenes, enterScene, prepareScenePresentation } =
+      await import("@takten/scene/runtime");
     const { documents, names } = await import("@project/documents");
     provideScenes(app, Object.values(documents), { names, resolveAsset: () => 0 });
     enterScene(app, "scenes/valley.scene");
-    game.frame(2);
+    prepareScenePresentation(app);
     const groups = new Set<number>();
     presentation.query(Cutaway3D, VisibilityRange3D).each((_, cutaway) => {
       groups.add(cutaway.group);
     });
     expect(groups.size).toBe(20);
+    game.frame(2);
     expect(presentation.query(Interior3D).count()).toBe(20);
     expect([...particleBindings3D(app)]).not.toContain(binding);
     const { valleyMap } = await import("./valley");

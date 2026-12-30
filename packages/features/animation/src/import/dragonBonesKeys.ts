@@ -7,6 +7,10 @@ type Easing = KeyEase | readonly Segment[];
 
 export const round = (value: number): number => Math.round(value * 1e5) / 1e5 + 0;
 
+/** DragonBones takes a positive half turn at a tie. */
+export const nearestAngle = (angle: number, before: number) =>
+  angle + 2 * Math.PI * Math.round((before - angle) / (2 * Math.PI));
+
 /** The easing until the next frame, or a text that says why there is none like it. */
 function easingOf({ curve, tweenEasing }: RawFrame): Easing | { readonly problem: string } {
   if (curve) {
@@ -18,7 +22,7 @@ function easingOf({ curve, tweenEasing }: RawFrame): Easing | { readonly problem
       (_, i) => points.slice(i * 6, i * 6 + 6) as unknown as Segment,
     );
   }
-  if (typeof tweenEasing !== "number") return "step";
+  if (typeof tweenEasing !== "number" || tweenEasing === -2) return "step";
   if (tweenEasing === 0) return "linear";
   if (tweenEasing === 2) return "sineInOut";
   if (tweenEasing > 1) return { problem: `an easing of ${tweenEasing}` };
@@ -71,6 +75,7 @@ export function numberTrack(
   rest: number,
   { frameRate, length, loops }: FrameTimes,
   fail: (message: string) => void,
+  rotation = false,
 ): TrackDoc<number> | undefined {
   if (values.every((v) => round(v) === round(rest))) return undefined;
   const at = seen(frames, frameRate);
@@ -80,6 +85,11 @@ export function numberTrack(
     ease: "linear",
   }));
   const between: Key[] = [];
+  // Only the closing segment ignores the authored number of turns.
+  if (rotation && loops && keys.length > 1 && keys.at(-1)!.time < length) {
+    const value = nearestAngle(values[at[0]!.index]!, values[at.at(-1)!.index]!);
+    keys.push({ time: length, value: round(value), ease: "linear" });
+  }
   keys.forEach((key, i) => {
     // The last frame runs into the first one if it lasts a while in an animation that loops.
     const next = keys[i + 1] ?? (loops && keys.length > 1 ? keys[0] : undefined);

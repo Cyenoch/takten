@@ -160,6 +160,7 @@ export function valleyCamera(app: App, context: SceneContext, rig: RoyaleCameraR
   let legendFocusRemaining = 0;
 
   function publish(frame: FrameInfo, viewName: RoyaleCameraView, input: RoyaleCameraInput) {
+    scene.bindParts();
     rig.setView(viewName);
     const sample = rig.update(frame.realDt, {
       ...input,
@@ -213,8 +214,9 @@ export function valleyCamera(app: App, context: SceneContext, rig: RoyaleCameraR
     });
   }
 
+  const scene = scenery(app, context, view, map);
   const animations = operatorAnimations(app, view);
-  return { camera, rig, publish, lobby, view, map, animations };
+  return { camera, rig, publish, lobby, view, map, animations, scene };
 }
 
 export function display(
@@ -240,8 +242,7 @@ export function display(
   const armOut = { x: 0, y: 0, z: 0 };
   const body = app.get(Tables).get(motionTable, "operator");
   const wall = stormWall(app, context, match);
-  const scene = scenery(app, context, view, map);
-  const { camera, rig } = cameraView;
+  const { camera, rig, scene } = cameraView;
   const weather = valleyWeather(view, camera);
   const zones = map.districts.map(({ x, y, z }) =>
     spawnStationAcousticZone(world, { x, y: y + storey, z }),
@@ -614,7 +615,7 @@ export function display(
     };
     actorVisible = (x, z, height = at.y) =>
       !aboard && actorWithinHorizon(at.x, at.y, at.z, x, height, z);
-    scene(visible, clearance >= 180);
+    scene.drawPickups(visible, clearance >= 180);
     team.draw(clock(), actorVisible, frame);
     combat.poseInput(visible);
     wall(clock());

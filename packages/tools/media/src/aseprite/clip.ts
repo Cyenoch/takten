@@ -122,7 +122,10 @@ function framePlan(previous: JsonObject, imported: Imported, next: DrawnClip) {
     const count = oldByLook.get(look)!.length;
     const fallback = incoming[positions[i]!]!;
     const dest = matches?.length === 1 && count === 1 ? incoming[matches[0]!]! : fallback;
-    const ambiguous = matches && (matches.length !== count || next.looks[dest[0]!] !== look);
+    const destinationLook = next.looks[dest[0]!]!;
+    const ambiguous = matches && (matches.length !== count || destinationLook !== look);
+    // Local cues can merge onto a surviving frame, but a texture binding cannot change identity.
+    const displaced = !matches && oldByLook.has(destinationLook);
     slots.forEach((slot, pass) => {
       targets[slot] = ambiguous
         ? "ambiguous source frame after reimport"
@@ -135,7 +138,7 @@ function framePlan(previous: JsonObject, imported: Imported, next: DrawnClip) {
       if (target)
         paths.set(
           path,
-          ambiguous || (paths.has(path) && paths.get(path) !== target) ? null : target,
+          ambiguous || displaced || (paths.has(path) && paths.get(path) !== target) ? null : target,
         );
     }
   });
