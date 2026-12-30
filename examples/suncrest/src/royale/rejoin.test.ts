@@ -8,6 +8,8 @@ import { Clock, Effect, Redacted } from "effect";
 import { TestClock } from "effect/testing";
 import { Networked } from "@takten/net";
 import { Camera3D, CameraRig3D } from "@takten/camera";
+import { Cutaway3D, Interior3D, VisibilityRange3D } from "@takten/graphics3d";
+import { provideScenes } from "@takten/scene/runtime";
 import { Render } from "@takten/render";
 import { UiApi, type InspectedNode } from "@takten/ui";
 import { Match, Member, Life } from "./match";
@@ -153,6 +155,8 @@ async function exerciseRejoin(expireFirst: boolean) {
       const initial = yield* attached(a);
       a.frame(16);
       const stage = a.app.presentation;
+      // Station interiors are ready in the queue, before either seat has a baseline.
+      expect(stage.query(Interior3D).count()).toBe(20);
       const stageCam = stage.query(Camera3D, CameraRig3D).first();
       const render = a.app.get(Render);
       const queuedViews = render.views.filter((view) => view.kind === "3d");
@@ -295,6 +299,9 @@ async function exerciseRejoin(expireFirst: boolean) {
       });
       expect(yield* storage!.get(key)).toBeNull();
       yield* Effect.promise(async () => {
+        // Restore the authored presentation that headless runs normally omit.
+        const { documents, names } = await import("@project/documents");
+        provideScenes(b.app, Object.values(documents), { names, resolveAsset: () => 0 });
         b.frame(12);
         tap("Return to Lobby / 返回大厅");
         await expect
@@ -303,6 +310,11 @@ async function exerciseRejoin(expireFirst: boolean) {
             return b.app.world.query(Match).first();
           })
           .not.toBe(oldMatch);
+        const groups = new Set<number>();
+        b.app.presentation.query(Cutaway3D, VisibilityRange3D).each((_, cutaway) => {
+          groups.add(cutaway.group);
+        });
+        expect(groups.size).toBe(20);
         expect(find(ui.inspect(), "Inventory")).toBeUndefined();
         expect(b.app.world.query(Member).count()).toBe(0);
         expect(b.app.world.query(Networked).count()).toBe(0);
