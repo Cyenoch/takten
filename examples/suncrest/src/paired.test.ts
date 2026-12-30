@@ -1,13 +1,31 @@
 import { expect, test } from "bun:test";
-import { buildTools, startDevServer, type RoomDevStatus } from "@takten/build";
-import { createHostEffect, openWebView } from "@takten/tools-host";
+import { captureBuildInputs, startDevServer, type RoomDevStatus } from "@takten/build";
+import { parseCsvTable, serializeCsvTable } from "@takten/tables/schema";
+import { openWebView } from "@takten/tools-host";
 import { Deferred, Effect, Scope, Exit } from "effect";
 import { resolve } from "node:path";
+import database from "./tables";
+
+const root = resolve(import.meta.dir, "..");
+const admissionMs = 45_000;
+const recoveryMs = 30_000;
+
+// A disconnected seat gets a bot. Keep the whole roster aboard for this recovery
+// scenario so combat cannot retire a seat while its browser is still loading.
+const boarding = Effect.promise(async () => {
+  const file = "tables/carrier.csv";
+  const { columnNames } = database.tables.carrier;
+  const routes = parseCsvTable(await Bun.file(resolve(root, file)).text(), file, columnNames);
+  const countdown = String(((admissionMs + recoveryMs) / 1000) * 60);
+  const csv = serializeCsvTable(
+    columnNames,
+    routes.map(({ cells }) => ({ ...cells, countdown })),
+  );
+  return { source: "session" as const, revision: "boarding", files: { [file]: csv }, deleted: [] };
+});
 
 const startDevelopment = Effect.fnUntraced(function* (roomPeers?: 2) {
-  const tools = yield* createHostEffect();
-  yield* tools.host.loadAll(buildTools.map((plugin) => ({ plugin })));
-  yield* tools.project.open(resolve(import.meta.dir, ".."));
+  const { host: tools } = yield* captureBuildInputs(root, roomPeers ? boarding : undefined);
   const dev = yield* startDevServer(tools, {
     port: 0,
     hostname: "127.0.0.1",
@@ -63,7 +81,7 @@ test("paired development interrupts a load and starts a new generation with two 
         }
       });
       let snapshot: RoomDevStatus["peers"];
-      const admissionDeadline = performance.now() + 45_000;
+      const admissionDeadline = performance.now() + admissionMs;
       try {
         const navigation = page.navigate(dev.url);
         navigationSettled = navigation.catch((error: unknown) => {
@@ -108,7 +126,7 @@ test("paired development interrupts a load and starts a new generation with two 
         // Removing this exact route exposes the ordinary proxy and its real ticket flow.
         const outage = Scope.makeUnsafe();
         const requested = Deferred.makeUnsafe<void>();
-        const deadline = performance.now() + 30_000;
+        const deadline = performance.now() + recoveryMs;
         try {
           Effect.runSync(
             server
