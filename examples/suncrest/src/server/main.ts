@@ -24,7 +24,10 @@ import { Member, Life } from "../royale/match";
 import { valleyRooms } from "./valley";
 import { network as valleyNetwork } from "../royale/network";
 import { admission } from "./admission";
-const developmentProgram = Effect.gen(function* () {
+
+export const developmentProgram = Effect.fn("Suncrest.development")(function* (
+  startPolicy: "automatic" | "manual",
+) {
   const ticketSecret = yield* Config.Redacted("TICKET_SECRET");
   const paired = process.env.TAKTEN_ROOM_PEERS === "2";
   const queue = admission(paired, yield* Clock.Clock, valleyNetwork.fingerprint);
@@ -35,7 +38,7 @@ const developmentProgram = Effect.gen(function* () {
     ownerId: "server",
     start: "ready",
     minimumPlayers: queue.minimumPlayers,
-    startWhenReady: paired,
+    startWhenReady: paired && startPolicy === "automatic",
     allocation: queue.allocation,
   });
   const { apiLayer, start } = queue.bind(rooms, room, () => server.wsUrl(room.roomId));
@@ -50,7 +53,7 @@ const developmentProgram = Effect.gen(function* () {
     installSignalHandlers: true,
   });
   process.send?.({ type: "takten:server-ready", url: server.url });
-  yield* Effect.raceFirst(start, room.closed);
+  if (startPolicy === "automatic") yield* Effect.raceFirst(start, room.closed);
   yield* room.closed;
 });
 
@@ -171,7 +174,7 @@ if (import.meta.main) {
   configureLogging({ level: "info" });
   const entry = Effect.gen(function* () {
     if (process.env.TAKTEN_ROOM_PEERS || process.env.TAKTEN_DEV === "1")
-      return yield* developmentProgram;
+      return yield* developmentProgram("automatic");
     return yield* program;
   });
   await Effect.runPromise(

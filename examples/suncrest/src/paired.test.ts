@@ -10,28 +10,45 @@ const root = resolve(import.meta.dir, "..");
 const admissionMs = 45_000;
 const recoveryMs = 30_000;
 
-// A disconnected seat gets a bot. Keep the whole roster aboard for this recovery
-// scenario so combat cannot retire a seat while its browser is still loading.
-const boarding = Effect.promise(async () => {
+type Scenario = "loading" | "recovery";
+
+const pairedInputs = (scenario: Scenario) =>
+  Effect.promise(async () => {
+    const project = await Bun.file(resolve(root, "takten.json")).json();
+    const files: Record<string, string> = {};
+    if (scenario === "loading") {
+      // Keep the server in the lobby until both WebGL clients have reported their seats.
+      project.server.entry = "src/server/testing/loading.ts";
+    } else {
+      // Give the two real-time peers and server the CPU on software GL hosts.
+      // Hardware runs exercise the ordinary renderer through recovery as well.
+      if (process.env.LIBGL_ALWAYS_SOFTWARE === "1") project.entry = "src/testing/recovery.ts";
+      files["tables/carrier.csv"] = await boarding();
+    }
+    files["takten.json"] = JSON.stringify(project);
+    return { source: "session" as const, revision: scenario, files, deleted: [] };
+  });
+
+// A bot takes over a lost seat. Keep it aboard throughout admission and recovery.
+async function boarding() {
   const file = "tables/carrier.csv";
   const { columnNames } = database.tables.carrier;
   const routes = parseCsvTable(await Bun.file(resolve(root, file)).text(), file, columnNames);
   const countdown = String(((admissionMs + recoveryMs) / 1000) * 60);
-  const csv = serializeCsvTable(
+  return serializeCsvTable(
     columnNames,
     routes.map(({ cells }) => ({ ...cells, countdown })),
   );
-  return { source: "session" as const, revision: "boarding", files: { [file]: csv }, deleted: [] };
-});
+}
 
-const startDevelopment = Effect.fnUntraced(function* (roomPeers?: 2) {
-  const { host: tools } = yield* captureBuildInputs(root, roomPeers ? boarding : undefined);
+const startDevelopment = Effect.fnUntraced(function* (scenario?: Scenario) {
+  const { host: tools } = yield* captureBuildInputs(root, scenario && pairedInputs(scenario));
   const dev = yield* startDevServer(tools, {
     port: 0,
     hostname: "127.0.0.1",
     watchEngine: false,
     noServices: true,
-    roomPeers,
+    roomPeers: scenario && 2,
     onError(error) {
       throw error;
     },
@@ -63,14 +80,17 @@ test("ordinary development acknowledges the proxy origin and serves the online l
 test("paired development interrupts a load and starts a new generation with two authenticated peers", async () => {
   // Stay above the 660px stacking breakpoint while both views share the software renderer.
   await using page = await openWebView({ width: 680, height: 212 });
-  async function launch(interrupt: boolean) {
+  async function launch(scenario: Scenario) {
+    const interrupt = scenario === "loading";
     const scope = Scope.makeUnsafe();
     let navigationSettled: Promise<void> | undefined;
     try {
-      const { dev, server } = await Effect.runPromise(Scope.provide(scope)(startDevelopment(2)));
+      const { dev, server } = await Effect.runPromise(
+        Scope.provide(scope)(startDevelopment(scenario)),
+      );
       const room = dev.roomDev!;
       const phase = interrupt ? "loading" : "playing";
-      // Subscribe before navigation: both clients can mount and pass `loading` before `navigate` settles.
+      // Subscribe before navigating so a failed generation is always observed.
       const reached = Deferred.makeUnsafe<RoomDevStatus["peers"], unknown>();
       const unsubscribe = room.subscribe((lifecycle, { peers }) => {
         if (lifecycle === "failed" || lifecycle === "ended") {
@@ -109,7 +129,29 @@ test("paired development interrupts a load and starts a new generation with two 
       if (!("seat" in A && "seat" in B)) throw new Error("Missing player identities");
       expect(A.seat).not.toBe(B.seat);
       expect(A.roomId).toBe(B.roomId);
-      if (!interrupt) {
+      if (interrupt) {
+        // Sample inside the frame, before the browser discards the WebGL drawing buffer.
+        const renderedPeers = () =>
+          page.evaluate(`Promise.all(["A", "B"].map(async label => {
+            const peer = document.getElementById("frame-" + label).contentWindow;
+            const canvas = peer.document.querySelector("#game canvas");
+            if (!peer.engineHot || !canvas) return null;
+            await new Promise(resolve => peer.requestAnimationFrame(resolve));
+            const copy = document.createElement("canvas");
+            copy.width = 32;
+            copy.height = 18;
+            const ctx = copy.getContext("2d");
+            ctx.drawImage(canvas, 0, 0, copy.width, copy.height);
+            const pixels = ctx.getImageData(0, 0, copy.width, copy.height);
+            if (new Set(new Uint32Array(pixels.data.buffer)).size < 2) return null;
+            const gl = canvas.getContext("webgl2");
+            return gl && !gl.isContextLost() ? label : null;
+          }))`);
+        await expect
+          .poll(renderedPeers, { timeout: Math.max(1, admissionDeadline - performance.now()) })
+          .toEqual(["A", "B"]);
+        expect(room.status().peers).toEqual(snapshot);
+      } else {
         const guarded = () =>
           page.evaluate(`(() => {
             const peer = document.getElementById("frame-B").contentWindow;
@@ -154,6 +196,6 @@ test("paired development interrupts a load and starts a new generation with two 
       await navigationSettled;
     }
   }
-  const first = await launch(true);
-  expect(await launch(false)).not.toBe(first);
+  const first = await launch("loading");
+  expect(await launch("recovery")).not.toBe(first);
 }, 150_000);
