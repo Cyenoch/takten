@@ -5,8 +5,7 @@
 
 ### Features
 
-* expand 2D authoring, rendering and gameplay verification ([2d69351](https://github.com/Cyenoch/takten/commit/2d69351bb6ea2fb33a3c57adb325b380ddd4aa4f))
-* expand 2D authoring, rendering and gameplay verification ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+* Batch compatible sprite materials across textures in draw order. Use shader coverage for normals and report what breaks a batch. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
 
 ## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/render-pixi@0.1.0-alpha.7...@takten/render-pixi@0.1.0-alpha.8) (2026-12-29)
 

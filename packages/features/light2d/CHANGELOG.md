@@ -5,8 +5,12 @@
 
 ### Features
 
-* expand 2D authoring, rendering and gameplay verification ([2d69351](https://github.com/Cyenoch/takten/commit/2d69351bb6ea2fb33a3c57adb325b380ddd4aa4f))
-* expand 2D authoring, rendering and gameplay verification ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+* Use `presentationLight2dPlugin` to create lights and occluders in the presentation world. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
+
+### Bug Fixes
+
+* Reserve shadow slots per view for lights that reach visible receivers. Resolve sprite normals in their owning world. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
 
 ## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/light2d@0.1.0-alpha.2...@takten/light2d@0.1.0-alpha.3) (2026-12-22)
 
