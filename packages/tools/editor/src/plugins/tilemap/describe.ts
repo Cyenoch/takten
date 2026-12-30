@@ -34,7 +34,7 @@ export function describePainting(commands: readonly CommandCall[]): string | nul
     const name = file.slice(file.lastIndexOf("/") + 1, -MAP_SUFFIX.length);
     return t.tilemap.deletedLayer(name, index);
   }
-  if (only.name !== "tilemap.paint") return null;
+  if (only.name !== "tilemap.paint" && only.name !== "tilemap.override") return null;
   const { file, layer, rows } = only.input as unknown as Painted;
   const runs = rows.map(({ x, y, tiles }) => ({ x, y, length: lengthOf(tiles) }));
   const cells = runs.reduce((sum, { length }) => sum + length, 0);

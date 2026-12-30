@@ -1,3 +1,4 @@
+export * from "./binding";
 // `@takten/animation/editing`: what an editor needs to show and record clips. Never part of a game.
 import { entitySlot, type EntityId, type World } from "@takten/ecs";
 import { mat2d, type Mat2d } from "@takten/math";
@@ -189,6 +190,7 @@ export function showPose(
   if (world.has(root, SkinSet)) {
     const set = world.getField(root, SkinSet, "set");
     if (set !== 0) dressSkinSet(world, finderOf(world), root, library.skinSetOf(set));
+    world.setField(root, SkinSet, "shown", set);
   }
   solveChains(world, root);
   refreshMatrices(world, root);

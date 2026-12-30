@@ -548,3 +548,31 @@ When a compiled scene needs more entity slots or declared sparse rows than its W
 - **WHEN** the World has enough entity slots for a scene but too few rows for a component shared by several parts
 - **THEN** the operation identifies the component and fires no add listeners
 - **AND** after the caller frees enough rows the complete scene spawns in stable order
+
+### Requirement: Map object bindings to scene instances
+
+Authors SHALL bind source object kinds to prefab variants, typed component initial values, trigger regions, spawn points and cross-region references. Compilation SHALL resolve stable identities before linking and reject ambiguous, invalid or system-owned destinations.
+
+#### Scenario: Connect a key and a gate
+
+- **WHEN** a Tiled chest names a switch in another region or an LDtk spawn points to a destination entity and source order changes
+- **THEN** each instance keeps its authored identity, converted units, local overrides and one valid link after reload
+
+#### Scenario: Review a broken reference
+
+- **WHEN** a referenced object disappears or a property targets a derived field
+- **THEN** the preview names the object, property, prefab field and affected links and keeps the previous playable scene intact
+
+### Requirement: Curve-authored ground and banks
+
+One editable curve SHALL control the edge strip, continuous texture distance, joins, caps, fill and selected physical and navigation profiles of a 2D surface. Edits SHALL preview all affected outputs together and publish as one revision.
+
+#### Scenario: Reshape a hill and riverbank
+
+- **WHEN** an artist inserts a point, drags a tangent, changes a road width and closes a bank
+- **THEN** the editor displays the new edges, fill, collision and walkable limits with stable texture phase at untouched anchors and undo restores all outputs
+
+#### Scenario: Reject a broken outline
+
+- **WHEN** the edit creates a zero-width segment, invalid crossing or failed decomposition
+- **THEN** the tool locates the segment and keeps the previous playable geometry through save and reload

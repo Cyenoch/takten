@@ -434,7 +434,7 @@ Simulation-driven 3D poses SHALL derive from the selected step, authored playbac
 
 ### Requirement: Recordable spatial interaction
 
-A pick SHALL be presentation input. A gameplay action derived from it SHALL enter simulation as a validated, recorded step input with stable game identity or world coordinates. Replay SHALL consume that input at its original boundary independently of renderer availability. Inspection and scrubbing SHALL obey existing live-input suspension.
+A pick SHALL be presentation input. A gameplay action derived from it SHALL enter simulation as a validated, recorded step input with stable game identity or world coordinates. Configured spatial pointer samples SHALL travel with their seat's action bytes. Replay SHALL consume inputs at their original boundary independently of renderer availability. Inspection and scrubbing SHALL obey existing live-input suspension.
 
 #### Scenario: Pick during live play
 
@@ -445,6 +445,21 @@ A pick SHALL be presentation input. A gameplay action derived from it SHALL ente
 
 - **WHEN** a GPU result from live play arrives after a seek or a switch to read-only history
 - **THEN** it cannot enqueue a command into the inspected state or a later live session
+
+#### Scenario: Replay a split-screen shot
+
+- **WHEN** a 900-step two-seat recording includes impulses, missed plane hits and a held portrait, then replays headlessly and after seat reassembly and rollback
+- **THEN** inspectors and gameplay observe matching tagged samples and per-step hashes at every original boundary without a camera query or device input
+
+#### Scenario: Restore an incompatible input history
+
+- **WHEN** a replay, checkpoint, room or tool supplies the wrong spatial mode, canonical plane or layout version
+- **THEN** the consumer identifies expected and received layouts and the need for a matching recording before replacing current state
+
+#### Scenario: Suspend a pending pointer
+
+- **WHEN** live capture is suspended for scrub, a stale sample arrives and the run returns to live play
+- **THEN** the history stays read-only, injected valid action bytes flow through the normal capture boundary and the first live sample uses only the current published view
 
 ### Requirement: Spatial capture provenance
 
@@ -726,3 +741,103 @@ Projects MAY declare scene-derived geometry read by their fixed-step support que
 
 - **WHEN** a display-only property changes and all declared support geometry and other simulation inputs stay identical
 - **THEN** the recording and the current Play capture remain compatible
+
+### Requirement: Independent local players in one authoritative room
+
+A paired playtest SHALL use two real game instances with distinct authenticated sessions, input streams and committed seats on one room incarnation. The developer SHALL see each label, seat, protocol and readiness outside the game. An assignment or protocol mismatch SHALL fail the pair explicitly.
+
+#### Scenario: Control A and B in turn
+
+- **WHEN** a developer starts the pair in one browser profile, moves A, transfers focus while holding a trigger and moves B
+- **THEN** the two views have different authenticated subjects and seats, only the focused actor receives its new input and A releases held actions
+- **AND** both views show the same room and selected protocol and report playing only after their respective baselines and start mappings
+
+#### Scenario: Fail to acquire the second identity
+
+- **WHEN** the second login fails, reuses the first subject or lands in another room
+- **THEN** the pair reports the affected peer and stage, cannot claim two ready players and releases partial resources
+
+### Requirement: Local peer recovery and observation rights
+
+One local participant SHALL be able to disconnect and resume under its original identity while the other continues. Recovery SHALL use ordinary ticket and baseline processing. Remote and synchronized inspection SHALL enforce existing read-only authority on every control path.
+
+#### Scenario: Recover B during a live duel
+
+- **WHEN** B's real connection closes during play and B resumes within grace while A continues moving
+- **THEN** A's seat and progress persist, B sees reconnecting and returns to the original actor and current state through a new connection
+- **AND** B's previous held actions and delayed close callback have no effect on the resumed seat
+
+#### Scenario: Observe a live or historical room
+
+- **WHEN** an observer requests takeover, changes a live input, disconnects a participant or tries to write a historical result
+- **THEN** each action is refused with a reason, read-only observation remains available and the recorded and live room authority is preserved
+
+### Requirement: Development identity isolation from delivered games
+
+The paired launch SHALL keep signing keys in server processes and isolate peer credentials from other views, diagnostics and stored evidence. Only local development SHALL expose the paired page and its controls.
+
+#### Scenario: Inspect output and packaged clients
+
+- **WHEN** the developer captures launch output, a failed admission, a report and release bundles for Web, WeChat and Douyin
+- **THEN** URLs, status, logs and reports disclose no signing keys, tokens or ticket headers and all releases exclude paired controls and loopback routing
+
+### Requirement: Comparable 2D production traces
+
+A run SHALL identify game and content revision, seed, host, device, graphics and physics configuration, input recording and workload boundaries. Reports SHALL pair per-phase counts and P50, P95 and P99 durations with frame, simulation, correction, submission, upload, memory and available GPU evidence.
+
+#### Scenario: Repeat a crowded match
+
+- **WHEN** five warmed runs of at least 600 rendered frames each follow a fixed battle, room transition and restart, with cold startup captured separately
+- **THEN** the report retains the raw samples, first playable input and response, first-use costs, draw breaks, memory peak and comparable distributions by phase and marks missing GPU measurements unavailable
+
+#### Scenario: Detect drift through correction
+
+- **WHEN** compatible JavaScript runtimes run identical Box2D contact, moving platform and network inputs with 0, 1 and 10 steps of correction
+- **THEN** each confirmed step has matching simulation and event evidence or the first divergent step, runtime and affected identity are reported with rerunnable inputs
+
+### Requirement: Action trial replay through corrections
+
+A trial SHALL preserve its input, initial state and action observations through seek and correction. Presentation events SHALL be attributable to an occurrence and repeated inspection SHALL be side-effect free.
+
+#### Scenario: Revisit an impact
+
+- **WHEN** a ten-step correction crosses a multi-hit attack and the same interval is inspected twice
+- **THEN** confirmed hits, damage, target motion and stop length match uninterrupted play, legitimate repeated hits retain distinct identities and audio or camera impulses never double-fire
+
+#### Scenario: Branch an attempted cancel
+
+- **WHEN** the author substitutes one input after a checkpoint and compares trials
+- **THEN** both recordings remain available with the first changed step and outcome and neither trial writes to live saves or services
+
+### Requirement: Bounded remote device traces
+
+An explicitly enabled development session SHALL capture a bounded window of original device frames and matching replay inputs. Frame, step, build, asset revision and device generation SHALL survive delayed delivery, loss and export. Release builds SHALL exclude the capture transport and controls.
+
+#### Scenario: Lose the connection during capture
+
+- **WHEN** a phone disconnects while sending a spike and reconnects after the sample window wraps
+- **THEN** the editor identifies gaps and expired records, retains completed evidence, bounds pending bytes and stops all collection on detach
+
+#### Scenario: Inspect a different build
+
+- **WHEN** a developer opens the trace against changed game code or assets
+- **THEN** the original frame remains inspectable, exact replay is refused and a compatible candidate run is separately labeled
+
+### Requirement: Playable 2D integration campaigns
+
+Each published 2D reference game SHALL include a complete playable loop, failure and retry, a recorded success route, visual checkpoints, a performance workload and a first-divergence report. The public content SHALL run independently of any private production game.
+
+#### Scenario: Survive a cooperative arena
+
+- **WHEN** two players face a projectile wave, change equipment, move behind cover and defeat a boss through a late input and reconnect
+- **THEN** both agree on hits, equipment and rewards, the occlusion and portrait samples match, and a new round drops prior effects and actors
+
+#### Scenario: Cross a pixel platform level
+
+- **WHEN** a player uses buffered jumping, coyote time, a slope, a one-way floor and a moving lift through a camera boundary and correction
+- **THEN** the landing, attack and finish steps reproduce, pixel alignment holds and death returns to the intended checkpoint
+
+#### Scenario: Grow and reload a settlement
+
+- **WHEN** a player expands a map across a chunk edge, redirects at least 100 units, demolishes a crossing and saves before reopening
+- **THEN** the economy, route availability, unit goals and selected UI agree with uninterrupted play and a reachable objective can be completed

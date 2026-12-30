@@ -136,25 +136,35 @@ export function webAudio(options: WebAudioOptions = {}): AudioBackend<never, Ass
 
         let unlocked = false;
         let timelineSuspended = false;
+        let pendingResume: Promise<boolean> | undefined;
         const syncRunning = (resumeAfterSuspend = false) => {
           if (closed) return Promise.resolve(false);
           // A context that already runs needed no gesture (the browser trusts the site).
           if (ctx.state === "running") unlocked = true;
           if (page.hidden || timelineSuspended) {
+            pendingResume = undefined;
             effects.suspendPreparation();
             ctx.suspend().catch(logStateError);
             return Promise.resolve(false);
           }
           if (!unlocked) return Promise.resolve(false);
+          if (pendingResume) return pendingResume;
           // A queued suspend may still report "running" when the user auditions again.
           if (!resumeAfterSuspend && ctx.state === "running") return Promise.resolve(true);
-          return ctx.resume().then(
-            () => !closed && !page.hidden && !timelineSuspended && ctx.state === "running",
+          const resume: Promise<boolean> = ctx.resume().then(
+            () => {
+              if (pendingResume !== resume) return false;
+              pendingResume = undefined;
+              return !closed && !page.hidden && !timelineSuspended && ctx.state === "running";
+            },
             (error) => {
+              if (pendingResume === resume) pendingResume = undefined;
               logStateError(error);
               return false;
             },
           );
+          pendingResume = resume;
+          return resume;
         };
         const unlock = () => {
           if (closed) return;

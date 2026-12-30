@@ -1,0 +1,175 @@
+{
+  "entities": {
+    "camera": {
+      "Camera2D": {
+        "viewHeight": 198
+      },
+      "Transform2D": {
+        "x": 176,
+        "y": 96
+      }
+    },
+    "east-gate": {
+      "overrides": {
+        "body": {
+          "Transform2D": {
+            "rotation": 0,
+            "x": 176,
+            "y": 96
+          }
+        }
+      },
+      "placement": {
+        "baseline": {
+          "body": {
+            "Transform2D": {
+              "rotation": 0,
+              "x": 176,
+              "y": 96
+            }
+          }
+        },
+        "id": "gate",
+        "kind": "map",
+        "source": "assets/maps/east.objects.json"
+      },
+      "prefab": "prefabs/gate"
+    },
+    "east-stash": {
+      "overrides": {
+        "body": {
+          "Transform2D": {
+            "rotation": 0,
+            "x": 300,
+            "y": 96
+          }
+        }
+      },
+      "placement": {
+        "baseline": {
+          "body": {
+            "Transform2D": {
+              "rotation": 0,
+              "x": 300,
+              "y": 96
+            }
+          }
+        },
+        "id": "stash",
+        "kind": "map",
+        "source": "assets/maps/east.objects.json"
+      },
+      "prefab": "prefabs/gilded"
+    },
+    "hall": {
+      "Primitive2D": {
+        "fill": "#193e4aff",
+        "height": 146,
+        "radius": 18,
+        "width": 156,
+        "zIndex": -4
+      },
+      "Transform2D": {
+        "x": 90,
+        "y": 96
+      }
+    },
+    "passage": {
+      "Primitive2D": {
+        "fill": "#244954ff",
+        "height": 54,
+        "radius": 6,
+        "width": 56,
+        "zIndex": -3
+      },
+      "Transform2D": {
+        "x": 176,
+        "y": 96
+      }
+    },
+    "path": {
+      "Primitive2D": {
+        "fill": "#38606aff",
+        "height": 4,
+        "radius": 2,
+        "width": 282,
+        "zIndex": -2
+      },
+      "Transform2D": {
+        "x": 176,
+        "y": 96
+      }
+    },
+    "vault": {
+      "Primitive2D": {
+        "fill": "#284457ff",
+        "height": 146,
+        "radius": 18,
+        "width": 156,
+        "zIndex": -4
+      },
+      "Transform2D": {
+        "x": 262,
+        "y": 96
+      }
+    },
+    "west-hero": {
+      "overrides": {
+        "body": {
+          "Transform2D": {
+            "rotation": 0,
+            "x": 44,
+            "y": 96
+          }
+        }
+      },
+      "placement": {
+        "baseline": {
+          "body": {
+            "Transform2D": {
+              "rotation": 0,
+              "x": 44,
+              "y": 96
+            }
+          }
+        },
+        "id": "hero",
+        "kind": "map",
+        "source": "assets/maps/west.objects.json"
+      },
+      "prefab": "prefabs/spawn"
+    },
+    "west-plate": {
+      "overrides": {
+        "body": {
+          "Plate": {
+            "target": "east-gate"
+          },
+          "Transform2D": {
+            "rotation": 0,
+            "x": 110,
+            "y": 96
+          }
+        }
+      },
+      "placement": {
+        "baseline": {
+          "body": {
+            "Plate": {
+              "target": "east-gate"
+            },
+            "Transform2D": {
+              "rotation": 0,
+              "x": 110,
+              "y": 96
+            }
+          }
+        },
+        "id": "plate",
+        "kind": "map",
+        "source": "assets/maps/west.objects.json"
+      },
+      "prefab": "prefabs/plate"
+    }
+  }
+}

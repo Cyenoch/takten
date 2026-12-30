@@ -16,6 +16,7 @@ export const CHUNK_LIMIT = CELL_LIMIT / CHUNK_SIZE;
 
 /** A map as written in a `*.tilemap.json` file. */
 export interface TilemapDef {
+  readonly imported?: import("./import/revision").MapRevision;
   /** Back to front, where `zIndex` is the same. */
   readonly layers: readonly TilemapLayerDef[];
 }
@@ -296,7 +297,7 @@ export function readLayers<T>(
   r: DataReader,
   chunk: (r: DataReader) => T | undefined,
 ): readonly LayerOf<T>[] {
-  r.only("layers");
+  r.only("layers", "imported");
   return readNamed(
     r,
     (l) => readLayer(l, chunk),

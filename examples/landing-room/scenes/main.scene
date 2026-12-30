@@ -1,0 +1,149 @@
+{
+  "entities": {
+    "camera": {
+      "Transform2D": {
+        "x": 176,
+        "y": 99
+      },
+      "Camera2D": {
+        "active": true,
+        "viewHeight": 198,
+        "pixelSize": 1
+      }
+    },
+    "spawn": {
+      "Transform2D": {
+        "x": 160,
+        "y": 164
+      },
+      "Primitive2D": {
+        "width": 56,
+        "height": 8,
+        "fill": "#76869aff",
+        "smooth": false
+      },
+      "Collider2D": {
+        "halfWidth": 28,
+        "halfHeight": 4,
+        "oneWay": true
+      }
+    },
+    "ledge": {
+      "Transform2D": {
+        "x": 82,
+        "y": 134
+      },
+      "Primitive2D": {
+        "width": 45,
+        "height": 8,
+        "fill": "#55d59eff",
+        "smooth": false
+      },
+      "Collider2D": {
+        "halfWidth": 22.5,
+        "halfHeight": 4,
+        "oneWay": true
+      }
+    },
+    "lift": {
+      "Transform2D": {
+        "x": 241,
+        "y": 134
+      },
+      "Primitive2D": {
+        "width": 44,
+        "height": 8,
+        "fill": "#f1bd54ff",
+        "smooth": false
+      },
+      "Collider2D": {
+        "halfWidth": 22,
+        "halfHeight": 4,
+        "oneWay": true
+      },
+      "RigidBody2D": {
+        "type": "kinematic"
+      },
+      "Velocity2D": {},
+      "Lift": {}
+    },
+    "loft": {
+      "Transform2D": {
+        "x": 282,
+        "y": 71
+      },
+      "Primitive2D": {
+        "width": 48,
+        "height": 8,
+        "fill": "#aa8affff",
+        "smooth": false
+      },
+      "Collider2D": {
+        "halfWidth": 24,
+        "halfHeight": 4,
+        "oneWay": true
+      }
+    },
+    "player": {
+      "Transform2D": {
+        "x": 160,
+        "y": 153
+      },
+      "Primitive2D": {
+        "width": 10,
+        "height": 12,
+        "fill": "#eef6ffff",
+        "smooth": false
+      },
+      "RigidBody2D": {
+        "type": "kinematic"
+      },
+      "Velocity2D": {},
+      "Collider2D": {
+        "halfWidth": 5,
+        "halfHeight": 6
+      },
+      "CharacterController2D": {},
+      "Jumper": {}
+    },
+    "enemy0": {
+      "Transform2D": {
+        "x": 22,
+        "y": 180
+      },
+      "Primitive2D": {
+        "width": 12,
+        "height": 9,
+        "fill": "#ff7068ff",
+        "smooth": false
+      },
+      "Enemy": {}
+    },
+    "enemy1": {
+      "Transform2D": {
+        "x": 116,
+        "y": 180
+      },
+      "Primitive2D": {
+        "width": 12,
+        "height": 9,
+        "fill": "#ff7068ff",
+        "smooth": false
+      },
+      "Enemy": {}
+    },
+    "enemy2": {
+      "Transform2D": {
+        "x": 304,
+        "y": 180
+      },
+      "Primitive2D": {
+        "width": 12,
+        "height": 9,
+        "fill": "#ff7068ff",
+        "smooth": false
+      },
+      "Enemy": {}
+    }
+  }
+}

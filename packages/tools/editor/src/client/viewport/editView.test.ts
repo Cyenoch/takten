@@ -4,10 +4,11 @@ import { animationPlugin, Animations } from "@takten/animation";
 import { compileClip } from "@takten/animation/documents";
 import { showPose } from "@takten/animation/editing";
 import { assetsPlugin } from "@takten/assets";
+import { Camera2D, cameraPlugin } from "@takten/camera";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { defineComponent, f32 } from "@takten/ecs";
-import { DEFAULT_LAYERS, headlessRender, view2D } from "@takten/render";
+import { DEFAULT_LAYERS, headlessRender, Render } from "@takten/render";
 import {
   ComponentRegistry,
   compileScene,
@@ -17,7 +18,7 @@ import {
 } from "@takten/scene";
 import { Text2D, fixedGlyphs, textPlugin, textString } from "@takten/text";
 import { authoring as textAuthoring } from "@takten/text/authoring";
-import { transformPlugin } from "@takten/transform";
+import { addTransform, transformPlugin } from "@takten/transform";
 import { authoring as transformAuthoring } from "@takten/transform/authoring";
 import { Effect } from "effect";
 
@@ -388,6 +389,26 @@ describe("EditView ergonomics & lifecycle guards", () => {
     return { view, container: fullContainer, win, panCalls };
   }
 
+  test("a handle tag stays open for its controls and closes on focus loss", () => {
+    const { view, container, win } = makeFakeEditView();
+    const input = {};
+    const values = {
+      shown: "point" as string | null,
+      set(next: { shown: string | null }) {
+        this.shown = next.shown;
+      },
+    };
+    view["values"] = values;
+    view["valuesBox"] = { contains: (node: unknown) => node === input };
+    container.dispatch("blur", { currentTarget: container, relatedTarget: input });
+    expect(values.shown).toBe("point");
+    win.dispatch("blur");
+    expect(values.shown).toBeNull();
+    values.shown = "point";
+    container.dispatch("blur", { currentTarget: container, relatedTarget: {} });
+    expect(values.shown).toBeNull();
+  });
+
   test("cancelGesture resets cursor and window/container blur cancels active Alt+Drag gesture", () => {
     const { view, container, win } = makeFakeEditView();
     let cancelled = 0;
@@ -591,26 +612,23 @@ describe("EditView ergonomics & lifecycle guards", () => {
     let screenLayerTransform:
       { a: number; b: number; c: number; d: number; tx: number; ty: number } | undefined;
     let screenLayersHidden = false;
-    // What the game's camera shows on the editor's canvas this frame: centred on (100, 50), canvas-sized.
-    const gameView = view2D({
-      x: 100,
-      y: 50,
-      zoom: 1,
-      rotation: 0,
-      viewport: { x: 0, y: 0, width: 1000, height: 800 },
-      clearColor: 0x18181b,
-      camera: 7 as never,
-    });
-    // The same camera on the screen the game runs at (`viewSize` 1280x720), as the brackets show it.
-    const atViewSize = view2D({
-      x: 100,
-      y: 50,
-      zoom: 1,
-      rotation: 0,
-      viewport: { x: 0, y: 0, width: 1280, height: 720 },
-      clearColor: 0x18181b,
-      camera: 7 as never,
-    });
+    const app = buildTestApp(
+      createApp({ maxEntities: 8, presentationEntities: 8 })
+        .use(transformPlugin)
+        .use(cameraPlugin)
+        .use(headlessRender({ size: { width: 1000, height: 800, pixelRatio: 1 } })),
+    );
+    // Both Worlds have a camera with the same ID. The presentation camera owns the canvas.
+    const other = app.world.spawn();
+    addTransform(app.world, other, { x: -500 });
+    app.world.add(other, Camera2D);
+    app.world.flush();
+    const shown = app.presentation.spawn();
+    expect(shown).toBe(other);
+    addTransform(app.presentation, shown, { x: 100, y: 50 });
+    app.presentation.add(shown, Camera2D, { clearColor: 0x18181b });
+    app.frame(0);
+    const gameView = app.get(Render).views[0]!;
     let viewsSet: unknown[] = [gameView];
     const fakeRender = {
       debug,
@@ -682,7 +700,7 @@ describe("EditView ergonomics & lifecycle guards", () => {
       },
       values: { state: { dragging: false } },
       interactions: () => [],
-      gameView: () => atViewSize,
+      app,
     });
     Object.defineProperty(view, "pixel", {
       get: () => 1 / camera.state.zoom,

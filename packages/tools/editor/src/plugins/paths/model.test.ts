@@ -1,9 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { mat2d, sampleCurve2d } from "@takten/math";
+import { EditSession } from "@takten/commands";
+import { authoring, pathKind } from "@takten/path/authoring";
+import { ComponentRegistry } from "@takten/scene";
+import { authoring as transform } from "@takten/transform/authoring";
+import { previewTerrain } from "@takten/path/edit";
 import type { PathDef } from "@takten/path";
 
 import {
+  asDataRoot,
+  NEW_PATH,
   bakedCurve,
+  terrainPath,
+  TERRAIN_TEMPLATES,
   freeCopyFile,
   markerAt,
   pathValueName,
@@ -116,4 +125,80 @@ describe("path editor model", () => {
       unit: "steps",
     });
   });
+});
+
+test("terrain templates and conversions keep the source controls, markers and shared settings", () => {
+  const hill = {
+    ...TERRAIN_TEMPLATES.hill,
+    markers: CURVED.markers!,
+    terrain: { kind: "hill", width: 16, repeat: 48, joint: "round", baseY: 120 },
+  } as const;
+  const road = terrainPath(hill, "road");
+  expect(road.points).toEqual(hill.points);
+  expect(road.markers).toEqual(hill.markers);
+  expect(road.terrain).toEqual({ kind: "road", width: 16, repeat: 48, joint: "round" });
+  expect(previewTerrain(road)?.navigation.polygons).toHaveLength(1);
+  const bank = terrainPath(
+    { ...road, terrain: { ...road.terrain!, kind: "road", endWidth: 24, cap: "butt" } },
+    "bank",
+  );
+  expect(bank.closed).toBe(true);
+  expect(previewTerrain(bank)?.colliders.length).toBeGreaterThan(0);
+  const open = terrainPath(bank, "hill");
+  expect(Boolean(open.closed)).toBe(false);
+  expect(previewTerrain(open)?.edge).toBeDefined();
+  for (const template of Object.values(TERRAIN_TEMPLATES)) {
+    for (const kind of ["road", "bank", "hill"] as const) {
+      expect(previewTerrain(terrainPath(template, kind))?.fill.indices.length).toBeGreaterThan(0);
+    }
+  }
+});
+
+test("the final path revision must support its consumers, including across undo and scene-only edits", () => {
+  const registry = new ComponentRegistry({ names: { layer: ["ground"] } }).use(
+    transform,
+    authoring,
+  );
+  const file = "scenes/hill.scene";
+  const path = "paths/slope.path.json";
+  const dataFile = "art/" + path;
+  const session = new EditSession({
+    registry,
+    documents: new Map(),
+    kinds: [pathKind],
+    assetsDir: "art",
+  });
+  const write = (file: string, document: unknown) => ({
+    name: "document.write",
+    input: { file, document },
+  });
+  const assign = {
+    name: "component.set",
+    input: { file, entity: "land", component: "PathTerrain2D", fields: { path } },
+  };
+  const user = "user:artist";
+  session.runBatch(
+    [
+      write(dataFile, NEW_PATH),
+      write(file, {
+        entities: {
+          land: { Transform2D: {}, PathTerrain2D: {} },
+          rider: { Transform2D: {}, PathFollow: { path } },
+        },
+      }),
+    ],
+    user,
+  );
+  expect(() => session.runBatch([assign], user, { label: "bind" })).toThrow(/terrain profile/);
+  const hill = write(dataFile, TERRAIN_TEMPLATES.hill);
+  session.runBatch([assign, hill], user);
+  expect(() => session.run("document.write", write(dataFile, NEW_PATH).input, user)).toThrow(
+    /terrain profile/,
+  );
+  expect(session.data.get(dataFile)).toEqual(asDataRoot(TERRAIN_TEMPLATES.hill));
+  session.undo(user);
+  expect(session.data.get(dataFile)).toEqual(asDataRoot(NEW_PATH));
+  session.run(hill.name, hill.input, user);
+  session.run(assign.name, assign.input, "user:second");
+  expect(() => session.undo(user)).toThrow(/terrain profile/);
 });

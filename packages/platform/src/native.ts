@@ -28,7 +28,7 @@ import {
   NO_AUDIO_INTERRUPTION,
   sameViewport,
 } from "./shared";
-import { createSocket, createSocketSet, type SocketSink, type SocketTransport } from "./socket";
+import { browserSocket, createSocket, createSocketSet } from "./socket";
 import {
   Platform,
   type DeviceTier,
@@ -1464,27 +1464,6 @@ function createNativeClock(beforeFrame: () => void): UncappedClock {
   };
 }
 
-function browserStyleSocket(
-  url: string,
-  protocols: readonly string[],
-): (sink: SocketSink) => SocketTransport {
-  return (sink) => {
-    const socket = new WebSocket(url, [...protocols]);
-    socket.binaryType = "arraybuffer";
-    socket.onopen = () => sink.opened(socket.protocol);
-    socket.onmessage = ({ data }: MessageEvent<ArrayBuffer | string>) => sink.message(data);
-    socket.onerror = () => sink.failed("");
-    socket.onclose = ({ code, reason }) => sink.closed(code, reason);
-    return {
-      get bufferedAmount() {
-        return socket.bufferedAmount;
-      },
-      send: (data) => socket.send(data),
-      close: (code, reason) => socket.close(code, reason),
-    };
-  };
-}
-
 export interface NativePlatformOptions {
   /** Compiled modules and their readable Bun files, keyed by logical package path. */
   readonly wasm?: ReadonlyMap<
@@ -1960,7 +1939,7 @@ export function nativePlatform(
         },
         connectSocket: (url, { protocols = [] } = {}) =>
           Effect.acquireRelease(
-            Effect.sync(() => sockets.add(createSocket(url, browserStyleSocket(url, protocols)))),
+            Effect.sync(() => sockets.add(createSocket(url, browserSocket(url, protocols)))),
             (socket) => Effect.sync(() => socket.shutdown()),
           ),
         getViewport: () => viewport,

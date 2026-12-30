@@ -1,7 +1,8 @@
-import { existsSync, lstatSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { lockProject } from "@takten/session";
+import { publishImport, recoverImport, type Output } from "../publish";
 import { basename, join, posix, relative, resolve } from "node:path";
-import { BuildServiceKey, type OwnedFileInfo, type RecordImport } from "@takten/build";
+import { BuildServiceKey, type OwnedFileInfo } from "@takten/build";
 import { isObject, stringifyCanonical, type JsonObject } from "@takten/scene";
 import {
   assertWritable,
@@ -11,9 +12,7 @@ import {
   matchesAny,
   problemFile,
   ProblemError,
-  removeUnchanged,
   spellingOnDisk,
-  writeIfChanged,
   type Problem,
   type Project,
 } from "@takten/tools-host";
@@ -28,7 +27,7 @@ import {
   unlinkConfinedSymlink,
   untilUnchanged,
 } from "../importFiles";
-import { clipDocument, hasAdditions, importOf, withoutPlace } from "./clip";
+import { clipDocument, hasAdditions, importOf } from "./clip";
 import { readDrawing, type Drawing } from "./drawing";
 
 const CLIP = ".clip.json";
@@ -75,17 +74,13 @@ function foldersOf(picture: string, folder: string): string[] {
 const OWN_PICTURE = /(?:^|\/)\d+\.png$/;
 const IN_DRAWING = /^(.+?\.(?:ase|aseprite))\/(?:.+\/)?\d+\.png$/;
 
-/**
- * Brings the files of one drawing up to date. What is refused is refused before anything is written. If somebody saves
- * meanwhile or the disk is full, a part can be written already, and the next import goes on from there.
- */
-async function writeDrawing(
+/** Calculate every clip and picture before publishing a revision. */
+async function prepareDrawing(
   project: Project,
   source: string,
   drawing: Drawing,
   isGone: (picture: string) => boolean,
-  record?: RecordImport,
-): Promise<void> {
+) {
   const { assetsDir } = project;
   const { folder, pictures, clips } = drawing;
   const dir = join(assetsDir, folder);
@@ -118,40 +113,43 @@ async function writeDrawing(
     const file = join(assetsDir, path);
     const expected = existsSync(file) ? await Bun.file(file).text() : null;
     const previous = expected === null ? {} : parseClip(project, file, expected).doc;
-    for (const { path: at, message } of withoutPlace(clip, previous, isGone)) {
+    const { document, conflicts } = clipDocument(clip, previous, isGone);
+    for (const { path: at, message } of conflicts) {
       refusals.push(problemIn(project, file, message, at));
     }
-    documents.push({ file, text: stringifyCanonical(clipDocument(clip, previous)), expected });
+    documents.push({ file, text: stringifyCanonical(document), expected });
   }
   if (refusals.length > 0) throw refusedError(name, refusals);
   for (const { file, text } of documents) await assertWritable(file, text);
   for (const [path, png] of pictures) await assertWritable(join(assetsDir, path), png);
 
   const folders = new Set([...pictures.keys()].flatMap((path) => foldersOf(path, folder)));
-  for (const path of [...folders, ...clips.keys()]) takeSpelling(assetsDir, path, record);
-  for (const { file, text, expected } of documents) {
-    if ((await writeIfChanged(file, text, { expected })) !== "unchanged") {
-      record?.({ file, content: text, expected });
-    }
-  }
+  const pathOf = (file: string) => relative(project.root, file).replaceAll("\\", "/");
+  const outputs: Output[] = documents.map(({ file, text, expected }) => ({
+    path: pathOf(file),
+    before: expected,
+    after: text,
+  }));
+  const links: { file: string; target: string }[] = [];
   for (const { file, text, linkTarget } of gone) {
-    if (linkTarget !== undefined) unlinkConfinedSymlink(assetsDir, file, linkTarget);
-    else {
-      removeUnchanged(file, text);
-      record?.({ file, content: null, expected: text });
-    }
+    if (linkTarget !== undefined) links.push({ file, target: linkTarget });
+    else outputs.push({ path: pathOf(file), before: text, after: null });
   }
   for (const [path, png] of pictures) {
     const file = join(assetsDir, path);
-    if ((await writeIfChanged(file, png)) !== "unchanged") record?.({ file, content: png });
+    const before = existsSync(file) ? readFileSync(file) : null;
+    outputs.push({ path: pathOf(file), before, after: png });
   }
+  const existingPictures = new Set(
+    [...pictures.keys()].map((path) => spellingOnDisk(assetsDir, path) ?? path),
+  );
   for (const picture of filesIn(dir, "**/*.png")) {
-    if (OWN_PICTURE.test(picture) && !pictures.has(`${folder}/${picture}`)) {
+    if (OWN_PICTURE.test(picture) && !existingPictures.has(folder + "/" + picture)) {
       const file = join(dir, picture);
-      await rm(file);
-      record?.({ file, content: null });
+      outputs.push({ path: pathOf(file), before: readFileSync(file), after: null });
     }
   }
+  return { outputs, links, spellings: [...folders, ...clips.keys()] };
 }
 
 /** A drawing that is gone or has another name leaves its clips behind, with what was added to them. */
@@ -187,83 +185,124 @@ export const asepritePlugin = definePlugin({
         yield* build.before(
           "aseprite",
           async (project, record) => {
-            const dir = resolve(project.root, from);
-            if (!existsSync(dir)) {
-              throw new Error(
-                `[aseprite] ${configFile(project.root)}: "from" is ${from}, but ${dir} does not exist`,
-              );
-            }
-            if (!relative(project.assetsDir, dir).startsWith("..")) {
-              throw new Error(
-                `[aseprite] ${dir} is in the assets folder, so the drawings would ship`,
-              );
-            }
-            const sources = filesIn(dir, "**/*.{ase,aseprite}");
-            const unused = separate.filter((glob) => !sources.some((s) => matchesAny([glob], s)));
-            if (unused.length > 0) {
-              throw new Error(`[aseprite] no drawing in ${dir} matches "${unused.join('", "')}"`);
-            }
-            const next: typeof known = new Map();
-            for (const source of sources) {
-              const file = join(dir, source);
-              try {
-                const bytes = await Bun.file(file).bytes();
-                const hash = Bun.SHA256.hash(bytes, "hex");
-                const apart = matchesAny(separate, source);
-                const before = known.get(source);
-                const drawing =
-                  before?.hash === hash ? before.drawing : await readDrawing(bytes, source, apart);
-                next.set(source, { hash, drawing });
-              } catch (cause) {
-                throw new Error(`[aseprite] ${file}: ${(cause as Error).message}`, { cause });
-              }
-            }
-            known = next;
-            const inProject = (file: string) => relative(project.root, file).replaceAll("\\", "/");
-            reasons = new Map(
-              [...known].flatMap(([source, { drawing }]): [string, OwnedFileInfo][] => {
-                const own = inProject(join(dir, source));
-                const made = [...drawing.pictures.keys(), ...drawing.clips.keys()];
-                return [
-                  [own, { kind: "source-of-generated", tool: "aseprite" }],
-                  ...made.map((path): [string, OwnedFileInfo] => [
-                    inProject(join(project.assetsDir, path)),
-                    { kind: "generated-from", source: own, tool: "aseprite" },
-                  ]),
-                ];
-              }),
-            );
             const { assetsDir } = project;
-            // Where upper and lower case are the same, a folder can still have the old name here.
-            const folders = new Set(
-              sources.map((source) => spellingOnDisk(assetsDir, source) ?? source),
-            );
-            await assertNoneLeft(project, folders);
-            const pictures = new Set(
-              [...known.values()].flatMap(({ drawing }) => [...drawing.pictures.keys()]),
-            );
-            /** Those of a drawing that is gone or has another name are only there if somebody kept them. */
-            const isGone = (text: string) => {
-              const [path = ""] = text.split("#");
-              const folder = IN_DRAWING.exec(path)?.[1];
-              if (folder === undefined || pictures.has(path)) return false;
-              return folders.has(folder) || spellingOnDisk(assetsDir, path) !== path;
+            const inProject = (file: string) => relative(project.root, file).replaceAll("\\", "/");
+            const prefix = inProject(assetsDir) + "/";
+            const revision = {
+              root: project.root,
+              journal: "aseprite-recovery.json" as const,
+              accepts: (path: string) =>
+                path.startsWith(prefix) &&
+                /\.(ase|aseprite)\/(?:[^/]+\.clip\.json|(?:.+\/)?\d+\.png)$/.test(path),
             };
-            const refusals: Problem[] = [];
-            for (const [source, { drawing }] of known) {
-              const file = join(dir, source);
-              try {
-                await untilUnchanged(() =>
-                  writeDrawing(project, inProject(file), drawing, isGone, record),
+            const release = await lockProject(project.root, 30000, undefined, "imports");
+            try {
+              await recoverImport(revision);
+              const dir = resolve(project.root, from);
+              if (!existsSync(dir)) {
+                throw new Error(
+                  `[aseprite] ${configFile(project.root)}: "from" is ${from}, but ${dir} does not exist`,
                 );
-              } catch (cause) {
-                if (!(cause instanceof ProblemError)) {
+              }
+              if (!relative(project.assetsDir, dir).startsWith("..")) {
+                throw new Error(
+                  `[aseprite] ${dir} is in the assets folder, so the drawings would ship`,
+                );
+              }
+              const sources = filesIn(dir, "**/*.{ase,aseprite}");
+              const unused = separate.filter((glob) => !sources.some((s) => matchesAny([glob], s)));
+              if (unused.length > 0) {
+                throw new Error(`[aseprite] no drawing in ${dir} matches "${unused.join('", "')}"`);
+              }
+              const next: typeof known = new Map();
+              for (const source of sources) {
+                const file = join(dir, source);
+                try {
+                  const bytes = await Bun.file(file).bytes();
+                  const hash = Bun.SHA256.hash(bytes, "hex");
+                  const apart = matchesAny(separate, source);
+                  const before = known.get(source);
+                  const drawing =
+                    before?.hash === hash
+                      ? before.drawing
+                      : await readDrawing(bytes, source, apart);
+                  next.set(source, { hash, drawing });
+                } catch (cause) {
                   throw new Error(`[aseprite] ${file}: ${(cause as Error).message}`, { cause });
                 }
-                refusals.push(...cause.problems);
               }
+              reasons = new Map(
+                [...next].flatMap(([source, { drawing }]): [string, OwnedFileInfo][] => {
+                  const own = inProject(join(dir, source));
+                  const made = [...drawing.pictures.keys(), ...drawing.clips.keys()];
+                  return [
+                    [own, { kind: "source-of-generated", tool: "aseprite" }],
+                    ...made.map((path): [string, OwnedFileInfo] => [
+                      inProject(join(project.assetsDir, path)),
+                      { kind: "generated-from", source: own, tool: "aseprite" },
+                    ]),
+                  ];
+                }),
+              );
+              // Where upper and lower case are the same, a folder can still have the old name here.
+              const folders = new Set(
+                sources.map((source) => spellingOnDisk(assetsDir, source) ?? source),
+              );
+              const pictures = new Set(
+                [...next.values()].flatMap(({ drawing }) => [...drawing.pictures.keys()]),
+              );
+              /** Those of a drawing that is gone or has another name are only there if somebody kept them. */
+              const isGone = (text: string) => {
+                const [path = "", slice] = text.split("#");
+                const folder = IN_DRAWING.exec(path)?.[1];
+                if (folder === undefined) return false;
+                if (pictures.has(path))
+                  return (
+                    slice?.startsWith("slice=") === true &&
+                    !next.get(folder)?.drawing.slices[slice.slice(6)]?.[path]
+                  );
+                return folders.has(folder) || spellingOnDisk(assetsDir, path) !== path;
+              };
+              const verify = () => {
+                for (const [source, { hash }] of next) {
+                  if (Bun.SHA256.hash(readFileSync(join(dir, source)), "hex") !== hash)
+                    throw new Error(source + " changed during import. Review the new drawing.");
+                }
+              };
+              await assertNoneLeft(project, folders);
+              await untilUnchanged(async () => {
+                const plans = [];
+                const refusals: Problem[] = [];
+                for (const [source, { drawing }] of next) {
+                  const file = join(dir, source);
+                  try {
+                    plans.push(await prepareDrawing(project, inProject(file), drawing, isGone));
+                  } catch (cause) {
+                    if (cause instanceof FileChangedError) throw cause;
+                    if (!(cause instanceof ProblemError))
+                      throw new Error("[aseprite] " + file + ": " + (cause as Error).message, {
+                        cause,
+                      });
+                    refusals.push(...cause.problems);
+                  }
+                }
+                if (refusals.length) throw refusedError(name, refusals);
+                for (const { spellings } of plans)
+                  for (const path of spellings) takeSpelling(assetsDir, path, record);
+                await publishImport(
+                  revision,
+                  plans.flatMap((p) => p.outputs),
+                  verify,
+                  record,
+                );
+                for (const { links } of plans)
+                  for (const { file, target } of links)
+                    unlinkConfinedSymlink(assetsDir, file, target);
+              });
+              known = next;
+            } finally {
+              release();
             }
-            if (refusals.length > 0) throw refusedError(name, refusals);
           },
           {
             inputs: ["code", "documents", "assetPaths", "assetContent"],

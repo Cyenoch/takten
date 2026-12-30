@@ -378,6 +378,24 @@ export function readTileSet(r: DataReader): TileSetDef {
   const head = readObject<TileSetDef>(
     r,
     {
+      imported: (v) => {
+        v.only("format", "sources", "markers", "localTextures", "baseline");
+        const ids = (key: string) =>
+          v
+            .at(key)
+            .list()
+            .map((id) => id.integer(1, MAX_SOURCES));
+        return {
+          format: v.at("format").oneOf(["tiled", "ldtk"]),
+          sources: v
+            .at("sources")
+            .list()
+            .map((s) => s.string()),
+          markers: ids("markers"),
+          localTextures: ids("localTextures"),
+          baseline: v.at("baseline").integer(0, 0xffffffff),
+        };
+      },
       grid: () => grid,
       sources: () => ({}),
       nextSource: (v) => v.integer(1, MAX_SOURCES + 1),

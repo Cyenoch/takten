@@ -1,15 +1,39 @@
-import { readerKind } from "@takten/commands";
+import { getData, readerKind } from "@takten/commands";
 import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
 import { Transform2D } from "@takten/transform";
 
-import { PATH_LOOP, PATH_ONCE, PATH_PING_PONG, PathFollow } from "./index";
+import { PATH_LOOP, PATH_ONCE, PATH_PING_PONG, PathFollow, PathTerrain2D } from "./index";
 import { readPath } from "./paths";
 
 /** Makes path files editable: list it in the `dataKinds` of the project. */
-export const pathKind = readerKind({ suffix: ".path.json", read: readPath });
+export const pathKind = readerKind({
+  suffix: ".path.json",
+  read: readPath,
+  assetIssues: {
+    "PathTerrain2D.path": (data) =>
+      getData(data, ["terrain"])
+        ? undefined
+        : "Choose a path with a terrain profile or set its surface in Assets.",
+  },
+});
 
 export const authoring = defineBuiltinAuthoring({
+  internal: ["PathTerrainPart"],
   components: [
+    [
+      PathTerrain2D,
+      {
+        title: { "zh-CN": "曲线地形", en: "Path Terrain" },
+        fields: {
+          path: { asset: "path", inSteps: true, title: { "zh-CN": "路径" } },
+          fillTexture: { asset: "texture", inSteps: false, title: { "zh-CN": "填充贴图" } },
+          edgeTexture: { asset: "texture", inSteps: false, title: { "zh-CN": "边缘贴图" } },
+          fillTint: { color: true, title: { "zh-CN": "填充色" } },
+          edgeTint: { color: true, title: { "zh-CN": "边缘色" } },
+          layer: { names: "layer" },
+        },
+      },
+    ],
     [
       PathFollow,
       {
@@ -49,6 +73,15 @@ export const authoring = defineBuiltinAuthoring({
     ],
   ],
   presets: [
+    definePreset({
+      id: "path/terrain",
+      title: { "zh-CN": "曲线地形", en: "Path Terrain" },
+      category: "graphics",
+      components: [
+        [Transform2D, {}],
+        [PathTerrain2D, {}],
+      ],
+    }),
     definePreset({
       id: "path/follower",
       title: { "zh-CN": "沿路径移动" },

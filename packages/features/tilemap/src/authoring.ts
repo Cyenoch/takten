@@ -1,16 +1,20 @@
-import type { DataKind } from "@takten/commands";
+import { CommandError, type DataKind } from "@takten/commands";
 import { MAX_AREAS } from "@takten/navigation";
 import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
 import { Transform2D } from "@takten/transform";
 
 import { TileFocus, TileLayer, TileNavigation, type TilemapGenerators } from "./index";
 
-import { applyMapRules, paintTiles } from "./editing/commands";
+import { sourceFingerprint } from "./import/keep";
+import type { TileSetDef } from "./tilesetDef";
+import { checkMapWrite, detachMap, importSource } from "./editing/imported";
+import { applyMapRules, paintTiles, overrideTiles } from "./editing/commands";
 import { generatedMapEditing } from "./editing/conversion";
 import { addTileLayerCommand, createMapCommand, createTilesetCommand } from "./editing/create";
 import { tilemapKind as baseTilemapKind, tilesetKind as baseTilesetKind } from "./editing/kinds";
 import { deleteTileLayer, moveTileLayer } from "./editing/layers";
 
+export { mapObjectsKind, mapObjectsKindWithBindings, type LevelPlan } from "./editing/objects";
 export { applyMapRules, paintTiles } from "./editing/commands";
 export { addTileLayerCommand, createMapCommand, createTilesetCommand } from "./editing/create";
 export { deleteTileLayer, moveTileLayer } from "./editing/layers";
@@ -18,6 +22,30 @@ export { deleteTileLayer, moveTileLayer } from "./editing/layers";
 /** Makes tile sets editable, with `tilemap.createTileset`: list it in `dataKinds` of `src/authoring.ts`. */
 export const tilesetKind = {
   ...baseTilesetKind,
+  importSource(data) {
+    const owner = (data as unknown as TileSetDef).imported?.sources[0];
+    return owner ? { owner, commands: ["data.set"] } : undefined;
+  },
+  checkWrite(file, before, after) {
+    const set = before as unknown as TileSetDef | undefined;
+    const next = after as unknown as TileSetDef | undefined;
+    if (!set?.imported) return;
+    if (
+      next?.imported === set.imported &&
+      sourceFingerprint(next, set.imported) === sourceFingerprint(set, set.imported)
+    )
+      return;
+    const message =
+      file +
+      " contains source-owned atlas data from " +
+      set.imported.sources.join(", ") +
+      ". Change it there or detach the map first.";
+    throw new CommandError({
+      code: "NOT_ALLOWED",
+      message,
+      issues: [{ file, path: "/sources", message }],
+    });
+  },
   commands: [createTilesetCommand],
 } satisfies DataKind;
 
@@ -27,7 +55,10 @@ export const tilesetKind = {
  */
 export const tilemapKind = {
   ...baseTilemapKind,
-  commands: [paintTiles, moveTileLayer, deleteTileLayer],
+  checkWrite: checkMapWrite,
+  importSource,
+  importCommands: [overrideTiles.name, detachMap.name],
+  commands: [paintTiles, moveTileLayer, deleteTileLayer, overrideTiles, detachMap],
 } satisfies DataKind;
 
 /** Register in place of tilemapKind together with tilesetKind, using the runtime's generators. */

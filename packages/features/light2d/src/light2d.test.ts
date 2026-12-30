@@ -251,6 +251,54 @@ describe("shadows", () => {
     expect(atlas.computed).toBe(3);
   });
 
+  test("another view and lamps beyond a corner cannot take a visible lamp's last row", () => {
+    const { world, spawn, lighting, atlas } = setup();
+    world.add(spawn(10, 0), LightOccluder2D, square(5));
+    world.add(spawn(0, 0), PointLight2D, { castShadows: true, range: 100, layerMask: GROUND });
+    for (let i = 0; i < atlas.rows; i++) {
+      world.add(spawn(470, 370), PointLight2D, {
+        castShadows: true,
+        range: 90,
+        layerMask: GROUND,
+        energy: 2,
+      });
+      world.add(spawn(0, 0), PointLight2D, { castShadows: true, range: 150, layerMask: ACTORS });
+    }
+    lighting.update(1, "medium");
+    const view = viewAt(0, 0);
+    lighting.forView({ ...view, layerMask: ACTORS });
+    const lamp = lighting.forView({ ...view, layerMask: GROUND })?.[0]?.batches[0];
+    expect(lamp?.count).toBe(1);
+    expect(lamp?.data[13]).toBeGreaterThanOrEqual(0);
+  });
+
+  test("only cones reaching the viewport compete for shadows, even across a clipped edge", () => {
+    const { world, spawn, lighting } = setup();
+    world.add(spawn(0, 0), PointLight2D, { range: 100, castShadows: true });
+    for (let i = 0; i < 16; i++)
+      world.add(spawn(410, 0), PointLight2D, {
+        range: 180,
+        energy: 2,
+        cone: Math.PI / 3,
+        castShadows: true,
+      });
+    world.add(spawn(410, 0, Math.PI), PointLight2D, { range: 180, cone: 0.01, castShadows: true });
+    world.add(spawn(410, 0, Math.PI / 2), PointLight2D, {
+      range: 180,
+      cone: Math.PI / 3,
+      castShadows: true,
+    });
+    world.add(spawn(410, 0, Math.PI / 2), PointLight2D, {
+      range: 15,
+      cone: Math.PI / 3,
+      castShadows: true,
+    });
+    lighting.update(1, "low");
+    const lamps = lighting.forView(viewAt(0, 0))?.[0]?.batches[0];
+    expect(lamps?.count).toBe(3);
+    expect(lamps?.data[13]).toBeGreaterThanOrEqual(0);
+  });
+
   test("with more lights than rows, the weakest shine without a shadow", () => {
     const { world, spawn, groups, atlas } = setup();
     world.add(spawn(0, 100), LightOccluder2D, square(10));

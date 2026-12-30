@@ -4,7 +4,16 @@ import type { GridDef } from "./grid";
  * A tile set as written in a `*.tileset.json` file or in code. Pixel coordinates of shapes are relative to the centre
  * of the cell, y down. Shapes turn with the picture when a cell is flipped.
  */
+export interface TileSetImport {
+  readonly format: "tiled" | "ldtk";
+  readonly sources: readonly string[];
+  readonly markers: readonly number[];
+  readonly localTextures: readonly number[];
+  readonly baseline: number;
+}
+
 export interface TileSetDef {
+  readonly imported?: TileSetImport;
   readonly grid: GridDef;
   /** Atlas images by id, "1" to "255". Maps store the id, so never reuse one. */
   readonly sources: Readonly<Record<string, SourceDef>>;

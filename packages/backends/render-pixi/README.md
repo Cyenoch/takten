@@ -10,6 +10,28 @@ This backend implements [`@takten/render`](https://github.com/Cyenoch/takten/tre
 - **A steady frame makes no GPU objects.** On WebGPU the image files of a batch are a bind group, and Pixi numbers them in the order in which they are drawn. Here every file has a place that stays, in a table of as many as a shader can read (`src/textureTables.ts`), and a batch uses any table that has its files. So another order, or fewer of the files, needs no new one. A batch that shows what another camera drew does not use the tables, because WebGPU forbids binding what is being drawn to; there a new order still makes a bind group.
 - **Shaders are compiled ahead** by `render.prepare()`, see below.
 
+## Ordered sprite materials
+
+Opt in on a `ShaderDef` with `spriteBatch: "mixed"` for a local treatment such as opacity or a cutout. Use up to 16 floats across scalar and vector parameters. The ordinary treatment samples the source directly. Both paths apply per-sprite tint, opacity and hit flash. A signed, one-based source slot shares an attribute with the shader clock, preserving the 16-attribute limit. Pixi supplies the device sampler limit. The source selector uses at most eight samplers. The renderer reserves one more for the material map and another for the normal texture in the surface pass. Each binding has its own sampler.
+
+Plain sprites between compatible normal-blend treatments in the same parent can join their draw. The renderer keeps the sorted order. It leaves the leading and trailing stretches of ordinary sprites in the standard batcher. Independent programs, different auxiliary maps, camera targets, blend modes and clip groups retain their draw boundaries. Program and map edits invalidate the affected instructions on the next frame.
+
+The normal pass reuses the sprite instance layout, with surface strength, specular response and opacity in place of the two packed colours. It uses the same per-instance parameters and time. An auxiliary map or normal texture change starts a new run. Normal meshes already contain world positions, so their WebGPU shaders need only the global transform. The pool keeps the peak number of surface sprites across all views of the previous frame.
+
+Request a [frame diagnostic](../../render/README.md#numbers-and-parts-for-tools) and inspect `batchBreaks`. Locate a submission using `view` (camera, world, seat and optional destination), `passId` and zero-based `drawIndex`. For ECS sprites the first submitted sprite provides its full `entity`, `world`, `texture` handle and `material` name. `sourceSlots` reports available bindings. `ineligible` identifies an independent program, a parameter-capacity fallback or a target read.
+
+| Reason                                      | Boundary                                                              |
+| ------------------------------------------- | --------------------------------------------------------------------- |
+| `initial`, `render_target_switch`           | First draw of a pass or a different destination                       |
+| `texture_limit`, `texture_sampling`         | Source capacity or incompatible alpha convention                      |
+| `material_map`, `target_read`               | Auxiliary image change or completed camera texture                    |
+| `shader_change`, `pipeline_switch`          | New program, topology or rendering pipe                               |
+| `blend_mode`, `non_opaque_additive`         | Blend change or separate additive run on a transparent target         |
+| `mask_switch`, `fading_group_filter`        | Mask operation or isolated fading group                               |
+| `instance_limit`, `material_over_16_floats` | Uniform block chunk or large material submitted through the mesh path |
+
+Run `bun packages/backends/render-pixi/pixels/run.ts work-` with and without `--webgpu`. In WebKit, the 1280 × 720 scene with 4,000 moving sprites, 2,000 particles and bloom took 14 calls on both backends for 500 consecutive treatments, every eighth sprite, 2,000 single-source treatments and 2,000 alternating between two sources. The independent program controls took 1,012 and 2,013 calls in the interleaved and alternating scenes. The iOS 26.5 simulator ran the WebGL2 checks with eight source slots. The older timing table below predates mixed submission.
+
 ## Mixed 2D and 3D frames
 
 Install [`graphics3D()`](https://github.com/Cyenoch/takten/tree/main/packages/features/graphics3d) in the game configuration and select the Pixi renderer. The [Suncrest example](https://github.com/Cyenoch/takten/tree/main/examples/suncrest) combines 3D views with a screen-space HUD. Pixi owns presentation. Three renders the spatial views into linear targets on the same WebGL2 context or WebGPU device. The resolved colors return to the normal Pixi viewport, effects and UI passes. Mixed WebGPU frames submit at the actual boundaries between renderers. The single-submit optimization above applies to planar games.
@@ -77,7 +99,7 @@ Milliseconds until the GPU has drawn the first frame with it, with sources no ca
 
 - **`prepare` takes** 0.3 to 0.8 s on WebGL2 and 0.9 to 2.8 s on WebGPU the first time, with the same sources. The page stands still for at most 0.2 s at once, because it compiles one after the other; WebKit holds up the page although the calls return at once. All at once took as long and stopped the page for up to 3.2 s.
 - **What is left** is the driver: WebGL2 finishes a shader when it is first drawn, and WebKit's WebGPU waits for the GPU process when a pass gets its first buffers.
-- **Not prepared:** custom shaders on nine-slices, tilings, shapes and meshes, normal maps of sprites, blend modes, two effects of a camera turned on in a combination that is neither the one at the time of `prepare` nor all of them, and what a later scene brings. Call `prepare` again behind the loading screen of that scene.
+- When the scene contains sprite normals, `prepare` compiles the surface variants for the loaded sprite shaders. Other shapes, blend modes, later combinations of camera effects and resources loaded after preparation can still incur first-use work. Call `prepare` again behind the loading screen of a new scene.
 
 ## Shader loops
 

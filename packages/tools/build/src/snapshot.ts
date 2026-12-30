@@ -208,6 +208,11 @@ export function savedBuildInputs(project: Project, expectedRevision?: string) {
   let imported = false;
   // Advance only the paths and bytes actually written. Rescanning after imports would
   // accept concurrent edits to the sources, tables or unrelated assets as well.
+  const expectSnapshot = (file: string, expected: string | Uint8Array | null) => {
+    const path = pathOf(file);
+    if (hashes.get(path) !== (expected === null ? undefined : sha256Hex(expected)))
+      throw new Error("[snapshot] stale input: " + path + " changed during import");
+  };
   const recordImport: import("./build").RecordImport = (change) => {
     imported = true;
     if ("from" in change) {
@@ -222,12 +227,7 @@ export function savedBuildInputs(project: Project, expectedRevision?: string) {
       return;
     }
     const file = pathOf(change.file);
-    if (change.expected !== undefined) {
-      const previous = change.expected === null ? undefined : sha256Hex(change.expected);
-      if (hashes.get(file) !== previous) {
-        throw new Error(`[snapshot] stale input: ${file} changed during import`);
-      }
-    }
+    if (change.expected !== undefined) expectSnapshot(change.file, change.expected);
     if (change.content === null) {
       hashes.delete(file);
       return;
@@ -236,6 +236,9 @@ export function savedBuildInputs(project: Project, expectedRevision?: string) {
     for (let slash = file.indexOf("/"); slash >= 0; slash = file.indexOf("/", slash + 1)) {
       hashes.set(file.slice(0, slash + 1), "");
     }
+  };
+  recordImport.preflight = (changes) => {
+    for (const { file, expected } of changes) expectSnapshot(file, expected);
   };
   return {
     get receipt() {

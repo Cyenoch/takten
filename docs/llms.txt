@@ -131,6 +131,7 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 ## Components of @takten/path
 
 - [PathFollow](components/PathFollow.md): Moves its entity along a path by writing `Transform2D` every step: in `update`, and again after `postUpdate` if an animation or another system has changed `distance` or `offset` since.
+- [PathTerrain2D](components/PathTerrain2D.md): Static path geometry in local coordinates.
 
 ## Components of @takten/physics2d
 

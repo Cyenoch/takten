@@ -1076,6 +1076,19 @@ export function UiPreviewPanel({
   );
   const scale = zoomMode === "100%" ? 1 : zoomMode === "50%" ? 0.5 : fitScale;
   const uiScale = activeSession ? activeSession.ui.viewport.peek().scale || 1 : 1;
+  const findings = useMemo(() => {
+    const rows: string[] = [];
+    const visit = (node: InspectedNode, owner: string) => {
+      const source = node.debugSource;
+      const where = source
+        ? `${source.file}:${source.line}:${source.column}`
+        : (node.focusId ?? node.sourceId ?? owner);
+      if (node.issues?.length) rows.push(`${where} · ${node.issues.join(", ")}`);
+      for (const child of node.children) visit(child, where);
+    };
+    for (const node of nodes) visit(node, activeTsxFile ?? node.name);
+    return rows;
+  }, [nodes, activeTsxFile]);
 
   const liveNodes = useMemo(() => {
     void nodes;
@@ -1236,32 +1249,34 @@ export function UiPreviewPanel({
             {(close) => (
               <div {...stylex.props(styles.menuBody)}>
                 <div role="menu" aria-label="Viewport Presets">
-                  {(["desktop", "fullhd", "portrait", "custom"] as const).map((id) => {
-                    const item = UI_PREVIEW_PRESETS[id];
-                    const active = presetId === id;
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={active}
-                        data-preview-preset-btn={id}
-                        onClick={() => {
-                          handlePresetChange(id);
-                          if (id !== "custom") close();
-                        }}
-                        {...stylex.props(
-                          shared.item,
-                          shared.focus,
-                          styles.menuChoice,
-                          active && styles.menuChoiceActive,
-                        )}
-                      >
-                        <span {...stylex.props(shared.grow)}>{item.label}</span>
-                        {active && <Icon name="check" size={14} />}
-                      </button>
-                    );
-                  })}
+                  {(["desktop", "fullhd", "portrait", "narrow", "rotated", "custom"] as const).map(
+                    (id) => {
+                      const item = UI_PREVIEW_PRESETS[id];
+                      const active = presetId === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={active}
+                          data-preview-preset-btn={id}
+                          onClick={() => {
+                            handlePresetChange(id);
+                            if (id !== "custom") close();
+                          }}
+                          {...stylex.props(
+                            shared.item,
+                            shared.focus,
+                            styles.menuChoice,
+                            active && styles.menuChoiceActive,
+                          )}
+                        >
+                          <span {...stylex.props(shared.grow)}>{item.label}</span>
+                          {active && <Icon name="check" size={14} />}
+                        </button>
+                      );
+                    },
+                  )}
                 </div>
                 {presetId === "custom" && (
                   <div {...stylex.props(styles.customSizeRow)}>
@@ -1301,6 +1316,36 @@ export function UiPreviewPanel({
                       {...stylex.props(styles.customSizeInput)}
                     />
                   </div>
+                )}
+                {activeSession && (
+                  <Select
+                    label="Text scale"
+                    value={String(activeSession.ui.zoom.peek())}
+                    items={[1, 1.25, 1.5].map((value) => ({
+                      value: String(value),
+                      title: `Text · ${value * 100}%`,
+                    }))}
+                    onChange={(value) => activeSession.setTextScale(Number(value))}
+                  />
+                )}
+                {activeSession?.i18n && (
+                  <Select
+                    label="Preview language"
+                    value={activeSession.i18n.locale}
+                    items={activeSession.locales.map((value) => ({
+                      value,
+                      title: value === "en-XA" ? "Long labels (en-XA)" : value,
+                    }))}
+                    onChange={async (value) => {
+                      try {
+                        await activeSession.i18n?.setLocale(value);
+                        if (activeSession === sessionRef.current && activeTsxFile)
+                          await loadAndMountTsx(activeTsxFile, true);
+                      } catch (error) {
+                        if (activeSession === sessionRef.current) setDiagnostics(String(error));
+                      }
+                    }}
+                  />
                 )}
               </div>
             )}
@@ -1617,6 +1662,19 @@ export function UiPreviewPanel({
                       }}
                     />
                   )}
+                  {safeAreaEnabled && preset.capsule && (
+                    <div
+                      data-preview-capsule=""
+                      {...stylex.props(styles.safeAreaOverlay)}
+                      style={{
+                        left: preset.capsule.x,
+                        top: preset.capsule.y,
+                        width: preset.capsule.width,
+                        height: preset.capsule.height,
+                        borderRadius: 999,
+                      }}
+                    />
+                  )}
                   {safeAreaEnabled && (
                     <div
                       data-safe-area-overlay=""
@@ -1652,6 +1710,21 @@ export function UiPreviewPanel({
         <span>{`${preset.width}×${preset.height}`}</span>
         <span>{safeAreaEnabled ? "Safe Area On" : "Safe Area Off"}</span>
         <span>{usingPixi ? "PixiJS WebGL2" : "Headless"}</span>
+        {findings.length > 0 && (
+          <Popover
+            label="Layout and font diagnostics"
+            align="end"
+            trigger={<Button look="quiet">{findings.length} findings</Button>}
+          >
+            {() => (
+              <div {...stylex.props(styles.menuBody)}>
+                {findings.map((row, index) => (
+                  <div key={index}>{row}</div>
+                ))}
+              </div>
+            )}
+          </Popover>
+        )}
         {activeTsxFile && <span {...stylex.props(styles.metaFile)}>{activeTsxFile}</span>}
         <span data-preview-reload-count={reloadCount} {...stylex.props(styles.metaEnd)}>
           {`Reloads: ${reloadCount}`}

@@ -160,6 +160,139 @@ const pad = (...pressed: number[]): GamepadSnapshot => ({
   })),
 });
 
+test.each(["mouse", "touch"] as const)(
+  "%s releases use the final position without a move",
+  (pointerType) => {
+    const events: string[] = [];
+    const { platform } = setup(() =>
+      Box({
+        width: 100,
+        height: 60,
+        onPressEnd: () => events.push("end"),
+        onPress: () => events.push("activate"),
+      }),
+    );
+    const point = { id: 1, pointerType, y: 20 };
+    for (const x of [350, 101]) {
+      platform.input.emit({ ...point, x: 20, type: "pointerdown", buttons: 1 });
+      platform.input.emit({ ...point, x, type: "pointerup", buttons: 0 });
+    }
+    expect(events).toEqual(["end", "end", "activate"]);
+  },
+);
+
+test("a steering touch and a modal press cancel once across hide, rotation and device switches", () => {
+  const t = setup();
+  const events: string[] = [];
+  t.ui.mount(() => [
+    Box({
+      width: 100,
+      height: 60,
+      onPressStart: () => t.ui.input.press("right"),
+      onPressEnd: () => t.ui.input.release("right"),
+    }),
+    FocusScope({}, () =>
+      Box({
+        width: 100,
+        height: 60,
+        autoFocus: true,
+        focusId: "resume",
+        onPressStart: () => events.push("down"),
+        onPressEnd: () => events.push("end"),
+        onPress: () => events.push("activate"),
+      }),
+    ),
+  ]);
+  t.frames();
+  const touch = (id: number, type: "pointerdown" | "pointerup", y: number) =>
+    t.platform.input.emit({
+      type,
+      id,
+      x: 20,
+      y,
+      pointerType: "touch",
+      buttons: type === "pointerup" ? 0 : 1,
+    });
+  touch(1, "pointerdown", 20);
+  touch(2, "pointerdown", 80);
+  t.frames();
+  expect(t.player.walked).toBe(1);
+  expect(events).toEqual(["down"]);
+  t.platform.hide();
+  t.platform.setViewport({ width: 600, height: 800, devicePixelRatio: 3 });
+  t.platform.show();
+  touch(2, "pointerup", 80);
+  touch(1, "pointerup", 20);
+  t.platform.input.setGamepads([pad()]);
+  t.frames(2);
+  expect(events).toEqual(["down", "end"]);
+  expect(t.player.walked).toBe(1);
+  expect(t.player.shots).toBe(0);
+  t.key("Enter");
+  t.frames();
+  expect(events.filter((event) => event === "activate")).toHaveLength(1);
+  expect(t.player.jumps).toBe(0);
+  expect(t.ui.inputDevice.peek()).toBe("keyboard");
+});
+
+test.each(["onPointerDown", "onPressStart"] as const)(
+  "inspection reports the clipped and obstructed target of a %s control",
+  (event) => {
+    let drag!: UiNode;
+    let presses = 0;
+    const t = setup(undefined, { occluded: [{ x: 85, y: 4, width: 30, height: 32 }] });
+    t.ui.mount(
+      () =>
+        Box(
+          { width: 80, height: 50, overflow: "hidden" },
+          (drag = Box({
+            position: "absolute",
+            left: 60,
+            width: 50,
+            height: 40,
+            [event]: () => presses++,
+          })),
+        ),
+      { safeArea: false },
+    );
+    t.frames();
+    t.pointer("down", 70, 12);
+    t.pointer("up", 70, 12);
+    expect(presses).toBe(1);
+    expect(inspect(drag).issues).toEqual(["host-overlap", "clipped-target"]);
+  },
+);
+
+test("inspection locates overflowing text and a clipped action inside a real control", () => {
+  const t = setup();
+  let action!: UiNode;
+  let label!: UiNode;
+  t.ui.mount(() =>
+    Box(
+      { width: 80, height: 50, overflow: "hidden" },
+      (action = Box(
+        {
+          position: "absolute",
+          left: 60,
+          width: 50,
+          height: 40,
+          focusId: "equip",
+          onPress: () => {},
+        },
+        (label = Text("装备武器并替换现有装备", {
+          width: 30,
+          height: 12,
+          textWrap: "none",
+          sourceId: "equip-label",
+        })),
+      )),
+    ),
+  );
+  t.frames();
+  expect(inspect(action)).toMatchObject({ focusId: "equip", issues: ["clipped-target"] });
+  expect(inspect(label)).toMatchObject({ sourceId: "equip-label", issues: ["text-overflow"] });
+});
+
 describe("view disposal", () => {
   test.each([
     ["mouse", "unmount"],

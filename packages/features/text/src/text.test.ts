@@ -268,12 +268,18 @@ describe("fonts", () => {
           const before = text.version;
           // Laid out with the fallback while loading.
           expect(text.layout("AA", style).width).toBe(20);
+          expect(text.layout("AA", style).glyphs[0]?.face.fallback).toBe("font-unavailable");
           yield* assets.whenLoaded();
           expect(text.version).toBeGreaterThan(before);
           const layout = text.layout("AA国", style);
           expect(layout.glyphs.map((g) => g.x)).toEqual([0, 12, 26]);
           // Characters it does not have come from the default font.
           expect(layout.glyphs.map((g) => g.face.kind)).toEqual(["bitmap", "bitmap", "outline"]);
+          expect(layout.glyphs.map((g) => g.face.fallback)).toEqual([
+            undefined,
+            undefined,
+            "missing-glyph",
+          ]);
           const face = layout.glyphs[0]?.face;
           const page = face?.kind === "bitmap" ? face.font.pages[0] : undefined;
           expect(assets.nameOf(page ?? 0)).toBe("fonts/pixel_0.png");

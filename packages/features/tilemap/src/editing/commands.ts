@@ -24,69 +24,95 @@ import { formatCells, parseRow } from "../rows";
 import { applyRules } from "../rules";
 import { hasTile, TileSet } from "../tileset";
 import type { TileSetDef } from "../tilesetDef";
-import { generatedMapOf, tilemapOf } from "./kinds";
+import { cellKey, type MapRevision } from "../import/revision";
+import { generatedMapOf, tilemapOf, requireNativeMap } from "./kinds";
 
 /**
  * Sets cells of one layer; one of the commands of `tilemapKind`. A stroke sends all of its cells each time, so a
  * drag is one undo step.
  */
-export const paintTiles = defineCommand(
-  "tilemap.paint",
-  "Sets or erases tiles in one layer of a tile map.",
-  Schema.Struct({
-    file: Schema.String.annotate({ description: "Tile map, e.g. maps/cave.tilemap.json" }),
-    layer: Schema.String.annotate({ description: "Name of the layer" }),
-    rows: Schema.Array(
-      Schema.Struct({
-        x: Schema.Int.annotate({ description: "Column of the first cell" }),
-        y: Schema.Int,
-        tiles: Schema.String.annotate({
-          description:
-            'Cells to the right, as in map files: "12*1:4,2 . 1:0,0x" is 12 times column 4, row 2 of source 1, an erased cell and a tile flipped along x',
+function painting<Name extends "tilemap.paint" | "tilemap.override">(command: Name) {
+  const override = command === "tilemap.override";
+  return defineCommand(
+    command,
+    override
+      ? "Overrides imported cells, retaining the original values for reimport."
+      : "Sets or erases tiles in one layer of a tile map.",
+    Schema.Struct({
+      file: Schema.String.annotate({ description: "Tile map, e.g. maps/cave.tilemap.json" }),
+      layer: Schema.String.annotate({ description: "Name of the layer" }),
+      rows: Schema.Array(
+        Schema.Struct({
+          x: Schema.Int.annotate({ description: "Column of the first cell" }),
+          y: Schema.Int,
+          tiles: Schema.String.annotate({
+            description:
+              'Cells to the right, as in map files: "12*1:4,2 . 1:0,0x" is 12 times column 4, row 2 of source 1, an erased cell and a tile flipped along x',
+          }),
         }),
-      }),
-    ).check(Schema.isMinLength(1)),
-  }),
-  (draft, { file, layer: name, rows }) => {
-    const fail = (message: string): never => {
-      throw new CommandError({ code: "INVALID_INPUT", message: `tilemap.paint: ${message}` });
-    };
-    const data = draft.dataFile(file);
-    const generated = generatedMapOf(data, file);
-    if (generated) {
-      fail(`${file} cannot be painted on: its cells come from "${generated.generator}"`);
-    }
-    const map = tilemapOf(data, file);
-    const index = map.layers.findIndex((l) => l.name === name);
-    const layer = map.layers[index];
-    if (!layer) {
-      const known = map.layers.map((l) => l.name).join(", ");
-      return fail(`${file} has no layer "${name}"; it has ${known}`);
-    }
-    const tileset = draft.data.get(tilesetFileOf(draft.data, file, layer.tileset)) as unknown as
-      TileSetDef | undefined;
-    const changes: CellChange[] = [];
-    for (const { x, y, tiles } of rows) {
-      const cells: number[] = [];
-      try {
-        parseRow(tiles, cells, 0, 0x10000);
-      } catch (error) {
-        fail(error instanceof Error ? error.message : String(error));
+      ).check(Schema.isMinLength(1)),
+    }),
+    (draft, { file, layer: name, rows }) => {
+      const fail = (message: string): never => {
+        throw new CommandError({ code: "INVALID_INPUT", message: command + ": " + message });
+      };
+      const data = draft.dataFile(file);
+      if (!override) requireNativeMap(file, data, name);
+      const generated = generatedMapOf(data, file);
+      if (generated) {
+        fail(`${file} cannot be painted on: its cells come from "${generated.generator}"`);
       }
-      cells.forEach((after, i) => {
-        if (!isCell(x + i, y)) fail(`(${x + i}, ${y}) is not a cell`);
-        if (tileset && after !== EMPTY && !hasTile(tileset, after)) {
-          fail(`${layer.tileset} has no tile ${formatCell(after)}`);
+      const map = tilemapOf(data, file);
+      const index = map.layers.findIndex((l) => l.name === name);
+      const layer = map.layers[index];
+      if (!layer) {
+        const known = map.layers.map((l) => l.name).join(", ");
+        return fail(`${file} has no layer "${name}"; it has ${known}`);
+      }
+      const tileset = draft.data.get(tilesetFileOf(draft.data, file, layer.tileset)) as unknown as
+        TileSetDef | undefined;
+      const changes: CellChange[] = [];
+      for (const { x, y, tiles } of rows) {
+        const cells: number[] = [];
+        try {
+          parseRow(tiles, cells, 0, 0x10000);
+        } catch (error) {
+          fail(error instanceof Error ? error.message : String(error));
         }
-        changes.push({ x: x + i, y, before: layer.get(x + i, y), after });
-      });
-    }
+        cells.forEach((after, i) => {
+          if (!isCell(x + i, y)) fail(`(${x + i}, ${y}) is not a cell`);
+          if (tileset && after !== EMPTY && !hasTile(tileset, after)) {
+            fail(`${layer.tileset} has no tile ${formatCell(after)}`);
+          }
+          changes.push({ x: x + i, y, before: layer.get(x + i, y), after });
+        });
+      }
 
-    writeChanges(draft, file, index, layer, changes);
-  },
-  // A map whose tile set is not a file of the project is painted without the check for tiles.
-  { kinds: [".tilemap.json"] },
-);
+      if (override) {
+        const revision = (data as unknown as { imported?: MapRevision }).imported;
+        if (!revision) return fail(file + " has no external source; use tilemap.paint");
+        const id = revision.ids[index]!;
+        const cells = new Map(revision.overrides.map((c) => [cellKey(c.id, c.x, c.y), c]));
+        const final = new Map(changes.map((change) => [cellKey(id, change.x, change.y), change]));
+        for (const [key, { x, y, after, before }] of final) {
+          const base = cells.get(key)?.base ?? formatCell(before);
+          const value = formatCell(after);
+          if (base === value) cells.delete(key);
+          else cells.set(key, { id, x, y, base, value });
+        }
+        const overrides = [...cells.values()].sort((a, b) =>
+          a.id < b.id ? -1 : a.id > b.id ? 1 : a.y - b.y || a.x - b.x,
+        );
+        draft.setData(file, ["imported", "overrides"], overrides);
+      }
+      writeChanges(draft, file, index, layer, changes);
+    },
+    // A map whose tile set is not a file of the project is painted without the check for tiles.
+    { kinds: [".tilemap.json"] },
+  );
+}
+export const paintTiles = painting("tilemap.paint");
+export const overrideTiles = painting("tilemap.override");
 
 /** Rewrites the chunks that changed, and keeps the rest of the file as it is. */
 function writeChanges(
@@ -150,6 +176,7 @@ export const applyMapRules = defineCommand(
       throw new CommandError({ code: "INVALID_INPUT", message: `tilemap.applyRules: ${message}` });
     };
     const data = draft.dataFile(file);
+    requireNativeMap(file, data, name);
     const generated = generatedMapOf(data, file);
     if (generated) {
       fail(`${file} cannot be painted on: its cells come from "${generated.generator}"`);
@@ -211,6 +238,7 @@ export function paintCommand(
   file: string,
   layer: string,
   changes: readonly CellChange[],
+  override = false,
 ): CommandCall | null {
   if (changes.length === 0) return null;
   const rows: { x: number; y: number; cells: number[] }[] = [];
@@ -220,7 +248,7 @@ export function paintCommand(
     else rows.push({ x, y, cells: [after] });
   }
   return {
-    name: paintTiles.name,
+    name: override ? overrideTiles.name : paintTiles.name,
     input: {
       file,
       layer,

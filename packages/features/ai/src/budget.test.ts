@@ -149,6 +149,9 @@ for (const mode of ["grid", "mesh"]) {
       });
       app.step();
       expect(perceptionStats(world)).toMatchObject({ queueFull: 1, count: 1, expanded: 1 });
+      // Both branches explicitly own the gate. A terrain default with the same value
+      // would behave differently after a tile set replacement.
+      nav.areas.set(1, { layers: 1 });
       nav.areas.set(2, { cost: 3 });
       app.step();
       const checkpoint = world.snapshot();

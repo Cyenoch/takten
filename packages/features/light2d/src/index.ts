@@ -34,18 +34,29 @@ export {
 } from "./occluders";
 export { NO_HIT } from "./shadows";
 
-/** Registers the components. Render backends that draw lights look for a plugin of this name. */
+const components = [
+  PointLight2D,
+  DirectionalLight2D,
+  AmbientLight2D,
+  LightExposure2D,
+  LightOccluder2D,
+  SpriteNormal,
+] as const;
+
+/** Registers lighting in the simulation world. */
 export const light2dPlugin: Plugin = {
   name: "light2d",
   requires: ["transform"],
   build(b) {
-    b.component(
-      PointLight2D,
-      DirectionalLight2D,
-      AmbientLight2D,
-      LightExposure2D,
-      LightOccluder2D,
-      SpriteNormal,
-    );
+    b.component(...components);
+  },
+};
+
+/** Select this instead of light2dPlugin for lights authored entirely in app.presentation. */
+export const presentationLight2dPlugin: Plugin = {
+  name: "light2d",
+  requires: ["transform"],
+  build(b) {
+    b.presentationComponent(...components);
   },
 };

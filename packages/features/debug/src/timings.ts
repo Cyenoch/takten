@@ -82,14 +82,25 @@ export class Timings {
   private readonly renderSeqToFrameId = new Map<number, number>();
   private readonly frameIdToRenderSeq = new Map<number, number>();
   private readonly cleanups: (() => void)[] = [];
+  private readonly observers = new Set<(frame: number) => void>();
+
+  /** Runs synchronously after the renderer and this frame's history row are both available. */
+  onRecorded(observer: (frame: number) => void): () => void {
+    this.observers.add(observer);
+    return () => this.observers.delete(observer);
+  }
 
   constructor(
     private readonly app: App,
-    private readonly now: () => number,
+    private readonly defaultClock: () => number,
     private readonly traces?: Pick<TraceRing, "records">,
     private readonly clock?: Pick<FrameClock, "onFrameEvent">,
   ) {
-    app.setProfiler(now);
+    app.setProfiler(defaultClock);
+  }
+
+  private now(): number {
+    return (this.app.profilerClock ?? this.defaultClock)();
   }
 
   /** Turn off while paused or replaying so recomputed steps and idle redraws are not recorded. */
@@ -113,6 +124,10 @@ export class Timings {
     this.attached = true;
     this.pendingSystems = new Float32Array(this.app.systems.length);
     this.frames.attach(this.app, RECORD_FRAME);
+    // Exclude work done outside app.frame, including seeks. A frame can resimulate without advancing.
+    this.app.onFrameStart(() => {
+      if (this.pendingSteps > 0) this.resetPending();
+    });
     this.frames.setOverwriteHandler((expiredId) => {
       const seq = this.frameIdToRenderSeq.get(expiredId);
       if (seq !== undefined) {
@@ -151,6 +166,7 @@ export class Timings {
       this.cleanups[i]!();
     }
     this.cleanups.length = 0;
+    this.observers.clear();
     this.app.setProfiler(undefined);
   }
 
@@ -189,7 +205,6 @@ export class Timings {
       return;
     }
     if (!this.attached) this.attach();
-    if (steps === 0 && this.pendingSteps > 0) this.resetPending();
     let cpuMs = this.pendingStepMs;
     const { frames } = this.app;
     for (let i = 0; i < frames.length; i++) {
@@ -234,6 +249,7 @@ export class Timings {
       this.pendingSystems,
       {
         epoch: this.app.timelineEpoch,
+        simulationMs: this.pendingStepMs,
         timestampMs: ts,
         ...(cycleId >= 0 ? { cycleId } : {}),
         owner,
@@ -256,6 +272,7 @@ export class Timings {
       this.frameIdToRenderSeq.set(frameId, pendingGpu.frame);
     }
     this.resetPending();
+    for (const observer of this.observers) observer(frameId);
   }
 
   /** Everything that is timed, the most expensive first. */
@@ -313,20 +330,21 @@ export class Timings {
     if (!this.active) return;
     const mapped = this.renderSeqToFrameId.get(sample.frame);
     if (mapped !== undefined) {
-      this.frames.attachGpuTiming(
+      const matched = this.frames.attachGpuTiming(
         mapped,
         sample.deviceGeneration,
         sample.gpuMs,
         sample.unavailable,
       );
-      if (sample.unavailable !== "pending") {
+      if (matched && sample.unavailable !== "pending") {
         this.renderSeqToFrameId.delete(sample.frame);
         this.frameIdToRenderSeq.delete(mapped);
       }
       return;
     }
     if (
-      this.pendingRenderGpu?.frame === sample.frame ||
+      (this.pendingRenderGpu?.frame === sample.frame &&
+        this.pendingRenderGpu.deviceGeneration === sample.deviceGeneration) ||
       sample.unavailable === "pending" ||
       sample.unavailable === "unsupported" ||
       sample.unavailable === "busy_skipped" ||

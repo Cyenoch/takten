@@ -119,8 +119,12 @@ function launchOf(options: BuildTaktenReproOptions, contentHash: string): ReproV
   };
 }
 
+export const trialExportRestriction =
+  "Action trials use fixture inputs that a .takten-repro cannot replay.";
+
 export function buildTaktenRepro(options: BuildTaktenReproOptions): ReproV2 {
   const { app, timeline, imported } = options;
+  if (timeline.trial) throw new Error(trialExportRestriction);
   const history = timeline.exportReproHistory();
   const recording = { ...timeline.masterRecording(), ...history.checkpoint };
   const original = imported?.formatVersion === 2 ? imported : undefined;

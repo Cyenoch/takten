@@ -51,6 +51,7 @@ export {
 } from "./branch";
 export {
   applyDataOps,
+  assetIssueFor,
   contentTargetKey,
   dataEqual,
   diffData,

@@ -8,6 +8,7 @@ import { idOf, tilesetForm } from "./create";
 import { createTilemapDrafts } from "./createModel";
 import { describePainting } from "./describe";
 import { MAP_SUFFIX, SET_SUFFIX, tileLayers } from "./model";
+import { LevelObjectsPanel } from "./objects";
 import { palette } from "./palette";
 import { applyTileSet, ShownMaps } from "./shown";
 import { createToolState } from "./state";
@@ -33,6 +34,20 @@ export const tilemapPlugin = definePlugin({
           editor.project.dataKinds.some((kind) => kind.suffix === MAP_SUFFIX) ||
           editor.hasCommand("tilemap.paint") ||
           editor.hasCommand("tilemap.createMap");
+        if (editor.hasCommand("tilemap.placeObjects")) {
+          yield* editor.panel(
+            {
+              id: "level-objects",
+              title: t.tilemap.objects,
+              icon: "prefab",
+              area: "bottom",
+              order: 11,
+              ownScroll: true,
+              render: LevelObjectsPanel,
+            },
+            owner,
+          );
+        }
         if (!hasTileset && !hasTilemap) return;
         const state = createToolState();
         const drafts = createTilemapDrafts();

@@ -67,7 +67,7 @@ import { FullscreenPass } from "./pass";
 import { pixelGrid, PixelPass, type PixelGrid } from "./pixelPicture";
 import { TargetPool } from "./pool";
 import { PostRenderer, postVariants, stageColorSpace } from "./post";
-import { RunQuads } from "./shadedSprites";
+import { RunQuads, spriteSlots } from "./shadedSprites";
 import { bytesPerPixel } from "./stats";
 import { uiBackdropBlurPipe } from "./uiBackdropBlur";
 import { yieldWarmupTask } from "./warmupTask";
@@ -407,11 +407,26 @@ export class Compositor {
       const targets = hasPlanarPost
         ? [canvas, this.picture(tier, this.options.antialias)]
         : [canvas];
-      const onSprites = [...defs]
-        .filter((d) => !inPost.has(d))
-        .map((d) => (isBatchedSpriteShader(d) ? new RunQuads(d) : createMeshShaderWarmup(d)));
+      const spriteDefs = [...defs].filter((d) => !inPost.has(d));
+      const onSprites = spriteDefs.map((d) =>
+        isBatchedSpriteShader(d)
+          ? new RunQuads(d, spriteSlots(this.renderer, d))
+          : createMeshShaderWarmup(d),
+      );
+      const normalTarget = this.lights?.normalTarget();
+      const surfaces = normalTarget
+        ? spriteDefs
+            .filter(isBatchedSpriteShader)
+            .map((d) => new RunQuads(d, spriteSlots(this.renderer, d, true), true))
+        : [];
       const groupPipe = canvasGroupPipe(this.renderer);
       const drawables: Drawable[] = [
+        ...(normalTarget
+          ? [
+              ...surfaces.map((q) => q.into(normalTarget)),
+              ...spriteDefs.map((def) => this.lights!.materialDrawable(def, normalTarget)),
+            ]
+          : []),
         ...targets.flatMap((target) => [
           ...batchDrawables(this.renderer, target),
           ...onSprites.map((quads) => quads.into(target)),
@@ -447,6 +462,7 @@ export class Compositor {
           Effect.sync(() => {
             release?.();
             for (const quads of onSprites) quads.destroy();
+            for (const quads of surfaces) quads.destroy();
           }),
         ),
       );
@@ -521,7 +537,14 @@ export class Compositor {
       }
     }
 
-    state.groups = view.kind === "2d" ? this.lights?.forView(view) : undefined;
+    state.groups =
+      view.kind === "2d"
+        ? this.lights?.forView(
+            view,
+            state.shownLayers,
+            (out.clear?.[3] ?? 1) > 0 && view.clearColor !== 0,
+          )
+        : undefined;
     if (state.groups && this.lights) {
       const targetLayers = state.grid ? state.pixelLayers : state.shownLayers;
       const sz = this.measureSizeScratch;

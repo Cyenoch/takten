@@ -1,0 +1,27 @@
+{
+  "root": "body",
+  "entities": {
+    "body": {
+      "Transform2D": {},
+      "Primitive2D": {
+        "width": 23,
+        "height": 18,
+        "fill": "#e9a447ff",
+        "zIndex": 2,
+        "radius": 4
+      },
+      "Chest": {}
+    },
+    "lock": {
+      "parent": "body",
+      "Transform2D": {},
+      "Primitive2D": {
+        "width": 5,
+        "height": 9,
+        "fill": "#ffefbcff",
+        "zIndex": 3,
+        "radius": 2
+      }
+    }
+  }
+}

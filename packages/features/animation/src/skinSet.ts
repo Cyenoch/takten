@@ -1,3 +1,4 @@
+import type { Sockets2D } from "./attachments";
 import { defineComponent, u32, type EntityId, type World } from "@takten/ecs";
 import { NO_ASSET } from "@takten/assets";
 import { Sprite } from "@takten/sprite";
@@ -28,6 +29,7 @@ export interface LoadedSkinSet {
   readonly name: string;
   readonly parts: readonly {
     readonly part: number;
+    readonly sockets?: Sockets2D;
     /** Undefined leaves the one that is there. */
     readonly texture: number | undefined;
     readonly skin: number | undefined;
@@ -44,18 +46,21 @@ export function loadSkinSet(
 ): LoadedSkinSet {
   return {
     name,
-    parts: Object.entries(parts).map(([part, { texture, skin, anchorX = 0.5, anchorY = 0.5 }]) => ({
-      part: partId(part),
-      texture:
-        typeof texture === "string"
-          ? resolve("texture", texture)
-          : texture === null
-            ? 0
-            : undefined,
-      skin: skin === undefined ? undefined : resolve("skin", skin),
-      anchorX,
-      anchorY,
-    })),
+    parts: Object.entries(parts).map(
+      ([part, { texture, skin, sockets, anchorX = 0.5, anchorY = 0.5 }]) => ({
+        part: partId(part),
+        ...(sockets && { sockets }),
+        texture:
+          typeof texture === "string"
+            ? resolve("texture", texture)
+            : texture === null
+              ? 0
+              : undefined,
+        skin: skin === undefined ? undefined : resolve("skin", skin),
+        anchorX,
+        anchorY,
+      }),
+    ),
   };
 }
 

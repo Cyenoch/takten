@@ -1,6 +1,7 @@
-import type { QualityTier } from "@takten/render";
+import { hasArrayUniforms, type ShaderDef, type QualityTier } from "@takten/render";
 
-import { WRAP_CODE } from "./meshNode";
+import { hasGlobalArrayUniforms } from "./customUniforms";
+import { WRAP_CODE, customCode, meshSampling } from "./meshNode";
 
 export const LIGHT_VERTEX = `#version 300 es
 in vec2 aPosition;
@@ -211,28 +212,28 @@ in vec4 aUv; // of the picture and of the normal map
 in vec4 aSurface; // 1 with a normal map, strength, specular, alpha
 uniform mat3 uProjectionMatrix;
 uniform mat3 uWorldTransformMatrix;
-uniform mat3 uTransformMatrix;
 out vec2 vWorld;
+out vec2 screenUv;
 out vec4 vUv;
 flat out vec4 vSurface;
 void main() {
   vWorld = aPosition;
   vUv = aUv;
   vSurface = aSurface;
-  mat3 mvp = uProjectionMatrix * uWorldTransformMatrix * uTransformMatrix;
+  mat3 mvp = uProjectionMatrix * uWorldTransformMatrix;
   gl_Position = vec4((mvp * vec3(aPosition, 1.0)).xy, 0.0, 1.0);
+  screenUv = vec2(gl_Position.x, gl_Position.y * sign(uProjectionMatrix[1][1])) * 0.5 + 0.5;
 }`;
 
 /** Where a place is in the two images, for uvs that count pictures. */
-const REPEATING = `
+const repeating = (material: boolean) => `
 layout(std140) uniform repeated {
-  mat3 uTextureMatrix;
-  vec4 uTextureLimits;
+  ${material ? "" : "mat3 uTextureMatrix; vec4 uTextureLimits;"}
   mat3 uNormalMatrix;
   vec4 uNormalLimits;
-  vec2 uWrap;
+  ${material ? "" : "vec2 uWrap;"}
 };
-${WRAP_CODE}
+${material ? "" : WRAP_CODE}
 vec2 within(mat3 region, vec4 limits, vec2 uv) {
   return clamp((region * vec3(uv, 1.0)).xy, limits.xy, limits.zw);
 }`;
@@ -241,16 +242,17 @@ vec2 within(mat3 region, vec4 limits, vec2 uv) {
  * The axes come from how the picture lies on the triangle, so they also follow flips and bent skins. With `repeats`, the
  * uvs count pictures, and every second one can be mirrored.
  */
-export const surfaceFragment = (repeats: boolean): string => `#version 300 es
+export const surfaceFragment = (repeats: boolean, def?: ShaderDef): string => `#version 300 es
 precision highp float;
 in vec2 vWorld;
 in vec4 vUv;
 flat in vec4 vSurface;
-uniform sampler2D uTexture;
+${def ? meshSampling(def) : "uniform sampler2D uTexture;"}
 uniform sampler2D uNormalMap;
 out vec4 finalColor;
 ${SURFACE_CODE}
-${repeats ? REPEATING : ""}
+${repeats ? repeating(!!def) : ""}
+${def ? "const vec4 custom = vec4(0.0);" + customCode(def) : ""}
 vec2 unit(vec2 v) { return v / max(length(v), 1e-9); }
 void main() {
   vec2 worldX = dFdx(vWorld);
@@ -267,7 +269,9 @@ void main() {
   right *= 1.0 - 2.0 * mirrored.x;
   down *= 1.0 - 2.0 * mirrored.y;
   vec4 map = texture(uNormalMap, within(uNormalMatrix, uNormalLimits, uv));
-  float alpha = texture(uTexture, within(uTextureMatrix, uTextureLimits, uv)).a * vSurface.w;`
+  ${def && hasGlobalArrayUniforms(def.globals) ? "_taktenInitGlobals();" : ""}
+  ${def && hasArrayUniforms(def) ? "_taktenInitParams();" : ""}
+  float alpha = ${def ? "effect(vUv.xy)" : "texture(uTexture, within(uTextureMatrix, uTextureLimits, uv))"}.a * vSurface.w;`
       : `vec4 map = texture(uNormalMap, vUv.zw);
   float alpha = texture(uTexture, vUv.xy).a * vSurface.w;`
   }

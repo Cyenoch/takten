@@ -1,8 +1,7 @@
-import type { CommandCall } from "@takten/commands";
+import { DataError } from "@takten/assets";
 import type { CurvePoint, Vec2 } from "@takten/math";
 import type { PathDef } from "@takten/path";
-import { insertPoint } from "@takten/path/edit";
-import { own } from "@takten/scene";
+import { previewTerrain } from "@takten/path/edit";
 
 import {
   canvasColor,
@@ -15,21 +14,22 @@ import {
   useEditor,
   useSession,
   useStore,
+  UserError,
   type EditorService,
   type Viewport,
   type ViewportInteraction,
 } from "../../client/api";
 import { Button, IconButton } from "../../ui";
-import { parentMatrix } from "./handles";
-import { asDataRoot, isPathDef, NEW_PATH, PATH_SUFFIX } from "./model";
-
-export const PATH_TOOL_ID = "path";
+import { pathMatrix } from "./handles";
+import { asDataRoot, entityPath, terrainPath, PATH_SUFFIX, type PathComponent } from "./model";
+import { drawTerrain } from "./preview";
 
 /** Pixels within which clicking the last point finishes drawing, or the first point closes the path. */
 const HIT_REACH = 10;
 const POINT_RADIUS = 4.5;
 
 export interface DrawState {
+  readonly component: PathComponent;
   readonly mode: "replace" | "append";
   readonly points: readonly CurvePoint[];
   readonly closed: boolean;
@@ -38,8 +38,9 @@ export interface DrawState {
 
 export type DrawStore = Store<DrawState>;
 
-export function createDrawState(): DrawStore {
+export function createDrawState(component: PathComponent): DrawStore {
   return new Store<DrawState>({
+    component,
     mode: "append",
     points: [],
     closed: false,
@@ -47,40 +48,39 @@ export function createDrawState(): DrawStore {
   });
 }
 
-function selectedFollower(editor: EditorService): {
-  readonly openFile: string;
-  readonly entityId: string;
-  readonly assetPath: string;
-  readonly file: string | null;
-  readonly path: PathDef | null;
-} | null {
-  const open = editor.document;
-  const [entityId, ...others] = editor.ui.state.selection;
-  if (open.kind !== "ok" || open.live || entityId === undefined || others.length > 0) return null;
-  const follow = own(open.resolved.entities.get(entityId)?.components ?? {}, "PathFollow");
-  if (!follow) return null;
-  const assetPath = typeof follow["path"] === "string" ? follow["path"] : "";
-  if (assetPath === "")
-    return { openFile: open.file, entityId, assetPath: "", file: null, path: null };
-  const file = editor.assetFileOf(assetPath);
-  const raw = editor.connection.state.data.get(file);
-  return {
-    openFile: open.file,
-    entityId,
-    assetPath,
-    file,
-    path: isPathDef(raw) ? raw : null,
+function selectedPath(editor: EditorService, state: DrawStore) {
+  const [id, ...others] = editor.ui.state.selection;
+  if (id === undefined || others.length) return null;
+  return entityPath(editor, id, state.state.component);
+}
+
+function draftPath(state: DrawState, path: PathDef | null, forceClose?: boolean): PathDef {
+  const append = state.mode === "append" && path !== null;
+  const points = append ? [...path.points, ...state.points] : state.points;
+  const closed = path?.terrain ? path.terrain.kind === "bank" : (forceClose ?? state.closed);
+  const next: PathDef = {
+    points,
+    ...(closed && { closed: true }),
+    ...(append && path.markers && { markers: path.markers }),
+    ...(path?.terrain && { terrain: path.terrain }),
   };
+  if (!path?.terrain && state.component === "PathTerrain2D")
+    return terrainPath(next, closed ? "bank" : "hill");
+  return next;
 }
 
 /** Whether the current draft has enough points to produce a valid path (at least 2 distinct points). */
 export function canCommitDraft(editor: EditorService, state: DrawStore): boolean {
-  const target = selectedFollower(editor);
+  const target = selectedPath(editor, state);
   if (!target) return false;
   const { mode, points } = state.state;
   const total =
     mode === "replace" || !target.path ? points.length : target.path.points.length + points.length;
-  return points.length > 0 && total >= 2;
+  const bank =
+    target.path?.terrain?.kind === "bank" ||
+    (target.component === "PathTerrain2D" && state.state.closed);
+  const minimum = bank ? 3 : 2;
+  return points.length > 0 && total >= minimum;
 }
 
 /** Commits the drawn points as one undo step and switches back to the select tool. */
@@ -89,51 +89,46 @@ export function commitDraft(
   state: DrawStore,
   forceClose?: boolean,
 ): boolean {
-  const target = selectedFollower(editor);
-  const { mode, points, closed } = state.state;
-  if (!target || points.length === 0) return false;
-  const isClosed = forceClose ?? closed;
-
-  if (!target.path || mode === "replace") {
-    if (points.length < 2) return false;
-    const nextPath: PathDef = {
-      ...(isClosed ? { closed: true } : {}),
-      points,
-    };
-    if (target.file !== null) {
-      void editor.run("document.write", { file: target.file, document: asDataRoot(nextPath) });
-    } else {
-      const kind = editor.extensions.state.fileKinds.find((k) => k.files === PATH_SUFFIX);
-      if (!kind) return false;
-      const { file } = newFile(editor, kind, { title: t.files.empty, document: NEW_PATH as never });
-      const assetPath = editor.assetPathOf(file);
-      if (assetPath === null) return false;
-      const commands: readonly CommandCall[] = [
-        { name: "document.write", input: { file, document: asDataRoot(nextPath) } },
-        {
-          name: "component.set",
-          input: {
-            file: target.openFile,
-            entity: target.entityId,
-            component: "PathFollow",
-            fields: { path: assetPath },
-          },
+  const target = selectedPath(editor, state);
+  if (!target || !canCommitDraft(editor, state)) return false;
+  const nextPath = draftPath(state.state, target.path, forceClose);
+  try {
+    previewTerrain(nextPath);
+  } catch (error) {
+    if (!(error instanceof DataError)) throw error;
+    editor.report(
+      new UserError(t.paths.invalid, [target.file, error.message].filter(Boolean).join(" ")),
+    );
+    return false;
+  }
+  if (target.file) {
+    void editor.runAll("paths.draw", [
+      { name: "document.write", input: { file: target.file, document: asDataRoot(nextPath) } },
+    ]);
+  } else {
+    const kind = editor.kindOf(PATH_SUFFIX);
+    if (!kind?.create) return false;
+    const { file, command } = newFile(editor, kind, {
+      title: t.paths.title,
+      document: asDataRoot(nextPath),
+    });
+    const assetPath = editor.assetPathOf(file);
+    if (!assetPath) return false;
+    void editor.runAll("paths.draw", [
+      command,
+      {
+        name: "component.set",
+        input: {
+          file: target.openFile,
+          entity: target.entityId,
+          component: target.component,
+          fields: { path: assetPath },
         },
-      ];
-      void editor.runAll("paths.draw", commands);
-    }
-  } else if (target.file !== null) {
-    let next: PathDef = target.path;
-    for (const pt of points) next = insertPoint(next, next.points.length, pt);
-    if (forceClose !== undefined && Boolean(next.closed) !== forceClose) {
-      const { closed: _old, ...rest } = next;
-      next = forceClose ? { ...rest, closed: true } : rest;
-    }
-    void editor.run("document.write", { file: target.file, document: asDataRoot(next) });
+      },
+    ]);
   }
 
-  state.set({ mode: "append", points: [], closed: false, file: null });
-  editor.viewport.set({ tool: "select" });
+  cancelDraft(editor, state);
   return true;
 }
 
@@ -144,17 +139,25 @@ export function cancelDraft(editor: EditorService, state: DrawStore): void {
 
 const dist = (a: Vec2, b: Vec2) => Math.hypot(a.x - b.x, a.y - b.y);
 
-/** Canvas interaction for clicking out a path in the parent's coordinate space. */
+/** Canvas interaction for drawing in the coordinate space of the selected path. */
 export const pathTool =
   (state: DrawStore) =>
   (viewport: Viewport): ViewportInteraction => {
     let over: Vec2 | null = null;
 
+    const initial = selectedPath(viewport.editor, state);
+    const stop = viewport.editor.ui.subscribe(() => {
+      const target = selectedPath(viewport.editor, state);
+      if (target?.entityId !== initial?.entityId || target?.openFile !== initial?.openFile) {
+        cancelDraft(viewport.editor, state);
+      }
+    });
+
     const context = () => {
-      const target = selectedFollower(viewport.editor);
+      const target = selectedPath(viewport.editor, state);
       if (!target) return null;
-      const matrix = parentMatrix(viewport, target.entityId);
-      if (matrix.a * matrix.d === matrix.b * matrix.c) return null;
+      const matrix = pathMatrix(viewport, target.entityId, target.component);
+      if (!matrix || matrix.a * matrix.d === matrix.b * matrix.c) return null;
       return { ...target, matrix };
     };
 
@@ -163,10 +166,21 @@ export const pathTool =
         const ctx = context();
         if (!ctx) return;
         const { matrix, path } = ctx;
-        const { mode, points: draft, closed } = state.state;
+        const { mode, points: draft } = state.state;
         const px = viewport.pixel;
-        const base = mode === "append" && path ? path.points : [];
-        const shown = [...base, ...draft];
+        const candidate = draftPath(state.state, path);
+        const { points: shown, closed = false } = candidate;
+        if (candidate.terrain && draft.length && shown.length >= (closed ? 3 : 2)) {
+          try {
+            const terrain = previewTerrain(candidate);
+            if (terrain) drawTerrain(draw, terrain, matrix, px);
+          } catch (error) {
+            if (!(error instanceof DataError)) throw error;
+            const last = shown.at(-1)!;
+            const at = toWorld(matrix, last.x, last.y);
+            draw.text(at.x + 10 * px, at.y + 12 * px, error.message, { color: canvasColor.danger });
+          }
+        }
         const worldPoints = shown.map((pt) => toWorld(matrix, pt.x, pt.y));
 
         // Draw draft polyline segment(s).
@@ -194,6 +208,7 @@ export const pathTool =
           const pt = worldPoints[i]!;
           const isCloseTarget =
             i === 0 &&
+            (!path?.terrain || closed) &&
             mode === "replace" &&
             draft.length >= 3 &&
             over !== null &&
@@ -245,7 +260,12 @@ export const pathTool =
 
         // Clicking on the first point closes the path and finishes.
         const first = draft[0];
-        if (first && mode === "replace" && draft.length >= 3) {
+        if (
+          first &&
+          (!ctx.path?.terrain || ctx.path.closed) &&
+          mode === "replace" &&
+          draft.length >= 3
+        ) {
           const firstWorld = toWorld(matrix, first.x, first.y);
           if (dist(pointer, firstWorld) <= reach) {
             commitDraft(viewport.editor, state, true);
@@ -258,7 +278,13 @@ export const pathTool =
         if (last && Math.hypot(local.x - last.x, local.y - last.y) < 1e-3) {
           return { move() {}, end() {}, cancel() {} };
         }
-        state.set({ points: [...draft, { x: local.x, y: local.y }] });
+        state.set({
+          file: ctx.file,
+          ...(draft.length === 0 &&
+            mode === "append" &&
+            ctx.path && { closed: Boolean(ctx.path.closed) }),
+          points: [...draft, { x: local.x, y: local.y }],
+        });
         return { move() {}, end() {}, cancel() {} };
       },
       hover(pointer) {
@@ -269,8 +295,9 @@ export const pathTool =
         over = null;
       },
       dispose() {
+        stop();
         over = null;
-        if (state.state.points.length > 0 || state.state.mode === "replace") {
+        if (state.state.points.length > 0 || state.state.mode === "replace" || state.state.closed) {
           state.set({ mode: "append", points: [], closed: false, file: null });
         }
       },
@@ -284,16 +311,16 @@ export const pathToolOptions = (state: DrawStore) =>
     useDocument();
     useSession((s) => s.data);
     const draw = useStore(state, (s) => s);
-    const target = selectedFollower(editor);
+    const target = selectedPath(editor, state);
     const isDrawing = draw.points.length > 0 || draw.mode === "replace";
-    const isClosed = isDrawing ? draw.closed : Boolean(target?.path?.closed);
+    const isClosed = isDrawing || !target?.path ? draw.closed : Boolean(target.path.closed);
 
     const toggleClosed = () => {
-      if (isDrawing) {
+      if (isDrawing || !target?.path) {
         state.set({ closed: !draw.closed });
         return;
       }
-      if (!target?.path || target.file === null) return;
+      if (!target.file) return;
       const { closed: _old, ...rest } = target.path;
       const next: PathDef = target.path.closed ? rest : { ...rest, closed: true };
       void editor.run("document.write", { file: target.file, document: asDataRoot(next) });
@@ -303,12 +330,14 @@ export const pathToolOptions = (state: DrawStore) =>
 
     return (
       <>
-        <IconButton
-          icon="polygon"
-          label={t.paths.closed}
-          pressed={isClosed}
-          onClick={toggleClosed}
-        />
+        {!target?.path?.terrain && (
+          <IconButton
+            icon="polygon"
+            label={t.paths.closed}
+            pressed={isClosed}
+            onClick={toggleClosed}
+          />
+        )}
         {target?.path && draw.mode !== "replace" && (
           <IconButton
             icon="reset"

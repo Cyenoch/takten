@@ -2,6 +2,10 @@
 
 Deterministic top-down 2D starter with tilemap walls, Box2D character collision, collectibles, and an in-game HUD.
 
+Create it with `takten new my-arena --template action-2d` and run `takten dev my-arena`.
+Move right with D or the arrow keys to collect both gems. Press Space to dash.
+The two update systems bind query cursors once and call `seek` after `count` each step.
+
 ## Capabilities
 
 - `ecs`, `sprite`, `input`, `camera`, `ui`
@@ -34,5 +38,8 @@ takten dev                 # run locally with hot reload and Editor support
 takten check               # validate scenes, authoring registry, types, and assets
 bun test                   # run src/main.test.ts in headless mode
 takten build --target web  # build the web bundle
+takten build --target wechat
+takten build --target douyin
+takten run --steps 600 --seed 42 --synctest 8
 takten types               # regenerate derived files under .takten/
 ```

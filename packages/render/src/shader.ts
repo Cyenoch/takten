@@ -105,6 +105,8 @@ export interface ShaderDef<U extends Uniforms = Uniforms> {
   readonly spatial?: never;
   /** A reachable expression of the authored shader samples the auxiliary texture. */
   readonly requiresMap?: boolean;
+  /** A local, per-sprite treatment that can share an ordered draw with ordinary sprites. */
+  readonly spriteBatch?: "mixed";
   readonly name: string;
   readonly uniforms: U;
   readonly fragment: string;
@@ -329,6 +331,11 @@ function validateShaderDef<U extends Uniforms>(def: ShaderDef<U>): void {
     throw fail("wgsl must be a string when provided");
   }
   const slots = validateUniforms(def.name, def.uniforms);
+  if (def.spriteBatch !== undefined) {
+    if (def.spriteBatch !== "mixed") throw fail('spriteBatch must be "mixed"');
+    if (slots.some((slot) => slot.isArray || slot.offset + slot.size > MAX_SHADER_PARAMS))
+      throw fail("mixed sprite batches require up to 16 non-array parameter floats");
+  }
   if (def.globals !== undefined) {
     validateGlobalShaderParamsDef(def.globals);
     for (const slot of slots) {
@@ -1339,7 +1346,7 @@ function serializeGlobalDefaults(
 /** Handle of a shader written in code. A shader in a file is `assets.asset("shader", "glow.shader.json")`. */
 export function shaderHandle(assets: Pick<AssetsApi, "byPath">, def: ShaderDef): number {
   validateShaderDef(def);
-  const { name, uniforms, fragment, wgsl, globals, requiresMap } = def;
+  const { name, uniforms, fragment, wgsl, globals, requiresMap, spriteBatch } = def;
   const serializedGlobals =
     globals === undefined
       ? undefined
@@ -1360,6 +1367,7 @@ export function shaderHandle(assets: Pick<AssetsApi, "byPath">, def: ShaderDef):
         fragment,
         wgsl,
         requiresMap,
+        spriteBatch,
         ...(serializedGlobals !== undefined && { globals: serializedGlobals }),
       }),
   );
@@ -1411,10 +1419,11 @@ export function loadShader<E>(
                 ...(rawGlobals.defaults !== undefined && { defaults: rawGlobals.defaults }),
               });
             }
-            const { name = path, uniforms, fragment, wgsl, requiresMap } = def;
+            const { name = path, uniforms, fragment, wgsl, requiresMap, spriteBatch } = def;
             return defineShader({
               name,
               requiresMap,
+              spriteBatch,
               uniforms,
               fragment,
               ...(wgsl !== undefined && { wgsl }),

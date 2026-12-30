@@ -1,0 +1,132 @@
+{
+  "defs": {
+    "tilesets": [],
+    "layers": [
+      {
+        "uid": 1,
+        "identifier": "Things"
+      }
+    ]
+  },
+  "levels": [
+    {
+      "iid": "east",
+      "identifier": "east",
+      "worldX": 176,
+      "worldY": 0,
+      "pxWid": 176,
+      "pxHei": 192,
+      "fieldInstances": [],
+      "layerInstances": [
+        {
+          "__type": "Entities",
+          "__identifier": "Things",
+          "iid": "east-objects",
+          "__cWid": 11,
+          "__cHei": 12,
+          "__gridSize": 16,
+          "__opacity": 1,
+          "__pxTotalOffsetX": 0,
+          "__pxTotalOffsetY": 0,
+          "visible": true,
+          "entityInstances": [
+            {
+              "iid": "stash",
+              "__identifier": "Chest",
+              "px": [
+                124,
+                96
+              ],
+              "__pivot": [
+                0.5,
+                0.5
+              ],
+              "width": 16,
+              "height": 16,
+              "fieldInstances": []
+            },
+            {
+              "iid": "gate",
+              "__identifier": "Gate",
+              "px": [
+                0,
+                96
+              ],
+              "__pivot": [
+                0.5,
+                0.5
+              ],
+              "width": 16,
+              "height": 16,
+              "fieldInstances": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "iid": "west",
+      "identifier": "west",
+      "worldX": 0,
+      "worldY": 0,
+      "pxWid": 176,
+      "pxHei": 192,
+      "fieldInstances": [],
+      "layerInstances": [
+        {
+          "__type": "Entities",
+          "__identifier": "Things",
+          "iid": "west-objects",
+          "__cWid": 11,
+          "__cHei": 12,
+          "__gridSize": 16,
+          "__opacity": 1,
+          "__pxTotalOffsetX": 0,
+          "__pxTotalOffsetY": 0,
+          "visible": true,
+          "entityInstances": [
+            {
+              "iid": "hero",
+              "__identifier": "Spawn",
+              "px": [
+                44,
+                96
+              ],
+              "__pivot": [
+                0.5,
+                0.5
+              ],
+              "width": 16,
+              "height": 16,
+              "fieldInstances": []
+            },
+            {
+              "iid": "plate",
+              "__identifier": "Switch",
+              "px": [
+                110,
+                96
+              ],
+              "__pivot": [
+                0.5,
+                0.5
+              ],
+              "width": 16,
+              "height": 16,
+              "fieldInstances": [
+                {
+                  "__identifier": "target",
+                  "__value": {
+                    "levelIid": "east",
+                    "entityIid": "gate",
+                    "layerIid": "east-objects"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

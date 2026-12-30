@@ -1,0 +1,10 @@
+{
+  "closed": true,
+  "points": [
+    { "x": 202, "y": 88, "out": { "x": 24, "y": -4 } },
+    { "x": 312, "y": 88, "in": { "x": -24, "y": -4 } },
+    { "x": 312, "y": 154 },
+    { "x": 202, "y": 154 }
+  ],
+  "terrain": { "kind": "bank", "width": 6, "joint": "round", "repeat": 24 }
+}

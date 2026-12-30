@@ -21,6 +21,7 @@ import { Command, Flag } from "effect/cli";
 
 import { openSnapshot, selectedInput, snapshotFlags, runReceipt } from "../snapshot";
 import { sceneFlag } from "../sceneSelection";
+import { defaultSteps, maxSteps, modes, playtest, playtestDescription } from "../playtest";
 
 import { answer, hashText, nextActionsForProblems } from "../answer";
 import { assertNoFolderEffect } from "../files";
@@ -33,6 +34,34 @@ export const runCommand = definePlugin({
       Effect.gen(function* () {
         const cli = yield* CliRegistryService;
         const host = yield* ToolHostKey;
+        yield* cli.register(
+          Command.make(
+            "playtest",
+            {
+              ...snapshotFlags,
+              dir: optionalDirArg(),
+              json: jsonFlag,
+              mode: Flag.Literals("mode", modes).pipe(Flag.withDefault("search")),
+              budget: wholeNumberFlag("budget", { max: maxSteps, default: defaultSteps }),
+              target: Flag.String("target").pipe(Flag.optional),
+              claim: wholeNumberFlag("claim", { min: 1, max: maxSteps }).pipe(Flag.optional),
+            },
+            ({ dir, json, source, expectedRevision, mode, budget, target, claim }) =>
+              Effect.gen(function* () {
+                const print = reserveStdout();
+                yield* host.project.open(Option.getOrElse(dir, () => "."));
+                const result = yield* playtest(host, {
+                  ...selectedInput(source, expectedRevision),
+                  mode,
+                  budget,
+                  ...(Option.isSome(target) && { target: target.value }),
+                  ...(Option.isSome(claim) && { claim: claim.value }),
+                });
+                answer(print, json, { problems: [], result }, [JSON.stringify(result, null, 2)]);
+              }),
+          ).pipe(Command.withDescription(playtestDescription)),
+          "command-run",
+        );
         const command = Command.make(
           "run",
           {

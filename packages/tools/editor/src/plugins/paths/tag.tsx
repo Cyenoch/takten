@@ -30,7 +30,8 @@ import {
   asDataRoot,
   bakedCurve,
   freeCopyFile,
-  isPathDef,
+  entityPath,
+  type PathComponent,
   markerAt,
   setPointMarker,
   splitSegmentAt,
@@ -57,9 +58,7 @@ const styles = stylex.create({
     justifyContent: "space-between",
     gap: space.m,
     paddingTop: space.xs,
-    borderTopWidth: 1,
-    borderTopStyle: "solid",
-    borderTopColor: color.line,
+    flexWrap: "wrap",
     color: color.muted,
     fontSize: size.small,
   },
@@ -83,8 +82,11 @@ export function countPathUsers(editor: EditorService, assetPath: string): number
     try {
       const resolved = editor.sourceDocument(file);
       for (const entity of resolved.entities.values()) {
-        const follow = own(entity.components, "PathFollow");
-        if (follow?.["path"] === assetPath) count++;
+        if (
+          own(entity.components, "PathFollow")?.["path"] === assetPath ||
+          own(entity.components, "PathTerrain2D")?.["path"] === assetPath
+        )
+          count++;
       }
     } catch (error) {
       if (!(error instanceof DocumentError)) throw error;
@@ -93,33 +95,15 @@ export function countPathUsers(editor: EditorService, assetPath: string): number
   return count;
 }
 
-function readEntityPath(
-  editor: EditorService,
-  entityId: string,
-): {
-  readonly openFile: string;
-  readonly assetPath: string;
-  readonly file: string;
-  readonly path: PathDef;
-} | null {
-  const open = editor.document;
-  if (open.kind !== "ok" || open.live) return null;
-  const follow = own(open.resolved.entities.get(entityId)?.components ?? {}, "PathFollow");
-  const assetPath = typeof follow?.["path"] === "string" ? follow["path"] : "";
-  if (assetPath === "") return null;
-  const file = editor.assetFileOf(assetPath);
-  const raw = editor.connection.state.data.get(file);
-  if (!isPathDef(raw)) return null;
-  return { openFile: open.file, assetPath, file, path: raw };
-}
-
-function SharedFooter({
+export function SharedFooter({
+  component,
   entityId,
   openFile,
   assetPath,
   file,
   path,
 }: {
+  readonly component: PathComponent;
   readonly entityId: string;
   readonly openFile: string;
   readonly assetPath: string;
@@ -153,7 +137,7 @@ function SharedFooter({
         input: {
           file: openFile,
           entity: entityId,
-          component: "PathFollow",
+          component,
           fields: { path: nextAsset },
         },
       },
@@ -195,22 +179,27 @@ function dataNumberBinding(
 }
 
 /** Tag shown beside a path point: coordinates, stop steps, marker name, point actions, and shared-path copy. */
-export function pointTagFor(viewport: Viewport, entityId: string, index: number) {
+export function pointTagFor(
+  viewport: Viewport,
+  entityId: string,
+  component: PathComponent,
+  index: number,
+) {
   return function PointTag() {
     const editor = useEditor();
     useDocument();
     useSession((state) => state.data);
-    const current = readEntityPath(editor, entityId);
-    const point = current?.path.points[index];
-    const marker = current && point ? markerAt(current.path, index) : undefined;
+    const current = entityPath(editor, entityId, component);
+    const point = current?.path?.points[index];
+    const marker = current?.path && point ? markerAt(current.path, index) : undefined;
     const commitName = (text: string) => {
-      if (!current || !point) return;
+      if (!current?.path || !current.file || !point) return;
       const next = setPointMarker(current.path, index, { name: text });
       void editor.run("document.write", { file: current.file, document: asDataRoot(next) });
     };
     const nameDraft = useDraft(marker?.name ?? "", commitName);
 
-    if (!current || !point) return null;
+    if (!current?.path || !current.file || !point) return null;
     const { openFile, assetPath, file, path } = current;
     const label = t.paths.point(index + 1);
     const setCoord =
@@ -263,7 +252,7 @@ export function pointTagFor(viewport: Viewport, entityId: string, index: number)
                   label={hasCurve ? t.paths.makeCorner : t.paths.makeCurve}
                   onClick={toggleCurve}
                 />
-                {path.points.length > 2 && (
+                {path.points.length > (path.terrain?.kind === "bank" ? 3 : 2) && (
                   <IconButton
                     small
                     icon="close"
@@ -301,36 +290,42 @@ export function pointTagFor(viewport: Viewport, entityId: string, index: number)
               ]}
             />
           </FieldRow>
-          <FieldRow>
-            <NumberField
-              label={t.paths.wait}
-              unit={t.paths.steps}
-              value={waitValue}
-              min={0}
-              max={0xffffffff}
-              step={1}
-              integer
-              onChange={(next) => void editor.runAll("paths.marker", writeWait(next))}
-              onDrag={() => {
-                const drag = editor.connection.drag("paths.marker");
-                return {
-                  update: (next) => drag.update(writeWait(next)),
-                  commit: () => void editor.commit(drag),
-                  bail: () => void editor.attempt(drag.bail()),
-                };
-              }}
-            />
-          </FieldRow>
-          <FieldRow>
-            <FieldLabel>{t.paths.markerName}</FieldLabel>
-            <TextInput
-              {...nameDraft.input}
-              label={t.paths.markerName}
-              placeholder={t.paths.noName}
-            />
-          </FieldRow>
+          {component === "PathFollow" && (
+            <>
+              {" "}
+              <FieldRow>
+                <NumberField
+                  label={t.paths.wait}
+                  unit={t.paths.steps}
+                  value={waitValue}
+                  min={0}
+                  max={0xffffffff}
+                  step={1}
+                  integer
+                  onChange={(next) => void editor.runAll("paths.marker", writeWait(next))}
+                  onDrag={() => {
+                    const drag = editor.connection.drag("paths.marker");
+                    return {
+                      update: (next) => drag.update(writeWait(next)),
+                      commit: () => void editor.commit(drag),
+                      bail: () => void editor.attempt(drag.bail()),
+                    };
+                  }}
+                />
+              </FieldRow>
+              <FieldRow>
+                <FieldLabel>{t.paths.markerName}</FieldLabel>
+                <TextInput
+                  {...nameDraft.input}
+                  label={t.paths.markerName}
+                  placeholder={t.paths.noName}
+                />
+              </FieldRow>
+            </>
+          )}{" "}
         </FieldList>
         <SharedFooter
+          component={component}
           entityId={entityId}
           openFile={openFile}
           assetPath={assetPath}
@@ -346,6 +341,7 @@ export function pointTagFor(viewport: Viewport, entityId: string, index: number)
 export function curveHandleTagFor(
   viewport: Viewport,
   entityId: string,
+  component: PathComponent,
   index: number,
   side: "in" | "out",
 ) {
@@ -353,9 +349,9 @@ export function curveHandleTagFor(
     const editor = useEditor();
     useDocument();
     useSession((state) => state.data);
-    const current = readEntityPath(editor, entityId);
-    const point = current?.path.points[index];
-    if (!current || !point) return null;
+    const current = entityPath(editor, entityId, component);
+    const point = current?.path?.points[index];
+    if (!current?.path || !current.file || !point) return null;
     const { openFile, assetPath, file, path } = current;
     const handle = point[side];
     const x = handle?.x ?? 0;
@@ -422,6 +418,7 @@ export function curveHandleTagFor(
           </FieldRow>
         </FieldList>
         <SharedFooter
+          component={component}
           entityId={entityId}
           openFile={openFile}
           assetPath={assetPath}

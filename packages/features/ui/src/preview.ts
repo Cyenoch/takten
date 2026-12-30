@@ -1,5 +1,6 @@
 import type { AssetsApi } from "@takten/assets";
 import type { App } from "@takten/core";
+import type { Viewport } from "@takten/platform";
 import type { RenderApi } from "@takten/render";
 
 import type { UiChild } from "./element";
@@ -23,6 +24,8 @@ export interface UiPreviewContext<
   readonly tables?: TTables;
   readonly i18n?: TI18n;
   readonly locale: string;
+  readonly viewport: Viewport;
+  readonly textScale: number;
   readonly width: number;
   readonly height: number;
   /** Creates a `PrefabPortraitSource` when `@takten/render-pixi` is active in preview. */

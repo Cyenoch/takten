@@ -319,14 +319,14 @@ import { slices } from "@project/aseprite";
 const { borders } = slices["ui/panel.aseprite"].frame["ui/panel.aseprite/0.png"]; // for a NineSlice
 ```
 
-- **In a clip, the import owns the track with the pictures, `length`, `loop` and `imported`.** That track is `Sprite.texture`, or with `separate` one for each layer. Everything else is yours, e.g. events, sounds and other tracks, also tracks with pictures of the drawing. It stays when the drawing changes, and its keys stay on their frame when frames are inserted or take longer. If several parts of an animation change at once, keys go by the position of their frame.
+- **In a clip, the import owns the track with the pictures, `length`, `loop` and `imported`.** That track is `Sprite.texture`, or with `separate` one for each layer. Everything else is yours, e.g. events, sounds and other tracks, also tracks with pictures of the drawing. It stays when the drawing changes, and its keys stay on their frame when frames are inserted or take longer. Repeated and ping-pong tags keep each key on the same visit to its source frame. If a frame is redrawn, keys use its position. Ambiguous frame matches and deleted playback passes with local keys block the import.
 - `imported` says which tracks the import wrote, and what the frames looked like. Leave it in: without it, the import takes a track that it would write for yours.
 - The build fails, and nothing of the drawing is written, if an addition has no place any more. `takten editor`, `takten apply`, `takten mcp` and `takten types` still open the project and name the place, so that you can repair it there.
   - A layer, or a change of `separate`, needs a track that you added.
   - An addition shows a picture that no drawing has any more, also because the drawing has another name now.
   - A tag or a whole drawing is gone or has another name, and its clip has additions. Rename the clip or the folder in the same way, or delete it.
 - Pictures the drawing no longer has are deleted: every file in its folder that is named with a number only.
-- If somebody saves a clip during the import, it starts again with that version. If that goes on, or the disk is full, the build fails with a part of the files written, and the next import goes on from there. A read-only file stops it before anything is written.
+- A concurrent clip save triggers a fresh preview. The importer checks all drawings before writing, restores failed clip and picture changes, and recovers interrupted updates at the next import. An independent save takes precedence over rollback.
 - **A save in the same instant can still be lost without a message**, here and in the import of maps:
   - On Windows, and on disks that cannot swap two files in one step, such as exFAT and some network drives: if it falls between the last comparison and the replacement. That is short, but a busy computer can make it longer.
   - On all others: if the program has had the file open since before the replacement and writes into it more than 5 ms later, or if it reads the file in the instant before the import takes its own version back.
@@ -337,6 +337,8 @@ const { borders } = slices["ui/panel.aseprite"].frame["ui/panel.aseprite/0.png"]
 - Drawings are not trusted: the sizes that a file names are checked before anything is allocated for them. 512 MB are allowed for one picture, and for the unpacked pixels of all cels and tile sets together. The whole import can need more than that.
 - Transparent borders are not cut off, so all frames fit on each other. With `separate`, small parts on a large canvas take as much room in an atlas page as large ones.
 
+Bind a local marker to a slice by naming the frame path followed by `#slice=hand`. The marker follows timing changes and its frame path follows insertions. Deleting a referenced slice or moving it off that frame blocks the import and identifies the marker.
+
 ## `@takten/media/maps`
 
 Turns maps of Tiled and LDtk into tile sets and tile maps. The file of the map editor stays the source: save it, and `takten dev` shows the change.
@@ -345,20 +347,21 @@ Turns maps of Tiled and LDtk into tile sets and tile maps. The file of the map e
 { "use": "@takten/media/maps", "config": { "from": "maps", "solid": { "Collisions": [1, 2] } } }
 ```
 
-| In the folder `maps`                 | In the assets folder                                                                                                                         |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| Tiled: `caves/one.tmj`               | `maps/caves/one.tilemap.json`. All Tiled maps share `maps/tiled.tileset.json`, with one more file per other grid.                            |
-| LDtk: `world.ldtk`                   | `maps/<level>.tilemap.json` for every level, and `maps/world.tileset.json`.                                                                  |
-| Objects, entities, custom properties | `maps/caves/one.objects.json` or `maps/<level>.objects.json`: an `ImportedMap` of `@takten/tilemap/import`. Spawning them is up to the game. |
+| In the folder `maps`                 | In the assets folder                                                                                                                                                                         |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tiled: `caves/one.tmj`               | `maps/caves/one.tilemap.json`. All Tiled maps share `maps/tiled.tileset.json`, with one more file per other grid.                                                                            |
+| LDtk: `world.ldtk`                   | `maps/<level>.tilemap.json` for every level, and `maps/world.tileset.json`.                                                                                                                  |
+| Objects, entities, custom properties | `maps/caves/one.objects.json` or `maps/<level>.objects.json`: an `ImportedMap` of `@takten/tilemap/import`. See [linked room objects](../../features/tilemap/README.md#linked-room-objects). |
 
+- [Override individual cells or detach an editable copy](../../features/tilemap/README.md#editing-an-imported-map). Plain brush, paste, layer and document edits to source-owned data are refused.
 - **Save Tiled maps and tile sets as JSON** (`.tmj`, `.tsj`). A `.tmx` without a `.tmj` next to it is an error.
-- **Images have to be in the assets folder.** Choose them there in the map editor.
+- **Images have to be in the assets folder.** Choose them there in the map editor. Color keys, single-frame Aseprite files and same-sized image animation frames produce content-addressed PNGs under the map folder. Each atlas has a 16,777,216 pixel limit and a complete import can process up to four times that many pixels.
 - `solid` says which IntGrid values of LDtk are walls. Every LDtk project in the folder needs the layers it names.
 - What the engine's editor adds to the documents, e.g. areas and the `zIndex` of a layer, survives a new import. [What exactly](../../features/tilemap/README.md#importing-again) depends on the map editor. If an addition has no place any more, the build fails and writes nothing. The editor and the other tools still open the project, as with drawings. That includes the `zIndex` and `ySort` of a map that is gone or has another name: rename its two files in the same way, or delete them.
 - The documents are written before every build, and only if they change. Commit them, or the additions are lost.
-- If somebody saves a document during the import, it starts again with that version. If that goes on, or the disk is full, the build fails with a part of the files written, and the next import goes on from there. A read-only file stops it before anything is written. [Saves in the same instant](#taktenmediaaseprite) have the same limits as there.
+- Layer IDs follow reordering through prefabs and scene references. Removing a referenced layer blocks the update. Publication checks every output before writing, verifies sources before and after publication, and rolls back failed writes. A subsequent import first recovers interrupted map writes, preserving independent saves. The project import lock serializes importers.
 - If a tile set file is gone but imported maps still name it, the build fails: their numbers of tiles come from it, and a new one would begin again. Bring it back, or delete the imported maps too. Then maps of your own that use the tile set may show other tiles.
-- What could not be converted is a warning of `takten build`.
+- Review conversion differences before generation. Each refusal lists the affected features and their locations. Set `acceptConversion` to the reported review ID in the plugin config to accept that specific input revision. A source change requires a fresh review.
 - `asset.rename` refuses the maps, their generated outputs, and the images they name: the next import would bring the old names back. `document.write` refuses to delete the documents. To rename an image, choose a copy with the new name in the map editor. An image that is not there, or only with other upper and lower case, is an error.
 - Other files of deleted or renamed maps stay in the assets folder. Delete them by hand; `takten audit` lists those that nothing refers to.
 

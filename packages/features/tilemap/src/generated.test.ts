@@ -8,6 +8,7 @@ import {
   gridNavigation,
   meshNavigation,
   Navigation,
+  NavigationGrid,
   navigationPlugin,
   type NavigationBackend,
 } from "@takten/navigation";
@@ -23,6 +24,7 @@ import {
   parseCell,
   spawnTilemap,
   TileFocus,
+  TileNavigation,
   tilemapLight2dPlugin,
   tilemapNavigationPlugin,
   tilemapPhysics2dPlugin,
@@ -248,6 +250,42 @@ test("an endless layer answers for areas and refuses the rest", () => {
   let time = 0;
   expect(layer.prepare(area, 3, () => time++)).toBe(6);
   expect(layer.prepare(area, 100, () => time)).toBe(0);
+});
+
+test("an endless layer without a focus clears both a finite grid and its last focus window", () => {
+  const { app, world, tilemaps, play } = start({
+    navigation: gridNavigation({ cols: 1, rows: 1, cellSize: SIZE, maxCells: 96 * 96 }),
+    options: { share: 0 },
+  });
+  const { ground, walker } = play();
+  world.remove(walker, TileFocus);
+  const map = tilemaps.define({
+    layers: [
+      { name: "floor", tileset: tilemaps.defineTileSet(tiles), chunks: { "0,0": ["3*1:1,0"] } },
+    ],
+  });
+  const floor = spawnTilemap(app, { map }).layers[0]!;
+  const { grid } = app.get(NavigationGrid);
+  const sample = () => [grid.cols, grid.rows, app.get(Navigation).areaAt(8, 8)];
+  feedNavigation(app, [floor]);
+  app.step();
+  expect(sample()).toEqual([3, 1, 1]);
+  world.remove(floor, TileNavigation);
+  feedNavigation(app, [ground], { empty: 1 });
+  app.step();
+  expect(sample()).toEqual([1, 1, 0]);
+  world.add(walker, TileFocus, { chunks: 0 });
+  app.step();
+  expect(sample()).toEqual([96, 96, 1]);
+  const focused = world.snapshot();
+  app.schedule.addSystem("update", "dropFocus", () => world.commands.remove(walker, TileFocus));
+  app.step();
+  expect(sample()).toEqual([1, 1, 0]);
+  const empty = world.stateHash();
+  world.restore(focused);
+  expect(sample()).toEqual([96, 96, 1]);
+  app.step();
+  expect(world.stateHash()).toBe(empty);
 });
 
 test.each([

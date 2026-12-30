@@ -9,6 +9,7 @@ export { layerEntityId } from "./create";
 export { generatedMapOf, tilemapOf } from "./kinds";
 export {
   inspectLayerDelete,
+  remapImportedLayers,
   mapPathOf,
   movedIndex,
   type LayerDeletePlan,

@@ -159,6 +159,12 @@ export interface VfxInstance {
   inspect(seconds: number): VfxSample;
 }
 export interface VfxCost {
+  /** Position of a single unanchored planar recipe in world units. */
+  readonly origin?: readonly [number, number];
+  /** Local age of a planar recipe with live windows, relative to its first scheduled birth. */
+  readonly activeSeconds?: number;
+  /** Recipe batch updates, independent of how many cameras submit the result. */
+  readonly updates?: number;
   readonly execution?: "compute" | "cpu";
   readonly reserved?: number;
   readonly allocatedBytes?: number;
@@ -199,6 +205,12 @@ export interface VfxTrace {
 }
 /** A project-owned presentation fixture for an effect applied to an existing subject. */
 export interface VfxSubject {
+  /** A planar scene may own its cameras, lighting and texture producers in both Play and inspection. */
+  readonly stage?: {
+    readonly layers: import("@takten/render").Layers;
+    readonly plugins: readonly import("@takten/core").Plugin[];
+    readonly options: (parameters: VfxValues) => Omit<VfxOptions, "seed">;
+  };
   readonly contributions: readonly string[];
   /** Contributions that render in isolation without scene color or live interactions. */
   readonly bakeable?: readonly string[];
@@ -223,6 +235,8 @@ export interface VfxParticleId {
   readonly id: number;
 }
 export interface VfxInspection extends VfxPreview {
+  /** Length of the compiled timeline in seconds, including staggered copies. */
+  readonly duration: number;
   /** Resolve backend draw identities against the currently sampled copies. */
   contributions(
     frame: import("@takten/render").FrameSubmissions,

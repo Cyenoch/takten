@@ -8,6 +8,8 @@ export {
   type FollowOptions,
 } from "./follow";
 export { PATH_LOOP, PATH_ONCE, PATH_PING_PONG } from "./motion";
+export type { BakedTerrain, TerrainProfile } from "./terrain";
+export { PathTerrain2D, pathTerrainPlugin } from "./terrainPlugin";
 export {
   Paths,
   samplePoints,

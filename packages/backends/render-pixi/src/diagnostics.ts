@@ -62,6 +62,22 @@ export interface PassAttribution {
   readonly readers?: readonly string[];
 }
 
+interface SpriteOwner {
+  readonly ownerEntity?: number;
+  readonly ownerWorld?: "game" | "presentation";
+  readonly textureHandle?: number;
+}
+
+function spriteIdentity(owner: SpriteOwner | undefined, material: string | undefined) {
+  if (!owner?.ownerEntity) return;
+  return {
+    entity: owner.ownerEntity as EntityId,
+    world: owner.ownerWorld,
+    texture: owner.textureHandle,
+    material,
+  };
+}
+
 interface ActivePass {
   readonly id: string;
   readonly targetName: string;
@@ -470,13 +486,28 @@ export class DiagnosticSession {
     if (this.activePass && !this.activePass.observedShader) {
       this.activePass.observedShader = shaderLabel(shader);
     }
-    this.recordDraw(reason, detail, "batch", shader, batch.blendMode, batch, batch.size);
+    const element = batch.elements.find((e) => e._indexStart === batch.start);
+    const owner = (element as { renderable?: SpriteOwner } | undefined)?.renderable;
+    this.recordDraw(
+      reason,
+      detail,
+      "batch",
+      shader,
+      batch.blendMode,
+      batch,
+      batch.size,
+      spriteIdentity(owner, "sprite"),
+    );
   }
 
   onShadedExecute(
     def: { readonly name: string } | undefined,
     blendMode: string,
     instances: number,
+    owner?: SpriteOwner,
+    boundary?: BatchBreakReason,
+    sourceSlots?: number,
+    ineligible?: BatchBreakRecord["ineligible"],
   ): void {
     let reason: BatchBreakReason;
     let detail: string;
@@ -484,6 +515,9 @@ export class DiagnosticSession {
     if (this.pendingReason) {
       ({ reason, detail } = this.pendingReason);
       this.pendingReason = undefined;
+    } else if (boundary) {
+      reason = boundary;
+      detail = `${def?.name}: ${boundary}`;
     } else if (this.lastDrawKind === "shaded") {
       if (this.lastShader !== def) {
         reason = "shader_change";
@@ -504,18 +538,23 @@ export class DiagnosticSession {
       this.activePass.observedShader ??= def?.name ?? "shaded";
       this.activePass.observedMaterial ??= def?.name;
     }
-    this.recordDraw(reason, detail, "shaded", def, blendMode, undefined, instances * 4);
+    this.recordDraw(reason, detail, "shaded", def, blendMode, undefined, instances * 4, {
+      ...spriteIdentity(owner, def?.name),
+      sourceSlots,
+      ineligible,
+    });
   }
 
-  onShadedChunkSplit(def: { readonly name: string } | undefined): void {
+  onShadedChunkSplit(def: { readonly name: string } | undefined, owner?: SpriteOwner): void {
     this.recordDraw(
-      "pipeline_switch",
+      "instance_limit",
       `shaded ${def?.name ?? "shaded"} UBO chunk split`,
       "shaded",
       def,
       this.lastBlendMode,
       undefined,
       0,
+      spriteIdentity(owner, def?.name),
     );
   }
 
@@ -675,6 +714,7 @@ export class DiagnosticSession {
         mesh.blendMode,
         undefined,
         vertices,
+        { ...spriteIdentity(mesh, mesh.customShaderDef.name), ineligible: "parameter_capacity" },
       );
       return;
     }
@@ -799,11 +839,14 @@ export class DiagnosticSession {
     blendMode: string | undefined,
     batch: Batch | undefined,
     vertices: number,
+    identity?: Partial<BatchBreakRecord>,
   ): void {
     const passId = this.activePass?.id ?? "frame";
     this.batchBreaks.push({
       passId,
       drawIndex: this.passDrawIndex++,
+      view: this.activePass?.attribution?.view,
+      ...identity,
       reason,
       detail,
     });

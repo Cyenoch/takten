@@ -25,12 +25,16 @@
     "@takten/commands": "workspace:*",
     "@takten/core": "workspace:*",
     "@takten/math": "workspace:*",
+    "@takten/navigation": "workspace:*",
     "@takten/physics2d": "workspace:*",
+    "@takten/render": "workspace:*",
     "@takten/scene": "workspace:*",
+    "@takten/shapes": "workspace:*",
     "@takten/transform": "workspace:*",
     "effect": "4.2.0"
   },
   "devDependencies": {
-    "@takten/animation": "workspace:*"
+    "@takten/animation": "workspace:*",
+    "@takten/physics2d-box2d": "workspace:*"
   }
 }

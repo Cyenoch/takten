@@ -1,12 +1,59 @@
 import { expect, test } from "bun:test";
 import { EditSession, parseData, projectCommands } from "@takten/commands";
 import { ComponentRegistry } from "@takten/scene";
-import { vfxKind, vfxLibraryKind, type VfxChange } from "../authoring";
+import {
+  surfacePreset,
+  surfacePresets,
+  vfxKind,
+  vfxLibraryKind,
+  type VfxChange,
+} from "../authoring";
 import { compileVfxGraphs, readVfx } from "./index";
 
 const file = "assets/torch.vfx.json";
 const source = "user:editor";
 const port = (node: string) => ({ node, port: "value" as const });
+
+test("surface presets keep separate calls and undo a saved edge and light mask together", () => {
+  const { session, edit, reopen } = open();
+  edit(...surfacePresets.map((name) => surfacePreset(name, name)));
+  const original = reopen();
+  edit(
+    {
+      kind: "input",
+      id: "dissolve",
+      name: "edge",
+      field: { type: "number", default: 0.6, min: 0, max: 1 },
+    },
+    { kind: "input", name: "lightMask", field: { type: "number", default: 1, min: 0, max: 1 } },
+    ...[0.1, 0.8].map(
+      (gain, i) =>
+        ({
+          kind: "graph",
+          graph: "material",
+          shader: "planar",
+          id: "flash" + i,
+          nodes: { value: { op: "call", graph: { id: "hit", overrides: { gain } } } },
+          output: port("value"),
+        }) as const,
+    ),
+  );
+  const saved = reopen();
+  expect(saved.parameters?.lightMask?.default).toBe(1);
+  expect(saved.definitions?.dissolve?.inputs?.edge?.default).toBe(0.6);
+  expect(saved.definitions?.flash0).toMatchObject({
+    nodes: { value: { graph: { overrides: { gain: 0.1 } } } },
+  });
+  expect(saved.definitions?.flash1).toMatchObject({
+    nodes: { value: { graph: { overrides: { gain: 0.8 } } } },
+  });
+  expect(() =>
+    edit({ kind: "connect", id: "outline", node: "result", input: "ink", source: port("pixels") }),
+  ).toThrow(/outline.*ink.*vec3/);
+  expect(reopen()).toEqual(saved);
+  session.undo(source);
+  expect(reopen()).toEqual(original);
+});
 
 test("shader wiring and constants survive reopening, bad connections leave one-step undo intact", () => {
   const { session, edit, reopen } = open();

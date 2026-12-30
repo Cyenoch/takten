@@ -602,3 +602,391 @@ The regional room directory SHALL support an optional game-defined page selector
 - **WHEN** an authenticated participant reads a persisted page after the room closes
 - **THEN** the game can return the same page under the original match and player binding
 - **AND** reads without a selector still report the ordinary pending or complete match result
+
+### Requirement: Negotiated authoritative input replication
+
+Only peers that complete the matching predicted handshake SHALL exchange bounded binary input, snapshot and control frames on one ordered connection. Authority over entities SHALL stay with the host. Each message SHALL be validated in full against the current role, room, generation, phase and declared layout before it changes observable state.
+
+#### Scenario: Exchange both reference frames
+
+- **WHEN** a player sends the 55-byte command fixture and the host replies with the 189-byte delta fixture
+- **THEN** the host reads sequence one for generation seven at view tick 8.5, and the client reads tick 12, input ACK one, self ID 11 and a public position of minus 1.13 metres on X for ID 12
+- **AND** the opposite encoders reproduce the exact bytes including the 28-byte timing and delivery prefix
+
+#### Scenario: Reject damage in the last record
+
+- **WHEN** a message with a valid acknowledgment and an early removal ends with a truncated record, unknown bit, invalid enum, non-finite value or trailing byte
+- **THEN** the peer receives a protocol failure and no acknowledgment, entity, private state, timing sample, outcome or input from that message takes effect
+
+#### Scenario: Enforce sender rights
+
+- **WHEN** a player submits entity state or an outcome, a spectator submits input or a replaced connection sends a previously valid control
+- **THEN** none can affect the controlling seat or the authoritative World
+- **AND** separate ordinary sessions can still transfer ownership, settle claims and serve filtered spectator views
+
+### Requirement: Sequenced player input and control messages
+
+The host SHALL schedule the first sequence of each control generation after readiness and installation of its baseline. Each input batch SHALL carry one to six consecutive commands with their original display samples. A seat SHALL retain at most 64 commands and admit at most eight positions from its next expected sequence. Transport receipts SHALL be independent of step consumption.
+
+#### Scenario: Establish the consumption boundary
+
+- **WHEN** a loaded player sends ready, receives the placement baseline, acknowledges its tick and receives start
+- **THEN** each control occupies 37 bytes, sequence one maps to the announced tick and input before that tick cannot advance the simulation acknowledgment
+- **AND** a forged start, premature acknowledgment or previous-generation ready cannot arm the player
+
+#### Scenario: Overlap input from consecutive frames
+
+- **WHEN** the reference client sends three records, repeats the last two with two new ones and then sends six records
+- **THEN** the messages occupy 89, 106 and 140 bytes, repeated bytes retain their original aim, each sequence runs at most once and a new action edge leaves in its sampling frame
+
+#### Scenario: Distinguish an invalid repeat from a late input
+
+- **WHEN** a retained command repeats with changed bytes, an input arrives for a substituted slot or a command exceeds the future window
+- **THEN** the conflicting sender is isolated, the late input receives the previous disposition and the out-of-window command requests recovery without growing the queue
+
+### Requirement: Recipient-specific committed snapshots
+
+A player SHALL receive its complete private checkpoint and a bounded set of visible absolute changes by network identity. Public records SHALL express presence, removal, entry and jump independently of earlier byte differences. Delivery SHALL track accepted packets and component versions per recipient. Ordinary snapshots SHALL target 1,232 bytes and never exceed 2,048 bytes.
+
+#### Scenario: See damage without another input
+
+- **WHEN** the next committed tick changes health while the input acknowledgment stays equal
+- **THEN** the newer 112-byte private block replaces the player's earlier values, the player's own motion appears once, and other recipients receive only authorized public fields
+
+#### Scenario: Leave, return and move discontinuously
+
+- **WHEN** a known actor leaves visibility, re-enters before the removal is acknowledged and then jumps to the same numeric position
+- **THEN** the peer receives a five-byte removal, a complete entry under the same living ID and a forced pose with reset history
+- **AND** a late acknowledgment from before re-entry cannot suppress current fields or restore a destroyed entity
+
+#### Scenario: Defer a record at capacity
+
+- **WHEN** including another record would exceed the hard limit or the transport declines the packet
+- **THEN** no partial record is sent, the omitted version remains due and an unaccepted packet supplies no delivery credit
+
+### Requirement: Complete predicted baseline installation
+
+An initial, reset or recovery view SHALL contain one tick, control generation, private checkpoint, event watermark and complete visible set. The receiver SHALL install it once after validating all parts. Limit each part to 4 KiB and the series to eight parts, 32 KiB and one second. A failed series SHALL preserve the last complete view and keep input disarmed.
+
+#### Scenario: Install a multi-part view while play continues
+
+- **WHEN** an actor changes after the first part is frozen, a later outcome arrives and the final part validates
+- **THEN** all prior absences and new identities become visible together, old input and sample history are cleared, later outcomes are released in order and the next delta contains the newer change
+- **AND** only the installed tick receives baselineApplied, including when one part carries both boundary flags
+
+#### Scenario: Reject an incomplete replacement
+
+- **WHEN** the series repeats an ID, mixes ticks, has an unmatched tail, requires a ninth part, exceeds either byte budget or times out
+- **THEN** the receiver cannot publish a partial view or acknowledge installation and the failure identifies the conflicting boundary or capacity
+
+### Requirement: Ordered recipient outcomes and bounded recovery
+
+The host SHALL assign contiguous reliable event numbers after filtering each recipient's outcomes and send them before related state. Each actionable input SHALL reach a terminal disposition. A normal snapshot watermark SHALL preserve pending delivery. Only a complete baseline SHALL absorb historical presentation through its watermark.
+
+#### Scenario: Filter a shot and settle its action once
+
+- **WHEN** an accepted shot produces several impacts, one observer can hear only a cue and a delayed action is rejected
+- **THEN** each recipient's sequence has no hidden gaps, the cue discloses no shooter identity or exact position, and the player receives one disposition per action under its original key
+- **AND** applying state or replaying a previously handled outcome causes no double damage or repeat presentation
+
+#### Scenario: Bound a stalled receiver
+
+- **WHEN** a reliable message would exceed 2 KiB, queued outcomes would exceed 128 entries or 16 KiB, or inbound work would exceed 64 frames or 64 KiB
+- **THEN** the sender splits only between complete events, a full reliable queue ends that connection and inbound overflow requires a fresh view
+- **AND** recovery presents the authoritative result and does not replay effects already covered by the baseline
+
+### Requirement: Negotiated room socket admission
+
+Production room connections SHALL use a binary WSS socket to an approved room origin and offer the single-use ticket and `takten.v1` as subprotocols. The selected protocol SHALL be exactly `takten.v1` before Hello. A connecting client SHALL retain at most one handshake intent and reject gameplay data. Diagnostics SHALL exclude credentials and raw protocol headers.
+
+#### Scenario: Open on the three game hosts
+
+- **WHEN** a web, WeChat or Douyin client opens with a valid room ticket, including a socket that opens before the adapter subscribes
+- **THEN** one verified open sends one Hello, an exact binary view reaches the host and neither the URL nor emitted diagnostics contain the ticket
+
+#### Scenario: Reject unsupported negotiation
+
+- **WHEN** a host omits the selected protocol, returns an unexpected value, sends text or reports an asynchronous send failure
+- **THEN** the connection ends once with a typed stage and safe reason, no unverified Hello or queued gameplay escapes and any pending reservation is retired
+
+### Requirement: Truthful room transport accounting
+
+Room sends SHALL distinguish acceptance, queued backpressure and failure. Delivery tracking SHALL count each accepted packet once. The host SHALL resume a backpressured peer only as capacity becomes available. Unobservable socket backlog SHALL be reported as unknown. An unsent reliable outcome SHALL trigger bounded recovery.
+
+#### Scenario: Exercise every binary send result
+
+- **WHEN** nonempty sends report positive bytes, a queued send, a drop or an exception
+- **THEN** only the first two enter sent history, a drain never repeats the queued payload and the last two cannot acknowledge an unsent component
+- **AND** a failed reliable result terminates that connection and the next authorized view contains its committed outcome
+
+#### Scenario: Distinguish host capabilities
+
+- **WHEN** one host reports zero buffered bytes, another exposes no byte counter and a Worker exhausts its per-step outbound allowance
+- **THEN** the first reports zero, the second reports unknown and uses acknowledgement and state age, and the rejected Worker send counts as failed
+
+#### Scenario: Maintain a predicted view without movement commands
+
+- **WHEN** an authenticated player or observer receives an eight-part baseline over more than 150 ms on a host without a byte counter
+- **THEN** the host can finish sending the frozen view within one second without waiting for intermediate receipts
+- **AND** after installation, ordinary ping and pong headers can advance delivery while the client has no input to submit, including for distant changes
+- **AND** a transport receipt cannot replace `baselineApplied`. If installation remains unacknowledged for one second after the tail, the host closes only that connection.
+
+### Requirement: Bounded room traffic under pressure
+
+Each room peer SHALL bound bytes, entries and queue age. Under pressure the sender SHALL prioritize control and reliable results and coalesce only replaceable state before submission. Exceeding inbound limits SHALL force resynchronization without partial publication. Exceeding reliable limits or remaining blocked for one second SHALL close the slow connection.
+
+#### Scenario: Degrade and rebuild one peer
+
+- **WHEN** one connection accumulates 4 KiB, exceeds 16 KiB and later falls to 2 KiB while its neighbour keeps up
+- **THEN** distant updates yield first, ordinary deltas then pause, control and results keep priority and a fresh baseline precedes resumed deltas
+- **AND** the healthy peer continues at its configured rate and an undrained peer closes within the stall limit
+
+#### Scenario: Drain a transient queued write
+
+- **WHEN** a predicted socket queues a baseline tail or delta and drains before reaching a pause threshold
+- **THEN** control waits for drain, start uses the actual send tick, and the latest deferred change resumes without repeating accepted bytes or advancing the control generation
+- **AND** a reset requested during the wait precedes its replacement baseline, and a permanently blocked write or missing receipt cannot leave an unbounded queue
+
+#### Scenario: Hit queue limits independently
+
+- **WHEN** the next item would exceed 64 inbound frames or 64 KiB per client, or 128 reliable outcomes or 16 KiB per recipient
+- **THEN** each limit applies independently before retaining that item, a missed removal cannot leave an apparently current entity and the recovery view restores the authoritative result
+
+### Requirement: Scoped room recovery and activation
+
+Recovery SHALL use one cancellable retry budget per room and identity within the remaining grace period. A replacement SHALL validate its ticket, role, seat and Welcome against the intended match before promotion. Play SHALL resume only after complete baseline publication, event reconciliation, acknowledgement and a new control start. Terminal rejection or departure SHALL cancel outstanding work.
+
+#### Scenario: Race a live switch with stale callbacks
+
+- **WHEN** the current connection is active, a candidate fails its Welcome and a subsequent valid candidate succeeds
+- **THEN** the failed candidate cannot displace the active view, only the successful candidate is promoted and late data or close events from earlier candidates cannot change it
+
+#### Scenario: Recover after a cut
+
+- **WHEN** a player loses connectivity for one to ten seconds within grace, several recovery signals coincide and the replacement receives a fragmented baseline
+- **THEN** one recovery obtains a fresh ticket per attempt, the old view stays noninteractive until all fragments validate and the original seat, actor, inventory, active objects and results become visible together
+- **AND** older events and held actions stay silent, newer events are released once in order and an eliminated player resumes in a result-only view
+
+#### Scenario: Interrupt or abandon recovery
+
+- **WHEN** a fragment times out, a player leaves during a ticket request, the host switches region or a permanent denial, expiry or match end arrives
+- **THEN** an incomplete view never commits, only a recoverable failure with remaining budget can retry, and a terminal transition releases all sockets, timers, listeners and attempts even if an earlier response arrives later
+
+### Requirement: One scoped bundled room process
+
+`runRoomServer` SHALL host the game HTTP API, directory and authenticated room upgrades on one listener with one authoritative room manager. It SHALL publish readiness only after configuration, migrations, required storage and selected game resources are usable. Failed or interrupted startup SHALL identify the stage and release acquired resources.
+
+#### Scenario: Enter the room chosen by the API
+
+- **WHEN** the prepared game starts cold, authenticates two players and matches them through its directory
+- **THEN** both upgrades reach the room selected by the API, the room prepares and binds one App, and HTTP and WebSocket observations agree on room identity and capacity
+
+#### Scenario: Respect configured routing and body limits
+
+- **WHEN** a project mounts its game API under a custom prefix, supplies a different room upgrade prefix and configures a body limit
+- **THEN** the API and ticketed upgrade reach the intended handlers through those paths, and an oversized request fails before game logic runs
+
+#### Scenario: Fail before publishing readiness
+
+- **WHEN** startup encounters a failed migration, missing solver, incompatible navigation data, failed binding, occupied port or cancellation
+- **THEN** no readiness notification escapes that failed startup, the error names the failing stage, and a corrected start can reuse the port and released capacity
+- **AND** a failed migration reports `migration` before the directory or listener starts, and a corrected launch runs the startup hook once for the whole process
+
+### Requirement: Separate liveness, readiness and match capacity
+
+The bundled process SHALL expose minimal liveness and readiness responses independently of match capacity. Readiness SHALL reject new traffic during maintenance or a required dependency failure. Private maintenance SHALL stop new admission while preserving the routes needed to finish and recover existing matches.
+
+#### Scenario: Fill the last available room
+
+- **WHEN** a healthy server reaches capacity and later loses a required storage dependency
+- **THEN** discovery first reports full with liveness and readiness at 200, then readiness returns 503 while liveness still reports a running process
+- **AND** restoring the same pool returns readiness to 200 unless the process has entered drain
+
+#### Scenario: Maintain a running room
+
+- **WHEN** private maintenance begins during play with one reconnecting participant and one unused newcomer ticket
+- **THEN** readiness becomes 503 before another allocation, the active connection and eligible resume still reach the room, and the newcomer cannot join
+- **AND** public endpoints expose no maintenance control, credentials or internal dependency details
+
+### Requirement: Awaitable bundled room shutdown
+
+Maintenance, interruption, SIGTERM, SIGINT and explicit drain SHALL converge on a single bounded shutdown. The process SHALL cancel unfinished creations, settle waiting rooms, let running rooms finish within the deadline and freeze settlement at one committed boundary. Every waiter SHALL observe the actual outcome after cleanup.
+
+#### Scenario: Race a match end with two stop signals
+
+- **WHEN** a room ends while the process receives SIGTERM and SIGINT, another room is waiting and a third is still loading
+- **THEN** exactly one result per match and player commits for the completed match, the other rooms close, the listener and resources are released once and the clean process exits successfully
+
+#### Scenario: Distinguish deadline and persistence outcomes
+
+- **WHEN** a room outlives the drain deadline, settlement fails or persistence exceeds the settlement timeout
+- **THEN** the affected room reports interruption, `settle_failed` or `settle_timeout` as applicable, a failed settlement reaches the process as failure and the port is released
+- **AND** cancelling one waiter cannot abandon cleanup or cause a second settlement
+
+### Requirement: Typed regional room discovery and admission
+
+The portable room directory SHALL discover only configured regional routes and expose typed match and resume requests through the platform HTTP contract. Selection SHALL stay within the chosen region and bound owner. The server SHALL authenticate the player, enforce room and build eligibility and authorize results per match and player.
+
+#### Scenario: Select an unavailable region
+
+- **WHEN** a client with only the cn configuration requests global, receives a foreign discovery route or encounters a full or draining region
+- **THEN** it reports the corresponding denial or availability state without following an unlisted address, submitting a foreign credential or falling back across regions
+
+#### Scenario: Match twice under concurrent load
+
+- **WHEN** two calls share the authenticated player, region, request ID and build while competing for the last position
+- **THEN** they resolve to one reservation and fresh single-use tickets, total capacity is respected and changing the build under that request ID fails
+- **AND** cancellation, an unclaimed 30-second expiry, failed creation or roster lock releases each uncommitted place once
+
+#### Scenario: Resume or retrieve a closed result
+
+- **WHEN** the original player resumes within grace during drain and another player requests the same seat or result
+- **THEN** only the authorized player can return to the same incarnation and read that player's result, and a closed or expired seat reports closure
+- **AND** a lost terminal response can be recovered from the player's persisted result after the room closes
+
+### Requirement: Exact regional ticket and socket binding
+
+Regional room tickets SHALL expire within their authorization window and be single-use, bound to the authenticated subject, role, region, room instance, incarnation, match, fence and owner generation. Public room URLs SHALL use the configured origin and exact room path. The server SHALL accept credentials only through the designated ticket subprotocol and select only `takten.v1`.
+
+#### Scenario: Preserve large owner and fence identities
+
+- **WHEN** a real ticket response carries the decimal string `18446744073709551615` in both 64-bit fields
+- **THEN** both values reach the client as exact integers and re-encode identically
+- **AND** a numeric value, zero, leading zero, sign, whitespace, fraction, exponent or overflow fails at the named field before a socket opens
+
+#### Scenario: Refuse invalid targets and credentials
+
+- **WHEN** an admission names the wrong region, path, room, incarnation, epoch or owner, or presents an expired, unbound, reused or query-string ticket
+- **THEN** the connection cannot acquire a seat and the active player retains control
+- **AND** an ordinary HTTP request consumes no ticket and a failed actual upgrade releases its pending seat and requires a new ticket
+
+#### Scenario: Verify transport negotiation
+
+- **WHEN** Web, WeChat and Douyin open an allowed room with one ticket protocol and `takten.v1`
+- **THEN** each verified host observes only `takten.v1` selected, and an ambiguous offer, unapproved origin or missing required negotiation fails before play
+- **AND** diagnostics omit ticket material, authorization, cookies and raw protocol headers
+
+### Requirement: A single regional recovery deadline
+
+Connection attempts SHALL share one cancellable budget through ticket acquisition, Upgrade, Hello and baseline installation. Failures SHALL identify the stage and safe reason. Attempts SHALL respect the remaining grace and server delay. A candidate SHALL preserve the active connection until valid promotion and require a fresh baseline before restoring control.
+
+#### Scenario: Lose the link and receive conflicting responses
+
+- **WHEN** concurrent recovery triggers receive a 401, then 429 or 503 with a retry delay and finally a valid response
+- **THEN** one refresh and one sequence of attempts run inside the same deadline, a valid Welcome enters loading and the matching installed baseline and start restore control
+
+#### Scenario: Terminate stale work
+
+- **WHEN** a 403, 409 or 410 is returned, grace expires, the player leaves or a new region is selected while a ticket is in flight
+- **THEN** the appropriate permanent outcome or interruption ends that operation, releases pending transports and prevents a delayed result from reopening the old room
+
+### Requirement: Pending authenticated replication seats
+
+A managed authenticated replication upgrade SHALL consume a valid single-use ticket and reserve bounded capacity pending Hello. Only a complete, compatible Hello for the current reservation, authenticated role, room incarnation, owner, fence, seat and policy SHALL commit membership. A failed candidate SHALL release only its own reservation.
+
+#### Scenario: Compete for the last place
+
+- **WHEN** two identities request the final available player place and one has a pending upgrade
+- **THEN** at most one reservation holds the place, neither connection counts as a player before Hello and a repeated request for the same reservation cannot consume an extra place
+- **AND** a failed upgrade, disconnect or five-second Hello timeout frees that reservation and the consumed ticket cannot be reused
+
+#### Scenario: Leave the current player connected
+
+- **WHEN** a replacement supplies the wrong fingerprint, an invalid role, trailing Hello bytes or an expired or superseded reservation
+- **THEN** the candidate is refused, the original player can continue commanding the same actor, and seat count, readiness and committed generations are preserved
+
+#### Scenario: Recheck the authorization boundary
+
+- **WHEN** a ban, kick, room replacement, owner change or settlement occurs between upgrade and Hello
+- **THEN** the obsolete candidate cannot join or evict any player, and the same rule holds for a pending spectator
+
+### Requirement: Atomic control handoff on peer promotion
+
+Successful promotion SHALL publish the seat, authenticated identity, connection and control ownership together before notifying observers. Each new controller SHALL receive a fresh control generation. Only the current connection may issue commands or initiate grace. Observers SHALL distinguish first join, replacement, loss, restoration and release.
+
+#### Scenario: Replace a peer twice
+
+- **WHEN** a player upgrades two candidates and the newer compatible Hello succeeds before the older candidate and the original socket close
+- **THEN** both host and manager identify one current player on the original seat, one replacement is reported and the earlier candidates' commands and close callbacks have no effect
+- **AND** the first command from the replacement requires the new control generation and execution start
+
+#### Scenario: Observe a role change in an open room
+
+- **WHEN** a policy allowing spectators promotes a player to spectator and later back to a player
+- **THEN** each promotion releases the preceding role exactly once and spectator traffic cannot control a character or count toward player readiness
+
+### Requirement: Ready roster freeze
+
+A ready-gated room SHALL count only committed current players that acknowledged the selected content. An authorized start SHALL atomically freeze the eligible roster, retire unused reservations and expose ordered occupied and vacant seats. New entrants SHALL be refused for the rest of the match. Only a fresh authorized recovery may resume a frozen player's place.
+
+#### Scenario: Disconnect just before start
+
+- **WHEN** two players are required and one disconnects after indicating readiness, then a stale ready arrives
+- **THEN** start fails without advancing gameplay, and the returning player must confirm readiness on the new connection before an authorized start can succeed
+
+#### Scenario: Fill a partial roster
+
+- **WHEN** the owner starts a 32-place match with ready players on seats 1 and 32 under a policy accepting two players
+- **THEN** seats 2 through 31 are offered once to game rules as vacancies, seat zero stays reserved for the host and filling vacancies creates no extra network peers
+- **AND** a late Hello, an unused entry ticket issued before start, a new identity and a duplicate start cannot change the roster
+
+#### Scenario: Enter control after placement
+
+- **WHEN** a frozen player receives the starting view after placement and tries to command the actor before acknowledging the baseline
+- **THEN** the actor receives neutral input until a valid acknowledgement and matching scheduled start authorize the first sequence
+
+### Requirement: Single authoritative seat expiry
+
+The room SHALL retain one grace deadline per disconnected player and check it on every recovery boundary. Reclaim requires the same authorized identity, match and seat strictly before expiry. Loss, expiry and revocation SHALL invalidate outstanding control without resetting the actor. During drain only eligible existing players may resume before settlement.
+
+#### Scenario: Cross the grace boundary
+
+- **WHEN** one recovery completes just before the configured deadline and another upgrade begins before its deadline but its Hello arrives exactly at expiry
+- **THEN** the first recovers the existing seat and actor with fresh control while the second is refused even if a periodic cleanup has yet to run
+- **AND** expiry releases ownership once, exposes the loss to game rules and leaves the frozen place unavailable to new identities
+
+#### Scenario: Lose a player during drain
+
+- **WHEN** a player disconnects while another keeps the draining match alive and the disconnected player returns within grace or after settlement
+- **THEN** the live match accepts only the authorized return, an eliminated player receives only the result view, and settlement rejects every subsequent promotion
+
+### Requirement: Committed capsule pose history
+
+A room SHALL retain a bounded, tick-addressed history of completed poses from placement onward. Samples SHALL identify network actor, life and continuity segment. A fractional sample SHALL interpolate only consecutive observations of the same living identity within one segment. Missing, retired or uncommitted observations SHALL never supply a fabricated target.
+
+#### Scenario: Interpolate a moving capsule
+
+- **WHEN** one actor moves from X = 2 to X = 4 between two committed ticks, the owner reuses its input storage and the host asks for fraction 64 of 256
+- **THEN** the sampled centre is X = 2.5, discrete properties come from the earlier observation and an exact tick remains available without a successor
+
+#### Scenario: Lose continuity
+
+- **WHEN** a target teleports, dies, respawns, leaves a hole or reuses a slot between adjacent samples
+- **THEN** a fractional query spanning the break yields no interpolated target for that slot and other continuous actors remain eligible
+- **AND** a formerly valid historical pose cannot hit a currently dead or replaced actor
+
+#### Scenario: Wrap, fail and restore
+
+- **WHEN** a 16-column history wraps, a step fails, or a checkpoint replaces the timeline at the same tick
+- **THEN** overwritten and failed ticks are unavailable, a rejected write preserves earlier columns and a replacement timeline exposes only reconstructed history from its own run
+
+### Requirement: Server-bounded historical view time
+
+At 60 Hz, a command executing at tick t SHALL select target time from committed history through H = t − 1, limited to the last twelve steps and at most 200 ms. The server SHALL constrain the requested tick and 1/256 fraction using trusted delay, approved interpolation allowance, measured input wait and jitter. It SHALL record the decision and expose clipping and fallback reasons.
+
+#### Scenario: Check both limits
+
+- **WHEN** H is 120, the approved age window reaches 200 ms and requests land at 108, one fraction earlier and exactly 120
+- **THEN** 108 is admissible, the older request is clipped to 108 and the newest request is also subject to the approved minimum age
+- **AND** no chosen time exceeds 120 or uses a thirteenth step
+
+#### Scenario: Prevent a second latency adjustment
+
+- **WHEN** round trip is 100 ms, approved interpolation is 50 ms, measured wait is one step and a player requests H minus ten ticks at 60 Hz
+- **THEN** the chosen time equals the requested instant and the shooter retains the current authoritative firing pose
+
+#### Scenario: Recover an uncertain clock
+
+- **WHEN** the request is missing, in the future or uncalibrated, or the actor is controlled by the server
+- **THEN** an uncertain client uses a bounded trusted estimate or the latest available boundary with a reason, and a server actor uses H
+- **AND** replay at a different network delay reproduces the recorded decision, target order and simulation projection

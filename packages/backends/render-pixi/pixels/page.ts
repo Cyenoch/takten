@@ -34,7 +34,7 @@ import { spatialDepth } from "./spatialDepth";
 import { SPATIAL_COMPOSITION_SUITES } from "./spatialCompositionChecks";
 import { STATS_SUITES } from "./statsChecks";
 import { UI_SUITES } from "./uiChecks";
-import { batching, firstUses, gpuWork, WORK_SUITES } from "./workChecks";
+import { batching, coverageCost, firstUses, gpuWork, WORK_SUITES } from "./workChecks";
 
 /** What the page sends to the runner. */
 export interface Report {
@@ -54,6 +54,7 @@ const PERF: Record<string, () => Promise<unknown>> = {
   "perf-parts": askingForParts,
   "perf-pixel-camera": pixelCameraCost,
   "perf-normals": normalCost,
+  "perf-coverage": coverageCost,
   "perf-work": gpuWork,
   "perf-batching": batching,
   "perf-first-use": firstUses,

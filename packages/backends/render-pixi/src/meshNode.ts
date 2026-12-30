@@ -91,12 +91,7 @@ ${declareGlobalParams(def.globals)}
 ${declareCustomParams(def, inline, instancedVectors)}
 ${def.fragment}`;
 
-/** `source` wraps inside the texture's part of its image, which the GPU's own wrapping cannot. */
-export const meshFragment = (def?: ShaderDef): string => `#version 300 es
-precision highp float;
-in vec2 vUv;
-in vec4 vColor;
-uniform sampler2D uTexture;
+export const meshSampling = (def?: ShaderDef) => `uniform sampler2D uTexture;
 layout(std140) uniform meshValues {
   mat3 uTextureMatrix;
   vec4 uClampFrame;
@@ -110,7 +105,6 @@ layout(std140) uniform meshValues {
   vec4 uTrimBounds;
   vec4 uSourceRect;
 };
-out vec4 finalColor;
 ${WRAP_CODE}
 vec4 source(vec2 p) {
   vec2 mapped = uSourceRect.xy + p * uSourceRect.zw;
@@ -121,13 +115,22 @@ vec4 source(vec2 p) {
   vec2 uv = (uTextureMatrix * vec3(w, 1.0)).xy;
   return texture(uTexture, clamp(uv, uClampFrame.xy, uClampFrame.zw));
 }
+`;
+
+/** `source` wraps inside the texture's part of its image, which the GPU's own wrapping cannot. */
+export const meshFragment = (def?: ShaderDef): string => `#version 300 es
+precision highp float;
+in vec2 vUv;
+in vec4 vColor;
+out vec4 finalColor;
+${meshSampling(def)}
 ${def ? `in vec4 custom;${customCode(def)}` : ""}
 void main() {
   ${def && hasGlobalArrayUniforms(def.globals) ? "_taktenInitGlobals();\n  " : ""}${def && hasArrayUniforms(def) ? "_taktenInitParams();\n  " : ""}finalColor = ${def ? "effect" : "source"}(vUv) * vColor;
   finalColor.rgb = mix(finalColor.rgb, uFlash.rgb * finalColor.a, uFlash.a);
 }`;
 
-const meshUniforms = (def?: ShaderDef) => {
+export const meshUniforms = (def?: ShaderDef) => {
   const vectors = paramVectorCount(def);
   const paramName = paramUniformName(def);
   return {

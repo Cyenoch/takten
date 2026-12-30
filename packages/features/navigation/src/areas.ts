@@ -1,4 +1,4 @@
-import { defineBinaryResource, f64, fixedArray, u32, type Cursor } from "@takten/ecs";
+import { defineBinaryResource, f64, fixedArray, u32, u8, type Cursor } from "@takten/ecs";
 
 /** Not walkable for anyone. */
 export const AREA_BLOCKED = 0;
@@ -6,10 +6,15 @@ export const AREA_BLOCKED = 0;
 export const AREA_GROUND = 1;
 
 export const MAX_AREAS = 64;
+const COST_OVERRIDE = 1;
+const LAYERS_OVERRIDE = 2;
 
 export const NavAreaTable = defineBinaryResource("NavAreaTable", {
   cost: fixedArray(f64(1), MAX_AREAS),
   layers: fixedArray(u32(1), MAX_AREAS),
+  configuredCost: fixedArray(f64(1), MAX_AREAS),
+  configuredLayers: fixedArray(u32(1), MAX_AREAS),
+  overrides: fixedArray(u8(0), MAX_AREAS),
 });
 
 export interface NavArea {
@@ -29,9 +34,17 @@ export class NavAreas {
   constructor(
     private readonly table: Cursor<(typeof NavAreaTable)["schema"]>,
     private readonly onEdit: () => void,
-  ) {}
+    configured: Readonly<Record<number, NavArea>>,
+  ) {
+    for (const [key, settings] of Object.entries(configured)) {
+      const area = Number(key);
+      this.write(area, settings);
+      table.configuredCost.set(area, this.cost(area));
+      table.configuredLayers.set(area, this.layers(area));
+    }
+  }
 
-  set(area: number, { cost, layers }: NavArea): void {
+  private write(area: number, { cost, layers }: NavArea): void {
     checkArea(area);
     if (area === AREA_BLOCKED) throw new Error("[navigation] area 0 is always blocked");
     if (cost !== undefined) {
@@ -41,7 +54,38 @@ export class NavAreas {
       this.table.cost.set(area, Math.round(cost * 16) / 16);
     }
     if (layers !== undefined) this.table.layers.set(area, layers >>> 0);
+  }
+
+  /** A game edit takes precedence over terrain for just the fields it supplies. */
+  set(area: number, settings: NavArea): void {
+    this.write(area, settings);
+    let flags = this.table.overrides.get(area);
+    if (settings.cost !== undefined) flags |= COST_OVERRIDE;
+    if (settings.layers !== undefined) flags |= LAYERS_OVERRIDE;
+    this.table.overrides.set(area, flags);
     this.onEdit();
+  }
+
+  /** Replace all terrain definitions, falling back to the configured area when its source leaves. @internal */
+  replaceTerrain(definitions: ReadonlyMap<number, NavArea>): void {
+    const { table } = this;
+    let changed = false;
+    for (let area = 1; area < MAX_AREAS; area++) {
+      const flags = table.overrides.get(area);
+      const definition = definitions.get(area);
+      const cost =
+        flags & COST_OVERRIDE
+          ? this.cost(area)
+          : (definition?.cost ?? table.configuredCost.get(area));
+      const layers =
+        flags & LAYERS_OVERRIDE
+          ? this.layers(area)
+          : (definition?.layers ?? table.configuredLayers.get(area));
+      if (cost === this.cost(area) && layers === this.layers(area)) continue;
+      this.write(area, { cost, layers });
+      changed = true;
+    }
+    if (changed) this.onEdit();
   }
 
   cost(area: number): number {

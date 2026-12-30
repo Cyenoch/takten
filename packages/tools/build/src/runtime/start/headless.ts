@@ -1,15 +1,16 @@
 import type { ComponentRegistry } from "@takten/scene";
 import { logLayer } from "@takten/log/effect";
 import { Platform, type PlatformApi } from "@takten/platform";
+import type { Headless } from "@takten/platform/headless";
 import { Effect, Layer, Scope } from "effect";
 
 import type { GameModule, StartOptions } from "../createGameApp";
 import { headlessGame, type HeadlessGame, type ReadFile } from "../headless";
 import type { RunHashes } from "../runHashes";
 
-export function openHeadless<R extends Platform>(
+export function openHeadless(
   game: GameModule,
-  createPlatformLayer: (readFile: ReadFile) => Layer.Layer<R>,
+  createPlatformLayer: (readFile: ReadFile) => Layer.Layer<Platform | Headless>,
   wrapPlatform: (platform: PlatformApi, scope: Scope.Scope) => PlatformApi,
   start: StartOptions,
   hashes: RunHashes,
@@ -20,7 +21,7 @@ export function openHeadless<R extends Platform>(
   const methods = headlessGame(game, start, hashes, inputModule, subpackages, registry);
   const execute = <A, E>(
     readFile: ReadFile,
-    effect: Effect.Effect<A, E, Scope.Scope | Platform>,
+    effect: Effect.Effect<A, E, Scope.Scope | Platform | Headless>,
     signal?: AbortSignal,
   ): Promise<A> => {
     const wrappedPlatform = Layer.effect(
@@ -35,13 +36,11 @@ export function openHeadless<R extends Platform>(
       Layer.provideMerge(createPlatformLayer(readFile)),
       Layer.provideMerge(logLayer),
     );
-    return Effect.runPromise(
-      effect.pipe(Effect.scoped, Effect.provide(layer)) as unknown as Effect.Effect<A, E>,
-      { signal },
-    );
+    return Effect.runPromise(effect.pipe(Effect.scoped, Effect.provide(layer)), { signal });
   };
   return {
     run: (args) => execute(args.readFile, methods.run(args)),
+    landing: (args) => execute(args.readFile, methods.landing(args), args.signal),
     syncTest: (args) => execute(args.readFile, methods.syncTest(args)),
     replay: (args) => execute(args.readFile, methods.replay(args), args.signal),
     bakeNavigation: (args) => execute(args.readFile, methods.bakeNavigation(args)),

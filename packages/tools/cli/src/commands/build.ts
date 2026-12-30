@@ -102,6 +102,12 @@ export const buildCommand = definePlugin({
             out: Flag.String("out").pipe(Flag.withDescription("Output directory"), Flag.optional),
             appid: appidFlag,
             remoteUrl: remoteUrlFlag,
+            deviceFrames: Flag.Boolean("device-frames").pipe(
+              Flag.withDescription(
+                "Build a separate development capture package for WeChat or Douyin",
+              ),
+              Flag.withDefault(false),
+            ),
             aot: Flag.Boolean("aot").pipe(
               Flag.withDescription(
                 "Compile a server or native target to a standalone executable for this platform with Bun AOT",
@@ -124,12 +130,21 @@ export const buildCommand = definePlugin({
             out,
             appid,
             remoteUrl,
+            deviceFrames,
             aot,
             roomContainer,
             json,
           }) =>
             Effect.gen(function* () {
               const print = reserveStdout();
+              if (
+                deviceFrames &&
+                ((target !== "wechat" && target !== "douyin") || Option.isNone(out))
+              )
+                return yield* new CliUsageError({
+                  message:
+                    "--device-frames requires --target wechat or douyin and a separate --out directory",
+                });
               if (roomContainer && aot) {
                 return yield* new CliUsageError({
                   message: "--room-container cannot be combined with --aot",
@@ -163,6 +178,7 @@ export const buildCommand = definePlugin({
               const clientReport = isServerTarget(target)
                 ? undefined
                 : yield* build.run(target, outDirArg, {
+                    deviceFrames,
                     verifyInputs: inputs.verify,
                     recordImport: inputs.recordImport,
                   });

@@ -84,7 +84,7 @@ export const tileTool =
           cells: changes,
           color: state.state.erase ? canvasColor.danger : canvasColor.accent,
         };
-        const command = paintCommand(file, layer.name, changes);
+        const command = paintCommand(file, layer.name, changes, !!target.imported);
         drag.update(command ? [command] : []);
       };
       shown.hold();
@@ -175,7 +175,7 @@ export const tileTool =
             const moved = moveCells(layer, target.tileset.grid, before, start, cell);
             shown.show(viewport.app, target, layer, moved.changes);
             state.set({ selection: { entity, cells: moved.cells } });
-            const command = paintCommand(target.file, layer.name, moved.changes);
+            const command = paintCommand(target.file, layer.name, moved.changes, !!target.imported);
             drag.update(command ? [command] : []);
           },
         });
@@ -287,7 +287,10 @@ export const tileTool =
       },
       press(pointer) {
         const target = selectedTarget(editor);
-        const cell = target && cellAt(target, pointer);
+        const cell =
+          target &&
+          (!target.imported || state.state.overrideFile === target.file) &&
+          cellAt(target, pointer);
         if (!target || !cell) return null;
         hover = cell;
         const shape = pointer.alt ? "pick" : shapeFor(pointer);
@@ -297,7 +300,10 @@ export const tileTool =
       },
       hover(pointer) {
         const target = selectedTarget(editor);
-        const cell = target && cellAt(target, pointer);
+        const cell =
+          target &&
+          (!target.imported || state.state.overrideFile === target.file) &&
+          cellAt(target, pointer);
         if (!target || !cell) {
           forget();
           return null;

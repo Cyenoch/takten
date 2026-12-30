@@ -222,6 +222,8 @@ test("formats only bring commands that need nothing else; the project lists the 
     "tilemap.paint",
     "tilemap.moveLayer",
     "tilemap.deleteLayer",
+    "tilemap.override",
+    "tilemap.detach",
   ]);
 
   // Listed by the project itself, a command of a format needs that format as well.
@@ -262,6 +264,8 @@ test("formats only bring commands that need nothing else; the project lists the 
     "tilemap.paint",
     "tilemap.moveLayer",
     "tilemap.deleteLayer",
+    "tilemap.override",
+    "tilemap.detach",
     "tilemap.createMap",
     "tilemap.addLayer",
     "tilemap.applyRules",

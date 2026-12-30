@@ -445,11 +445,43 @@ export class PlayedGame {
     return (await this.capture()).bytes;
   }
 
+  /** Resolve marker ownership and sample the corresponding pixels of the same frame. */
+  async captureMarker(camera: string, target: string, rgb: number, enemies: readonly string[]) {
+    const {
+      bytes,
+      step,
+      hash,
+      samples = [],
+    } = await this.capture({ camera, ids: [target, ...enemies] });
+    const { data, info } = await sharp(bytes)
+      .toColourspace("srgb")
+      .removeAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const visible = samples.filter(
+      ({ x, y, rgb: color, id }) =>
+        x >= 0 &&
+        x < info.width &&
+        y >= 0 &&
+        y < info.height &&
+        (id !== target || color === rgb) &&
+        data.readUIntBE((y * info.width + x) * info.channels, 3) === color,
+    );
+    return {
+      step,
+      hash,
+      displayed: visible.some((marker) => marker.id === target),
+      visible,
+      png: Buffer.from(bytes).toString("base64"),
+    };
+  }
+
   /** Capture the pixels and their provenance together, before any file or network I/O. */
-  async capture() {
+  async capture(markers?: Parameters<PlayCalls["show"]>[1]) {
     const requested = this.latestState;
     const { canvas, ...frame } = await this.call<Awaited<ReturnType<PlayCalls["show"]>>>("show", [
       this.size,
+      markers,
     ]);
     if (requested.step !== frame.step || requested.hash !== frame.hash) {
       throw new Error(

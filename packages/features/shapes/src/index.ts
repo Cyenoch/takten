@@ -14,7 +14,7 @@ export {
   PrimitiveKind,
 } from "./components";
 export { INSTANCE_STRIDE, Instances } from "./instances";
-export { lineMesh, type LineShape } from "./lineMesh";
+export { lineMesh, strokeOutline, type LineShape } from "./lineMesh";
 export {
   Shapes,
   shapesPlugin,

@@ -392,7 +392,7 @@ test("SpriteSync outlines, afterimages, NormalPass, and slices fallback handle t
 
     const spriteSync = createSpriteSync(syncCtx);
     const sliceSync = createSliceSync(syncCtx);
-    const normalPass = new NormalPass(world, (h) => textures.get(h), drawList);
+    const normalPass = new NormalPass(app, (h) => textures.get(h), drawList);
 
     const eSprite = world.spawn();
     addTransform(world, eSprite, { x: 50, y: 60 });

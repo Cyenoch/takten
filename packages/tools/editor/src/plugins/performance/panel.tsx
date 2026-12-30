@@ -17,8 +17,9 @@ import {
   slowestFrameIndex,
 } from "./format";
 import { FrameDebuggerView } from "./frameDebuggerView";
+import { DeviceFrames } from "./deviceFrames";
 
-type PerformanceTabId = "profiler" | "frameDebugger";
+type PerformanceTabId = "profiler" | "frameDebugger" | "device";
 
 /** How often the panel redraws while the game is running (4 Hz, paused while hidden). */
 const REFRESH_MS = 250;
@@ -393,14 +394,6 @@ export function PerformancePanel({ play }: { readonly play: PlayService }) {
   const run = useStore(play.state, (state) => state.run);
   const [tab, setTab] = useState<PerformanceTabId>("profiler");
 
-  if (!run) {
-    return (
-      <div {...stylex.props(styles.panel)}>
-        <Empty>{t.performance.notRunning}</Empty>
-      </div>
-    );
-  }
-
   return (
     <div {...stylex.props(styles.panel)}>
       <Tabs
@@ -413,9 +406,15 @@ export function PerformancePanel({ play }: { readonly play: PlayService }) {
         tabs={[
           { id: "profiler", title: t.performance.tabs.profiler },
           { id: "frameDebugger", title: t.performance.tabs.frameDebugger, icon: "frame" },
+          { id: "device", title: "Device Frames" },
         ]}
       >
-        {tab === "profiler" ? <ProfilerTab run={run} /> : <FrameDebuggerView run={run} />}
+        {tab === "profiler" &&
+          (run ? <ProfilerTab run={run} /> : <Empty>{t.performance.notRunning}</Empty>)}
+        {tab === "frameDebugger" && <FrameDebuggerView run={run} />}
+        <div hidden={tab !== "device"} {...stylex.props(styles.tabs)}>
+          <DeviceFrames play={play} run={run} />
+        </div>
       </Tabs>
     </div>
   );

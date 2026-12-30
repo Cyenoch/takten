@@ -1,0 +1,17 @@
+export const route: readonly [number, Record<string, boolean>, string][] = [
+  [50, { "move.right": true }, "slope"],
+  [39, {}, ""],
+  [21, { jump: true }, ""],
+  [14, { jump: false }, ""],
+  [5, { jump: true }, "landing"],
+  [27, {}, ""],
+  [18, { jump: false }, ""],
+  [6, { strike: true }, "attack"],
+  [21, {}, ""],
+  [2, { jump: true }, ""],
+  [33, { strike: false }, ""],
+  [4, { jump: false }, "lift"],
+  [20, { "move.right": false }, ""],
+  [80, { "move.right": true, jump: true }, "gate"],
+  [2, {}, ""],
+];

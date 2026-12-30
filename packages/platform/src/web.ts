@@ -20,7 +20,7 @@ import {
   snapshotGamepads,
   type TextInputBackend,
 } from "./shared";
-import { createSocket, createSocketSet, type SocketSink, type SocketTransport } from "./socket";
+import { browserSocket, createSocket, createSocketSet } from "./socket";
 import {
   Platform,
   type DisplayMetrics,
@@ -36,28 +36,6 @@ import { createPointerCapture, webMotionSensors } from "./webInput";
 import { webAudioStream } from "./webStream";
 
 const log = logger("platform");
-
-function browserSocket(
-  url: string,
-  protocols: readonly string[],
-): (sink: SocketSink) => SocketTransport {
-  return (sink) => {
-    const socket = new WebSocket(url, [...protocols]);
-    socket.binaryType = "arraybuffer";
-    socket.onopen = () => sink.opened(socket.protocol);
-    socket.onmessage = ({ data }: MessageEvent<ArrayBuffer | string>) => sink.message(data);
-    // Browsers keep the cause to themselves; a close with 1006 follows and is ignored.
-    socket.onerror = () => sink.failed("");
-    socket.onclose = ({ code, reason }) => sink.closed(code, reason);
-    return {
-      get bufferedAmount() {
-        return socket.bufferedAmount;
-      },
-      send: (data) => socket.send(data),
-      close: (code, reason) => socket.close(code, reason),
-    };
-  };
-}
 
 export interface WebPlatformOptions {
   /**
@@ -783,6 +761,7 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
         }),
       );
 
+      const locks = navigator.locks;
       const platform: PlatformApi = {
         name: "web",
         clock,
@@ -808,6 +787,10 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
           stopMotion: motion.stop,
         },
         storage: {
+          ...(locks && {
+            withLock: (name: string, task: () => Promise<void>, signal: AbortSignal) =>
+              locks.request(name, { signal }, task),
+          }),
           listKeys: Effect.fn("Platform.storage.listKeys")(() =>
             Effect.try({
               try: () => {

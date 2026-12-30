@@ -25,6 +25,7 @@ import type { Container } from "pixi.js";
 import { canFlash, ColorMesh, setFlash, swapBytes, type FlashingNode } from "./batchNodes";
 import { boundsOf, isOnTriangles } from "./bounds";
 import { FadingGroups } from "./groupFade";
+import { SpriteSequence } from "./shadedSprites";
 import { shownPixelSize } from "./pixelPicture";
 
 /** Components of one entity, back to front where their zIndex is the same. `Sprite` is the first. */
@@ -159,6 +160,7 @@ interface Nodes {
 }
 
 export interface DrawnNode {
+  readonly presentation: boolean;
   readonly node: Container;
   readonly owner: EntityId;
   readonly part: number;
@@ -178,6 +180,8 @@ interface Layer extends Nodes {
   readonly order: DrawOrder;
   /** Also for what tools do not know. */
   readonly entities: EntityId[];
+  readonly presentation: boolean[];
+  mixed: boolean;
   /** What `order` was given, in that order. */
   readonly parts: number[];
   /** What no view shows, or is in an invisible group. */
@@ -205,6 +209,7 @@ const CANVAS: Readonly<Mat2d> = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
  * out what is off screen, and parallax. The backend calls `begin` before the syncs and `finish` after them.
  */
 export class DrawList {
+  private readonly sequence = new SpriteSequence();
   drawn = 0;
   culled = 0;
   /** The y an entity stands at this frame, see `SortOrigin`. */
@@ -257,6 +262,8 @@ export class DrawList {
         nodes: [],
         owners: [],
         entities: [],
+        presentation: [],
+        mixed: false,
         parts: [],
         hidden: { nodes: [], owners: [] },
         seenBy: [],
@@ -331,6 +338,8 @@ export class DrawList {
       layer.order.clear();
       for (const { nodes, owners } of [layer, layer.hidden]) nodes.length = owners.length = 0;
       layer.entities.length = 0;
+      layer.presentation.length = 0;
+      layer.mixed = false;
       layer.parts.length = 0;
       layer.seenBy = layer.onScreen
         ? canvas
@@ -341,9 +350,9 @@ export class DrawList {
   }
 
   /** Returns whether `entity` is permitted to render or illuminate under the active visibility filter. */
-  isEntityVisible(entity: EntityId): boolean {
+  isEntityVisible(entity: EntityId, presentation = !!this.main): boolean {
     if (!this.render?.isEntityVisible) return true;
-    return this.render.isEntityVisible(entity, this.main ? "presentation" : undefined);
+    return this.render.isEntityVisible(entity, presentation ? "presentation" : undefined);
   }
 
   /**
@@ -414,7 +423,8 @@ export class DrawList {
     );
     layer.nodes.push(node);
     layer.owners.push(known);
-    layer.entities.push(this.main ? NULL_ENTITY : owner);
+    layer.entities.push(owner);
+    layer.presentation.push(!!this.main);
     layer.parts.push(part);
     return true;
   }
@@ -451,14 +461,21 @@ export class DrawList {
     return true;
   }
 
+  /** A material or a previously joined sprite needs its neighbours checked after sorting. */
+  mixSprites(layer: number): void {
+    this.layers[layer]!.mixed = true;
+  }
+
   /** Every sync has shown its nodes: puts them in order. Nodes that keep their place cost Pixi nothing. */
   finish(): void {
-    for (const { order, nodes, fading } of this.layers) {
+    for (const { order, nodes, fading, mixed } of this.layers) {
       order.sort((i, rank) => {
         const node = nodes[i] as Container;
         node.zIndex = rank;
         fading.ranked(node, rank);
+        if (mixed) this.sequence.visit(node);
       });
+      if (mixed) this.sequence.visit(undefined);
       fading.endFrame();
     }
   }
@@ -490,23 +507,27 @@ export class DrawList {
   /** Whether any node drawn in `index` this frame matches `test` without allocating. */
   anyDrawn(
     index: number,
-    test: (node: Container, owner: EntityId, part: number) => boolean,
+    test: (node: Container, owner: EntityId, part: number, presentation: boolean) => boolean,
   ): boolean {
     const layer = this.layers[index];
     if (!layer) return false;
-    const { nodes, entities, parts } = layer;
+    const { nodes, entities, parts, presentation } = layer;
     for (let i = 0; i < nodes.length; i++) {
-      if (test(nodes[i] as Container, entities[i] as EntityId, parts[i] as number)) return true;
+      if (
+        test(nodes[i] as Container, entities[i] as EntityId, parts[i] as number, presentation[i]!)
+      )
+        return true;
     }
     return false;
   }
 
   /** What a layer draws this frame, from back to front. For passes that draw it again. */
   drawnIn(index: number): readonly DrawnNode[] {
-    const { nodes, entities, parts } = this.layers[index] as Layer;
+    const { nodes, entities, parts, presentation } = this.layers[index] as Layer;
     const drawn = nodes.map((node, i) => ({
       node,
       owner: entities[i] as EntityId,
+      presentation: presentation[i]!,
       part: parts[i] as number,
     }));
     return drawn.sort((a, b) => a.node.zIndex - b.node.zIndex);

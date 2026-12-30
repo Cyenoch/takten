@@ -1,5 +1,5 @@
 import * as stylex from "@stylexjs/stylex";
-import type { VfxChange } from "@takten/animation/authoring";
+import { surfacePreset, surfacePresets, type VfxChange } from "@takten/animation/authoring";
 import {
   VFX_LIBRARY_SUFFIX,
   VFX_STAGES,
@@ -959,8 +959,19 @@ export function ProgramWorkspace({
       )}
       <Pick
         label={words.insert}
-        options={inserts.map(({ label }) => label)}
+        options={[
+          ...inserts.map(({ label }) => label),
+          ...surfacePresets.map((key) => words[key === "hit" ? "hitFlash" : key]),
+        ]}
         choose={(index) => {
+          const preset = surfacePresets[index - inserts.length];
+          if (preset) {
+            const name = freeName(preset, (key) => Object.hasOwn(definitions, key));
+            void apply(surfacePreset(name, preset)).then((ok) => {
+              if (ok) setActive(name);
+            });
+            return;
+          }
           const entry = inserts[index]!;
           void create(entry.kind, "shader" in entry ? entry.shader : undefined);
         }}

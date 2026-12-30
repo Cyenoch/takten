@@ -119,6 +119,7 @@ export const devCommand = definePlugin({
                   port: childPort || port,
                   hostname,
                   serviceRoot: project.root,
+                  revision: preview?.receipt.revision,
                   noServices,
                   noServer,
                   approveServices,

@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { Box, Text } from "@takten/ui";
+import { Box, signal, Text } from "@takten/ui";
+import { Render } from "@takten/render";
 import { hotMountIds, hotSignal } from "@takten/ui/hmr";
 import { jsxDEV } from "@takten/ui/jsx-dev-runtime";
 import { Effect, Layer, ManagedRuntime, Scope } from "effect";
@@ -130,6 +131,48 @@ async function flushUi(): Promise<void> {
 }
 
 describe("uiPreview model, presets & TSX module resolution", () => {
+  test("mounted viewport bindings and findings follow changes after layout", async () => {
+    const session = await createTestSession("desktop", false);
+    try {
+      const ctx = session.createPreviewContext();
+      const offset = signal(5);
+      const mount = session.mountFactory(
+        () =>
+          Box({
+            width: () => ctx.viewport.width / 2,
+            height: () => ctx.height / 10,
+            x: offset,
+            focusId: "drag",
+            focusable: true,
+            onPointerDown: () => {},
+          }),
+        "desktop",
+        false,
+        { context: ctx },
+      );
+      expect(mount.ok).toBeTrue();
+      const action = () => session.ui.focus.byId("drag")!;
+      expect(action().box.width).toBe(640);
+      session.setViewport("narrow", false);
+      expect(action().box.width).toBe(195);
+      expect(action().box.height).toBeCloseTo(84.4);
+      let changes = 0;
+      const stop = session.revision.subscribe(() => changes++);
+      offset.set(550);
+      session.renderFrame();
+      expect(changes).toBe(1);
+      expect(JSON.stringify(session.inspectTree())).toContain("outside-safe-area");
+      session.renderFrame();
+      expect(changes).toBe(1);
+      offset.set(5);
+      session.renderFrame();
+      expect(changes).toBe(2);
+      expect(JSON.stringify(session.inspectTree())).not.toContain("outside-safe-area");
+      stop();
+    } finally {
+      await session.dispose();
+    }
+  });
   test("resolves desktop (1280x720), portrait (720x1280), safe-area insets, and preset states cleanly", () => {
     expect(UI_PREVIEW_PRESETS.desktop.width).toBe(1280);
     expect(UI_PREVIEW_PRESETS.desktop.height).toBe(720);
@@ -327,7 +370,26 @@ describe("uiPreview model, presets & TSX module resolution", () => {
         UI_PREVIEW_PRESETS.portrait.defaultSafeArea.top,
       );
 
+      const context = session.createPreviewContext();
+      session.setViewport("narrow", true);
+      expect(context.viewport).toMatchObject({
+        width: 390,
+        height: 844,
+        devicePixelRatio: 3,
+        occluded: [UI_PREVIEW_PRESETS.narrow.capsule],
+      });
+      expect(findBySource("safe-child")?.rect.y).toBe(47);
+      session.setTextScale(1.25);
+      session.setViewport("rotated", true);
+      expect(context.width).toBe(844);
+      expect(context.textScale).toBe(1.25);
+      expect(session.ui.viewport.peek().occluded[0]?.x).toBe(560);
+      expect(session.display.deviceClass).toBe("phone");
+      expect(session.app.get(Render).size.pixelRatio).toBe(3);
+      expect(findBySource("safe-child")?.rect.x).toBeCloseTo(47 / 1.25);
+      session.setTextScale(1);
       session.setViewport("desktop", false);
+      expect(context.viewport.occluded).toEqual([]);
       expect(session.display.deviceClass).toBe("desktop");
 
       // hot-reload preserves hotSignal (10 -> +1 = 11 -> +1 = 12).

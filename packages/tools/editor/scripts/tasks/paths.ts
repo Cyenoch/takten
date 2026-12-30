@@ -11,9 +11,11 @@ const CELLAR = "scenes/cellar.scene";
 /** Opens a temporary copy of the workbench fixture augmented with `@takten/path` (authoring, pathKind and pathPlugin). */
 async function openPathProject(): Promise<TestEditor> {
   const lab = await TestEditor.open("workbench");
-  const link = lab.file("node_modules/@takten/path");
-  mkdirSync(dirname(link), { recursive: true });
-  if (!existsSync(link)) symlinkSync("../../../../packages/features/path", link);
+  for (const name of ["path", "shapes"]) {
+    const link = lab.file(`node_modules/@takten/${name}`);
+    mkdirSync(dirname(link), { recursive: true });
+    if (!existsSync(link)) symlinkSync(`../../../../packages/features/${name}`, link);
+  }
 
   const authPath = lab.file("src/authoring.ts");
   const auth = await Bun.file(authPath).text();
@@ -28,6 +30,14 @@ async function openPathProject(): Promise<TestEditor> {
       .replace("  particleKind,\n", "  particleKind,\n  pathKind,\n"),
   );
 
+  const renderer = lab.file("src/renderer.ts");
+  await Bun.write(
+    renderer,
+    (await Bun.file(renderer).text())
+      .replace("import { pixiParticles,", "import { pixiShapes, pixiParticles,")
+      .replace("app.use(pixiTilemap())", "app.use(pixiShapes()).use(pixiTilemap())"),
+  );
+
   const mainPath = lab.file("src/main.ts");
   const main = await Bun.file(mainPath).text();
   await Bun.write(
@@ -35,11 +45,15 @@ async function openPathProject(): Promise<TestEditor> {
     main
       .replace(
         'import { particlesPlugin } from "@takten/particles";',
-        'import { particlesPlugin } from "@takten/particles";\nimport { pathPlugin } from "@takten/path";',
+        'import { particlesPlugin } from "@takten/particles";\nimport { pathPlugin, pathTerrainPlugin } from "@takten/path";\nimport { shapesPlugin } from "@takten/shapes";',
       )
       .replace(
         "    .use(assetsPlugin)\n",
-        "    .use(assetsPlugin)\n    .use(pathPlugin({ files: platform }))\n",
+        "    .use(assetsPlugin)\n    .use(pathPlugin({ files: platform }))\n    .use(shapesPlugin())\n",
+      )
+      .replace(
+        "    .use(tilemapPhysics2dPlugin)",
+        "    .use(pathTerrainPlugin)\n    .use(tilemapPhysics2dPlugin)",
       ),
   );
   return lab;
@@ -93,8 +107,8 @@ export function tasks(person: Person): readonly Task[] {
           await Bun.sleep(300);
 
           // 2. Press "New" at the "Path" field of PathFollow.
-          await page.click({ css: "button, [role=combobox]", name: /^Path/, within: inspector });
-          await page.click({ role: "option", name: t.files.new });
+          await page.click({ css: "button, [role=combobox]", name: /^Path:/, within: inspector });
+          await page.click({ role: "option", name: `${t.files.new}: ${t.files.empty}` });
           await Bun.sleep(500);
 
           // 3. Four clicks on the canvas draw a path, double click (second click on last point) ends it.
@@ -371,7 +385,7 @@ export function tasks(person: Person): readonly Task[] {
         try {
           await lab.start();
           const { page } = lab;
-          await lab.command(t.files.create(t.paths.title, null));
+          await lab.command(t.files.create(t.paths.title, t.files.empty));
           await page.waitFor({ css: "[role=dialog]", name: t.files.created(t.paths.title) });
           const text = await page.evaluate(() => document.body.innerText);
           if (!text.includes("assets/paths/path.path.json")) throw new Error("no file is named");
@@ -380,7 +394,9 @@ export function tasks(person: Person): readonly Task[] {
           if (!existsSync(lab.file("assets/paths/path.path.json"))) throw new Error("no file");
           await page.click({ role: "tab", name: t.assets.title });
           await page.fill({ role: "textbox", name: t.assets.search }, "path.path");
-          await page.waitFor({ css: '[role=option][title="assets/paths/path.path.json"]' });
+          await page.waitFor({
+            css: ':is([role=option],[role=treeitem])[title="assets/paths/path.path.json"]',
+          });
         } finally {
           await lab.stop();
           lab.page[Symbol.dispose]();
@@ -516,6 +532,195 @@ export function tasks(person: Person): readonly Task[] {
           const copyAfter = (await Bun.file(lab.file(`assets/${copyAsset}`)).json()) as PathDef;
           expect("shared point 1 X unchanged", String(sharedAfter.points[0]!.x), "0");
           expect("copy point 1 X changed", String(copyAfter.points[0]!.x), "42");
+        } finally {
+          await lab.stop();
+          lab.page[Symbol.dispose]();
+        }
+      },
+    },
+    {
+      title:
+        "create terrain, change profile, reject an invalid base and undo a local point drag after saving",
+      run: async () => {
+        const lab = await openPathProject();
+        try {
+          await lab.start();
+          const { page } = lab;
+          const pathFile = Bun.file(lab.file("assets/paths/path.path.json"));
+          const save = async () => {
+            await page.waitFor({ role: "button", name: /unsaved file/ });
+            await page.press("Meta+s");
+            await page.waitUntilGone({ role: "button", name: /unsaved file/ });
+            return (await pathFile.json()) as PathDef;
+          };
+          await lab.command("New: Path Terrain");
+          await page.click({ css: "button, [role=combobox]", name: /^Path:/, within: inspector });
+          await page.click({ role: "option", name: `${t.files.new}: ${t.paths.hill}` });
+          await page.click({ role: "button", name: t.paths.profile });
+          await page.fill({ role: "textbox", name: t.paths.baseY }, "0");
+          await page.waitFor({
+            css: "[role=dialog]",
+            name: /Change would make the document invalid/,
+          });
+          await page.click({ role: "combobox", name: t.paths.kind });
+          await page.click({ role: "option", name: t.paths.road });
+          await page.fill({ role: "textbox", name: t.paths.endWidth }, "42");
+          await page.press("Escape");
+          await lab.focusCanvas();
+          const road = await save();
+          if (road.terrain?.kind !== "road" || road.terrain.endWidth !== 42)
+            throw new Error("Missing road width");
+          await page.press("Meta+z");
+          const uniform = await save();
+          if (uniform.terrain?.kind !== "road" || uniform.terrain.endWidth !== undefined)
+            throw new Error("Width undo failed");
+          await page.press("Meta+z");
+          const hill = await save();
+          if (hill.terrain?.kind !== "hill" || hill.terrain.baseY <= 24)
+            throw new Error("Invalid base replaced the hill");
+          await lab.load();
+          await page.click(lab.row("terrain"));
+          await lab.focusCanvas();
+          await page.press("f");
+          await lab.zoom("100%");
+          const mid = await canvasMiddle(page);
+          const peak = hill.points[2]!;
+          const y = mid.y + (peak.y - hill.terrain.baseY) / 2;
+          await page.drag({ x: mid.x, y }, { x: mid.x + 16, y: y - 32 });
+          spent.drags++;
+          const moved = await save();
+          expect(
+            "local point after translated drag",
+            JSON.stringify([moved.points[2]?.x, moved.points[2]?.y]),
+            JSON.stringify([peak.x + 16, peak.y - 32]),
+          );
+          await lab.focusCanvas();
+          await page.press("Meta+z");
+          const restored = await save();
+          expect("undo restores the hill", JSON.stringify(restored), JSON.stringify(hill));
+        } finally {
+          await lab.stop();
+          lab.page[Symbol.dispose]();
+        }
+      },
+    },
+    {
+      title:
+        "an empty terrain draft cancels cleanly and a textured hill plays alongside a motion path",
+      run: async () => {
+        const lab = await openPathProject();
+        const { page } = lab;
+        try {
+          const scene = await Bun.file(lab.file(CELLAR)).json();
+          scene.entities["spline-ridge"] = {
+            Transform2D: { x: 680, y: 1180 },
+            PathTerrain2D: { layer: "fx", fillTexture: "blocks.png", edgeTexture: "stripe.png" },
+          };
+          scene.entities["spline-rider"] = {
+            Transform2D: {},
+            PathFollow: { path: "paths/move.path.json", speed: 30 },
+          };
+          await Bun.write(lab.file(CELLAR), JSON.stringify(scene));
+          await Bun.write(
+            lab.file("assets/paths/move.path.json"),
+            JSON.stringify({
+              points: [
+                { x: 0, y: 0 },
+                { x: 180, y: 0 },
+              ],
+            }),
+          );
+          for (const [name, light, dark] of [
+            ["blocks.png", "#22cc99", "#11886d"],
+            ["stripe.png", "#ffeeaa", "#ff5566"],
+          ] as const) {
+            const png = await page.evaluate(
+              (light, dark) => {
+                const canvas = document.createElement("canvas");
+                canvas.width = canvas.height = 32;
+                const ctx = canvas.getContext("2d")!;
+                ctx.fillStyle = light;
+                ctx.fillRect(0, 0, 32, 32);
+                ctx.fillStyle = dark;
+                ctx.fillRect(0, 0, 16, 16);
+                ctx.fillRect(16, 16, 16, 16);
+                return canvas.toDataURL().split(",")[1]!;
+              },
+              light,
+              dark,
+            );
+            await Bun.write(lab.file(`assets/${name}`), Buffer.from(png, "base64"));
+          }
+          await lab.start();
+          await lab.command("spline-ridge");
+          await lab.focusCanvas();
+          await page.press("Shift+p");
+          await page.waitFor({ css: 'button[aria-pressed="true"]', name: t.paths.drawTerrain });
+          const mid = await canvasMiddle(page);
+          spent.clicks += 5;
+          spent.keys += 3;
+          await page.click(mid);
+          await page.click({ x: mid.x + 80, y: mid.y - 40 });
+          await page.waitFor({ role: "button", name: t.paths.finish });
+          await page.press("Escape");
+          await page.click({
+            css: "button, [role=combobox]",
+            name: "Path: None",
+            within: inspector,
+          });
+          const hill = { role: "option", name: `${t.files.new}: ${t.paths.hill}` };
+          await page.waitFor(hill);
+          for (const name of [`${t.files.new}: ${t.files.empty}`, "move.path.json"]) {
+            if (await page.count({ role: "option", name }))
+              throw new Error(`Terrain offered ${name}`);
+          }
+          if (await page.count({ role: "button", name: /unsaved file/ }))
+            throw new Error("Escape wrote a path");
+          await page.click(hill);
+          await page.waitFor({ role: "button", name: t.paths.profile });
+          await lab.focusCanvas();
+          await page.press(PLAY);
+          await page.waitFor({ role: "button", name: t.play.pause });
+          await page.click(lab.row("spline-rider"));
+          const distance = Number(await fieldValue(page, "Distance along the path"));
+          if (!(distance > 0)) throw new Error("The motion path did not advance");
+          const shot = lab.file("terrain-play.png");
+          await page.screenshot(shot);
+          const pixels = await page.evaluate(
+            async (url) => {
+              const img = new Image();
+              img.src = url;
+              await img.decode();
+              const bounds = document.querySelector("[data-canvas]")!.getBoundingClientRect();
+              const canvas = document.createElement("canvas");
+              canvas.width = img.width;
+              canvas.height = img.height;
+              const ctx = canvas.getContext("2d")!;
+              ctx.drawImage(img, 0, 0);
+              const { data } = ctx.getImageData(
+                bounds.left,
+                bounds.top,
+                bounds.width,
+                bounds.height,
+              );
+              let mint = 0,
+                teal = 0;
+              for (let i = 0; i < data.length; i += 4) {
+                const r = data[i]!,
+                  g = data[i + 1]!,
+                  b = data[i + 2]!;
+                if (r < 80 && g > 180 && b > 120 && g > b + 20) mint++;
+                if (r < 60 && g >= 100 && g < 165 && b > 70 && g > b + 10) teal++;
+              }
+              return { mint, teal };
+            },
+            `data:image/png;base64,${Buffer.from(await Bun.file(shot).bytes()).toString("base64")}`,
+          );
+          if (pixels.mint < 500 || pixels.teal < 500)
+            throw new Error(`Missing checkerboard in Play: ${JSON.stringify(pixels)}`);
+          console.log(
+            `  Play: ${pixels.mint} mint and ${pixels.teal} teal pixels, follower at ${distance} px`,
+          );
         } finally {
           await lab.stop();
           lab.page[Symbol.dispose]();

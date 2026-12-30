@@ -32,6 +32,7 @@ export interface DevBuild {
 }
 
 export interface DevBuildOptions {
+  readonly revision?: string;
   /** Prepare shared UI/signal chunks for incremental ESM UI hot-swaps. */
   readonly hotUi?: boolean;
   /** Prepare shared ECS/Core chunks for incremental simulation system hot-swaps. */
@@ -97,7 +98,7 @@ export function prepareDevPage(
       (path) => `code/${code.hash}/${toUrl(path)}`,
     );
     const entry = gameEntry(project, "web-dev", published, {
-      hashes: { contentHash, codeHash: code.hash },
+      hashes: { contentHash, codeHash: code.hash, revision: options.revision },
       scene,
       modelLayers: renderer.modelLayers,
       navigationInspection: !!documents.navigation3D,

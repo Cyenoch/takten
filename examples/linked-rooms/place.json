@@ -1,0 +1,32 @@
+{
+  "label": "Place linked rooms",
+  "commands": [
+    {
+      "name": "tilemap.placeObjects",
+      "input": {
+        "file": "scenes/main.scene",
+        "sources": {
+          "east": "assets/maps/east.objects.json",
+          "west": "assets/maps/west.objects.json"
+        },
+        "rules": {
+          "Spawn": {
+            "prefab": "prefabs/spawn"
+          },
+          "Switch": {
+            "prefab": "prefabs/plate",
+            "fields": {
+              "target": "Plate.target"
+            }
+          },
+          "Gate": {
+            "prefab": "prefabs/gate"
+          },
+          "Chest": {
+            "prefab": "prefabs/gilded"
+          }
+        }
+      }
+    }
+  ]
+}

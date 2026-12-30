@@ -71,7 +71,7 @@ export function numberTrack(
   rest: number,
   { frameRate, length, loops }: FrameTimes,
   fail: (message: string) => void,
-): TrackDoc | undefined {
+): TrackDoc<number> | undefined {
   if (values.every((v) => round(v) === round(rest))) return undefined;
   const at = seen(frames, frameRate);
   const keys = at.map(({ time, index }): Key => ({

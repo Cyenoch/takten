@@ -1,5 +1,5 @@
-import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test, vi } from "bun:test";
+import { existsSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, rename, rm, rmdir, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { Effect, Exit, Layer, Option, Scope } from "effect";
 
 import {
   assertPortFreeEffect,
+  catchUpAfterActivity,
   createHostEffect,
   definePlugin,
   mergeFileChanges,
@@ -362,6 +363,34 @@ test.if(process.platform === "darwin")(
       expect(pendingWatchCatchUps()).toBe(0);
     } finally {
       stop();
+    }
+  },
+);
+
+test.if(process.platform === "darwin")(
+  "watchFolder keeps detecting edits while only disk scans see activity",
+  async () => {
+    const root = await newProject("watch-silent", {}, []);
+    const file = join(root, "src/main.ts");
+    const changes: FileChange[] = [];
+    // Keep native events queued until both writes and the catch-ups have finished.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    let stop: (() => void) | undefined;
+    try {
+      stop = watchFolder(root, (_paths, batch) => changes.push(...batch));
+      catchUpAfterActivity();
+      vi.advanceTimersByTime(5_000);
+      writeFileSync(file, "first");
+      vi.advanceTimersByTime(1_000);
+      writeFileSync(file, "second");
+      vi.runAllTimers();
+      expect(changes).toEqual([
+        { file: "src/main.ts", kind: "changed" },
+        { file: "src/main.ts", kind: "changed" },
+      ]);
+    } finally {
+      stop?.();
+      vi.useRealTimers();
     }
   },
 );

@@ -167,7 +167,7 @@ export class Skinner {
   }
 }
 
-function blend(skin: Skin, motions: readonly Mat2d[], out: Float32Array): void {
+export function blend(skin: Skin, motions: readonly Mat2d[], out: Float32Array): void {
   const { positions, boneIndices, boneWeights, vertexCount } = skin;
   for (let v = 0; v < vertexCount; v++) {
     const x = positions[v * 2] as number;

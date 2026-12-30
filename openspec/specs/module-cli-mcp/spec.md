@@ -690,3 +690,152 @@ Export SHALL bound work and reject invalid media settings, missing codecs, inval
 
 - **WHEN** another writer creates the requested output before publication
 - **THEN** the existing movie is preserved and the caller receives a destination conflict
+
+### Requirement: Runnable bundled room starter
+
+The fullstack starter SHALL use the standard room runner through its declared server entry. It SHALL provide a working typed API, ordinary rollback room setup, separate server and game compilation, a credential-free environment example and accurate instructions for direct and proxied startup.
+
+#### Scenario: Generate and start a clean project
+
+- **WHEN** an author generates `fullstack-rpc` in an empty directory, runs its tests and starts its server directly with valid configuration
+- **THEN** the client and server type-check in their respective environments, the bound address answers ping and profile operations, and either supported stop signal produces a clean exit
+- **AND** the client bundles exclude server code, credential material and process-only imports
+
+#### Scenario: Diagnose missing direct-start configuration
+
+- **WHEN** the author starts directly with a missing, empty or placeholder ticket secret
+- **THEN** the process exits unsuccessfully before announcing an address and the diagnostic names the setting without disclosing its value
+
+### Requirement: Verified room backend readiness handoff
+
+The development backend SHALL report one validated loopback origin with its actual port through `takten:server-ready` IPC after successful preparation. The supervisor SHALL accept only the current child's handoff and expose a bounded, stage-specific failure on timeout, invalid startup or early exit. Machine-readable channels SHALL exclude child logs and credentials.
+
+#### Scenario: Start the backend on an ephemeral port
+
+- **WHEN** `takten dev` starts a prepared room project with port zero for its child and the child prints another URL while starting
+- **THEN** the proxy uses the single current IPC origin and forwards the configured API and room upgrade prefixes to that listener
+
+#### Scenario: Replace a failed startup
+
+- **WHEN** a child exits early or reports a stale or non-loopback address and the developer restarts with a valid entry
+- **THEN** the failed launch exposes no stale route, the reported error identifies the entry and stage, and the replacement owns the only usable route
+
+### Requirement: Explicit room container build selection
+
+The CLI SHALL expose `takten build --target server --room-container` and MCP SHALL expose `build_room_container` for the current project. Both SHALL use the saved release revision, output ownership checks and the same server export operation. The command help and machine schemas SHALL state the supported target and incompatible options.
+
+#### Scenario: Select an export through either tool
+
+- **WHEN** an authorized developer requests the same saved revision through CLI and MCP while the editor holds newer unsaved changes
+- **THEN** both return the saved revision and matching server and context identities, the editor's changes stay private and the managed output contains all documented files
+- **AND** CLI output selection respects the existing destination ownership checks
+
+#### Scenario: Refuse an invalid selection
+
+- **WHEN** a caller combines the export with AOT, selects any other target, supplies an unavailable saved revision, requests session inputs or lacks a configured bundled entry
+- **THEN** the tool reports the offending option, revision or entry, returns failure and leaves the previous publication intact
+
+#### Scenario: Build without opting in
+
+- **WHEN** an author runs an ordinary server build and then requests the existing standalone executable build
+- **THEN** the first produces the standard JavaScript server and manifest, the second names its platform executable and neither emits container templates
+
+### Requirement: Bounded room export evidence
+
+CLI and MCP SHALL return a bounded export receipt identifying the saved revision, target, build ID, script, context, runtime and release totals, template paths, pinned image and migration count. Failures SHALL identify the broken dependency or setting. The export SHALL publish files only and distinguish image qualification from generation.
+
+#### Scenario: Inspect a successful export without a container service
+
+- **WHEN** the project exports a valid context on a machine without a running Docker service
+- **THEN** the command succeeds, human and machine output identify the context and report export only, and no image build, registry push or deployment is initiated
+
+#### Scenario: Diagnose a missing dependency
+
+- **WHEN** a required solver binding has no matching file in the release
+- **THEN** CLI JSON and MCP report the same failed target and dependency, return no success receipt and expose no runtime credential values
+
+### Requirement: Paired local room launch through development tools
+
+`takten dev --room-peers 2` and MCP `room_dev_start` SHALL select two Web peers, one real bundled backend and one loopback development URL for a single project revision. The tools SHALL validate the request before launch, respect service permissions and expose the same launch and readiness evidence.
+
+#### Scenario: Start a pair on a selected revision
+
+- **WHEN** an authorized developer starts a two-player project through either entry and opens the returned URL
+- **THEN** both views use the selected project, launch intent and revision, one backend serves the configured HTTP and WS prefixes and both clients reach the same playable room
+- **AND** a pinned preview continues using its selected inputs after a later project edit
+
+#### Scenario: Reject an incompatible request
+
+- **WHEN** the caller chooses a count other than two, a non-loopback address, a missing server entry, `--no-server`, an unavailable revision or an unauthorized service start
+- **THEN** the tool identifies the offending argument or project field, reports failure and leaves no new listener, child or peer
+- **AND** omitting the option retains the ordinary development launch
+
+### Requirement: Bounded local room handles and status
+
+MCP SHALL expose `room_dev_status` and `room_dev_close` for project-scoped handles. Status SHALL report the selected revision, current generation, peer labels, observed phase, assigned seat, room and protocol as available. Ownership, cancellation, concurrency and idle limits SHALL apply through completion.
+
+#### Scenario: Inspect from the controlling session and an observer
+
+- **WHEN** the controller and an authorized observer read the same active pair, then the observer attempts closure or a foreign project presents the handle
+- **THEN** both authorized reads agree on the current pair, observer closure is denied and the foreign handle reveals no peer details
+
+#### Scenario: End an in-flight launch
+
+- **WHEN** an authorized close, idle expiry, cancellation or tool shutdown races a pending login or WebSocket upgrade
+- **THEN** both views, routes, credentials, pending work, child process and owned ports are released and the expired handle cannot revive them
+
+### Requirement: Paired room restart isolation
+
+A backend or engine restart SHALL invalidate the prior pair's routes, bridges and pending work before exposing a replacement. The development address SHALL remain reusable. Only the current generation may report readiness or accept an upgrade.
+
+#### Scenario: Replace the backend during a handshake
+
+- **WHEN** the developer triggers a restart after A connects and B's upgrade completes late
+- **THEN** the old route and ticket cannot attach to the replacement, the stale callback cannot alter its status, and one current backend serves the new pair at the advertised development address
+
+#### Scenario: Recover from a failed replacement
+
+- **WHEN** the replacement cannot start and a later explicit launch succeeds
+- **THEN** the failure is visible with no false ready peers or orphan process and the corrected launch can bind the same port
+
+### Requirement: Production-ready 2D learning projects
+
+A fresh action starter SHALL pass project checks without allocating-read warnings and support seeded rollback and all three game builds. The example catalog SHALL offer three independent playable 2D projects with redistributable assets, source-linked tutorials and a reproducible way to change a mechanic.
+
+#### Scenario: Create a fresh starter
+
+- **WHEN** a user creates the action project, checks it, builds Web, WeChat and Douyin and runs 600 steps with seed 42 and rollback depth eight
+- **THEN** the checks report zero hot-read warnings and the corrected and uninterrupted final hashes match
+
+#### Scenario: Follow each tutorial
+
+- **WHEN** a user opens each project from the catalog and changes an ability, platform route or construction cost through the documented source
+- **THEN** the game visibly reflects the edit, the project checks pass and an original copy reproduces the documented outcome
+
+### Requirement: Evidence for an agent-authored 2D room
+
+An agent SHALL be able to create and revise a playable room through the same guarded operations as the editor, exercise it through real game input and produce revision-bound evidence for each declared objective.
+
+#### Scenario: Build and play a platform room
+
+- **WHEN** a request specifies three enemies, a moving platform, a double jump and reachability of every marked platform from spawn
+- **THEN** the saved room and game rules meet those counts, each claimed landing has a replayable input trace and stable contact, and actual captures identify the target, camera, step and revision
+
+#### Scenario: Repair a missed jump
+
+- **WHEN** a measured landing falls short and the agent previews a correction while another author moves the target
+- **THEN** the stale write fails, refreshed edits preserve unrelated work and the rerun includes the original miss, accepted changes, new landing and all previously passing objectives
+
+### Requirement: Bounded verdicts for gameplay searches
+
+Search SHALL distinguish a witnessed success, a reproducible failed attempt, incomplete exploration and proven impossibility within a declared model. A repeatable task suite SHALL record completion rate, invalid successes, work consumed and failure reasons over all attempts.
+
+#### Scenario: Exhaust a search budget
+
+- **WHEN** the planner runs out of steps before trying a later lift phase or receives no rendered evidence for a required checkpoint
+- **THEN** the verdict is incomplete, names the missing evidence and counts the task in the denominator
+
+#### Scenario: Compare routes from the same source
+
+- **WHEN** CLI and MCP replay a successful run, an exhaustively checked finite impossible case and a tampered landing claim
+- **THEN** both accept only witnessed successes, retain the bounded proof for the impossible case and reject the false claim at its first contradiction

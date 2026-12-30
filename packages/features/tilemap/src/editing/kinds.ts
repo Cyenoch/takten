@@ -1,7 +1,8 @@
 import { DataError, DataReader } from "@takten/assets";
-import type { DataKind, DataRoot } from "@takten/commands";
+import { CommandError, type DataKind, type DataRoot } from "@takten/commands";
 import { DocumentError, jsonPointer } from "@takten/scene";
 
+import { readRevision } from "../import/revision";
 import { canonicalJson } from "../json";
 import {
   isGenerated,
@@ -71,13 +72,36 @@ function kind(
   };
 }
 
+/** Resolve before mutation so even no-op and structurally invalid layer edits identify the owner. */
+export function requireNativeMap(file: string, data: DataRoot, layer: string | number) {
+  const map = data as unknown as import("../map").TilemapDef;
+  if (!map.imported) return;
+  const index = typeof layer === "number" ? layer : map.layers.findIndex((l) => l.name === layer);
+  const at = map.layers[index] ? index : 0;
+  const message =
+    file +
+    ' layer "' +
+    map.layers[at]!.name +
+    '" was imported from ' +
+    map.imported.source +
+    ". Use tilemap.detach for an editable copy or tilemap.override for local cells.";
+  throw new CommandError({
+    code: "NOT_ALLOWED",
+    message,
+    issues: [{ file, path: "/layers/" + at, message }],
+  });
+}
+
 /** Makes map files editable: list it in the `dataKinds` of the project. */
 export const tilemapKind = kind(
   ".tilemap.json",
   (r) =>
     isGenerated(r)
       ? writeGeneratedMap(readGeneratedMap(r))
-      : writeLayers(readLayers(r, canonicalRows)),
+      : {
+          ...writeLayers(readLayers(r, canonicalRows)),
+          ...(r.has("imported") && { imported: readRevision(r) }),
+        },
   // Not `findAssets`, which would look at every row.
   (data) =>
     (data as unknown as Pick<Tilemap, "layers">).layers.map(({ tileset }, i) => ({

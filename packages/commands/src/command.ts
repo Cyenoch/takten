@@ -1,7 +1,7 @@
 import type { ComponentRegistry } from "@takten/scene";
 import { Schema } from "effect";
 
-import type { DataKind } from "./data";
+import type { DataKind, ProjectView } from "./data";
 import type { Draft } from "./draft";
 
 /** Input schema for a command or tool that takes no arguments (`{}` only). */
@@ -43,6 +43,8 @@ export interface Command<
   check?(context: CommandContext): void;
   /** Edits the draft, or throws `CommandError`. Must depend on nothing but the draft and the input. */
   apply(draft: Draft, input: unknown): void;
+  /** Rebind references restored by undo when a dependency changed its internal order. */
+  restoreReferences?(draft: Draft, current: ProjectView, goal: ProjectView, input: unknown): void;
 }
 
 export interface CommandNeeds {

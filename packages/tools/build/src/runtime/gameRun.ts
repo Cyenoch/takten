@@ -15,6 +15,7 @@ import {
   writeInputs,
   type RecordedStep,
   type Recorder,
+  type Recording,
 } from "@takten/replay";
 import type { SceneLaunch } from "@takten/scene/runtime";
 import { Effect, type Scope } from "effect";
@@ -290,6 +291,7 @@ export class GameRun<P extends SteppedPlatform = HeadlessPlatform> {
         `[run] cannot go back: "${fixed.backend}" for "${fixed.service.key}" cannot restore a state; start a new run`,
       );
     }
+    const previousStep = app.stepIndex;
     const steps = history.restore(app, step);
     const resume = suspendInputHooks(app);
     try {
@@ -302,6 +304,7 @@ export class GameRun<P extends SteppedPlatform = HeadlessPlatform> {
       }
     } finally {
       resume();
+      app.notifyTimelineSeek(app.stepIndex - previousStep);
     }
     logStepsFrom(app, step);
   }
@@ -311,7 +314,11 @@ export class GameRun<P extends SteppedPlatform = HeadlessPlatform> {
    * not step through, which includes `goTo` to a step before which something else changed the World.
    */
   recording(): Uint8Array<ArrayBuffer> {
-    return new Uint8Array(recordingToBytes(this.past().recorder.recording()));
+    return new Uint8Array(recordingToBytes(this.recordedInputs()));
+  }
+
+  recordedInputs(): Recording {
+    return this.past().recorder.recording();
   }
 
   close(): Promise<void> | void {

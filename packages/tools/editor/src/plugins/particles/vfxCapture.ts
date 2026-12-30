@@ -1,11 +1,20 @@
 import { readVfx, type VfxSubject } from "@takten/animation/vfx";
-import type { ParticleEffectsInput } from "@takten/particles";
+import { DEFAULT_BUDGETS, type ParticleEffectsInput } from "@takten/particles";
 import { effectLimits } from "@takten/render";
 import { Effect } from "effect";
 import { createPlatform } from "../../client/platform";
 import { runEditorPromise } from "../../client/runtime";
 import type { VfxRequest, VfxReport, VfxFrame } from "../../vfxInspection";
 import { createVfxStage, frameCoverage, type StageOptions } from "./vfxRenderer";
+
+function rendererName(canvas: HTMLCanvasElement, backend: VfxFrame["cost"]["backend"]) {
+  if (backend === "webgpu") {
+    const adapter = canvas.getContext("webgpu")?.getConfiguration?.()?.device.adapterInfo;
+    return adapter?.description || adapter?.architecture || adapter?.vendor || null;
+  }
+  const gl = canvas.getContext("webgl2");
+  return gl ? String(gl.getParameter(gl.RENDERER)) : null;
+}
 
 export function capture(
   request: VfxRequest,
@@ -130,7 +139,12 @@ export function capture(
           },
           capabilities: {
             backend: stage.render.backend,
-            limits: effectLimits[quality],
+            device: {
+              host: navigator.userAgent,
+              renderer: rendererName(stage.canvas, stage.render.backend),
+            },
+            particleLimit: DEFAULT_BUDGETS[stage.render.quality],
+            limits: effectLimits[stage.render.quality],
             hitTest: !!subject?.hit,
             contributions: subject?.contributions ?? [],
             bakeable: subject?.bakeable ?? [],

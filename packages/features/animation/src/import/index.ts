@@ -1,3 +1,4 @@
+export { imageSequenceClip, type ExportFrame } from "./sequence";
 export {
   importDragonBones,
   type DragonBonesImportOptions,

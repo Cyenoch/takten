@@ -9,12 +9,15 @@ import {
   drawnScaleY,
   drawnWidth,
   hitTest,
+  intersect,
+  reacts,
   screenRect,
   writeLocalAffine,
 } from "./geometry";
 import type { HitMode, Paint, UiClipMode, UiNode, DebugSignalBinding } from "./node";
 import type { Style } from "./style";
 import { textLayoutOf } from "./text";
+import { frameX, frameY } from "./layout/sizing";
 import type { UiDiagnostics } from "./ui";
 import { inspectVectorGeometry, type InspectedVectorGeometry } from "./vector";
 
@@ -68,6 +71,8 @@ export interface InspectedNode {
   readonly focused: boolean;
   readonly hit: HitMode;
   readonly text?: string;
+  /** Rehearsal findings use this node's source location, focus ID and screen rect. */
+  readonly issues?: readonly string[];
   readonly role?: string;
   readonly label?: string;
   readonly value?: string;
@@ -509,8 +514,53 @@ export function resolveClipMode(node: UiNode): UiClipMode {
   );
 }
 
+function inspectIssues(node: UiNode, rect: Rect): readonly string[] {
+  const issues: string[] = [];
+  if (!node.styled || node.concealed || node.paint.opacity <= 0) return issues;
+  if (node.text && node.inherited) {
+    const layout = textLayoutOf(node);
+    if (
+      layout.truncated ||
+      layout.width > node.box.width - frameX(node.layout) + 0.01 ||
+      layout.height > node.box.height - frameY(node.layout) + 0.01
+    )
+      issues.push("text-overflow");
+    const fallback = new Set<string>();
+    for (const glyph of layout.glyphs) {
+      if (glyph.inked && glyph.face.fallback && !glyph.run.image && !glyph.run.icon) {
+        fallback.add(glyph.face.fallback + " " + glyph.text);
+      }
+    }
+    issues.push(...fallback);
+  }
+  if (node.hit !== "ignoreAll" && node.hit !== "ignoreSelf" && reacts(node)) {
+    const { width, height, safeArea, occluded } = node.ui.viewport.peek();
+    if (
+      rect.x < safeArea.left ||
+      rect.y < safeArea.top ||
+      rect.x + rect.width > width - safeArea.right ||
+      rect.y + rect.height > height - safeArea.bottom
+    )
+      issues.push("outside-safe-area");
+    if (occluded.some((area) => intersect(rect, area))) issues.push("host-overlap");
+    for (let parent = node.parent; parent; parent = parent.parent) {
+      if (parent.hit === "ignoreAll") return [];
+      if (!parent.clip) continue;
+      const visible = intersect(rect, screenRect(parent));
+      if (!visible && parent.scroller && !node.focused) return [];
+      if (!visible || visible.width < rect.width - 0.01 || visible.height < rect.height - 0.01) {
+        issues.push("clipped-target");
+        break;
+      }
+    }
+  }
+  return issues;
+}
+
 export function inspect(node: UiNode): InspectedNode {
   const { box, layout, tracks, signals, signalBindings } = node;
+  const rect = screenRect(node);
+  const issues = inspectIssues(node, rect);
   const { margin, border, padding } = layout;
   const children: InspectedNode[] = [];
   for (let i = 0; i < node.children.length; i++) {
@@ -559,7 +609,8 @@ export function inspect(node: UiNode): InspectedNode {
     ...(node.sourceId !== undefined && { sourceId: node.sourceId }),
     ...(node.focusId !== undefined && { focusId: node.focusId }),
     name: node.name,
-    rect: screenRect(node),
+    rect,
+    ...(issues.length && { issues }),
     boxModel: {
       x: box.x,
       y: box.y,

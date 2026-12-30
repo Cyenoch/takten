@@ -1,3 +1,4 @@
+import { formatEntityRef, resolveEntityRefOf } from "@takten/build/reproduction";
 import {
   summarizeRenderDiagnostic,
   captureLightingPixel,
@@ -541,4 +542,51 @@ export class FrameDebuggerController {
   private dispatch(event: FrameDebuggerEvent): void {
     this.store.set({ value: transitionFrameDebugger(this.state, event) });
   }
+}
+
+/** Device evidence stays immutable across local Play rebuilds and timeline seeks. */
+export function matchingSessionRevision(
+  recorded: string,
+  snapshot: {
+    readonly revision: string;
+    readonly diskRevision: string;
+    readonly files: Readonly<Record<string, string>>;
+    readonly deleted: readonly string[];
+  },
+) {
+  if (recorded === snapshot.revision) return snapshot.revision;
+  if (
+    recorded === snapshot.diskRevision &&
+    !Object.keys(snapshot.files).length &&
+    !snapshot.deleted.length
+  )
+    return snapshot.revision;
+  throw Error("The recorded project revision differs from the editor.");
+}
+
+export function inspectDeviceFrame(trace: import("@takten/debug").DeviceTrace, frame: number) {
+  const row = trace.frames.find((item) => item.frame === frame);
+  if (!row) return;
+  const systems = trace.entries
+    .map((entry, index) => ({ ...entry, column: index, ms: row.systems[index]! }))
+    .sort((a, b) => b.ms - a.ms);
+  return {
+    row,
+    systems,
+    firstStep: row.step - row.steps,
+    codeHash: trace.codeHash,
+    contentHash: trace.contentHash,
+  };
+}
+
+/** A slot alone cannot identify the actor or even its World. */
+export function recordedActor(
+  world: import("@takten/ecs").World,
+  split: import("@takten/debug").DeviceFrame["splits"][number],
+) {
+  if (split.world !== "game" || split.entity === undefined) return;
+  const entity = split.entity as import("@takten/ecs").EntityId;
+  if (!world.isAlive(entity)) return;
+  const ref = resolveEntityRefOf(world, entity);
+  return ref ? formatEntityRef(ref) : undefined;
 }

@@ -3,6 +3,7 @@ import { Matrix } from "pixi.js";
 
 import { hasGlobalArrayUniforms, usesParamAttributes } from "./customUniforms";
 import type { InstanceLayout } from "./instances";
+import { SURFACE_CODE } from "./lightShaders";
 import { customCode } from "./meshNode";
 import { programs, type Programs } from "./programs";
 
@@ -21,23 +22,29 @@ const each = (count: number, line: (i: number) => string): string =>
   Array.from({ length: count }, (_, i) => line(i)).join("\n");
 
 /** What `ShadedSprites` writes into the per-instance vertex buffer for every sprite, in this order. */
-export const shadedLayout = (def: ShaderDef): InstanceLayout => ({
+export const shadedLayout = (def: ShaderDef, surface = false): InstanceLayout => ({
   aMatrix: 4,
   aMove: 2,
   aSize: 2,
-  aColor: "unorm8x4",
-  aFlash: "unorm8x4",
+  ...(surface
+    ? { aSurface: 4 as const }
+    : { aColor: "unorm8x4" as const, aFlash: "unorm8x4" as const }),
   aUvMatrix: 4,
   aUvMove: 2,
   aUvLimits: 4,
   aTrimUv: 4,
   aTrimBounds: 4,
-  aTime: 1,
+  aTime: def.spriteBatch ? 2 : 1,
   ...(usesParamAttributes(def)
     ? Object.fromEntries(
         Array.from({ length: paramVectors(def) }, (_, i) => [`aParams${i}`, 4 as const]),
       )
     : {}),
+});
+
+export const normalUniforms = () => ({
+  uNormalMatrix: { value: new Matrix(), type: "mat3x3<f32>" as const },
+  uNormalLimits: { value: new Float32Array(4), type: "vec4<f32>" as const },
 });
 
 export const shadedUniforms = () => ({
@@ -57,7 +64,7 @@ export const shadedInstanceParamsUniforms = () => ({
   },
 });
 
-const vertex = (def: ShaderDef): string => {
+const vertex = (def: ShaderDef, surface: boolean): string => {
   const attrMode = usesParamAttributes(def);
   const params = attrMode ? paramVectors(def) : 0;
   return `#version 300 es
@@ -65,14 +72,13 @@ in vec2 aPosition;
 in vec4 aMatrix;
 in vec2 aMove;
 in vec2 aSize;
-in vec4 aColor;
-in vec4 aFlash;
+${surface ? "in vec4 aSurface;" : "in vec4 aColor; in vec4 aFlash;"}
 in vec4 aUvMatrix;
 in vec2 aUvMove;
 in vec4 aUvLimits;
 in vec4 aTrimUv;
 in vec4 aTrimBounds;
-in float aTime;
+${def.spriteBatch ? "in vec2 aTime; flat out float vSlot;" : "in float aTime;"}
 ${attrMode ? each(params, (i) => `in vec4 aParams${i};`) : "uniform int uBaseInstance;"}
 uniform mat3 uProjectionMatrix;
 uniform mat3 uWorldTransformMatrix;
@@ -81,8 +87,7 @@ out vec2 vUv;
 out vec2 screenUv;
 flat out vec2 uSize;
 flat out float uTime;
-flat out vec4 vColor;
-flat out vec4 vFlash;
+${surface ? "flat out vec4 vSurface; flat out vec4 vAxes;" : "flat out vec4 vColor; flat out vec4 vFlash;"}
 flat out vec4 vUvMatrix;
 flat out vec2 vUvMove;
 flat out vec4 vUvLimits;
@@ -91,9 +96,14 @@ ${attrMode ? (params > 0 ? `flat out vec4 uParams[${params}];` : "") : "flat out
 void main() {
   vUv = aPosition * aTrimUv.zw + aTrimUv.xy;
   uSize = aSize;
-  uTime = aTime;
-  vColor = vec4(aColor.rgb * aColor.a, aColor.a) * uWorldColorAlpha;
-  vFlash = aFlash;
+  ${def.spriteBatch ? "uTime = aTime.x; vSlot = aTime.y;" : "uTime = aTime;"}
+  ${
+    surface
+      ? `vSurface = aSurface;
+  vAxes = vec4(normalize(aMatrix.xy), normalize(aMatrix.zw));`
+      : `vColor = vec4(aColor.rgb * aColor.a, aColor.a) * uWorldColorAlpha;
+  vFlash = aFlash;`
+  }
   vUvMatrix = aUvMatrix;
   vUvMove = aUvMove;
   vUvLimits = aUvLimits;
@@ -106,7 +116,11 @@ ${attrMode ? each(params, (i) => `  uParams[${i}] = aParams${i};`) : "  vInstanc
 }`;
 };
 
-export const shadedFragment = (def: ShaderDef): string => {
+export const shadedFragment = (
+  def: ShaderDef,
+  sources: readonly string[] = ["uTexture"],
+  surface = false,
+): string => {
   const attrMode = usesParamAttributes(def);
   const params = paramVectors(def);
   const paramDecl = attrMode
@@ -118,24 +132,35 @@ export const shadedFragment = (def: ShaderDef): string => {
   return `#version 300 es
 precision highp float;
 in vec2 vUv;
-flat in vec4 vColor;
-flat in vec4 vFlash;
+${surface ? "flat in vec4 vSurface; flat in vec4 vAxes;" : "flat in vec4 vColor; flat in vec4 vFlash;"}
 flat in vec4 vUvMatrix;
 flat in vec2 vUvMove;
 flat in vec4 vUvLimits;
 flat in vec4 vTrimBounds;
-uniform sampler2D uTexture;
+${sources.map((name) => `uniform sampler2D ${name};`).join("\n")}
+${def.spriteBatch ? "flat in float vSlot;" : ""}
 layout(std140) uniform shadedValues {
   mat3 uMapMatrix;
   vec4 uMapClamp;
 };
+${
+  surface
+    ? `uniform sampler2D uNormalMap;
+layout(std140) uniform normalValues {
+  mat3 uNormalMatrix;
+  vec4 uNormalLimits;
+};
+${SURFACE_CODE}`
+    : ""
+}
 out vec4 finalColor;
 vec4 source(vec2 p) {
   if (any(lessThan(p, vTrimBounds.xy)) || any(greaterThan(p, vTrimBounds.zw))) {
     return vec4(0.0);
   }
   vec2 uv = mat2(vUvMatrix.xy, vUvMatrix.zw) * p + vUvMove;
-  return texture(uTexture, clamp(uv, vUvLimits.xy, vUvLimits.zw));
+  uv = clamp(uv, vUvLimits.xy, vUvLimits.zw);
+  ${sources.map((name, i) => `${i + 1 < sources.length ? `if(abs(vSlot) < ${i + 1}.5) ` : ""}return texture(${name}, uv);`).join("\n  ")}
 }
 const vec4 custom = vec4(0.0);
 flat in vec2 uSize;
@@ -143,12 +168,32 @@ flat in float uTime;
 ${paramDecl}
 ${customCode(def, attrMode, attrMode ? undefined : params)}
 void main() {
-  ${initCall}finalColor = effect(vUv) * vColor;
-  finalColor.rgb = mix(finalColor.rgb, vFlash.rgb * finalColor.a, vFlash.a);
+  ${initCall}finalColor = ${def.spriteBatch ? "vSlot < 0.0 ? source(vUv) : effect(vUv)" : "effect(vUv)"};
+  ${
+    surface
+      ? `vec2 _normalUv = (uNormalMatrix * vec3(vUv, 1.0)).xy;
+  vec4 _surfaceMap = texture(uNormalMap, clamp(_normalUv, uNormalLimits.xy, uNormalLimits.zw));
+  finalColor = (vSurface.x < 0.5 ? FLAT : surface(_surfaceMap, vAxes.xy, vAxes.zw, vSurface.y, vSurface.z)) * (finalColor.a * vSurface.w);`
+      : `finalColor *= vColor;
+  finalColor.rgb = mix(finalColor.rgb, vFlash.rgb * finalColor.a, vFlash.a);`
+  }
 }`;
 };
 
-export const shadedPrograms = (def: ShaderDef): Programs =>
-  programs(`sprites-${def.name}`, { vertex: vertex(def), fragment: shadedFragment(def) }, (code) =>
-    code.shadedWgsl(def, paramVectors(def), shadedUniforms()),
+export const shadedPrograms = (
+  def: ShaderDef,
+  sources: readonly string[] = ["uTexture"],
+  surface = false,
+): Programs =>
+  programs(
+    `${surface ? "surfaces" : "sprites"}-${def.name}`,
+    { vertex: vertex(def, surface), fragment: shadedFragment(def, sources, surface) },
+    (code) =>
+      code.shadedWgsl(
+        def,
+        paramVectors(def),
+        shadedUniforms(),
+        sources,
+        surface ? normalUniforms() : undefined,
+      ),
   );

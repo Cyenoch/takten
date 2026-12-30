@@ -30,9 +30,10 @@ export async function lockProject(
   root: string,
   timeoutMs = 30_000,
   signal?: AbortSignal,
+  domain: "session" | "imports" = "session",
 ): Promise<() => void> {
   if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
-  const database = new Database(await engineFile(root, "session.lock"), { create: true });
+  const database = new Database(await engineFile(root, domain + ".lock"), { create: true });
   const end = performance.now() + timeoutMs;
   try {
     for (;;) {

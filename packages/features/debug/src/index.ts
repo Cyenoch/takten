@@ -20,6 +20,15 @@ export {
   type DebugCommandSummary,
 } from "./commands";
 export type { DescribedComponent, DescribedEntity } from "./describe";
+export {
+  DEVICE_TRACE_LIMITS,
+  deviceGpu,
+  encodeDeviceTrace,
+  missingDeviceFrames,
+  summarizeDeviceFrames,
+  type DeviceFrame,
+  type DeviceTrace,
+} from "./deviceTrace";
 export { entityName, inspectFields } from "./describe";
 export {
   compareBenchmarkReports,

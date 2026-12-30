@@ -392,7 +392,9 @@ export class PointerController {
     press.longPress = undefined;
     const { pressable } = press;
     const epoch = this.suspendEpoch;
-    const pressed = pressable?.pressed;
+    // A release can arrive without an intervening move, even after a large drag.
+    const pressed =
+      released && pressable?.pressed && contains(pressable, press.x, press.y, DRAG_SLOP * 2);
     press.phase = released ? "releasing" : "cancelled";
     try {
       this.dispatch(press, released ? "up" : "cancel");

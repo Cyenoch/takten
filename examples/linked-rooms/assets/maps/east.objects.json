@@ -1,0 +1,62 @@
+{
+  "name": "east",
+  "x": 176,
+  "y": 0,
+  "width": 176,
+  "height": 192,
+  "region": "east",
+  "depth": 0,
+  "data": {},
+  "layerData": {},
+  "objects": [
+    {
+      "layer": "Things",
+      "layersBelow": 0,
+      "id": "stash",
+      "pivot": [0.5, 0.5],
+      "name": "",
+      "type": "Chest",
+      "shape": "rectangle",
+      "x": 124,
+      "y": 96,
+      "width": 16,
+      "height": 16,
+      "rotation": 0,
+      "points": [],
+      "tile": "",
+      "visible": true,
+      "tint": 4294967295,
+      "data": {}
+    },
+    {
+      "layer": "Things",
+      "layersBelow": 0,
+      "id": "gate",
+      "pivot": [0.5, 0.5],
+      "name": "",
+      "type": "Gate",
+      "shape": "rectangle",
+      "x": 0,
+      "y": 96,
+      "width": 16,
+      "height": 16,
+      "rotation": 0,
+      "points": [],
+      "tile": "",
+      "visible": true,
+      "tint": 4294967295,
+      "data": {}
+    }
+  ],
+  "imported": {
+    "source": "maps/rooms.ldtk",
+    "baseline": "46214916d74df1e72de9b6be7660ebb480f8519dda7f083396f472ba3d7d08a1",
+    "coverage": {
+      "version": 1,
+      "status": "exact",
+      "sources": ["maps/rooms.ldtk"],
+      "conversions": [],
+      "differences": []
+    }
+  }
+}

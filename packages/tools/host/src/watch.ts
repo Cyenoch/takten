@@ -28,8 +28,8 @@ const catchUps = new Set<() => void>();
 let catchUpTimer: ReturnType<typeof setTimeout> | undefined;
 /**
  * Under heavy file churn the stream has also been seen to go silent with nothing opening or closing, so a save made then
- * is never reported. Activity, which is an event from the stream or `catchUpAfterActivity`, therefore starts the same
- * catch-ups too. They go on every `ACTIVE_STEP_MS` until nothing has happened for `ACTIVE_FOR_MS`, so an idle process scans
+ * is never reported. Events from the stream and `catchUpAfterActivity` therefore start the same catch-ups. They keep
+ * running every `ACTIVE_STEP_MS` until neither events nor scans find activity for `ACTIVE_FOR_MS`, so an idle process scans
  * nothing. `@parcel/watcher` would report the drops instead, but 2.6.0 delivers events up to 16 s late on a busy Mac
  * (parcel-bundler/watcher#281, fixed by #282): revisit once that ships.
  */
@@ -686,6 +686,7 @@ export function watchFolder(
   const catchUp = () => {
     const changes = new Map<string, FileChangeKind>();
     reconcileDir("", rootNode, true, new Set(), changes, new Set());
+    if (changes.size > 0) lastActivity = performance.now();
     emit(changes);
   };
 

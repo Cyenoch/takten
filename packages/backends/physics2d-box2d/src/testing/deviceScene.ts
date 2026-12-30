@@ -2,6 +2,7 @@
 import { makeCave } from "../../bench/scenes";
 import { box2dCave } from "./box2dCave";
 import { caveGame, play } from "./caveGame";
+export { default as box2dWasm } from "../../box2d.wasm";
 
 /** Step and Arena v4 state hash. The test of this package keeps them up to date. */
 export const EXPECTED_HASHES: readonly (readonly [step: number, hash: number])[] = [

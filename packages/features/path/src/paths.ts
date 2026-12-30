@@ -2,6 +2,7 @@ import { createDataAssets, DataReader, type AssetsApi, type DataFiles } from "@t
 import { bakeCurve2d, sampleCurve2d, type Curve2d, type CurvePoint } from "@takten/math";
 
 import { Paths } from "./layer";
+import { readTerrain, type BakedTerrain, type TerrainProfile } from "./terrain";
 
 export { Paths };
 
@@ -20,6 +21,7 @@ export interface PathDef {
   readonly closed?: boolean;
   readonly points: readonly CurvePoint[];
   readonly markers?: readonly PathMarker[];
+  readonly terrain?: TerrainProfile;
 }
 
 /** A point of a path with its markers. */
@@ -32,6 +34,7 @@ export interface PathPlace {
 
 interface BakedPath {
   readonly curve: Curve2d;
+  readonly terrain?: BakedTerrain;
   readonly places: readonly PathPlace[];
 }
 
@@ -58,6 +61,8 @@ export interface PathsApi {
   tryPlaces(handle: number): readonly PathPlace[] | undefined;
   /** The curve behind a handle, for `sampleCurve2d` and `closestDistanceOnCurve2d`. Throws if it is not loaded. */
   curve(handle: number): Curve2d;
+  /** Geometry accepted together with the path. Ordinary motion paths have no terrain. */
+  terrain(handle: number): BakedTerrain | undefined;
   /** The points with markers, from the start of the path to its end. Throws like `curve`. */
   places(handle: number): readonly PathPlace[];
 }
@@ -79,7 +84,7 @@ function readPoint(r: DataReader): CurvePoint {
 
 /** The format of path files. */
 export function readPath(r: DataReader): BakedPath {
-  r.only("closed", "points", "markers");
+  r.only("closed", "points", "markers", "terrain");
   const points = r.at("points").list().map(readPoint);
   const closed = r.optional("closed", (c) => c.boolean(), false);
   const markers = r.optional("markers", (m) => m.list().map((x) => readMarker(x, points)), []);
@@ -89,7 +94,8 @@ export function readPath(r: DataReader): BakedPath {
   } catch (cause) {
     return r.at("points").fail(cause instanceof Error ? cause.message : String(cause));
   }
-  return { curve, places: placesOf(curve, markers) };
+  const terrain = r.optional("terrain", (field) => readTerrain(field, curve), undefined);
+  return { curve, places: placesOf(curve, markers), terrain };
 }
 
 function readMarker(r: DataReader, points: readonly CurvePoint[]): Required<PathMarker> {
@@ -170,6 +176,7 @@ export function createPaths(
     tryCurve: (handle) => tryGet(handle)?.curve,
     tryPlaces: (handle) => tryGet(handle)?.places,
     curve: (handle) => get(handle).curve,
+    terrain: (handle) => get(handle).terrain,
     places: (handle) => get(handle).places,
     release: () => data.release(),
   };

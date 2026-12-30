@@ -8,7 +8,8 @@ import { brotliDecompressSync } from "node:zlib";
 import { createHostEffect } from "@takten/tools-host";
 import { Effect } from "effect";
 
-import { BuildServiceKey, buildTools } from "./index";
+import { BuildServiceKey, buildTools, captureBuildInputs, hashCode } from "./index";
+import { decodeDeviceTrace } from "./runtime/deviceProtocol";
 
 setDefaultTimeout(60_000);
 
@@ -477,6 +478,7 @@ ${effects && !spatial ? 'export { particleEffects } from "./recipes";' : ""}
                   dir,
                 );
                 const file = "subpackages/physics/" + solverKey + (name === "tt" ? ".br" : "");
+                expect(globals.engineDevice).toBeUndefined();
                 expect(loaded).toEqual([
                   "runtime",
                   ...(solver ? ["physics", file] : effects ? ["assets/impact.vfx.json"] : []),
@@ -637,4 +639,102 @@ test("WeChat and Douyin replay the same 900 game snapshots with a visual forest 
       ),
     );
   }
+});
+
+test("device-check uses the same code identity on disk and in a pinned web preview", async () => {
+  const root = join(import.meta.dir, "../../../../examples/device-check");
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const host = yield* createHostEffect();
+        yield* host.host.loadAll(buildTools.map((plugin) => ({ plugin })));
+        const project = yield* host.project.open(root);
+        const docs = yield* (yield* host.service(BuildServiceKey)).generate();
+        const original = yield* Effect.promise(() => hashCode(project, new Map(), docs.modules));
+        const snapshot = yield* captureBuildInputs(root);
+        const pinned = yield* snapshot.host.project.current;
+        const copy = yield* (yield* snapshot.host.service(BuildServiceKey)).generate();
+        const other = yield* Effect.promise(() => hashCode(pinned, new Map(), copy.modules));
+        expect(other.hash).toBe(original.hash);
+      }),
+    ),
+  );
+});
+
+test("opt-in mini-game device captures retain original costs, inputs and host identity", async () => {
+  const root = join(temp, "device-capture");
+  await Bun.write(join(root, "takten.json"), JSON.stringify({ name: "capture" }));
+  await Bun.write(
+    join(root, "src/main.ts"),
+    main("2D", false, false, false).replace(
+      "spawn(app);",
+      `spawn(app);
+ app.setStepper(()=>{app.step();return {steps:1,alpha:1}});
+ globalThis.currentHash=()=>app.world.stateHash();
+ `,
+    ),
+  );
+  await Bun.write(
+    join(root, "src/authoring.ts"),
+    'import {ComponentRegistry} from "@takten/scene"; export const registry=new ComponentRegistry();',
+  );
+  await Bun.write(join(root, "scenes/main.scene"), JSON.stringify({ entities: {} }));
+  await Bun.write(join(root, "assets/egg.png"), PNG);
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const host = yield* createHostEffect();
+        yield* host.host.loadAll(buildTools.map((plugin) => ({ plugin })));
+        yield* host.project.open(root);
+        const build = yield* host.service(BuildServiceKey);
+        const project = yield* host.project.current;
+        const docs = yield* build.generate();
+        const web = yield* Effect.promise(() => hashCode(project, new Map(), docs.modules));
+        for (const [target, name] of [
+          ["wechat", "wx"],
+          ["douyin", "tt"],
+        ] as const) {
+          const { dir, problems } = yield* build.stage(target, join(temp, "capture-" + target), {
+            deviceFrames: true,
+          });
+          const rejected = yield* Effect.flip(
+            build.stage(target, join(temp, "release-" + target), {
+              deviceFrames: true,
+              release: true,
+            }),
+          );
+          expect(String(rejected)).toContain("development mini-game");
+          expect(problems).toEqual([]);
+          yield* Effect.promise(async () => {
+            const code = await Bun.file(join(dir, "game.js")).text();
+            const plain = await play(code, name, dir);
+            const { globals, advance } = await play(code, name, dir);
+            const controls = globals.engineDevice;
+            expect(controls).toBeDefined();
+            controls.attach("battle");
+            const run = (frame: () => void) => {
+              const start = performance.now();
+              for (let i = 0; i < 120; i++) frame();
+              return performance.now() - start;
+            };
+            const plainMs = run(plain.advance);
+            const capturedMs = run(advance);
+            expect(globals.currentHash()).toBe(plain.globals.currentHash());
+            console.log(target, { plainMs, capturedMs, hash: globals.currentHash() });
+            const trace = decodeDeviceTrace(controls.stop());
+            expect(trace.codeHash).toBe(web.hash);
+            expect(trace.host).toBe(target);
+            expect(trace.frames.length).toBe(120);
+            expect(trace.revision).toBeDefined();
+            expect(trace.frames.at(-1)!.step - trace.frames[0]!.step).toBe(119);
+            expect(trace.frames[0]!.draws).toBeGreaterThan(0);
+            expect(trace.replay).toBeDefined();
+            expect(controls.reproduction()).toBe(trace.replay);
+            advance();
+            expect(controls.export()).toBe(controls.stop());
+          });
+        }
+      }),
+    ),
+  );
 });

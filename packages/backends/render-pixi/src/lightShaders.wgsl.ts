@@ -1,6 +1,7 @@
-import type { QualityTier } from "@takten/render";
+import type { QualityTier, ShaderDef } from "@takten/render";
 import type { UniformData } from "pixi.js";
 
+import { meshSamplingWgsl } from "./meshNode.wgsl";
 import { TAPS } from "./lightShaders";
 import { GLOBALS, LOCALS, textureBlock, uniformBlock, WRAP_WGSL } from "./wgsl";
 
@@ -33,17 +34,26 @@ fn surface(map: vec4<f32>, right: vec2<f32>, down: vec2<f32>, strength: f32, spe
 }`;
 
 const REPEATING = `
-${WRAP_WGSL}
 fn within(region: mat3x3<f32>, limits: vec4<f32>, uv: vec2<f32>) -> vec2<f32> {
   return clamp((region * vec3<f32>(uv, 1.0)).xy, limits.xy, limits.zw);
 }`;
 
 /** Both stages of `surfaceFragment`. `repeated` are the uniforms of a picture that repeats. */
-export const surfaceWgsl = (repeated?: Readonly<Record<string, UniformData>>): string => `${GLOBALS}
-${LOCALS}
-${textureBlock(["uTexture", "uNormalMap"], 2, 0)}
-${repeated ? uniformBlock("repeated", repeated, 2, 4) : ""}
+export const surfaceWgsl = (
+  repeated?: Readonly<Record<string, UniformData>>,
+  def?: ShaderDef,
+  values?: Readonly<Record<string, UniformData>>,
+): string => {
+  const material = def && meshSamplingWgsl(def, 2);
+  const wrap = def ? "meshValues.uWrap" : "repeated.uWrap";
+  return `${GLOBALS}
+${textureBlock(["uTexture", "uNormalMap"], 1, 0)}
+${repeated ? uniformBlock("repeated", repeated, 1, 4) : ""}
+${values ? uniformBlock("meshValues", values, 1, 5) : ""}
+${def ? textureBlock(["uMap"], 1, 6) : ""}
+${material?.globals.block ?? ""}
 struct SurfaceOut {
+  @location(3) vScreenUv: vec2<f32>,
   @builtin(position) position: vec4<f32>,
   @location(0) vWorld: vec2<f32>,
   @location(1) vUv: vec4<f32>,
@@ -58,11 +68,13 @@ struct SurfaceOut {
   out.vWorld = aPosition;
   out.vUv = aUv;
   out.vSurface = aSurface;
-  let mvp = globalUniforms.uProjectionMatrix * globalUniforms.uWorldTransformMatrix * localUniforms.uTransformMatrix;
+  let mvp = globalUniforms.uProjectionMatrix * globalUniforms.uWorldTransformMatrix;
   out.position = vec4<f32>((mvp * vec3<f32>(aPosition, 1.0)).xy, 0.0, 1.0);
+  out.vScreenUv = vec2<f32>(out.position.x, out.position.y * sign(globalUniforms.uProjectionMatrix[1][1])) * 0.5 + 0.5;
   return out;
 }
 ${SURFACE_CODE_WGSL}
+${material ? material.sampling : repeated ? WRAP_WGSL : ""}
 ${repeated ? REPEATING : ""}
 fn unit(v: vec2<f32>) -> vec2<f32> { return v / max(length(v), 1e-9); }
 @fragment fn mainFragment(in: SurfaceOut) -> @location(0) vec4<f32> {
@@ -75,21 +87,31 @@ fn unit(v: vec2<f32>) -> vec2<f32> { return v / max(length(v), 1e-9); }
   var down = unit(worldY * uvX.x - worldX * uvY.x) * side;
   ${
     repeated
-      ? `let uv = wrapped(in.vUv.xy, repeated.uWrap);
+      ? `let uv = wrapped(in.vUv.xy, ${wrap});
   let second = step(vec2<f32>(1.0), in.vUv.xy - 2.0 * floor(in.vUv.xy / 2.0));
-  let mirrored = select(vec2<f32>(0.0), second, repeated.uWrap == vec2<f32>(2.0));
+  let mirrored = select(vec2<f32>(0.0), second, ${wrap} == vec2<f32>(2.0));
   right *= 1.0 - 2.0 * mirrored.x;
   down *= 1.0 - 2.0 * mirrored.y;
   let mapUv = within(repeated.uNormalMatrix, repeated.uNormalLimits, uv);
-  let pictureUv = within(repeated.uTextureMatrix, repeated.uTextureLimits, uv);`
+  ${def ? "" : "let pictureUv = within(repeated.uTextureMatrix, repeated.uTextureLimits, uv);"}`
       : `let mapUv = in.vUv.zw;
   let pictureUv = in.vUv.xy;`
   }
   let map = textureSampleLevel(uNormalMap, uNormalMapSampler, mapUv, 0.0);
-  let alpha = textureSampleLevel(uTexture, uTextureSampler, pictureUv, 0.0).a * in.vSurface.w;
+  ${
+    material?.params
+      ? `screenUv = in.vScreenUv;
+  uSize = meshValues.uSize;
+  uTime = meshValues.uTime;
+  ${material.params.assign}
+  ${material.globals.assign}`
+      : ""
+  }
+  let alpha = ${def ? "effect(in.vUv.xy)" : "textureSampleLevel(uTexture, uTextureSampler, pictureUv, 0.0)"}.a * in.vSurface.w;
   if (in.vSurface.x < 0.5) { return FLAT * alpha; }
   return surface(map, right, down, in.vSurface.y, in.vSurface.z) * alpha;
 }`;
+};
 
 /** Both stages of a light. */
 export function lightWgsl(

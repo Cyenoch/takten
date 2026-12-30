@@ -11,11 +11,10 @@ import {
   indexInChunk,
   isCell,
   parseTilemap,
-  serializeTilemap,
   withChunks,
   type TilemapLayer,
 } from "../map";
-import { parseTileSet, readGrid, serializeTileSet } from "../readTileset";
+import { parseTileSet, readGrid, readTileSet, serializeTileSet } from "../readTileset";
 import { nextSourceOf, withSources } from "../tileset";
 import type {
   RuleSetDef,
@@ -23,9 +22,11 @@ import type {
   TerrainSetDef,
   TileDef,
   TileSetDef,
+  TileSetImport,
   TileValue,
 } from "../tilesetDef";
-import { hasEdits, keepEdits, type EditorOwned } from "./keep";
+import { mergeMap, readRevision } from "./revision";
+import { hasEdits, keepEdits, ownership, sourceFingerprint } from "./keep";
 import type { ImportedMap, ImportIssue, ImportOptions, ImportResult } from "./types";
 
 export type Mutable<T> = { -readonly [K in keyof T]: T[K] };
@@ -43,6 +44,7 @@ export class TileSetBuilder {
   private readonly ids = new Map<string, number>();
   /** Sources whose physics layer `SOLID` comes from the import, whoever sets the other ones. */
   private readonly markers = new Set<number>();
+  private readonly localTextures = new Set<number>();
   /** Sources of the last import by name. */
   private readonly before = new Map<string, { readonly id: number; readonly texture: string }[]>();
   /** Higher than every number that was ever given out: somebody's own map may still have one of a source that is gone. */
@@ -83,13 +85,22 @@ export class TileSetBuilder {
   markerSource(key: string, name: string, make: () => Omit<SourceDef, "name">): number {
     const id = this.source(key, name, make);
     this.markers.add(id);
+    this.localTextures.add(id);
     return id;
+  }
+
+  localTexture(id: number) {
+    this.localTextures.add(id);
+  }
+
+  previousSource(name: string) {
+    const entry = this.before.get(name)?.[0];
+    return entry && this.previous?.sources[entry.id];
   }
 
   /** The texture that a source without an image of its own was given. */
   textureBefore(name: string): string {
-    const sources = Object.values(this.previous?.sources ?? {});
-    return sources.find((s) => s.name === name)?.texture ?? "";
+    return this.previousSource(name)?.texture ?? "";
   }
 
   /** Declares a custom data layer with the default value of its type. False, and an issue, if the types differ. */
@@ -107,16 +118,34 @@ export class TileSetBuilder {
     return false;
   }
 
-  text(owned: EditorOwned, lost: IssueList): string {
+  text(format: TileSetImport["format"], owners: readonly string[], lost: IssueList): string {
+    const owned = ownership[format];
     const { grid, sources, collision, terrains, rules, data, previous } = this;
     const imported = withSources(
       { grid, sources: {}, nextSource: this.nextNumber, collision, terrains, rules, data },
       sources,
     );
     const solidOf = (id: number) => (this.markers.has(id) ? SOLID : undefined);
-    return serializeTileSet(
-      previous ? keepEdits(imported, previous, owned, solidOf, lost) : imported,
-    );
+    const revision = {
+      format,
+      sources: owners,
+      markers: [...this.markers],
+      localTextures: [...this.localTextures],
+    };
+    const result = previous
+      ? keepEdits(imported, previous, owned, solidOf, lost)
+      : readTileSet(new DataReader(imported, this.path));
+    const baseline = sourceFingerprint(result, revision);
+    if (
+      previous &&
+      sourceFingerprint(previous, previous.imported ?? revision) !==
+        (previous.imported?.baseline ?? baseline)
+    )
+      lost.add(
+        this.path,
+        "source-owned atlas data differs from the accepted import. Keep a native copy before replacing it.",
+      );
+    return serializeTileSet({ ...result, imported: { ...revision, baseline } });
   }
 }
 
@@ -263,6 +292,8 @@ const GRID_SUFFIX = /-[a-z]+-[\d.]+x[\d.]+(-2)*$/;
 /** Collects the documents of one import. */
 export class ImportOutput {
   readonly issues = new IssueList();
+  readonly conversions = new IssueList();
+  private readonly sources = new Set<string>();
   private readonly lost = new IssueList();
   readonly maps: ImportedMap[] = [];
   /** By grid. */
@@ -273,7 +304,7 @@ export class ImportOutput {
 
   constructor(
     private readonly options: ImportOptions & { readonly tileset: string },
-    private readonly owned: EditorOwned,
+    private readonly format: TileSetImport["format"],
   ) {
     const { tileset, previous = {} } = options;
     const end = TILESET_END.exec(tileset)?.[0];
@@ -298,7 +329,10 @@ export class ImportOutput {
   /** The path for an image that `file` names. */
   texture(file: string, image: string): string {
     const path = resolvePath(file, image);
-    return this.options.texture?.(path) ?? path;
+    const texture = this.options.texture?.(path) ?? path;
+    if (!this.options.bakeAtlas || !/\.(ase|aseprite)$/i.test(texture)) return texture;
+    this.conversions.add(path, "single-frame Aseprite atlas decoded as RGBA");
+    return this.options.bakeAtlas({ images: [texture] });
   }
 
   /** The tile set for a grid: the one it had before, or a new one. */
@@ -333,13 +367,38 @@ export class ImportOutput {
   addMap(
     map: ImportedMap,
     layers: readonly TilemapLayer[],
+    source: string,
+    ids: readonly string[],
     given: ReadonlyMap<string, string> = new Map(),
   ): void {
-    if (map.path === undefined) this.issues.add(map.name, "it has no tile layers, so no map file");
-    else {
-      this.documents[map.path] = serializeTilemap({
-        layers: this.keepOrder(map.path, layers, given),
-      });
+    this.sources.add(source);
+    if (map.path !== undefined) {
+      const ambiguous = new Set<string>();
+      const names = [...given.values()];
+      for (const [i, layer] of layers.entries()) {
+        const name = given.get(layer.name);
+        if (name && names.indexOf(name) !== names.lastIndexOf(name) && ids[i]?.startsWith("name:"))
+          ambiguous.add(ids[i]);
+      }
+      this.documents[map.path] = mergeMap(
+        map.path,
+        source,
+        ids,
+        this.keepOrder(map.path, layers, given, ids),
+        this.options.previous?.[map.path],
+        this.lost,
+        ambiguous,
+        (path) => {
+          const set = [...this.tilesets.values()].find((set) => set.path === path)!;
+          return { grid: set.grid, sources: set.sources };
+        },
+      );
+    }
+    const known = new Set<string>();
+    for (const object of map.objects) {
+      if (known.has(object.id))
+        throw new Error(source + ": " + map.name + " duplicate object " + object.id);
+      known.add(object.id);
     }
     this.maps.push(map);
   }
@@ -349,9 +408,29 @@ export class ImportOutput {
     path: string,
     layers: readonly TilemapLayer[],
     given: ReadonlyMap<string, string>,
+    ids: readonly string[],
   ): readonly TilemapLayer[] {
     const text = this.options.previous?.[path];
     const before = text === undefined ? [] : parseTilemap(text, path).layers;
+    if (text !== undefined) {
+      const r = new DataReader(JSON.parse(text), path);
+      if (r.has("imported")) {
+        const previous = readRevision(r);
+        if (previous.ids.every((id) => !id.startsWith("name:"))) {
+          for (const [i, layer] of before.entries()) {
+            if ((layer.zIndex || layer.ySort) && !ids.includes(previous.ids[i]!))
+              this.lost.add(
+                path + ' layer "' + layer.name + '"',
+                "its source identity is gone, and with it its zIndex and ySort",
+              );
+          }
+          return layers.map((layer, i) => {
+            const { zIndex, ySort } = before[previous.ids.indexOf(ids[i]!)] ?? layer;
+            return { ...layer, zIndex, ySort };
+          });
+        }
+      }
+    }
     const ordered = before.filter(({ zIndex, ySort }) => zIndex !== 0 || ySort);
     for (const { name } of ordered) {
       if (layers.some((l) => l.name === name)) continue;
@@ -380,16 +459,25 @@ export class ImportOutput {
     for (const { path, def } of this.before) {
       // Only sources that stand for values have no image and colliders of the import.
       const solidOf = (id: number) => (def.sources[id]?.texture ? undefined : SOLID);
-      if (used.has(path) || !hasEdits(def, this.owned, solidOf)) continue;
+      if (used.has(path) || !hasEdits(def, ownership[this.format], solidOf)) continue;
       this.lost.add(
         path,
         "no map uses this tile set any more; delete the file if what was set in it is not needed",
       );
     }
     const tilesets = [...this.tilesets.values()].map(
-      (t) => [t.path, t.text(this.owned, this.lost)] as const,
+      (t) => [t.path, t.text(this.format, [...this.sources], this.lost)] as const,
     );
+    const differences = [...this.issues.all, ...this.lost.all];
+    const conversions = this.conversions.all;
     return {
+      coverage: {
+        version: 1,
+        status: differences.length ? "blocked" : conversions.length ? "converted" : "exact",
+        sources: [...this.sources],
+        conversions,
+        differences,
+      },
       documents: { ...Object.fromEntries(tilesets), ...this.documents },
       maps: this.maps,
       issues: this.issues.all,

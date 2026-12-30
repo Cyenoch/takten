@@ -418,6 +418,7 @@ export function createControl(
         capture();
       }
       return {
+        duration: composition.timeline.duration,
         get sourceRevisions() {
           return player.sourceRevisions;
         },

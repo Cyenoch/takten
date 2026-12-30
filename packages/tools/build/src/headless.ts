@@ -10,6 +10,7 @@ import { looseAssets, type AssetsServiceShape } from "./assets";
 import { bundleLoose, gameEntry, type Bundle } from "./bundle";
 import { codeForRun, hasWebPlatformOverrides } from "./codeHash";
 import type { HeadlessGame, ReadFile, RunResult } from "./runtime/headless";
+import type { LandingAttempt } from "./runtime/landing";
 import { askedTarget, reproScene } from "./runtime/runHashes";
 import { resolveBuildServices, type BuildServices } from "./services";
 import { replayWeb } from "./webReplay";
@@ -118,6 +119,30 @@ function load(
     };
   });
 }
+
+/** Keep the snapshot alive until the interrupted bundle's App finalizers finish. */
+function runBundle<A>(start: (signal: AbortSignal) => Promise<A>) {
+  return Effect.callback<A, unknown>((resume, signal) => {
+    const done = start(signal).then(
+      (value) => resume(Effect.succeed(value)),
+      (cause) => resume(Effect.fail(cause)),
+    );
+    return Effect.promise(() => done);
+  });
+}
+
+/** Reuse the captured bundle, with fresh platform, input bindings and world for each attempt. */
+export const openLandingSearch = Effect.fn("Build.openLandingSearch")(function* (host: ToolHost) {
+  const { game, readFile } = yield* load(host);
+  return (attempt: LandingAttempt) =>
+    runBundle(async (signal) => {
+      const trace = await game.landing({ ...attempt, readFile, signal });
+      signal.throwIfAborted();
+      const parsed = readReplaySource(trace.recording);
+      const replay = await game.replay({ parsed, readFile, signal });
+      return { ...trace, replay };
+    });
+});
 
 export interface StartFrom {
   readonly seed?: number | undefined;
@@ -228,16 +253,9 @@ export const openReplay = Effect.fn("Build.openReplay")(function* (
       const { game, readFile } = yield* inspection?.query.op === "motion.layers"
         ? withModelLayers
         : loaded;
-      const result = yield* Effect.callback<PlaybackResult, unknown>((resume, signal) => {
-        const done = game
-          .replay({ parsed, readFile, signal, ...(inspection && { inspection }) })
-          .then(
-            (value) => resume(Effect.succeed(value)),
-            (cause) => resume(Effect.fail(cause)),
-          );
-        // Wait for the bundle's App finalizers before disposing its private snapshot.
-        return Effect.promise(() => done);
-      });
+      const result = yield* runBundle((signal) =>
+        game.replay({ parsed, readFile, signal, ...(inspection && { inspection }) }),
+      );
       if (result.field === "layoutHash" && (web || (!target && webOverrides)))
         return yield* replayWeb(host, bytes, scene, authoring, inspection);
       return result;

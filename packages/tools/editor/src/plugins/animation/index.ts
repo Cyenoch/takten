@@ -16,7 +16,14 @@ import { DocumentError, isObject } from "@takten/scene";
 import { Effect, Layer } from "effect";
 import { createElement } from "react";
 
-import { definePlugin, EditorServiceKey, t, type DataFiles, type ItemName } from "../../client/api";
+import {
+  definePlugin,
+  EditorServiceKey,
+  PlayServiceKey,
+  t,
+  type DataFiles,
+  type ItemName,
+} from "../../client/api";
 import { sequenceWords } from "../../client/messages/sequence";
 import { newSequence } from "./sequenceEditing";
 import { SequenceView } from "./sequenceView";
@@ -24,7 +31,9 @@ import { ClipEditing, openModelInAnimationEditing } from "./editing";
 import { Button } from "../../ui";
 import { fieldKey } from "./fieldKey";
 import { clipValueName, describeClip } from "./names";
-import { AnimationPanel, MotionFile } from "./panel";
+import { AnimationWorkspace } from "./actionView";
+import { MotionFile } from "./panel";
+import { BindingView, newSkin } from "./bindingView";
 import { clipProblems } from "./model";
 
 type Content = Parameters<DataFiles["apply"]>[2];
@@ -32,13 +41,14 @@ type Content = Parameters<DataFiles["apply"]>[2];
 /** Hands clips, state machines, skins and skin sets to the game, which otherwise loads what the build makes of them. */
 export const animationPlugin = definePlugin({
   name: "editor-animation",
-  requires: [EditorServiceKey],
+  requires: [EditorServiceKey, PlayServiceKey],
   layer: () =>
     Layer.effectDiscard(
       Effect.gen(function* () {
         const editor = yield* EditorServiceKey;
+        const play = yield* PlayServiceKey;
         const owner = "editor-animation";
-        const editing = new ClipEditing(editor);
+        const editing = new ClipEditing(editor, () => !!play.state.state.run?.trial);
         yield* Effect.acquireRelease(
           Effect.sync(() => editing.follow()),
           (stop) => Effect.sync(stop),
@@ -51,8 +61,11 @@ export const animationPlugin = definePlugin({
             area: "bottom",
             order: 12,
             ownScroll: true,
-            when: () => editing.model.state.source !== null || editing.target !== null,
-            render: () => createElement(AnimationPanel, { editing }),
+            when: () =>
+              !!editor.project.actionTrials?.length ||
+              editing.model.state.source !== null ||
+              editing.target !== null,
+            render: () => createElement(AnimationWorkspace, { editing, play }),
           },
           owner,
         );
@@ -183,6 +196,16 @@ export const animationPlugin = definePlugin({
             files: ".skin.json",
             asset: "skin",
             title: titles.skin,
+            view: BindingView,
+            create: {
+              path: editor.assetFileOf("characters/arm"),
+              templates: [
+                {
+                  title: "Arm skin",
+                  document: newSkin as unknown as import("@takten/commands").DataRoot,
+                },
+              ],
+            },
             icon: "skinnedMesh",
           },
           owner,

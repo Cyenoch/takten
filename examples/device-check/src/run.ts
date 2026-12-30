@@ -15,10 +15,10 @@ import { checkGraphics, checkPicture, QUADRANTS } from "./graphics";
 import { measureFloor } from "./floor";
 import { describeHost } from "./host";
 import { HOST_LIMIT, within } from "./limit";
-import { measureLoads } from "./load";
+import { measureLoads, measureRounds } from "./load";
 import { deferred, Person } from "./person";
 import { describeError, formatResults, spread, type Check, type Result } from "./results";
-import { createSimulation, runSimulation } from "./simulation";
+import { createSimulation, runSimulation, recoveryGame, recoveryBurst, STEPS } from "./simulation";
 import { box2dPhysics2d } from "@takten/physics2d-box2d";
 import { soundChecks } from "./sound";
 import { checkStorage } from "./storage";
@@ -109,6 +109,49 @@ async function checkSimulation(app: App, platform: PlatformApi): Promise<Result[
 
 const WANTED_TOUCHES = 2;
 
+function checkRecovery(app: App, platform: PlatformApi): Promise<Result[]> {
+  const display = app.get(Display);
+  return display.run(
+    Effect.gen(function* () {
+      const results: Result[] = [];
+      let expected: readonly { hash: number; contacts: string[] }[] | undefined;
+      for (const delay of [0, 1, 10] as const) {
+        const { confirmed, times } = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const game = yield* recoveryGame(box2dPhysics2d()).pipe(
+              Effect.provideService(Platform, platform),
+            );
+            const times = [];
+            while (game.timeline.step < STEPS) {
+              times.push(recoveryBurst(game.timeline, delay, () => platform.clock.now()).ms);
+              yield* Effect.promise(() => display.drawn());
+            }
+            return { confirmed: game.confirmed, times };
+          }),
+        );
+        expected ??= confirmed;
+        const reference = expected;
+        const mismatch = confirmed.findIndex(
+          (row, i) =>
+            row.hash !== reference[i]?.hash ||
+            row.contacts.join() !== reference[i]?.contacts.join(),
+        );
+        const contacts = confirmed.reduce((sum, row) => sum + row.contacts.length, 0);
+        const ok = mismatch === -1 && contacts > 0 && confirmed.length === STEPS;
+        results.push({
+          state: ok ? "PASS" : "FAIL",
+          name: "Box2D recovery ×" + delay,
+          text:
+            mismatch >= 0
+              ? "first different step " + (mismatch + 1)
+              : `${contacts} contacts, final ${confirmed.at(-1)?.hash}, reconcile ${spread(times)} ms`,
+        });
+      }
+      return results;
+    }),
+  );
+}
+
 async function askTouch(platform: PlatformApi, person: Person): Promise<Result> {
   const down = new Set<number>();
   let most = 0;
@@ -157,6 +200,7 @@ export interface CheckRun {
   readonly report: Signal<string | undefined>;
   /** From a touch: sounds need one. */
   start(): void;
+  soak(): void;
 }
 
 export function createRun(app: App, platform: PlatformApi): CheckRun {
@@ -185,6 +229,7 @@ export function createRun(app: App, platform: PlatformApi): CheckRun {
     alone("WebAssembly", () => checkWasm(app, platform)),
     alone("simulation", () => checkSimulation(app, platform)),
     alone("Box2D", () => checkBox2d(app, platform)),
+    alone("recovery", () => checkRecovery(app, platform)),
     alone("frames", () => measureLoads(app)),
     inWebGL2("lit floor", (gl) => measureFloor(app, platform, gl)),
     ["touch", () => askTouch(platform, person)],
@@ -218,5 +263,26 @@ export function createRun(app: App, platform: PlatformApi): CheckRun {
     current,
     report,
     start: () => void runAll(),
+    soak: () => {
+      current.set("Loading rooms");
+      void measureRounds(app, platform, (value) => current.set(value)).then(
+        (results) => {
+          const text = formatResults(
+            [
+              "device rounds v1, " + platform.name + ", " + import.meta.env.BUILD_ID,
+              describeHost(),
+            ],
+            results,
+          );
+          console.log(text);
+          report.set(text);
+        },
+        (error) => {
+          const text = "FAIL rooms: " + describeError(error);
+          console.log(text);
+          report.set(text);
+        },
+      );
+    },
   };
 }

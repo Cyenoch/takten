@@ -3,9 +3,9 @@ import { defineComponent, f64, NULL_ENTITY } from "@takten/ecs";
 import { assetsPlugin } from "@takten/assets";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
-import { headlessRender, requireView2D, Render } from "@takten/render";
+import { headlessRender, requireView2D, Render, viewAt } from "@takten/render";
 import { spawnTilemap, Tilemaps, tilemapPlugin } from "@takten/tilemap";
-import { addTransform, Transform2D, transformPlugin } from "@takten/transform";
+import { addTransform, DrawnTransforms, Transform2D, transformPlugin } from "@takten/transform";
 
 import { Camera2D, cameraPlugin, CameraShake, LocalCamera, limitToLayer } from "./index";
 
@@ -222,6 +222,62 @@ test("with pixelSnap the view stands on whole pixels, and at the bounds exactly 
   const free = centres.filter((x) => x < edge - 2);
   expect(new Set(free.map((x) => Math.round(x))).size).toBeGreaterThan(20);
   for (const x of free) expect(Math.abs(x / 2 - Math.round(x / 2))).toBeLessThan(1e-9);
+});
+
+test("a displayed pixel marker still picks its world point after split-screen resizes and room clamps", () => {
+  const { app, world, target, camera, render, local } = setup();
+  const common = {
+    follow: target,
+    smoothing: 0,
+    zoom: 1.75,
+    pixelSnap: true,
+    pixelSize: 1,
+    bounded: true,
+    minX: -300,
+    maxX: 300,
+    minY: -200,
+    maxY: 200,
+    viewportWidth: 0.5,
+    viewportY: 0.1,
+    viewportHeight: 0.8,
+  };
+  world.set(camera, Camera2D, common);
+  const second = world.spawn();
+  addTransform(world, second);
+  world.add(second, Camera2D, { ...common, viewportX: 0.5, order: 1 });
+  local.insets = { top: 14, left: 24, right: 12, bottom: 6 };
+  const drawn = new DrawnTransforms(world);
+  const marker = { x: 0, y: 0 };
+  for (const [width, height, dpr] of [
+    [400, 300, 1],
+    [733, 384, 3],
+    [390, 600, 2],
+  ] as const) {
+    render.resize(width, height, dpr);
+    const still = new Set<string>();
+    for (let frame = 0; frame < 96; frame++) {
+      const x = Math.min(284, 150 + frame * 1.875);
+      world.setField(target, Transform2D, "x", x);
+      app.frame(1 / 60);
+      expect(drawn.positionAt(marker, target, app.displayAlpha)).toBeTrue();
+      expect(render.displayedViews).toHaveLength(2);
+      expect(viewAt(render.displayedViews, 10, 0)).toBeUndefined();
+      for (const sample of render.displayedViews) {
+        const view = requireView2D(sample);
+        const point = render.worldToScreen(marker.x, marker.y, view);
+        const px = Math.round(point.x * dpr),
+          py = Math.round(point.y * dpr);
+        const picked = viewAt(render.displayedViews, px / dpr, py / dpr);
+        expect(picked?.camera).toBe(view.camera);
+        const result = render.screenToWorld(px / dpr, py / dpr, requireView2D(picked!));
+        expect(
+          Math.hypot(result.x - marker.x, result.y - marker.y) * common.zoom * dpr,
+        ).toBeLessThanOrEqual(1);
+        if (frame >= 80) still.add([view.camera, px, py].join("/"));
+      }
+    }
+    expect(still.size).toBe(2);
+  }
 });
 
 test("the target is in the middle of what the insets leave free, in each half of a split screen", () => {

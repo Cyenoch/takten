@@ -70,6 +70,20 @@ app.onStepEvent(PathMarkerReached, (ev) => console.log(ev.entity, ev.name));
 - `paths.places(handle)` lists the points with markers and their distances, e.g. to start at one.
 - `samplePoints(paths.curve(lift), 10)` gives evenly spaced points for a drawn rail: `shapes.outlines.inline({ points })`.
 
+## Curve terrain
+
+Add `pathTerrainPlugin` after `pathPlugin()`, `shapesPlugin()` and `physics2dPlugin(...)`. Include `pixiShapes()` for Pixi rendering. A mesh navigation backend also consumes the surface. Register path authoring with a named render layer. In the editor create **Path Terrain**, choose a profile and drag the points or tangents. The preview shows texture repeats, the fill, collision and navigation inputs. Duplicate a shared path before editing just one instance.
+
+| File                            | Shape                | Placement                                                                                    |
+| ------------------------------- | -------------------- | -------------------------------------------------------------------------------------------- |
+| [Hill](fixtures/hill.path.json) | Open, left to right  | The upper edge supports characters. The fill closes below the curve at `baseY`.              |
+| [Road](fixtures/road.path.json) | Open with round caps | The strip expands from 12 to 28 units along its length. Its outline is walkable ground.      |
+| [Bank](fixtures/bank.path.json) | Closed               | The ring bounds a solid island and cuts a hole in the navigation mesh. Either winding works. |
+
+Set `PathTerrain2D.path` to a loaded path handle on an entity with `Transform2D`. Translate or rotate the entity at unit scale. Set `fillTexture` and `edgeTexture` independently. The fill is anchored at local (0, 0). The strip starts at the first point and repeats every `repeat` world units, 32 by default. On an open path, moving a later point keeps the preceding strip in phase. A closed path fits the nearest whole number of repeats, at least one, so the ends meet without a seam. Road width changes along the strip. The optional `area` sets navigation cost identity and `solid` sets collision independently.
+
+The bake reserves 0.20 units for chord error and 0.05 for vertex rounding. Crossings and degeneracies fail at the affected segment. A failed edit keeps the previous revision. Use the same path definitions when restoring a snapshot. From the repository root, run `bun packages/backends/render-pixi/pixels/run.ts procgen-curve-bank` to follow a character across the hill and replay the jump after a camera and quality change.
+
 ## Editing files
 
 `pathKind` from `@takten/path/authoring` describes `.path.json` files to `@takten/commands`. An edit the game could not load is refused, with the place in the file.

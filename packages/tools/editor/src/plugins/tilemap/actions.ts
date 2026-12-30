@@ -121,7 +121,9 @@ export function tileActions(
     const selected = () => {
       const target = selectedTarget(editor);
       const { selection } = state.state;
-      return target && selection?.entity === target.entity
+      return target &&
+        (!target.imported || state.state.overrideFile === target.file) &&
+        selection?.entity === target.entity
         ? { target, cells: selection.cells }
         : null;
     };
@@ -135,7 +137,12 @@ export function tileActions(
       const now = selected();
       if (!now) throw new UserError(words.nothingSelected);
       const { file, layer } = now.target;
-      const command = paintCommand(file, layer.name, paintCells(layer, now.cells, EMPTY));
+      const command = paintCommand(
+        file,
+        layer.name,
+        paintCells(layer, now.cells, EMPTY),
+        !!now.target.imported,
+      );
       if (command) await editor.run(command.name, command.input);
     };
     const onSelection = { tool: TOOL, blocked: () => (selected() ? null : t.blocked.tiles) };

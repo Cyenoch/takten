@@ -34,6 +34,7 @@ export const VFX_SHADER_NODES = {
   viewAngle: { inputs: { normal: "vec3", direction: "vec3" }, output: "float" },
   texture: { inputs: { uv: "vec2" }, output: "vec4" },
   source: { inputs: { uv: "vec2" }, output: "vec4" },
+  outline: { inputs: { uv: "vec2", color: "vec4", pixels: "float", ink: "vec3" }, output: "vec4" },
   refraction: { inputs: { uv: "vec2", offset: "vec2", mask: "float" }, output: "vec4" },
   depthFade: { inputs: { distance: "float" }, output: "float" },
   uvFlow: { inputs: { uv: "vec2", velocity: "vec2", time: "float" }, output: "vec2" },
@@ -147,6 +148,7 @@ export function vfxShaderSupports(
   attribute?: string,
 ) {
   if (op === "attribute" && attribute === "custom") return target === "planar";
+  if (op === "outline") return target === "planar";
   if (
     op === "wave" ||
     op === "depthFade" ||
@@ -294,7 +296,11 @@ function lowerShader(
       }
       const spec = VFX_SHADER_NODES[n.op];
       for (const [port, type] of Object.entries(spec.inputs)) requirePort(port, type);
-      if (!vfxShaderSupports(target, n.op)) fail("op", n.op + " requires a spatial shader");
+      if (!vfxShaderSupports(target, n.op))
+        fail(
+          "op",
+          n.op + (n.op === "outline" ? " requires a planar shader" : " requires a spatial shader"),
+        );
       if (n.op === "swizzle") {
         const width = widths.indexOf(input("vector")) + 1;
         if ([...n.channels].some((c) => "xyzw".indexOf(c) >= width))

@@ -1,0 +1,16 @@
+{
+  "root": "body",
+  "entities": {
+    "body": {
+      "Transform2D": {},
+      "Primitive2D": {
+        "width": 12,
+        "height": 54,
+        "fill": "#c47750ff",
+        "zIndex": 2,
+        "radius": 3
+      },
+      "Gate": {}
+    }
+  }
+}

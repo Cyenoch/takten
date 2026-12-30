@@ -1,5 +1,18 @@
 export const tilemap = {
   tool: "Tiles",
+  override: "Local Overrides",
+  detach: "Detach Copy",
+  objects: "Map Objects",
+  objectType: "Object Type",
+  prefab: "Prefab",
+  allObjects: "Select All",
+  previewObjects: "Preview Placement",
+  applyObjects: "Apply Placement",
+  noBindings: "Register a placement plan for this scene in authoring.ts",
+  noObjects: "No map objects to place",
+  noPrefabs: "Create a prefab to place objects",
+  noChanges: "No changes",
+  objectSource: "Object Source",
   mode: {
     select: "Select Tiles",
     pencil: "Brush",
@@ -142,7 +155,11 @@ export const tilemap = {
 
 /** Names of its commands and drags. */
 export const tilemapCommands = {
+  "tilemap.placeObjects": "Place map objects",
+  "tilemap.scatterObjects": "Scatter map objects",
   "tilemap.paint": "Paint tiles",
+  "tilemap.override": "Override imported tiles",
+  "tilemap.detach": "Detach map copy",
   "tilemap.convert": "Convert generated map",
   "tilemap.applyRules": "Apply rules to layer",
   "tilemap.move": "Move tiles",

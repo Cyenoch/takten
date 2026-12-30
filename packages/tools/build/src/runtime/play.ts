@@ -8,6 +8,7 @@ import {
   Platform,
   wrapPlatformWithSandbox,
   type PlatformApi,
+  type PlatformHttpSend,
   type PointerInputEvent,
 } from "@takten/platform";
 import { Headless, headlessPlatform } from "@takten/platform/headless";
@@ -23,9 +24,17 @@ import {
 import { presentationRevision, currentScene, type SceneLaunch } from "@takten/scene/runtime";
 import { Context, Effect, FiberSet, Layer, Schema, type Scope } from "effect";
 
-import { capturedCameras, displayedCameras, type DisplayedFrame } from "./capturedCameras";
+import {
+  capturedCameras,
+  displayedCameras,
+  markerSamples,
+  type DisplayedFrame,
+} from "./capturedCameras";
 import type { GameModule, StartOptions } from "./createGameApp";
 import { openRun, type InjectedInputBlock } from "./gameRun";
+import { exposeDeviceCapture, deviceStart } from "./deviceCapture";
+import { Debug } from "@takten/debug";
+import type { ReproObservation } from "@takten/report";
 import { inspectPhysics3d } from "./inspectPhysics3d";
 import { motionLayers } from "./inspectModelLayers";
 import {
@@ -187,7 +196,13 @@ export interface PlayCalls {
   /** Draws the state as it is now. */
   show(
     picture: PictureSize,
-  ): Promise<DisplayedFrame & { readonly canvas?: { png: string; rect: Rect } }>;
+    markers?: { camera: string; ids: readonly string[] },
+  ): Promise<
+    DisplayedFrame & {
+      readonly canvas?: { png: string; rect: Rect };
+      readonly samples?: ReturnType<typeof markerSamples>;
+    }
+  >;
   measure(
     advance: boolean,
     lighting?: SpatialLightingRequest,
@@ -263,13 +278,14 @@ export const play = Effect.fn("Dev.play")(function* (
   hashes: RunHashes,
   seed: number | undefined,
   timing?: MovieTiming,
+  debugPage?: string,
 ): Effect.fn.Return<void, unknown, Scope.Scope | Platform> {
   const web = yield* Platform;
   const runEffect = yield* FiberSet.makeRuntimePromise();
   let run: { readonly stepIndex: number } | undefined;
   const takeLog = captureConsole(() => run?.stepIndex ?? 0);
   configureLogging({ level: "info" });
-  const headlessCtx = yield* Layer.build(headlessPlatform({ viewport: web.getViewport() }));
+  const headlessCtx = yield* Layer.build(headlessPlatform());
   const { input, clock } = Context.get(headlessCtx, Headless);
   const mix = timing && new OfflineMix(timing.stepRate, timing.samples);
   const base = mix
@@ -278,14 +294,66 @@ export const play = Effect.fn("Dev.play")(function* (
         fileStore: createSandboxFileStore(),
       }).platform
     : web;
-  const platform = Object.assign(Object.create(base) as PlatformApi, { input, clock });
-  const open = openRun(game, platform, start, hashes, {
+  const page = debugPage && !mix ? new URL(debugPage) : undefined;
+  const observations: ReproObservation[] = [];
+  // Offline dev returns a fixed response for absent routes. Never export headers or application responses.
+  const observe: PlatformHttpSend = (request) => {
+    const step = run?.stepIndex ?? 0;
+    const path = new URL(request.url, page);
+    return base.httpSend(request).pipe(
+      Effect.tap((response) =>
+        Effect.sync(() => {
+          if (
+            observations.length < 64 &&
+            path.origin === page?.origin &&
+            !path.search &&
+            path.pathname.length <= 128 &&
+            response.statusCode === 404 &&
+            response.data === "Not found: " + path.pathname
+          ) {
+            observations.push({
+              step,
+              path: path.pathname,
+              method: request.method ?? "GET",
+              statusCode: 404,
+              data: response.data,
+            });
+          }
+        }),
+      ),
+    );
+  };
+  const platform = Object.assign(Object.create(base) as PlatformApi, {
+    // Play owns event delivery and the clock. The live host owns canvas geometry.
+    input: Object.assign(Object.create(input) as typeof input, {
+      getViewport: () => base.getViewport(),
+    }),
+    clock,
+    ...(page && { httpSend: observe }),
+  });
+  const open = openRun(game, platform, page ? deviceStart(start, web) : start, hashes, {
     ...(seed !== undefined && { seed }),
     ...(mix && { defaultPlugins: [savesPlugin({ sandbox: true })], record: false }),
   });
   const opened = yield* mix ? Effect.provideService(open, OfflineAudio, mix) : open;
   run = opened;
   const { app } = opened;
+  if (page && app.tryGet(Debug)) {
+    const now = () => web.clock.now();
+    app.setProfiler(now);
+    yield* exposeDeviceCapture(
+      {
+        app,
+        launch: opened.launch,
+        revision: hashes.revision,
+        host: "web",
+        now,
+        recording: () => opened.recordedInputs(),
+        observations,
+      },
+      web,
+    );
+  }
   const movie =
     timing &&
     mix &&
@@ -621,15 +689,22 @@ export const play = Effect.fn("Dev.play")(function* (
         capture.cancel();
       }
     },
-    async show(picture) {
+    async show(picture, markers) {
       const render = app.tryGet(Render);
       if (!movie)
         await settlePicture(app, document.fonts, () => runEffect(loadFiles(app)), settleUiLayout);
-      const frame = displayed(render);
+      const rect = pictureCanvas(picture);
+      const frame = {
+        ...displayed(render),
+        ...(markers &&
+          render && {
+            samples: markerSamples(render, app.world, rect, markers.camera, markers.ids),
+          }),
+      };
       if (render?.spatial.kind === "rendered") {
         // The renderer owns the displayed model generation and can reject a lost device.
         const png = await runEffect(render.screenshot());
-        return { ...frame, canvas: { png, rect: pictureCanvas(picture) } };
+        return { ...frame, canvas: { png, rect } };
       }
       await onScreen();
       return frame;

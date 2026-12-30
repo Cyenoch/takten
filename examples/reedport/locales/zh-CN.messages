@@ -1,0 +1,22 @@
+{
+  "north": "北桥",
+  "south": "南桥",
+  "bridge": "建桥  {cost}",
+  "remove": "拆桥  +{refund}",
+  "port": "港口  {cost}",
+  "save": "保存",
+  "load": "读取",
+  "saved": "已保存",
+  "loaded": "已读取",
+  "empty": "暂无存档",
+  "wait": "处理中…",
+  "error": "存档出错",
+  "retry": "重来",
+  "won": "船队已备齐",
+  "lost": "船队已离港",
+  "guide": "建桥筹款，扩建港口",
+  "deliver": "给港口运货",
+  "stock": "木材 {wood}    货物 {goods} / {goal}    {time} 秒",
+  "short": "木材不足",
+  "cut": "重建桥梁"
+}

@@ -1,5 +1,7 @@
 import {
   CommandError,
+  EditSession,
+  emptyInput,
   defineCommand,
   locate,
   setFields,
@@ -25,7 +27,7 @@ import {
 import { Schema } from "effect";
 
 import type { Tilemap } from "../map";
-import { generatedMapOf, tilemapOf } from "./kinds";
+import { generatedMapOf, tilemapOf, requireNativeMap } from "./kinds";
 
 const ALLOWED_COMPONENTS = new Set(["TileLayer", "Transform2D"]);
 
@@ -213,7 +215,7 @@ function snapshotTileLayers(
   order: readonly string[],
   skip: ReadonlyMap<string, ReadonlySet<string>> | null,
   mapPath: string,
-  remap: (index: number) => number,
+  remap: (index: number, file: string, entity: string) => number,
 ): Map<string, Map<string, TileLayerTarget>> {
   const targets = new Map<string, Map<string, TileLayerTarget>>();
   for (const file of order) {
@@ -224,7 +226,7 @@ function snapshotTileLayers(
       const tile = tileLayerOf(entity);
       if (!tile) continue;
       byEntity.set(entity.id, {
-        index: tile.map === mapPath ? remap(tile.index) : tile.index,
+        index: tile.map === mapPath ? remap(tile.index, file, entity.id) : tile.index,
       });
     }
     if (byEntity.size > 0) targets.set(file, byEntity);
@@ -333,6 +335,50 @@ function applyTileLayerTargets(
   }
 }
 
+/** Snapshot before any prefab changes so that instances using a different map keep their index. */
+export function remapLayerReferences(
+  draft: Draft,
+  map: string,
+  remap: (index: number, file: string, entity: string) => number,
+): void {
+  const order = orderedDocuments(draft.documents);
+  const targets = snapshotTileLayers(draft, order, null, map, remap);
+  for (const file of order) applyTileLayerTargets(draft, file, targets.get(file));
+}
+
+/** Follow source layer identities in prefab order, including instances overriding the map or index. */
+export function remapImportedLayers(
+  documents: DocumentSet,
+  registry: ComponentRegistry,
+  moves: ReadonlyMap<string, { before: readonly string[]; after: readonly string[] }>,
+): DocumentSet {
+  const update = defineCommand(
+    "tilemap.remapImport",
+    "Follow imported layer identities",
+    emptyInput,
+    (draft) => {
+      for (const [map, { before, after }] of moves) {
+        remapLayerReferences(draft, map, (index) => {
+          const id = before[index];
+          if (id === undefined) throw new Error(map + " has no layer at referenced index " + index);
+          const target = after.indexOf(id);
+          if (target < 0)
+            throw new Error(
+              map +
+                " layer " +
+                id +
+                " is referenced by a scene or prefab. Detach or change the reference first.",
+            );
+          return target;
+        });
+      }
+    },
+  );
+  const session = new EditSession({ documents, registry, commands: [update] });
+  session.run(update.name, {}, "file:maps");
+  return session.documents;
+}
+
 /** Moves one layer of a tile map and updates every `TileLayer.index` and draw-order `zIndex` referencing it. */
 export const moveTileLayer = defineCommand(
   "tilemap.moveLayer",
@@ -351,6 +397,7 @@ export const moveTileLayer = defineCommand(
       throw new CommandError({ code: "INVALID_INPUT", message: `tilemap.moveLayer: ${message}` });
     };
     const data = draft.dataFile(file);
+    requireNativeMap(file, data, from);
     const generated = generatedMapOf(data, file);
     if (generated) {
       fail(`${file} cannot reorder layers: its cells come from "${generated.generator}"`);
@@ -396,6 +443,7 @@ export const deleteTileLayer = defineCommand(
       throw new CommandError({ code: "INVALID_INPUT", message: `tilemap.deleteLayer: ${message}` });
     };
     const data = draft.dataFile(file);
+    requireNativeMap(file, data, index);
     const generated = generatedMapOf(data, file);
     if (generated) {
       fail(`${file} cannot delete layers: its cells come from "${generated.generator}"`);

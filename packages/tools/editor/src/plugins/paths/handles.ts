@@ -1,6 +1,5 @@
 import { isNullEntity, type EntityId } from "@takten/ecs";
 import { mat2d, sampleCurve2d, type Mat2d, type Vec2 } from "@takten/math";
-import type { PathDef } from "@takten/path";
 import { removePoint, setHandle } from "@takten/path/edit";
 import { own } from "@takten/scene";
 import { ChildOf, GlobalTransform2D } from "@takten/transform";
@@ -22,9 +21,10 @@ import {
   asDataRoot,
   bakedCurve,
   curveForEntity,
-  isPathDef,
+  entityPath,
   LEAST_MID_EDGE,
   markerAt,
+  type PathComponent,
   splitSegmentAt,
   stubHandlesOf,
 } from "./model";
@@ -32,8 +32,13 @@ import { curveHandleTagFor, pointTagFor } from "./tag";
 
 const sample = { x: 0, y: 0, tangentX: 1, tangentY: 0 };
 
-/** Parent-to-world matrix for an entity in the edit view (identity when the entity has no transformed parent). */
-export function parentMatrix(viewport: Viewport, id: string): Mat2d {
+/** Terrain is local to its entity. Followers move through the space of their parent. */
+export function pathMatrix(
+  viewport: Viewport,
+  id: string,
+  component: PathComponent,
+): Readonly<Mat2d> | null {
+  if (component === "PathTerrain2D") return viewport.matrix(id);
   const open = viewport.editor.document;
   if (open.kind !== "ok") return mat2d.identity();
   const entity = open.resolved.entities.get(id);
@@ -70,16 +75,6 @@ export const pathOutline: EntityOutline = {
   },
 };
 
-function readPathFile(
-  viewport: Viewport,
-  assetPath: string,
-): { readonly file: string; readonly path: PathDef } | null {
-  if (assetPath === "") return null;
-  const file = viewport.editor.assetFileOf(assetPath);
-  const raw = viewport.editor.connection.state.data.get(file);
-  return isPathDef(raw) ? { file, path: raw } : null;
-}
-
 /**
  * Draws the `distance` indicator dot (since the edit view never steps) and marker/stop badges for selected `PathFollow`
  * entities.
@@ -94,13 +89,11 @@ export const pathExtras: ViewportHandles = {
         const px = viewport.pixel;
         for (const id of viewport.selection) {
           const follow = own(open.resolved.entities.get(id)?.components ?? {}, "PathFollow");
-          const assetPath = typeof follow?.["path"] === "string" ? follow["path"] : "";
-          const loaded = readPathFile(viewport, assetPath);
-          if (!loaded) continue;
-          const { path } = loaded;
+          const path = entityPath(viewport.editor, id, "PathFollow")?.path;
+          if (!path) continue;
           const curve = bakedCurve(path);
-          const matrix = parentMatrix(viewport, id);
-          if (matrix.a * matrix.d === matrix.b * matrix.c) continue;
+          const matrix = pathMatrix(viewport, id, "PathFollow");
+          if (!matrix || matrix.a * matrix.d === matrix.b * matrix.c) continue;
 
           // Separate dot where `distance` (and sideways `offset`) currently sits.
           const distance = typeof follow?.["distance"] === "number" ? follow["distance"] : 0;
@@ -162,18 +155,16 @@ export const pathExtras: ViewportHandles = {
 };
 
 /**
- * Interactive handles for `PathFollow` points, curve handles (`in`/`out` with Shift symmetry), pull-out stubs and
+ * Interactive handles for path points, curve handles (`in`/`out` with Shift symmetry), pull-out stubs and
  * mid-edge add-point handles (`splitPath`). Built on the shared `canvasHandles`.
  */
-export const pathHandles: ViewportHandles = canvasHandles(
-  "PathFollow",
-  ({ viewport, id, value }): readonly Handle[] => {
-    const assetPath = typeof value("path") === "string" ? String(value("path")) : "";
-    const loaded = readPathFile(viewport, assetPath);
-    if (!loaded) return [];
+export const pathHandles = (component: PathComponent): ViewportHandles =>
+  canvasHandles(component, ({ viewport, id }): readonly Handle[] => {
+    const loaded = entityPath(viewport.editor, id, component);
+    if (!loaded?.path || !loaded.file) return [];
     const { file, path } = loaded;
-    const matrix = parentMatrix(viewport, id);
-    if (matrix.a * matrix.d === matrix.b * matrix.c) return [];
+    const matrix = pathMatrix(viewport, id, component);
+    if (!matrix || matrix.a * matrix.d === matrix.b * matrix.c) return [];
     const curve = bakedCurve(path);
     const { points, closed = false } = path;
     const handles: Handle[] = [];
@@ -186,15 +177,18 @@ export const pathHandles: ViewportHandles = canvasHandles(
         at,
         cursor: "move",
         label: "paths.movePoint",
-        tag: { content: pointTagFor(viewport, id, i) },
+        tag: { content: pointTagFor(viewport, id, component, i) },
         commandsAt(pointer) {
           const to = pointIn(viewport, matrix, pointer);
           return [
-            { name: "data.set", input: { file, path: ["points", String(i), "x"], value: to.x } },
-            { name: "data.set", input: { file, path: ["points", String(i), "y"], value: to.y } },
+            // Both coordinates must be validated against the same contour.
+            {
+              name: "data.set",
+              input: { file, path: ["points", String(i)], value: { ...point, ...to } },
+            },
           ];
         },
-        ...(points.length > 2 && {
+        ...(points.length > (path.terrain?.kind === "bank" ? 3 : 2) && {
           remove: () => [
             {
               name: "document.write",
@@ -213,7 +207,7 @@ export const pathHandles: ViewportHandles = canvasHandles(
           tether: at,
           cursor: "move",
           label: "paths.setHandle",
-          tag: { content: curveHandleTagFor(viewport, id, i, side) },
+          tag: { content: curveHandleTagFor(viewport, id, component, i, side) },
           commandsAt(pointer) {
             const to = pointIn(viewport, matrix, pointer);
             const rel = {
@@ -253,7 +247,7 @@ export const pathHandles: ViewportHandles = canvasHandles(
         adds: true,
         cursor: "move",
         label: "paths.setHandle",
-        tag: { content: curveHandleTagFor(viewport, id, stub.index, stub.side) },
+        tag: { content: curveHandleTagFor(viewport, id, component, stub.index, stub.side) },
         commandsAt(pointer) {
           const to = pointIn(viewport, matrix, pointer);
           const rel = {
@@ -294,7 +288,7 @@ export const pathHandles: ViewportHandles = canvasHandles(
         adds: true,
         cursor: "copy",
         label: "paths.addPoint",
-        tag: { content: pointTagFor(viewport, id, i + 1) },
+        tag: { content: pointTagFor(viewport, id, component, i + 1) },
         commandsAt(pointer) {
           const nearMid =
             Math.hypot(pointer.x - midWorld.x, pointer.y - midWorld.y) <= 2 * viewport.pixel;
@@ -309,5 +303,4 @@ export const pathHandles: ViewportHandles = canvasHandles(
     }
 
     return handles;
-  },
-);
+  });

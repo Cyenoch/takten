@@ -609,3 +609,166 @@ WebGL2, WebGPU and native views SHALL preserve pixel-accurate nearest surface lo
 
 - **WHEN** a view draws with no eligible selected geometry
 - **THEN** it incurs no selection draws, distance-transform passes or selection target allocation
+
+### Requirement: Retained HUD vector rendering
+
+Authors SHALL be able to draw arcs, sectors, dashed strokes, filled paths with nonzero or even-odd winding, polylines and fitted stroke icons. Positive sweep SHALL run clockwise in radians. Empty and complete turns SHALL remain distinct. Invalid commands, bounds and budgets SHALL produce located errors. Reports SHALL expose rebuilds, upload bytes, layout and text measurement counts.
+
+#### Scenario: Draw an empty and a complete ring
+
+- **WHEN** one viewport displays zero and full sweeps, a moving dashed sector and enough shapes to exceed one buffer
+- **THEN** empty coverage stays clear, the full ring closes, dash phase advances and batch splits preserve order and edge coverage across high-density views
+
+#### Scenario: Compile a curved icon and hole
+
+- **WHEN** an author uses relative and absolute lines, curves and arcs with a non-square view box and nested filled contours
+- **THEN** the stroke icon fits 24 by 24 units without distortion within 0.125 UI unit chord error, and filled vectors obey the chosen winding rule
+
+#### Scenario: Reject path data
+
+- **WHEN** a path contains an invalid command or exceeds its segment budget, or a ring has an invalid radius
+- **THEN** the diagnostic gives the source, command and character position or offending property, and the applicable limit before replacing valid geometry
+
+### Requirement: Shadowed text group opacity
+
+Group opacity SHALL apply once to the combined shadow and glyph coverage. An ordinary isolated shadowed label SHALL need no additional render target. Overlaps or filters needing isolation SHALL preserve group semantics and report each required group's node, reason and bytes. Explicit cascade opacity SHALL retain its per-item behavior.
+
+#### Scenario: Half-opacity label
+
+- **WHEN** a single ordinary shadowed label at opacity 0.5 is composited over black, white and transparent backgrounds
+- **THEN** each channel matches an isolated group reference within 2/255 and the additional target count is zero
+
+#### Scenario: Overlapping glyphs and blur
+
+- **WHEN** a complex blur or overlapping group needs isolation and an adjacent label requests cascade
+- **THEN** the first agrees with the isolated reference, its group memory and reason are visible, and the second retains the requested per-item result
+
+### Requirement: Leased spatial attachments
+
+Published versions SHALL remain readable through the last eligible sampler, held target, pick and in-flight submission. Only compatible storage with nonoverlapping use SHALL be reused. Failures SHALL retire unfinished outputs and preserve a valid prior publication or explicitly report unavailability. Device loss SHALL invalidate its generation.
+
+#### Scenario: A held portrait overlaps its refresh
+
+- **WHEN** two consumers and a pending pick retain a portrait while its camera refreshes, changes size and then loses the device
+- **THEN** earlier readers observe the exact held image until invalidation, stale reads report their generation and recovery publishes only the latest complete description
+- **AND** a failed refresh never exposes partial pixels or leaks temporary attachments
+
+#### Scenario: Measure a steady offscreen pass
+
+- **WHEN** a 256 by 256 single-sample target with one ordinary custom pass and no other inputs runs for 600 warmed frames
+- **THEN** it uses at most two full color writes per refresh plus a separate final screen composite, with zero framebuffer creations or deletions during the steady interval
+- **AND** after 50 scene cycles, disconnection, recovery and final disposal, surviving resources return to the matched baseline
+
+#### Scenario: Rebind equal-size attachments
+
+- **WHEN** two same-size targets alternate distinct attachments, faces or mip levels with a planar inset on the same device
+- **THEN** the correct subresource is sampled every time and depth, blend, winding, clear color, orientation, viewport and scissor agree with isolated captures
+
+### Requirement: Role-aware texture residency
+
+Compatible ordinary eight-bit color sources SHALL share device storage with independent sampler state. Required atlas or alpha conversion SHALL reuse one compatible result per source revision and role. Reports SHALL separate base, mip, transient and environment bytes and preserve color, data and coverage semantics.
+
+#### Scenario: Share a large color texture
+
+- **WHEN** multiple materials sample one standalone 4096 by 4096 eight-bit RGBA color image with different wrap modes
+- **THEN** its resident base costs at most 64 MiB and its complete mip chain including the base costs at most 86 MiB without changing either sampler
+
+#### Scenario: Update a rotated atlas frame
+
+- **WHEN** an asymmetric trimmed and rotated translucent region is updated while another view samples the previous version and a mask uses raw data
+- **THEN** both revisions preserve orientation and coverage over light and dark backgrounds, mask values remain raw and the old conversion retires after its last read
+
+### Requirement: Spatial material program inputs
+
+Spatial materials SHALL declare lighting, map, normal and view reads. Lit results SHALL supply surface channels before common lighting, shadow, fog and exposure. A color reader SHALL sample only a completed background stage. Material changes SHALL follow their owning entity, slot and generation.
+
+#### Scenario: Read the writing attachment
+
+- **WHEN** an opaque program reaches its own color through a helper or an unsupported required material variant
+- **THEN** preparation identifies the source and failed dependency or limit before publication, while eligible transparent readers share the frozen background
+
+#### Scenario: Rebind a shield
+
+- **WHEN** a billboard or mesh changes its program during a timed effect and its previous owner is recycled
+- **THEN** the new binding receives its own map, time and inputs and the old writer cannot affect the replacement
+
+### Requirement: Spatial blend and submission order
+
+Surfaces, billboards, particle materials and spatial effects SHALL support normal, add, multiply, screen, erase and subtract with straight or premultiplied sources. Blending SHALL use linear premultiplied values and preserve view isolation. Transparent draws SHALL depth-test without depth writes and batch only compatible contiguous spans of the globally sorted view. Masked fragments passing cutoff SHALL write depth.
+
+#### Scenario: Compare both source encodings
+
+- **WHEN** each mode draws over opaque and translucent destinations with premultiplied channels S and D and coverage a and b
+- **THEN** normal gives S+D(1−a), add S+D, multiply S·D+S(1−b)+D(1−a), screen S+D−S·D, erase D(1−a) and subtract max(D−S,0) within target quantization
+- **AND** alpha is b(1−a) for erase and a+b(1−a) otherwise, both encodings agree and erase leaves other views intact
+
+#### Scenario: Interleave glass and sparks
+
+- **WHEN** 98 overlapping transparent objects alternate two materials between masked and additive draws under opposite cameras
+- **THEN** each capture and contributing pick matches individual depth-sorted draws with stable identity ties, and the report distinguishes instances, submissions and reasons for splitting
+
+#### Scenario: Unsupported translucent target equation
+
+- **WHEN** a selected blend needs destination data unavailable through fixed blending
+- **THEN** the graph supplies a valid completed destination or reports the unsupported material and profile before publication
+
+### Requirement: Shadow admission by 2D view
+
+Only lights able to affect a visible receiver layer within the current view SHALL compete for that view’s shadow budget. Ties SHALL resolve consistently across view order, repeated frames and resource reuse.
+
+#### Scenario: Flood a hidden layer
+
+- **WHEN** a camera sees one weak light behind a wall and a hidden layer gains 16, 32 or 64 stronger lights at the respective low, medium or high budget
+- **THEN** the wall shadow and exposed reference pixel match the isolated view on WebGL2 and WebGPU
+
+#### Scenario: Reverse a split view
+
+- **WHEN** a minimap and two opposing cameras render in reverse order to shared and separate targets while a door opens and closes
+- **THEN** each matches an isolated render at that door state and equal-priority lights keep their selection
+
+### Requirement: Visible material coverage in the normal buffer
+
+A lit sprite SHALL contribute normals according to its final per-pixel coverage after material sampling, opacity, transforms, clipping and masks. Normal blending SHALL preserve underlying surfaces at zero coverage and follow the declared compositing rule at fractional coverage.
+
+#### Scenario: Reveal a textured background
+
+- **WHEN** a foreground material outputs zero opacity over two distinctly lit normal samples
+- **THEN** both pixels match a hidden sprite and a zero-alpha sprite independently on each backend at medium and high quality
+
+#### Scenario: Scrub a masked edge
+
+- **WHEN** a mirrored and rotated foreground with a cutout passes through zero, half and full coverage over a second layer
+- **THEN** holes retain the background, full pixels show the foreground orientation and intermediate values match a reference composition without a rectangular fringe
+
+### Requirement: Order-preserving mixed 2D batches
+
+The renderer SHALL keep original draw order while batching eligible unshaded and parameterized sprites with compatible bindings. Diagnostics SHALL locate each split by view, sequence, resource, entity and reason, including an explicit reason for ineligible programs.
+
+#### Scenario: Interleave one compatible treatment
+
+- **WHEN** 500 of 4,000 moving sprites use the same compatible treatment every eighth slot at 1280 × 720 with 2,000 particles and bloom
+- **THEN** on each backend the mixed frame uses at most 32 more draws than the contiguous control and preserves the ordered reference pixels
+
+#### Scenario: Alternate two sources
+
+- **WHEN** 2,000 shaded sprites alternate between two compatible resident textures with capacity for both
+- **THEN** draws exceed the one-source control by at most eight, with no source swaps or leaked uniforms
+
+#### Scenario: Cross a real barrier
+
+- **WHEN** overlapping translucent actors cross in Y order around a clip, additive blend, destination read and independent shader
+- **THEN** the ordered reference and batched frame agree at intersections and the frame report accounts for every additional split
+
+### Requirement: Reusable lit sprite surfaces
+
+A character SHALL support separately addressable surfaces with color, normal, emissive and mask inputs. Reusable outline, dissolve, distortion and hit treatments SHALL declare compatible inputs, coverage and quality alternatives.
+
+#### Scenario: Change clothing under a moving light
+
+- **WHEN** an actor with cloth and metal surfaces changes skin, flips and crosses a moving occluder while an outline and hit treatment overlap
+- **THEN** each part retains its intended orientation and response, transparent holes reveal the correct background and unrelated instances keep their original material
+
+#### Scenario: Select a reduced profile
+
+- **WHEN** a treatment needs a scene sample unavailable on the target
+- **THEN** the chosen declared variant shows its visual and resource differences or preparation identifies the missing input before publishing

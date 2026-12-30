@@ -1,0 +1,8 @@
+{
+  "name": "linked-rooms",
+  "plugins": [
+    {
+      "use": "@takten/media/maps"
+    }
+  ]
+}

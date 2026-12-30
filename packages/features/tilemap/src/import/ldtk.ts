@@ -20,14 +20,7 @@ import {
   type Mutable,
   type TileSetBuilder,
 } from "./builder";
-import { ALWAYS_OWNED, type EditorOwned } from "./keep";
 import type { ImportedObject, ImportOptions, ImportResult } from "./types";
-
-/** What LDtk cannot say. */
-const OWNED: EditorOwned = {
-  parts: [...ALWAYS_OWNED.parts, "terrains"],
-  tile: [...ALWAYS_OWNED.tile, "size", "collision", "weight", "animation", "terrain"],
-};
 
 export interface LdtkImportOptions extends ImportOptions {
   /** Path of the `*.ldtk` project. Image paths are resolved against it, so use the path the game's assets have. */
@@ -159,7 +152,7 @@ class LdtkImporter {
   private readonly opacities = new Map<string, number[]>();
 
   constructor(private readonly options: LdtkImportOptions) {
-    this.output = new ImportOutput(options, OWNED);
+    this.output = new ImportOutput(options, "ldtk");
     this.project = this.open(options.project);
     const defs = this.project.at("defs");
     for (const t of defs.at("tilesets").list()) this.tilesets.set(t.at("uid").integer(), t);
@@ -271,16 +264,28 @@ class LdtkImporter {
     if (isSet(r, "bgRelPath")) {
       output.issues.add(
         `level "${name}"`,
-        "the background image was left out; use a Sprite or TilingSprite",
+        "background placement is recorded in the object file; use a Sprite or TilingSprite to display it",
       );
     }
+    const backgroundImage = isSet(r, "bgRelPath")
+      ? this.output.texture(this.options.project, r.at("bgRelPath").string())
+      : undefined;
     const layers: TilemapLayer[] = [];
+    const layerIds: string[] = [];
     const objects: ImportedObject[] = [];
     // The first one is in front.
     const budget = output.budget();
     for (const l of r.at("layerInstances").list().reverse()) {
       budget.claimLayer(l);
+      const start = layers.length;
       this.layer(l, name, layers, objects, budget);
+      const iid = l.optional("iid", (v) => v.string(), l.at("__identifier").string());
+      const grid = l.at("intGridCsv").value;
+      const markers = Array.isArray(grid) && grid.some((v) => v !== 0);
+      for (let i = start; i < layers.length; i++) {
+        const role = markers && i === start ? "values" : "tiles:" + (i - start - Number(markers));
+        layerIds.push(iid + "/" + role);
+      }
     }
     output.addMap(
       {
@@ -291,6 +296,8 @@ class LdtkImporter {
         y: r.at("worldY").number(),
         width: r.at("pxWid").number(),
         height: r.at("pxHei").number(),
+        ...(r.has("iid") && { region: r.at("iid").string() }),
+        ...(backgroundImage && { backgroundImage, backgroundPlacement: r.at("__bgPos").value }),
         depth: r.optional("worldDepth", (v) => v.number(), 0),
         background: isSet(r, "__bgColor") ? r.at("__bgColor").string().toLowerCase() : undefined,
         data: fields(r),
@@ -298,6 +305,8 @@ class LdtkImporter {
         objects,
       },
       layers,
+      this.options.project,
+      layerIds,
     );
   }
 
@@ -317,7 +326,12 @@ class LdtkImporter {
     ];
     const visible = r.at("visible").boolean();
     const tint = withOpacity(r.at("__opacity").number(0, 1));
-    if (r.at("__type").oneOf(["IntGrid", "Entities", "Tiles", "AutoLayer"]) === "Entities") {
+    const kind = r.at("__type").oneOf(["IntGrid", "Entities", "Tiles", "AutoLayer"]);
+    if (kind === "AutoLayer" && !isSet(r, "autoLayerTiles"))
+      r.at("autoLayerTiles").fail(
+        where + ": missing stored rule output; export the level with generated tiles",
+      );
+    if (kind === "Entities") {
       for (const e of r.at("entityInstances").list()) {
         objects.push(this.entity(e, name, layers.length, offsetX, offsetY, visible, tint));
       }
@@ -455,7 +469,7 @@ class LdtkImporter {
   private atlas(uid: number, r: DataReader, target: TileSetBuilder): number {
     const name = r.at("identifier").string();
     const where = `tile set "${name}"`;
-    return target.source(`atlas/${uid}`, name, () => {
+    const sourceId = target.source(`atlas/${uid}`, name, () => {
       const columns = r.at("__cWid").integer(1, MAX_ATLAS_CELLS);
       const rows = r.at("__cHei").integer(1, MAX_ATLAS_CELLS);
       const size = r.at("tileGridSize").integer(1);
@@ -473,9 +487,28 @@ class LdtkImporter {
       for (const d of list(r, "customData")) {
         setData(d.at("tileId").integer(0), "customData", d.at("data").string());
       }
+      // Cell alternatives are persistent identities used by maps and local overrides.
+      const before = target.previousSource(name);
+      for (const [at, old] of Object.entries(before?.tiles ?? {})) {
+        if (!old.alternatives) continue;
+        const [x, y] = at.split(",").map(Number) as [number, number];
+        if (x >= columns || y >= rows) continue;
+        const key = uid + "/" + (x + y * columns);
+        const palette = Object.entries(old.alternatives).map(([index, alt], i) => {
+          if (Number(index) !== i + 1 || !alt.tint || !/^#ffffff[0-9a-f]{2}$/i.test(alt.tint))
+            r.fail(where + " tile " + at + ": invalid imported opacity alternative " + index);
+          return Number.parseInt(alt.tint!.slice(-2), 16);
+        });
+        const additions = (this.opacities.get(key) ?? []).filter(
+          (value) => !palette.includes(value),
+        );
+        this.opacities.set(key, [...palette, ...additions]);
+      }
       for (const [key, opacities] of this.opacities) {
         const [set, id] = key.split("/").map(Number) as [number, number];
         if (set !== uid) continue;
+        if (opacities.length > MAX_ALTERNATIVE)
+          r.fail(where + ": too many distinct opacity alternatives across imports");
         (tiles[`${id % columns},${Math.floor(id / columns)}`] ??= {}).alternatives =
           Object.fromEntries(
             opacities.map((opacity, i) => [
@@ -509,6 +542,8 @@ class LdtkImporter {
         tiles: withOffset(tiles, columns, columns * rows, [middle, middle]),
       };
     });
+    if (!isSet(r, "relPath")) target.localTexture(sourceId);
+    return sourceId;
   }
 
   private entity(
@@ -532,13 +567,15 @@ class LdtkImporter {
     if (isSet(r, "__tile")) {
       this.output.issues.add(
         `entity "${type}"`,
-        "its picture was left out; the game decides what it looks like",
+        "entity art is recorded in the object file; bind a prefab to display it",
       );
     }
     return {
       layer,
       layersBelow,
       id: r.at("iid").string(),
+      ...(isSet(r, "__tile") && { art: r.at("__tile").value }),
+      pivot: [pivotX, pivotY],
       name: "",
       type,
       shape: "rectangle",

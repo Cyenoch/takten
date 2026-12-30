@@ -6,6 +6,7 @@ import { act, createElement } from "react";
 import type { Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createApp } from "@takten/core";
+import { World, entitySlot } from "@takten/ecs";
 import { buildTestApp } from "@takten/core/testing";
 import { debugPlugin } from "@takten/debug";
 import { affine3D } from "@takten/math";
@@ -50,10 +51,45 @@ import {
   formatOptionalMs,
   formatResolution,
   FrameDebuggerController,
+  recordedActor,
+  matchingSessionRevision,
   transitionFrameDebugger,
   type FrameDebuggerState,
   type RenderDiagnosticSource,
 } from "./frameDebugger";
+
+test("a disk recording can use a clean editor snapshot but rejects draft overlays", () => {
+  const clean = { revision: "session", diskRevision: "disk", files: {}, deleted: [] };
+  expect(matchingSessionRevision("disk", clean)).toBe("session");
+  expect(matchingSessionRevision("session", { ...clean, files: { "src/main.ts": "draft" } })).toBe(
+    "session",
+  );
+  expect(() =>
+    matchingSessionRevision("disk", { ...clean, files: { "src/main.ts": "draft" } }),
+  ).toThrow("revision");
+  expect(() => matchingSessionRevision("disk", { ...clean, deleted: ["map"] })).toThrow("revision");
+  expect(() => matchingSessionRevision("older", clean)).toThrow("revision");
+});
+
+test("a recorded actor cannot resolve to the next occupant of its slot or to another World", () => {
+  const world = new World({ maxEntities: 1 });
+  const entity = world.spawn();
+  const split = {
+    passId: "sprites",
+    drawIndex: 0,
+    reason: "initial",
+    detail: "",
+    world: "game" as const,
+    entity,
+  };
+  expect(recordedActor(world, split)).toBeDefined();
+  expect(recordedActor(world, { ...split, world: "presentation" })).toBeUndefined();
+  world.destroyImmediate(entity);
+  const next = world.spawn();
+  expect(entitySlot(next)).toBe(entitySlot(entity));
+  expect(recordedActor(world, split)).toBeUndefined();
+  expect(recordedActor(world, { ...split, entity: next })).toBeDefined();
+});
 
 class ProbeRender extends RenderBase {
   requestCalls = 0;

@@ -3,15 +3,23 @@ import {
   Lighting,
   LIGHT_STRIDE,
   LightBlend,
+  PointLight2D,
   MAX_LIGHT,
   type LightBatch,
   type LightGroup,
 } from "@takten/light2d";
-import { qualityRenderProfile, type Layers, type QualityTier, type View2D } from "@takten/render";
+import {
+  qualityRenderProfile,
+  type Layers,
+  type ShaderDef,
+  type QualityTier,
+  type View2D,
+} from "@takten/render";
 import {
   BufferImageSource,
   Container,
   Matrix,
+  Rectangle,
   State,
   Texture,
   UniformGroup,
@@ -20,6 +28,7 @@ import {
 } from "pixi.js";
 
 import { LIGHT_BLEND } from "./blend";
+import { boundsOf } from "./bounds";
 import type { Drawable } from "./device";
 import type { DrawList } from "./drawList";
 import { InstancedQuads, pooled } from "./instances";
@@ -84,6 +93,8 @@ export class LightRenderer {
     LIGHT_BLEND,
   );
   private readonly matrix = new Matrix();
+  private readonly receiverBounds = new Rectangle();
+  private readonly viewport = new Rectangle();
   private readonly clearRgba: [number, number, number, number] = [0, 0, 0, 1];
   private shadowMap: BufferImageSource | undefined;
   private shadowAtlas: Lighting["atlas"] | undefined;
@@ -94,21 +105,52 @@ export class LightRenderer {
     private readonly textureOf: (handle: number) => Texture | undefined,
     private readonly targets: TargetPool,
     private readonly halfFloat: boolean,
-    drawList: DrawList,
+    private readonly drawList: DrawList,
   ) {
-    this.lighting = new Lighting(app.world, layers, "low", (entity) =>
-      drawList.isEntityVisible(entity),
+    const presentation = !app.components.has(PointLight2D.name);
+    this.lighting = new Lighting(
+      presentation ? app.presentation : app.world,
+      layers,
+      "low",
+      (entity) => drawList.isEntityVisible(entity, presentation),
     );
-    this.normals = new NormalPass(app.world, textureOf, drawList);
+    this.normals = new NormalPass(app, textureOf, drawList);
   }
 
   update(alpha: number, tier: QualityTier): void {
+    this.normals.beginFrame();
     this.lighting.update(alpha, tier);
   }
 
   /** Call it before drawing the view: uploads to textures end what is being sent to the GPU. */
-  forView(view: View2D): LightGroup[] | undefined {
-    const groups = this.lighting.forView(view);
+  forView(
+    view: View2D,
+    shownLayers: readonly number[],
+    litBackground: boolean,
+  ): LightGroup[] | undefined {
+    // Only a nonzero, visible background can change under multiplicative light.
+    // The draw list is shared by all cameras. A layer may only have receivers in a different view.
+    const { a, b, c, d, tx, ty } = view.matrix;
+    const { x, y, width, height } = view.viewport;
+    const { matrix, receiverBounds, viewport } = this;
+    viewport.set(x, y, width, height);
+    const receivesLight = (node: Container) => {
+      if (!node.visible || !node.renderable || node.alpha <= 0) return false;
+      const box = boundsOf(node);
+      if (!box) return false;
+      matrix.set(a, b, c, d, tx, ty).append(node.localTransform);
+      receiverBounds.set(box.x, box.y, box.width, box.height);
+      return viewport.intersects(receiverBounds, matrix);
+    };
+    let receivers = 0;
+    for (const layer of shownLayers) {
+      if (
+        layer < 32 &&
+        ((litBackground && layer === shownLayers[0]) || this.drawList.draws(layer, receivesLight))
+      )
+        receivers |= 1 << layer;
+    }
+    const groups = this.lighting.forView(view, receivers);
     if (groups) this.uploadShadows();
     return groups;
   }
@@ -226,6 +268,14 @@ export class LightRenderer {
       tier,
     );
     this.compositeLights(renderer, group, buffer, picture, tier);
+  }
+
+  normalTarget(): Texture | undefined {
+    return this.normals.used ? this.targets.get("normal", { width: 1, height: 1 }) : undefined;
+  }
+
+  materialDrawable(def: ShaderDef, target: Texture): Drawable {
+    return this.normals.warmup(def, target);
   }
 
   /** What lights draw with, and their light on `picture`. */

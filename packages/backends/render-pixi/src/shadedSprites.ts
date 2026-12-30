@@ -1,4 +1,10 @@
-import { MAX_SHADER_PARAMS, shaderParamSize, type ShaderDef } from "@takten/render";
+import type { EntityId } from "@takten/ecs";
+import {
+  MAX_SHADER_PARAMS,
+  shaderParamSize,
+  type ShaderDef,
+  type BatchBreakReason,
+} from "@takten/render";
 import {
   Buffer,
   BufferUsage,
@@ -6,11 +12,13 @@ import {
   extensions,
   getAdjustedBlendModeBlend,
   Shader,
+  RenderTexture,
   Sprite,
   State,
   Texture,
   UniformGroup,
   type BLEND_MODES,
+  type Container,
   type Instruction,
   type InstructionSet,
   type Renderer,
@@ -20,6 +28,7 @@ import {
   type WebGPURenderer,
 } from "pixi.js";
 
+import { BatchSprite } from "./batchNodes";
 import { MAX_BATCHED_SHADER_PARAMS, usesParamAttributes } from "./customUniforms";
 import type { Drawable } from "./device";
 import { activeDiagnostic } from "./diagnostics";
@@ -28,6 +37,7 @@ import { bindQuadsAt, destroyQuads, quadInstances, type QuadInstances } from "./
 import { writeTrimBounds } from "./meshNode";
 import { setTexture, textureResources } from "./programs";
 import {
+  normalUniforms,
   paramVectors,
   shadedBaseUniforms,
   shadedInstanceParamsUniforms,
@@ -44,9 +54,119 @@ const WORDS = 29;
 /** Sprites that a new buffer has room for at least, half of it for growing. */
 const FIRST_ROOM = 64;
 
+/** Reserve one sampler for the auxiliary map. Limit the branch count on mobile GPUs. */
+export function spriteSlots(renderer: Renderer, def: ShaderDef, surface = false): number {
+  return def.spriteBatch
+    ? Math.max(1, Math.min(8, renderer.limits.maxBatchableTextures - (surface ? 2 : 1)))
+    : 1;
+}
+
+export class PlainSprite extends BatchSprite {
+  override renderPipeId = "sprite";
+  run: Run | undefined;
+  sourceSlot = 0;
+  def: ShaderDef | undefined;
+  map = Texture.EMPTY;
+  ownerEntity?: EntityId;
+  ownerWorld?: "game" | "presentation";
+  textureHandle?: number;
+
+  join(program: ShadedSprite | undefined): void {
+    const map = program?.map ?? Texture.EMPTY;
+    if (this.def === program?.def && this.map === map) return;
+    this.def = program?.def;
+    this.map = map;
+    this.renderPipeId = program ? NAME : "sprite";
+    this.run = undefined;
+    this.onViewUpdate();
+    if (this.parentRenderGroup) this.parentRenderGroup.structureDidChange = true;
+  }
+}
+
+/** A second draw of a shaded quad into the normal buffer. Shares the colour pass's parameters. */
+export class SurfaceSprite extends Sprite {
+  override readonly renderPipeId = NAME;
+  run: Run | undefined;
+  sourceSlot = 0;
+  picture!: ShadedSprite | PlainSprite;
+  normal = Texture.EMPTY;
+  strength = 0;
+  specular = 0;
+
+  get def() {
+    return this.picture.def;
+  }
+  get map() {
+    return this.picture.map;
+  }
+  get ownerWorld() {
+    return this.picture.ownerWorld;
+  }
+  get ownerEntity() {
+    return this.picture.ownerEntity;
+  }
+  get textureHandle() {
+    return this.picture.textureHandle;
+  }
+
+  use(picture: ShadedSprite | PlainSprite, normal: Texture): void {
+    if (this.run?.def !== picture.def || this.run?.map !== picture.map || normal !== this.normal) {
+      this.onViewUpdate();
+    }
+    this.picture = picture;
+    this.normal = normal;
+    this.texture = picture.texture;
+    this.anchor.copyFrom(picture.anchor);
+  }
+}
+
+type OrderedSprite = ShadedSprite | PlainSprite | SurfaceSprite;
+
+function readsTarget(sprite: OrderedSprite): boolean {
+  return sprite.texture instanceof RenderTexture || sprite.map instanceof RenderTexture;
+}
+
+/** Only bridge plain sprites bounded by compatible treatments in the established draw order. */
+export class SpriteSequence {
+  private readonly pending: PlainSprite[] = [];
+  private previous?: ShadedSprite;
+  visit(node: Container | undefined): void {
+    if (
+      node instanceof PlainSprite &&
+      node.blendMode === "normal" &&
+      !(node.texture instanceof RenderTexture)
+    ) {
+      if (this.previous && node.parent === this.previous.parent) this.pending.push(node);
+      else node.join(undefined);
+      return;
+    }
+    const next =
+      node instanceof ShadedSprite &&
+      node.def?.spriteBatch &&
+      node.blendMode === "normal" &&
+      !readsTarget(node)
+        ? node
+        : undefined;
+    if (this.pending.length) {
+      const prev = this.previous!;
+      const program =
+        next && next.def === prev.def && next.parent === prev.parent && next.map === prev.map
+          ? next
+          : undefined;
+      for (const plain of this.pending) plain.join(program);
+      this.pending.length = 0;
+    }
+    if (node instanceof PlainSprite) node.join(undefined);
+    this.previous = next;
+  }
+}
+
 /** A sprite with a custom shader. Neighbours in the draw order with the same shader and images are one draw call. */
 export class ShadedSprite extends Sprite {
   override readonly renderPipeId = NAME;
+  ownerEntity?: EntityId;
+  ownerWorld?: "game" | "presentation";
+  textureHandle?: number;
   /** 0xAABBGGRR. Its alpha is how much of the picture's colour it replaces. */
   flash = 0;
   params = new Float32Array(MAX_SHADER_PARAMS);
@@ -55,6 +175,7 @@ export class ShadedSprite extends Sprite {
   def: ShaderDef | undefined;
   map = Texture.EMPTY;
   run: Run | undefined;
+  sourceSlot = 0;
 
   shade(def: ShaderDef, map: Texture): void {
     const needed = shaderParamSize(def);
@@ -66,8 +187,8 @@ export class ShadedSprite extends Sprite {
     if (def === this.def && map === this.map) return;
     this.def = def;
     this.map = map;
-    // Pixi asks then whether it still fits into its run.
-    this._onUpdate();
+    // Program and map changes invalidate the render instructions even on a stationary sprite.
+    this.onViewUpdate();
   }
 }
 
@@ -75,8 +196,11 @@ export class ShadedSprite extends Sprite {
 class Run implements Instruction {
   readonly renderPipeId = NAME;
   readonly canBundle = false;
-  readonly sprites: ShadedSprite[] = [];
+  readonly sprites: OrderedSprite[] = [];
+  readonly sources: TextureSource[] = [];
   source: TextureSource = Texture.EMPTY.source;
+  boundary?: BatchBreakReason;
+  normal?: Texture;
   def: ShaderDef | undefined;
   map = Texture.EMPTY;
   groupBlendMode: BLEND_MODES = "normal";
@@ -86,24 +210,36 @@ class Run implements Instruction {
 
   constructor(readonly list: InstructionSet) {}
 
-  begin(sprite: ShadedSprite): void {
+  begin(sprite: OrderedSprite): void {
+    this.sources.length = 0;
     this.sprites.length = 0;
     this.source = sprite.texture.source;
+    this.normal = sprite instanceof SurfaceSprite ? sprite.normal : undefined;
     this.def = sprite.def;
     this.map = sprite.map;
     this.groupBlendMode = sprite.groupBlendMode;
   }
 
-  takes(sprite: ShadedSprite): boolean {
-    return (
-      sprite.def === this.def &&
-      sprite.map === this.map &&
-      sprite.texture.source === this.source &&
-      sprite.groupBlendMode === this.groupBlendMode
-    );
+  split(sprite: OrderedSprite, capacity: number): BatchBreakReason | undefined {
+    if (sprite.def !== this.def) return "shader_change";
+    if ((sprite instanceof SurfaceSprite ? sprite.normal : undefined) !== this.normal)
+      return "material_map";
+    if (sprite.map !== this.map)
+      return sprite.map instanceof RenderTexture || this.map instanceof RenderTexture
+        ? "target_read"
+        : "material_map";
+    if (sprite.groupBlendMode !== this.groupBlendMode) return "blend_mode";
+    const { source } = sprite.texture;
+    if (this.sources.includes(source)) return;
+    if (readsTarget(sprite) || readsTarget(this.sprites[0]!)) return "target_read";
+    if (source.alphaMode !== this.source.alphaMode) return "texture_sampling";
+    return this.sources.length >= capacity ? "texture_limit" : undefined;
   }
 
-  add(sprite: ShadedSprite): void {
+  add(sprite: OrderedSprite): void {
+    const source = sprite.texture.source;
+    const slot = this.sources.indexOf(source);
+    sprite.sourceSlot = slot < 0 ? this.sources.push(source) - 1 : slot;
     this.sprites.push(sprite);
     sprite.run = this;
   }
@@ -113,6 +249,8 @@ class Run implements Instruction {
 export class RunQuads {
   readonly shader: Shader;
   private readonly group = new UniformGroup(shadedUniforms(), { ubo: true, isStatic: true });
+  private readonly normalGroup;
+  private normal = Texture.EMPTY;
   private readonly attributeMode: boolean;
   private readonly paramVecs: number;
   private readonly paramWords: number;
@@ -129,14 +267,23 @@ export class RunQuads {
   private count = 0;
   private uploadedChunk = -1;
 
-  constructor(readonly def: ShaderDef) {
+  private readonly sources: string[];
+  constructor(
+    readonly def: ShaderDef,
+    slots = 1,
+    private readonly surface = false,
+  ) {
+    this.normalGroup = surface
+      ? new UniformGroup(normalUniforms(), { ubo: true, isStatic: true })
+      : undefined;
+    this.sources = Array.from({ length: slots }, (_, i) => (i === 0 ? "uTexture" : `uSource${i}`));
     this.attributeMode = usesParamAttributes(def);
     this.paramVecs = paramVectors(def);
     this.paramWords = this.paramVecs * 4;
     this.chunkCapacity = this.attributeMode
       ? Infinity
       : Math.max(1, Math.floor(UBO_INSTANCE_VECTORS / Math.max(1, this.paramVecs)));
-    this.quads = quadInstances(shadedLayout(def));
+    this.quads = quadInstances(shadedLayout(def, surface));
     if (!this.attributeMode) {
       this.uboGroup = new UniformGroup(shadedInstanceParamsUniforms(), {
         ubo: true,
@@ -150,10 +297,17 @@ export class RunQuads {
       });
     }
     this.shader = new Shader({
-      ...shadedPrograms(def),
+      ...shadedPrograms(def, this.sources, surface),
       resources: {
         shadedValues: this.group,
-        ...textureResources("uTexture", Texture.EMPTY.source),
+        ...(surface && {
+          normalValues: this.normalGroup,
+          ...textureResources("uNormalMap", Texture.EMPTY.source),
+        }),
+        ...Object.assign(
+          {},
+          ...this.sources.map((name) => textureResources(name, Texture.EMPTY.source)),
+        ),
         ...textureResources("uMap", Texture.EMPTY.source),
         ...(this.uboGroup && { shadedInstanceParams: this.uboGroup }),
         ...(this.baseGroup && { shadedBase: this.baseGroup }),
@@ -182,8 +336,12 @@ export class RunQuads {
     return { geometry: this.quads.geometry, shader: this.shader, state: this.state, target };
   }
 
-  takes({ def, map }: Run): boolean {
-    return def === this.def && (this.count === 0 || map === this.map);
+  takes({ def, map, normal }: Run): boolean {
+    return (
+      def === this.def &&
+      this.surface === !!normal &&
+      (this.count === 0 || (map === this.map && (!normal || normal === this.normal)))
+    );
   }
 
   /** Makes room for a run. Call it for all of them before `write`. */
@@ -191,6 +349,7 @@ export class RunQuads {
     run.quads = this;
     run.first = this.count;
     this.map = run.map;
+    this.normal = run.normal ?? Texture.EMPTY;
     this.count += run.sprites.length;
   }
 
@@ -219,6 +378,13 @@ export class RunQuads {
     uniforms.uMapMatrix = mapCoord;
     uniforms.uMapClamp.set(uClampFrame);
     this.group.update();
+    if (this.normalGroup) {
+      const { uniforms } = this.normalGroup;
+      uniforms.uNormalMatrix = this.normal.textureMatrix.mapCoord;
+      uniforms.uNormalLimits.set(this.normal.textureMatrix.uClampFrame);
+      this.normalGroup.update();
+      setTexture(this.shader, "uNormalMap", this.normal.source);
+    }
     setTexture(this.shader, "uMap", this.map.source);
     if (this.attributeMode) return;
     if (isWebGPU) {
@@ -243,11 +409,12 @@ export class RunQuads {
     this.uploadedChunk = 0;
   }
 
-  draw(renderer: Renderer, { sprites, source, groupBlendMode, first }: Run): void {
+  draw(renderer: Renderer, { sprites, source, sources, groupBlendMode, first }: Run): void {
     const { shader, state, quads } = this;
     const { geometry } = quads;
-    setTexture(shader, "uTexture", source);
-    state.blendMode = getAdjustedBlendModeBlend(groupBlendMode, source);
+    for (let i = 0; i < this.sources.length; i++)
+      setTexture(shader, this.sources[i]!, sources[i] ?? Texture.EMPTY.source);
+    state.blendMode = this.surface ? "normal" : getAdjustedBlendModeBlend(groupBlendMode, source);
     const instanceCount = sprites.length;
     const { bindGroup } = renderer.globalUniforms;
     if (renderer.name === "webgpu") {
@@ -283,7 +450,7 @@ export class RunQuads {
       if (chunkIndex !== this.uploadedChunk) {
         this.uploadGlChunk(webgl, chunkIndex, chunkStart);
       }
-      if (chunkCalls > 0 && diag) diag.onShadedChunkSplit(this.def);
+      if (chunkCalls > 0 && diag) diag.onShadedChunkSplit(this.def, sprites[cursor - first]);
       baseGroup.uniforms.uBaseInstance = cursor - chunkStart;
       webgl.shader.updateUniformGroup(baseGroup);
       bindQuadsAt(webgl, quads, shader, cursor);
@@ -298,14 +465,17 @@ export class RunQuads {
     if (this.count === 0) return;
     this.count = 0;
     this.uploadedChunk = -1;
-    this.map = Texture.EMPTY;
-    setTexture(this.shader, "uTexture", Texture.EMPTY.source);
+    this.map = this.normal = Texture.EMPTY;
+    if (this.surface) setTexture(this.shader, "uNormalMap", Texture.EMPTY.source);
+    for (const name of this.sources) setTexture(this.shader, name, Texture.EMPTY.source);
     setTexture(this.shader, "uMap", Texture.EMPTY.source);
   }
 
   destroy(): void {
     destroyQuads(this.quads);
     this.shader.destroy();
+    this.group.buffer?.destroy();
+    this.normalGroup?.buffer?.destroy();
     this.uboGroup?.buffer?.destroy();
     this.storageBuffer?.destroy();
   }
@@ -326,9 +496,10 @@ export class RunQuads {
     this.uploadedChunk = chunkIndex;
   }
 
-  private writeSprite(sprite: ShadedSprite, index: number): void {
+  private writeSprite(sprite: OrderedSprite, index: number): void {
     const { floats, colors } = this;
-    const at = index * this.quads.words;
+    const base = index * this.quads.words;
+    let at = base;
     const { a, b, c, d, tx, ty } = sprite.groupTransform;
     const { texture, anchor } = sprite;
     const { orig, trim, textureMatrix } = texture;
@@ -350,8 +521,18 @@ export class RunQuads {
     floats[at + 5] = ty + b * x0 + d * y0;
     floats[at + 6] = origW;
     floats[at + 7] = origH;
-    colors[at + 8] = sprite.groupColorAlpha;
-    colors[at + 9] = sprite.flash;
+    const picture = sprite instanceof SurfaceSprite ? sprite.picture : sprite;
+    if (sprite instanceof SurfaceSprite) {
+      floats[at + 8] = sprite.normal === Texture.EMPTY ? 0 : 1;
+      floats[at + 9] = sprite.strength;
+      floats[at + 10] = sprite.specular;
+      floats[at + 11] = sprite.alpha;
+      // Four surface floats take the place of two packed colours.
+      at += 2;
+    } else {
+      colors[at + 8] = sprite.groupColorAlpha;
+      colors[at + 9] = sprite.flash;
+    }
     floats[at + 10] = uv.a;
     floats[at + 11] = uv.b;
     floats[at + 12] = uv.c;
@@ -364,21 +545,30 @@ export class RunQuads {
     floats[at + 22] = origW > 0 ? quadW / origW : 1;
     floats[at + 23] = origH > 0 ? quadH / origH : 1;
     writeTrimBounds(texture, floats, at + 24);
-    floats[at + 28] = sprite.time;
+    const plain = picture instanceof PlainSprite;
+    floats[at + 28] = plain ? 0 : picture.time;
+    let start = WORDS;
+    if (this.def.spriteBatch) {
+      // Magnitude is the one-based texture slot. Negative selects the plain treatment.
+      floats[at + start++] = (sprite.sourceSlot + 1) * (plain ? -1 : 1);
+    }
+    if (plain) {
+      floats.fill(0, at + start, base + this.quads.words);
+      return;
+    }
     if (this.attributeMode) {
-      for (let i = WORDS; i < this.quads.words; i++)
-        floats[at + i] = sprite.params[i - WORDS] as number;
+      for (let i = 0; i < this.paramWords; i++) floats[at + start + i] = picture.params[i]!;
       return;
     }
     const pAt = index * this.paramWords;
     for (let i = 0; i < this.paramWords; i++) {
-      this.paramFloats[pAt + i] = (sprite.params[i] as number | undefined) ?? 0;
+      this.paramFloats[pAt + i] = (picture.params[i] as number | undefined) ?? 0;
     }
   }
 }
 
 /** Pixi's way to teach a renderer a new kind of node. */
-export class ShadedSpritePipe implements RenderPipe<ShadedSprite> {
+export class ShadedSpritePipe implements RenderPipe<OrderedSprite> {
   static extension = {
     type: [ExtensionType.WebGLPipes, ExtensionType.WebGPUPipes],
     name: NAME,
@@ -393,17 +583,25 @@ export class ShadedSpritePipe implements RenderPipe<ShadedSprite> {
     for (const { quads } of this.lists.values()) for (const q of quads) q.end();
   }
 
-  addRenderable(sprite: ShadedSprite, instructions: InstructionSet): void {
+  addRenderable(sprite: OrderedSprite, instructions: InstructionSet): void {
     this.renderer.renderPipes.batch.break(instructions);
     const at = instructions.instructionSize;
     const last = at > 0 ? instructions.instructions[at - 1] : undefined;
-    if (last instanceof Run && last.takes(sprite)) {
+    const boundary =
+      last instanceof Run
+        ? last.split(
+            sprite,
+            spriteSlots(this.renderer, sprite.def!, sprite instanceof SurfaceSprite),
+          )
+        : undefined;
+    if (last instanceof Run && !boundary) {
       last.add(sprite);
       return;
     }
     // The list keeps what it had in this place before it was built again.
     const old = instructions.instructions[at];
     const run = old instanceof Run ? old : new Run(instructions);
+    run.boundary = boundary;
     run.begin(sprite);
     run.add(sprite);
     instructions.add(run);
@@ -411,8 +609,13 @@ export class ShadedSpritePipe implements RenderPipe<ShadedSprite> {
 
   updateRenderable(): void {}
 
-  validateRenderable(sprite: ShadedSprite): boolean {
-    return sprite.run?.takes(sprite) !== true;
+  validateRenderable(sprite: OrderedSprite): boolean {
+    const { run } = sprite;
+    return (
+      !run ||
+      run.sources[sprite.sourceSlot] !== sprite.texture.source ||
+      !!run.split(sprite, run.sources.length)
+    );
   }
 
   execute(run: Run): void {
@@ -424,9 +627,21 @@ export class ShadedSpritePipe implements RenderPipe<ShadedSprite> {
       this.prepare(run.list, list.quads);
     }
     const diagnostic = activeDiagnostic(renderer);
-    diagnostic?.read(run.source);
+    if (diagnostic) for (const source of run.sources) diagnostic.read(source);
     diagnostic?.read(run.map.source);
-    diagnostic?.onShadedExecute(run.def, run.groupBlendMode, run.sprites.length);
+    if (run.normal) diagnostic?.read(run.normal.source);
+    if (diagnostic) {
+      const targetRead = readsTarget(run.sprites[0]!);
+      diagnostic.onShadedExecute(
+        run.def,
+        run.groupBlendMode,
+        run.sprites.length,
+        run.sprites[0],
+        targetRead ? "target_read" : run.boundary,
+        spriteSlots(renderer, run.def!, !!run.normal),
+        targetRead ? "target_read" : run.def?.spriteBatch ? undefined : "independent_program",
+      );
+    }
     (run.quads as RunQuads).draw(renderer, run);
   }
 
@@ -446,7 +661,14 @@ export class ShadedSpritePipe implements RenderPipe<ShadedSprite> {
       const run = instructions[i];
       if (!(run instanceof Run)) continue;
       let quads = all.find((q) => q.takes(run));
-      if (!quads) all.push((quads = new RunQuads(run.def as ShaderDef)));
+      if (!quads)
+        all.push(
+          (quads = new RunQuads(
+            run.def!,
+            spriteSlots(this.renderer, run.def!, !!run.normal),
+            !!run.normal,
+          )),
+        );
       quads.add(run);
     }
     for (let i = 0; i < instructionSize; i++) {

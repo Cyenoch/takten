@@ -21,6 +21,7 @@ import {
   type StartOptions,
 } from "./createGameApp";
 import { withLaunch, type RunHashes } from "./runHashes";
+import { observeLanding, type LandingAttempt, type LandingTrace } from "./landing";
 
 export type ReadFile = (path: string) => Promise<Uint8Array<ArrayBuffer>>;
 
@@ -32,6 +33,9 @@ export interface RunResult {
 }
 
 export interface HeadlessGame {
+  landing(
+    options: LandingAttempt & { readonly readFile: ReadFile; readonly signal: AbortSignal },
+  ): Promise<LandingTrace>;
   run(options: {
     readonly steps: number;
     readonly options: AppOptions;
@@ -83,6 +87,22 @@ export function headlessGame(
       launch,
     );
   return {
+    landing: (attempt: LandingAttempt) =>
+      Effect.gen(function* () {
+        const recorder = createRecorder({ inputs: game.inputs, ...hashes });
+        const { app } = yield* open({ seed: attempt.seed }, [recorder.plugin]);
+        const trace = yield* observeLanding(app, attempt);
+        const recording = recorder.recording();
+        const stepHashes = [recording.initialHash, ...recording.steps.map((step) => step.hash)].map(
+          (hash) => hash.toString(16).padStart(8, "0"),
+        );
+        return {
+          ...trace,
+          hashes: stepHashes,
+          hash: stepHashes[app.stepIndex]!,
+          recording: recordingToBytes(recording),
+        };
+      }),
     run: ({
       steps,
       options,

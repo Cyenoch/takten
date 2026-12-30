@@ -22,14 +22,13 @@ import {
   type Mutable,
   type TileSetBuilder,
 } from "./builder";
-import { ALWAYS_OWNED, type EditorOwned } from "./keep";
-import type { ImportedData, ImportedObject, ImportOptions, ImportResult } from "./types";
-
-/** What Tiled cannot say. */
-const OWNED: EditorOwned = {
-  parts: [...ALWAYS_OWNED.parts, "rules"],
-  tile: [...ALWAYS_OWNED.tile, "size", "alternatives"],
-};
+import type {
+  ImportedData,
+  ImportedMap,
+  ImportedObject,
+  ImportOptions,
+  ImportResult,
+} from "./types";
 
 export interface TiledImportOptions extends ImportOptions {
   /**
@@ -40,6 +39,11 @@ export interface TiledImportOptions extends ImportOptions {
   readonly files: Readonly<Record<string, string>>;
   /** Path for the tile set document that all maps share, e.g. "caves.tileset.json". */
   readonly tileset: string;
+}
+
+/** Tiled can keep XML references in a JSON map or template. */
+function tilesetPath(owner: string, source: string) {
+  return resolvePath(owner, source).replace(/\.tsx$/i, ".tsj");
 }
 
 /** What a field is when the engine needs nothing for it, and what to report otherwise. */
@@ -63,18 +67,26 @@ const MAP_UNSUPPORTED: Unsupported = {
 
 const LAYER_FIELDS =
   words(`chunks class compression data draworder encoding height id layers locked name objects
-  offsetx offsety opacity properties startx starty tintcolor type visible width x y color`);
+  offsetx offsety opacity properties startx starty tintcolor type visible width x y color image repeatx repeaty`);
 const LAYER_UNSUPPORTED: Unsupported = {
-  parallaxx: [1, "parallax was left out; add the Parallax component to the layer's entity"],
-  parallaxy: [1, "parallax was left out; add the Parallax component to the layer's entity"],
-  mode: ["normal", "the blend mode was left out; add the Blend component to the layer's entity"],
+  parallaxx: [
+    1,
+    "parallax is recorded in visuals; add the Parallax component to the layer's entity",
+  ],
+  parallaxy: [
+    1,
+    "parallax is recorded in visuals; add the Parallax component to the layer's entity",
+  ],
+  mode: [
+    "normal",
+    "the blend mode is recorded in visuals; add the Blend component to the layer's entity",
+  ],
 };
 
 const OBJECT_FIELDS =
   words(`class ellipse gid height id name opacity point polygon polyline properties rotation text
   type visible width x y`);
 const OBJECT_UNSUPPORTED: Unsupported = {
-  template: [undefined, "object templates are not read; only what the object itself sets is there"],
   capsule: [false, "a capsule became a rectangle"],
 };
 
@@ -232,6 +244,7 @@ interface TiledTiles {
 
 interface GroupState {
   readonly prefix: string;
+  readonly parallax: readonly [number, number];
   readonly x: number;
   readonly y: number;
   readonly tint: number;
@@ -243,7 +256,7 @@ class TiledImporter {
   private readonly tilesets = new Map<string, TiledTiles>();
 
   constructor(private readonly options: TiledImportOptions) {
-    this.output = new ImportOutput(options, OWNED);
+    this.output = new ImportOutput(options, "tiled");
   }
 
   async run(): Promise<ImportResult> {
@@ -283,8 +296,7 @@ class TiledImporter {
 
   tileset(entry: DataReader, mapPath: string, target: TileSetBuilder): TiledTiles {
     const source = text(entry, "source");
-    // A map saved as JSON still names its tile sets as they were, in XML.
-    const path = source === "" ? mapPath : resolvePath(mapPath, source).replace(/\.tsx$/i, ".tsj");
+    const path = source === "" ? mapPath : tilesetPath(mapPath, source);
     const r = source === "" ? entry : this.open(path);
     const key = `${target.path}|${path}|${source === "" ? entry.at("firstgid").integer(1) : ""}`;
     let tiles = this.tilesets.get(key);
@@ -304,7 +316,14 @@ class TiledImporter {
     const { issues } = this.output;
     const name = r.at("name").string();
     const where = `tile set "${name}"`;
-    this.check(r, where, TILESET_FIELDS, TILESET_UNSUPPORTED);
+    const bake = this.options.bakeAtlas;
+    const colorKey = readColor(r, "transparentcolor");
+    this.check(
+      r,
+      where,
+      bake && r.has("image") ? [...TILESET_FIELDS, "transparentcolor"] : TILESET_FIELDS,
+      TILESET_UNSUPPORTED,
+    );
     const width = r.at("tilewidth").integer(1);
     const height = r.at("tileheight").integer(1);
     const columns = r.optional("columns", (v) => v.integer(0, MAX_ATLAS_CELLS), 0);
@@ -325,7 +344,13 @@ class TiledImporter {
       (target.grid.height - h) / 2 + shift[1],
     ];
     const alignment = r.optional("objectalignment", (a) => ALIGNMENTS[a.string()], undefined);
-    const readTile = (t: DataReader, w: number, h: number, size?: number): Mutable<TileDef> => {
+    const readTile = (
+      t: DataReader,
+      w: number,
+      h: number,
+      size?: number,
+      indices?: ReadonlyMap<number, number>,
+    ): Mutable<TileDef> => {
       const at = `${where} tile ${t.at("id").integer(0)}`;
       this.check(t, at, TILE_FIELDS, TILE_UNSUPPORTED);
       const tile: Mutable<TileDef> = {};
@@ -334,10 +359,15 @@ class TiledImporter {
       const data = this.tileData(t, at, target);
       if (Object.keys(data).length > 0) tile.data = data;
       if (t.has("objectgroup")) {
-        if (isometricShapes)
-          issues.add(at, "colliders drawn on an isometric tile grid were left out");
-        else
-          tile.collision = this.colliders(t.at("objectgroup"), at, [w, h], offsetOf(w, h), target);
+        const grid = isometricShapes ? r.at("grid") : undefined;
+        tile.collision = this.colliders(
+          t.at("objectgroup"),
+          at,
+          [w, h],
+          offsetOf(w, h),
+          target,
+          grid,
+        );
       }
       if (t.has("animation")) {
         if (size === undefined) {
@@ -348,7 +378,10 @@ class TiledImporter {
               .at("animation")
               .list()
               .map((f) => {
-                const id = f.at("tileid").integer(0);
+                const source = f.at("tileid").integer(0);
+                const id = indices
+                  ? (indices.get(source) ?? f.fail("missing animation frame " + source))
+                  : source;
                 return {
                   tile: [id % size, Math.floor(id / size)] as const,
                   seconds: f.at("duration").number() / 1000,
@@ -363,21 +396,65 @@ class TiledImporter {
     if (!r.has("image")) {
       const sources = new Map<number, number>();
       const sizes = new Map<number, boolean>();
-      for (const t of list(r, "tiles")) {
-        const id = t.at("id").integer(0);
+      const collection = list(r, "tiles");
+      const images = new Map(collection.map((t) => [t.at("id").integer(0), t]));
+      if (images.size !== collection.length) r.at("tiles").fail("duplicate tile ID");
+      for (const [id, t] of images) {
         const w = number(t, "width", number(t, "imagewidth", width));
         const h = number(t, "height", number(t, "imageheight", height));
         const margin = [number(t, "x"), number(t, "y")] as const;
-        const tiles = { "0,0": readTile(t, w, h) };
+        let texture = this.output.texture(path, t.at("image").string());
+        let cols = 1,
+          rows = 1;
+        let indices: Map<number, number> | undefined;
+        if (bake && t.has("animation")) {
+          const ids = [
+            ...new Set([
+              id,
+              ...t
+                .at("animation")
+                .list()
+                .map((frame) => frame.at("tileid").integer(0)),
+            ]),
+          ];
+          const frames = ids.map(
+            (tile) => images.get(tile) ?? t.fail("missing image tile " + tile),
+          );
+          const sameSize = frames.every(
+            (frame) =>
+              number(frame, "width", number(frame, "imagewidth", width)) === w &&
+              number(frame, "height", number(frame, "imageheight", height)) === h,
+          );
+          if (sameSize && ids.length <= MAX_TILE + 1) {
+            this.output.conversions.add(
+              where + " tile " + id,
+              "image animation packed into a native atlas",
+            );
+            cols = Math.ceil(Math.sqrt(ids.length));
+            rows = Math.ceil(ids.length / cols);
+            texture = bake({
+              images: frames.map((frame) => this.output.texture(path, frame.at("image").string())),
+              columns: cols,
+              frames: frames.map((frame) => ({
+                x: number(frame, "x"),
+                y: number(frame, "y"),
+                width: w,
+                height: h,
+              })),
+            });
+            indices = new Map(ids.map((tile, i) => [tile, i]));
+          }
+        }
+        const tiles = { "0,0": readTile(t, w, h, indices ? cols : undefined, indices) };
         sizes.set(id, w === h);
         sources.set(
           id,
           target.source(`${key}/${id}`, `${name} ${id}`, () => ({
-            texture: this.output.texture(path, t.at("image").string()),
-            columns: 1,
-            rows: 1,
+            texture,
+            columns: cols,
+            rows,
             tileSize: [w, h],
-            margin,
+            margin: indices ? [0, 0] : margin,
             tiles: withOffset(tiles, 1, 1, offsetOf(w, h)),
           })),
         );
@@ -405,8 +482,11 @@ class TiledImporter {
     for (const w of list(r, "wangsets")) this.terrainSet(w, where, target, tileAt);
     const margin = number(r, "margin");
     const spacing = number(r, "spacing");
+    const image = this.output.texture(path, r.at("image").string());
+    if (colorKey && bake)
+      this.output.conversions.add(where, "color key " + colorKey + " decoded to alpha");
     const source = target.source(key, name, () => ({
-      texture: this.output.texture(path, r.at("image").string()),
+      texture: colorKey && bake ? bake({ images: [image], colorKey }) : image,
       columns,
       rows: Math.ceil(count / columns),
       tileSize: [width, height],
@@ -444,7 +524,12 @@ class TiledImporter {
     [w, h]: readonly [number, number],
     [offsetX, offsetY]: readonly [number, number],
     target: TileSetBuilder,
+    grid?: DataReader,
   ): TileDef["collision"] {
+    const gridWidth = grid?.at("width").integer(1) ?? w;
+    const gridHeight = grid?.at("height").integer(1) ?? h;
+    const project = (x: number, y: number) =>
+      grid ? ([((x - y) * gridWidth) / (2 * gridHeight), (x + y) / 2] as const) : ([x, y] as const);
     const layers: Record<string, { polygon: number[]; oneWay?: boolean }[]> = {};
     for (const o of list(group, "objects")) {
       const kind = ["ellipse", "point", "polyline", "capsule", "gid", "text"].find((k) => o.has(k));
@@ -456,10 +541,12 @@ class TiledImporter {
       const points = o.has("polygon") ? readPoints(o.at("polygon")) : [0, 0, ow, 0, ow, oh, 0, oh];
       const angle = (number(o, "rotation") * Math.PI) / 180;
       const [cos, sin] = [detCos(angle), detSin(angle)];
-      const [x, y] = [o.at("x").number() - w / 2 + offsetX, o.at("y").number() - h / 2 + offsetY];
+      const [ox, oy] = project(o.at("x").number(), o.at("y").number());
+      const x = ox - w / 2 + offsetX + (grid ? Math.floor(gridWidth / 2) : 0);
+      const y = oy - h / 2 + offsetY + (grid ? h - gridHeight : 0);
       const polygon: number[] = [];
       for (let i = 0; i < points.length; i += 2) {
-        const [px, py] = [points[i] as number, points[i + 1] as number];
+        const [px, py] = project(points[i] as number, points[i + 1] as number);
         polygon.push(x + cos * px - sin * py, y + sin * px + cos * py);
       }
       const layer = classOf(o) || SOLID;
@@ -548,6 +635,8 @@ class MapImporter {
   /** Names of `layers` in the file, where several can have the same, by their own. */
   private readonly givenNames = new Map<string, string>();
   private readonly objects: ImportedObject[] = [];
+  private readonly layerIds: string[] = [];
+  private readonly visuals: NonNullable<ImportedMap["visuals"]>[number][] = [];
   private readonly layerData: Record<string, ImportedData> = {};
 
   constructor(
@@ -573,6 +662,7 @@ class MapImporter {
     this.importer.check(r, this.name, MAP_FIELDS, MAP_UNSUPPORTED);
     await this.readLayers(r.at("layers").list(), {
       prefix: "",
+      parallax: [1, 1],
       x: 0,
       y: 0,
       tint: WHITE,
@@ -598,9 +688,12 @@ class MapImporter {
         background: readColor(r, "backgroundcolor"),
         data: { ...(type !== "" && { class: type }), ...readProperties(r) },
         layerData: this.layerData,
+        ...(this.visuals.length && { visuals: this.visuals }),
         objects: this.objects,
       },
       this.layers,
+      this.path,
+      this.layerIds,
       this.givenNames,
     );
   }
@@ -611,13 +704,13 @@ class MapImporter {
       const name = group.prefix + l.at("name").string();
       const where = `${this.name} layer "${name}"`;
       const type = l.at("type").oneOf(["tilelayer", "objectgroup", "imagelayer", "group"]);
-      if (type === "imagelayer") {
-        this.output.issues.add(where, "image layers were left out; use a Sprite or TilingSprite");
-        continue;
-      }
       this.importer.check(l, where, LAYER_FIELDS, LAYER_UNSUPPORTED);
       const state: GroupState = {
         prefix: type === "group" ? `${name}/` : name,
+        parallax: [
+          group.parallax[0] * number(l, "parallaxx", 1),
+          group.parallax[1] * number(l, "parallaxy", 1),
+        ],
         x: group.x + number(l, "offsetx"),
         y: group.y + number(l, "offsety"),
         tint: [
@@ -628,10 +721,32 @@ class MapImporter {
       };
       const data = readProperties(l);
       const layerName = type === "tilelayer" ? freeName(name, this.layers) : name;
+      const blend = text(l, "mode") || "normal";
+      if (type === "imagelayer" || blend !== "normal" || state.parallax.some((f) => f !== 1)) {
+        this.visuals.push({
+          layer: layerName,
+          layersBelow: this.layers.length,
+          parallax: state.parallax,
+          origin: [number(this.r, "parallaxoriginx"), number(this.r, "parallaxoriginy")],
+          blend,
+          offset: [state.x, state.y],
+          visible: state.visible,
+          tint: state.tint,
+          ...(type === "imagelayer" && {
+            image: this.output.texture(this.path, l.at("image").string()),
+            repeat: [flag(l, "repeatx"), flag(l, "repeaty")] as const,
+          }),
+        });
+      }
       if (type === "tilelayer") this.givenNames.set(layerName, name);
       if (text(l, "class") !== "") data["class"] = l.at("class").string();
       if (Object.keys(data).length > 0) this.layerData[layerName] = data;
-      if (type === "group") await this.readLayers(l.at("layers").list(), state);
+      if (type === "imagelayer")
+        this.output.issues.add(
+          where,
+          "image placement is recorded in visuals; use a Sprite or TilingSprite to display it",
+        );
+      else if (type === "group") await this.readLayers(l.at("layers").list(), state);
       else if (type === "tilelayer") await this.readTiles(l, layerName, where, state);
       else this.readObjects(l, name, where, state);
     }
@@ -659,6 +774,7 @@ class MapImporter {
     }
     const { x, y, tint, visible } = state;
     const empty = createLayer(name, this.target.path, { offsetX: x, offsetY: y, tint, visible });
+    this.layerIds.push(l.has("id") ? "id:" + l.at("id").integer(0) : "name:" + name);
     this.layers.push(cells.into(empty));
   }
 
@@ -673,10 +789,13 @@ class MapImporter {
       (gid & FLIPPED_DIAGONALLY ? TRANSPOSE : 0);
     if (hexagonal && gid & (FLIPPED_DIAGONALLY | ROTATED_120)) {
       transform &= ~TRANSPOSE;
-      this.output.issues.add(
-        where,
-        "a tile turned by a multiple of 60 degrees is not turned; add a picture for it",
-      );
+      if ((gid & (FLIPPED_DIAGONALLY | ROTATED_120)) === (FLIPPED_DIAGONALLY | ROTATED_120))
+        transform ^= FLIP_X | FLIP_Y;
+      else
+        this.output.issues.add(
+          where,
+          "a tile turned by a multiple of 60 degrees is not turned; add a picture for it",
+        );
     }
     const entry = this.tilesets.find((t) => t.first <= id);
     const cell = entry?.tiles.cell(id - entry.first, transform);
@@ -710,6 +829,39 @@ class MapImporter {
   ): ImportedObject {
     const id = String(o.at("id").integer(0));
     const where = `${layerAt} object ${id}`;
+    const template = o.has("template")
+      ? resolvePath(this.path, o.at("template").string())
+      : undefined;
+    if (template) {
+      const document = this.importer.open(template);
+      document.at("type").oneOf(["template"]);
+      const base = document.at("object");
+      if (base.has("template")) base.fail("a template cannot inherit another template");
+      const properties = new Map(
+        [...list(base, "properties"), ...list(o, "properties")].map((p) => [
+          p.at("name").string(),
+          p.value,
+        ]),
+      );
+      const merged = {
+        ...(base.value as Record<string, unknown>),
+        ...(o.value as Record<string, unknown>),
+        properties: [...properties.values()],
+      } as Record<string, unknown>;
+      delete merged.template;
+      if (base.has("gid") && !o.has("gid")) {
+        const ref = document.at("tileset");
+        const file = tilesetPath(template, ref.at("source").string());
+        const target = list(this.r, "tilesets").find(
+          (t) => t.has("source") && tilesetPath(this.path, t.at("source").string()) === file,
+        );
+        if (!target)
+          return ref.fail("template tile set " + file + " must be included in " + this.path);
+        const gid = base.at("gid").integer(1);
+        merged.gid = gid - ref.at("firstgid").integer(1) + target.at("firstgid").integer(1);
+      }
+      o = new DataReader(merged, where + " template " + template);
+    }
     this.importer.check(o, where, OBJECT_FIELDS, OBJECT_UNSUPPORTED);
     const diamond = this.grid.shape === "isometric" && this.grid.offset === undefined;
     // On isometric maps both axes of objects run along the grid, in units of the tile height.
@@ -754,6 +906,7 @@ class MapImporter {
     }
     return {
       layer,
+      ...(template && { template }),
       layersBelow: this.layers.length,
       id,
       name: text(o, "name"),

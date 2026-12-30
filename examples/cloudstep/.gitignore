@@ -1,0 +1,7 @@
+node_modules
+dist
+/releases/
+.takten
+.env
+.env.*
+!.env.example

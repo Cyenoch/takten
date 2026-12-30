@@ -2,8 +2,25 @@ import type { EntityId } from "@takten/ecs";
 import { Animations, animationPlugin, SkinnedMesh2D, spawnBone } from "@takten/animation";
 import { compileSkin } from "@takten/animation/documents";
 import type { PublishedAssets } from "@takten/build/runtime";
-import { AmbientLight2D, DirectionalLight2D, PointLight2D, SpriteNormal } from "@takten/light2d";
-import type { QualityTier } from "@takten/render";
+import {
+  AmbientLight2D,
+  DirectionalLight2D,
+  LightOccluder2D,
+  PointLight2D,
+  SpriteNormal,
+} from "@takten/light2d";
+import { Camera2D } from "@takten/camera";
+
+import {
+  defineShader,
+  Material,
+  RenderTarget2D,
+  SortGroup,
+  setUniforms,
+  shaderHandle,
+  targetTexture,
+  type QualityTier,
+} from "@takten/render";
 import { NineSlice, Sprite, TilingSprite } from "@takten/sprite";
 import {
   createLayer,
@@ -18,7 +35,7 @@ import {
   type TilemapLayer,
   type TileSetDef,
 } from "@takten/tilemap";
-import { addTransform, Transform2D } from "@takten/transform";
+import { addTransform, ChildOf, Transform2D } from "@takten/transform";
 import { Effect } from "effect";
 
 import { pixiSkinnedMeshes, pixiTilemap } from "../src/index";
@@ -400,10 +417,316 @@ async function cave(normals: boolean, size: readonly [number, number], options: 
   return { s, lamps };
 }
 
+const coverage = defineShader({
+  name: "coverage",
+  uniforms: { opacity: "float" },
+  fragment: "vec4 effect(vec2 uv) { return source(uv) * (map(uv).a * opacity); }",
+  wgsl: "fn effect(uv: vec2<f32>) -> vec4<f32> { return source(uv) * (map(uv).a * opacity); }",
+});
+
+async function lightCoverage(tier: QualityTier) {
+  const s = await makeApp(400, 300);
+  const { world, camera } = s;
+  s.render.setQuality(tier);
+  world.set(camera, Camera2D, { layerMask: 1 });
+  s.sprite("white", 200, 150, 400, 300);
+  world.add(world.spawn(), AmbientLight2D, { color: 0x101010 });
+  const lamp = (layerMask: number, energy: number) => {
+    const e = world.spawn();
+    addTransform(world, e, { x: 200, y: 150 });
+    world.add(e, PointLight2D, { range: 180, castShadows: true, layerMask, energy });
+  };
+  lamp(1, 1);
+  const wall = world.spawn();
+  addTransform(world, wall, { x: 260, y: 150 });
+  world.add(wall, LightOccluder2D, { pointCount: 4, points: [-10, -30, 10, -30, 10, 30, -10, 30] });
+  const sample = async (name: string) => {
+    const p = await shown(s, `wall-${tier}-${name}`);
+    return [p.at(300, 150), p.at(100, 150)];
+  };
+  const isolated = await sample("isolated");
+  const count = { low: 16, medium: 32, high: 64 }[tier];
+  for (let i = 0; i < count; i++) lamp(2, 2);
+  const flooded = await sample("flooded");
+  check(
+    `${tier}: ${count} hidden lamps preserve wall and open pixels`,
+    isolated[0]![0]! < isolated[1]![0]! / 2 && String(isolated) === String(flooded),
+    { isolated, flooded },
+  );
+  for (let i = 0; i < count; i++) {
+    const e = world.spawn();
+    addTransform(world, e, { x: 410, y: 150 });
+    world.add(e, PointLight2D, {
+      range: 180,
+      castShadows: true,
+      layerMask: 1,
+      energy: 2,
+      cone: Math.PI / 3,
+    });
+  }
+  const outward = await sample("outward");
+  check(
+    `${tier}: spotlights aimed away from the camera take no shadow rows`,
+    String(isolated) === String(outward),
+    { isolated, outward },
+  );
+  // Camera 2 keeps this layer in the shared draw list, outside camera 1.
+  const other = world.spawn();
+  addTransform(world, other, { x: 1400, y: 150 });
+  world.add(other, Camera2D, { layerMask: 2, order: -1 });
+  world.add(other, RenderTarget2D, {
+    texture: targetTexture(s.assets, "far"),
+    width: 128,
+    height: 128,
+  });
+  s.sprite("white", 1400, 150, 128, 128, 1);
+  world.set(camera, Camera2D, { layerMask: 3 });
+  const distant = await sample("distant");
+  check(
+    `${tier}: a receiver visible only to a different camera takes no shadow rows`,
+    String(isolated) === String(distant),
+    { isolated, distant },
+  );
+  await s.loseGpu();
+  const recovered = await sample("recovered");
+  check(
+    `${tier}: wall survives device recovery`,
+    String(isolated) === String(recovered),
+    recovered,
+  );
+  s.dispose();
+
+  const room = await makeApp(400, 300);
+  room.render.setQuality(tier);
+  suns(room);
+  const floor = room.sprite("pair", 200, 150, 256, 256);
+  room.world.add(floor, SpriteNormal, { texture: room.assets.texture("slopes") });
+  const front = room.sprite("white", 200, 150, 256, 128, 0, { zIndex: 1, visible: false });
+  room.world.add(front, Material, {
+    shader: shaderHandle(room.assets, coverage),
+    map: room.assets.texture("white"),
+  });
+  setUniforms(room.world, front, Material, coverage, { opacity: 0 });
+  const points = async (name: string) => {
+    const p = await shown(room, `coverage-${tier}-${name}`);
+    return [p.at(136, 150), p.at(264, 150)];
+  };
+  await Effect.runPromise(room.assets.whenLoaded());
+  await Effect.runPromise(room.render.prepare());
+  const hidden = await points("hidden");
+  room.world.set(front, Sprite, { alpha: 0, visible: true });
+  const zero = await points("zero");
+  room.world.set(front, Sprite, { alpha: 1 });
+  const shader = await points("shader");
+  check(
+    `${tier}: transparent material preserves both slopes`,
+    String(hidden) === String(zero) && String(hidden) === String(shader),
+    { hidden, zero, shader },
+  );
+  await room.loseGpu();
+  const restored = await points("restored");
+  check(
+    `${tier}: transparent foreground after recovery`,
+    String(hidden) === String(restored),
+    restored,
+  );
+
+  const group = room.world.spawn();
+  addTransform(room.world, group, { x: 0, y: 0 });
+  room.world.add(group, SortGroup, { alpha: 0.5, zIndex: 2 });
+  const member = () => {
+    const e = room.sprite("white", 200, 150, 256, 128);
+    room.world.relate(e, ChildOf, group);
+    return e;
+  };
+  member();
+  const single = await points("single");
+  const b = member();
+  const double = await points("double");
+  check(
+    `${tier}: two overlapping group members fade once`,
+    String(single) !== String(hidden) && String(single) === String(double),
+    { hidden, single, double },
+  );
+  room.world.add(b, Material, {
+    shader: shaderHandle(room.assets, coverage),
+    map: room.assets.texture("white"),
+  });
+  setUniforms(room.world, b, Material, coverage, { opacity: 1 });
+  const mixed = await points("group-material");
+  check(
+    `${tier}: a material and a plain group member fade once`,
+    String(single) === String(mixed),
+    { single, mixed },
+  );
+  room.world.set(group, SortGroup, { alpha: 0 });
+  // The reference uses the cutout as the sprite itself. The treatment reads it as a mask instead.
+  const frame = room.assets.texture("frame");
+  const white = room.assets.texture("white");
+  room.world.add(front, SpriteNormal, { texture: room.assets.texture("slopes") });
+  room.world.set(front, Transform2D, { rotation: 0.37 });
+  room.world.set(front, Sprite, { flipX: true });
+  for (const opacity of [0, 0.5, 1]) {
+    room.world.set(front, Material, { map: frame });
+    setUniforms(room.world, front, Material, coverage, { opacity });
+    const treated = (await shown(room, `edge-${tier}-${opacity}`)).all();
+    room.world.remove(front, Material);
+    room.world.set(front, Sprite, { texture: frame, alpha: opacity });
+    const expected = (await shown(room, `reference-${tier}-${opacity}`)).all();
+    let max = 0;
+    for (let i = 0; i < expected.length; i++)
+      max = Math.max(max, Math.abs(expected[i]! - treated[i]!));
+    check(`${tier}: rotated mirrored mask at ${opacity}`, max <= 1, { max });
+    room.world.set(front, Sprite, { texture: white, alpha: 1 });
+    room.world.add(front, Material, { shader: shaderHandle(room.assets, coverage) });
+  }
+  room.dispose();
+}
+
+async function emptyFirstLayer() {
+  for (const transparent of [false, true]) {
+    const s = await makeApp(400, 300, { transparent });
+    try {
+      const { world, camera } = s;
+      s.render.setQuality("low");
+      world.set(camera, Camera2D, { layerMask: 3, clearColor: transparent ? 0x444444 : 0 });
+      s.sprite("white", 200, 150, 360, 260, 1);
+      world.add(world.spawn(), AmbientLight2D, { color: 0x101010 });
+      const lamp = (layerMask: number, energy: number) => {
+        const e = world.spawn();
+        addTransform(world, e, { x: 200, y: 150 });
+        world.add(e, PointLight2D, { range: 300, castShadows: true, layerMask, energy });
+      };
+      lamp(2, 1);
+      const wall = world.spawn();
+      addTransform(world, wall, { x: 260, y: 150 });
+      world.add(wall, LightOccluder2D, {
+        pointCount: 4,
+        points: [-10, -30, 10, -30, 10, 30, -10, 30],
+      });
+      const isolated = (await shown(s, `isolated-${transparent}`)).at(300, 150);
+      for (let i = 0; i < 16; i++) lamp(1, 2);
+      const flooded = await shown(s, `empty-${transparent}`);
+      check(
+        `empty first layer over ${transparent ? "transparent" : "black"} clear`,
+        isolated[0]! < 30 && String(isolated) === String(flooded.at(300, 150)),
+        { isolated: isolated, flooded: flooded.at(300, 150) },
+      );
+      if (!transparent) {
+        world.set(camera, Camera2D, { clearColor: 0x444444 });
+        const coloured = await shown(s, "coloured");
+        check(
+          "opaque clear colour receives first-layer lights",
+          coloured.at(10, 150)[0]! > 68,
+          coloured.at(10, 150),
+        );
+      }
+    } finally {
+      s.dispose();
+    }
+  }
+}
+
+async function splitLighting() {
+  const s = await makeApp(800, 300);
+  const { world, camera: left } = s;
+  s.render.setQuality("low");
+  world.set(left, Camera2D, { viewportWidth: 0.5, layerMask: 1 });
+  world.set(left, Transform2D, { x: 200 });
+  const right = world.spawn();
+  addTransform(world, right, { x: 200, y: 150 });
+  world.add(right, Camera2D, {
+    viewportWidth: 0.5,
+    viewportX: 0.5,
+    rotation: Math.PI,
+    layerMask: 2,
+  });
+  const mini = world.spawn();
+  addTransform(world, mini, { x: 200, y: 150 });
+  world.add(mini, Camera2D, { layerMask: 4, zoom: 0.5 });
+  world.add(mini, RenderTarget2D, {
+    texture: targetTexture(s.assets, "mini"),
+    width: 200,
+    height: 150,
+  });
+  s.sprite("target:mini", 400, 75, 64, 64, 3);
+  world.add(world.spawn(), AmbientLight2D, { color: 0x101010 });
+  const foregrounds: EntityId[] = [];
+  for (let layer = 0; layer < 3; layer++) {
+    const receiver = s.sprite("white", 200, 150, 400, 300, layer);
+    world.add(receiver, SpriteNormal, { texture: s.assets.texture("slopes") });
+    const front = s.sprite("white", 200, 150, 400, 300, layer, { zIndex: 1 });
+    foregrounds.push(front);
+    world.add(front, Material, {
+      shader: shaderHandle(s.assets, coverage),
+      map: s.assets.texture("white"),
+    });
+    setUniforms(world, front, Material, coverage, { opacity: 0 });
+    // The last lamp is blue. Its spill behind the door identifies which equal-priority lamp lost its row.
+    for (let i = 0; i < 17; i++) {
+      const lamp = world.spawn();
+      addTransform(world, lamp, { x: 200, y: 150 });
+      world.add(lamp, PointLight2D, {
+        castShadows: true,
+        layerMask: 1 << layer,
+        range: 180,
+        energy: 0.06,
+        color: i === 16 ? 0x0000ff : 0xffff00,
+      });
+    }
+  }
+  const wall = world.spawn();
+  addTransform(world, wall, { x: 260, y: 150 });
+  world.add(wall, LightOccluder2D, { pointCount: 4, points: [-10, -30, 10, -30, 10, 30, -10, 30] });
+  const cameras = [left, right, mini];
+  const sample = async () => {
+    s.frame();
+    s.frame();
+    const p = await s.pixels();
+    return [
+      [p.at(290, 150), p.at(100, 150)],
+      [p.at(510, 150), p.at(700, 150)],
+      [p.at(450, 75), p.at(350, 75)],
+    ];
+  };
+  await Effect.runPromise(s.assets.whenLoaded());
+  for (const closed of [true, false, true]) {
+    world.set(wall, LightOccluder2D, { enabled: closed });
+    for (const e of foregrounds) world.set(e, Sprite, { visible: false });
+    const controls = [];
+    for (const [index, cam] of cameras.entries()) {
+      for (const c of cameras) world.set(c, Camera2D, { active: c === cam });
+      controls.push((await sample())[index]!);
+    }
+    for (const e of foregrounds) world.set(e, Sprite, { visible: true });
+    for (const direction of [1, -1]) {
+      cameras.forEach((cam, i) =>
+        world.set(cam, Camera2D, { active: true, order: direction * (i - 1) }),
+      );
+      const actual = await sample();
+      check(
+        `split views, closed=${closed}, order=${direction}`,
+        String(controls) === String(actual) &&
+          actual.every(
+            ([behind, open]) =>
+              open![0]! > 40 &&
+              (closed ? behind![0]! < 30 && behind![2]! > behind![0]! : behind![0]! > 40),
+          ),
+        { controls, actual },
+      );
+    }
+    if (!closed) await s.loseGpu();
+  }
+  s.dispose();
+}
+
 export const NORMAL_SUITES: Record<string, () => Promise<unknown>> = {
+  "light-coverage-empty": emptyFirstLayer,
+  "light-coverage-split": splitLighting,
   "normals-only-where-shown": onlyWhereShown,
   ...Object.fromEntries(
     (["low", "medium", "high"] as const).flatMap((tier) => [
+      [`light-coverage-${tier}`, () => lightCoverage(tier)],
       [`normals-tiles-${tier}`, () => tileTransforms(tier)],
       [`normals-cover-${tier}`, () => tilesCover(tier)],
       [`normals-pictures-${tier}`, () => pictureNormals(tier)],

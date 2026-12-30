@@ -161,9 +161,13 @@ export function createMaterialSync(context: PixiSyncContext): PixiSync {
           const node = nodes.get(entitySlot(e));
           // Also out of view, where tools still ask for its size.
           node.texture = texture;
+          node.ownerEntity = e;
+          node.ownerWorld = world === app.world ? "game" : "presentation";
+          node.textureHandle = handle;
           node.anchor.set(anchorX, anchorY);
           if (!drawList.show(node, e, s.layer, s.zIndex, m, Part.Sprite, reach)) continue;
           node.shade(def, map);
+          if (def.spriteBatch) drawList.mixSprites(s.layer);
           const written = readShaderParamsInto(world, e, Material, def, node.params);
           node.params.fill(0, written);
           node.time = time;
@@ -175,6 +179,8 @@ export function createMaterialSync(context: PixiSyncContext): PixiSync {
         }
         const node = meshNodes.get(entitySlot(e));
         node.mesh.ownerEntity = e;
+        node.mesh.ownerWorld = world === app.world ? "game" : "presentation";
+        node.mesh.textureHandle = handle;
         setLogicalBounds(node.mesh, orig.width, orig.height, anchorX, anchorY);
         node.update(
           [

@@ -1,0 +1,5 @@
+[fmt]
+printWidth = 100
+
+[test]
+preload = ["@takten/build/tsx-preload"]

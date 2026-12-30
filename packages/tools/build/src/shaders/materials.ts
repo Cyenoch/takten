@@ -32,6 +32,15 @@ const wave = `fn surfaceWave(dir: vec3<f32>, hit: vec3<f32>, elapsed: f32, power
   return vec4<f32>(offset, front, tail) * energy;
 }`;
 
+const outline = `fn spriteOutline(p: vec2<f32>, base: vec4<f32>, pixels: f32, ink: vec3<f32>) -> vec4<f32> {
+  let stepUv = max(pixels, 0.0) / max(uSize, vec2<f32>(1.0));
+  let dx = vec2<f32>(stepUv.x, 0.0);
+  let dy = vec2<f32>(0.0, stepUv.y);
+  let horizontal = max(source(saturate(p + dx)).a, source(saturate(p - dx)).a);
+  let vertical = max(source(saturate(p + dy)).a, source(saturate(p - dy)).a);
+  return base + vec4<f32>(ink, 1.0) * max(0.0, max(horizontal, vertical) - base.a);
+}`;
+
 const noise = `fn interference(p: vec3<f32>) -> f32 {
   return sin(p.x + sin(p.y)) + sin(p.y + sin(p.z)) + sin(p.z + sin(p.x));
 }`;
@@ -136,6 +145,9 @@ function materialSource(
         return "saturate(dot(" + values + "))";
       case "texture":
         return "map(" + values + ")";
+      case "outline":
+        helpers.add(outline);
+        return "spriteOutline(" + values + ")";
       case "refraction": {
         const mask = "saturate(" + ref("mask") + ")";
         return `source(${ref("uv")} + ${ref("offset")} * vec2<f32>(uSize.y / max(1.0, uSize.x), 1.0) * ${mask}) * ${mask}`;

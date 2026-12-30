@@ -11,6 +11,10 @@ export type BatchBreakReason =
   | "shader_change"
   | "blend_mode"
   | "texture_limit"
+  | "material_map"
+  | "instance_limit"
+  | "texture_sampling"
+  | "target_read"
   | "non_opaque_additive"
   | "material_over_16_floats"
   | "fading_group_filter"
@@ -715,6 +719,14 @@ export interface RenderPassRecord {
 }
 
 export interface BatchBreakRecord {
+  /** The first submitted sprite, when the draw belongs to an ECS sprite. */
+  readonly entity?: EntityId;
+  readonly world?: "game" | "presentation";
+  readonly texture?: number;
+  readonly material?: string;
+  readonly view?: RenderPassRecord["view"];
+  readonly sourceSlots?: number;
+  readonly ineligible?: "independent_program" | "parameter_capacity" | "target_read";
   readonly passId: string;
   readonly drawIndex: number;
   readonly reason: BatchBreakReason;

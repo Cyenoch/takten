@@ -15,7 +15,7 @@ import {
   type JsonValue,
   type ResolvedEntity,
 } from "@takten/scene";
-import { isFileKind, locate, type CommandCall } from "@takten/commands";
+import { assetIssueFor, isFileKind, locate, type CommandCall } from "@takten/commands";
 import * as stylex from "@stylexjs/stylex";
 import { useForm } from "@tanstack/react-form";
 import { useDebouncedValue } from "@tanstack/react-pacer";
@@ -668,8 +668,12 @@ const Card = memo(function Card({
     const value = valueOf(targets[0] as Target, field);
     const mixed = targets.some((target) => !jsonEqual(valueOf(target, field), value));
     const canReset = !live && lockOf(field) === null;
+    const assetIssue =
+      type.fields.get(field)?.kind === "asset" &&
+      assetIssueFor(editor.allDataKinds, `${type.name}.${field}`);
     return {
       label,
+      ...(assetIssue && { assetIssue }),
       titles: type.labels.get(field)?.enumTitles,
       value: mixed ? undefined : live ? shortened(value) : value,
       readOnly: live ? !edits?.canSet(type.name, field) : lockOf(field) !== null,

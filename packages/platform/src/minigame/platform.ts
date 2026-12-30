@@ -146,7 +146,12 @@ function classifyStorageError(message: string): StorageErrorReason {
   return "io";
 }
 
-function createStorage({ api, name }: MiniGameHost): PlatformStorage {
+// Layers over the same wx/tt API share a storage handle and therefore the same save semaphore.
+const storageByApi = new WeakMap<MiniGameApi, PlatformStorage>();
+
+function storageFor({ api, name }: MiniGameHost): PlatformStorage {
+  const existing = storageByApi.get(api);
+  if (existing) return existing;
   const call = <T>(
     action: string,
     run: (callbacks: HostCallbacks<T>) => void,
@@ -162,7 +167,7 @@ function createStorage({ api, name }: MiniGameHost): PlatformStorage {
       Effect.map(({ keys }) => keys),
     );
   const hasKey = (key: string) => listKeys().pipe(Effect.map((keys) => keys.includes(key)));
-  return {
+  const storage: PlatformStorage = {
     maxItemBytes: MINI_GAME_MAX_ITEM_BYTES,
     listKeys,
     get: Effect.fn("Platform.storage.get")(function* (key) {
@@ -203,6 +208,8 @@ function createStorage({ api, name }: MiniGameHost): PlatformStorage {
       ),
     ),
   };
+  storageByApi.set(api, storage);
+  return storage;
 }
 
 const TRIM_MEMORY_RUNNING_MODERATE = 5;
@@ -620,7 +627,7 @@ export function miniGamePlatform(host: MiniGameHost): Layer.Layer<Platform | Min
           startMotion: motion.start,
           stopMotion: motion.stop,
         },
-        storage: createStorage(host),
+        storage: storageFor(host),
         lifecycle,
         textInput: { open: textInput.open },
         audioInterruption: {

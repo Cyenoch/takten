@@ -84,6 +84,7 @@ export {
 } from "./map";
 export {
   feedNavigation,
+  TileGridWork,
   TileNavigation,
   tilemapGround,
   tilemapNavigationPlugin,

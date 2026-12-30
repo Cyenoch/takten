@@ -919,3 +919,63 @@ An editor project SHALL be able to register a support rule for authored spatial 
 - **WHEN** a user moves a common ancestor, enters Play with unsaved edits, exits and switches documents
 - **THEN** the visible support for the same input agrees between Edit and Play and the next document uses its own attachment plan
 - **AND** a late-loading visual uses its current support when it appears
+
+### Requirement: Layered character binding and weight editing
+
+An artist SHALL be able to arrange layered character art, bind bones visually, generate a fitted mesh and initial weights, paint and smooth locked or free influences, and inspect deformation at a chosen pose before saving.
+
+#### Scenario: Bend a painted elbow
+
+- **WHEN** an artist binds the upper and lower arm, locks the shoulder weights and smooths the elbow under a bent pose
+- **THEN** each weighted vertex has at most four normalized nonnegative influences, locked contributions remain intact and Play reproduces the saved pose
+
+#### Scenario: Cancel a failed rebind
+
+- **WHEN** replacement art changes the silhouette and removes a previously weighted part
+- **THEN** the editor identifies affected vertices and parts, previews remapping, preserves unaffected edits and restores the previous mesh, weights and pose on cancel or undo
+
+### Requirement: Fixed-step action trials
+
+An author SHALL start an isolated Play trial from a chosen actor, target, scene, seed and input sequence. A single step ruler SHALL expose collision and damage volumes, contact outcomes, motion, cancel windows, hit stop, knockback, events, camera and audio cues as supplied by the game.
+
+#### Scenario: Compare neighboring inputs
+
+- **WHEN** a strike reaches a moving dummy and an interrupt is tried one step before and at the first legal cancel step
+- **THEN** both trials show the actual decision, involved identities, displacement and feedback on the corresponding steps with absent game tracks marked unavailable
+
+#### Scenario: Return to a pose
+
+- **WHEN** an author scrubs a pose, runs a trial, pauses, seeks and exits
+- **THEN** pose edits stay silent, playback emits sound only while running and closing the trial restores the edited pose, original world and undo history
+
+### Requirement: Device frame attribution in the editor
+
+A selected host frame SHALL link to measured systems, corrections, passes, batch splits and first-use uploads, carrying source and lifetime identities where available. Replaying a frame SHALL keep the device observation distinct from local measurements.
+
+#### Scenario: Locate an expensive upload
+
+- **WHEN** a texture first appears in a split batch and its entity slot is later reused
+- **THEN** the selected trace opens the original resource revision, batch reason and recorded actor, with the corresponding replay step and no link to the replacement entity
+
+#### Scenario: Observe unavailable timing
+
+- **WHEN** a GPU result is missing, invalid or arrives after device recreation
+- **THEN** the inspector keeps CPU observations and shows the reason for unavailable GPU time without attributing a stale result to the new frame
+
+### Requirement: Side-by-side 2D surface inspection
+
+The material workspace SHALL expose typed controls and reusable presets and compare the same pose, light, occluder and camera across actual quality profiles with per-pass costs and visible fallback reasons.
+
+#### Scenario: Save an edited treatment
+
+- **WHEN** an artist varies a dissolve edge and light mask, compares three quality tiers and reopens the asset
+- **THEN** the accepted parameter bindings reproduce in Play, comparisons name each backend, pass, draw count and available timings and undo restores the prior look
+
+### Requirement: Standalone composition qualification
+
+A new independent 3D example SHALL expose editable planar effect layers, repeatable trigger sequences and load controls. Authors SHALL compare held editor samples against shipped playback using the same content, camera, time and quality.
+
+#### Scenario: Repeat an overload capture
+
+- **WHEN** an author solos and restores layers, replays the two-hit sequence, forces the budget limit and recreates the device
+- **THEN** captures identify selected layers and effective profiles, playback agrees at the held samples and teardown returns live effect resources to baseline

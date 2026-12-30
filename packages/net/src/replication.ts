@@ -805,10 +805,10 @@ class HostWorld extends WorldSession {
     this.isVisible = options.isVisible;
     this.isVisibleSpectator = options.isVisibleSpectator;
     this.resolvePeerAuth = options.resolvePeerAuth;
-    this.fenceEpoch = options.fenceEpoch ?? 1n;
+    this.fenceEpoch = options.fenceEpoch ?? BigInt(1);
     if (
       typeof this.fenceEpoch !== "bigint" ||
-      this.fenceEpoch < 1n ||
+      this.fenceEpoch < 1 ||
       this.fenceEpoch > MAX_UINT64
     ) {
       throw new RangeError(
@@ -1680,7 +1680,7 @@ class ClientWorld extends WorldSession {
       const fenceEpoch = r.u64();
       const roomIncarnation = r.text();
       r.end();
-      if (fenceEpoch === 0n) {
+      if (fenceEpoch === BigInt(0)) {
         throw new MalformedMessage("invalid fenceEpoch 0");
       }
       if (roomIncarnation.length === 0) {

@@ -21,6 +21,8 @@ import {
 import { astcFile } from "./astc";
 
 export type TextureFilter = "linear" | "nearest";
+/** The upload API receives a pixel source, independently of which sprite requested the image. */
+export const textureUploadOwners = new WeakMap<object, { owner: string; id: number }>();
 type ImageAlphaMode = "premultiply-alpha-on-upload" | "no-premultiply-alpha";
 
 interface LoadedImage {
@@ -180,6 +182,14 @@ export const createTextureLoader = (
             Effect.tap((loaded) =>
               Effect.sync(() => {
                 shared.source = loaded.source;
+                const { resource, uid } = loaded.source;
+                const owner = fetchUrl.split(/[?#]/, 1)[0]!;
+                if (owner && !owner.includes(":") && owner.length <= 512) {
+                  const pixels = Array.isArray(resource) ? resource : [resource];
+                  for (const image of pixels)
+                    if (image && typeof image === "object")
+                      textureUploadOwners.set(image, { owner, id: uid });
+                }
               }),
             ),
             Effect.onExit((exit) => Deferred.done(shared.deferred, exit)),

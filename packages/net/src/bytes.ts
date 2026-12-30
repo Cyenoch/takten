@@ -1,5 +1,5 @@
 /** Maximum unsigned 64-bit integer value (`2^64 - 1`). */
-export const MAX_UINT64 = 18446744073709551615n;
+export const MAX_UINT64 = /* @__PURE__ */ BigInt("18446744073709551615");
 
 /** A message from a peer does not follow the protocol. The peer is disconnected with this reason. */
 export class MalformedMessage extends Error {}
@@ -41,7 +41,7 @@ export class ByteWriter {
 
   /** Writes an unsigned 64-bit integer in little-endian byte order. */
   u64(value: bigint): this {
-    if (typeof value !== "bigint" || value < 0n || value > MAX_UINT64) {
+    if (typeof value !== "bigint" || value < 0 || value > MAX_UINT64) {
       throw new RangeError(`[net] u64 must be a bigint in 0n..${MAX_UINT64}, got ${String(value)}`);
     }
     const at = this.reserve(8);

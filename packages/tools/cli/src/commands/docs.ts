@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { join, relative } from "node:path";
 import { BuildServiceKey, bundleCode, loadAuthoring, withOneAuthoringEffect } from "@takten/build";
-import { builtinCommands, findDataKind, freeName } from "@takten/commands";
+import { builtinCommands, findDataKind, freeName, parseData } from "@takten/commands";
 import { modelTools } from "@takten/media/model-tools";
 import { entitiesOf, parseDocument } from "@takten/scene";
 import { dataSource } from "@takten/session/client";
@@ -76,8 +76,10 @@ async function writeProjectDocs(
     .flatMap((file) => {
       const kind = findDataKind(dataKinds, file);
       if (!kind) return [];
-      const source = dataSource(file, kind);
-      return [`- \`${file}\` (${kind.suffix}) via ${source.commands?.join(", ")}`];
+      const source = dataSource(file, kind, parseData(kind, projectFiles.read(file)!, file));
+      return [
+        `- \`${file}\` (${kind.suffix}) via ${source.commands?.join(", ")}${source.owner === file ? "" : " (source " + source.owner + ")"}`,
+      ];
     });
   const file = layouts[0];
   const editExample: string[] = [];

@@ -1,5 +1,5 @@
 import { utf8ByteLength } from "@takten/ecs";
-import { isFileKind, type CommandCall } from "@takten/commands";
+import { isFileKind, type CommandCall, type DataRoot } from "@takten/commands";
 import {
   compareKeys,
   fixedArrayEntries,
@@ -82,6 +82,7 @@ const styles = stylex.create({
 /** The value of one field, possibly of several entities at once. */
 export interface FieldBinding {
   readonly label: string;
+  readonly assetIssue?: (data: DataRoot | undefined) => string | undefined;
   /** Its names in code, for the tooltip. */
   readonly hint?: string;
   readonly unit?: string | null;
@@ -297,7 +298,7 @@ export function AssetField({
   none = t.components.noAsset,
 }: {
   readonly asset: string;
-  readonly field: ChoiceBinding & Pick<FieldBinding, "setNew">;
+  readonly field: ChoiceBinding & Pick<FieldBinding, "setNew" | "assetIssue">;
   /** By default every one of the kind. */
   readonly files?: readonly string[];
   /** The row that clears the field; null if there has to be a file. */
@@ -320,7 +321,13 @@ export function AssetField({
     const dims = imageDims ? `${imageDims.width} × ${imageDims.height}` : "";
     return [dims, folder].filter(Boolean).join(" · ") || ext;
   })();
-  const items = files ?? assetsOfKind(editor, asset);
+  const choices = files ?? assetsOfKind(editor, asset);
+  const { assetIssue } = field;
+  const items = assetIssue
+    ? choices.filter(
+        (name) => !assetIssue(editor.connection.state.data.get(editor.assetFileOf(name))),
+      )
+    : choices;
   const pathOf = ([file, ...others]: readonly string[]) =>
     (file !== undefined && others.length === 0 && editor.assetPathOf(file)) || "";
   const { isOver, handlers } = useFileDrop(
@@ -328,7 +335,10 @@ export function AssetField({
     (dropped) => field.set(pathOf(dropped)),
   );
   const { setNew } = field;
-  const templates = (setNew && !field.readOnly && kind?.create?.templates) || [];
+  const available = (setNew && !field.readOnly && kind?.create?.templates) || [];
+  const templates = assetIssue
+    ? available.filter((template) => !assetIssue(template.document))
+    : available;
   const canClear =
     none !== null && !field.readOnly && typeof field.value === "string" && field.value !== "";
   return (

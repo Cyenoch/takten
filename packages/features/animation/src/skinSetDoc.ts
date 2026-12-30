@@ -1,3 +1,4 @@
+import type { Sockets2D } from "./attachments";
 import { stringifyCanonical, type JsonObject } from "@takten/scene";
 
 import { parseJson } from "./clipDoc";
@@ -5,6 +6,7 @@ import { DocReader } from "./reader";
 
 /** What a part looks like. Everything it can name belongs together, so nothing is left of the set before. */
 export interface SkinSetPartDoc {
+  readonly sockets?: Sockets2D;
   /** null shows nothing. */
   readonly texture?: string | null;
   /** The point of the texture that sits on the part, as in `Sprite`. Default: 0.5. */
@@ -24,7 +26,15 @@ export function normalizeSkinSet(raw: unknown, file: string): SkinSetDoc {
   const reader = new DocReader(file);
   const doc = reader.section([], raw, ["parts"]);
   doc.map("parts", (path, _part, value) => {
-    const look = reader.section(path, value, ["texture", "anchorX", "anchorY", "skin"]);
+    const look = reader.section(path, value, ["texture", "anchorX", "anchorY", "skin", "sockets"]);
+    look.map("sockets", (at, id, raw) => {
+      if (!id || id === "__proto__") reader.fail(at, "expected a socket name");
+      const socket = reader.section(at, raw, ["x", "y", "rotation"]);
+      socket.number("x");
+      socket.number("y");
+      socket.number("rotation", 0);
+      return socket.out;
+    });
     if (look.source["texture"] === null) look.out["texture"] = null;
     else if (look.has("texture")) look.text("texture");
     if (look.has("skin")) look.text("skin");
@@ -34,7 +44,8 @@ export function normalizeSkinSet(raw: unknown, file: string): SkinSetDoc {
         look.fail(key, "belongs to the texture of a sprite");
       }
     }
-    if (!look.has("texture") && !look.has("skin")) look.fail("texture", "expected a texture");
+    if (!look.has("texture") && !look.has("skin") && !look.out["sockets"])
+      look.fail("texture", "expected a texture, skin or sockets");
     return look.out;
   });
   if (!doc.out["parts"]) doc.fail("parts", "must not be empty");

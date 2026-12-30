@@ -17,8 +17,7 @@ import {
 } from "@takten/tilemap";
 import { addTransform, Transform2D } from "@takten/transform";
 
-// By path: no game sets it, so the package does not export it.
-import { NORMAL_SCALE } from "../../../packages/backends/render-pixi/src/lights";
+import { NORMAL_SCALE } from "@takten/render-pixi/testing/device";
 import { Display } from "./display";
 import { HOST_LIMIT, within } from "./limit";
 import { quantile, type Result } from "./results";

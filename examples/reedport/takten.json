@@ -1,0 +1,9 @@
+{
+  "name": "reedport",
+  "i18n": {
+    "dir": "locales",
+    "source": "en",
+    "locales": ["zh-CN"],
+    "module": "src/messages.ts"
+  }
+}

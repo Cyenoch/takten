@@ -244,6 +244,8 @@ export interface PlatformInput {
 export const MINI_GAME_MAX_ITEM_BYTES = 1024 * 1024;
 
 export interface PlatformStorage {
+  /** Exclusive access across independent handles to this storage. Abort cancels a queued request. */
+  withLock?(name: string, task: () => Promise<void>, signal: AbortSignal): Promise<void>;
   /** Upper bound for one UTF-8 value, when known. */
   readonly maxItemBytes?: number;
   /** A snapshot of logical keys, in host order. */

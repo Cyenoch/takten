@@ -77,6 +77,17 @@ export interface DataKind {
    * format with big files should return the parts that are `===` in `previous`, which is canonical, as they are.
    */
   normalize(raw: unknown, file: string, previous?: DataRoot): DataRoot;
+  /** Check each normalized authoring step, including those inside a batch. Disk refreshes bypass this check. */
+  checkWrite?(
+    file: string,
+    before: DataRoot | undefined,
+    after: DataRoot | undefined,
+    command: string,
+  ): void;
+  /** Commands reserved for externally owned documents. */
+  readonly importCommands?: readonly string[];
+  /** The external source and explicit editing routes for an imported document. */
+  importSource?(data: DataRoot): { owner: string; commands: readonly string[] } | undefined;
   /** The text of the file. */
   serialize(data: DataRoot): string;
   /** Project the registry for a particular editable revision without changing the build registry. */
@@ -92,6 +103,10 @@ export interface DataKind {
   renameName?(data: DataRoot, names: string, from: string, to: string): DataRoot;
   /** For formats that name other files; see `asset.rename` and `assetUses`. */
   assets?(data: DataRoot): readonly DataAsset[];
+  /** Whether a component field (e.g. Component.asset) can consume this revision or template. */
+  readonly assetIssues?: Readonly<
+    Record<string, (data: DataRoot | undefined) => string | undefined>
+  >;
   /** Capture removed identifiers per step. Check their users only after the entire edit is normalized. */
   removalCheck?(before: DataRoot, after: DataRoot | undefined): RemovalCheck | undefined;
   /** Validate a changed file and its consumers against the normalized transaction, including undo. */
@@ -118,6 +133,15 @@ export interface DataKind {
   readonly rowOrdered?: boolean;
   /** Editing commands guaranteed by this format alone; derived automatically by sessions, editor, CLI and MCP. */
   readonly commands?: readonly Command[];
+}
+
+/** Rules shared by the asset picker and committed scene references. */
+export function assetIssueFor(kinds: readonly DataKind[], field: string) {
+  for (const kind of kinds) {
+    const check = kind.assetIssues?.[field];
+    if (check) return check;
+  }
+  return undefined;
 }
 
 const registries = new WeakMap<

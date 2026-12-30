@@ -122,13 +122,22 @@ export function generateJsonSchema(kind: "scene" | "prefab", registry: Component
     },
     ["sources"],
   );
+  const placement = object(
+    {
+      kind: { enum: ["map", "scatter"] },
+      source: { type: "string", minLength: 1 },
+      id: { type: "string", pattern: ID },
+      baseline: { type: "object" },
+    },
+    ["kind", "source", "id", "baseline"],
+  );
   const layer: Schema = {
     overrides: map(ENTITY_PATH, object(authored("override"))),
     added: map(ENTITY_PATH, {
       anyOf: [
         object(authored("full")),
         object({ parent: ENTITY, domain, ...authored("full") }, ["parent"]),
-        object({ parent: ENTITY, prefab, ...layerRefs() }, ["parent", "prefab"]),
+        object({ parent: ENTITY, prefab, placement, ...layerRefs() }, ["parent", "prefab"]),
       ],
     }),
     removed: map(ENTITY_PATH, {
@@ -139,7 +148,7 @@ export function generateJsonSchema(kind: "scene" | "prefab", registry: Component
   const entities = map(ID, {
     anyOf: [
       object({ parent: ENTITY, domain, ...authored("full") }),
-      object({ parent: ENTITY, prefab, ...layerRefs() }, ["prefab"]),
+      object({ parent: ENTITY, prefab, placement, ...layerRefs() }, ["prefab"]),
     ],
   });
   const ui = map(

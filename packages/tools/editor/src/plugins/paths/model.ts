@@ -1,3 +1,4 @@
+import { Assets } from "@takten/assets";
 import type { EntityId } from "@takten/ecs";
 import type { CommandCall, DataRoot } from "@takten/commands";
 import {
@@ -9,11 +10,17 @@ import {
   type Mat2d,
   type Vec2,
 } from "@takten/math";
-import { PathFollow, Paths, type PathDef, type PathMarker } from "@takten/path";
+import {
+  PathFollow,
+  Paths,
+  type PathDef,
+  type PathMarker,
+  type TerrainProfile,
+} from "@takten/path";
 import { setHandle, splitPath } from "@takten/path/edit";
 import { own } from "@takten/scene";
 
-import type { DataValueName, ShownWorld } from "../../client/api";
+import type { DataValueName, EditorService, ShownWorld } from "../../client/api";
 import { paths as words } from "../../client/messages/paths";
 
 /** Resolves the active `Curve2d` for a `PathFollow` entity, returning `null` once its `.path.json` has been removed. */
@@ -28,16 +35,11 @@ export function curveForEntity(shown: ShownWorld, entity: EntityId): Curve2d | n
     if (paths.isRemoved(handle)) return null;
   }
   // A file that is still loading, or is not saved yet, is taken from the session below.
-  const open = shown.editor.document;
-  if (open.kind !== "ok") return null;
-  for (const id of shown.selection) {
-    const follow = own(open.resolved.entities.get(id)?.components ?? {}, "PathFollow");
-    const assetPath = typeof follow?.["path"] === "string" ? follow["path"] : "";
-    if (assetPath === "") continue;
-    const raw = shown.editor.connection.state.data.get(shown.editor.assetFileOf(assetPath));
-    if (isPathDef(raw)) return bakedCurve(raw);
-  }
-  return null;
+  const assets = shown.app.tryGet(Assets);
+  if (!handle || !assets) return null;
+  const file = shown.editor.assetFileOf(assets.nameOf(handle));
+  const raw = shown.editor.connection.state.data.get(file);
+  return isPathDef(raw) ? bakedCurve(raw) : null;
 }
 
 export const PATH_SUFFIX = ".path.json";
@@ -49,6 +51,77 @@ export const NEW_PATH: PathDef = {
     { x: 160, y: 0 },
   ],
 };
+
+export type PathComponent = "PathFollow" | "PathTerrain2D";
+
+export function entityPath(editor: EditorService, entityId: string, component: PathComponent) {
+  const open = editor.document;
+  if (open.kind !== "ok" || open.live) return null;
+  const fields = own(open.resolved.entities.get(entityId)?.components ?? {}, component);
+  if (!fields) return null;
+  const assetPath = typeof fields["path"] === "string" ? fields["path"] : "";
+  const file = assetPath ? editor.assetFileOf(assetPath) : null;
+  const data = file && editor.connection.state.data.get(file);
+  return {
+    component,
+    openFile: open.file,
+    entityId,
+    assetPath,
+    file,
+    path: isPathDef(data) ? data : null,
+  };
+}
+
+const hill: PathDef = {
+  points: [
+    { x: -144, y: 24 },
+    { x: -100, y: -8, out: { x: 28, y: -21 } },
+    { x: 0, y: -40, in: { x: -54, y: 0 }, out: { x: 54, y: 0 } },
+    { x: 100, y: -8, in: { x: -28, y: -21 } },
+    { x: 144, y: 24 },
+  ],
+  terrain: { kind: "hill", width: 16, baseY: 96 },
+};
+
+export const TERRAIN_TEMPLATES = {
+  hill,
+  road: {
+    points: hill.points,
+    terrain: { kind: "road", width: 28, endWidth: 48, cap: "round" },
+  },
+  bank: {
+    closed: true,
+    points: [
+      { x: -142, y: 12, in: { x: 0, y: 50 }, out: { x: 0, y: -52 } },
+      { x: -38, y: -74, in: { x: -52, y: 0 }, out: { x: 52, y: 0 } },
+      { x: 134, y: -12, in: { x: 0, y: -54 }, out: { x: 0, y: 52 } },
+      { x: 32, y: 82, in: { x: 54, y: 0 }, out: { x: -56, y: 0 } },
+    ],
+    terrain: { kind: "bank", width: 16, joint: "round" },
+  },
+} satisfies Record<TerrainProfile["kind"], PathDef>;
+
+/** Change topology with the profile in one write, keeping settings shared by both surfaces. */
+export function terrainPath(path: PathDef, kind: TerrainProfile["kind"]): PathDef {
+  const { terrain, closed: _closed, ...source } = path;
+  if (terrain?.kind === kind) return path;
+  const shared = terrain && {
+    ...(terrain.repeat !== undefined && { repeat: terrain.repeat }),
+    ...(terrain.joint && { joint: terrain.joint }),
+    ...(terrain.area !== undefined && { area: terrain.area }),
+    ...(terrain.solid !== undefined && { solid: terrain.solid }),
+  };
+  const width = terrain?.width ?? (kind === "road" ? 32 : 16);
+  if (kind === "bank") return { ...source, closed: true, terrain: { kind, width, ...shared } };
+  const cap = terrain && terrain.kind !== "bank" && terrain.cap;
+  const open = { width, ...shared, ...(cap && { cap }) };
+  if (kind === "road") return { ...source, terrain: { kind, ...open } };
+  const bottom = path.points.reduce(
+    (y, pt) => Math.max(y, pt.y + Math.max(0, pt.in?.y ?? 0, pt.out?.y ?? 0)),
+    -Infinity,
+  );
+  return { ...source, terrain: { kind, ...open, baseY: bottom + 72 } };
+}
 
 /** Pixels. Shorter segments omit curve-handle stubs so handles never crowd each other. */
 export const LEAST_STUB_EDGE = 64;
@@ -259,6 +332,23 @@ export function freeCopyFile(file: string, isTaken: (candidate: string) => boole
 /** Human-readable name of a value inside a `.path.json` file, for the history panel and conflict resolver. */
 export function pathValueName(path: readonly string[]): DataValueName {
   const [section, index, field, axis] = path;
+  if (section === "terrain") {
+    switch (index) {
+      case "width":
+      case "endWidth":
+      case "repeat":
+      case "baseY":
+        return { title: words[index], unit: "px" };
+      case "kind":
+      case "joint":
+      case "cap":
+      case "area":
+      case "solid":
+        return { title: words[index] };
+      default:
+        return { title: words.terrain };
+    }
+  }
   if (section === "closed") return { title: words.history.closed };
   if (section === "points" && index !== undefined) {
     const label = words.history.point(Number(index) + 1);

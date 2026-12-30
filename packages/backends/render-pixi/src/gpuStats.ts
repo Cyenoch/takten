@@ -96,13 +96,17 @@ export class GpuFrameCounter extends FrameCounter {
       },
     );
     this.before(queue, "writeTexture", (_to, data: ArrayBufferView) => {
-      this.uploadBytes += data.byteLength;
+      this.uploaded(data, data.byteLength);
     });
     this.before(
       queue,
       "copyExternalImageToTexture",
-      (_from, { texture }: GPUCopyExternalImageDestInfo, size: GPUExtent3D) => {
-        this.uploadBytes += areaOf(size) * bytesPerPixel(texture.format);
+      (
+        { source }: GPUCopyExternalImageSourceInfo,
+        { texture }: GPUCopyExternalImageDestInfo,
+        size: GPUExtent3D,
+      ) => {
+        this.uploaded(source, areaOf(size) * bytesPerPixel(texture.format));
       },
     );
     // Encoders and passes live for one frame, so what stands in front of them goes with them.

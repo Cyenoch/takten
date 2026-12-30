@@ -1,3 +1,4 @@
+export { decodeDeviceTrace, deviceReplayAt, DEVICE_PROTOCOL, DEVICE_ROUTE } from "./deviceProtocol";
 export {
   EntityRefTracker,
   formatEntityRef,

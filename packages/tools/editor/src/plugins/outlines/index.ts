@@ -75,7 +75,7 @@ const camera: EntityOutline = {
   component: "Camera2D",
   always: true,
   outlines(viewport, entity) {
-    const view = gameCameraView(viewport.app, entity, viewport.editor.project.viewSize);
+    const view = gameCameraView(viewport.app.world, entity, viewport.editor.project.viewSize);
     const { x: left, y: top, width, height } = view.viewport;
     const corners = boxAround(left + width / 2, top + height / 2, width / 2, height / 2);
     const frame = Array.from({ length: 4 }, (_, i) =>

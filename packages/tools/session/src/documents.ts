@@ -149,9 +149,9 @@ export class ProjectDocuments {
 
   get catalog(): SessionCatalog {
     const sources = { ...this.codeSources };
-    for (const file of this.session.data.keys()) {
+    for (const [file, data] of this.session.data) {
       const format = this.session.kindOf(file);
-      if (format) sources[file] = dataSource(file, format);
+      if (format) sources[file] = dataSource(file, format, data);
     }
     const { registry } = this.session;
     if (this.definitions.registry !== registry)

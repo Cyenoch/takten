@@ -1,3 +1,21 @@
+import { Camera2D } from "@takten/camera";
+import { type PathDef, Paths, pathPlugin, PathTerrain2D, pathTerrainPlugin } from "@takten/path";
+import {
+  BodyType,
+  CharacterController2D,
+  CharacterMotor2D,
+  Collider2D,
+  RigidBody2D,
+  Velocity2D,
+  circle,
+  driveMotor2D,
+  physics2dPlugin,
+} from "@takten/physics2d";
+import { box2dPhysics2d } from "@takten/physics2d-box2d";
+import { shapesPlugin } from "@takten/shapes";
+import hill from "../../../features/path/fixtures/hill.path.json";
+import bank from "../../../features/path/fixtures/bank.path.json";
+import road from "../../../features/path/fixtures/road.path.json";
 import { CORRIDOR, DOOR, FLOOR, orThrow, roomsAndCorridors, WALL } from "@takten/procgen";
 import { createNoise } from "@takten/procgen/noise";
 import {
@@ -11,6 +29,7 @@ import {
   CHUNK_SIZE,
   createLayer,
   createTileSet,
+  EMPTY,
   packCell,
   spawnTilemap,
   stampPattern,
@@ -24,10 +43,10 @@ import {
   type TilemapGenerator,
   type TileSetDef,
 } from "@takten/tilemap";
-import { Transform2D } from "@takten/transform";
+import { addTransform, Transform2D } from "@takten/transform";
 import { Effect } from "effect";
 
-import { pixiTilemap } from "../src/index";
+import { pixiShapes, pixiTilemap } from "../src/index";
 import { TERRAIN_COLORS, TERRAIN_EDGE, TERRAIN_SIDES } from "./images";
 import { check, shots } from "./report";
 import { makeApp } from "./scene";
@@ -188,7 +207,172 @@ async function noiseWorld() {
   );
 }
 
+async function finiteEdits() {
+  const s = await makeApp(64, 32, { plugins: [tilemapPlugin(), pixiTilemap()] });
+  try {
+    const maps = s.app.get(Tilemaps);
+    const tileset = maps.defineTileSet(TILES);
+    const map = maps.define({
+      layers: [{ name: "floor", tileset, chunks: { "0,0": ["2*2:0,0"] } }],
+    });
+    await Effect.runPromise(s.assets.whenLoaded());
+    const layer = spawnTilemap(s.app, { map }).layers[0]!;
+    const sample = async () => {
+      s.frame();
+      const picture = await s.pixels();
+      return [8, 24, 40, 56].map((x) => picture.at(x, 8).slice(0, 3).join()).join(" ");
+    };
+    const yellow = packCell({ source: 2, column: 0, row: 0 });
+    const initial = await sample();
+    const before = s.world.snapshot();
+    maps.setCell(layer, 2, 0, yellow);
+    const expanded = await sample();
+    maps.setCell(layer, 0, 0, EMPTY);
+    const shifted = await sample();
+    s.world.restore(before);
+    const restored = await sample();
+    check(
+      "finite tiles follow expansion, erasure and restore",
+      initial === "255,255,0 255,255,0 0,0,0 0,0,0" &&
+        expanded === "255,255,0 255,255,0 255,255,0 0,0,0" &&
+        shifted === "0,0,0 255,255,0 255,255,0 0,0,0" &&
+        restored === initial,
+      { initial, expanded, shifted, restored },
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
+async function crossBank() {
+  const s = await makeApp(320, 160, {
+    plugins: [
+      pathPlugin(),
+      shapesPlugin(),
+      pixiShapes(),
+      physics2dPlugin({ backend: box2dPhysics2d(), motors: true, settings: { gravityY: 720 } }),
+      pathTerrainPlugin,
+    ],
+  });
+  const { world, app } = s;
+  try {
+    const paths = app.get(Paths);
+    const ground = [hill, bank, road].map((def, i) => {
+      const id = world.spawn();
+      addTransform(world, id);
+      world.add(id, PathTerrain2D, {
+        path: paths.replacePath(["hill", "bank", "road"][i] + ".path.json", def as PathDef),
+        fillTint: i === 2 ? 0x284764 : 0x175647,
+        edgeTint: 0x81dc98,
+        edgeTexture: s.assets.texture("halves"),
+      });
+      return id;
+    });
+    const actor = s.sprite("white", 16, 102.5, 10, 10, 1, { tint: 0xffc560 });
+    world.add(actor, RigidBody2D, { type: BodyType.Kinematic });
+    world.add(actor, Collider2D, circle(5));
+    world.add(actor, Velocity2D, {});
+    world.add(actor, CharacterController2D, {});
+    world.add(actor, CharacterMotor2D, { jumpSpeed: 210 });
+    const generation = world.getField(actor, CharacterMotor2D, "generation");
+    await Effect.runPromise(s.assets.whenLoaded());
+    const walk = (jump = false) => {
+      driveMotor2D(world, actor, generation, { x: 144, y: 0, jump });
+      app.step();
+    };
+    let lostGround = 0;
+    let stalls = 0;
+    for (let i = 0; i < 59; i++) {
+      const x = world.getField(actor, Transform2D, "x");
+      walk();
+      if (world.getField(actor, Transform2D, "x") <= x) stalls++;
+      if (i > 1 && world.getField(actor, CharacterController2D, "ground") !== ground[0])
+        lostGround++;
+    }
+    const start = world.getField(actor, Transform2D, "x");
+    const before = world.snapshot();
+    async function jump(zoom: number, quality: "low" | "high") {
+      s.render.setQuality(quality);
+      world.setField(s.camera, Camera2D, "zoom", zoom);
+      let landing = 0;
+      let air = 0;
+      let actorPixels = 0;
+      for (let i = 1; i <= 45; i++) {
+        walk(i === 1);
+        if (!world.getField(actor, CharacterController2D, "grounded")) air++;
+        if (!landing && world.getField(actor, CharacterController2D, "ground") === ground[1])
+          landing = i;
+        if (i === 18 || i === 45) {
+          app.frame(0);
+          const pixels = await s.pixels();
+          shots["bank-" + quality + "-" + i] = pixels.png;
+          const x = Math.round(160 + (world.getField(actor, Transform2D, "x") - 160) * zoom);
+          const y = Math.round(80 + (world.getField(actor, Transform2D, "y") - 80) * zoom);
+          if (pixels.at(x, y).slice(0, 3).join() === "255,197,96") actorPixels++;
+        }
+      }
+      world.setField(s.camera, Camera2D, "zoom", 1);
+      app.step();
+      return {
+        landing,
+        air,
+        actorPixels,
+        hash: world.stateHash(),
+        x: world.getField(actor, Transform2D, "x"),
+        y: world.getField(actor, Transform2D, "y"),
+      };
+    }
+    const first = await jump(1, "low");
+    world.restore(before);
+    const second = await jump(1.2, "high");
+    const corner = world.spawn();
+    addTransform(world, corner, { y: 24 });
+    world.add(corner, PathTerrain2D, {
+      path: paths.define({
+        points: [
+          { x: 0, y: 0 },
+          { x: 100, y: 0 },
+          { x: 100, y: 100 },
+        ],
+        terrain: { kind: "road", width: 16, repeat: 32 },
+      }),
+      fillTexture: s.assets.texture("halves"),
+      zIndex: 5,
+    });
+    s.frame();
+    const picture = await s.pixels();
+    shots["bank-miter"] = picture.png;
+    const samples = [
+      [88, 24],
+      [95, 28],
+      [96, 29],
+      [100, 44],
+    ].map(([x, y]) => picture.at(x!, y!).slice(0, 3).join());
+    check(
+      "the two sides of the miter share the red half of the repeat",
+      samples.join(" ") === "0,255,0 255,0,0 255,0,0 0,255,0",
+      samples,
+    );
+    check(
+      "character crosses the hill and lands on the same bank after zoom, quality change and rollback",
+      !stalls &&
+        !lostGround &&
+        first.actorPixels === 2 &&
+        second.actorPixels === 2 &&
+        first.air > 10 &&
+        first.landing > 0 &&
+        first.landing === second.landing &&
+        first.hash === second.hash,
+      { start, stalls, lostGround, first, second },
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
 export const PROCGEN_SUITES: Record<string, () => Promise<unknown>> = {
+  "procgen-finite-edits": finiteEdits,
+  "procgen-curve-bank": crossBank,
   "procgen-dungeon": dungeon,
   "procgen-noise": noiseWorld,
 };

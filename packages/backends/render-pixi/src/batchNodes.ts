@@ -114,6 +114,8 @@ export class ColorMesh extends Mesh<MeshGeometry, Shader> implements BatchEffect
   wrapY = 0;
   /** Entity ID and custom shader metadata for on-demand frame diagnostics (zero allocation in steady state). */
   ownerEntity = 0;
+  ownerWorld?: "game" | "presentation";
+  textureHandle?: number;
   customShaderDef: ShaderDef | undefined;
   /** Runs during `UiClipMeshPipe.execute` after `updateRenderGroupTransforms`, keeping clip uniforms frame-accurate. */
   onUiClipExecute: ((tick: number) => void) | undefined;

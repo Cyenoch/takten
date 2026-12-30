@@ -1,25 +1,62 @@
 import { DataError, DataReader } from "@takten/assets";
 
+import { hashString } from "@takten/math";
+import { canonicalJson } from "../json";
 import { EMPTY, formatCell, parseCell } from "../cell";
 import { readPattern } from "../edit";
 import { readTileSet } from "../readTileset";
 import { hasTile } from "../tileset";
-import type { PatternDef, RuleSetDef, TileDef, TileSetDef } from "../tilesetDef";
+import type { PatternDef, RuleSetDef, TileDef, TileSetDef, TileSetImport } from "../tilesetDef";
 import type { IssueList } from "./builder";
 
 /** What somebody sets in the editor, and the import therefore never does. */
-export interface EditorOwned {
+interface EditorOwned {
   readonly parts: readonly (keyof TileSetDef)[];
   readonly tile: readonly (keyof TileDef)[];
 }
 
 /** Neither Tiled nor LDtk knows these. */
-export const ALWAYS_OWNED: EditorOwned = {
+const ALWAYS_OWNED: EditorOwned = {
   parts: ["occlusion", "areas", "patterns"],
   tile: ["tint", "zIndex", "ySortOffset", "occlusion", "area"],
 };
 
+export const ownership: Record<TileSetImport["format"], EditorOwned> = {
+  tiled: {
+    parts: [...ALWAYS_OWNED.parts, "rules"],
+    tile: [...ALWAYS_OWNED.tile, "size", "alternatives"],
+  },
+  ldtk: {
+    parts: [...ALWAYS_OWNED.parts, "terrains"],
+    tile: [...ALWAYS_OWNED.tile, "size", "collision", "weight", "animation", "terrain"],
+  },
+};
 type Json = Record<string, unknown>;
+
+/** Fingerprint precisely the part of the normalized document that reimport will rebuild. */
+export function sourceFingerprint(
+  def: TileSetDef,
+  origin: Omit<TileSetImport, "baseline">,
+): number {
+  const { imported: _, collision: _layers, ...rest } = def;
+  const out = structuredClone(rest) as unknown as Json;
+  const owned = ownership[origin.format];
+  for (const part of owned.parts) delete out[part];
+  for (const { path } of editsOf(def, owned, (id) =>
+    origin.markers.includes(id) ? "solid" : undefined,
+  )) {
+    if (path[0] !== "sources") continue;
+    removeAt(out, path);
+    if (path.length === 6 && Object.keys(objectAt(out, path.slice(0, 5))).length === 0)
+      removeAt(out, path.slice(0, 5));
+  }
+  for (const [id, source] of Object.entries(out.sources as Record<string, Json>)) {
+    if (origin.localTextures.includes(Number(id))) delete source.texture;
+    for (const key of Object.keys(source.tiles ?? {}))
+      dropEmpty(out, ["sources", id, "tiles", key]);
+  }
+  return hashString(canonicalJson(out));
+}
 
 /** Something that was set in the editor: where, and what to call the place. */
 interface Edit {
@@ -186,7 +223,7 @@ function dropInvalid(out: Json, kept: readonly Edit[], lost: IssueList): TileSet
 
 /** A tile whose only edit was taken out may not exist in the atlas either. */
 function dropEmpty(out: Json, path: readonly string[]): void {
-  if (path[0] !== "sources" || path.length < 4) return;
+  if (path[0] !== "sources" || path.length < 3) return;
   if (Object.keys(objectAt(out, path)).length > 0) return;
   removeAt(out, path);
   dropEmpty(out, path.slice(0, -1));

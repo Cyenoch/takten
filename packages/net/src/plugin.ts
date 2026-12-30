@@ -48,6 +48,8 @@ export interface NetConfig extends Required<Omit<NetOptions, "history">> {
   seatsAlone: number | undefined;
   /** Runs steps again with `run`. Presentation can look at the World before and after. */
   correct: (run: () => void) => void;
+  /** Profiler observers are scoped to an active measurement, outside the World. */
+  readonly corrections: Set<(steps: number, ms: number) => void>;
   /** The World continues from a state of the host, which has nothing to do with the one before. */
   loaded: () => void;
   readonly finalEvents: FinalEvents;
@@ -154,6 +156,7 @@ export function netPlugin(options: NetOptions): Plugin {
               ].join("/"),
               seatsAlone: undefined,
               correct: (run) => run(),
+              corrections: new Set(),
               loaded: () => {},
               finalEvents: new FinalEvents(app),
             };

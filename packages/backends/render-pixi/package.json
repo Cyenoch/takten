@@ -9,6 +9,10 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./testing/device": {
+      "types": "./src/testing.ts",
+      "default": "./src/testing.ts"
     }
   },
   "dependencies": {
@@ -39,6 +43,7 @@
     "@takten/build": "workspace:*",
     "@takten/i18n": "workspace:*",
     "@takten/media": "workspace:*",
+    "@takten/path": "workspace:*",
     "@takten/physics2d": "workspace:*",
     "@takten/physics2d-box2d": "workspace:*",
     "@takten/procgen": "workspace:*",

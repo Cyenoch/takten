@@ -1,6 +1,6 @@
 import { Assets, assetsPlugin, type AssetsApi } from "@takten/assets";
 import { buildApp, createApp, type App, type FrameClock } from "@takten/core";
-import type { I18n } from "@takten/i18n";
+import { PSEUDO_LOCALE, type I18n } from "@takten/i18n";
 import {
   Platform,
   type DisplayMetrics,
@@ -26,6 +26,7 @@ import { presentationTweensPlugin, tweenPlugin } from "@takten/tween";
 import {
   defineUiPreview,
   inspect,
+  signal,
   ThemeProvider,
   UiApi,
   uiPlugin,
@@ -61,7 +62,7 @@ export {
   type UiPreviewStateFactory,
 };
 
-export type UiPreviewPresetId = "desktop" | "fullhd" | "portrait" | "custom";
+export type UiPreviewPresetId = "desktop" | "fullhd" | "portrait" | "narrow" | "rotated" | "custom";
 
 export interface UiPreviewSafeAreaInsets {
   readonly top: number;
@@ -82,6 +83,8 @@ export interface UiPreviewViewportPreset {
   readonly width: number;
   readonly height: number;
   readonly defaultSafeArea: UiPreviewSafeAreaInsets;
+  readonly devicePixelRatio?: number;
+  readonly capsule?: Viewport["occluded"][number];
 }
 
 export const UI_PREVIEW_PRESETS: Readonly<Record<UiPreviewPresetId, UiPreviewViewportPreset>> = {
@@ -108,6 +111,26 @@ export const UI_PREVIEW_PRESETS: Readonly<Record<UiPreviewPresetId, UiPreviewVie
     width: 720,
     height: 1280,
     defaultSafeArea: { top: 48, right: 20, bottom: 34, left: 20 },
+  },
+  narrow: {
+    id: "narrow",
+    label: "Phone · 390×844 @3×",
+    shortLabel: "390×844",
+    width: 390,
+    height: 844,
+    devicePixelRatio: 3,
+    defaultSafeArea: { top: 47, right: 0, bottom: 34, left: 0 },
+    capsule: { x: 293, y: 53, width: 87, height: 32 },
+  },
+  rotated: {
+    id: "rotated",
+    label: "Phone · 844×390 @3×",
+    shortLabel: "844×390",
+    width: 844,
+    height: 390,
+    devicePixelRatio: 3,
+    defaultSafeArea: { top: 0, right: 47, bottom: 21, left: 47 },
+    capsule: { x: 700, y: 8, width: 87, height: 32 },
   },
   custom: {
     id: "custom",
@@ -523,6 +546,24 @@ const INERT_CLOCK: FrameClock = {
   cancelFrame: () => {},
 };
 
+function previewGeometry(preset: UiPreviewViewportPreset, enabled: boolean) {
+  const { width, height, devicePixelRatio = 1, capsule } = preset;
+  const viewport: Viewport = {
+    width,
+    height,
+    devicePixelRatio,
+    safeArea: resolvePreviewSafeArea(preset, enabled),
+    occluded: enabled && capsule ? [capsule] : [],
+  };
+  const display: DisplayMetrics = {
+    width,
+    height,
+    devicePixelRatio,
+    deviceClass: capsule || height > width ? "phone" : "desktop",
+  };
+  return { viewport, display };
+}
+
 /** Creates a lightweight deterministic `UiPlatform` with updatable viewport dimensions and safe area. */
 export function createPreviewUiPlatform(
   preset: UiPreviewViewportPreset,
@@ -531,18 +572,9 @@ export function createPreviewUiPlatform(
   setViewport(nextPreset: UiPreviewViewportPreset, nextSafeAreaEnabled: boolean): void;
   getDisplay(): DisplayMetrics;
 } {
-  let width = preset.width;
-  let height = preset.height;
-  let safeArea = resolvePreviewSafeArea(preset, safeAreaEnabled);
+  const geometry = signal(previewGeometry(preset, safeAreaEnabled));
   const listeners = new Set<(viewport: Viewport) => void>();
-
-  const currentViewport = (): Viewport => ({
-    width,
-    height,
-    devicePixelRatio: 1,
-    safeArea,
-    occluded: [],
-  });
+  const currentViewport = () => geometry().viewport;
 
   const inertInput: PlatformInput = {
     onEvent: () => () => {},
@@ -572,17 +604,11 @@ export function createPreviewUiPlatform(
         listeners.delete(listener);
       };
     },
-    getDisplay: () => ({
-      width,
-      height,
-      devicePixelRatio: 1,
-      deviceClass: height > width ? "phone" : "desktop",
-    }),
+    getDisplay: () => geometry().display,
     setViewport(nextPreset, nextSafeAreaEnabled) {
-      width = nextPreset.width;
-      height = nextPreset.height;
-      safeArea = resolvePreviewSafeArea(nextPreset, nextSafeAreaEnabled);
-      const viewport = currentViewport();
+      const next = previewGeometry(nextPreset, nextSafeAreaEnabled);
+      geometry.set(next);
+      const { viewport } = next;
       for (const listener of listeners) listener(viewport);
     },
   };
@@ -656,20 +682,9 @@ function wrapPreviewPlatform(
   initialPreset: UiPreviewViewportPreset,
   safeAreaEnabled: boolean,
 ) {
-  let width = initialPreset.width;
-  let height = initialPreset.height;
-  let safeArea = resolvePreviewSafeArea(initialPreset, safeAreaEnabled);
+  const geometry = createPreviewUiPlatform(initialPreset, safeAreaEnabled);
+  const currentViewport = geometry.getViewport;
   let inputActive = true;
-  const listeners = new Set<(viewport: Viewport) => void>();
-
-  const currentViewport = (): Viewport => ({
-    ...base.getViewport(),
-    width,
-    height,
-    devicePixelRatio: 1,
-    safeArea,
-    occluded: [],
-  });
 
   const wrappedInput: PlatformInput = Object.assign(Object.create(base.input), {
     getViewport: currentViewport,
@@ -683,18 +698,12 @@ function wrapPreviewPlatform(
   const wrapped: PlatformApi = Object.assign(Object.create(base), {
     input: wrappedInput,
     getViewport: currentViewport,
-    getDisplay: (): DisplayMetrics => ({
-      ...base.getDisplay?.(),
-      width,
-      height,
-      devicePixelRatio: 1,
-      deviceClass: height > width ? "phone" : "desktop",
-    }),
+    getDisplay: geometry.getDisplay,
     onResize: (listener: (viewport: Viewport) => void) => {
-      listeners.add(listener);
+      const stop = geometry.onResize(listener);
       const stopBase = base.onResize(() => listener(currentViewport()));
       return () => {
-        listeners.delete(listener);
+        stop();
         stopBase();
       };
     },
@@ -705,21 +714,9 @@ function wrapPreviewPlatform(
     setInputActive(nextActive: boolean) {
       inputActive = nextActive;
     },
-    setViewport(nextPreset: UiPreviewViewportPreset, nextSafeAreaEnabled: boolean) {
-      width = nextPreset.width;
-      height = nextPreset.height;
-      safeArea = resolvePreviewSafeArea(nextPreset, nextSafeAreaEnabled);
-      const viewport = currentViewport();
-      for (const listener of listeners) listener(viewport);
-    },
+    setViewport: geometry.setViewport,
     getViewport: currentViewport,
-    getDisplay: (): DisplayMetrics =>
-      wrapped.getDisplay?.() ?? {
-        width,
-        height,
-        devicePixelRatio: 1,
-        deviceClass: height > width ? "phone" : "desktop",
-      },
+    getDisplay: geometry.getDisplay,
   };
 }
 
@@ -750,6 +747,8 @@ export class TsxUiPreviewSession {
   private renderActive = true;
   private rafId = 0;
   private lastFrameMs = 0;
+  private textVersion = 0;
+  private paintVersion = 0;
 
   private constructor(
     mountId: string,
@@ -929,7 +928,11 @@ export class TsxUiPreviewSession {
             // Wire pick-overlay syncing into the built app if both Render and UiApi are active.
             const renderMaybe = app.tryGet(Render);
             if (renderMaybe instanceof PixiRender) {
-              renderMaybe.resize(preset.width, preset.height, 1);
+              renderMaybe.resize(
+                preset.width,
+                preset.height,
+                viewportHost.getViewport().devicePixelRatio,
+              );
             }
           } else {
             const headlessPlatform = createPreviewUiPlatform(preset, safeAreaEnabled);
@@ -944,7 +947,11 @@ export class TsxUiPreviewSession {
               .use(assetsPlugin)
               .use(
                 headlessRender({
-                  size: { width: preset.width, height: preset.height, pixelRatio: 1 },
+                  size: {
+                    width: preset.width,
+                    height: preset.height,
+                    pixelRatio: preset.devicePixelRatio ?? 1,
+                  },
                 }),
               )
               .use(textPlugin())
@@ -957,13 +964,7 @@ export class TsxUiPreviewSession {
           }
 
           const ui = app.get(UiApi);
-          ui.setScreen({
-            width: preset.width,
-            height: preset.height,
-            devicePixelRatio: 1,
-            safeArea: resolvePreviewSafeArea(preset, safeAreaEnabled),
-            occluded: [],
-          });
+          ui.setScreen(viewportHost.getViewport());
 
           const hasPixiRenderer = app.tryGet(Render) instanceof PixiRender;
           nextSessionSeq += 1;
@@ -1021,7 +1022,7 @@ export class TsxUiPreviewSession {
     const render = this.app.get(Render) as RenderApi;
     const tables = this.app.tryGet(Tables);
     const i18n = this.app.tryGet(AnyI18n);
-    const vp = this.viewport;
+    const { viewportHost, ui } = this;
     const portraitBatch = new Set<() => void>();
 
     const createPortraitSource =
@@ -1060,9 +1061,21 @@ export class TsxUiPreviewSession {
       render,
       ...(tables !== undefined ? { tables } : {}),
       ...(i18n !== undefined ? { i18n } : {}),
-      locale: i18n?.locale ?? "en",
-      width: vp.width,
-      height: vp.height,
+      get locale() {
+        return i18n?.locale ?? "en";
+      },
+      get width() {
+        return viewportHost.getViewport().width;
+      },
+      get height() {
+        return viewportHost.getViewport().height;
+      },
+      get viewport() {
+        return viewportHost.getViewport();
+      },
+      get textScale() {
+        return ui.zoom();
+      },
       ...(createPortraitSource ? { createPortraitSource } : {}),
     };
     this.contextPortraits.set(ctx, portraitBatch);
@@ -1128,6 +1141,11 @@ export class TsxUiPreviewSession {
     } else {
       this.ui.update(realDt);
     }
+    if (this.textVersion !== this.ui.text.version || this.paintVersion !== this.ui.paintVersion) {
+      this.textVersion = this.ui.text.version;
+      this.paintVersion = this.ui.paintVersion;
+      this.bumpRevision();
+    }
   }
 
   setViewport(
@@ -1136,19 +1154,9 @@ export class TsxUiPreviewSession {
     customSize?: UiPreviewViewportSize,
   ): void {
     const preset = resolvePreviewViewportPreset(presetId, customSize);
-    const safeArea = resolvePreviewSafeArea(preset, safeAreaEnabled);
     this.viewportHost.setViewport(preset, safeAreaEnabled);
-    this.ui.setScreen({
-      width: preset.width,
-      height: preset.height,
-      devicePixelRatio: 1,
-      safeArea,
-      occluded: [],
-    });
-    const render = this.app.tryGet(Render);
-    if (render instanceof PixiRender) {
-      render.resize(preset.width, preset.height, 1);
-    }
+    this.ui.setScreen(this.viewport);
+    this.app.tryGet(Render)?.resize(preset.width, preset.height, this.viewport.devicePixelRatio);
     this.renderFrame(0);
     this.bumpRevision();
   }
@@ -1207,6 +1215,20 @@ export class TsxUiPreviewSession {
       this.renderFrame(0);
       this.bumpRevision();
     }
+  }
+
+  get i18n() {
+    return this.app.tryGet(AnyI18n);
+  }
+
+  get locales(): readonly string[] {
+    return this.i18n ? [...this.i18n.locales, PSEUDO_LOCALE] : [];
+  }
+
+  setTextScale(value: number): void {
+    this.ui.zoom.set(value);
+    this.renderFrame(0);
+    this.bumpRevision();
   }
 
   get viewport(): Viewport {
