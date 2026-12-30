@@ -267,6 +267,7 @@ const EVEN_SPREAD_GROUPS = ["packages/tools/cli/tests/", "packages/tools/host/sr
 
 // Relative cost (ms) of heavy suites, based on local runs and normalized Linux CI timings.
 const KNOWN_WORKSPACE_TEST_DURATION_MS: Readonly<Record<string, number>> = {
+  "packages/tools/cli/tests/playtest.test.ts": 195_000,
   "packages/tools/build/src/build.test.ts": 135_000,
   "packages/tools/cli/tests/project.test.ts": 110_000,
   "packages/tools/cli/tests/build.test.ts": 65_000,
