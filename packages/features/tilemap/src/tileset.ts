@@ -71,6 +71,7 @@ export interface TileSource {
 }
 
 export interface TileAnimation {
+  readonly timing?: TileAnimationDef["timing"];
   /** First of the slots that `TileSet.animationOffsets` fills. Slot 0 stands still. */
   readonly slot: number;
   /** More than one when every cell starts somewhere else. */
@@ -79,6 +80,23 @@ export interface TileAnimation {
   readonly offsets: readonly (readonly [number, number])[];
   /** When each frame ends, in seconds. */
   readonly ends: readonly number[];
+}
+
+/** Sample a compiled animation, including the cell's optional random phase slot. */
+function animationFrameAt(animation: TileAnimation, seconds: number, phase: number): number {
+  const { ends, slots, timing } = animation;
+  const total = ends[ends.length - 1]!;
+  const time = seconds + (total * phase) / slots;
+  if (timing === "inclusiveMilliseconds") {
+    // Tiled advances on elapsed > duration. At an exact multiple the last frame is still visible.
+    const milliseconds = time * 1000;
+    const ms = Math.floor(milliseconds + Math.abs(milliseconds) * Number.EPSILON);
+    if (ms <= 0) return 0;
+    const elapsed = (((ms - 1) % Math.round(total * 1000)) + 1) / 1000;
+    return ends.findIndex((end) => elapsed <= end);
+  }
+  const elapsed = time % total;
+  return ends.findIndex((end) => elapsed < end);
 }
 
 /** A collider shape of a cell. Coordinates are relative to the cell's centre. */
@@ -155,6 +173,7 @@ export class TileSet {
   /** How far a picture may reach from the centre of its cell. */
   readonly reach: number;
   private readonly tiles = new Map<number, Tile>();
+  private readonly transposed = new Map<number, Tile>();
   private readonly colliders = new Map<number, readonly CellCollider[]>();
   private readonly solids = new Map<number, readonly CellCollider[]>();
   private readonly occluders = new Map<number, readonly CellOccluder[]>();
@@ -240,6 +259,22 @@ export class TileSet {
 
   /** The tile a cell shows. Throws for an empty cell and for a tile that is not in the set. */
   tile(cell: number): Tile {
+    const tile = this.baseTile(cell);
+    if (
+      !((cellTransform(cell) ^ tile.transform) & TRANSPOSE) ||
+      this.def.sources[tile.source.id]?.transposeAnchor !== "bottomLeft"
+    )
+      return tile;
+    let shifted = this.transposed.get(tile.cell);
+    if (!shifted) {
+      const delta = (tile.frame.height - tile.frame.width) / 2;
+      shifted = { ...tile, offsetX: tile.offsetX + delta, offsetY: tile.offsetY + delta };
+      this.transposed.set(tile.cell, shifted);
+    }
+    return shifted;
+  }
+
+  private baseTile(cell: number): Tile {
     const key = cellTile(cell);
     const known = this.tiles.get(key);
     if (known) return known;
@@ -260,7 +295,7 @@ export class TileSet {
 
   /** All flips of a cell together, its own and those of its alternative. */
   transformOf(cell: number): number {
-    return composeTransforms(cellTransform(cell), this.tile(cell).transform);
+    return composeTransforms(cellTransform(cell), this.baseTile(cell).transform);
   }
 
   collidersOf(cell: number): readonly CellCollider[] {
@@ -321,12 +356,11 @@ export class TileSet {
    * Presentation only.
    */
   animationOffsets(seconds: number, out: Float32Array): void {
-    for (const { slot, slots, offsets, ends } of this.animations) {
-      const total = ends[ends.length - 1] as number;
+    for (const animation of this.animations) {
+      const { slot, slots, offsets } = animation;
       for (let i = 0; i < slots; i++) {
-        const t = (seconds + (total * i) / slots) % total;
-        const at = ends.findIndex((end) => t < end);
-        const [x, y] = offsets[at < 0 ? offsets.length - 1 : at] as readonly [number, number];
+        const at = animationFrameAt(animation, seconds, i);
+        const [x, y] = offsets[at < 0 ? offsets.length - 1 : at]!;
         out[2 * (slot + i)] = x;
         out[2 * (slot + i) + 1] = y;
       }
@@ -355,8 +389,16 @@ export class TileSet {
   }
 
   private turn(cell: number, polygon: readonly number[]): readonly number[] {
-    const { offsetX, offsetY } = this.tile(cell);
-    return transformPolygon(clockwise(polygon), this.transformOf(cell), offsetX, offsetY);
+    const { offsetX, offsetY } = this.baseTile(cell);
+    const target = this.tile(cell);
+    return transformPolygon(
+      clockwise(polygon),
+      this.transformOf(cell),
+      offsetX,
+      offsetY,
+      target.offsetX,
+      target.offsetY,
+    );
   }
 
   private resolve(
@@ -422,12 +464,17 @@ function readAnimation(
   let end = 0;
   return {
     slot,
+    timing: def.timing,
     slots: def.phase === "random" ? RANDOM_PHASES : 1,
     offsets: def.frames.map(({ tile }) => {
       const frame = frameAt(s, set, tile[0], tile[1]);
       return [frame.x - own.x, frame.y - own.y];
     }),
-    ends: def.frames.map(({ seconds }) => (end += seconds)),
+    ends: def.frames.map(({ seconds }) =>
+      def.timing === "inclusiveMilliseconds"
+        ? (end += Math.round(seconds * 1000)) / 1000
+        : (end += seconds),
+    ),
   };
 }
 

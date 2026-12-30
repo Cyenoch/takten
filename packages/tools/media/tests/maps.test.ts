@@ -13,7 +13,7 @@ import sharp from "sharp";
 import { AsepriteFile, createPixels } from "aseprite-io";
 import { savedBuildInputs } from "@takten/build";
 import { openSession } from "@takten/session";
-import { formatCell, parseTilemap, parseTileSet } from "@takten/tilemap";
+import { createTileSet, formatCell, parseTilemap, parseTileSet } from "@takten/tilemap";
 import { Effect } from "effect";
 
 import { publishMaps } from "../src/maps/publish";
@@ -512,6 +512,35 @@ test("the next import recovers maps and references after process exit during pub
   expect(await Bun.file(join(game.root, scene)).text()).toBe(original);
 });
 
+test("the first saved map build after an interrupted import records the restored revision", async () => {
+  const source = "maps/caves/one.tmj";
+  const original = tiled([1, 2]);
+  const game = await project("map-saved-recovery", {
+    [source]: original,
+    "src/authoring.ts": mapAuthoring,
+  });
+  await game.generate();
+  const accepted = await game.asset(MAP).text();
+  await game.save(source, tiled([3, 2]));
+  const child = Bun.spawnSync([
+    process.execPath,
+    join(import.meta.dir, "interruptImport.ts"),
+    game.root,
+  ]);
+  expect(child.exitCode, child.stderr.toString()).toBe(42);
+  expect(await game.cells()).toEqual(["1:0,1", "1:1,0"]);
+  await game.save(source, original);
+  const inputs = savedBuildInputs(game.project);
+  await Effect.runPromise(
+    game.build.run("web", undefined, {
+      recordImport: inputs.recordImport,
+      verifyInputs: inputs.verify,
+    }),
+  );
+  expect(await game.asset(MAP).text()).toBe(accepted);
+  expect(inputs.receipt).toEqual(savedBuildInputs(game.project).receipt);
+});
+
 test("a missing external LDtk background preserves the accepted level", async () => {
   const source = "maps/world.ldtk";
   const game = await project("ldtk-missing", { [source]: ldtk("Start") });
@@ -537,6 +566,103 @@ test("a map conversion with an omitted visual is refused before changing any out
     /acceptConversion.*[a-f0-9]{64}.*[\s\S]*ground.*parallax/,
   );
   expect(await game.asset(MAP).text()).toBe(before);
+});
+
+test("Tiled template-only atlases publish, then lossy revisions report the affected cells and preserve all files", async () => {
+  const source = "maps/caves/one.tmj";
+  const doc = JSON.parse(tiled([1, 2]));
+  doc.layers[1].objects = [{ id: 7, template: "../door.tx", x: 8, y: 40 }];
+  const game = await project("template-tiles", {
+    [source]: JSON.stringify(doc),
+    "maps/door.tj": JSON.stringify({
+      type: "template",
+      tileset: { firstgid: 1, source: "doors.tsx" },
+      object: { name: "exit", gid: 1 },
+    }),
+    "maps/doors.tsj": JSON.stringify({
+      type: "tileset",
+      name: "doors",
+      tilewidth: 16,
+      tileheight: 32,
+      columns: 1,
+      tilecount: 1,
+      image: "../assets/rock.png",
+    }),
+  });
+  await game.generate();
+  const sidecar = "maps/caves/one.objects.json";
+  expect((await game.asset(sidecar).json()).objects).toMatchObject([
+    { id: "7", template: "maps/door.tj", tile: "2:0,0", x: 16, y: 24, width: 16, height: 32 },
+  ]);
+  const snapshot = () => Promise.all([MAP, SET, sidecar].map((path) => game.asset(path).text()));
+  const before = await snapshot();
+  Object.assign(doc, {
+    orientation: "hexagonal",
+    staggeraxis: "x",
+    staggerindex: "odd",
+    hexsidelength: 8,
+  });
+  Object.assign(doc.layers[0], { mode: "overlay", data: [1, 0x10000002] });
+  doc.tilesets[0].tiles = [
+    {
+      id: 1,
+      objectgroup: { objects: [{ id: 12, x: 0, y: 0, width: 8, height: 8, ellipse: true }] },
+    },
+  ];
+  await game.save(source, JSON.stringify(doc));
+  await expect(game.generate()).rejects.toThrow(
+    /one\.tmj tile set "rock" tile 1 object 12.*ellipse[\s\S]*ground.*overlay[\s\S]*cell \(1,0\).*120 degrees/,
+  );
+  expect(await snapshot()).toEqual(before);
+});
+
+test("Tiled bakes keyed and animated Aseprite tiles directly into the two published textures", async () => {
+  const source = "maps/caves/one.tmj";
+  const doc = JSON.parse(tiled([1, 2]));
+  const image = "../../assets/rock.aseprite";
+  const tile = { tilewidth: 1, tileheight: 1, tilecount: 1 };
+  doc.tilesets = [
+    { ...tile, firstgid: 1, name: "key", image, columns: 1, transparentcolor: "#ff0000" },
+    {
+      ...tile,
+      firstgid: 2,
+      name: "leaves",
+      columns: 0,
+      tiles: [
+        {
+          id: 0,
+          image,
+          imagewidth: 1,
+          imageheight: 1,
+          animation: [{ tileid: 0, duration: 50 }],
+        },
+      ],
+    },
+  ];
+  const game = await project("aseprite-output", { [source]: JSON.stringify(doc) });
+  const drawing = new AsepriteFile(1, 1, "rgba");
+  drawing.setCel(
+    drawing.addLayer("leaf"),
+    drawing.addFrame(100),
+    createPixels([255, 0, 0, 255], 1, 1, "rgba"),
+  );
+  await Bun.write(game.asset("rock.aseprite"), drawing.write());
+  await game.generate();
+  const { sources } = await game.set();
+  const names = Object.values(sources).map((s) => s.texture!.split("/").at(-1)!);
+  expect(readdirSync(join(game.root, "assets/maps/atlases")).sort()).toEqual(names.sort());
+  const pixels = async (id: number) => [
+    ...(await sharp(join(game.root, "assets", sources[id]!.texture!))
+      .ensureAlpha()
+      .raw()
+      .toBuffer()),
+  ];
+  expect(await pixels(1)).toEqual([255, 0, 0, 0]);
+  expect(await pixels(2)).toEqual([255, 0, 0, 255]);
+  const { imported } = await game.asset("maps/caves/one.objects.json").json();
+  expect(imported.coverage.conversions).toContainEqual(
+    expect.objectContaining({ where: "assets/rock.aseprite", count: 2 }),
+  );
 });
 
 test("Tiled color keys, Aseprite atlases and separate animation frames produce native pixels and durations", async () => {
@@ -577,11 +703,15 @@ test("Tiled color keys, Aseprite atlases and separate animation frames produce n
   expect((await game.asset("maps/caves/one.objects.json").json()).imported.coverage).toMatchObject({
     version: 1,
     status: "converted",
-    conversions: [{ where: 'tile set "rock"' }],
+    conversions: [{ where: 'maps/caves/one.tmj tile set "rock"' }],
   });
   await Bun.write(game.asset("key.png"), await png([...green, ...red]));
   await game.generate();
   expect(await image()).toEqual([...green, 255, 0, 0, 0]);
+  // The Tiled RGB key matches opaque red only. Partially transparent red survives.
+  await Bun.write(game.asset("key.png"), await png([...red, 255, 0, 0, 128]));
+  await game.generate();
+  expect(await image()).toEqual([255, 0, 0, 0, 255, 0, 0, 128]);
   const drawing = new AsepriteFile(2, 1, "rgba");
   drawing.setCel(
     drawing.addLayer("grass"),
@@ -630,6 +760,14 @@ test("Tiled color keys, Aseprite atlases and separate animation frames produce n
     { tile: [0, 0], seconds: 0.09 },
     { tile: [1, 0], seconds: 0.22 },
   ]);
+  const tiles = createTileSet(await game.set());
+  const offsets = new Float32Array(4);
+  // Tiled 1.12.2 tmxrasterizer --advance-animations, including the last millisecond of each frame.
+  const samples = [0, 89, 90, 91, 309, 310, 311, 400, 401].map((ms) => {
+    tiles.animationOffsets(ms / 1000, offsets);
+    return offsets[2];
+  });
+  expect(samples).toEqual([0, 0, 0, 1, 1, 1, 0, 0, 1]);
   expect([
     ...(await sharp(join(game.root, "assets", frameSet.texture!))
       .ensureAlpha()

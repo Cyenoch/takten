@@ -157,8 +157,19 @@ export interface NativeDrawItem {
   emit: (batch: NativeBatchBuffer, render: NativeRender, view: View2D | undefined) => void;
 }
 
+/** Sprites and tiles at the same depth follow entity order within their world. */
+export function entityDrawOrder(entity: EntityId, isPresentation: boolean): number {
+  return entitySlot(entity) + (isPresentation ? 0x100000 : 0);
+}
+
 export interface NativeContributor {
-  collect(alpha: number, realDt: number, emit: (item: NativeDrawItem) => void): void;
+  /** Views drawing this frame, including refreshed camera targets. Screen layers draw once separately. */
+  collect(
+    alpha: number,
+    realDt: number,
+    emit: (item: NativeDrawItem) => void,
+    views: readonly View[],
+  ): void;
   dispose?(): void;
 }
 
@@ -1212,7 +1223,7 @@ export class NativeRender extends RenderBase {
         const oy = sortOriginY?.has(entity) ? sortOriginY.get(entity) : 0;
         ySort = m.ty + oy * Math.hypot(m.c, m.d);
       }
-      const tie = entitySlot(entity) + (isPresentation ? 0x100000 : 0);
+      const tie = entityDrawOrder(entity, isPresentation);
 
       // TilingSprite path (repeats texture inside atlas sub-rect or standalone texture).
       if (hasTiling && world.has(entity, TilingSprite)) {
@@ -1700,7 +1711,7 @@ export class NativeRender extends RenderBase {
     }
 
     for (let i = 0; i < this.contributors.length; i++) {
-      this.contributors[i]!.collect(alpha, realDt, routeItem);
+      this.contributors[i]!.collect(alpha, realDt, routeItem, views);
     }
 
     if (worldItems.length > 1) sortDrawItems(worldItems);

@@ -326,13 +326,23 @@ export class ImportOutput {
     return new CellBudget(this.options.maxCells, this.options.maxLayers);
   }
 
-  /** The path for an image that `file` names. */
-  texture(file: string, image: string): string {
+  /** Resolve each source once. A packed frame uses its original pixels directly. */
+  sourceImage(file: string, image: string, where: string): string {
     const path = resolvePath(file, image);
     const texture = this.options.texture?.(path) ?? path;
-    if (!this.options.bakeAtlas || !/\.(ase|aseprite)$/i.test(texture)) return texture;
+    if (!/\.(ase|aseprite)$/i.test(texture)) return texture;
+    if (!this.options.bakeAtlas) {
+      this.issues.add(where, `Aseprite image "${texture}" requires bakeAtlas or an exported PNG`);
+      return texture;
+    }
     this.conversions.add(path, "single-frame Aseprite atlas decoded as RGBA");
-    return this.options.bakeAtlas({ images: [texture] });
+    return texture;
+  }
+
+  /** Register only the final texture, combining decoding and color keying in one pass. */
+  texture(image: string, colorKey?: string): string {
+    if (!this.options.bakeAtlas || (!colorKey && !/\.(ase|aseprite)$/i.test(image))) return image;
+    return this.options.bakeAtlas({ images: [image], ...(colorKey && { colorKey }) });
   }
 
   /** The tile set for a grid: the one it had before, or a new one. */

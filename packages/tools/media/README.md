@@ -325,8 +325,9 @@ const { borders } = slices["ui/panel.aseprite"].frame["ui/panel.aseprite/0.png"]
   - A layer, or a change of `separate`, needs a track that you added.
   - An addition shows a picture that no drawing has any more, also because the drawing has another name now.
   - A tag or a whole drawing is gone or has another name, and its clip has additions. Rename the clip or the folder in the same way, or delete it.
+  - A frame used by a skin, an extra binding layer or a skin set would disappear, move or become ambiguous. The diagnostic names the file and field, including when a different frame would reuse the old path. Restore the frame or update the binding before importing.
 - Pictures the drawing no longer has are deleted: every file in its folder that is named with a number only.
-- A concurrent clip save triggers a fresh preview. The importer checks all drawings before writing, restores failed clip and picture changes, and recovers interrupted updates at the next import. An independent save takes precedence over rollback.
+- A concurrent clip save triggers a fresh preview. The importer checks all drawings before writing, restores failed clip and picture changes, and recovers interrupted updates at the next import. An independent save takes precedence over rollback. The first saved build after recovery accounts for the restored files and still rejects concurrent changes to its other inputs.
 - **A save in the same instant can still be lost without a message**, here and in the import of maps:
   - On Windows, and on disks that cannot swap two files in one step, such as exFAT and some network drives: if it falls between the last comparison and the replacement. That is short, but a busy computer can make it longer.
   - On all others: if the program has had the file open since before the replacement and writes into it more than 5 ms later, or if it reads the file in the instant before the import takes its own version back.

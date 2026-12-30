@@ -220,13 +220,14 @@ export const authoring = defineBuiltinAuthoring({
             enum: IK_SOLVERS,
             enumTitles: {
               twoBone: { "zh-CN": "两根骨骼", en: "Two bones" },
+              twoBoneSequential: { "zh-CN": "双骨依次求解", en: "Sequential two-bone" },
               fabrik: { "zh-CN": "FABRIK", en: "FABRIK" },
               ccd: { "zh-CN": "CCD", en: "CCD" },
             },
             title: { "zh-CN": "求解方式" },
           },
           flip: {
-            onlyFor: { field: "solver", values: ["twoBone"] },
+            onlyFor: { field: "solver", values: ["twoBone", "twoBoneSequential"] },
             title: { "zh-CN": "反向弯曲", en: "Bend the other way" },
           },
           weight: { ...share, title: { "zh-CN": "权重" } },

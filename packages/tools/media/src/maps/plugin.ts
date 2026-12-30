@@ -427,7 +427,7 @@ export const mapsPlugin = definePlugin({
             };
             const release = await lockProject(root, 30000, undefined, "imports");
             try {
-              await recoverMaps(root, assetsDir, folder);
+              await recoverMaps(root, assetsDir, folder, record);
               if (!existsSync(dir))
                 throw new Error(
                   configFile(root) +

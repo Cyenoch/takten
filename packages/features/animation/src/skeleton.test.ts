@@ -92,6 +92,18 @@ describe("inverse kinematics", () => {
       expect(world.getField(bones[1] as EntityId, Transform2D, "rotation")).toBeCloseTo(-bend, 8);
     });
 
+    test(`a zero-length bone aims its local X axis at the target, ${where}`, () => {
+      for (const solver of [IK_SOLVERS.fabrik, IK_SOLVERS.ccd]) {
+        const { app, world, last, target, reach } = arm([0], { mirrored });
+        world.set(last, Transform2D, { rotation: 0.4, scaleX: -1 });
+        world.add(last, IkChain2D, { target, solver, bones: 1 });
+        const goal = reach(0, 1);
+        app.step();
+        const matrix = world.get(last, GlobalTransform2D);
+        near(mat2d.transformPoint(v2.vec2(), matrix, 1, 0), goal, 6);
+      }
+    });
+
     test(`longer chains reach their target with either solver, ${where}`, () => {
       for (const solver of [IK_SOLVERS.fabrik, IK_SOLVERS.ccd]) {
         const { app, world, last, target, tip, reach } = arm([10, 8, 6, 4], { mirrored });
@@ -125,9 +137,18 @@ describe("inverse kinematics", () => {
     near(tip(), goal, 2);
   });
 
+  test("sequential two-bone IK requires exactly two bones", () => {
+    for (const bones of [1, 3]) {
+      const { app, world, last, target } = arm([10, 7, 5]);
+      world.add(last, IkChain2D, { target, solver: IK_SOLVERS.twoBoneSequential, bones });
+      expect(() => app.step()).toThrow("its solver cannot use " + bones + " bones");
+    }
+  });
+
   test("out of reach the chain points at the target, and bones keep their length", () => {
     for (const [solver, bones] of [
       [IK_SOLVERS.twoBone, 2],
+      [IK_SOLVERS.twoBoneSequential, 2],
       [IK_SOLVERS.fabrik, 2],
     ] as const) {
       const { app, world, last, target, tip, reach } = arm([10, 7]);

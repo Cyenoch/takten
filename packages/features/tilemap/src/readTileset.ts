@@ -244,6 +244,9 @@ class TileReader {
         columns: () => columns,
         rows: () => rows,
         tileSize: unless<readonly [number, number]>([width, height], readPair(size)),
+        transposeAnchor: unless<"center" | "bottomLeft">("center", (v) =>
+          v.oneOf(["center", "bottomLeft"]),
+        ),
         margin: unless<readonly [number, number]>([0, 0], readPair(pixels)),
         spacing: unless<readonly [number, number]>([0, 0], readPair(pixels)),
         tiles: optionalRecord((v, key) => {
@@ -287,8 +290,17 @@ class TileReader {
       readObject<TileAnimationDef>(
         v,
         {
+          timing: unless<"continuous" | "inclusiveMilliseconds">("continuous", (t) =>
+            t.oneOf(["continuous", "inclusiveMilliseconds"]),
+          ),
           frames: (f) => {
             const frames = f.list().map(readFrame);
+            if (v.at("timing").value === "inclusiveMilliseconds") {
+              for (const [i, { seconds }] of frames.entries()) {
+                if (Math.round(seconds * 1000) / 1000 !== seconds)
+                  f.item(i).at("seconds").fail("expected whole milliseconds");
+              }
+            }
             return frames.length === 0 ? f.fail("expected at least one frame") : frames;
           },
           phase: unless<"same" | "random">("same", (p) => p.oneOf(["same", "random"])),

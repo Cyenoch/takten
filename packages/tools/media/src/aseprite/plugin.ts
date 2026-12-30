@@ -2,8 +2,17 @@ import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { lockProject } from "@takten/session";
 import { publishImport, recoverImport, type Output } from "../publish";
 import { basename, join, posix, relative, resolve } from "node:path";
-import { BuildServiceKey, type OwnedFileInfo } from "@takten/build";
-import { isObject, stringifyCanonical, type JsonObject } from "@takten/scene";
+import { animationKinds } from "@takten/animation/authoring";
+import { splitReference } from "@takten/assets";
+import { BuildServiceKey, listProjectFiles, type OwnedFileInfo } from "@takten/build";
+import { findDataKind, parseData } from "@takten/commands";
+import {
+  ComponentRegistry,
+  isObject,
+  jsonPointer,
+  stringifyCanonical,
+  type JsonObject,
+} from "@takten/scene";
 import {
   assertWritable,
   configFile,
@@ -12,6 +21,7 @@ import {
   matchesAny,
   problemFile,
   ProblemError,
+  sha256Hex,
   spellingOnDisk,
   type Problem,
   type Project,
@@ -74,6 +84,67 @@ function foldersOf(picture: string, folder: string): string[] {
 const OWN_PICTURE = /(?:^|\/)\d+\.png$/;
 const IN_DRAWING = /^(.+?\.(?:ase|aseprite))\/(?:.+\/)?\d+\.png$/;
 
+// Skins use no component tracks. Project authoring can depend on modules generated after imports.
+const kinds = animationKinds({ registry: new ComponentRegistry() });
+
+function checkBindings(project: Project, losses: ReadonlyMap<string, string>) {
+  if (!losses.size) return;
+  const { root } = project;
+  const problems: Problem[] = [];
+  for (const path of listProjectFiles(root, /\.skin(?:set)?\.json$/)) {
+    const file = join(root, path);
+    const kind = findDataKind(kinds, path)!;
+    const data = parseData(kind, readFileSync(file, "utf8"), path);
+    for (const ref of kind.assets!(data)) {
+      const reason = losses.get(splitReference(ref.asset).file);
+      if (!reason) continue;
+      problems.push(
+        problemIn(
+          project,
+          file,
+          `${ref.asset} ${reason}. Restore the frame or rebind this reference before importing.`,
+          jsonPointer(ref.path),
+        ),
+      );
+    }
+  }
+  if (problems.length) throw refusedError(name, problems);
+}
+
+/** Only changed slots participate in moves. A duplicate that stayed put is already accounted for. */
+function pictureLosses(
+  pictures: ReadonlyMap<string, Uint8Array>,
+  previous: ReadonlyMap<string, Buffer>,
+) {
+  const losses = new Map<string, string>();
+  const changed = [];
+  const replaced = new Set<string>();
+  const incoming = new Map<string, string | null>();
+  for (const [path, png] of pictures) {
+    const prior = previous.get(path);
+    if (prior?.equals(png)) continue;
+    const after = sha256Hex(png);
+    incoming.set(after, incoming.has(after) ? null : path);
+    if (prior) {
+      const before = sha256Hex(prior);
+      replaced.add(before);
+      changed.push({ path, before, after });
+    }
+  }
+  for (const [path, png] of previous) {
+    if (pictures.has(path)) continue;
+    replaced.add(sha256Hex(png));
+    losses.set(path, "would be removed");
+  }
+  for (const { path, before, after } of changed) {
+    const moved = incoming.get(before);
+    if (moved) losses.set(path, "would move to " + moved);
+    else if (moved === null || replaced.has(after))
+      losses.set(path, "has an ambiguous source frame");
+  }
+  return losses;
+}
+
 /** Calculate every clip and picture before publishing a revision. */
 async function prepareDrawing(
   project: Project,
@@ -135,9 +206,11 @@ async function prepareDrawing(
     if (linkTarget !== undefined) links.push({ file, target: linkTarget });
     else outputs.push({ path: pathOf(file), before: text, after: null });
   }
+  const previous = new Map<string, Buffer>();
   for (const [path, png] of pictures) {
     const file = join(assetsDir, path);
     const before = existsSync(file) ? readFileSync(file) : null;
+    if (before) previous.set(path, before);
     outputs.push({ path: pathOf(file), before, after: png });
   }
   const existingPictures = new Set(
@@ -146,10 +219,17 @@ async function prepareDrawing(
   for (const picture of filesIn(dir, "**/*.png")) {
     if (OWN_PICTURE.test(picture) && !existingPictures.has(folder + "/" + picture)) {
       const file = join(dir, picture);
-      outputs.push({ path: pathOf(file), before: readFileSync(file), after: null });
+      const before = readFileSync(file);
+      previous.set(folder + "/" + picture, before);
+      outputs.push({ path: pathOf(file), before, after: null });
     }
   }
-  return { outputs, links, spellings: [...folders, ...clips.keys()] };
+  return {
+    outputs,
+    links,
+    losses: pictureLosses(pictures, previous),
+    spellings: [...folders, ...clips.keys()],
+  };
 }
 
 /** A drawing that is gone or has another name leaves its clips behind, with what was added to them. */
@@ -197,7 +277,7 @@ export const asepritePlugin = definePlugin({
             };
             const release = await lockProject(project.root, 30000, undefined, "imports");
             try {
-              await recoverImport(revision);
+              await recoverImport(revision, record);
               const dir = resolve(project.root, from);
               if (!existsSync(dir)) {
                 throw new Error(
@@ -287,12 +367,18 @@ export const asepritePlugin = definePlugin({
                   }
                 }
                 if (refusals.length) throw refusedError(name, refusals);
+                const outputs = plans.flatMap((plan) => plan.outputs);
+                const losses = new Map(plans.flatMap((plan) => [...plan.losses]));
+                checkBindings(project, losses);
                 for (const { spellings } of plans)
                   for (const path of spellings) takeSpelling(assetsDir, path, record);
                 await publishImport(
                   revision,
-                  plans.flatMap((p) => p.outputs),
-                  verify,
+                  outputs,
+                  () => {
+                    verify();
+                    checkBindings(project, losses);
+                  },
                   record,
                 );
                 for (const { links } of plans)

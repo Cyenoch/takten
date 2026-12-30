@@ -370,7 +370,52 @@ export async function askingForParts() {
   return parts;
 }
 
+async function tileFrameBoundary() {
+  const s = await makeApp(32, 32, { layers: LAYERS, plugins: [tilemapPlugin(), pixiTilemap()] });
+  try {
+    const maps = s.app.get(Tilemaps);
+    const frames = [
+      { tile: [0, 0], seconds: 0.125 },
+      { tile: [1, 0], seconds: 0.125 },
+    ] as const;
+    const tileset = maps.defineTileSet({
+      grid: { shape: "square", width: 8, height: 8 },
+      sources: {
+        1: {
+          texture: "halves",
+          columns: 2,
+          rows: 2,
+          tiles: {
+            "0,0": { animation: { frames, timing: "inclusiveMilliseconds" } },
+            "1,0": { animation: { frames } },
+          },
+        },
+      },
+    });
+    const map = maps.define({
+      layers: [{ name: "loops", tileset, chunks: { "0,0": ["1:0,0 1:1,0"] } }],
+    });
+    await Effect.runPromise(s.assets.whenLoaded());
+    spawnTilemap(s.app, { map, layer: ACTORS });
+    s.app.stepN(90);
+    const samples = [];
+    for (const delta of [0, 0.001]) {
+      s.app.frame(delta);
+      const pixels = await s.pixels();
+      samples.push(pixels.at(4, 4), pixels.at(12, 4));
+    }
+    check(
+      "Tiled and continuous tiles at 1500 and 1501 ms",
+      close(samples, [GREEN, RED, RED, RED]),
+      samples,
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
 export const ORDER_SUITES: Record<string, () => Promise<unknown>> = {
+  "order-tile-time": tileFrameBoundary,
   "order-y": behindAndInFront,
   "order-groups": groupsStayWhole,
   "order-still": stillOrderCostsNothing,

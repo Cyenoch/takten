@@ -594,9 +594,9 @@ function probeTargetBytes(file: string, bytes: Uint8Array): "missing" | "matchin
   }
 }
 
-/** Throws if `writeIfChanged` would: for work that writes all of its files or none. */
-export async function assertWritable(file: string, content: Content): Promise<void> {
-  if (probeTargetBytes(file, bytesOf(content)) !== "matching") existing(file);
+/** Check permissions for a changed file or a deletion (null) before starting a batch. */
+export async function assertWritable(file: string, content: Content | null): Promise<void> {
+  if (content === null || probeTargetBytes(file, bytesOf(content)) !== "matching") existing(file);
 }
 
 export type WriteOutcome = "created" | "changed" | "unchanged";

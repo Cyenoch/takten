@@ -19,6 +19,7 @@ import {
   worldMatrixNow,
 } from "@takten/transform";
 
+import { AnimationPlayer, AnimationStateMachine } from "./components";
 import { Animations } from "./library";
 import { PartFinder } from "./parts";
 import { Bone2D } from "./skeleton";
@@ -53,7 +54,10 @@ export class Skinner {
   private alpha = 1;
 
   constructor(private readonly app: App) {
-    this.parts = new PartFinder(app.world, () => false);
+    this.parts = new PartFinder(
+      app.world,
+      (e) => app.world.has(e, AnimationPlayer) || app.world.has(e, AnimationStateMachine),
+    );
     this.drawn = new DrawnTransforms(app.world);
   }
 

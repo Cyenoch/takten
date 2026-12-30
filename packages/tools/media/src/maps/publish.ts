@@ -14,8 +14,8 @@ function mapRevision(root: string, assets: string, folder: string) {
       /\.(scene|prefab)$/.test(path),
   };
 }
-export const recoverMaps = (root: string, assets: string, folder: string) =>
-  recoverImport(mapRevision(root, assets, folder));
+export const recoverMaps = (root: string, assets: string, folder: string, record?: RecordImport) =>
+  recoverImport(mapRevision(root, assets, folder), record);
 
 export async function publishMaps(
   root: string,

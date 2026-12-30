@@ -48,6 +48,8 @@ export interface SourceDef {
   readonly rows: number;
   /** Size of one tile in the image; the cell size by default. */
   readonly tileSize?: readonly [width: number, height: number];
+  /** Fixed point of a rectangular picture when swapping its axes. Defaults to the center. */
+  readonly transposeAnchor?: "center" | "bottomLeft";
   /** Pixels before the first tile, left and top. */
   readonly margin?: readonly [x: number, y: number];
   /** Pixels between tiles. */
@@ -105,6 +107,8 @@ export interface CollisionShapeDef {
 }
 
 export interface TileAnimationDef {
+  /** Tiled holds a frame through its final whole millisecond. Continuous playback advances at the end time. */
+  readonly timing?: "continuous" | "inclusiveMilliseconds";
   /** The first frame is usually the tile itself. Frames have its size. */
   readonly frames: readonly AnimationFrameDef[];
   /** "same": all tiles in step. "random": each cell starts somewhere else. Default "same". */

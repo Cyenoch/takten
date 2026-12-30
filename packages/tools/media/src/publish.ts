@@ -52,23 +52,55 @@ function read(root: string, path: string) {
 }
 
 /** Under the project import lock, including the first import following an interrupted process. */
-export async function recoverImport(revision: Revision) {
+export async function recoverImport(revision: Revision, record?: RecordImport) {
   const { root, journal } = revision;
   const engine = await ensureSafeEngineDir(root);
   const bytes = read(engine, journal);
   if (!bytes) return;
   const paths = await ProjectFiles.open(root);
   const entries = Schema.decodeUnknownSync(Journal)(JSON.parse(bytes.toString("utf8")));
+  const restores: Output[] = [];
   for (const { path, prior, published } of entries.toReversed()) {
-    const file = target(paths, revision, path);
+    target(paths, revision, path);
     const actual = read(paths.root, path);
     // A later independent save wins over rollback.
     if (digest(actual) !== published) continue;
-    if (prior === null) {
-      if (actual) removeUnchanged(file, actual);
-    } else await replaceFile(file, Buffer.from(prior, "base64"), { expected: actual });
+    restores.push({
+      path,
+      before: actual,
+      after: prior === null ? null : Buffer.from(prior, "base64"),
+    });
   }
+  const writes = await preflight(paths, revision, restores, record);
+  await applyChanges(paths, revision, restores);
+  for (const write of writes) record?.(write);
   removeUnchanged(join(engine, journal), bytes);
+}
+
+async function preflight(
+  paths: ProjectFiles,
+  revision: Revision,
+  changes: readonly Output[],
+  record?: RecordImport,
+) {
+  for (const { path, after } of changes) {
+    await assertWritable(target(paths, revision, path), after);
+  }
+  const writes = changes.map(({ path, before, after }) => ({
+    file: join(revision.root, path),
+    content: after,
+    expected: before,
+  }));
+  record?.preflight?.(writes);
+  return writes;
+}
+
+async function applyChanges(paths: ProjectFiles, revision: Revision, changes: readonly Output[]) {
+  for (const { path, before, after } of changes) {
+    const file = target(paths, revision, path);
+    if (after !== null) await replaceFile(file, after, { expected: before });
+    else if (before !== null) removeUnchanged(file, before);
+  }
 }
 
 export async function publishImport(
@@ -83,16 +115,7 @@ export async function publishImport(
   );
   if (!changes.length) return;
   const paths = await ProjectFiles.open(revision.root);
-  for (const { path, after } of changes) {
-    const file = target(paths, revision, path);
-    if (after !== null) await assertWritable(file, after);
-  }
-  const writes = changes.map(({ path, before, after }) => ({
-    file: join(revision.root, path),
-    content: after,
-    expected: before,
-  }));
-  record?.preflight?.(writes);
+  const writes = await preflight(paths, revision, changes, record);
   const bytes = JSON.stringify(
     changes.map(({ path, before, after }) => ({
       path,
@@ -104,11 +127,7 @@ export async function publishImport(
     mode: 0o600,
   });
   try {
-    for (const { path, before, after } of changes) {
-      const file = target(paths, revision, path);
-      if (after !== null) await replaceFile(file, after, { expected: before });
-      else if (before !== null) removeUnchanged(file, before);
-    }
+    await applyChanges(paths, revision, changes);
     verify();
     for (const { path, after } of outputs)
       if (digest(read(paths.root, path)) !== digest(after)) throw new FileChangedError(path);
