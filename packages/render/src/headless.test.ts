@@ -2,7 +2,8 @@ import { expect, spyOn, test } from "bun:test";
 import { Assets, assetsPlugin, regionPath, type AssetPath } from "@takten/assets";
 import { buildApp, createApp } from "@takten/core";
 import { buildTestApp, runTest } from "@takten/core/testing";
-import { PlatformError } from "@takten/platform";
+import { PlatformError, type Viewport } from "@takten/platform";
+import { headlessForTests } from "@takten/platform/testing";
 import { Effect } from "effect";
 
 import { defineShader, headlessRender, Render, shaderHandle, targetTexture } from "./index";
@@ -37,6 +38,59 @@ const files = (content: Record<string, Uint8Array<ArrayBuffer>>) => ({
   fetchText: () => Effect.fail(new PlatformError({ detail: "no text files here" })),
 });
 
+test("a headless host can resize before the first step and suspend presentation at zero size", () => {
+  const platform = headlessForTests({ viewport: { width: 400, height: 800, devicePixelRatio: 3 } });
+  const app = buildTestApp(createApp().use(headlessRender({ platform })));
+  const render = app.get(Render);
+  expect(render.size).toEqual({ width: 400, height: 800, pixelRatio: 2 });
+  expect(render.requestedPixelRatio).toBe(3);
+  expect(render.worldToScreen(0, 0)).toEqual({ x: 200, y: 400 });
+  const hash = app.world.stateHash();
+  platform.setViewport({ width: 512, height: 1024, devicePixelRatio: 1.5 });
+  expect(render.size).toEqual({ width: 512, height: 1024, pixelRatio: 1.5 });
+  app.frame(app.stepDt / 2);
+  expect(render.worldToScreen(0, 0)).toEqual({ x: 256, y: 512 });
+  expect(render.displayedViews[0]?.viewport.width).toBe(512);
+  platform.setViewport({ width: 0, height: 0 });
+  app.frame(0);
+  expect(render.size.width).toBe(0);
+  expect(render.displayedViews[0]?.viewport.width).toBe(512);
+  platform.setViewport({ width: 1024, height: 512, devicePixelRatio: 3 });
+  expect(render.displayedViews[0]?.viewport.width).toBe(512);
+  app.frame(0);
+  expect(render.displayedViews[0]?.viewport.width).toBe(1024);
+  expect(render.size.pixelRatio).toBe(2);
+  render.setMaxPixelRatio(3);
+  expect(render.size.pixelRatio).toBe(3);
+  expect(app.stepIndex).toBe(0);
+  expect(app.world.stateHash()).toBe(hash);
+});
+
+test("a shared host resizes only live renderers without an explicit size", async () => {
+  const platform = {
+    ...files({}),
+    host: headlessForTests(),
+    getViewport() {
+      return this.host.getViewport();
+    },
+    onResize(listener: (view: Viewport) => void) {
+      return this.host.onResize(listener);
+    },
+  };
+  const size = { width: 320, height: 160, pixelRatio: 3 };
+  await runTest(
+    Effect.gen(function* () {
+      const fixed = yield* build({ platform, size });
+      const live = yield* build({ platform });
+      const closed = yield* Effect.scoped(build({ platform }));
+      platform.host.setViewport({ width: 640, height: 480, devicePixelRatio: 1.25 });
+      expect(live.render.size).toEqual({ width: 640, height: 480, pixelRatio: 1.25 });
+      expect(closed.render.size).toEqual({ width: 1280, height: 720, pixelRatio: 1 });
+      expect(fixed.render.size).toEqual(size);
+    }),
+  );
+});
+
 test("without files everything counts as loaded, and only regions have a size", async () => {
   await runTest(
     Effect.gen(function* () {
@@ -63,6 +117,7 @@ test("with files, sizes come from the images, also where a build packed them int
         },
       });
       const hero = assets.texture("hero.png" as AssetPath<"texture">);
+      expect(render.size).toEqual({ width: 1280, height: 720, pixelRatio: 1 });
       const icon = assets.texture("icon.png" as AssetPath<"texture">);
       targetTexture(assets, "minimap");
       yield* assets.whenLoaded();
