@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.0-alpha.14](https://github.com/Cyenoch/takten/compare/@takten/cli@0.1.0-alpha.13...@takten/cli@0.1.0-alpha.14) (2026-12-30)
+
+
+### Features
+
+* expand 2D authoring, rendering and gameplay verification ([2d69351](https://github.com/Cyenoch/takten/commit/2d69351bb6ea2fb33a3c57adb325b380ddd4aa4f))
+* expand 2D authoring, rendering and gameplay verification ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
+
+### Bug Fixes
+
+* recover frozen Suncrest seats and isolate browser playtest scenarios ([0ae5858](https://github.com/Cyenoch/takten/commit/0ae5858948331bf10a28ac8af17950acabfbef90))
+
 ## [0.1.0-alpha.13](https://github.com/Cyenoch/takten/compare/@takten/cli@0.1.0-alpha.12...@takten/cli@0.1.0-alpha.13) (2026-12-29)
 
 
