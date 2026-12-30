@@ -63,6 +63,7 @@ test("paired development interrupts a load and starts a new generation with two 
         }
       });
       let snapshot: RoomDevStatus["peers"];
+      const admissionDeadline = performance.now() + 45_000;
       try {
         const navigation = page.navigate(dev.url);
         navigationSettled = navigation.catch((error: unknown) => {
@@ -71,7 +72,7 @@ test("paired development interrupts a load and starts a new generation with two 
         snapshot = await Effect.runPromise(
           Deferred.await(reached).pipe(
             Effect.timeoutOrElse({
-              duration: "45 seconds",
+              duration: Math.max(1, admissionDeadline - performance.now()),
               orElse: () => {
                 const { A, B } = room.status().peers;
                 return Effect.fail(
@@ -96,14 +97,20 @@ test("paired development interrupts a load and starts a new generation with two 
             const peer = document.getElementById("frame-B").contentWindow;
             return !peer.dispatchEvent(new peer.Event("beforeunload", { cancelable: true }));
           })()`);
-        await expect.poll(guarded, { timeout: 5000 }).toBe(true);
+        // A cold first draw can cost a connection while the browser answers the
+        // guard probe. Both original seats must still be playing after that probe.
+        const livePair = async () => ({ guarded: await guarded(), ...room.status().peers });
+        const playing = { guarded: true, A, B };
+        await expect
+          .poll(livePair, { timeout: Math.max(1, admissionDeadline - performance.now()) })
+          .toMatchObject(playing);
         // Refuse resume at the HTTP boundary until the game sees the lost connection.
         // Removing this exact route exposes the ordinary proxy and its real ticket flow.
         const outage = Scope.makeUnsafe();
         const requested = Deferred.makeUnsafe<void>();
         const deadline = performance.now() + 30_000;
         try {
-          await Effect.runPromise(
+          Effect.runSync(
             server
               .route("/api/rooms/valley/resume", () => {
                 Deferred.doneUnsafe(requested, Effect.void);
@@ -120,12 +127,8 @@ test("paired development interrupts a load and starts a new generation with two 
         }
         // The client and server share a 30-second recovery window, including the outage.
         await expect
-          .poll(() => room.status().peers, { timeout: Math.max(1, deadline - performance.now()) })
-          .toMatchObject({
-            A: { phase: "playing", seat: A.seat, roomId: A.roomId },
-            B: { phase: "playing", seat: B.seat, roomId: B.roomId },
-          });
-        await expect.poll(guarded, { timeout: 5000 }).toBe(true);
+          .poll(livePair, { timeout: Math.max(1, deadline - performance.now()) })
+          .toMatchObject(playing);
       }
       return room.generation;
     } finally {
