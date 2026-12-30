@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.0-alpha.14](https://github.com/Cyenoch/takten/compare/@takten/cli@0.1.0-alpha.13...@takten/cli@0.1.0-alpha.14) (2026-12-30)
+
+
+### Features
+
+* Verify platform routes with `takten playtest` and MCP. Build separate mini-game captures with `--device-frames`. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
+
+### Testing
+
+* Isolate browser playtests in separate projects. ([0ae5858](https://github.com/Cyenoch/takten/commit/0ae5858948331bf10a28ac8af17950acabfbef90))
+
 ## [0.1.0-alpha.13](https://github.com/Cyenoch/takten/compare/@takten/cli@0.1.0-alpha.12...@takten/cli@0.1.0-alpha.13) (2026-12-29)
 
 

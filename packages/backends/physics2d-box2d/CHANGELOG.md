@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/physics2d-box2d@0.1.0-alpha.6...@takten/physics2d-box2d@0.1.0-alpha.7) (2026-12-30)
+
+
+### Testing
+
+* Expose the cave scene and Box2D WebAssembly binary to the device check through the workspace-only `./testing/device` entry point. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
 ## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/physics2d-box2d@0.1.0-alpha.5...@takten/physics2d-box2d@0.1.0-alpha.6) (2026-12-28)
 
 

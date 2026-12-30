@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/save@0.1.0-alpha.6...@takten/save@0.1.0-alpha.7) (2026-12-30)
+
+
+### Bug Fixes
+
+* Use the storage adapter for save locking so mini games can start in developer tools that expose Web Locks. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
 ## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/save@0.1.0-alpha.5...@takten/save@0.1.0-alpha.6) (2026-12-29)
 
 

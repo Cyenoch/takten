@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.9](https://github.com/Cyenoch/takten/compare/@takten/animation@0.1.0-alpha.8...@takten/animation@0.1.0-alpha.9) (2026-12-30)
+
+
+### Features
+
+* Bind skin meshes, paint bone weights and attach equipment to sprites and bones. Import DragonBones events and IK curves. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
 ## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/animation@0.1.0-alpha.7...@takten/animation@0.1.0-alpha.8) (2026-12-29)
 
 

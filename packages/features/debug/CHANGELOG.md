@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/debug@0.1.0-alpha.4...@takten/debug@0.1.0-alpha.5) (2026-12-30)
+
+
+### Features
+
+* Encode bounded device traces and report missing frames and GPU timing availability. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
 ## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/debug@0.1.0-alpha.3...@takten/debug@0.1.0-alpha.4) (2026-12-28)
 
 

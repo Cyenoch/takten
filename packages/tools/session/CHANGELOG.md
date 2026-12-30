@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.10](https://github.com/Cyenoch/takten/compare/@takten/session@0.1.0-alpha.9...@takten/session@0.1.0-alpha.10) (2026-12-30)
+
+
+### Features
+
+* Expose source ownership in the asset catalog and lock imports independently of editing sessions. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
 ## [0.1.0-alpha.9](https://github.com/Cyenoch/takten/compare/@takten/session@0.1.0-alpha.8...@takten/session@0.1.0-alpha.9) (2026-12-29)
 
 

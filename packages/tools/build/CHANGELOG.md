@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.12](https://github.com/Cyenoch/takten/compare/@takten/build@0.1.0-alpha.11...@takten/build@0.1.0-alpha.12) (2026-12-30)
+
+
+### Features
+
+* Capture device frames in development builds and verify platform landings against replay inputs and rendered pixels. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
 ## [0.1.0-alpha.11](https://github.com/Cyenoch/takten/compare/@takten/build@0.1.0-alpha.10...@takten/build@0.1.0-alpha.11) (2026-12-29)
 
 

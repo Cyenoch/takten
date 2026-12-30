@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/render@0.1.0-alpha.7...@takten/render@0.1.0-alpha.8) (2026-12-30)
+
+
+### Features
+
+* Resolve sprite surfaces per costume part and opt compatible shaders into mixed sprite batches. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
 ## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/render@0.1.0-alpha.6...@takten/render@0.1.0-alpha.7) (2026-12-29)
 
 

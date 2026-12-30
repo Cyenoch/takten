@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.12](https://github.com/Cyenoch/takten/compare/@takten/tools-host@0.1.0-alpha.11...@takten/tools-host@0.1.0-alpha.12) (2026-12-30)
+
+
+### Bug Fixes
+
+* Keep watching for follow-up saves when a rescan detects changes before native file notifications arrive. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
 ## [0.1.0-alpha.11](https://github.com/Cyenoch/takten/compare/@takten/tools-host@0.1.0-alpha.10...@takten/tools-host@0.1.0-alpha.11) (2026-12-29)
 
 

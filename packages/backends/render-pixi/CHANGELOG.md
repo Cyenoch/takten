@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.9](https://github.com/Cyenoch/takten/compare/@takten/render-pixi@0.1.0-alpha.8...@takten/render-pixi@0.1.0-alpha.9) (2026-12-30)
+
+
+### Features
+
+* Batch compatible sprite materials across textures in draw order. Use shader coverage for normals and report what breaks a batch. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
 ## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/render-pixi@0.1.0-alpha.7...@takten/render-pixi@0.1.0-alpha.8) (2026-12-29)
 
 

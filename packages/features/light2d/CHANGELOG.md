@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/light2d@0.1.0-alpha.3...@takten/light2d@0.1.0-alpha.4) (2026-12-30)
+
+
+### Features
+
+* Use `presentationLight2dPlugin` to create lights and occluders in the presentation world. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
+
+### Bug Fixes
+
+* Reserve shadow slots per view for lights that reach visible receivers. Resolve sprite normals in their owning world. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
 ## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/light2d@0.1.0-alpha.2...@takten/light2d@0.1.0-alpha.3) (2026-12-22)
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/procgen@0.1.0-alpha.2...@takten/procgen@0.1.0-alpha.3) (2026-12-30)
+
+
+### Features
+
+* Scatter prefab instances from a seed and respect occupied level positions. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
 ## [0.1.0-alpha.2](https://github.com/Cyenoch/takten/compare/@takten/procgen@0.1.0-alpha.1...@takten/procgen@0.1.0-alpha.2) (2026-12-29)
 
 

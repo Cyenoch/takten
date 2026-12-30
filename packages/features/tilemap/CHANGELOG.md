@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/tilemap@0.1.0-alpha.6...@takten/tilemap@0.1.0-alpha.7) (2026-12-30)
+
+
+### Features
+
+* Protect imported layers with explicit overrides and detachment. Keep finite navigation grids aligned with map edits. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
 ## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/tilemap@0.1.0-alpha.5...@takten/tilemap@0.1.0-alpha.6) (2026-12-28)
 
 

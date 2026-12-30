@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/input@0.1.0-alpha.5...@takten/input@0.1.0-alpha.6) (2026-12-30)
+
+
+### Bug Fixes
+
+* Resolve 2D pointer coordinates against the view that produced the displayed frame. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/input@0.1.0-alpha.4...@takten/input@0.1.0-alpha.5) (2026-12-28)
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.10](https://github.com/Cyenoch/takten/compare/@takten/commands@0.1.0-alpha.9...@takten/commands@0.1.0-alpha.10) (2026-12-30)
+
+
+### Features
+
+* Validate edits to generated assets before writing and rebind undo operations after a source change. ([8e5ccce](https://github.com/Cyenoch/takten/commit/8e5ccce128fe987b77ddb9f5f25e1863b00064eb))
+
 ## [0.1.0-alpha.9](https://github.com/Cyenoch/takten/compare/@takten/commands@0.1.0-alpha.8...@takten/commands@0.1.0-alpha.9) (2026-12-29)
 
 
