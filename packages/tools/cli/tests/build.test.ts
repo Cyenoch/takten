@@ -8,7 +8,7 @@ import { loadProject } from "@takten/tools-host";
 import { transform } from "esbuild";
 
 import { drawing } from "../../media/tests/refusedImport";
-import { cliIn, configure, engineIn, finish, PIPES, typeErrors } from "./testbed";
+import { cliIn, configure, engineIn, finish, PIPES, runProjectTests, typeErrors } from "./testbed";
 
 setDefaultTimeout(60_000);
 
@@ -523,14 +523,8 @@ test("spawn a typed prefab", async () => {
 });
 `;
   await Bun.write(fixture, spawn("body"));
-  expect(
-    await finish(
-      Bun.spawn([process.execPath, "test", "--timeout=30000", "src/prefabs.test.ts"], {
-        cwd: project,
-        ...PIPES,
-      }),
-    ),
-  ).toMatchObject({ code: 0 });
+  const run = await runProjectTests(project, "src/prefabs.test.ts");
+  expect(run.code, run.stderr).toBe(0);
   const inMain = async () =>
     (await typeErrors(join(project, "tsconfig.json"))).filter((line) =>
       line.includes("src/prefabs.test.ts"),
