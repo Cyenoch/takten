@@ -1,11 +1,12 @@
-import { expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmod } from "node:fs/promises";
 import { join } from "node:path";
 import { regionPath } from "@takten/assets";
 import { openEditor } from "@takten/editor";
+import type { VfxBakeResult } from "@takten/editor/vfx-bake";
 import { ComponentRegistry } from "@takten/scene";
 import { ProjectDocuments, stageBake, bakeDestination } from "@takten/session";
-import { sha256Hex, temporaryFolder } from "@takten/tools-host";
+import { sha256Hex, temporaryFolder, type TemporaryFolder } from "@takten/tools-host";
 import sharp from "sharp";
 import { connectAgent, engineIn, openTestTools } from "./testbed";
 
@@ -237,34 +238,17 @@ export const vfxSubjects: Record<string, VfxSubject> = {
   }
 }, 60_000);
 
-test("a CLI loop keeps its pivot and phase, MCP publishes exactly the reviewed pages and deduplicates retries", async () => {
-  await using dir = await temporaryFolder("takten-bake-loop-");
-  const root = await fixture(dir.path);
-  const recipe = join(dir.path, "recipe.json");
+async function publishLoop(temp: string) {
+  const root = await fixture(temp);
+  const recipe = join(temp, "recipe.json");
   await Bun.write(recipe, JSON.stringify(request));
-  const response = await engineIn(dir.path, "vfx-bake", recipe, root, "--json");
+  const response = await engineIn(temp, "vfx-bake", recipe, root, "--json");
   if (response.code) throw Error(response.stderr + response.stdout);
-  const review = JSON.parse(response.stdout).result;
-  expect(review.source).toBe("disk");
-  expect(review.times).toEqual(Array.from({ length: 24 }, (_, i) => i / 24));
-  expect(review.pivot).toEqual([48, 48]);
-  expect(review.consumers).toContain("src/main.ts");
-  expect(review.comparison).toMatchObject({ time: 0.5, maxDarkDelta: 0, maxLightDelta: 0 });
-  const proof = await sharp(Buffer.from(review.comparison.png, "base64"))
-    .raw()
-    .toBuffer({ resolveWithObject: true });
-  expect(proof.info).toMatchObject({ width: 192, height: 192, channels: 3 });
-  const at = (x: number, y: number) => proof.data[(y * 192 + x) * 3]!;
-  expect(at(0, 0)).toBe(0);
-  expect(at(0, 96)).toBe(255);
-  expect(at(48, 48)).toBeGreaterThan(0);
-  expect(at(48, 48)).toBeLessThan(255);
+  const review: Extract<VfxBakeResult, { status: "review" }> = JSON.parse(response.stdout).result;
   const manifest = Bun.file(join(root, review.manifest));
-  expect(await manifest.exists()).toBeFalse();
-  const path = join(root, review.generation);
-  const { sequence } = await Bun.file(path).json();
-  expect(sequence.samples.map((s: { time: number }) => s.time)).toEqual(review.times);
-  expect(new Set(sequence.samples.map((s: { digest: string }) => s.digest)).size).toBe(24);
+  const selectedBeforeApproval = await manifest.exists();
+  const generation = Bun.file(join(root, review.generation));
+  const { sequence } = await generation.json();
   const agent = await connectAgent(root);
   try {
     const accept = {
@@ -274,58 +258,33 @@ test("a CLI loop keeps its pivot and phase, MCP publishes exactly the reviewed p
     };
     const publish = { ...request, accept };
     const original = await agent.json("vfx.bake", publish);
-    expect(original).toMatchObject({ status: "published", generation: review.generation });
-    expect(await agent.json("vfx.bake", publish)).toEqual(original);
-    expect(await agent.call("vfx.bake", { ...publish, fps: 12 })).toMatchObject({
-      failed: true,
-      text: expect.stringContaining("idempotencyKey"),
-    });
-    const before = await manifest.text();
-    expect(JSON.parse(before).recent).toHaveLength(1);
-    expect(JSON.parse(before).accepted[review.slot]).toBe(review.candidateHash);
-    const overflow = await agent.call("vfx.bake", { ...request, maxPageSize: 128, maxPages: 1 });
-    expect(overflow).toMatchObject({ failed: true, text: expect.stringContaining("atlas pages") });
-    const perspective = await agent.call("vfx.bake", {
-      ...request,
-      fps: 2,
-      camera: { position: [0, 0, 10], target: [0, 0, 0], fov: 43 },
-    });
-    expect(perspective).toMatchObject({
-      failed: true,
-      text: expect.stringContaining("orthographic"),
-    });
-    const inspected = await agent.json("vfx.inspect", {
-      file,
-      width: 96,
-      height: 96,
-      seed: 42,
-      quality: "high",
-      times: [0.5, 1],
-      rendered: true,
-      transparent: true,
-    });
-    expect(inspected).toMatchObject({
-      coverage: { samples: 2, rendered: 1, layers: ["glow"] },
-      frames: [
-        { rendered: true, layers: ["glow"] },
-        {
-          rendered: false,
-          layers: [],
-          omitted: { glow: expect.stringContaining("no active copies") },
-        },
-      ],
-    });
-    expect(await manifest.text()).toBe(before);
-    expect(sha256Hex(await Bun.file(path).bytes())).toBe(review.candidateHash);
+    return {
+      root,
+      review,
+      manifest,
+      selectedBeforeApproval,
+      generation,
+      sequence,
+      publish,
+      original,
+    };
   } finally {
     await agent.client.close();
   }
+}
+
+type PublishedLoop = Awaited<ReturnType<typeof publishLoop>>;
+
+// Playback and release must work without the author's local export cache.
+async function importLoop(temp: string, loop: PublishedLoop) {
+  const root = await fixture(temp);
+  const { review, sequence } = loop;
   const generation = "reviews/glow.vfx-bake.json";
-  await Bun.write(join(root, generation), Bun.file(path));
+  await Bun.write(join(root, generation), loop.generation);
   const page = "effect-0.png";
   const bytes = Buffer.from(sequence.pages[page], "base64");
   await Bun.write(join(root, "assets", page), bytes);
-  const frames = review.times.map((_: number, i: number) => {
+  const frames = review.times.map((_, i) => {
     const { x, y, width, height } = sequence.atlas.entries.effect.frames[i];
     return regionPath(page, x, y, width, height);
   });
@@ -347,34 +306,145 @@ test("a CLI loop keeps its pivot and phase, MCP publishes exactly the reviewed p
       ],
     }),
   );
-  async function alphaFrames(file: string) {
-    const input = { ...settings, file, times: review.times, rendered: true, transparent: true };
-    await Bun.write(recipe, JSON.stringify(input));
-    const result = await engineIn(dir.path, "vfx-inspect", recipe, root, "--json");
-    if (result.code) throw Error(result.stderr + result.stdout);
-    const frames: { png: string }[] = JSON.parse(result.stdout).result.frames;
-    return Promise.all(
-      frames.map(({ png }) =>
-        sharp(Buffer.from(png, "base64")).extractChannel("alpha").raw().toBuffer(),
-      ),
-    );
-  }
-  const live = await alphaFrames(file);
-  const playback = await alphaFrames(packed);
-  expect(live).toHaveLength(24);
-  expect(playback).toHaveLength(24);
-  expect(live[0]!.equals(live[23]!)).toBeFalse();
-  for (const [i, alpha] of live.entries()) {
-    const replay = playback[i]!;
-    const mismatch = alpha.findIndex((value, pixel) => Math.abs(value - replay[pixel]!) > 1);
-    expect(mismatch, `alpha mismatch in frame ${i}`).toBe(-1);
-  }
-  const release = await engineIn(dir.path, "build", root, "--target", "wechat", "--json");
-  if (release.code) throw Error(release.stderr + release.stdout);
-  const { dir: out, effectPages } = JSON.parse(release.stdout).result;
-  expect(effectPages).toMatchObject([{ asset: page, owners: ["assets/packed.vfx.json#glow"] }]);
-  expect(await Bun.file(join(out, effectPages[0].path)).bytes()).toEqual(new Uint8Array(bytes));
-}, 60_000);
+  return { root, packed, page, bytes };
+}
+
+describe("reviewed VFX loop", () => {
+  let dir: TemporaryFolder | undefined;
+  let loop: PublishedLoop;
+  beforeAll(async () => {
+    dir = await temporaryFolder("takten-bake-loop-");
+    loop = await publishLoop(dir.path);
+  }, 60_000);
+  afterAll(() => dir?.[Symbol.asyncDispose]());
+
+  test("the CLI stages 24 distinct frames at a fixed pivot before MCP approval", async () => {
+    const { review, selectedBeforeApproval, sequence } = loop;
+    expect(review.source).toBe("disk");
+    expect(review.times).toEqual(Array.from({ length: 24 }, (_, i) => i / 24));
+    expect(review.pivot).toEqual([48, 48]);
+    expect(review.consumers).toContain("src/main.ts");
+    expect(review.comparison).toMatchObject({ time: 0.5, maxDarkDelta: 0, maxLightDelta: 0 });
+    const proof = await sharp(Buffer.from(review.comparison.png, "base64"))
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    expect(proof.info).toMatchObject({ width: 192, height: 192, channels: 3 });
+    const at = (x: number, y: number) => proof.data[(y * 192 + x) * 3]!;
+    expect(at(0, 0)).toBe(0);
+    expect(at(0, 96)).toBe(255);
+    expect(at(48, 48)).toBeGreaterThan(0);
+    expect(at(48, 48)).toBeLessThan(255);
+    expect(selectedBeforeApproval).toBeFalse();
+    expect(sequence.samples.map((s: { time: number }) => s.time)).toEqual(review.times);
+    expect(new Set(sequence.samples.map((s: { digest: string }) => s.digest)).size).toBe(24);
+  });
+
+  test("MCP preserves the approved generation across retries and rejected bakes", async () => {
+    const { root, review, manifest, original, publish, generation } = loop;
+    const agent = await connectAgent(root);
+    try {
+      expect(original).toMatchObject({ status: "published", generation: review.generation });
+      expect(await agent.json("vfx.bake", publish)).toEqual(original);
+      expect(await agent.call("vfx.bake", { ...publish, fps: 12 })).toMatchObject({
+        failed: true,
+        text: expect.stringContaining("idempotencyKey"),
+      });
+      const before = await manifest.text();
+      expect(JSON.parse(before).recent).toHaveLength(1);
+      expect(JSON.parse(before).accepted[review.slot]).toBe(review.candidateHash);
+      const overflow = await agent.call("vfx.bake", { ...request, maxPageSize: 128, maxPages: 1 });
+      expect(overflow).toMatchObject({
+        failed: true,
+        text: expect.stringContaining("atlas pages"),
+      });
+      const perspective = await agent.call("vfx.bake", {
+        ...request,
+        fps: 2,
+        camera: { position: [0, 0, 10], target: [0, 0, 0], fov: 43 },
+      });
+      expect(perspective).toMatchObject({
+        failed: true,
+        text: expect.stringContaining("orthographic"),
+      });
+      expect(await manifest.text()).toBe(before);
+      expect(sha256Hex(await generation.bytes())).toBe(review.candidateHash);
+    } finally {
+      await agent.client.close();
+    }
+  }, 60_000);
+
+  test("MCP inspection reports the expired layer without altering the published loop", async () => {
+    const { root, review, manifest, generation } = loop;
+    const before = await manifest.text();
+    const agent = await connectAgent(root);
+    try {
+      const inspected = await agent.json("vfx.inspect", {
+        file,
+        width: 96,
+        height: 96,
+        seed: 42,
+        quality: "high",
+        times: [0.5, 1],
+        rendered: true,
+        transparent: true,
+      });
+      expect(inspected).toMatchObject({
+        coverage: { samples: 2, rendered: 1, layers: ["glow"] },
+        frames: [
+          { rendered: true, layers: ["glow"] },
+          {
+            rendered: false,
+            layers: [],
+            omitted: { glow: expect.stringContaining("no active copies") },
+          },
+        ],
+      });
+      expect(await manifest.text()).toBe(before);
+      expect(sha256Hex(await generation.bytes())).toBe(review.candidateHash);
+    } finally {
+      await agent.client.close();
+    }
+  }, 60_000);
+
+  test("portable playback matches the live alpha and phase at every sample", async () => {
+    await using dir = await temporaryFolder("takten-bake-playback-");
+    const { root, packed } = await importLoop(dir.path, loop);
+    const { review } = loop;
+    const recipe = join(dir.path, "inspect.json");
+    async function alphaFrames(file: string) {
+      const input = { ...settings, file, times: review.times, rendered: true, transparent: true };
+      await Bun.write(recipe, JSON.stringify(input));
+      const result = await engineIn(dir.path, "vfx-inspect", recipe, root, "--json");
+      if (result.code) throw Error(result.stderr + result.stdout);
+      const frames: { png: string }[] = JSON.parse(result.stdout).result.frames;
+      return Promise.all(
+        frames.map(({ png }) =>
+          sharp(Buffer.from(png, "base64")).extractChannel("alpha").raw().toBuffer(),
+        ),
+      );
+    }
+    const live = await alphaFrames(file);
+    const playback = await alphaFrames(packed);
+    expect(live).toHaveLength(24);
+    expect(playback).toHaveLength(24);
+    expect(live[0]!.equals(live[23]!)).toBeFalse();
+    for (const [i, alpha] of live.entries()) {
+      const replay = playback[i]!;
+      const mismatch = alpha.findIndex((value, pixel) => Math.abs(value - replay[pixel]!) > 1);
+      expect(mismatch, `alpha mismatch in frame ${i}`).toBe(-1);
+    }
+  }, 60_000);
+
+  test("WeChat ships the reviewed page byte for byte with its owner", async () => {
+    await using dir = await temporaryFolder("takten-bake-wechat-");
+    const { root, page, bytes } = await importLoop(dir.path, loop);
+    const release = await engineIn(dir.path, "build", root, "--target", "wechat", "--json");
+    if (release.code) throw Error(release.stderr + release.stdout);
+    const { dir: out, effectPages } = JSON.parse(release.stdout).result;
+    expect(effectPages).toMatchObject([{ asset: page, owners: ["assets/packed.vfx.json#glow"] }]);
+    expect(await Bun.file(join(out, effectPages[0].path)).bytes()).toEqual(new Uint8Array(bytes));
+  }, 60_000);
+});
 
 test("editor and MCP review the same unsaved effect and reject a changed dependency at publication", async () => {
   await using dir = await temporaryFolder("takten-bake-session-");

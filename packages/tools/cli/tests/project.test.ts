@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ import { Effect } from "effect";
 import sharp from "sharp";
 
 import { formatNextDevCommand, formatNextEditorCommand } from "../src/commands/new";
-import { TEMPLATES } from "../src/newProject";
+import { createProject, TEMPLATES } from "../src/newProject";
 import {
   cliIn,
   configure,
@@ -353,6 +354,19 @@ test("takten screenshot: shows the entities of the scene where they are", async 
   expect(stderr).toContain("player.png");
 });
 
+// Generate once through the CLI. Every contract gets a private copy outside the repository.
+const fullstackTest = test
+  .extend("starter", { scope: "file" }, async () => {
+    const starter = join(temp, "tpl-fullstack-starter");
+    await succeed("new", starter, "--template", "fullstack-rpc");
+    return starter;
+  })
+  .extend("project", async ({ starter }) => {
+    const project = await mkdtemp(join(temp, "tpl-fullstack-"));
+    await cp(starter, project, { recursive: true });
+    return project;
+  });
+
 describe("takten new templates and external single-instance consumption", () => {
   test("rejects unknown --template with exit code 2 and lists available templates", async () => {
     const target = join(temp, "bad-template");
@@ -459,15 +473,28 @@ describe("takten new templates and external single-instance consumption", () => 
     }
   });
 
-  test("fullstack-rpc isolates client/root/server tsconfigs, fails without TICKET_SECRET, exits 0 on SIGINT/SIGTERM, and proxies /api in takten dev", async () => {
-    const project = join(temp, "tpl-fullstack-e2e");
-    await succeed("new", project, "--template", "fullstack-rpc");
-    await succeed("types", project);
-
-    // 1. `.env.example` exists with empty `TICKET_SECRET=`, `.env` is gitignored while `.env.example` is tracked,
-    // and narrowed client `process` lives exclusively in `tsconfig.game.json` `files` outside `project.root`.
+  fullstackTest("fullstack-rpc ignores .env but tracks .env.example", async ({ project }) => {
     const envExampleText = await Bun.file(join(project, ".env.example")).text();
     expect(envExampleText).toMatch(/^TICKET_SECRET=$/m);
+    expect(
+      await finish(Bun.spawn(["git", "init", "-q"], { cwd: project, ...PIPES })),
+    ).toMatchObject({
+      code: 0,
+    });
+    expect(
+      (await finish(Bun.spawn(["git", "check-ignore", "-q", ".env"], { cwd: project, ...PIPES })))
+        .code,
+    ).toBe(0);
+    expect(
+      (
+        await finish(
+          Bun.spawn(["git", "check-ignore", "-q", ".env.example"], { cwd: project, ...PIPES }),
+        )
+      ).code,
+    ).toBe(1);
+  });
+
+  fullstackTest("fullstack-rpc cleans only generated type files", async ({ project }) => {
     expect(existsSync(join(project, ".takten/game/env.d.ts"))).toBe(false);
     expect(existsSync(join(project, ".takten/types/game/env.d.ts"))).toBe(false);
     expect(existsSync(join(project, ".takten/types/server/env.d.ts"))).toBe(false);
@@ -476,8 +503,7 @@ describe("takten new templates and external single-instance consumption", () => 
       "declare var process",
     );
 
-    // Non-destructive exact file cleanup: legacy `.takten/game/env.d.ts` and `.takten/types/{game,server}/env.d.ts`
-    // are unlinked individually without touching sibling user files.
+    // Legacy declarations can have user-owned siblings in the same directories.
     await mkdir(join(project, ".takten/game"), { recursive: true });
     await mkdir(join(project, ".takten/types/game"), { recursive: true });
     await mkdir(join(project, ".takten/types/server"), { recursive: true });
@@ -501,7 +527,6 @@ describe("takten new templates and external single-instance consumption", () => 
       "keep-types-server-file",
     );
 
-    const origTaktenJson = await Bun.file(join(project, "takten.json")).text();
     await Bun.write(
       join(project, "takten.json"),
       JSON.stringify({ name: "demo-no-server", entry: "src/client/main.ts" }, null, 2),
@@ -511,28 +536,19 @@ describe("takten new templates and external single-instance consumption", () => 
     expect(await Bun.file(join(project, ".takten/types/server/user-keep.txt")).text()).toBe(
       "keep-types-server-file",
     );
-    await Bun.write(join(project, "takten.json"), origTaktenJson);
-    await succeed("types", project);
+  });
 
-    expect(
-      await finish(Bun.spawn(["git", "init", "-q"], { cwd: project, ...PIPES })),
-    ).toMatchObject({
-      code: 0,
-    });
-    expect(
-      (await finish(Bun.spawn(["git", "check-ignore", "-q", ".env"], { cwd: project, ...PIPES })))
-        .code,
-    ).toBe(0);
-    expect(
-      (
-        await finish(
-          Bun.spawn(["git", "check-ignore", "-q", ".env.example"], { cwd: project, ...PIPES }),
-        )
-      ).code,
-    ).toBe(1);
+  async function expectProjectTypes(project: string) {
+    for (const tsconfigPath of [
+      join(project, "tsconfig.json"),
+      join(project, ".takten/tsconfig.server.json"),
+      join(project, ".takten/tsconfig.game.json"),
+    ]) {
+      expect(await typeErrors(tsconfigPath)).toEqual([]);
+    }
+  }
 
-    // 2. Verify client/root/server tsconfig boundaries even when root tsconfig overrides `exclude: []` / custom `exclude`
-    // and uses wide `include` (including `.takten/**/*.d.ts`) or `src/server/tsconfig.json` enables `DOM` lib.
+  async function overrideTypeConfigs(project: string) {
     await Bun.write(
       join(project, "tsconfig.json"),
       JSON.stringify(
@@ -567,13 +583,11 @@ export { rapierPhysics3d } from "@takten/physics3d-rapier";
 export { textPlugin } from "@takten/text";
 `,
     );
-    for (const tsconfigPath of [
-      join(project, "tsconfig.json"),
-      join(project, ".takten/tsconfig.server.json"),
-      join(project, ".takten/tsconfig.game.json"),
-    ]) {
-      expect(await typeErrors(tsconfigPath)).toEqual([]);
-    }
+  }
+
+  fullstackTest("fullstack-rpc isolates client/root/server tsconfigs", async ({ project }) => {
+    await overrideTypeConfigs(project);
+    await expectProjectTypes(project);
 
     // Server `.d.ts` (in `src/server/` or `*.server.d.ts`) is invisible to `tsconfig.game.json`,
     // and client `.d.ts` is invisible to `tsconfig.server.json`.
@@ -592,7 +606,7 @@ export { textPlugin } from "@takten/text";
     const origClientMain = await Bun.file(join(project, "src/client/main.ts")).text();
     await Bun.write(
       join(project, "src/client/main.ts"),
-      `${origClientMain}\nexport const leakProbe = [SERVER_SECRET_AMBIENT, SAME_DIR_SERVER_AMBIENT];\n`,
+      `${origClientMain}\nexport const leakProbe = [SERVER_SECRET_AMBIENT, SAME_DIR_SERVER_AMBIENT, Bun.version, process.pid];\n`,
     );
     const gameIsolationErrors = await typeErrors(join(project, ".takten/tsconfig.game.json"));
     expect(
@@ -603,25 +617,44 @@ export { textPlugin } from "@takten/text";
         line.includes("Cannot find name 'SAME_DIR_SERVER_AMBIENT'"),
       ),
     ).toBe(true);
-    await Bun.write(join(project, "src/client/main.ts"), origClientMain);
+    expect(gameIsolationErrors.some((line) => line.includes("Cannot find name 'Bun'"))).toBe(true);
+    expect(gameIsolationErrors.some((line) => line.includes("Property 'pid' does not exist"))).toBe(
+      true,
+    );
 
     await Bun.write(
       join(project, "src/server/clientLeakProbe.ts"),
       `export const bad = CLIENT_UI_AMBIENT;\n`,
     );
+    await Bun.write(
+      join(project, "src/server/domLeak.ts"),
+      `export const leaked = [document.title, window.location.href];\n`,
+    );
     const serverIsolationErrors = await typeErrors(join(project, ".takten/tsconfig.server.json"));
     expect(
       serverIsolationErrors.some((line) => line.includes("Cannot find name 'CLIENT_UI_AMBIENT'")),
     ).toBe(true);
-    await rm(join(project, "src/server/clientLeakProbe.ts"));
-    await rm(join(project, "src/server/serverAmbient.d.ts"));
-    await rm(join(project, "src/shared/rpc.server.d.ts"));
-    await rm(join(project, "src/client/clientAmbient.d.ts"));
+    expect(serverIsolationErrors.some((line) => line.includes("Cannot find name 'document'"))).toBe(
+      true,
+    );
+    expect(serverIsolationErrors.some((line) => line.includes("Cannot find name 'window'"))).toBe(
+      true,
+    );
+  });
 
-    // Also verify same-directory layout (`src/main.ts` + `src/server.ts` + `src/server.d.ts`):
-    // `src/server.d.ts` must never leak into `tsconfig.game.json`, and `src/main.d.ts` must never leak into `tsconfig.server.json`.
-    const sameDirProj = join(temp, "tpl-samedir-dts-isolation");
-    await succeed("new", sameDirProj, "--template", "blank");
+  fullstackTest("fullstack-rpc rejects server DOM globals in takten check", async ({ project }) => {
+    await overrideTypeConfigs(project);
+    await Bun.write(
+      join(project, "src/server/domLeak.ts"),
+      `export const leaked = [document.title, window.location.href];\n`,
+    );
+    const domCheckResult = await engine("check", project);
+    expect(domCheckResult.code).toBe(1);
+    expect(domCheckResult.stdout).toContain("src/server/domLeak.ts");
+  });
+
+  test("fullstack-rpc isolates sibling declarations when game and server share a directory", async () => {
+    const sameDirProj = await createProject(join(temp, "tpl-samedir-dts-isolation"), "blank");
     await Bun.write(
       join(sameDirProj, "takten.json"),
       JSON.stringify(
@@ -673,44 +706,14 @@ export { textPlugin } from "@takten/text";
     expect(
       sameServerErrs.some((line) => line.includes("Cannot find name 'SAME_FOLDER_GAME_DTS'")),
     ).toBe(true);
+  });
 
-    // Server tsconfig and `takten check` STILL reject DOM globals (`document`, `window`) in `src/server/**`
-    // even with `src/server/tsconfig.json` trying to enable `DOM`.
-    await Bun.write(
-      join(project, "src/server/domLeak.ts"),
-      `export const leaked = [document.title, window.location.href];\n`,
-    );
-    const serverDomErrors = await typeErrors(join(project, ".takten/tsconfig.server.json"));
-    expect(serverDomErrors.some((line) => line.includes("Cannot find name 'document'"))).toBe(true);
-    expect(serverDomErrors.some((line) => line.includes("Cannot find name 'window'"))).toBe(true);
-    const domCheckResult = await engine("check", project);
-    expect(domCheckResult.code).toBe(1);
-    expect(domCheckResult.stdout).toContain("src/server/domLeak.ts");
-    await rm(join(project, "src/server/domLeak.ts"));
-    await rm(join(project, "src/server/boundaryCheck.ts"));
-    await rm(join(project, "src/server/tsconfig.json"));
-
-    // Client `tsconfig.game.json` rejects Bun globals and full Node `process.pid` (both in entry and in `src/game/**`),
-    // while `src/server/**` using `process.pid` still passes with custom `exclude: ["dist"]` or `exclude: []`.
-    await Bun.write(
-      join(project, "src/client/main.ts"),
-      `${origClientMain}\nexport const badClient = [Bun.version, process.pid];\n`,
-    );
-    const clientLeakErrors = await typeErrors(join(project, ".takten/tsconfig.game.json"));
-    expect(clientLeakErrors.some((line) => line.includes("Cannot find name 'Bun'"))).toBe(true);
-    expect(clientLeakErrors.some((line) => line.includes("Property 'pid' does not exist"))).toBe(
-      true,
-    );
-    await Bun.write(join(project, "src/client/main.ts"), origClientMain);
-
-    const gameFolderProj = join(temp, "tpl-game-folder-exclude-override");
-    await succeed("new", gameFolderProj, "--template", "fullstack-rpc");
-    await mkdir(join(gameFolderProj, "src/game"), { recursive: true });
-    await cp(join(gameFolderProj, "src/client"), join(gameFolderProj, "src/game"), {
+  fullstackTest("fullstack-rpc checks src/game despite custom exclusions", async ({ project }) => {
+    await cp(join(project, "src/client"), join(project, "src/game"), {
       recursive: true,
     });
     await Bun.write(
-      join(gameFolderProj, "takten.json"),
+      join(project, "takten.json"),
       JSON.stringify(
         {
           name: "game-folder-exclude-override",
@@ -722,7 +725,7 @@ export { textPlugin } from "@takten/text";
       ),
     );
     await Bun.write(
-      join(gameFolderProj, "tsconfig.json"),
+      join(project, "tsconfig.json"),
       JSON.stringify(
         {
           extends: "./.takten/tsconfig.json",
@@ -733,45 +736,45 @@ export { textPlugin } from "@takten/text";
       ),
     );
     await Bun.write(
-      join(gameFolderProj, "src/server/pidOk.ts"),
+      join(project, "src/server/pidOk.ts"),
       `export const serverPid: number = process.pid;\n`,
     );
-    await succeed("types", gameFolderProj);
-    for (const tsconfigPath of [
-      join(gameFolderProj, "tsconfig.json"),
-      join(gameFolderProj, ".takten/tsconfig.server.json"),
-      join(gameFolderProj, ".takten/tsconfig.game.json"),
-    ]) {
-      expect(await typeErrors(tsconfigPath)).toEqual([]);
-    }
+    await succeed("types", project);
+    await expectProjectTypes(project);
 
     await Bun.write(
-      join(gameFolderProj, "src/game/unimportedClientCheck.ts"),
+      join(project, "src/game/unimportedClientCheck.ts"),
       `export const leakedPid = process.pid;\n`,
     );
-    const gameFolderErrors = await typeErrors(join(gameFolderProj, ".takten/tsconfig.game.json"));
+    const gameFolderErrors = await typeErrors(join(project, ".takten/tsconfig.game.json"));
     expect(gameFolderErrors.some((line) => line.includes("Property 'pid' does not exist"))).toBe(
       true,
     );
+  });
 
-    // 3. Server process fails explicitly on missing, copied `.env.example`, short (< 32B), placeholder, or low-entropy secrets,
-    // and exits 0 cleanly on SIGTERM & SIGINT with a valid high-entropy secret.
-    const envWithoutSecret: Record<string, string | undefined> = { ...process.env, PORT: "0" };
-    delete envWithoutSecret["TICKET_SECRET"];
+  function starterCommand(project: string, signal: AbortSignal, secret?: string) {
+    return {
+      cmd: [process.execPath, "--no-install", join(project, "src/server/main.ts")],
+      cwd: project,
+      env: { ...process.env, HOST: "127.0.0.1", PORT: "0", TICKET_SECRET: secret },
+      signal,
+      killSignal: "SIGKILL",
+    };
+  }
 
-    // Copy `.env.example` -> `.env` directly: must still fail with exit != 0!
-    await cp(join(project, ".env.example"), join(project, ".env"));
-    const copiedEnvExampleResult = await finish(
-      Bun.spawn([process.execPath, "--no-install", join(project, "src/server/main.ts")], {
-        cwd: project,
-        env: envWithoutSecret,
-        ...PIPES,
-      }),
-    );
-    expect(copiedEnvExampleResult.code).not.toBe(0);
-    expect(copiedEnvExampleResult.stderr).toContain("TICKET_SECRET");
-    await rm(join(project, ".env"));
+  fullstackTest("fullstack-rpc fails without a valid TICKET_SECRET", async ({ project }) => {
+    const deadline = AbortSignal.timeout(30_000);
+    async function expectRejected(secret?: string) {
+      await using child = Bun.spawn({ ...starterCommand(project, deadline, secret), ...PIPES });
+      const { code, stdout, stderr } = await finish(child);
+      deadline.throwIfAborted();
+      expect(child.signalCode).toBeNull();
+      expect(code).not.toBe(0);
+      expect(stderr).toContain("TICKET_SECRET");
+      expect(stdout).not.toContain("server listening on");
+    }
 
+    await expectRejected();
     for (const invalidSecret of [
       "",
       "too-short-secret-12345",
@@ -783,75 +786,47 @@ export { textPlugin } from "@takten/text";
       "12345678".repeat(4),
       "abcdefghijklmnopqrstuvwxyz012345",
     ]) {
-      const badProc = Bun.spawn(
-        [process.execPath, "--no-install", join(project, "src/server/main.ts")],
-        {
-          cwd: project,
-          env: { ...envWithoutSecret, TICKET_SECRET: invalidSecret },
-          ...PIPES,
-        },
-      );
-      const badRes = await finish(badProc);
-      expect(badRes.code).not.toBe(0);
-      expect(badRes.stderr).toContain("TICKET_SECRET");
+      await expectRejected(invalidSecret);
     }
+    await cp(join(project, ".env.example"), join(project, ".env"));
+    await expectRejected();
+  });
 
-    const validHighEntropySecret =
-      "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-    for (const signal of ["SIGTERM", "SIGINT"] as const) {
-      const serverProc = Bun.spawn(
-        [process.execPath, "--no-install", join(project, "src/server/main.ts")],
-        {
-          cwd: project,
-          env: {
-            ...envWithoutSecret,
-            TICKET_SECRET: validHighEntropySecret,
-          },
-          stdin: "ignore",
-          stdout: "pipe",
-          stderr: "pipe",
-        },
-      );
-      try {
-        const reader = serverProc.stdout.getReader();
-        const decoder = new TextDecoder();
-        let out = "";
-        let serverUrl: string | undefined;
-        while (!serverUrl) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          out += decoder.decode(value, { stream: true });
-          const match = /(http:\/\/127\.0\.0\.1:\d+)/.exec(out);
-          if (match?.[1]) serverUrl = match[1];
-        }
-        reader.releaseLock();
-        expect(serverUrl).toBeDefined();
-        const health = await fetch(`${serverUrl}/healthz`);
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    fullstackTest(`fullstack-rpc exits 0 on ${signal} after /healthz`, async ({ project }) => {
+      const deadline = AbortSignal.timeout(30_000);
+      const secret = randomBytes(32).toString("hex");
+      await using child = Bun.spawn(starterCommand(project, deadline, secret));
+      let output = "";
+      let serverUrl: string | undefined;
+      for await (const chunk of child.stdout.pipeThrough(new TextDecoderStream())) {
+        if (serverUrl) continue;
+        output += chunk;
+        serverUrl = /server listening on (http:\/\/127\.0\.0\.1:\d+)\r?\n/.exec(output)?.[1];
+        if (!serverUrl) continue;
+        const health = await fetch(new URL("/healthz", serverUrl), { signal: deadline });
+        await health.body?.cancel();
         expect(health.status).toBe(200);
-
-        serverProc.kill(signal);
-        const exitCode = await serverProc.exited;
-        expect(exitCode).toBe(0);
-      } finally {
-        if (serverProc.exitCode === null) {
-          serverProc.kill("SIGKILL");
-          await serverProc.exited;
-        }
+        expect(child.killed).toBe(false);
+        child.kill(signal);
       }
-    }
+      deadline.throwIfAborted();
+      expect(serverUrl).toBeDefined();
+      expect(await child.exited).toBe(0);
+    });
+  }
 
-    // 4. Cold-clone `.takten/` wipe + `@project/documents` imported in `src/server/api.ts`:
-    // `startDevServer` (`takten dev`) materializes `@project/*` before starting `server.entry` and proxies `/api` end-to-end.
-    const origServerApi = await Bun.file(join(project, "src/server/api.ts")).text();
-    await Bun.write(
-      join(project, "src/server/api.ts"),
-      `import { documents } from "@project/documents";\nexport const COLD_CLONE_SCENES = Object.keys(documents);\n${origServerApi}`,
-    );
-    await rm(join(project, ".takten"), { recursive: true, force: true });
+  fullstackTest(
+    "fullstack-rpc proxies /api in takten dev from a cold clone",
+    async ({ project }) => {
+      const origServerApi = await Bun.file(join(project, "src/server/api.ts")).text();
+      await Bun.write(
+        join(project, "src/server/api.ts"),
+        `import { documents } from "@project/documents";\nexport const COLD_CLONE_SCENES = Object.keys(documents);\n${origServerApi}`,
+      );
+      await rm(join(project, ".takten"), { recursive: true, force: true });
 
-    const previousSecret = process.env["TICKET_SECRET"];
-    delete process.env["TICKET_SECRET"];
-    try {
+      const signal = AbortSignal.timeout(30_000);
       await Effect.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
@@ -862,11 +837,12 @@ export { textPlugin } from "@takten/text";
               port: 0,
               hostname: "127.0.0.1",
               watchEngine: false,
+              env: { ...process.env, TICKET_SECRET: undefined },
               onError: (err) => {
                 throw err;
               },
             });
-            const pingRes = yield* Effect.promise(() => fetch(`${dev.url}/api/ping`));
+            const pingRes = yield* Effect.promise(() => fetch(`${dev.url}/api/ping`, { signal }));
             expect(pingRes.status).toBe(200);
             expect(pingRes.headers.get("cache-control")).toBe("no-store");
             expect(yield* Effect.promise(() => pingRes.json())).toEqual({
@@ -877,6 +853,7 @@ export { textPlugin } from "@takten/text";
             const saveRes = yield* Effect.promise(() =>
               fetch(`${dev.url}/api/profiles`, {
                 method: "POST",
+                signal,
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ id: "dev-p1", name: "  Grace  ", score: 42 }),
               }),
@@ -888,7 +865,9 @@ export { textPlugin } from "@takten/text";
               score: 42,
             });
 
-            const getRes = yield* Effect.promise(() => fetch(`${dev.url}/api/profiles/dev-p1`));
+            const getRes = yield* Effect.promise(() =>
+              fetch(`${dev.url}/api/profiles/dev-p1`, { signal }),
+            );
             expect(getRes.status).toBe(200);
             expect(yield* Effect.promise(() => getRes.json())).toEqual({
               id: "dev-p1",
@@ -897,12 +876,10 @@ export { textPlugin } from "@takten/text";
             });
           }),
         ),
+        { signal },
       );
-    } finally {
-      await Bun.write(join(project, "src/server/api.ts"), origServerApi);
-      if (previousSecret !== undefined) process.env["TICKET_SECRET"] = previousSecret;
-    }
-  });
+    },
+  );
 
   test("external standalone repo with local node_modules/{effect,pixi.js} keeps single canonical instances across tsc, bun test, check, and builds", async () => {
     const project = join(temp, "external-standalone-singletons");
