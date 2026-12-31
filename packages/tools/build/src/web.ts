@@ -7,9 +7,11 @@ import {
   bundleCode,
   gameEntry,
   rotationQuery,
+  scriptEvidence,
   type Bundle,
   type BundleOptions,
   type ReleaseInputs,
+  type ScriptEvidence,
 } from "./bundle";
 import { buildMark } from "./output";
 import type { PublishedAssets } from "./runtime/assetPaths";
@@ -148,6 +150,7 @@ export interface PackagedCode {
   readonly buildId: string;
   /** Output path of each script, and of the page with one, to its source map. They are not part of the output. */
   readonly sourceMaps: Readonly<Record<string, string>>;
+  readonly scripts?: ReadonlyMap<string, ScriptEvidence>;
 }
 
 /** A static folder. Every URL is relative, so it can be hosted below any path. */
@@ -174,19 +177,14 @@ export async function packageWeb(
     ...renderer,
     ...(batchModules !== undefined && { modules: batchModules }),
   };
-  const {
-    entry,
-    files,
-    modules,
-    inputs,
-    imports,
-    sourceMaps: maps,
-    warnings,
-  } = await bundleCode(project, "web", source, options);
+  const bundle = await bundleCode(project, "web", source, options);
+  const { entry, files, modules, inputs, imports, sourceMaps: maps, warnings } = bundle;
+  const scripts = new Map<string, ScriptEvidence>();
   const sourceMaps: Record<string, string> = {};
   for (const file of files) {
     const path = join("code", file.path).replaceAll("\\", "/");
     await Bun.write(join(dir, path), file);
+    scripts.set(path, scriptEvidence(project, bundle, [file.path]));
     const map = maps.get(file.path);
     if (!map) throw new Error(`[build] ${path} was bundled without a source map`);
     sourceMaps[path] = await map.text();
@@ -199,7 +197,9 @@ export async function packageWeb(
   const page = await webPage(project, `./${join("code", entry.path)}`, start);
   await Bun.write(join(dir, "index.html"), page);
   sourceMaps["index.html"] = await pageMap(page, start);
+  scripts.set("index.html", scriptEvidence(project, start, [start.entry.path]));
   return {
+    scripts,
     modules: [...new Set([...modules, ...start.modules])],
     inputs: [...new Set([...inputs, ...start.inputs, ...startScreenAssetInputs(project)])],
     imports: mergeBundleImports(imports, start.imports),

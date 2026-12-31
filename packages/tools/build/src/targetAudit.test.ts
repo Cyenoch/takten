@@ -734,6 +734,7 @@ describe("mobile fragment precision, duplicate WASM, reproducibility, and multi-
       inputs: [],
       imports: new Map(),
       sourceMaps: {},
+      scripts: new Map([["b.js", { stage: "bun", inputs: [] }]]),
       scenes: {},
       namedByData: [],
       release: false,
@@ -746,6 +747,8 @@ describe("mobile fragment precision, duplicate WASM, reproducibility, and multi-
     expect(page1.stale).toBe(false);
     if (page1.stale) throw new Error("unexpected stale");
     expect(page1.files.map((f) => f.path)).toEqual(["a.js", "b.js"]);
+    expect(page1.files[0]?.script).toEqual({ stage: "unavailable" });
+    expect(page1.files[1]?.script).toEqual({ stage: "bun", inputs: [] });
 
     const page2 = pageTargetFiles(reportRev1, { cursor: page1.nextCursor!, limit: 2 });
     expect(page2.stale).toBe(false);

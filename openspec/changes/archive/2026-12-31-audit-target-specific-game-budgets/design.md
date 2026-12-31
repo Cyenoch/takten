@@ -88,10 +88,20 @@ Follow each logical WASM key through compression, binding imports and physical p
 
 Use `@takten/media/audio` for configured conversion, duration, loudness, peak, loop and delay validation. Report actual shipped WAVs including explicit keep choices. Preserve logical handles and bus assignments. Run `@takten/media/textures` before `@takten/build/images`. Inspect roles, base and mip costs, fallback size and low-tier edges above 2048. Require verified upload and retained spatial sampling for ASTC. Charge both disk variants and one selected resident path. Respect color filtering, alpha edges and normal normalization. Keep encoders in tools.
 
+### Explain the bytes already produced
+
+Use the final build pass in [bundleCodeEntries](../../../../packages/tools/build/src/bundle.ts). Rank positive Bun metafile `bytesInOutput` by normalized source path within each shipped script, largest first with path ties. Keep generated inputs such as `@project/documents` recognizable. Reuse the existing largest-contributor limit and report project or package paths. In [miniGameSplitScripts](../../../../packages/tools/build/src/miniGame.ts) use the actual chunk list passed to each link operation. Carry the compact result with the emitted script through [target audit](../../../../packages/tools/build/src/targetAudit.ts).
+
+Bun 1.5.0 already produces the module evidence. In a two-entry split probe a 37-byte shared chunk became 482 bytes after an isolated esbuild 0.28.2 CommonJS conversion. These figures illustrate the stage difference. Report contributions at the Bun output stage. Only the staged script enters package accounting. Avoid a second build, raw source-map payloads and estimates of savings from removing a dependency.
+
+For remote delivery, use the same published names as [asset publication](../../../../packages/tools/build/src/assets.ts) and [the remote folder](../../../../packages/tools/build/src/remoteFolder.ts). Sum each name once per requesting group and once across the target. Keep source and group references in the existing paged evidence, separate from the local file rollup. The cold figure describes an empty device cache. [The loader](../../../../packages/tools/build/src/runtime/remoteFiles.ts) already reuses valid files across releases. No network access is needed for this report.
+
+Use [the existing scene placement and packing rules](../../../../packages/tools/build/src/projectTypes.ts) to measure a change in data placement. Projects choose when a scene can load and where assets are hosted.
+
 ## Risks / Trade-offs
 
 An overage can occur in a candidate that never publishes. Retain bounded evidence before cleanup. Cache by all referenced bytes, target, options and pinned tool versions. Use Effect scopes for temporary outputs and cancellation. Validate the graph, shader variants, media and budgets before atomic publication per target. A cancelled or invalid run preserves the last complete revision.
 
 ## Migration Plan
 
-Run normal check and explicit builds for Web, WeChat and Douyin on maintained examples and the code-splitting fixture. Trim proven unreachable startup imports and move eligible deferred code or assets to existing legal local packages. Exercise reduced base textures with tiled detail and configured audio delivery. Require each mini game to meet its applicable limits. Track 3.5 MiB main and 0.8 MiB audio as follow-up optimization targets. Replace duplicated totals and inferred target estimates with staged evidence. Keep handwritten speaker entries until change 20. Revert the accepted release, configuration, tool reports and matching manifests together if startup or identity regresses.
+Run normal check and explicit builds for Web, WeChat and Douyin on maintained examples and the code-splitting fixture. Trim proven unreachable startup imports and move eligible deferred code or assets to existing legal local packages. Exercise reduced base textures with tiled detail and configured audio delivery. Require each mini game to meet its applicable limits. Evaluate project-specific optimization targets only where the fixture declares them. Replace duplicated totals and inferred target estimates with staged evidence. Keep handwritten speaker entries until change 20. Revert the accepted release, configuration, tool reports and matching manifests together if startup or identity regresses.

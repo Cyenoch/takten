@@ -2,7 +2,7 @@
 
 ## Context
 
-D1, REQ-022, PERF-001 and the PERF-002 image boundary use [change 01](../measure-spatial-frame-costs/design.md). The audit measured 1,535 rays and 5,232 overlaps totaling 39.07 ms across 900 steps. That is about 0.0434 ms per step across callers, while the physics step alone averaged 1.0194 ms. Measure both paths independently.
+D1, REQ-022, PERF-001 and the PERF-002 image boundary use [change 01](../../measure-spatial-frame-costs/design.md). The audit measured 1,535 rays and 5,232 overlaps totaling 39.07 ms across 900 steps. That is about 0.0434 ms per step across callers, while the physics step alone averaged 1.0194 ms. Measure both paths independently.
 
 ## Goals / Non-Goals
 
@@ -59,7 +59,11 @@ interface PhysicsWork3D {
   candidates: number;
   narrowTests: number;
   earlyExits: number;
+  scratchFallbacks: number;
+  reusedSweeps: number;
   resultWrappers: number;
+  jsAllocs: number;
+  wasmAllocs: number;
   wasmBytes: number;
   imageBytes: number;
   syncMs: number;
@@ -92,4 +96,4 @@ Exclusive scratch must survive repeated queries without escaping to the caller. 
 
 ## Migration Plan
 
-Move sight, inventory obstruction, grenade casts and eligible operator checks onto reusable inputs. Audit AI sensing, audio obstruction, camera sweeps and character queries before switching. Preserve `rules.ts` multi-hit selection past eliminated soldiers, any character logic filtering later hits and full inspection output. Retain first-step guards until change 14. Remove redundant full-hit materialization and per-call wrappers where the new contract suffices. Revert provider, service, consuming games and matched WASM together. Rebaseline recordings if the solver fingerprint changes.
+Use prepared inputs for sight checks, obstruction, movement and camera clearance. Exercise nearest, any and ordered multi-hit selection with a filtered foreground collider and tied eligible colliders before and after restore in the seeded Physics3D fixture. Preserve full results for downstream predicates and inspection. Retain first-step guards until change 14. Remove redundant full-hit materialization and per-call wrappers where the new contract suffices. Revert provider, service, consuming games and matched WASM together. Rebaseline recordings if the solver fingerprint changes.

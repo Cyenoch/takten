@@ -1,4 +1,4 @@
-import * as raw from "@dimforge/rapier3d-deterministic/rapier_wasm3d_bg.js";
+import * as raw from "../vendor/rapier_wasm3d_bg.js";
 import { rapier3dIdentity } from "./identity";
 
 let bound = false;

@@ -23,9 +23,9 @@ import {
 import { headlessPlatform } from "@takten/platform/headless";
 import { addTransform3D, ChildOf, Transform3D, transformPlugin } from "@takten/transform";
 import { Effect } from "effect";
+import * as raw from "../vendor/rapier_wasm3d_bg.js";
 import { rapierPhysics3d } from "./index";
 import { Native } from "./native";
-import type { Device } from "./device";
 
 const origin = { x: 0, y: 0, z: 0 };
 const right = { x: 2, y: 0, z: 0 };
@@ -123,7 +123,7 @@ test("reusable queries honor first-commit boundary, queued mutations, slot reuse
       expect(afterPreview.candidates).toBeGreaterThan(beforePreview.candidates);
       expect(afterPreview.narrowTests).toBeGreaterThan(beforePreview.narrowTests);
       expect(afterPreview.earlyExits).toBeGreaterThan(beforePreview.earlyExits);
-      expect(afterPreview.resultWrappers).toBeGreaterThan(beforePreview.resultWrappers);
+      expect(afterPreview.resultWrappers).toBe(beforePreview.resultWrappers);
 
       app.step();
       expect(physics.stepIndex).toBe(1);
@@ -703,14 +703,13 @@ test("exhausting broad-phase candidate scratch triggers measured fallback and pr
       const nearest = body(app, { x: 2, y: 0, z: 0 }, box);
       app.step();
 
-      const device = physics as unknown as Device;
       const hit = createHitBuffer3D();
-      const fallbacksBefore = device.scratchFallbacks;
+      const before = physics.queryStats();
 
       expect(physics.rayFirst(origin, right, 12, hit)).toBe(true);
       expect(hit.collider).toBe(nearest);
       expect(hit.distance).toBeCloseTo(1.5, 4);
-      expect(device.scratchFallbacks).toBeGreaterThan(fallbacksBefore);
+      expect(physics.queryStats().scratchFallbacks - before.scratchFallbacks).toBe(1);
 
       expect(physics.sweepFirst(sphere, origin, right, 12, hit)).toBe(true);
       expect(hit.collider).toBe(nearest);
@@ -822,6 +821,26 @@ test("unified narrowTests, early exit, 10k warmed queries, varying sphere radii,
     expect(afterRay1.narrowTests - beforeRay1.narrowTests).toBe(1);
     expect(afterRay1.resultWrappers - beforeRay1.resultWrappers).toBe(0);
 
+    // Positive control: the original API allocates even when its hit is freed immediately.
+    {
+      using target = raw.RawShape.ball(1);
+      using start = new raw.RawVector(-2, 0, 0);
+      using location = new raw.RawVector(0, 0, 0);
+      using rotation = raw.RawRotation.identity();
+      using direction = new raw.RawVector(1, 0, 0);
+      const allocations = raw.allocationCount();
+      const wrappers = raw.queryResultWrappers;
+      expect(target.castRay(location, rotation, start, direction, 0.5, true)).toBe(-1);
+      expect(target.castRay(location, rotation, start, direction, 1, true)).toBe(1);
+      expect(target.castRay(location, rotation, location, direction, 2, true)).toBe(0);
+      expect(target.castRay(location, rotation, location, direction, 2, false)).toBe(1);
+      expect(raw.allocationCount()).toBe(allocations);
+      using surface = target.castRayAndGetNormal(location, rotation, start, direction, 2, true);
+      expect(surface).toBeDefined();
+      expect(raw.queryResultWrappers - wrappers).toBe(1);
+      expect(raw.allocationCount()).toBeGreaterThan(allocations);
+    }
+
     // 2. Warm up reusable paths
     const overlapBuf = createOverlapBuffer3D(8);
     const missOrigin = { x: 0, y: 20, z: 0 };
@@ -887,8 +906,11 @@ test("unified narrowTests, early exit, 10k warmed queries, varying sphere radii,
         throw new Error("expected sphere-vs-Ball surface sweep hit");
     }
     const heapHitAfter = heapStats();
-    // 40,000 public hit calls allocate ~0 rest-arg Arrays and ~0 closure JSLexicalEnvironments
-    // (remaining Function objects on hits come solely from upstream wasm-bindgen handleError per broad-phase callback).
+    // The native broad phase writes the candidate buffer directly.
+    expect(
+      (heapHitAfter.objectTypeCounts.Function ?? 0) -
+        (heapHitBefore.objectTypeCounts.Function ?? 0),
+    ).toBeLessThan(100);
     expect(
       (heapHitAfter.objectTypeCounts.Array ?? 0) - (heapHitBefore.objectTypeCounts.Array ?? 0),
     ).toBeLessThan(100);
@@ -904,7 +926,7 @@ test("unified narrowTests, early exit, 10k warmed queries, varying sphere radii,
     expect(statsAfter.wasmBytes).toBe(statsBefore.wasmBytes);
     expect(Native.liveResources).toBe(liveWarm);
 
-    // 4. 50 distinct varying sphere radii (exceeding 32-slot native shape cache) still allocate 0 WASM/JS!
+    // Vary the primitive on every call without allocating a new native shape.
     const beforeVary = physics.queryStats();
     const varyingSphere = { shape: "sphere" as const, radius: 0.1 };
     for (let i = 0; i < 50; i++) {
@@ -918,31 +940,57 @@ test("unified narrowTests, early exit, 10k warmed queries, varying sphere radii,
     expect(afterVary.resultWrappers - beforeVary.resultWrappers).toBe(0);
     expect(Native.liveResources).toBe(liveWarm);
 
-    // 5. Unavoidable Rapier 0.21.0 wrappers (Cuboid surface sweep, Cylinder ray hit) are honestly counted & freed.
-    // The first Cuboid sweep lazily caches 1 RawShape.ball(0.25); the remaining 49 sweeps + Cylinder ray leak 0.
-    const beforeUnavoidable = physics.queryStats();
+    // These casts need the native surface witnesses and normal.
+    const back = { x: 0, y: 0, z: -1 };
     expect(physics.sweepFirst(sphere, origin, right, 20, hit, filter)).toBe(true);
     expect(hit.collider).toBe(firstWall);
     expect(hit.initialOverlap).toBe(false);
-    const liveAfterFirstCuboid = Native.liveResources;
-    expect(liveAfterFirstCuboid).toBe(liveWarm + 1);
-    for (let i = 1; i < 50; i++) {
-      expect(physics.sweepFirst(sphere, origin, right, 20, hit, filter)).toBe(true);
-      expect(hit.collider).toBe(firstWall);
-      expect(hit.initialOverlap).toBe(false);
+    expect(Native.liveResources).toBe(liveWarm);
+    expect(physics.rayFirst(origin, back, 10, hit, filter)).toBe(true);
+    const beforeNative = physics.queryStats();
+    for (let i = 0; i < 10_000; i++) {
+      if (
+        !physics.sweepFirst(sphere, origin, right, 20, hit, filter) ||
+        hit.collider !== firstWall ||
+        hit.initialOverlap
+      )
+        throw new Error("expected a box surface hit");
+      if (!physics.rayFirst(origin, back, 10, hit, filter) || hit.collider !== cylTarget)
+        throw new Error("expected a cylinder surface hit");
     }
-    expect(physics.rayFirst(origin, { x: 0, y: 0, z: -1 }, 10, hit, filter)).toBe(true);
-    expect(hit.collider).toBe(cylTarget);
-    const afterUnavoidable = physics.queryStats();
-    expect(
-      afterUnavoidable.resultWrappers - beforeUnavoidable.resultWrappers,
-    ).toBeGreaterThanOrEqual(51);
-    expect(afterUnavoidable.wasmAllocs - beforeUnavoidable.wasmAllocs).toBeGreaterThanOrEqual(51);
-    expect(afterUnavoidable.jsAllocs - beforeUnavoidable.jsAllocs).toBeGreaterThanOrEqual(51);
-    expect(Native.liveResources).toBe(liveAfterFirstCuboid);
+    const afterNative = physics.queryStats();
+    expect(afterNative.resultWrappers).toBe(beforeNative.resultWrappers);
+    expect(afterNative.wasmAllocs).toBe(beforeNative.wasmAllocs);
+    expect(afterNative.jsAllocs).toBe(beforeNative.jsAllocs);
+    expect(Native.liveResources).toBe(liveWarm);
   });
   expect(Native.liveResources).toBe(baselineLive);
 });
+
+test("changing dimensions on rejected casts and overlaps never creates native shapes or rotations", () =>
+  scenario((app, physics) => {
+    const wall = body(app, right, box);
+    app.step();
+    const hit = createHitBuffer3D();
+    const overlap = createOverlapBuffer3D(1);
+    const filter = { exclude: wall };
+    const before = physics.queryStats();
+    for (let i = 1; i <= 64; i++) {
+      const shape = { ...box, hx: 1 + i / 64 };
+      const qy = i / 128;
+      const pose = { ...origin, qy, qw: Math.sqrt(1 - qy * qy) };
+      expect(physics.sweepFirst(shape, pose, right, 5, hit, filter)).toBe(false);
+      expect(physics.overlapInto(shape, pose, overlap, filter)).toBe("complete");
+      expect(overlap.required).toBe(0);
+    }
+    expect(physics.queryStats().wasmAllocs).toBe(before.wasmAllocs);
+    expect(() => physics.sweepFirst(box, { ...origin, qw: 0 }, right, 5, hit, filter)).toThrow(
+      /quaternion/,
+    );
+    expect(() => physics.overlapInto(box, { ...origin, qw: 0 }, overlap, filter)).toThrow(
+      /quaternion/,
+    );
+  }));
 
 test("step stage timings stay zero when profiler is off, attribute independently when on, and 1-byte image shortfall recovers", async () => {
   await scenario(

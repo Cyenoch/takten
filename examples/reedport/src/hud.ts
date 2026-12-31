@@ -13,7 +13,7 @@ import { Effect, Schema } from "effect";
 import { Texts } from "./messages";
 import { Harbor, Season, GOAL, PORT_COST, BRIDGE_COST, REFUND } from "./game";
 
-const Slot = defineSave("harbor", 1, Schema.Struct({ world: worldSnapshot }));
+const Slot = defineSave("harbor", 2, Schema.Struct({ world: worldSnapshot }));
 
 export const saveHarbor = Effect.fn("Reedport.save")(function* (app: App) {
   yield* app.get(Saves).device.save(Slot, "delta", { world: captureWorld(app.world) });

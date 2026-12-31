@@ -58,7 +58,7 @@ Use `physics3dPlugin` with motors selected and existing backend capability regis
 
 A device may share the immutable fixed collision index for the same interaction groups. Each predictor owns its unindexed capsule and step scratch. Detaching one capsule releases its own handles. The last binding releases the index. A different App, group mask or committed fixed revision has an independent lifetime.
 
-A predicted sweep is transferable once, with the same collider definition, origin, rotation, movement settings, previous support, height, velocities, displacement, jump input and time step. Divergent inputs take the regular solver path. Restore, teleport and a new physical boundary discard candidate sweeps. The authoritative step still applies the move and resolves live contacts, floor support and the saved state.
+A predicted sweep is transferable once, with the same movement writer generation, collider definition, origin, rotation, movement settings, previous support, height, velocities, displacement, jump input and time step. Divergent inputs take the regular solver path. Restore, teleport and a new physical boundary discard candidate sweeps. The authoritative step still applies the move and resolves live contacts, floor support and the saved state.
 
 ### Qualify the public path
 

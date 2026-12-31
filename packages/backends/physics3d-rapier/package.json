@@ -20,7 +20,6 @@
     }
   },
   "dependencies": {
-    "@dimforge/rapier3d-deterministic": "0.21.0",
     "@takten/core": "workspace:*",
     "@takten/ecs": "workspace:*",
     "@takten/math": "workspace:*",

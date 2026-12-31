@@ -1,24 +1,55 @@
 import { ARENA_FORMAT, EcsError, type World } from "@takten/ecs";
+import { hashString } from "@takten/math";
+import { sceneIdentities, sceneMismatch, type SceneIdentity } from "@takten/scene/runtime";
 import { Result, Schema as EffectSchema } from "effect";
 import { Base64 } from "effect/encoding";
 
-import { saveError } from "./errors";
+import { describeIssues, saveError } from "./errors";
+import { mark } from "./marks";
+import { parse } from "./parse";
 
-/**
- * Format version of `WorldSnapshot` (`2`: 31-bit static asset handle partition `0x0000_0001..0x7fff_ffff`).
- * Pre-v2 snapshots (missing `version` or `version < 2`) may embed legacy unmasked 32-bit asset handles
- * (with bit 31 set) in ECS `u32` component fields and are rejected at the save/restore boundary.
- */
-export const WORLD_SNAPSHOT_VERSION = 2;
+/** v2 introduced partitioned asset handles. v3 binds scene identities to the packed image. */
+export const WORLD_SNAPSHOT_VERSION = 3;
 
-const defineSnapshot = () =>
-  EffectSchema.Struct({
-    /** Snapshot & embedded asset-handle encoding version (`WORLD_SNAPSHOT_VERSION`). */
-    version: EffectSchema.Literal(WORLD_SNAPSHOT_VERSION),
+function sceneChecksum(
+  bytes: string,
+  byteLength: number,
+  targets: readonly SceneIdentity[],
+): number {
+  const rows = targets.map(({ kind, name, file, revision }) => [kind, name, file, revision]);
+  return hashString(bytes, hashString(JSON.stringify([byteLength, rows])));
+}
+
+function defineSnapshot() {
+  const target = EffectSchema.Struct({
+    kind: EffectSchema.Literals(["definition", "layout"]),
+    name: EffectSchema.NonEmptyString,
+    file: EffectSchema.NullOr(EffectSchema.NonEmptyString),
+    revision: EffectSchema.NullOr(
+      EffectSchema.String.check(EffectSchema.isPattern(/^[0-9a-f]{16}$/)),
+    ),
+  });
+  const scenes = EffectSchema.Struct({
+    targets: EffectSchema.Array(target),
+    checksum: EffectSchema.Int,
+  });
+  const snapshot = EffectSchema.Struct({
+    version: EffectSchema.Literals([2, WORLD_SNAPSHOT_VERSION]),
     byteLength: EffectSchema.Int.check(EffectSchema.isGreaterThanOrEqualTo(0)),
     /** Base64 of a snapshot with its runs of zeros packed. */
     bytes: EffectSchema.String,
-  });
+    scenes: EffectSchema.optionalKey(EffectSchema.NullOr(scenes)),
+  }).check(
+    EffectSchema.makeFilter(({ version, scenes, bytes, byteLength }) => {
+      if ((version === 2) !== (scenes === undefined))
+        return { path: ["scenes"], issue: "scene metadata is required only for v3" };
+      if (scenes && scenes.checksum !== sceneChecksum(bytes, byteLength, scenes.targets))
+        return "scene identities do not match the image";
+      return undefined;
+    }),
+  );
+  return mark(snapshot, { atomic: true });
+}
 
 /** Put this into a save schema to store a whole World. */
 // A pure call, so that games without world saves do not ship this module.
@@ -90,25 +121,43 @@ function unpack(packed: Uint8Array, byteLength: number): Uint8Array {
 }
 
 /** Everything in the Arena between two steps: entities, components, relations, Arena resources, the RNG. */
-export function captureWorld(world: World): WorldSnapshot {
-  const bytes = world.snapshot();
+export function captureWorld(world: World) {
+  const snapshot = world.snapshot();
+  const bytes = Base64.encode(Uint8Array.from(pack(snapshot)));
+  const targets = sceneIdentities(world);
   return {
     version: WORLD_SNAPSHOT_VERSION,
-    byteLength: bytes.length,
-    bytes: Base64.encode(Uint8Array.from(pack(bytes))),
-  };
+    byteLength: snapshot.length,
+    bytes,
+    scenes:
+      targets === null
+        ? null
+        : { targets, checksum: sceneChecksum(bytes, snapshot.length, targets) },
+  } as const satisfies WorldSnapshot;
 }
 
-/** Puts a captured World back. Throws `WORLD_LAYOUT`, leaving `world` as it is, if its version or layout is not the same. */
-export function restoreWorld(world: World, snapshot: WorldSnapshot): void {
-  const actualVersion = (snapshot as { readonly version?: unknown }).version;
-  if (actualVersion !== WORLD_SNAPSHOT_VERSION) {
+/** Checks the image and any referenced layouts before publishing state or notifying observers. */
+export function restoreWorld(world: World, image: WorldSnapshot): void {
+  const actualVersion = image?.version;
+  if (actualVersion !== WORLD_SNAPSHOT_VERSION && actualVersion !== 2) {
     throw saveError(
       "WORLD_LAYOUT",
       "world snapshot",
-      `unsupported snapshot version ${String(actualVersion ?? 1)} (expected version ${WORLD_SNAPSHOT_VERSION} for 31-bit partitioned asset handles)`,
+      `unsupported snapshot version ${String(actualVersion ?? 1)} (expected version ${WORLD_SNAPSHOT_VERSION} or a scene-free v2 image)`,
     );
   }
+  const valid = parse(worldSnapshot, image);
+  if (!valid.success) throw saveError("CORRUPT", "world snapshot", describeIssues(valid.issue));
+  const snapshot = valid.data;
+  const mismatch = sceneMismatch(world, snapshot.scenes?.targets ?? null);
+  if (mismatch)
+    throw saveError(
+      "WORLD_LAYOUT",
+      "world snapshot",
+      snapshot.version === 2
+        ? "v2 has no verified scene identities. Use the original build."
+        : mismatch,
+    );
   const restoresBefore = world.restoreCount;
   if (snapshot.byteLength <= world.arenaByteLength) {
     const packed = Base64.decode(snapshot.bytes);

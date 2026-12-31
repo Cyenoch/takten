@@ -1,4 +1,4 @@
-import type * as Raw from "@dimforge/rapier3d-deterministic/rapier_wasm3d";
+import type * as Raw from "../vendor/rapier_wasm3d_bg.js";
 import type { EntityId, World } from "@takten/ecs";
 import type { Pose3D, Vec3 } from "@takten/math";
 
@@ -70,7 +70,6 @@ export class Native {
   readonly characterCollision;
   readonly scratch = new Float32Array(4);
   private readonly owned: { free(): void }[] = [];
-  private readonly disposers: (() => void)[] = [];
 
   constructor(
     readonly raw: Bindings,
@@ -118,17 +117,7 @@ export class Native {
     Native.liveResources++;
     return item;
   }
-  onFree(fn: () => void) {
-    this.disposers.push(fn);
-  }
-  releaseResource(resource: { free(): void }) {
-    Native.liveResources--;
-    if (!trap) resource.free();
-  }
   free() {
-    while (this.disposers.length) {
-      this.disposers.pop()!();
-    }
     while (this.owned.length) {
       const resource = this.owned.pop()!;
       Native.liveResources--;

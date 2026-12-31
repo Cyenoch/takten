@@ -1,6 +1,6 @@
 /** Identity of the original module, before platform compression and file placement. */
 export const rapier3dIdentity = {
-  module: "@dimforge/rapier3d-deterministic/rapier_wasm3d_bg.wasm",
+  module: "vendor/rapier_wasm3d_bg.wasm",
   version: "0.21.0",
-  sha256: "4e9890fd2df60072f9db06a33e4030221249c1b3687b722b2388c21f09e97551",
+  sha256: "41d7a69948f78e674160f98e712e3de994a85cd35f0f8d3310b0211684e39693",
 } as const;

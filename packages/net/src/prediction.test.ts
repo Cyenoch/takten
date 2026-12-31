@@ -68,6 +68,7 @@ const self = fixedLayout([
   ["private", u16()],
 ]);
 type Command = Parameters<typeof layout.encode>[0];
+type State = Parameters<typeof self.encode>[0];
 const Marker = defineComponent("Marker", {
   x: f64(),
   y: f64(),
@@ -120,8 +121,10 @@ const options = {
   stepRate: 60,
   snapshotRate: 30,
   model: () => ({
+    // The fixture moves in centimetres.
+    distance: (from: State, to: State) => Math.abs(from.value - to.value) / 100,
     advance: (
-      state: { value: number; private: number },
+      state: State,
       { command }: { command: Command },
       _dt: number,
       emit: (cue: string) => void,
@@ -172,11 +175,11 @@ function room(
       connectionGen: peer,
     }),
   });
-  const spawn = (x: number) => {
+  const spawn = (x: number, kind = 0) => {
     const eid = hostApp.world.spawn();
     hostApp.world.add(eid, Marker, { x, secret: 34, local: eid, dx: 1 });
     hostApp.world.add(eid, Phase, { flags: 5 });
-    const actorId = host.share(eid);
+    const actorId = host.share(eid, { kind });
     return { eid, actorId, state: { value: 0, private: actorId * 10 } };
   };
   const a = spawn(0),
@@ -231,12 +234,17 @@ function room(
         return end.send(p, bytes, reliable);
       },
     };
-    const session = joinWorld(app, { clock, transport });
+    const spawns = new Map<EntityId, number>();
+    const session = joinWorld(app, {
+      clock,
+      transport,
+      onSpawn: (eid, kind) => spawns.set(eid, kind),
+    });
     const view = declaration.bindClient(session);
     const events: EventIdentity[] = [];
     session.onMessage(Result, (_values, _from, id) => events.push(id));
     session.onMessage(Change, (_values, _from, id) => events.push(id));
-    return { app, end, session, view, events, sent };
+    return { app, end, session, view, events, sent, spawns };
   }
   const one = join(),
     two = join();
@@ -2249,6 +2257,156 @@ test("remote motion interpolates a bracket and caps extrapolation to 100 ms afte
   expect(r.one.view.sampleRemote(2, 9)?.center.x).toBeCloseTo(0.87);
 });
 
+test("a control reset keeps the last drawable view until a replacement owns the new motion", () => {
+  const r = room();
+  r.load();
+  const { view } = r.one;
+  for (let tick = 2; tick <= 10; tick += 2) {
+    r.net.advance(1000 / 30);
+    r.hostApp.world.setField(r.b.eid, Marker, "x", tick);
+    r.nextSnapshot();
+  }
+  const drawnAt = view.displayTick;
+  const prior = view.sampleRemote(r.b.actorId)!.center.x;
+  expect(drawnAt).toBeGreaterThan(0);
+  view.resync(8);
+  expect(view.displayTick).toBe(drawnAt);
+  expect(view.sampleRemote(r.b.actorId)?.center.x).toBe(prior);
+  r.hostApp.world.setField(r.b.eid, Marker, "dx", 3);
+  const entrant = r.spawn(20);
+  r.load();
+  expect(view.displayTick).toBe(10);
+  expect(view.sampleRemote(r.b.actorId, drawnAt)).toBeUndefined();
+  expect(view.sampleRemote(r.b.actorId)?.center.x).toBe(10);
+  expect(view.sampleRemote(r.b.actorId, 13)?.center.x).toBeCloseTo(10.15);
+  expect(view.sampleRemote(r.b.actorId, 22)?.center.x).toBeCloseTo(10.3);
+  expect(view.sampleRemote(entrant.actorId, 13)?.center.x).toBe(20);
+  view.resync(8);
+  r.host.jump(r.b.eid);
+  r.load();
+  expect(view.sampleRemote(r.b.actorId, 13)?.center.x).toBe(10);
+  r.nextSnapshot();
+  r.one.end.close();
+  r.pump();
+  r.one.session.reconnect(r.net.join());
+  r.load();
+  expect(view.sampleRemote(r.b.actorId, 15)?.center.x).toBe(10);
+});
+
+test("a replacement at the same tick cannot confirm a new motion sample", () => {
+  const r = room();
+  const { actorId, eid } = r.b;
+  const { view } = r.one;
+  r.hostApp.world.set(eid, Marker, { x: 10, dx: 3 });
+  r.load();
+  const replace = () => {
+    view.resync(8);
+    r.load();
+    expect(view.firstTick).toBeDefined();
+    return view.sampleRemote(actorId, r.hostApp.stepIndex + 3)?.center.x;
+  };
+  expect(replace()).toBe(10);
+  r.pump(1);
+  expect(replace()).toBeCloseTo(10.15);
+  expect(replace()).toBeCloseTo(10.15);
+  r.host.jump(eid);
+  expect(replace()).toBe(10);
+  expect(replace()).toBe(10);
+});
+
+test("transferring control rebuilds both the public actor and the private placeholder", () => {
+  const r = room(0, flags);
+  const first = r.spawn(10, 7);
+  const second = r.host.share(r.hostApp.world.spawn(), { kind: 9 });
+  const { session, app, spawns, view } = r.one;
+  r.hostApp.world.add(first.eid, Flag, { value: 11 });
+  r.a.actorId = first.actorId;
+  r.load();
+  const oldSelf = session.entity(first.actorId)!;
+  const oldOther = session.entity(second)!;
+  expect(spawns.get(oldSelf)).toBe(0);
+  expect(spawns.get(oldOther)).toBe(9);
+  r.a.actorId = second;
+  r.nextSnapshot();
+  r.load();
+  expect(view.checkpoint()?.actorId).toBe(second);
+  const former = session.entity(first.actorId)!;
+  const current = session.entity(second)!;
+  expect(app.world.getField(former, Networked, "kind")).toBe(7);
+  expect(app.world.getField(former, Flag, "value")).toBe(11);
+  expect(spawns.get(former)).toBe(7);
+  expect(spawns.get(current)).toBe(0);
+  expect(app.world.isAlive(oldSelf)).toBe(false);
+  expect(app.world.isAlive(oldOther)).toBe(false);
+  r.hostApp.world.setField(first.eid, Marker, "x", 11);
+  r.nextSnapshot();
+  view.resync(8);
+  r.load();
+  expect(view.sampleRemote(first.actorId, 7)?.center.x).toBeCloseTo(11.05);
+});
+
+test("a timeline cut between the replacement baseline and start invalidates control", () => {
+  const r = room();
+  r.load();
+  r.hostApp.world.setField(r.b.eid, Marker, "x", 2);
+  r.nextSnapshot();
+  const { app, view } = r.one;
+  view.resync(8);
+  r.pump();
+  expect(view.firstTick).toBeUndefined();
+  const installed = view.checkpoint()!.controlGen;
+  app.world.restore(app.world.snapshot());
+  app.frame(0);
+  r.load();
+  expect(view.firstTick).toBeDefined();
+  expect(view.checkpoint()!.controlGen).toBeGreaterThan(installed);
+  expect(view.sampleRemote(r.b.actorId, 5)?.center.x).toBe(2);
+});
+
+test("a same-timeline baseline cannot rewind a displayed tick ahead of a stalled host", () => {
+  const r = room();
+  r.load();
+  r.hostApp.world.setField(r.b.eid, Marker, "x", 1);
+  r.nextSnapshot();
+  r.net.advance(120);
+  const { app, view } = r.one;
+  app.frame(0);
+  const tick = view.displayTick;
+  expect(tick).toBeGreaterThan(r.hostApp.stepIndex);
+  view.presented(tick);
+  view.resync(8);
+  r.load();
+  expect(view.firstTick).toBeDefined();
+  expect(view.displayTick).toBeGreaterThanOrEqual(tick);
+  r.one.end.close();
+  r.pump();
+  r.one.session.reconnect(r.net.join());
+  r.load();
+  expect(view.displayTick).toBe(r.hostApp.stepIndex);
+});
+
+test("a timeline cut requires a new observation before extrapolating the replacement", () => {
+  for (const cut of ["restore", "seek"]) {
+    const r = room();
+    r.load();
+    r.hostApp.world.setField(r.b.eid, Marker, "x", 1);
+    r.nextSnapshot();
+    const { app, view } = r.one;
+    if (cut === "restore") app.world.restore(app.world.snapshot());
+    else app.notifyTimelineSeek(-1);
+    app.frame(0);
+    r.load();
+    expect(view.firstTick).toBeDefined();
+    expect(view.sampleRemote(r.b.actorId, 5)?.center.x).toBe(1);
+    view.resync(8);
+    r.load();
+    expect(view.sampleRemote(r.b.actorId, 5)?.center.x).toBe(1);
+    r.hostApp.world.setField(r.b.eid, Marker, "x", 2);
+    r.nextSnapshot();
+    expect(view.sampleRemote(r.b.actorId, 7)?.center.x).toBeCloseTo(2.05);
+  }
+});
+
 test("a history hole or three rebases without progress cancels the staged suffix", () => {
   const history = new PredictionHistory(options.model(), 1 / 60);
   history.reset({ value: 0, private: 10 });
@@ -2491,14 +2649,19 @@ test("two input rates maintain ordered playback across jitter and reliable packe
     const r = room(1);
     r.net.conditions = { ...r.net.conditions, latency, jitter: 20, loss: 0.01 };
     const peers = [r.one, r.two];
-    for (const peer of peers)
+    const metrics = peers.map((peer) => {
+      const corrections: number[] = [];
       peer.app.registerStepHook("command", () => {
-        if (peer.view.firstTick !== undefined) peer.view.submit({ axis: 1, pulse: false });
+        if (peer.view.firstTick === undefined) return;
+        const axis = peer.app.stepIndex % 12 < 6 ? 3 : -3;
+        peer.view.submit({ axis, pulse: false });
       });
-    const last = [0, 0];
-    const frozen = [0, 0];
-    const visible = [0, 0];
-    const priorGen = [0, 0];
+      peer.view.onCorrection((_, __, reason) => {
+        if (reason === "normal" && r.hostApp.stepIndex >= 120)
+          corrections.push(peer.view.stats().correctionMetres);
+      });
+      return { corrections, last: 0, frozen: 0, frames: 0 };
+    });
     let substituted = 0,
       consumed = 0;
     for (let frame = 1; frame <= 1440; frame++) {
@@ -2511,15 +2674,14 @@ test("two input rates maintain ordered playback across jitter and reliable packe
       for (const [i, peer] of peers.entries()) {
         if (i === 0 && frame % 4) continue;
         peer.app.frame(i ? 1 / 120 : 1 / 30);
-        if (frame < 240 || !peer.view.firstTick) continue;
-        const gen = peer.view.checkpoint()!.controlGen;
+        const sample = metrics[i]!;
         const remote = peer.view.sampleRemote(i ? 3 : 2);
-        if (remote && priorGen[i] === gen) {
-          visible[i] = visible[i]! + 1;
-          if (remote.center.x === last[i]) frozen[i] = frozen[i]! + 1;
+        // Include missing, held and recovering frames after the two-second warm-up.
+        if (frame > 240) {
+          sample.frames++;
+          if (!remote || remote.center.x === sample.last) sample.frozen++;
         }
-        priorGen[i] = gen;
-        last[i] = remote?.center.x ?? 0;
+        if (remote) sample.last = remote.center.x;
       }
     }
     for (const entry of r.trace) {
@@ -2531,8 +2693,12 @@ test("two input rates maintain ordered playback across jitter and reliable packe
     expect(substituted / consumed).toBeLessThan(0.05);
     for (const [i, peer] of peers.entries()) {
       expect(peer.session.status).toBe("playing");
-      expect(visible[i]).toBeGreaterThan(i ? 1000 : 250);
-      expect(frozen[i]! / visible[i]!).toBeLessThan(0.03);
+      const { frames, frozen, corrections } = metrics[i]!;
+      expect(frames).toBe(i ? 1200 : 300);
+      expect(frozen / frames).toBeLessThan(0.03);
+      corrections.sort((a, b) => a - b);
+      expect(corrections.length).toBeGreaterThan(200);
+      expect(corrections[Math.ceil(corrections.length * 0.95) - 1]).toBeLessThanOrEqual(0.1);
     }
   }
 });

@@ -1,5 +1,5 @@
-import * as raw from "@dimforge/rapier3d-deterministic/rapier_wasm3d_bg.js";
-import wasmPath from "@dimforge/rapier3d-deterministic/rapier_wasm3d_bg.wasm";
+import * as raw from "../vendor/rapier_wasm3d_bg.js";
+import wasmPath from "../vendor/rapier_wasm3d_bg.wasm";
 import { affine3D, type Affine3D } from "@takten/math";
 import { bindRapier } from "./bind";
 

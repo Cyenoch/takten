@@ -10,6 +10,7 @@ interface Marks {
   readonly rule: unknown;
   readonly pinned: true;
   readonly repair: unknown;
+  readonly atomic: true;
 }
 
 const MARKS_KEY = "~@takten/save/marks";

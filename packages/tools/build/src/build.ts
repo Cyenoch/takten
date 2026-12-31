@@ -149,6 +149,7 @@ export interface BuildOutput {
   readonly imports: Bundle["imports"];
   /** Output path of each script to its source map. */
   readonly sourceMaps: PackagedCode["sourceMaps"];
+  readonly scripts?: PackagedCode["scripts"];
   /** The compiled scenes and prefabs, by file. */
   readonly scenes: Readonly<Record<string, SceneData>>;
   /** Where clips and other data files name files. */
@@ -1681,6 +1682,7 @@ const createBuildService = (
           ...(cfWorkerModules !== undefined && { workerModules: cfWorkerModules }),
           ...(cfWorkerInputs !== undefined && { workerInputs: cfWorkerInputs }),
           imports: bundleImports,
+          ...("scripts" in code && { scripts: code.scripts }),
           sourceMaps,
           scenes: data,
           namedByData,

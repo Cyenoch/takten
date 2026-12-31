@@ -48,3 +48,18 @@ The report SHALL reconcile each imported solver key with its physical file, comp
 
 - **WHEN** a candidate embeds a second copy of a locally packaged module and a corrected build later encounters an interrupted first download
 - **THEN** the failed audit names both copies, the corrected release charges one binary and the surviving requests start once after host recovery with zero premature simulation steps
+
+### Requirement: Explain a game script's size
+
+The target report SHALL identify the largest contributing source modules and generated inputs for a bundled game script. It SHALL label the measurement stage, distinguish unavailable evidence from a zero contribution and use the final staged file size for package limits.
+
+#### Scenario: Follow a generated scene into a split build
+
+- **WHEN** an author checks a game with a large generated scene module, a shared import and a feature used only in a code subpackage
+- **THEN** each script shows contributors from its own emitted chunks, the shared chunk follows its physical placements and the feature appears only in the script that includes it
+- **AND** wrappers and later transforms cannot change the package total reported from the final files
+
+#### Scenario: Move scene data out of the startup module
+
+- **WHEN** the author assigns a scene to a subpackage and checks the new revision
+- **THEN** the report shows the revised module contribution and the staged scene payload in its selected location, with the release's local totals counted once

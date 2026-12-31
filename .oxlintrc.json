@@ -368,6 +368,7 @@
         "packages/backends/physics3d-rapier/src/index.ts",
         "packages/backends/physics2d-rapier/src/layer.ts",
         "packages/backends/physics2d-*/native/**",
+        "packages/backends/physics3d-rapier/native/build.ts",
         "packages/**/command.ts",
         "packages/**/commands.ts",
         "packages/**/*Commands.ts",
@@ -613,7 +614,10 @@
         "packages/backends/physics2d-rapier/**",
         "packages/backends/physics3d-rapier/**"
       ],
-      "excludeFiles": ["packages/backends/physics2d-*/native/**"],
+      "excludeFiles": [
+        "packages/backends/physics2d-*/native/**",
+        "packages/backends/physics3d-rapier/native/build.ts"
+      ],
       "rules": {
         "no-restricted-globals": [
           "error",

@@ -4,6 +4,7 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
+  "sideEffects": false,
   "description": "Typed save slots and settings on platform storage: versioned schemas, migrations, interruption-safe writes, world snapshots.",
   "exports": {
     ".": {
@@ -29,6 +30,7 @@
     "@takten/log": "workspace:*",
     "@takten/math": "workspace:*",
     "@takten/platform": "workspace:*",
+    "@takten/scene": "workspace:*",
     "effect": "4.2.0"
   },
   "devDependencies": {
@@ -45,7 +47,6 @@
     "@takten/path": "workspace:*",
     "@takten/physics2d": "workspace:*",
     "@takten/physics2d-box2d": "workspace:*",
-    "@takten/scene": "workspace:*",
     "@takten/shapes": "workspace:*",
     "@takten/sprite": "workspace:*",
     "@takten/text": "workspace:*",

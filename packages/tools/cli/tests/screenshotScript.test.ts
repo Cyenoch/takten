@@ -296,14 +296,9 @@ export default defineScreenshotScenario(async (game) => {
   expect(await centerRgb(finalOut)).toEqual([0, 0, 0]);
 });
 
-test("takten screenshot rejects invalid scripts, traversal/symlink escapes, waitUntil timeouts, and backwards --step cleanly", async () => {
-  const project = await newProject("screenshot-ts-errors");
-  const containedDir = join(temp, "contained-shots");
-  const outsideDir = join(temp, "outside-shots");
-  await mkdir(containedDir, { recursive: true });
-  await mkdir(outsideDir, { recursive: true });
-  await symlink(outsideDir, join(containedDir, "escape-link"));
-  const out = join(containedDir, "never-written.png");
+test("takten screenshot rejects missing and non-module scripts as usage errors", async () => {
+  const project = await newProject("screenshot-invalid");
+  const out = join(project, "invalid.png");
 
   // Missing scenario script exits with usage code 2.
   const missing = await engine(
@@ -321,20 +316,29 @@ test("takten screenshot rejects invalid scripts, traversal/symlink escapes, wait
   await Bun.write(legacyJson, JSON.stringify({ steps: [{ type: "wait", frames: 1 }] }));
   const jsonRun = await engine("screenshot", project, "--script", legacyJson, "--out", out);
   expect(jsonRun.code).toBe(2);
+  expect(existsSync(out)).toBe(false);
+});
 
-  // Rejects .. traversal, absolute paths, NUL bytes, and symlink escapes inside game.shot().
-  for (const [label, shotOut] of [
-    ["parent-escape", "../outside-shots/pwn.png"],
-    ["abs-escape", join(outsideDir, "pwn.png")],
-    ["nul-byte", "bad\0.png"],
-    ["symlink-escape", "escape-link/pwn.png"],
-  ] as const) {
+for (const [label, shotPath] of [
+  ["parent-escape", () => "../outside-shots/pwn.png"],
+  ["abs-escape", (outsideDir: string) => join(outsideDir, "pwn.png")],
+  ["nul-byte", () => "bad\0.png"],
+  ["symlink-escape", () => "escape-link/pwn.png"],
+] as const) {
+  test(`takten screenshot rejects ${label} in game.shot()`, async () => {
+    const project = await newProject(label);
+    const containedDir = join(project, "contained-shots");
+    const outsideDir = join(project, "outside-shots");
+    await mkdir(containedDir);
+    await mkdir(outsideDir);
+    if (label === "symlink-escape") await symlink(outsideDir, join(containedDir, "escape-link"));
+    const out = join(containedDir, "never-written.png");
     const scriptFile = join(temp, `${label}.ts`);
     await Bun.write(
       scriptFile,
       `import { defineScreenshotScenario } from "@takten/build/play";
 export default defineScreenshotScenario(async (game) => {
-  await game.shot(${JSON.stringify(shotOut)});
+  await game.shot(${JSON.stringify(shotPath(outsideDir))});
 });
 `,
     );
@@ -343,9 +347,12 @@ export default defineScreenshotScenario(async (game) => {
     expect(res.stderr).toContain("screenshot.out");
     expect(existsSync(out)).toBe(false);
     expect(existsSync(join(outsideDir, "pwn.png"))).toBe(false);
-  }
+  });
+}
 
-  // Expired waitUntil fails with label + step count and does not write --out.
+test("takten screenshot reports the label and step budget on a missed wait", async () => {
+  const project = await newProject("screenshot-timeout");
+  const out = join(project, "timeout.png");
   const timeoutScript = join(temp, "timeout-scenario.ts");
   await Bun.write(
     timeoutScript,
@@ -360,8 +367,11 @@ export default defineScreenshotScenario(async (game) => {
   expect(timedOut.stderr).toContain("missing victory banner");
   expect(timedOut.stderr).toContain("maxSteps=4");
   expect(existsSync(out)).toBe(false);
+});
 
-  // Backwards --step fails with usage code 2 without writing --out.
+test("takten screenshot rejects --step before the end of the scenario", async () => {
+  const project = await newProject("screenshot-step");
+  const out = join(project, "step.png");
   const stepScript = join(temp, "step-scenario.ts");
   await Bun.write(
     stepScript,

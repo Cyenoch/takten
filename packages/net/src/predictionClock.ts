@@ -1,4 +1,5 @@
 import { detExp, v2 } from "@takten/math";
+import type { ProjectionKind } from "./replicas";
 
 /** Client monotonic milliseconds. The tick anchor is independent of the last drawn view. */
 export class PredictionClock {
@@ -34,8 +35,9 @@ export class PredictionClock {
     this.interval = 1000 / snapshotRate;
     this.bufferMs = Math.min(120, 1.5 * this.interval);
   }
-  reset() {
-    this.samples.length = this.next = this.outside = this.displayTick = this.serverTick = 0;
+  reset(heldTick = 0) {
+    this.displayTick = heldTick;
+    this.samples.length = this.next = this.outside = this.serverTick = 0;
     this.offsetMs = undefined;
     this.recomputeAt = Infinity;
     this.arrivals.fill(-Infinity);
@@ -74,7 +76,17 @@ export class PredictionClock {
       if (this.received !== -Infinity) this.sent = this.received + this.offsetMs - this.downlink;
     }
   }
-  snapshot(tick: number, sentAt: number, received: number, queuedTicks: number) {
+  snapshot(
+    tick: number,
+    sentAt: number,
+    received: number,
+    queuedTicks: number,
+    projection: ProjectionKind = "delta",
+  ) {
+    // A baseline owns no samples before its tick. Within a timeline, an
+    // extrapolated frame may already have advanced past that boundary.
+    if (projection === "initial") this.displayTick = tick;
+    if (projection === "resync") this.displayTick = Math.max(tick, this.displayTick);
     const elapsed = received - this.received;
     if (this.received !== -Infinity && tick > this.anchor) {
       const i = this.next++ & 127;
@@ -144,7 +156,7 @@ export class PredictionClock {
     const elapsed = Math.max(0, now - this.sampled) / this.stepMs;
     this.displayTick =
       this.sampled === -Infinity || this.displayTick === 0
-        ? target
+        ? Math.max(target, this.displayTick)
         : v2.clamp(target, this.displayTick + 0.95 * elapsed, this.displayTick + 1.05 * elapsed);
     this.sampled = now;
   }

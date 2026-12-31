@@ -1,4 +1,4 @@
-import type { RawKinematicCharacterController } from "@dimforge/rapier3d-deterministic/rapier_wasm3d";
+import type { RawKinematicCharacterController } from "../vendor/rapier_wasm3d_bg.js";
 import { NULL_ENTITY, type EntityId } from "@takten/ecs";
 import { affine3D, detCos, detHypot, type Quaternion, type Vec3 } from "@takten/math";
 import {

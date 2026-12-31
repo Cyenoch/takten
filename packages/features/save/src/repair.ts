@@ -196,6 +196,13 @@ export function repairSparse(
     currentFilled: unknown,
   ): Path | undefined => {
     let { path } = leaf;
+    // Repairing individual fields of a World image could discard evidence of a required scene.
+    for (let depth = 0; depth <= path.length; depth++) {
+      const ancestor = schemaAt(rootAst, path.slice(0, depth), leaf.branches);
+      if (!ancestor) continue;
+      const branch = unwrapBranch(ancestor.schema, ancestor.fallback, leaf.branches.get(depth));
+      if (markOf(branch.wrappers, "atomic")) return undefined;
+    }
     if (leaf.issue._tag === "UnexpectedKey") {
       const before = getAt(data, path);
       // A key the stored data does not have came from a default that no longer fits the schema: nothing to repair.

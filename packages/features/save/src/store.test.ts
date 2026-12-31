@@ -2984,6 +2984,7 @@ test("a saved world continues exactly; a world with another layout is refused un
   // Claims a run of 2^31 - 1 plain bytes.
   const forged = {
     version: WORLD_SNAPSHOT_VERSION,
+    scenes: null,
     byteLength: world.arenaByteLength,
     bytes: btoa("\xff\xff\xff\xff\x07"),
   } as const;

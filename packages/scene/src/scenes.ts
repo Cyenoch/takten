@@ -1,5 +1,6 @@
 import {
   isNullEntity,
+  Read,
   type EntityId,
   type SlotIndex,
   type Unsubscribe,
@@ -51,6 +52,7 @@ import {
   type SceneTransitionOutcome,
   type SceneUiHost,
 } from "./library";
+import { checkTargets, inputSceneHash, sceneIdentities } from "./identity";
 import { initializePrefabSources } from "./dynamic";
 import { createBindings, registerPresentation } from "./bindings";
 import { indexSceneDefinitions } from "./launch";
@@ -86,7 +88,7 @@ function resolveWorld(target: World | Pick<App, "world">): World {
 
 function readSceneInput(world: World): { hash: number; paramsBytes: Uint8Array } {
   const bytes = world.readRawResource(SceneInput);
-  const hash = (bytes[0]! | (bytes[1]! << 8) | (bytes[2]! << 16) | (bytes[3]! << 24)) >>> 0;
+  const hash = inputSceneHash(bytes);
   return { hash, paramsBytes: hash === 0 ? EMPTY_PARAM_BYTES : readRawParamSlice(bytes, 4) };
 }
 
@@ -348,6 +350,32 @@ function activateScene(
   }
 }
 
+/** Destroyed parts retain their original IDs so rewinding the same visit can revive them. */
+function sameLiveParts(
+  world: World,
+  library: SceneLibrary,
+  instance: SceneInstance,
+  hash: number,
+  switches: number,
+): boolean {
+  let matched = 0;
+  let conflict = false;
+  world.query(Read(SceneOrigin)).each((eid, origin) => {
+    if (origin.scene !== hash || origin.visit !== switches) return;
+    const part = sceneEntityIdAt(library, hash, origin.index);
+    if (part === undefined || instance.entities.get(part) !== eid) conflict = true;
+    else matched++;
+  });
+  if (conflict) return false;
+  if (matched === instance.entities.size) return true;
+  // In a different App a formerly bound ID may now belong to a non-scene entity.
+  let live = 0;
+  for (const eid of instance.entities.values()) {
+    if (world.isActive(eid)) live++;
+  }
+  return live === matched;
+}
+
 function reconstructInstance(
   library: SceneLibrary,
   world: World,
@@ -355,11 +383,9 @@ function reconstructInstance(
   switches: number,
 ): SceneInstance | undefined {
   const found: { readonly index: number; readonly eid: EntityId }[] = [];
-  world.query(With(SceneOrigin)).each((eid) => {
-    const origin = world.get(eid, SceneOrigin);
-    if (origin.scene === hash && origin.visit === switches) {
+  world.query(Read(SceneOrigin)).each((eid, origin) => {
+    if (origin.scene === hash && origin.visit === switches)
       found.push({ index: origin.index, eid });
-    }
   });
   if (found.length === 0 && !findSceneData(library, hash) && !findCompiledLayout(library, hash)) {
     return undefined;
@@ -432,13 +458,16 @@ function syncActiveOnRestore(library: SceneLibrary, world: World): void {
     state.current === 0
       ? EMPTY_PARAM_BYTES
       : readRawParamSlice(world.readRawResource(SceneParams), 0);
+  // Visit numbers are local to one run. A different App can allocate different IDs for the same parts.
+  const active = library.active;
   if (
-    library.active?.hash === state.current &&
-    library.active?.switches === state.switches &&
-    bytesEqual(library.active.paramsBytes, restoredParamBytes)
-  ) {
+    active?.hash === state.current &&
+    active.switches === state.switches &&
+    bytesEqual(active.paramsBytes, restoredParamBytes) &&
+    (!active.context.instance ||
+      sameLiveParts(world, library, active.context.instance, state.current, state.switches))
+  )
     return;
-  }
   closeActiveScene(library, world, "restore");
   if (state.current === 0) return;
   const definition = library.definitions.get(state.current);
@@ -688,11 +717,28 @@ export function provideScenes(
   const library = app.world.getResource(Library);
   ensureLibraryHandlers(library, app);
   const entries = [...scenes];
-  indexSceneDefinitions(
+  const definitions = indexSceneDefinitions(
     [...library.definitions.values(), ...entries.filter(isSceneDefinition)],
     [...notLoaded.keys(), ...entries.flatMap((s) => (isSceneDefinition(s) ? [] : [s.file]))],
   );
+  const layouts = new Map<number, SceneData>();
+  for (const entry of entries) {
+    if (!isSceneDefinition(entry)) layouts.set(hashOf(entry.file), entry);
+  }
+  for (const { layout } of definitions.values()) {
+    if (layout !== undefined && isSceneDataLayout(layout) && !layouts.has(hashOf(layout.file))) {
+      layouts.set(hashOf(layout.file), layout);
+    }
+  }
+  // Stage the complete catalog before replacing any layout, resolver or prepared assets.
+  const checkReplacement = (scenes: Map<number, SceneData>) => {
+    const mismatch = checkTargets({ ...library, scenes }, sceneIdentities(app.world)!);
+    if (mismatch) throw new Error("[scene] " + mismatch);
+  };
+  if (library.scenes.size) checkReplacement(layouts);
   library.scenes.clear();
+  for (const [key, layout] of layouts) library.scenes.set(key, layout);
+  for (const def of definitions.values()) library.definitions.set(def.hash, def);
   library.spawned.clear();
   library.prepared.clear();
   library.options = {
@@ -704,33 +750,20 @@ export function provideScenes(
   library.notLoaded = new Map(
     [...notLoaded].map(([file, why]) => [hashOf(file), `${file}: ${why}`]),
   );
-  const add = (scene: SceneData | AnySceneDefinition) => {
+  return (scene) => {
     if (isSceneDefinition(scene)) {
       library.register(scene);
       return;
     }
     const hash = hashOf(scene.file);
-    const definition = library.definitions.get(hash);
-    if (definition) {
-      throw new Error(`[scene] layout "${scene.file}" collides with definition "${definition.id}"`);
+    indexSceneDefinitions([...library.definitions.values()], [scene.file]);
+    const other = library.scenes.get(hash);
+    if (other && other.file !== scene.file) {
+      throw new Error(`[scene] ${scene.file} and ${other.file} have the same hash; rename one`);
     }
-    const other = library.scenes.get(hash)?.file;
-    if (other !== undefined && other !== scene.file) {
-      throw new Error(`[scene] ${scene.file} and ${other} have the same hash; rename one`);
-    }
+    if (other && other !== scene) checkReplacement(new Map(library.scenes).set(hash, scene));
     library.scenes.set(hash, scene);
   };
-  for (const scene of entries) add(scene);
-  for (const def of library.definitions.values()) {
-    if (
-      def.layout !== undefined &&
-      isSceneDataLayout(def.layout) &&
-      !library.scenes.has(hashOf(def.layout.file))
-    ) {
-      add(def.layout);
-    }
-  }
-  return add;
 }
 
 /** Destroys only entities explicitly owned by the leaving scene (`SceneScoped`), preserving caller-owned and `Persistent` entities. */
@@ -1132,7 +1165,8 @@ export function sceneSourceOf(world: World, entity: EntityId) {
   const id = sceneIdOf(world, entity);
   if (id === undefined) return;
   const scene = world.getField(entity, SceneOrigin, "scene");
-  const layout = findSceneData(world.getResource(Library), scene);
+  const library = world.getResource(Library);
+  const layout = findSceneData(library, scene) ?? findCompiledLayout(library, scene);
   return layout && { file: layout.file, entity: id };
 }
 

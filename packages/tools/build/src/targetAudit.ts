@@ -15,8 +15,15 @@ import {
 import sharp from "sharp";
 
 import { authoringFile } from "./authoring";
-import { evaluateBudgetSizes, subpackageNameOf, type OutputFile } from "./budget";
+import {
+  evaluateBudgetSizes,
+  remoteBudget,
+  subpackageNameOf,
+  type OutputFile,
+  type RemoteBudget,
+} from "./budget";
 import type { BuildOutput } from "./build";
+import type { ScriptEvidence } from "./bundle";
 import { localSubpackages, resolveCodeSubpackages, runtimeSubpackage } from "./subpackages";
 
 export type AuditTarget = PlatformTarget | "headless";
@@ -61,6 +68,9 @@ export interface ArtifactCost {
   readonly gpuBytes?: number;
   readonly variants: readonly string[];
   readonly audio?: ArtifactAudioMeta;
+  readonly script?: ScriptEvidence;
+  /** A remote row is one logical reference to a published name. Only local rows enter package sizes. */
+  readonly remote?: true;
 }
 
 export type AssetIssueCode =
@@ -95,6 +105,8 @@ export interface TargetBudgetReport {
   readonly target: AuditTarget;
   readonly revision: string;
   readonly files: readonly ArtifactCost[];
+  readonly remote?: RemoteBudget;
+  readonly remoteFiles?: readonly ArtifactCost[];
   readonly sizes: readonly TargetBudgetSize[];
   readonly estimates: {
     readonly peakUploadBytes?: number;
@@ -1102,12 +1114,30 @@ export async function buildTargetBudgetReport(
     soundsModuleSource: output.generatedModules?.get("sounds"),
     wasmSources: output.wasmSources,
   });
+  const files = media.costs.map((file): ArtifactCost => {
+    const script = output.scripts?.get(file.path);
+    if (script) return { ...file, script };
+    if (/\.[cm]?js$/i.test(file.path)) return { ...file, script: { stage: "unavailable" } };
+    return file;
+  });
   return {
     target,
     revision,
-    files: [...media.costs].sort(
+    files: files.sort(
       (a, b) => b.bytes - a.bytes || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
     ),
+    ...(output.remote?.length && {
+      remote: remoteBudget(output.remote),
+      remoteFiles: output.remote.map(({ name, asset, subpackage, content }): ArtifactCost => ({
+        remote: true,
+        path: name,
+        package: subpackage,
+        origin: asset,
+        bytes: content.byteLength,
+        kind: artifactKindOf(name, asset),
+        variants: [],
+      })),
+    }),
     sizes,
     estimates: media.estimates,
     issues: [...budgetIssues, ...duplicateWasmIssues, ...media.issues],
@@ -1176,7 +1206,7 @@ export function verifyPageCursor(
 }
 
 /**
- * Deterministically pages `report.files` sorted by bytes descending then path ascending.
+ * Page physical local files and individual remote references together. Owners can span pages.
  * Refuses stale continuations when `expectedRevision` or cursor revision does not match `report.revision`.
  */
 export function pageTargetFiles(
@@ -1203,9 +1233,12 @@ export function pageTargetFiles(
     if ("stale" in verified) return verified;
     offset = verified.offset;
   }
-  const sorted = [...report.files].sort(
-    (a, b) => b.bytes - a.bytes || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
-  );
+  const sorted = [...report.files, ...(report.remoteFiles ?? [])].sort((a, b) => {
+    if (a.bytes !== b.bytes) return b.bytes - a.bytes;
+    if (a.path !== b.path) return a.path < b.path ? -1 : 1;
+    if (a.package !== b.package) return a.package < b.package ? -1 : 1;
+    return a.origin < b.origin ? -1 : a.origin > b.origin ? 1 : 0;
+  });
   const page = sorted.slice(offset, offset + limit);
   const nextOffset = offset + page.length;
   return {

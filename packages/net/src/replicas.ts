@@ -18,9 +18,12 @@ export interface Source {
   interval: number;
 }
 
+export type ProjectionKind = "initial" | "resync" | "delta";
+
 interface Sample {
   readonly time: number;
   readonly values: Values;
+  readonly continuing?: boolean;
 }
 
 export interface Replica {
@@ -647,16 +650,17 @@ export class Replicas {
     records: readonly PublicRecord[],
     self: number,
     tick: number,
-    baseline: boolean,
+    projection: ProjectionKind,
     spawned: (eid: EntityId, kind: number) => void,
   ) {
     const { world, byId } = this;
+    const baseline = projection !== "delta";
     const ids = new Set([self]);
-    const remove: Replica[] = [];
+    const remove = new Set<Replica>();
     const previousSelf = byId.get(self);
-    const replaceSelf = baseline && previousSelf?.data.some(Boolean);
-    if (replaceSelf && previousSelf) remove.push(previousSelf);
-    let additions = !previousSelf || replaceSelf ? 1 : 0;
+    if (baseline && previousSelf && (previousSelf.kind !== 0 || previousSelf.data.some(Boolean)))
+      remove.add(previousSelf);
+    let additions = !previousSelf || remove.has(previousSelf) ? 1 : 0;
     for (const record of records) {
       const { id } = record;
       const current = byId.get(id);
@@ -664,13 +668,15 @@ export class Replicas {
       ids.add(id);
       if (record.gone) {
         requireWire(!baseline && current, "removal of unknown actor " + id);
-        remove.push(current);
+        remove.add(current);
         continue;
       }
-      if (!current) additions++;
       requireWire(record.header || (!baseline && current), "missing entry for actor " + id);
-      if (current && record.header && !baseline)
-        requireWire(current.kind === record.header.kind, "changed kind for actor " + id);
+      if (current && record.header && current.kind !== record.header.kind) {
+        requireWire(baseline, "changed kind for actor " + id);
+        remove.add(current);
+      }
+      if (!current || remove.has(current)) additions++;
       if (!record.header && current) {
         requireWire(
           current.jumps === record.jump || !(record.present & ~record.changed),
@@ -686,9 +692,9 @@ export class Replicas {
       }
     }
     if (baseline)
-      for (const replica of byId.values()) if (!ids.has(replica.id)) remove.push(replica);
+      for (const replica of byId.values()) if (!ids.has(replica.id)) remove.add(replica);
     requireWire(
-      world.aliveCount - remove.length + additions <= world.maxEntities,
+      world.aliveCount - remove.size + additions <= world.maxEntities,
       "replica entity capacity exceeded",
     );
     this.components.forEach(({ def }, slot) => {
@@ -698,7 +704,9 @@ export class Replicas {
       for (const r of records) {
         if (r.gone) continue;
         const old = byId.get(r.id);
-        count += Number(!!(r.present & (1 << slot))) - Number(!!old && world.has(old.eid, def));
+        count +=
+          Number(!!(r.present & (1 << slot))) -
+          Number(!!old && !remove.has(old) && world.has(old.eid, def));
       }
       requireWire(count <= def.capacity, def.name + " sparse capacity exceeded");
     });
@@ -720,9 +728,6 @@ export class Replicas {
       for (const record of records) {
         if (record.gone) continue;
         const r = ensure(record.id, record.header?.kind ?? 0);
-        if (record.header || r.jumps !== record.jump) clearSamples(r);
-        r.jumps = record.jump;
-        if (record.header) r.headerVersion = record.header.version;
         this.components.forEach(({ def }, i) => {
           if (!(record.present & (1 << i)) && r.data[i]) {
             world.remove(r.eid, def);
@@ -734,14 +739,29 @@ export class Replicas {
       for (const record of records) {
         if (record.gone) continue;
         const r = byId.get(record.id)!;
+        const jumped = r.jumps !== record.jump;
+        const continuing =
+          !jumped &&
+          (!record.header ||
+            (projection === "resync" && r.headerVersion === record.header.version));
+        r.jumps = record.jump;
+        if (record.header) r.headerVersion = record.header.version;
         record.slots.forEach((slot, i) => {
           if (!slot) return;
+          // Replacing a sample at the same tick cannot establish motion. A baseline
+          // may keep that evidence across a control reset, never the old values.
+          const samples = r.samples[i]!;
+          const previous = samples.at(-1);
+          const confirmed =
+            continuing && !!previous && (previous.continuing || tick > previous.time);
+          if (record.header || jumped) samples.length = 0;
+          else if (previous?.time === tick) samples.pop();
           const def = this.components[i]!.def;
           if (world.has(r.eid, def)) world.set(r.eid, def, slot.values);
           else world.add(r.eid, def, slot.values);
           r.data[i] = slot.bytes;
-          r.samples[i]!.push({ time: tick, values: slot.values });
-          if (r.samples[i]!.length > MAX_SAMPLES) r.samples[i]!.shift();
+          samples.push({ time: tick, values: slot.values, continuing: confirmed });
+          if (samples.length > MAX_SAMPLES) samples.shift();
         });
       }
       return () => {

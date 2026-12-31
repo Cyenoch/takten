@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createContext, runInContext } from "node:vm";
 import { brotliDecompressSync } from "node:zlib";
+import { rapier3dIdentity } from "@takten/physics3d-rapier/identity";
 import { createHostEffect } from "@takten/tools-host";
 import { Effect } from "effect";
 
@@ -95,7 +96,14 @@ const spawn = (app) => {
   world.add(falling, RigidBody3D, {type: "dynamic"});
   world.add(falling, Collider3D, {});
   app.step();
-  if (!app.get(Physics3D).pairs().length) throw new Error("missing first contact");`
+  const physics = app.get(Physics3D);
+  if (!physics.pairs().length) throw new Error("missing first contact");
+  const checkpoint = world.snapshot();
+  const hash = world.stateHash();
+  app.step();
+  world.restore(checkpoint);
+  if (hash !== world.stateHash() || !physics.occluded({x: 0, y: 2, z: 0}, {x: 0, y: -1, z: 0}, 4))
+    throw new Error("Rapier checkpoint failed to restore");`
       : ""
   }
   const camera = world.spawn();
@@ -113,7 +121,9 @@ export const configure = (options) =>
       split
         ? `globalThis.loadExtra = () => Effect.runPromise(Effect.gen(function* () {
       yield* platform.loadSubpackage("extra");
-      return requireSubpackage("extra").token === shared;
+      const extra = requireSubpackage("extra");
+      const level = yield* Effect.promise(() => extra.level());
+      return { shared: extra.token === shared, label: level.label, env: level.env };
     }));`
         : ""
     }
@@ -221,9 +231,7 @@ async function play(code: string, name: "wx" | "tt", dir: string) {
       loaded.push(path);
       const file = await Bun.file(join(dir, path)).bytes();
       const bytes = path.endsWith(".br") ? new Uint8Array(brotliDecompressSync(file)) : file;
-      expect(Bun.SHA256.hash(bytes, "hex")).toBe(
-        "4e9890fd2df60072f9db06a33e4030221249c1b3687b722b2388c21f09e97551",
-      );
+      expect(Bun.SHA256.hash(bytes, "hex")).toBe(rapier3dIdentity.sha256);
       return WebAssembly.instantiate(bytes, imports);
     },
   };
@@ -422,7 +430,10 @@ test.each([
       }),
       ...(split && {
         "src/shared.ts": "export const shared = {};",
-        "src/extra.ts": 'export { shared as token } from "./shared";',
+        "src/extra.ts":
+          'export { shared as token } from "./shared"; export const level = () => import("./level");',
+        "src/level.ts": `export const label = "./chunk-12345678.js";
+          export const env = { ...import.meta?.env };`,
       }),
       "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
 import { authoring } from "@takten/transform/authoring";
@@ -447,7 +458,7 @@ ${effects && !spatial ? 'export { particleEffects } from "./recipes";' : ""}
             ["wechat", "wx"],
             ["douyin", "tt"],
           ] as const) {
-            const { dir, problems, modules } = yield* build.stage(
+            const { dir, problems, modules, buildId } = yield* build.stage(
               target,
               join(temp, projectName + "-" + target),
             );
@@ -484,7 +495,11 @@ ${effects && !spatial ? 'export { particleEffects } from "./recipes";' : ""}
                   ...(solver ? ["physics", file] : effects ? ["assets/impact.vfx.json"] : []),
                 ]);
                 if (split) {
-                  expect(await globals.loadExtra()).toBe(true);
+                  expect(await globals.loadExtra()).toEqual({
+                    shared: true,
+                    label: "./chunk-12345678.js",
+                    env: { PLATFORM: target, BUILD_ID: buildId },
+                  });
                   expect(loaded.at(-1)).toBe("extra");
                 }
                 if (effects) {

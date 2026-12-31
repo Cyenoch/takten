@@ -3,7 +3,7 @@ import { mustRename, type Dir, type PublishPlace } from "@takten/tools-host/publ
 import { Effect, Schema } from "effect";
 
 import type { RemoteFile } from "./assets";
-import { formatBytes } from "./budget";
+import { formatBytes, remoteBudget } from "./budget";
 import type { BuildReport } from "./build";
 import { isRemoteFile } from "./runtime/remoteFiles";
 
@@ -174,7 +174,6 @@ export function formatRemote({
   project,
 }: Pick<BuildReport, "outDir" | "remote" | "project">): string | undefined {
   if (remote.length === 0) return undefined;
-  const sizes = new Map(remote.map(({ name, content }) => [name, content.length]));
-  const bytes = [...sizes.values()].reduce((sum, size) => sum + size, 0);
-  return `for the server: ${sizes.size} files, ${formatBytes(bytes)} in ${remoteFolder(outDir)}; copy them to ${project.config.remoteUrl} before anybody gets this build`;
+  const { totalFiles, coldBytes } = remoteBudget(remote);
+  return `for the server: ${totalFiles} files, ${formatBytes(coldBytes)} in ${remoteFolder(outDir)}; copy them to ${project.config.remoteUrl} before anybody gets this build`;
 }

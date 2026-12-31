@@ -847,6 +847,90 @@ function sharedCourse(app: App) {
   return { ...scene, other };
 }
 
+test("fixed indexes live until the last predictor in each interaction group detaches", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const { player, other } = sharedCourse(app);
+      const separate = body(
+        app,
+        { x: -3, y: 1, z: 0 },
+        {
+          shape: "capsule",
+          membership: 0x8000,
+          filter: 1,
+        },
+        "kinematic",
+      );
+      app.world.add(separate, CharacterController3D);
+      app.world.add(separate, CharacterMotor3D);
+      app.step();
+      const physics = app.get(Physics3D);
+      const before = Native.liveResources;
+      const first = physics.staticMotor(player);
+      const one = Native.liveResources;
+      expect(one).toBeGreaterThan(before);
+      const peer = physics.staticMotor(other);
+      expect(Native.liveResources).toBe(one);
+      const independent = physics.staticMotor(separate);
+      const both = Native.liveResources;
+      expect(both).toBeGreaterThan(one);
+      physics.teleport(player, origin, "clear");
+      expect(() => first.checkpoint()).toThrow(/stale/);
+      expect(Native.liveResources).toBe(both);
+      expect(peer.checkpoint().halfHeight).toBe(0.5);
+      physics.teleport(other, origin, "clear");
+      expect(() => peer.checkpoint()).toThrow(/stale/);
+      expect(Native.liveResources).toBe(one);
+      expect(independent.checkpoint().phase).toBe("placement");
+      physics.teleport(separate, origin, "clear");
+      expect(Native.liveResources).toBe(before);
+    }),
+    platform,
+  ));
+
+test("authority reuses only a matching sweep from the current motor writer", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const { player, other } = sharedCourse(app);
+      const { world, stepDt } = app;
+      const physics = app.get(Physics3D);
+      app.step();
+      const saved = world.snapshot();
+      const run = (predict: boolean) => {
+        const a = predict ? physics.staticMotor(player) : undefined;
+        const b = predict ? physics.staticMotor(other) : undefined;
+        const dash = { x: 30, z: 0, acceleration: 0 };
+        const turn = { x: 0, z: 6, acceleration: 0 };
+        const apply = (id: EntityId, intent: MotorIntent3D) => {
+          expect(
+            driveMotor3D(world, id, world.getField(id, CharacterMotor3D, "generation"), intent),
+          ).toBe(true);
+        };
+        const before = physics.queryStats().reusedSweeps;
+        const contact = a?.advance(a.checkpoint(), dash, stepDt);
+        b?.advance(b.checkpoint(), dash, stepDt);
+        apply(player, dash);
+        apply(other, turn);
+        app.step();
+        if (a && contact) expect(a.checkpoint()).toEqual(contact);
+        expect(physics.queryStats().reusedSweeps - before).toBe(predict ? 1 : 0);
+        const first = world.snapshot();
+        a?.advance(a.checkpoint(), turn, stepDt);
+        claimMotor3D(world, player, 2);
+        apply(player, turn);
+        app.step();
+        expect(physics.queryStats().reusedSweeps - before).toBe(predict ? 1 : 0);
+        return [first, world.snapshot()];
+      };
+      const expected = run(false);
+      world.restore(saved);
+      expect(run(true)).toEqual(expected);
+    }),
+    platform,
+  ));
+
 test("a peer becoming fixed invalidates only predictors that can hit it, in either binding order", () =>
   runTest(
     Effect.gen(function* () {

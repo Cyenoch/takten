@@ -1,7 +1,7 @@
 import type { SceneSelection } from "@takten/scene/runtime";
 import { parse } from "@babel/parser";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   buildLogProblem,
   ENGINE_ROOT,
@@ -32,6 +32,7 @@ import { generatedProjectConfig, NO_DOCUMENTS, NO_PREFABS } from "./projectTypes
 import { pixiStaticCode } from "./pixiStatic";
 import { platformFiles, type BuildPlatform } from "./platformFiles";
 import { scenesInSubpackages } from "./assets";
+import { topContributors } from "./budget";
 import { withFiles } from "./generatedFiles";
 import type { PublishedAssets } from "./runtime/assetPaths";
 import type { RunHashes } from "./runtime/runHashes";
@@ -348,7 +349,15 @@ function buildOptions(target: BundleTarget, externalEngine = false): Partial<Bun
       return { target: "bun", plugins: [toolsEffect(false, { allowPixi: false })] };
     case "wechat":
     case "douyin":
-      return { target: "browser", minify: true, plugins: [toolsEffect(), pixiStaticCode()] };
+      // The mini-game linker resolves lazy modules and minifies the final scripts.
+      // Browser preloads use import.meta, and Bun's frequency-based identifier
+      // renaming can give equivalent inputs different build IDs.
+      return {
+        target: "browser",
+        modulePreload: false,
+        minify: { syntax: true, whitespace: true },
+        plugins: [toolsEffect(), pixiStaticCode()],
+      };
   }
 }
 
@@ -714,6 +723,7 @@ export function keepRead(
 
 export interface Bundle {
   readonly entry: Bun.BuildArtifact;
+  readonly metafileOutputs: ReadonlyMap<string, Bun.BuildMetafile["outputs"][string]>;
   /** With the entry. */
   readonly files: readonly Bun.BuildArtifact[];
   /** Absolute paths of the modules that ended up in it. */
@@ -745,7 +755,47 @@ export interface EntryModuleSpec {
 
 export interface MultiEntryBundle extends Omit<Bundle, "entry"> {
   readonly entries: ReadonlyMap<string, Bun.BuildArtifact>;
-  readonly metafileOutputs: NonNullable<Bun.BuildOutput["metafile"]>["outputs"];
+}
+
+export type ScriptEvidence =
+  | {
+      readonly stage: "bun";
+      readonly inputs: readonly { readonly path: string; readonly bytes: number }[];
+    }
+  | { readonly stage: "unavailable" };
+
+function sourceLabel(project: Project, input: string): string {
+  if (isBuiltinModuleId(input)) return input;
+  const file = resolve(input).replaceAll("\\", "/");
+  const dependency = file.lastIndexOf("/node_modules/");
+  if (dependency >= 0) return file.slice(dependency + 1);
+  const label = canonicalModuleLabel(project, file);
+  if (label.startsWith(".takten/") && label.endsWith(".ts")) {
+    return "@project/" + label.slice(".takten/".length, -3);
+  }
+  return isAbsolute(label) ? "<external>/" + basename(label) : label;
+}
+
+/** Attribute only the Bun chunks linked into this script. Later transforms change its shipped size. */
+export function scriptEvidence(
+  project: Project,
+  bundle: Pick<Bundle, "metafileOutputs">,
+  chunks: readonly string[],
+): ScriptEvidence {
+  const sizes = new Map<string, number>();
+  for (const chunk of chunks) {
+    const output = bundle.metafileOutputs.get(chunk.replace(/^\.\//, ""));
+    if (!output) return { stage: "unavailable" };
+    for (const [input, { bytesInOutput }] of Object.entries(output.inputs)) {
+      if (bytesInOutput <= 0) continue;
+      const path = sourceLabel(project, input);
+      sizes.set(path, (sizes.get(path) ?? 0) + bytesInOutput);
+    }
+  }
+  return {
+    stage: "bun",
+    inputs: topContributors([...sizes].map(([path, bytes]) => ({ path, bytes }))),
+  };
 }
 
 /**
@@ -793,6 +843,11 @@ export async function bundleCodeEntries(
       "process.env.NODE_ENV": JSON.stringify(dev ? "development" : "production"),
       "import.meta.env.PLATFORM": JSON.stringify(platform),
       "import.meta.env.BUILD_ID": JSON.stringify(buildId),
+      // Mini-game scripts have no module metadata at runtime. Code that reads
+      // the whole record must see the same two values as direct field access.
+      ...((target === "wechat" || target === "douyin") && {
+        "import.meta.env": JSON.stringify({ PLATFORM: platform, BUILD_ID: buildId }),
+      }),
       // Read by @takten/platform-services: a leaderboard without the script would be an empty canvas.
       ENGINE_OPEN_DATA_CONTEXT: JSON.stringify(
         (target === "wechat" || target === "douyin") &&
@@ -900,7 +955,9 @@ export async function bundleCodeEntries(
   );
   return {
     entries,
-    metafileOutputs: result.metafile.outputs,
+    metafileOutputs: new Map(
+      Object.entries(result.metafile.outputs).map(([key, value]) => [normOut(key), value]),
+    ),
     files,
     wasm: wasmFiles,
     modules: [...retained],
@@ -1247,7 +1304,7 @@ export async function compileNativeAot(
   };
 }
 
-function canonicalServerCommentLabel(project: Project, absPath: string): string {
+function canonicalModuleLabel(project: Project, absPath: string): string {
   const relProject = relative(project.root, absPath).replaceAll("\\", "/");
   if (relProject !== "" && relProject !== ".." && !relProject.startsWith("../")) {
     return relProject;
@@ -1268,7 +1325,7 @@ async function normalizeServerArtifacts(
   const commentMap = new Map<string, string>();
   for (const key of Object.keys(metafile.inputs)) {
     if (key === "bun" || key.startsWith("bun:") || key.startsWith("node:")) continue;
-    commentMap.set(` ${key}`, ` ${canonicalServerCommentLabel(project, resolve(key))}`);
+    commentMap.set(` ${key}`, ` ${canonicalModuleLabel(project, resolve(key))}`);
   }
   return await Promise.all(
     outputs.map(async (artifact) => {
@@ -1400,11 +1457,7 @@ export async function bundleCode(
   source: string,
   options: BundleOptions = {},
 ): Promise<Bundle> {
-  const {
-    entries,
-    metafileOutputs: _metafileOutputs,
-    ...rest
-  } = await bundleCodeEntries(
+  const { entries, ...rest } = await bundleCodeEntries(
     project,
     target,
     [{ key: "main", path: generatedEntry(project, target), source }],

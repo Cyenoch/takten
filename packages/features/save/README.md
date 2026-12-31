@@ -177,14 +177,18 @@ Prefer **data saves**: the game writes down what it needs (level, coins, positio
 A **world save** stores the whole state of the World, exactly and without code per component:
 
 ```ts
-const Quick = defineSave("quick", 1, Schema.Struct({ level: Schema.String, world: worldSnapshot }));
+const Quick = defineSave("quick", 2, Schema.Struct({ level: Schema.String, world: worldSnapshot }));
 yield * player.save(Quick, "quick", { level, world: captureWorld(app.world) });
 restoreWorld(app.world, saved.value.world); // between steps, in an App built the same way
 ```
 
-It only loads into a World with the same components, fields, relations, resources and `maxEntities`. Otherwise `restoreWorld` throws `WORLD_LAYOUT` and leaves the World alone; there is no migration. A change of code with the same layout is not noticed. Use it for quick saves and bug reports within one build.
+World images use version 3. Restore requires the same Arena layout (components, fields, relations, resources and limits). In a game with scenes, the image also identifies the active scene, recorded transition targets and the layouts of surviving parts, including parts kept from earlier visits. A missing scene or a changed simulation layout raises `WORLD_LAYOUT` before the live World changes. Provide the matching subpackage and retry the same save. UI, presentation plans, unrelated scenes and preload order can differ. Version changes to game logic and external asset contents separately. Recreate code-defined assets before resuming.
 
-The App may be new or in the middle of another game; either way the next steps are the same bit for bit. `world.test.ts` checks this with the engine packages that keep state in the World, all in one game. State outside the Arena is not in the save: define code-made assets again before the first step.
+**Upgrading from v2**
+
+1. Preserve the original records and the build that wrote them. Advance every embedding save kind together with the image version, as Reedport does for `harbor` (1 to 2). The previous reader can repair away an extra field on a v2 image. It rejects a v3 image under the old kind as invalid. With the new kind it reports `newer` and refuses to overwrite the record.
+2. A World without scene support can restore a v2 image with a matching layout. For scene images, two different part names can have identical v2 bytes. Keep the old kind schema for an explicit migration only when the original build or a retained manifest independently verifies the source. Load a copy in that verified build and export game data, then rebuild and capture with the new version. Otherwise keep the original for use in its matching build.
+3. To roll back, retain v3 records separately and restore the previous build with its matching records. Raw ECS snapshots, rollback history and network checkpoints still use their own Arena format.
 
 ## Cloud
 

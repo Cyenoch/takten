@@ -1,4 +1,4 @@
-import type { RawShape } from "@dimforge/rapier3d-deterministic/rapier_wasm3d";
+import type { RawShape } from "../vendor/rapier_wasm3d_bg.js";
 import { NULL_ENTITY, type EntityId } from "@takten/ecs";
 import { affine3D, detCos, type Quaternion, type Vec3 } from "@takten/math";
 import type {
@@ -18,13 +18,7 @@ import type {
 import type { Collider, Tables } from "./definitions";
 import type { Native } from "./native";
 import { HeightfieldQueries } from "./heightfieldRay";
-import {
-  analyticRayNormal,
-  analyticSphereOverlap,
-  analyticSphereSweepBall,
-  readRayHit,
-  readShapeCast,
-} from "./queryGeometry";
+import { analyticSphereSweepBall, colliderLocalToWorld } from "./queryGeometry";
 import {
   CharacterScratch,
   clearHit,
@@ -37,6 +31,7 @@ import {
   QueryScratch,
   validateFilter,
   validateOverlapBuffer,
+  validateQuaternion,
   validateShape,
   type QueryWorkCounters,
 } from "./queryScratch";
@@ -139,6 +134,14 @@ export class Queries implements PhysicsQueries3D {
     return { ...position, qx: buffer[0]!, qy: buffer[1]!, qz: buffer[2]!, qw: buffer[3]! };
   }
 
+  private recordAllocations(before: number, wrappers: number) {
+    const { raw } = this.native;
+    this.work.wasmAllocs += (raw.allocationCount() - before) >>> 0;
+    const created = raw.queryResultWrappers - wrappers;
+    this.work.resultWrappers += created;
+    this.work.jsAllocs += created;
+  }
+
   private prepareCast(
     origin: Vec3,
     direction: Vec3,
@@ -221,11 +224,7 @@ export class Queries implements PhysicsQueries3D {
       const { colliders } = this.native;
       const { rayOrigin, rayDir } = this.scratch;
       travel = nativeNormal
-        ? readRayHit(
-            this.scratch,
-            colliders.coCastRayAndGetNormal(handle, rayOrigin, rayDir, range, true),
-            charge,
-          )
+        ? colliders.coCastRayInto(handle, rayOrigin, rayDir, range, true, this.scratch.buffer)
         : colliders.coCastRay(handle, rayOrigin, rayDir, range, true);
     }
     return travel > limit ? -1 : travel;
@@ -309,32 +308,7 @@ export class Queries implements PhysicsQueries3D {
     return hits.sort(ordered);
   }
 
-  private rayNormal(handle: number, data: Collider, travel: number, metres: number, normal: Vec3) {
-    const { tmpPoint: p, tmpNormal: v, scratch } = this;
-    if (
-      analyticRayNormal(
-        this.native,
-        handle,
-        scratch.buffer,
-        p.x,
-        p.y,
-        p.z,
-        v.x,
-        v.y,
-        v.z,
-        travel,
-        normal,
-      )
-    )
-      return;
-    const nativeTravel = this.castRay(handle, data, metres, true);
-    normal.x = nativeTravel < 0 ? 0 : scratch.buffer[0]!;
-    normal.y = nativeTravel < 0 ? 0 : scratch.buffer[1]!;
-    normal.z = nativeTravel < 0 ? 0 : scratch.buffer[2]!;
-  }
-
-  // No destination means obstruction only. In nearest mode, resolve a native
-  // normal only for the winner. Terrain returns its incident face during traversal.
+  // Obstruction needs only a scalar distance. Hit queries request the normal in the same cast.
   private rayHits(
     origin: Vec3,
     direction: Vec3,
@@ -342,120 +316,122 @@ export class Queries implements PhysicsQueries3D {
     filter: QueryFilter3D,
     out?: HitBuffer3D | CastHit3D[],
   ): boolean {
-    this.prepareCast(origin, direction, metres, filter, true);
-    const all = Array.isArray(out);
-    const { tmpPoint: p, tmpNormal: v, scratch, work } = this;
-    const layers = filter.layers ?? 0xffff;
-    const mask = filter.mask ?? 0xffff;
-    const includeSensors = filter.sensors === true;
-    const exclude = filter.exclude;
-    const { colliders, colliderIds, owners } = this.native;
-    const handles = scratch.activeHandles;
-    const count = scratch.activeCount;
-    let bestHandle = 0;
-    let bestCollider = NULL_ENTITY;
-    let bestBody = NULL_ENTITY;
-    let bestSensor = false;
-    let bestDistance = metres;
-    let bestInitialOverlap = false;
+    const before = this.native.raw.allocationCount();
+    const wrappers = this.native.raw.queryResultWrappers;
+    try {
+      this.prepareCast(origin, direction, metres, filter, true);
+      const all = Array.isArray(out);
+      const { tmpPoint: p, tmpNormal: v, scratch, work } = this;
+      const layers = filter.layers ?? 0xffff;
+      const mask = filter.mask ?? 0xffff;
+      const includeSensors = filter.sensors === true;
+      const exclude = filter.exclude;
+      const { colliders, colliderIds, owners } = this.native;
+      const handles = scratch.activeHandles;
+      const count = scratch.activeCount;
+      let bestCollider = NULL_ENTITY;
+      let bestBody = NULL_ENTITY;
+      let bestSensor = false;
+      let bestDistance = metres;
+      let bestInitialOverlap = false;
 
-    for (let i = 0; i < count; i++) {
-      const handle = handles[i]!;
-      const collider = colliderIds.get(handle)!;
-      const body = owners.get(collider)!;
-      const sensorFlag = passesColliderFilter(
-        this.native,
-        handle,
-        collider,
-        body,
-        layers,
-        mask,
-        includeSensors,
-        exclude,
-      );
-      if (sensorFlag < 0) continue;
-      if (bestInitialOverlap && collider > bestCollider) {
-        work.earlyExits++;
-        continue;
-      }
-      work.narrowTests++;
-      const initial = colliders.coContainsPoint(handle, scratch.rayOrigin);
-      if (!initial && bestInitialOverlap) {
-        work.earlyExits++;
-        continue;
-      }
-      const { data } = this.definitions.rows.get(collider)!;
-      const travel = initial ? 0 : this.castRay(handle, data, bestDistance, false);
-      if (travel < 0) continue;
-      if (!out) {
-        work.earlyExits++;
-        return true;
-      }
-      if (all) {
-        if (initial) {
-          work.jsAllocs++;
-          out.push({
-            collider,
-            body,
-            sensor: sensorFlag === 1,
-            surface: data.surface,
-            distance: 0,
-            initialOverlap: true,
-          });
-        } else {
-          work.jsAllocs += 3;
-          const normal = vector(scratch.buffer);
-          if (data.shape !== "heightfield") this.rayNormal(handle, data, travel, metres, normal);
-          out.push({
-            collider,
-            body,
-            sensor: sensorFlag === 1,
-            surface: data.surface,
-            distance: travel,
-            initialOverlap: false,
-            normal,
-            point: { x: p.x + v.x * travel, y: p.y + v.y * travel, z: p.z + v.z * travel },
-          });
+      for (let i = 0; i < count; i++) {
+        const handle = handles[i]!;
+        const collider = colliderIds.get(handle)!;
+        const body = owners.get(collider)!;
+        const sensorFlag = passesColliderFilter(
+          this.native,
+          handle,
+          collider,
+          body,
+          layers,
+          mask,
+          includeSensors,
+          exclude,
+        );
+        if (sensorFlag < 0) continue;
+        if (bestInitialOverlap && collider > bestCollider) {
+          work.earlyExits++;
+          continue;
         }
-        continue;
+        work.narrowTests++;
+        const initial = colliders.coContainsPoint(handle, scratch.rayOrigin);
+        if (!initial && bestInitialOverlap) {
+          work.earlyExits++;
+          continue;
+        }
+        const { data } = this.definitions.rows.get(collider)!;
+        const travel = initial ? 0 : this.castRay(handle, data, bestDistance, !!out);
+        if (travel < 0) continue;
+        if (!out) {
+          work.earlyExits++;
+          return true;
+        }
+        if (all) {
+          if (initial) {
+            work.jsAllocs++;
+            out.push({
+              collider,
+              body,
+              sensor: sensorFlag === 1,
+              surface: data.surface,
+              distance: 0,
+              initialOverlap: true,
+            });
+          } else {
+            work.jsAllocs += 3;
+            const normal = vector(scratch.buffer);
+            out.push({
+              collider,
+              body,
+              sensor: sensorFlag === 1,
+              surface: data.surface,
+              distance: travel,
+              initialOverlap: false,
+              normal,
+              point: { x: p.x + v.x * travel, y: p.y + v.y * travel, z: p.z + v.z * travel },
+            });
+          }
+          continue;
+        }
+        if (
+          bestCollider !== NULL_ENTITY &&
+          compareHits(travel, initial, collider, bestDistance, bestInitialOverlap, bestCollider) >=
+            0
+        )
+          continue;
+        bestCollider = collider;
+        bestBody = body;
+        bestSensor = sensorFlag === 1;
+        bestDistance = travel;
+        bestInitialOverlap = initial;
+        if (!initial) {
+          out.normal.x = scratch.buffer[0]!;
+          out.normal.y = scratch.buffer[1]!;
+          out.normal.z = scratch.buffer[2]!;
+        }
       }
-      if (
-        bestCollider !== NULL_ENTITY &&
-        compareHits(travel, initial, collider, bestDistance, bestInitialOverlap, bestCollider) >= 0
-      )
-        continue;
-      bestHandle = handle;
-      bestCollider = collider;
-      bestBody = body;
-      bestSensor = sensorFlag === 1;
-      bestDistance = travel;
-      bestInitialOverlap = initial;
-      if (!initial && data.shape === "heightfield") {
-        out.normal.x = scratch.buffer[0]!;
-        out.normal.y = scratch.buffer[1]!;
-        out.normal.z = scratch.buffer[2]!;
-      }
-    }
 
-    if (!out) return false;
-    if (all) return out.length > 0;
-    if (bestCollider === NULL_ENTITY || bestInitialOverlap) clearHit(out);
-    if (bestCollider === NULL_ENTITY) return false;
-    const { data } = this.definitions.rows.get(bestCollider)!;
-    out.collider = bestCollider;
-    out.body = bestBody;
-    out.sensor = bestSensor;
-    out.surface = data.surface;
-    out.distance = bestDistance;
-    out.initialOverlap = bestInitialOverlap;
-    if (!bestInitialOverlap) {
-      out.point.x = p.x + v.x * bestDistance;
-      out.point.y = p.y + v.y * bestDistance;
-      out.point.z = p.z + v.z * bestDistance;
-      if (data.shape !== "heightfield")
-        this.rayNormal(bestHandle, data, bestDistance, metres, out.normal);
+      if (!out) return false;
+      if (all) return out.length > 0;
+      if (bestCollider === NULL_ENTITY || bestInitialOverlap) clearHit(out);
+      if (bestCollider === NULL_ENTITY) return false;
+      const { data } = this.definitions.rows.get(bestCollider)!;
+      out.collider = bestCollider;
+      out.body = bestBody;
+      out.sensor = bestSensor;
+      out.surface = data.surface;
+      out.distance = bestDistance;
+      out.initialOverlap = bestInitialOverlap;
+      if (!bestInitialOverlap) {
+        out.point.x = p.x + v.x * bestDistance;
+        out.point.y = p.y + v.y * bestDistance;
+        out.point.z = p.z + v.z * bestDistance;
+      }
+      return true;
+    } finally {
+      this.recordAllocations(before, wrappers);
     }
-    return true;
   }
 
   overlapInto(
@@ -485,103 +461,101 @@ export class Queries implements PhysicsQueries3D {
     filter: QueryFilter3D,
     out: OverlapBuffer3D | OverlapHit3D[],
   ): "complete" | "overflow" {
-    validateFilter(filter);
-    const px = pose.x;
-    const py = pose.y;
-    const pz = pose.z;
-    finite("x", px);
-    finite("y", py);
-    finite("z", pz);
-    const shapeExtent = validateShape(shape);
-    const isSphere = shape.shape === "sphere";
-    const rotation = this.scratch.acquireRotation(pose, isSphere, true);
-    let geometry: RawShape | undefined = isSphere
-      ? undefined
-      : this.scratch.acquireShape(shape, true);
-    if (!isSphere) this.scratch.setOrigin(px, py, pz);
+    const before = this.native.raw.allocationCount();
+    const wrappers = this.native.raw.queryResultWrappers;
+    try {
+      validateFilter(filter);
+      const px = pose.x;
+      const py = pose.y;
+      const pz = pose.z;
+      finite("x", px);
+      finite("y", py);
+      finite("z", pz);
+      const shapeExtent = validateShape(shape);
+      const isSphere = shape.shape === "sphere";
+      validateQuaternion(pose);
+      let rotation = this.scratch.identityRotation;
+      let geometry: RawShape | undefined;
 
-    const layers = filter.layers ?? 0xffff;
-    const mask = filter.mask ?? 0xffff;
-    const includeSensors = filter.sensors === true;
-    const exclude = filter.exclude;
-    this.scratch.collectCandidates(px, py, pz, 0, 0, 0, 0, shapeExtent, true);
+      const layers = filter.layers ?? 0xffff;
+      const mask = filter.mask ?? 0xffff;
+      const includeSensors = filter.sensors === true;
+      const exclude = filter.exclude;
+      this.scratch.collectCandidates(px, py, pz, 0, 0, 0, 0, shapeExtent, true);
 
-    const { colliders, colliderIds, owners } = this.native;
-    const handles = this.scratch.activeHandles;
-    const candidateCount = this.scratch.activeCount;
-    const buf = this.scratch.buffer;
-    const work = this.work;
-    const all = Array.isArray(out);
-    let written = 0;
-    let required = 0;
+      const { colliders, colliderIds, owners } = this.native;
+      const handles = this.scratch.activeHandles;
+      const candidateCount = this.scratch.activeCount;
+      const work = this.work;
+      const all = Array.isArray(out);
+      let written = 0;
+      let required = 0;
 
-    for (let i = 0; i < candidateCount; i++) {
-      const handle = handles[i]!;
-      const collider = colliderIds.get(handle)!;
-      const body = owners.get(collider)!;
-      const sensorFlag = passesColliderFilter(
-        this.native,
-        handle,
-        collider,
-        body,
-        layers,
-        mask,
-        includeSensors,
-        exclude,
-      );
-      if (sensorFlag < 0) continue;
-      work.narrowTests++;
-      const field = isSphere
-        ? this.terrain(this.definitions.rows.get(collider)!.data, true)
-        : undefined;
-      if (field) {
-        if (!field.overlaps(this.scratch, handle, pose, shapeExtent)) continue;
-      } else {
-        const analytic = isSphere
-          ? analyticSphereOverlap(this.native, handle, buf, px, py, pz, shape.radius)
-          : -1;
-        if (analytic === 0) continue;
-        if (analytic < 0) {
+      for (let i = 0; i < candidateCount; i++) {
+        const handle = handles[i]!;
+        const collider = colliderIds.get(handle)!;
+        const body = owners.get(collider)!;
+        const sensorFlag = passesColliderFilter(
+          this.native,
+          handle,
+          collider,
+          body,
+          layers,
+          mask,
+          includeSensors,
+          exclude,
+        );
+        if (sensorFlag < 0) continue;
+        work.narrowTests++;
+        const field = isSphere
+          ? this.terrain(this.definitions.rows.get(collider)!.data, true)
+          : undefined;
+        if (field) {
+          if (!field.overlaps(this.scratch, handle, pose, shapeExtent)) continue;
+        } else {
           if (!geometry) {
             this.scratch.setOrigin(px, py, pz);
-            geometry = this.scratch.acquireShape(shape, true);
+            if (!isSphere) rotation = this.scratch.acquireRotation(pose);
+            geometry = this.scratch.acquireShape(shape);
           }
           if (!colliders.coIntersectsShape(handle, geometry, this.scratch.rayOrigin, rotation))
             continue;
         }
+        if (all) {
+          work.jsAllocs++;
+          out.push({ collider, body, sensor: sensorFlag === 1 });
+          continue;
+        }
+        required++;
+        const { colliders: outColliders, bodies: outBodies, sensors: outSensors } = out;
+        const capacity = outColliders.length;
+        if (capacity === 0) continue;
+        if (written === capacity && collider >= outColliders[capacity - 1]!) continue;
+        let lo = 0;
+        let hi = written;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (outColliders[mid]! < collider) lo = mid + 1;
+          else hi = mid;
+        }
+        const end = written < capacity ? written++ : capacity - 1;
+        for (let j = end; j > lo; j--) {
+          outColliders[j] = outColliders[j - 1]!;
+          outBodies[j] = outBodies[j - 1]!;
+          outSensors[j] = outSensors[j - 1]!;
+        }
+        outColliders[lo] = collider;
+        outBodies[lo] = body;
+        outSensors[lo] = sensorFlag;
       }
-      if (all) {
-        work.jsAllocs++;
-        out.push({ collider, body, sensor: sensorFlag === 1 });
-        continue;
-      }
-      required++;
-      const { colliders: outColliders, bodies: outBodies, sensors: outSensors } = out;
-      const capacity = outColliders.length;
-      if (capacity === 0) continue;
-      if (written === capacity && collider >= outColliders[capacity - 1]!) continue;
-      let lo = 0;
-      let hi = written;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (outColliders[mid]! < collider) lo = mid + 1;
-        else hi = mid;
-      }
-      const end = written < capacity ? written++ : capacity - 1;
-      for (let j = end; j > lo; j--) {
-        outColliders[j] = outColliders[j - 1]!;
-        outBodies[j] = outBodies[j - 1]!;
-        outSensors[j] = outSensors[j - 1]!;
-      }
-      outColliders[lo] = collider;
-      outBodies[lo] = body;
-      outSensors[lo] = sensorFlag;
-    }
 
-    if (all) return "complete";
-    out.count = written;
-    out.required = required;
-    return required <= out.colliders.length ? "complete" : "overflow";
+      if (all) return "complete";
+      out.count = written;
+      out.required = required;
+      return required <= out.colliders.length ? "complete" : "overflow";
+    } finally {
+      this.recordAllocations(before, wrappers);
+    }
   }
 
   sweepFirst(
@@ -732,13 +706,8 @@ export class Queries implements PhysicsQueries3D {
     end.x = pose.x;
     end.y = pose.y - metres;
     end.z = pose.z;
-    const contact = colliders.coContactShape(handle, cap, end, identityRotation, margin);
-    if (!contact) return -1;
-    try {
-      contact.getComponents(buffer);
-    } finally {
-      contact.free();
-    }
+    if (!colliders.coContactShapeInto(handle, cap, end, identityRotation, margin, buffer))
+      return -1;
     const up = buffer[8]!;
     if (up > 0) {
       this.tmpPoint.x = buffer[1]!;
@@ -790,249 +759,238 @@ export class Queries implements PhysicsQueries3D {
   ): boolean {
     const all = Array.isArray(out);
     const charge = skin === undefined || all;
-    const extent = this.prepareCast(pose, direction, metres, filter, charge, shape, skin);
-    // Snapshot pose & unit direction into local scalars before any mutation of `out`.
-    const ox = this.tmpPoint.x;
-    const oy = this.tmpPoint.y;
-    const oz = this.tmpPoint.z;
-    const ux = this.tmpNormal.x;
-    const uy = this.tmpNormal.y;
-    const uz = this.tmpNormal.z;
+    const before = charge ? this.native.raw.allocationCount() : 0;
+    const wrappers = this.native.raw.queryResultWrappers;
+    try {
+      const extent = this.prepareCast(pose, direction, metres, filter, charge, shape, skin);
+      // Snapshot pose & unit direction into local scalars before any mutation of `out`.
+      const ox = this.tmpPoint.x;
+      const oy = this.tmpPoint.y;
+      const oz = this.tmpPoint.z;
+      const ux = this.tmpNormal.x;
+      const uy = this.tmpNormal.y;
+      const uz = this.tmpNormal.z;
 
-    const isSphere = shape.shape === "sphere";
-    const stopAtPenetration = skin === undefined;
-    const rotation = this.scratch.acquireRotation(pose, isSphere, charge);
-    const margin = skin ?? 0;
+      const isSphere = shape.shape === "sphere";
+      const stopAtPenetration = skin === undefined;
+      validateQuaternion(pose);
+      let rotation = this.scratch.identityRotation;
+      const margin = skin ?? 0;
 
-    let geometry: RawShape | undefined;
-    if (!isSphere || !stopAtPenetration) {
-      this.scratch.setOrigin(ox, oy, oz);
-      this.scratch.setDirection(ux, uy, uz);
-      geometry = this.scratch.acquireShape(shape, charge);
-    }
+      let geometry: RawShape | undefined;
 
-    const layers = filter.layers ?? 0xffff;
-    const mask = filter.mask ?? 0xffff;
-    const includeSensors = filter.sensors === true;
-    const exclude = filter.exclude;
-    const { colliders, colliderIds, owners } = this.native;
-    const handles = this.scratch.activeHandles;
-    const count = this.scratch.activeCount;
-    const stationary = this.scratch.stationary;
-    const buf = this.scratch.buffer;
-    const work = this.work;
+      const layers = filter.layers ?? 0xffff;
+      const mask = filter.mask ?? 0xffff;
+      const includeSensors = filter.sensors === true;
+      const exclude = filter.exclude;
+      const { colliders, colliderIds, owners } = this.native;
+      const handles = this.scratch.activeHandles;
+      const count = this.scratch.activeCount;
+      const stationary = this.scratch.stationary;
+      const buf = this.scratch.buffer;
+      const work = this.work;
 
-    let bestCollider = NULL_ENTITY;
-    let bestBody = NULL_ENTITY;
-    let bestSensor = false;
-    let bestDistance = metres;
-    let bestInitialOverlap = false;
-    let bestPx = 0;
-    let bestPy = 0;
-    let bestPz = 0;
-    let bestNx = 0;
-    let bestNy = 0;
-    let bestNz = 0;
+      let bestCollider = NULL_ENTITY;
+      let bestBody = NULL_ENTITY;
+      let bestSensor = false;
+      let bestDistance = metres;
+      let bestInitialOverlap = false;
+      let bestPx = 0;
+      let bestPy = 0;
+      let bestPz = 0;
+      let bestNx = 0;
+      let bestNy = 0;
+      let bestNz = 0;
 
-    for (let i = 0; i < count; i++) {
-      const handle = handles[i]!;
-      const collider = colliderIds.get(handle)!;
-      const body = owners.get(collider)!;
-      const sensorFlag = passesColliderFilter(
-        this.native,
-        handle,
-        collider,
-        body,
-        layers,
-        mask,
-        includeSensors,
-        exclude,
-      );
-      if (sensorFlag < 0) continue;
-      if (bestInitialOverlap && collider > bestCollider) {
-        if (charge) work.earlyExits++;
-        continue;
-      }
-      if (charge) work.narrowTests++;
-      const data = isSphere ? this.definitions.rows.get(collider)!.data : undefined;
-      const field = data && this.terrain(data, charge);
-      let travel = -2;
-      if (field) {
-        travel = field.sweep(
-          this.scratch,
+      for (let i = 0; i < count; i++) {
+        const handle = handles[i]!;
+        const collider = colliderIds.get(handle)!;
+        const body = owners.get(collider)!;
+        const sensorFlag = passesColliderFilter(
+          this.native,
           handle,
-          pose,
-          direction,
-          bestDistance,
-          extent + margin,
-          stopAtPenetration,
-          this.tmpPoint,
-          this.tmpNormal,
+          collider,
+          body,
+          layers,
+          mask,
+          includeSensors,
+          exclude,
         );
-        if (travel < 0) continue;
-      } else if (ground && (data?.shape === "box" || data?.shape === "compound")) {
-        const movement = ground === "snap" ? this.character.delta : ground.achieved;
-        const face =
-          data.shape === "box"
-            ? this.downhillFace(handle, data, pose, 0, extent + margin, movement)
-            : undefined;
-        if (face !== undefined && face >= 0) {
-          if (face > bestDistance) continue;
-          travel = face;
-        } else {
-          const probe = ground === "snap" ? Math.min(metres, groundTolerance) : metres;
-          travel = this.capSupport(handle, data, geometry!, pose, extent, margin, probe);
-          if (ground === "snap" && travel < 0) travel = -2;
-        }
-      }
-      let initial = false;
-      if (stopAtPenetration) {
-        // A ball cast already knows its starting separation. Avoid a second
-        // translation and radius lookup for the initial overlap test.
-        if (isSphere && data?.shape === "sphere") {
-          travel = analyticSphereSweepBall(
-            this.native,
-            handle,
-            buf,
-            ox,
-            oy,
-            oz,
-            ux,
-            uy,
-            uz,
-            bestDistance,
-            shape.radius,
-            this.tmpPoint,
-            this.tmpNormal,
-          );
-        }
-        if (travel !== -2) {
-          initial = travel === 0;
-        } else {
-          const analytic =
-            isSphere && data?.shape !== "sphere"
-              ? analyticSphereOverlap(this.native, handle, buf, ox, oy, oz, shape.radius)
-              : -1;
-          if (analytic < 0) {
-            if (!geometry) {
-              this.scratch.setOrigin(ox, oy, oz);
-              this.scratch.setDirection(ux, uy, uz);
-              geometry = this.scratch.acquireShape(shape, charge);
-            }
-            initial = colliders.coIntersectsShape(
-              handle,
-              geometry,
-              this.scratch.rayOrigin,
-              rotation,
-            );
-          } else {
-            initial = analytic === 1;
-          }
-        }
-        if (initial) {
-          travel = 0;
-        } else if (bestInitialOverlap) {
-          work.earlyExits++;
+        if (sensorFlag < 0) continue;
+        if (bestInitialOverlap && collider > bestCollider) {
+          if (charge) work.earlyExits++;
           continue;
         }
-      }
-      if (travel === -2) {
+        if (charge) work.narrowTests++;
         if (!geometry) {
           this.scratch.setOrigin(ox, oy, oz);
           this.scratch.setDirection(ux, uy, uz);
-          geometry = this.scratch.acquireShape(shape, charge);
+          if (!isSphere) rotation = this.scratch.acquireRotation(pose);
+          geometry = this.scratch.acquireShape(shape);
         }
-        const limit = Math.fround(bestDistance);
-        const range = stopAtPenetration
-          ? castRange((data ?? this.definitions.rows.get(collider)!.data).shape, limit)
-          : bestDistance;
-        const cast = colliders.coCastShape(
-          handle,
-          stationary,
-          geometry,
-          this.scratch.rayOrigin,
-          rotation,
-          this.scratch.rayDir,
-          margin,
-          range,
-          stopAtPenetration,
-        );
-        if (!cast) continue;
-        travel = readShapeCast(
-          this.native,
-          buf,
-          work,
-          handle,
-          cast,
-          this.tmpPoint,
-          this.tmpNormal,
-          charge,
-        );
-        if (stopAtPenetration && travel > limit) continue;
-      }
-      if (travel < 0) continue;
-      if (ground && !(this.tmpNormal.y > 0)) continue;
-      if (all) {
-        const surface = (data ?? this.definitions.rows.get(collider)!.data).surface;
-        if (initial) {
-          work.jsAllocs++;
-          out.push({
-            collider,
-            body,
-            sensor: sensorFlag === 1,
-            surface,
-            distance: 0,
-            initialOverlap: true,
-          });
-        } else {
-          work.jsAllocs += 3;
-          out.push({
-            collider,
-            body,
-            sensor: sensorFlag === 1,
-            surface,
-            distance: travel,
-            initialOverlap: false,
-            point: { ...this.tmpPoint },
-            normal: { ...this.tmpNormal },
-          });
+        const data = isSphere ? this.definitions.rows.get(collider)!.data : undefined;
+        const field = data && this.terrain(data, charge);
+        let travel = -2;
+        if (field) {
+          travel = field.sweep(
+            this.scratch,
+            handle,
+            pose,
+            direction,
+            bestDistance,
+            extent + margin,
+            stopAtPenetration,
+            this.tmpPoint,
+            this.tmpNormal,
+          );
+          if (travel < 0) continue;
+        } else if (ground && (data?.shape === "box" || data?.shape === "compound")) {
+          const movement = ground === "snap" ? this.character.delta : ground.achieved;
+          const face =
+            data.shape === "box"
+              ? this.downhillFace(handle, data, pose, 0, extent + margin, movement)
+              : undefined;
+          if (face !== undefined && face >= 0) {
+            if (face > bestDistance) continue;
+            travel = face;
+          } else {
+            const probe = ground === "snap" ? Math.min(metres, groundTolerance) : metres;
+            travel = this.capSupport(handle, data, geometry!, pose, extent, margin, probe);
+            if (ground === "snap" && travel < 0) travel = -2;
+          }
         }
-      } else if (
-        bestCollider === NULL_ENTITY ||
-        compareHits(travel, initial, collider, bestDistance, bestInitialOverlap, bestCollider) < 0
-      ) {
-        bestCollider = collider;
-        bestBody = body;
-        bestSensor = sensorFlag === 1;
-        bestDistance = travel;
-        bestInitialOverlap = initial;
-        bestPx = this.tmpPoint.x;
-        bestPy = this.tmpPoint.y;
-        bestPz = this.tmpPoint.z;
-        bestNx = this.tmpNormal.x;
-        bestNy = this.tmpNormal.y;
-        bestNz = this.tmpNormal.z;
+        let initial = false;
+        if (stopAtPenetration) {
+          // A ball cast already knows its starting separation. Avoid a second
+          // translation and radius lookup for the initial overlap test.
+          if (isSphere && data?.shape === "sphere") {
+            travel = analyticSphereSweepBall(
+              this.native,
+              handle,
+              buf,
+              ox,
+              oy,
+              oz,
+              ux,
+              uy,
+              uz,
+              bestDistance,
+              shape.radius,
+              this.tmpPoint,
+              this.tmpNormal,
+            );
+          }
+          initial =
+            travel === -2
+              ? colliders.coIntersectsShape(handle, geometry, this.scratch.rayOrigin, rotation)
+              : travel === 0;
+          if (initial) {
+            travel = 0;
+          } else if (bestInitialOverlap) {
+            work.earlyExits++;
+            continue;
+          }
+        }
+        if (travel === -2) {
+          const limit = Math.fround(bestDistance);
+          const range = stopAtPenetration
+            ? castRange((data ?? this.definitions.rows.get(collider)!.data).shape, limit)
+            : bestDistance;
+          const cast = colliders.coCastShapeInto(
+            handle,
+            stationary,
+            geometry,
+            this.scratch.rayOrigin,
+            rotation,
+            this.scratch.rayDir,
+            margin,
+            range,
+            stopAtPenetration,
+            buf,
+          );
+          if (!cast) continue;
+          travel = buf[0]!;
+          colliderLocalToWorld(
+            this.native,
+            handle,
+            buf,
+            buf[1]!,
+            buf[2]!,
+            buf[3]!,
+            buf[7]!,
+            buf[8]!,
+            buf[9]!,
+            this.tmpPoint,
+            this.tmpNormal,
+          );
+          if (stopAtPenetration && travel > limit) continue;
+        }
+        if (travel < 0) continue;
+        if (ground && !(this.tmpNormal.y > 0)) continue;
+        if (all) {
+          const surface = (data ?? this.definitions.rows.get(collider)!.data).surface;
+          if (initial) {
+            work.jsAllocs++;
+            out.push({
+              collider,
+              body,
+              sensor: sensorFlag === 1,
+              surface,
+              distance: 0,
+              initialOverlap: true,
+            });
+          } else {
+            work.jsAllocs += 3;
+            out.push({
+              collider,
+              body,
+              sensor: sensorFlag === 1,
+              surface,
+              distance: travel,
+              initialOverlap: false,
+              point: { ...this.tmpPoint },
+              normal: { ...this.tmpNormal },
+            });
+          }
+        } else if (
+          bestCollider === NULL_ENTITY ||
+          compareHits(travel, initial, collider, bestDistance, bestInitialOverlap, bestCollider) < 0
+        ) {
+          bestCollider = collider;
+          bestBody = body;
+          bestSensor = sensorFlag === 1;
+          bestDistance = travel;
+          bestInitialOverlap = initial;
+          bestPx = this.tmpPoint.x;
+          bestPy = this.tmpPoint.y;
+          bestPz = this.tmpPoint.z;
+          bestNx = this.tmpNormal.x;
+          bestNy = this.tmpNormal.y;
+          bestNz = this.tmpNormal.z;
+        }
       }
-    }
 
-    if (all) return out.length > 0;
-    if (bestCollider === NULL_ENTITY || bestInitialOverlap) clearHit(out);
-    if (bestCollider === NULL_ENTITY) return false;
-    out.collider = bestCollider;
-    out.body = bestBody;
-    out.sensor = bestSensor;
-    out.surface = this.definitions.rows.get(bestCollider)!.data.surface;
-    out.distance = bestDistance;
-    out.initialOverlap = bestInitialOverlap;
-    if (!bestInitialOverlap) {
-      out.point.x = bestPx;
-      out.point.y = bestPy;
-      out.point.z = bestPz;
-      out.normal.x = bestNx;
-      out.normal.y = bestNy;
-      out.normal.z = bestNz;
+      if (all) return out.length > 0;
+      if (bestCollider === NULL_ENTITY || bestInitialOverlap) clearHit(out);
+      if (bestCollider === NULL_ENTITY) return false;
+      out.collider = bestCollider;
+      out.body = bestBody;
+      out.sensor = bestSensor;
+      out.surface = this.definitions.rows.get(bestCollider)!.data.surface;
+      out.distance = bestDistance;
+      out.initialOverlap = bestInitialOverlap;
+      if (!bestInitialOverlap) {
+        out.point.x = bestPx;
+        out.point.y = bestPy;
+        out.point.z = bestPz;
+        out.normal.x = bestNx;
+        out.normal.y = bestNy;
+        out.normal.z = bestNz;
+      }
+      return true;
+    } finally {
+      if (charge) this.recordAllocations(before, wrappers);
     }
-    return true;
   }
 
   sweep(

@@ -342,7 +342,76 @@ async function retainedHud() {
     scene.dispose();
   }
 }
+
+async function glyphBudget() {
+  const scene = await withInterface();
+  const label = (value: string, top: number) =>
+    Text(value, {
+      position: "absolute",
+      left: 16,
+      top,
+      width: 362,
+      fontSize: 24,
+      color: 0xffffff,
+      markup: true,
+    });
+  // The first row consumes the upload budget and shares the last glyph of the next label.
+  const busy = "炮弹火力增强穿透装甲命中目标后减速并引发连环爆炸";
+  scene.app
+    .get(UiApi)
+    .mount(() => [label(busy, 8), label("磁轨炮", 114), label("保留原武器[icon=check]", 197)]);
+  async function read(name: string) {
+    scene.frame();
+    const pixels = await scene.pixels();
+    shots["ui-glyph-" + name] = pixels.png;
+    const data = pixels.all();
+    const ink = (top: number, count: number) =>
+      Array.from({ length: count }, (_, column) => {
+        let painted = 0;
+        for (let y = top; y < top + 40; y++)
+          for (let x = 19 + column * 24; x < 37 + column * 24; x++)
+            if (data[4 * (y * 400 + x)]! > 80) painted++;
+        return painted;
+      });
+    return { name, waiting: scene.render.pending, weapon: ink(114, 3), button: ink(197, 6) };
+  }
+  const visible = (pixels: number) => pixels > 8;
+  try {
+    const initial = await read("cold");
+    check(
+      "a cold label shows the entire word and its inline icon together",
+      initial.waiting &&
+        [initial.weapon, initial.button].every(
+          (row) => row.every(visible) || row.every((n) => n === 0),
+        ),
+      initial,
+    );
+    const warm = await read("warm");
+    check(
+      "all UI glyphs appear when the atlas catches up",
+      !warm.waiting && warm.weapon.every(visible) && warm.button.every(visible),
+      warm,
+    );
+    scene.render.resize(400, 300, 2);
+    const resized = await read("resized");
+    check(
+      "a density change keeps the complete labels during upload",
+      resized.waiting && resized.weapon.every(visible) && resized.button.every(visible),
+      resized,
+    );
+    const final = await read("settled");
+    check(
+      "both labels settle at the new density",
+      !final.waiting && final.weapon.every(visible) && final.button.every(visible),
+      final,
+    );
+  } finally {
+    scene.dispose();
+  }
+}
+
 export const UI_SUITES = {
+  "ui-glyph-budget": glyphBudget,
   "ui-hud": retainedHud,
   "ui-clip": clipping,
   "ui-opacity": opacity,

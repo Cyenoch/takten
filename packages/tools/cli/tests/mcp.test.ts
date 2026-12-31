@@ -1274,6 +1274,81 @@ export const configure = (options: AppOptions) => Effect.succeed(createApp(optio
     },
   );
 
+  test("CLI and MCP agree on script inputs and shared downloads when a local package fails", async () => {
+    const project = await newProject("delivery-evidence");
+    await configure(project, {
+      targets: { wechat: { limits: { main: 1 } } },
+      remoteUrl: "https://example.org/content/",
+      subpackages: {
+        sea: { assets: ["sea/**"], remote: true },
+        lake: { assets: ["lake/**"], remote: true },
+      },
+    });
+    const shared = new Uint8Array(4 * 1024 * 1024).fill(5);
+    await Bun.write(join(project, "assets/sea/wave.bin"), shared);
+    await Bun.write(join(project, "assets/lake/drop.bin"), shared);
+    const cli = await engine(
+      "check",
+      project,
+      "--source",
+      "disk",
+      "--target",
+      "wechat",
+      "--limit",
+      "1",
+      "--json",
+    );
+    expect(cli.code).not.toBe(0);
+    const { reports, filesPage, revision } = JSON.parse(cli.stdout).result;
+    expect(reports[0].remote).toEqual({
+      coldBytes: shared.byteLength,
+      totalFiles: 1,
+      groups: [
+        { package: "lake", coldBytes: shared.byteLength },
+        { package: "sea", coldBytes: shared.byteLength },
+      ],
+    });
+    expect(reports[0].issues).toContainEqual(
+      expect.objectContaining({ code: "HostLimitExceeded", severity: "error", available: 1 }),
+    );
+    const script = reports[0].topFiles.find(
+      (file: { path: string }) => file.path === "subpackages/runtime/game.js",
+    );
+    expect(script.script.stage).toBe("bun");
+    expect(script.script.inputs).toHaveLength(5);
+    expect(JSON.stringify(script.script)).not.toContain(project);
+    expect(filesPage.files).toMatchObject([
+      { remote: true, package: "lake", origin: "lake/drop.bin", bytes: shared.length },
+    ]);
+    const { client, call } = await connectAgent(project);
+    try {
+      const check = async (cursor?: string) =>
+        JSON.parse(
+          (
+            await call("check", {
+              source: "disk",
+              targets: ["wechat"],
+              filesTarget: "wechat",
+              limit: 1,
+              cursor,
+            })
+          ).text,
+        );
+      const first = await check();
+      expect(first.ok).toBe(false);
+      expect(first.result).toMatchObject({ revision, reports, filesPage });
+      const next = await check(filesPage.nextCursor);
+      expect(next.result.filesPage.files).toMatchObject([
+        { remote: true, package: "sea", origin: "sea/wave.bin", path: filesPage.files[0].path },
+      ]);
+      await Bun.write(join(project, "assets/sea/wave.bin"), "new content");
+      const stale = await check(filesPage.nextCursor);
+      expect(stale.result.filesPage.stale).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
+
   test("MCP check propagates targets, pages file evidence, refuses stale cursors, and fails mini-game without masking web", async () => {
     const project = await newProject("mcp-check-targets");
     await Bun.write(

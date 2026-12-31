@@ -126,7 +126,7 @@ export class UiTextView extends ViewContainer implements TextNode, TextQuadRecei
   }
 
   get inlineCount(): number {
-    return this.collector.inlineCount;
+    return this.collector.missingGlyph ? 0 : this.collector.inlineCount;
   }
 
   get hasGlyphOverlap(): boolean {
@@ -335,18 +335,25 @@ export class UiTextView extends ViewContainer implements TextNode, TextQuadRecei
     super.destroy();
   }
 
-  private rebuild(layout: TextLayout, paint: TextPaint, time: number): void {
-    this.buildCount++;
+  private recycleSegments(): void {
     for (let i = 0; i < this.segments.length; i++) {
       const seg = this.segments[i]!;
       seg.count = 0;
       this.segmentPool.push(seg);
     }
     this.segments.length = 0;
+  }
 
+  private rebuild(layout: TextLayout, paint: TextPaint, time: number): void {
+    this.buildCount++;
+    this.recycleSegments();
     this.collector.scale = this.textScale;
     this.collector.shown = this.shown;
     this.collector.collect(layout, paint, time, this);
+    if (this.collector.missingGlyph) {
+      // Publish the label and its inline decorations together on a later frame.
+      this.recycleSegments();
+    }
     for (let i = 1; i < this.segments.length; i++) {
       const cur = this.segments[i]!;
       let j = i - 1;

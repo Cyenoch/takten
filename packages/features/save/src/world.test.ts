@@ -512,7 +512,7 @@ test("restoreWorld refuses data appended after Base64 padding and preserves the 
   expect(world.isAlive(entity)).toBe(true);
 });
 
-test("worldSnapshot version gate rejects pre-bit-31 legacy handle snapshots before restore and round-trips v2 bit-31 handles", () => {
+test("worldSnapshot version gate rejects pre-bit-31 legacy handle snapshots before restore and round-trips partitioned handles", () => {
   const Quick = defineSave("quick", 1, Schema.Struct({ world: worldSnapshot }));
 
   // Simulate a pre-v2 world where AudioSource2D held legacy unmasked handle 2671286911 for "intro.ogg".
@@ -560,7 +560,7 @@ test("worldSnapshot version gate rejects pre-bit-31 legacy handle snapshots befo
     expect(rejectedBySchema.error.message).toMatch(/world\.version/);
   }
 
-  // (c) Current v2 world snapshot with 31-bit masked handle (523803263) saves and restores cleanly.
+  // (c) Current World snapshot with 31-bit masked handle (523803263) saves and restores cleanly.
   const modernSource = createGame();
   const modernIntro = modernSource.app.get(Assets).asset("sound", "intro.ogg");
   expect(modernIntro).toBe(523803263);
