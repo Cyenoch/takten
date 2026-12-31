@@ -1,6 +1,6 @@
 {
   "name": "@takten/render-pixi",
-  "version": "0.1.0-alpha.10",
+  "version": "0.1.0-alpha.11",
   "private": true,
   "description": "PixiJS 8 renderer with optional Three.js views on WebGL2 and WebGPU.",
   "license": "Apache-2.0",

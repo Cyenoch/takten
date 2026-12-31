@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/voxel@0.1.0-alpha.4...@takten/voxel@0.1.0-alpha.5) (2026-12-31)
+
+
+### Features
+
+* **render:** integrate spatial lighting, streaming and per-view rendering ([f81418a](https://github.com/Cyenoch/takten/commit/f81418acfeda2cd07a1265d0201ba01d6a5b738e))
+* **render:** integrate spatial lighting, streaming and per-view rendering ([c0c1183](https://github.com/Cyenoch/takten/commit/c0c1183c01e575e61ca2029ce6acb7fe41351a2c))
+
 ## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/voxel@0.1.0-alpha.3...@takten/voxel@0.1.0-alpha.4) (2026-12-29)
 
 
