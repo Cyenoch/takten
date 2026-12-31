@@ -1,8 +1,4 @@
-import type {
-  RawGenericJoint,
-  RawShape,
-  RawVector,
-} from "@dimforge/rapier3d-deterministic/rapier_wasm3d";
+import type { RawGenericJoint, RawShape, RawVector } from "../vendor/rapier_wasm3d_bg.js";
 import type { EntityId, World } from "@takten/ecs";
 import type { Pose3D, Quaternion } from "@takten/math";
 import { Velocity3D, validateVelocity3D, type GeometryCatalog3D } from "@takten/physics3d";

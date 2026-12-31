@@ -1,5 +1,3 @@
-import { hashString } from "@takten/math";
-
 import {
   eachComponentIn,
   textOf,
@@ -12,6 +10,7 @@ import { DocumentError, type DocumentIssue } from "./errors";
 import { compareKeys, isObject, own, sortedKeys, type JsonObject, type JsonValue } from "./json";
 import type { ComponentRegistry } from "./registry";
 import { prefabsUsedBy, resolveDocument } from "./resolve";
+import { revisionOf } from "./revision";
 
 /** Reads and writes text by path, relative to the project's content root. The host provides it. */
 export interface SourceFiles {
@@ -192,6 +191,5 @@ export function contentHash(
       return `${path}\n${doc ? serializeDocument(doc, path, registry) : "missing"}`;
     })
     .join("\n");
-  const hex = (n: number) => n.toString(16).padStart(8, "0");
-  return hex(hashString(text, 0)) + hex(hashString(text, 1));
+  return revisionOf(text);
 }

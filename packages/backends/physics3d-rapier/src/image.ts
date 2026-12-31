@@ -57,31 +57,32 @@ class Cursor {
     if (!Number.isFinite(x + y + z)) invalid("nonfinite vector");
     return { x, y, z };
   }
+  private writeDouble(value: number) {
+    this.view.setFloat64(this.offset * 4, value, true);
+    this.offset += 2;
+  }
   writeProfile(profile: CommittedProfile) {
-    const { settings: c, dt, acceleration, braking, gravity, generation } = profile;
-    for (const value of [
-      dt,
-      acceleration,
-      braking,
-      gravity,
-      generation,
-      profile.jumpSpeed,
-      profile.releaseSpeed,
-    ]) {
-      this.view.setFloat64(this.offset * 4, value, true);
-      this.offset += 2;
-    }
+    const { settings: c } = profile;
+    this.writeDouble(profile.dt);
+    this.writeDouble(profile.acceleration);
+    this.writeDouble(profile.braking);
+    this.writeDouble(profile.gravity);
+    this.writeDouble(profile.generation);
+    this.writeDouble(profile.jumpSpeed);
+    this.writeDouble(profile.releaseSpeed);
     this.words[this.offset++] = profile.bufferSteps;
     this.words[this.offset++] = profile.graceSteps;
     this.words[this.offset++] = Number(profile.verticalLaunch);
     this.words[this.offset++] = Number(profile.jumpHeld);
     this.words[this.offset++] = profile.buffered;
     this.words[this.offset++] = Number(profile.cut);
-    this.floats.set(
-      [c.skin, c.mass, c.maxSlope, c.minSlide, c.stepHeight, c.stepWidth, c.snap],
-      this.offset,
-    );
-    this.offset += 7;
+    this.floats[this.offset++] = c.skin;
+    this.floats[this.offset++] = c.mass;
+    this.floats[this.offset++] = c.maxSlope;
+    this.floats[this.offset++] = c.minSlide;
+    this.floats[this.offset++] = c.stepHeight;
+    this.floats[this.offset++] = c.stepWidth;
+    this.floats[this.offset++] = c.snap;
   }
   readProfile(id: EntityId): CommittedProfile {
     const next = () => {

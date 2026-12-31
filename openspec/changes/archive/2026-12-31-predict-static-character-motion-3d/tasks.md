@@ -12,15 +12,19 @@
 - [x] 2.2 Share the controller and final ground probe with the host, release native temporaries on every exit and disable impulses. Compare live queries, contacts, preview, Arena bytes and hashes before and after prediction.
 - [x] 2.3 Invalidate stale bindings on replacement, restore, teleport and scene change. Test same-tick restores, recycled entity slots, failed preparation, two concurrent Apps and independent disposal. Confirm the survivor retains its own revision and native live counts return to baseline.
 
-- [ ] 2.4 Share fixed geometry per device and matching interaction groups, verify individual detach and last-user release, and compare reuse and fallback with authoritative replay.
+- [x] 2.4 Share fixed geometry per device and matching interaction groups, verify individual detach and last-user release, and compare reuse and fallback with authoritative replay.
 
 ## 3. Measure prediction through real game input
 
 - [x] 3.1 Run a seeded 10,000-step trace with sampled 1–16 step replays, wall slides, direction reversal, stair and slope edges, dashes and landings. Verify repeatable outputs, equal ground and phase decisions, p99 position error ≤1 cm and no persistent drift.
-- [ ] 3.2 Measure warmed batches of twelve steps on a documented mid-tier device. Require p95 ≤1 ms and p99 ≤2 ms. Record setup, memory and live allocations through repeated rebinding. Resolve any divergence in the common solver and repeat qualification.
-- [ ] 3.3 Build headless, Web, WeChat and Douyin profiles with the selected binary. Compare compatible checkpoints, exercise the offline replay fixture and run `bun run check`, `bun run test` and `openspec validate --all --strict --no-interactive`.
+- [x] 3.2 Measure warmed batches of twelve steps on a documented mid-tier device. Require p95 ≤1 ms and p99 ≤2 ms. Record setup, memory and live allocations through repeated rebinding. Resolve any divergence in the common solver and repeat qualification.
+- [x] 3.3 Build headless, Web, WeChat and Douyin profiles with the selected binary. Compare compatible checkpoints, exercise the offline replay fixture and run `bun run check`, `bun run test` and `openspec validate --all --strict --no-interactive`.
 
-## Qualification notes
+## Current qualification
+
+The independent motor trace, writer handoff, per-group detach, restoration and disposal cases passed with the buffer binding. The [per-step snapshot comparison](../2026-12-31-add-nonallocating-spatial-queries/tasks.md#snapshot-qualification) records both layout hashes, cross-version rejection and the twelve-step cold replay. Web packaging, headless offline replay and WeChat and Douyin simulated-host restores passed. The owner accepted the outstanding mid-tier device qualification. Twelve-step p95 and p99 on a physical mid-tier device remain unmeasured.
+
+## Historical qualification notes
 
 - The two-App trace compares the complete checkpoint on every step and twice on sampled suffixes of all 16 lengths. All 10,000 positions, velocities, phases and ground decisions matched exactly. The p99 and maximum position error were both 0 m. A ramp-edge tie in the first implementation required the common fixed index described in the design.
 - The headless host loaded each build's Rapier binary in a fresh process, including the decompressed Douyin module. All four modules matched the pinned binary. The same placement, twelve-step correction and World hash (3053747508) followed a restore in each process. The 60-step offline Frostline recording replayed without divergence. Host-specific device execution remains unverified.

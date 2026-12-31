@@ -3,7 +3,8 @@ import { rapier3dIdentity } from "@takten/physics3d-rapier/identity";
 
 /** Verify the exact frozen bytes used for code, publication and replay, including external engines. */
 export function verifyWasm(file: string, bytes: Uint8Array): void {
-  if (!file.replaceAll("\\", "/").endsWith("/" + rapier3dIdentity.module)) return;
+  const path = file.replaceAll("\\", "/");
+  if (!path.endsWith("/" + rapier3dIdentity.module)) return;
   const actual = Bun.SHA256.hash(bytes, "hex");
   if (actual !== rapier3dIdentity.sha256)
     throw new Error(

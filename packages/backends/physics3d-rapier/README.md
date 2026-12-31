@@ -4,17 +4,25 @@ Select `physics3dPlugin({ backend: rapierPhysics3d() })` after the transform plu
 
 ## Version and compatibility
 
-The package uses the published bindings and binary of `@dimforge/rapier3d-deterministic@0.21.0`. SHA-256 of `rapier_wasm3d_bg.wasm` is `4e9890fd2df60072f9db06a33e4030221249c1b3687b722b2388c21f09e97551`. The serialized world, handles, committed definitions, contacts and character motion share a bounded Arena image. Requests queued for a later step live in a separate resizable Arena resource.
+The package ships a matched deterministic Rapier 0.21.0 binding and WASM in `vendor/`. Workspaces, builds and published games use these files directly. The SHA-256 in `src/identity.ts` identifies the uncompressed binary for bundling and replay. The serialized world, handles, committed definitions, contacts and character motion share a bounded Arena image. Requests queued for a later step live in a separate resizable Arena resource.
 
 Changing the solver, image format, image capacity or collision catalog changes the World layout. Physics3D v6 rejects earlier checkpoints and recordings. Regenerate them with the matching build, or keep a recording with its original build. For a new simulation version, migrate game-owned progression and spawn a new scene. Recover a failed solve from a valid checkpoint. Replace the runtime generation if the native module traps. Use `physics.stats()` to distinguish used image bytes, reserved capacity and shared WASM linear memory.
 
 The v6 image stores the complete Rapier snapshot between the handle tables and the variable contact and character records. It pads the snapshot on the left to a four-byte boundary and reverses the order of the 32-bit words. This keeps unchanged terrain at a fixed distance from the end on the same history pages as contact records grow or shrink. Restore verifies the full image, reverses the words in the isolated candidate and passes exactly the original bytes to Rapier.
 
+### Rebuild the binding
+
+Only maintainers regenerating the files need Rust 1.98.1 with the `wasm32-unknown-unknown` target, wasm-bindgen CLI 0.2.121, Binaryen 134.a and Bun 1.5.0. From the repository root, run `bun packages/backends/physics3d-rapier/native/build.ts --check` to compare the build with the checked-in files. Omit `--check` to regenerate them and copy the reported WASM digest into `src/identity.ts` when it changes. Release the matching JS, types, WASM and identity together.
+
+The script verifies the upstream archive, builds the deterministic TypeScript binding against the locked Rapier 0.36.0 release from the same commit, and adds `native/query_buffers.rs`. The query methods write candidates, witnesses and normals into caller storage. Shape and rotation updates reuse exclusively owned scratch. The Rust allocator counts allocations and reallocations, and the generated JS counts native result wrappers at creation. `queryStats()` reports their deltas for public queries, including allocations freed before return. Scene preparation, prediction and the solver have independent lifetimes.
+
 ### Fixed cover and prediction
 
 The [static motor](../../features/physics3d/README.md#predicting-a-motor-against-fixed-cover) uses Rapier's kinematic controller for sweeps, sliding, slope limits and steps. The installed 0.21.0 binding takes a collider handle and the broad and narrow phases. A separate controller on the live World would still need to move a live collider to replay a checkpoint.
 
-An early comparison at a ramp edge found that a moving leaf in Rapier's spatial index changed the order of simultaneous floor and wall hits. Eligible authoritative motors now share a fixed index per collision mask. Each predictor owns an independent index built from the same committed solids in full collider ID order. Both add the capsule after indexing and refit its pose directly before querying. Every advance reuses the same controller and ground probe. The App still solves the complete scene and publishes contacts once per subdivision.
+At a ramp edge, a moving leaf in Rapier's spatial index can change the order of simultaneous floor and wall hits. Eligible authoritative motors share a fixed index per membership and filter pair. Predictors on the same device share a separate index per pair, built from the same committed solids in full collider ID order. Each predictor owns its unindexed capsule and movement plan. Detaching the last predictor releases that group's index.
+
+The authoritative step can consume the latest predicted sweep once when the writer generation, committed capsule, pose, previous support state, settings, time step and movement inputs match. The App still solves the complete scene and resolves support and contacts. `queryStats().reusedSweeps` counts those transfers across the device lifetime. Restore discards pending sweeps and bindings.
 
 The image preserves committed controller settings, jump levels, selected capsule height, support normal and first contact across restores, including snapshots taken with pending edits. Each motor profile adds 108 bytes plus a four-byte presence flag per controller. Derived indexes and predictor handles live only in the device scope.
 
@@ -54,6 +62,7 @@ The build resolves the key against imports actually used by each target. A missi
 ## Reproduce the measurements
 
 ```sh
+NODE_ENV=production bun packages/backends/physics3d-rapier/bench/spatial.ts
 bun packages/backends/physics3d-rapier/bench/startup.ts
 bun packages/backends/physics3d-rapier/bench/startup.ts --restore
 bun packages/backends/physics3d-rapier/bench/window.ts 25

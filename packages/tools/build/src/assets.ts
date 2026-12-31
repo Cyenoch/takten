@@ -390,12 +390,17 @@ function wechatAssetName(name: string): string {
   return `packed/${sha256Hex(directory).slice(0, 32)}/${name.slice(start)}`;
 }
 
-/** What the game has to know about them. */
-function remoteFiles({ config }: Project, files: readonly RemoteFile[]): PublishedAssets["remote"] {
+export function groupRemoteNames(files: readonly RemoteFile[]): Map<string, Set<string>> {
   const names = new Map<string, Set<string>>();
   for (const { name, subpackage } of files) {
     names.set(subpackage, (names.get(subpackage) ?? new Set()).add(name));
   }
+  return names;
+}
+
+/** What the game has to know about them. */
+function remoteFiles({ config }: Project, files: readonly RemoteFile[]): PublishedAssets["remote"] {
+  const names = groupRemoteNames(files);
   return {
     // `loadProject` refuses remote subpackages without it.
     url: config.remoteUrl as string,

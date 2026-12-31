@@ -798,6 +798,9 @@ export async function packageCloudflare(
     workerArtifacts,
     workerModules: [...new Set(workerModules)],
     workerInputs: [...new Set(workerInputs)],
+    ...(webCode?.scripts && {
+      scripts: new Map([...webCode.scripts].map(([path, script]) => [`public/${path}`, script])),
+    }),
     modules: [...new Set(modules)],
     inputs: [...new Set(inputs)],
     imports,

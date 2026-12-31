@@ -349,7 +349,6 @@
       "name": "@takten/physics3d-rapier",
       "version": "0.1.0-alpha.5",
       "dependencies": {
-        "@dimforge/rapier3d-deterministic": "0.21.0",
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
         "@takten/math": "workspace:*",
@@ -777,6 +776,7 @@
         "@takten/log": "workspace:*",
         "@takten/math": "workspace:*",
         "@takten/platform": "workspace:*",
+        "@takten/scene": "workspace:*",
         "effect": "4.2.0",
       },
       "devDependencies": {
@@ -793,7 +793,6 @@
         "@takten/path": "workspace:*",
         "@takten/physics2d": "workspace:*",
         "@takten/physics2d-box2d": "workspace:*",
-        "@takten/scene": "workspace:*",
         "@takten/shapes": "workspace:*",
         "@takten/sprite": "workspace:*",
         "@takten/text": "workspace:*",
@@ -1553,8 +1552,6 @@
     "@dimforge/rapier2d-deterministic": ["@dimforge/rapier2d-deterministic@0.21.0", "", {}, "sha512-QnZNjvbSSEolAz3ub6NlnOG96DlN1T9Zw/v3UjWtbEnGWDtlh31QlYcWv9MUStf5KJZglB8HEct0Hm+Dz5b0ig=="],
 
     "@dimforge/rapier3d-compat": ["@dimforge/rapier3d-compat@0.21.0", "", {}, "sha512-tCl1HPGwOhn5aCQbgqWbOH+Nx/5fnr3IPAnzQuR7zIhC/raqi2yxC6LhvZqjdI2El5hQgY5RDAwDrAjAi2FdPA=="],
-
-    "@dimforge/rapier3d-deterministic": ["@dimforge/rapier3d-deterministic@0.21.0", "", {}, "sha512-ITZuCbM1hg4B1RXisactr9vQ+GU8UeuHQYXiv20itjt8aihV/lXhdkHqFJoloZJFyuY23gurCedICdWOMGguDw=="],
 
     "@dual-bundle/import-meta-resolve": ["@dual-bundle/import-meta-resolve@4.2.1", "", {}, "sha512-id+7YRUgoUX6CgV0DtuhirQWodeeA7Lf4i2x71JS/vtA5pRb/hIGWlw+G6MeXvsM+MXrz0VAydTGElX1rAfgPg=="],
 

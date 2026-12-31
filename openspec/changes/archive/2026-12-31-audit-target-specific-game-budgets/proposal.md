@@ -8,6 +8,7 @@ A Web bundle cannot establish whether either mini game fits its package limits. 
 
 - Audit selected features, provider order, reachable imports, solver identity and package assignments on a pinned project revision.
 - Reconcile individual release files with main, local and total sizes for Web, WeChat and Douyin. Distinguish project budgets, host limits and runtime memory estimates.
+- Trace a large game script to the modules and generated inputs that contributed to it. Show the distinct remote files required by each mini-game build and the packages that share them.
 - Report accidental WASM duplication, oversized textures and uncompressed audio through the normal check and build workflows. Preserve the accepted output if a candidate fails.
 
 ## Capabilities

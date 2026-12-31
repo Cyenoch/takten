@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createContext, runInContext } from "node:vm";
 import { brotliDecompressSync } from "node:zlib";
+import { rapier3dIdentity } from "@takten/physics3d-rapier/identity";
 import { Platform } from "@takten/platform";
 import { Workers, workersPlatform } from "@takten/platform/workers";
 import { headlessPlatform } from "@takten/platform/headless";
@@ -712,10 +713,7 @@ test("the pinned Rapier identity rejects a valid replacement module at every bun
   );
   const project = await Effect.runPromise(host.project.current);
   const file = realpathSync(
-    Bun.resolveSync(
-      "@dimforge/rapier3d-deterministic/rapier_wasm3d_bg.wasm",
-      resolve(import.meta.dir, "../../../backends/physics3d-rapier/src"),
-    ),
+    resolve(import.meta.dir, "../../../backends/physics3d-rapier", rapier3dIdentity.module),
   );
   const original = await Bun.file(file).bytes();
   const changed = new Uint8Array(original.length + 4);
@@ -767,7 +765,7 @@ test("withAssetPaths still rejects path traversal and outside absolute paths (in
 });
 
 test("a Web override with an independent spatial view and physics replays the dev code identity", async () => {
-  const { host } = await newProject(
+  const { host, build } = await newProject(
     "spatial-override",
     `
 import { assetsPlugin } from "@takten/assets";
@@ -792,6 +790,10 @@ export const configure = (options) => Effect.map(Platform, platform =>
   const project = await Effect.runPromise(host.project.current);
   await Bun.write(join(project.root, "src/launch.ts"), "export const max = 16");
   await Bun.write(join(project.root, "src/launch.web.ts"), "export const max = 8 * 2");
+  const web = await Effect.runPromise(build.run("web"));
+  const solver = web.files.find((file) => file.path.endsWith(".wasm"))!;
+  const bytes = await Bun.file(join(web.outDir, solver.path)).bytes();
+  expect(Bun.SHA256.hash(bytes, "hex")).toBe(rapier3dIdentity.sha256);
   const page = await Effect.runPromise(buildDevPage(host, ""));
   const run = await Effect.runPromise(runHeadless(host, { steps: 4, record: true }));
   const opened = await Effect.runPromise(openReplay(host, run.recording!));

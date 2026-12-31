@@ -89,6 +89,7 @@ export function colliderOwner(world: World, id: EntityId) {
 
 export class Assembly {
   unstableLayers = 0;
+  reusedSweeps = 0;
   readonly tables;
   readonly staticControllers;
   readonly controllers: Controller[] = [];
@@ -184,25 +185,24 @@ export class Assembly {
     return index === poses.length;
   }
 
-  private resolveCollider(
+  resolveCollider(
     id: EntityId,
     body: EntityId,
     previous: Definition<Collider> | undefined,
+    colliders = this.tables.colliders,
+    relativeTo = body,
   ) {
-    const {
-      world,
-      tables: { colliders },
-    } = this;
-    if (id === body) return colliders.resolve(id, body);
+    const { world } = this;
+    if (id === relativeTo) return colliders.resolve(id, body);
     if (
       previous?.a === body &&
       previous.childPoses &&
-      this.matchesChildPoses(id, body, previous.childPoses) &&
+      this.matchesChildPoses(id, relativeTo, previous.childPoses) &&
       colliders.matches(previous)
     )
       return previous;
     const poses: Pose3D[] = [];
-    const frame = colliderFrame(world, id, body, world.get(id, Collider3D), poses);
+    const frame = colliderFrame(world, id, relativeTo, world.get(id, Collider3D), poses);
     const row = colliders.resolve(id, body, NULL_ENTITY, frame);
     row.childPoses = poses;
     return row;
@@ -498,16 +498,21 @@ export class Assembly {
         ...(!placed ? { previous: last } : {}),
         ...(platformTarget ? { platform: { motion: last!, target: platformTarget } } : {}),
       };
-      const fixed =
+      let plan: CharacterPlan | undefined;
+      if (
         motor?.staticEligible &&
         !platformTarget &&
         !input.displacement.x &&
         !input.displacement.y &&
         !input.displacement.z
-          ? (this.predictions.get(entity)?.scene.takePlan(input, motion.from, solid) ??
-            this.staticControllers.plan(n, this.tables, input, motion.from))
-          : undefined;
-      const plan = fixed ?? planCharacter(n, queries, input);
+      ) {
+        plan = this.predictions
+          .get(entity)
+          ?.scene.takePlan(input, motion.from, solid, motor.generation);
+        if (plan) this.reusedSweeps++;
+        else plan = this.staticControllers.plan(n, this.tables, input, motion.from);
+      }
+      plan ??= planCharacter(n, queries, input);
       if (plan.target) {
         const from = plan.heightDelta
           ? { ...motion.from, y: Math.fround(motion.from.y + plan.heightDelta) }

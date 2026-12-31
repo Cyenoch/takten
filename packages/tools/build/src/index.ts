@@ -80,8 +80,10 @@ export {
   type OutputFile,
   type Package,
   type PackageSize,
+  type RemoteBudget,
   type WebPackageSize,
 } from "./budget";
+export type { ScriptEvidence } from "./bundle";
 export {
   artifactKindOf,
   buildFeatureChecks,

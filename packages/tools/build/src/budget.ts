@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { miniGameConfig, problemFile, type MiniGameTarget, type Project } from "@takten/tools-host";
 
-import { scanAssets } from "./assets";
+import { groupRemoteNames, scanAssets, type RemoteFile } from "./assets";
 import { localSubpackages, resolveCodeSubpackages } from "./subpackages";
 
 export interface OutputFile {
@@ -25,13 +25,33 @@ export function totalBytes(files: readonly OutputFile[]): number {
 }
 
 /** Files ordered deterministically by bytes descending, then path ascending. */
-export function topContributors(
-  files: readonly OutputFile[],
+export function topContributors<T extends Pick<OutputFile, "bytes" | "path">>(
+  files: readonly T[],
   limit = TOP_CONTRIBUTORS_LIMIT,
-): OutputFile[] {
+): T[] {
   return [...files]
     .sort((a, b) => b.bytes - a.bytes || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
     .slice(0, limit);
+}
+
+export interface RemoteBudget {
+  readonly coldBytes: number;
+  readonly totalFiles: number;
+  readonly groups: readonly { readonly package: string; readonly coldBytes: number }[];
+}
+
+/** A device with an empty cache downloads each published name once, even across groups. */
+export function remoteBudget(files: readonly RemoteFile[]): RemoteBudget {
+  const sizes = new Map(files.map(({ name, content }) => [name, content.byteLength]));
+  const groups = groupRemoteNames(files);
+  return {
+    coldBytes: [...sizes.values()].reduce((sum, bytes) => sum + bytes, 0),
+    totalFiles: sizes.size,
+    groups: [...groups.keys()].sort().map((name) => ({
+      package: name,
+      coldBytes: [...groups.get(name)!].reduce((sum, file) => sum + sizes.get(file)!, 0),
+    })),
+  };
 }
 
 /** One line per file, largest first. */

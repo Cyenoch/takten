@@ -166,7 +166,7 @@ export class StaticScene {
   readonly geometryRevision: number;
   private readonly pool: { index: StaticIndex; users: number; revision?: number };
   private readonly scratch = createMotorScratch3D();
-  private plan = new CharacterPlan();
+  private readonly plan = new CharacterPlan();
   private readonly origin: Pose3D;
   private planned = false;
   private readonly input;
@@ -343,11 +343,12 @@ export class StaticScene {
 
   // Reuse only the fixed-world sweep. The live solver still resolves support,
   // contacts and the authoritative image after moving all bodies.
-  takePlan(input: CharacterInput, from: Pose3D, solid: Definition<Collider>) {
+  takePlan(input: CharacterInput, from: Pose3D, solid: Definition<Collider>, generation: number) {
     const predicted = this.input;
     const origin = this.origin;
     if (
       !this.planned ||
+      this.profile.generation !== generation ||
       this.capsule !== solid ||
       input.dt !== predicted.dt ||
       input.jump !== predicted.jump ||
@@ -365,9 +366,9 @@ export class StaticScene {
     )
       return;
     this.planned = false;
-    const plan = this.plan;
-    this.plan = new CharacterPlan();
-    return plan;
+    // The device excludes prediction while stepping. Publication copies the
+    // solved motion before the next advance can reuse this scratch.
+    return this.plan;
   }
 
   advance(

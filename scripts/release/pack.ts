@@ -253,6 +253,12 @@ const compilePackage = Effect.fn("release.pack.compilePackage")(function* ({
 function copyExtraAssets(pkg: PublishablePackage): string[] {
   const extraFiles: string[] = [];
 
+  if (pkg.name === "@takten/physics3d-rapier") {
+    const wasm = join(pkg.dir, rapier3dIdentity.module);
+    verifyWasm(wasm, readFileSync(wasm));
+    cpSync(join(pkg.dir, "vendor"), join(pkg.stageDir, "vendor"), { recursive: true });
+    extraFiles.push("vendor");
+  }
   if (pkg.name === "@takten/physics2d-box2d") {
     cpSync(join(pkg.dir, "box2d.wasm"), join(pkg.stageDir, "box2d.wasm"));
     extraFiles.push("box2d.wasm");
@@ -274,6 +280,8 @@ function copyExtraAssets(pkg: PublishablePackage): string[] {
   }
   if (pkg.name === "@takten/release") {
     cpSync(join(pkg.dir, "src/hosts"), join(pkg.stageDir, "dist/hosts"), { recursive: true });
+  }
+  if (pkg.name === "@takten/release" || pkg.name === "@takten/physics3d-rapier") {
     cpSync(join(REPO_ROOT, "THIRD_PARTY_NOTICES.md"), join(pkg.stageDir, "THIRD_PARTY_NOTICES.md"));
     extraFiles.push("THIRD_PARTY_NOTICES.md");
   }
@@ -327,7 +335,6 @@ function ensureExecutableBins(pkg: PublishablePackage): Record<string, string> |
 const simulationPins = new Set([
   "big.js",
   "@dimforge/rapier2d-deterministic",
-  "@dimforge/rapier3d-deterministic",
   "delaunator",
   "navcat",
   "mathcat",
@@ -380,14 +387,6 @@ function buildStagedManifest(
   const rootTypes = typeof rootExport === "object" ? rootExport.types : undefined;
 
   const dependencies = rewriteDeps(manifest.dependencies, versionByName);
-  if (pkg.name === "@takten/physics3d-rapier") {
-    const { module, version } = rapier3dIdentity;
-    const dependency = "@dimforge/rapier3d-deterministic";
-    if (dependencies?.[dependency] !== version)
-      throw new Error(`${pkg.name} must pin ${dependency}@${version} for its snapshot format`);
-    const wasm = Bun.resolveSync(module, pkg.dir);
-    verifyWasm(wasm, readFileSync(wasm));
-  }
   const peerDependencies = rewriteDeps(manifest.peerDependencies, versionByName);
   const optionalDependencies = rewriteDeps(manifest.optionalDependencies, versionByName);
 

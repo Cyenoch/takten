@@ -1,6 +1,7 @@
 import { Schema, SchemaTransformation } from "effect";
 
-export const MAX_UINT64 = 18_446_744_073_709_551_615n;
+export const MAX_UINT64 = /* @__PURE__ */ BigInt("18446744073709551615");
+const MIN_POSITIVE_UINT64 = /* @__PURE__ */ BigInt(1);
 const CANONICAL_UINT64_RE = /^[1-9][0-9]{0,19}$/;
 
 /**
@@ -14,7 +15,7 @@ export const PositiveUint64StringFromBigInt = Schema.String.check(
   Schema.decodeTo(
     Schema.BigInt.check(
       Schema.isBetweenBigInt({
-        minimum: 1n,
+        minimum: MIN_POSITIVE_UINT64,
         maximum: MAX_UINT64,
       }),
     ),
@@ -45,11 +46,11 @@ export function decodePositiveUint64String(raw: unknown): bigint | undefined {
     return undefined;
   }
   const parsed = BigInt(raw);
-  return parsed >= 1n && parsed <= MAX_UINT64 ? parsed : undefined;
+  return parsed >= MIN_POSITIVE_UINT64 && parsed <= MAX_UINT64 ? parsed : undefined;
 }
 
 export function encodePositiveUint64String(value: bigint): string {
-  if (typeof value !== "bigint" || value < 1n || value > MAX_UINT64) {
+  if (typeof value !== "bigint" || value < MIN_POSITIVE_UINT64 || value > MAX_UINT64) {
     throw new RangeError(
       `[api-client/split] u64 value must be bigint in [1n, 18446744073709551615n], got ${String(value)}`,
     );

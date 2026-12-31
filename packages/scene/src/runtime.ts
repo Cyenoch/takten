@@ -13,6 +13,7 @@ export {
   type SceneBinding,
   type SceneEntities,
 } from "./bindings";
+export { sceneIdentities, sceneMismatch, type SceneIdentity } from "./identity";
 export { configurePrefabBindings, prefabBindingDeclarations } from "./dynamic";
 export {
   SCENE_DATA_VERSION,

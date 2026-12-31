@@ -53,6 +53,8 @@ type Phase<S> =
 export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>, PredictionSession {
   private phase: Phase<S> = { kind: "joining" };
   private link?: PredictionLink;
+  /** The link whose last complete view belongs to this local timeline. */
+  private viewLink?: PredictionLink;
   private last: SelfFrame<S> | undefined;
   private minimumGen = 0;
   private stateAt = 0;
@@ -161,15 +163,15 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     this.history = new PredictionHistory(model, 1 / ctx.profile.stepRate);
     ctx.app.setStepper((seconds) => {
       const { app } = ctx;
-      const reset =
-        this.epoch !== app.timelineEpoch ||
-        this.restored !== app.world.restoreCount ||
-        seconds >= 0.25;
+      const cut = this.epoch !== app.timelineEpoch || this.restored !== app.world.restoreCount;
+      const reset = cut || seconds >= 0.25;
+      if (cut) this.viewLink = undefined;
       this.epoch = app.timelineEpoch;
       this.restored = app.world.restoreCount;
       if (reset) {
         this.owed = 0;
-        if (this.phase.kind === "playing") this.resync(5);
+        if (this.phase.kind === "playing" || (cut && this.phase.kind === "installed"))
+          this.resync(5);
         app.tryGet(LiveInput)?.discardPending();
       }
       this.beginFrame();
@@ -260,7 +262,8 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     this.phase = { kind: "waiting" };
     this.displayed = this.previewTick = undefined;
     this.cues.reset();
-    this.clock.reset();
+    // The current replicas stay drawable while the replacement is assembled.
+    this.clock.reset(this.last ? this.clock.displayTick : 0);
     this.link?.peer.link.resetTiming();
     this.pending = undefined;
     this.reason = "normal";
@@ -270,13 +273,14 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
   }
   private clearView() {
     this.last = undefined;
-    this.history.reset(undefined);
+    this.viewLink = undefined;
     this.ctx.replicas.clearView();
   }
   left(peer: Peer) {
     if (peer !== this.link?.peer) return;
-    this.wait();
+    this.viewLink = undefined;
     if (this.last?.correction === "observation") this.clearView();
+    this.wait();
     this.link = undefined;
   }
   resync(reason: number) {
@@ -403,9 +407,11 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
         this.gen = gen;
         this.minimumGen = value;
         this.watchdog = false;
-        this.wait();
         this.clearView();
+        this.wait();
       } else if (op === "start") {
+        // The host may have sent start before receiving our reset of the installed baseline.
+        if (this.phase.kind === "waiting" && this.last?.controlGen === gen) return;
         requireWire(
           this.phase.kind === "installed" &&
             value > h.step &&
@@ -558,17 +564,19 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     baseline: boolean,
     events: readonly Outcome[],
   ) {
+    const projection = baseline ? (link === this.viewLink ? "resync" : "initial") : "delta";
     const apply = this.ctx.replicas.prepareProjection(
       records,
       self.actorId,
       self.tick,
-      baseline,
+      projection,
       this.ctx.spawn,
     );
     const notify = apply();
     link.accept(h);
     if (link.peer.link.measurement) this.clock.observe(link.peer.link.measurement);
-    this.clock.snapshot(self.tick, h.sentAt, link.peer.receivedAt, self.queuedTicks);
+    this.clock.snapshot(self.tick, h.sentAt, link.peer.receivedAt, self.queuedTicks, projection);
+    this.viewLink = link;
     this.last = self;
 
     this.stateAt = link.peer.receivedAt;
@@ -645,6 +653,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     this.wait();
     this.phase = { kind: "closed" };
     this.link = undefined;
+    this.viewLink = undefined;
     this.cues.listeners.clear();
     this.cues.results.clear();
     this.checkpoints.clear();

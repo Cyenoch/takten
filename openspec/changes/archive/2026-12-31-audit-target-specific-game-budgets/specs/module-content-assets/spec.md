@@ -21,3 +21,13 @@ Media inspection SHALL link each shipped variant to its source, logical asset, t
 
 - **WHEN** an asset dependency changes during staging or a selected variant fails validation
 - **THEN** the previous complete release stays available, no revision mixes old and new inputs and rebuilding from the updated revision charges only the new files
+
+### Requirement: Account for shared remote assets
+
+The target report SHALL show the cold download size of each remote subpackage and the combined size of their distinct delivered files. It SHALL retain contributing logical sources and keep remote transfers separate from local package limits.
+
+#### Scenario: Two groups share one delivered texture
+
+- **WHEN** two remote subpackages each require the same 40 KiB texture and have 10 KiB and 20 KiB of unique files respectively
+- **THEN** their individual cold downloads are 50 KiB and 60 KiB, the combined download is 70 KiB and the texture points to both groups
+- **AND** a separately shipped local copy counts once toward its local package even when its contents match the remote file

@@ -31,7 +31,7 @@ import {
 } from "@takten/physics3d";
 import { Assembly, colliderOwner } from "./assembly";
 import { createCollider } from "./create";
-import { colliderFrame, Definitions } from "./definitions";
+import { Definitions } from "./definitions";
 import { finishCharacter } from "./character";
 import { Contacts } from "./contacts";
 import { capture, prepare, type CommittedProfile } from "./image";
@@ -279,8 +279,13 @@ export class Device implements Physics3DDevice {
     const { world, catalog } = this;
     for (const id of colliders.collect()) {
       const body = colliderOwner(world, id);
-      const pose = colliderFrame(world, id, NULL_ENTITY, world.get(id, Collider3D));
-      const row = colliders.resolve(id, body, NULL_ENTITY, pose);
+      const row = this.assembly.resolveCollider(
+        id,
+        body,
+        colliders.rows.get(id),
+        colliders,
+        NULL_ENTITY,
+      );
       validateCollider3D(row.data, world.getField(body, RigidBody3D, "type"), catalog, id);
     }
     const rows = colliders.next();
@@ -583,12 +588,8 @@ export class Device implements Physics3DDevice {
   queryStats(): Readonly<PhysicsWork3D> {
     this.ready();
     return {
-      candidates: this.queryWork.candidates,
-      narrowTests: this.queryWork.narrowTests,
-      earlyExits: this.queryWork.earlyExits,
-      resultWrappers: this.queryWork.resultWrappers,
-      jsAllocs: this.queryWork.jsAllocs,
-      wasmAllocs: this.queryWork.wasmAllocs,
+      ...this.queryWork,
+      reusedSweeps: this.assembly.reusedSweeps,
       wasmBytes: this.memory.buffer.byteLength,
       imageBytes: this.world.readRawResource(this.image).length,
       syncMs: this.syncMs,
@@ -596,10 +597,6 @@ export class Device implements Physics3DDevice {
       solveMs: this.solveMs,
       captureMs: this.captureMs,
     };
-  }
-  /** Internal diagnostic accessor for candidate-scratch fallback verification. */
-  get scratchFallbacks() {
-    return this.queryWork.scratchFallbacks;
   }
   stats() {
     this.ready();

@@ -317,6 +317,7 @@ export function characterMotors3D(world: World, physics: Physics3DApi) {
         jump: movement.jump,
         halfHeight: active ? m.desiredHalfHeight : 0,
         staticEligible: !staticMotorDependency3D(m, world.tick + 1),
+        generation: m.generation,
       };
     });
   }

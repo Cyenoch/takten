@@ -396,7 +396,17 @@ export class TextQuadCollector {
   deviceScale = 0;
   shown = 0;
   animated = false;
-  waiting = false;
+  private pending: "none" | "refresh" | "glyph" = "none";
+  private lastReadyScale = 0;
+
+  get waiting(): boolean {
+    return this.pending !== "none";
+  }
+
+  get missingGlyph(): boolean {
+    return this.pending === "glyph";
+  }
+
   buildingScaleDependent = false;
   usedMsdf = false;
   usedBitmapFallback = false;
@@ -458,7 +468,7 @@ export class TextQuadCollector {
     this.inlineCount = 0;
     this.textureDepCount = 0;
     this.animated = false;
-    this.waiting = false;
+    this.pending = "none";
     this.buildingScaleDependent = false;
     this.usedMsdf = false;
     this.usedBitmapFallback = false;
@@ -584,6 +594,7 @@ export class TextQuadCollector {
       this.addBox(receiver, boxes[i]!);
     }
     this.addBars(receiver, layout, paint, time);
+    if (!this.waiting) this.lastReadyScale = this.scale;
     if (this.inlineCount > 0 || this.animated) this.hasDecorations = true;
     for (let i = 0; i < glyphs.length; i++) {
       if (isDecorated(glyphs[i]!.run)) {
@@ -619,7 +630,7 @@ export class TextQuadCollector {
           ? this.fontPages.texture(handle, filter)
           : this.fontPages.distanceFieldTexture(handle, filter);
     if (!texture) {
-      this.waiting = true;
+      if (!this.waiting) this.pending = "refresh";
       return undefined;
     }
     let dep = this.textureDeps[this.textureDepCount];
@@ -1158,14 +1169,23 @@ export class TextQuadCollector {
     this.buildingScaleDependent = true;
     const x = this.snap(glyph.x + glyph.shift);
     const y = this.snap(glyph.y);
-    const pixels = Math.max(1, Math.round(run.size * this.scale * 4) / 4);
-    const a = this.atlas.get(face, text, pixels, Math.round(outline * this.scale * 4) / 4);
+    let scale = this.scale;
+    let pixels = Math.max(1, quarterPixels(run.size, scale));
+    let a = this.atlas.get(face, text, pixels, quarterPixels(outline, scale));
+    if (!a && this.atlas.behind && this.lastReadyScale > 0 && this.lastReadyScale !== scale) {
+      // With the frame budget spent, the atlas can only return a cached match.
+      // Use the current face and character even when the label itself changed.
+      scale = this.lastReadyScale;
+      pixels = Math.max(1, quarterPixels(run.size, scale));
+      a = this.atlas.get(face, text, pixels, quarterPixels(outline, scale));
+      if (!this.waiting) this.pending = "refresh";
+    }
     if (!a) {
-      this.waiting = true;
+      this.pending = "glyph";
       return false;
     }
     this.pages.set(a.page, a.page.generation);
-    const size = pixels / this.scale;
+    const size = pixels / scale;
     out.texture = a.page.texture;
     out.colored = a.colored;
     out.msdfType = undefined;
@@ -1267,6 +1287,10 @@ export class TextQuadCollector {
       }
     }
   }
+}
+
+function quarterPixels(size: number, scale: number) {
+  return Math.round(size * scale * 4) / 4;
 }
 
 /** The fields a change of which needs new meshes. */

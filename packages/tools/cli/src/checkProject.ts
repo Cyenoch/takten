@@ -201,6 +201,7 @@ export interface BoundedTargetSummary {
   readonly revision: string;
   readonly sizes: TargetBudgetReport["sizes"];
   readonly estimates: TargetBudgetReport["estimates"];
+  readonly remote?: TargetBudgetReport["remote"];
   readonly topFiles: TargetBudgetReport["files"];
   readonly totalFiles: number;
   readonly issues: TargetBudgetReport["issues"];
@@ -246,6 +247,7 @@ export function summarizeTargetReports(
     revision: entry.revision,
     sizes: entry.sizes,
     estimates: entry.estimates,
+    ...(entry.remote && { remote: entry.remote }),
     topFiles: entry.files.slice(0, BOUNDED_TOP_FILES),
     totalFiles: entry.files.length,
     issues: entry.issues,
@@ -303,8 +305,9 @@ export function formatTargetSummaryLines(
         : s.limit !== undefined
           ? `${s.used.toLocaleString("en-US")} / ${s.limit.toLocaleString("en-US")} B`
           : `${s.used.toLocaleString("en-US")} B`;
+    const remote = entry.remote ? `, cold download ${fmt({ used: entry.remote.coldBytes })}` : "";
     lines.push(
-      `target ${entry.target}: main ${fmt(main)}, total ${fmt(total)}, ${errors} error(s), ${warnings} warning(s)`,
+      `target ${entry.target}: main ${fmt(main)}, total ${fmt(total)}${remote}, ${errors} error(s), ${warnings} warning(s)`,
     );
   }
   for (const item of report.incomplete) {

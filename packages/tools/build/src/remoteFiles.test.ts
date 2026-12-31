@@ -53,7 +53,10 @@ const MAP = "岩洞".repeat(1000);
 const SONG = new Uint8Array(50_000).map((_, i) => i % 251);
 
 /** A game whose subpackage "cave" is on a server. `respond` can answer instead of it. */
-async function newGame(name: string) {
+async function newGame(
+  name: string,
+  layout?: { subpackages: Record<string, unknown>; files: Record<string, Uint8Array> },
+) {
   const root = join(temp, name);
   let respond: (name: string) => Promise<Response> | Response | undefined = () => undefined;
   const asked: string[] = [];
@@ -77,15 +80,16 @@ async function newGame(name: string) {
     "takten.json": JSON.stringify({
       name,
       remoteUrl: `http://127.0.0.1:${address.port}/game`,
-      subpackages: { cave: { assets: ["cave/**"], scenes: ["cave.scene"], remote: true } },
+      subpackages: layout?.subpackages ?? {
+        cave: { assets: ["cave/**"], scenes: ["cave.scene"], remote: true },
+      },
     }),
     "src/main.ts": GAME,
     "src/authoring.ts": AUTHORING,
     "scenes/main.scene": `{"entities":{}}`,
     "cave.scene": `{"entities":{}}`,
     "assets/here.txt": "in the package",
-    "assets/cave/map.txt": MAP,
-    "assets/cave/song.mp3": SONG,
+    ...(layout?.files ?? { "assets/cave/map.txt": MAP, "assets/cave/song.mp3": SONG }),
   });
   const scope = Scope.makeUnsafe();
   const buildService = await Effect.runPromise(
@@ -346,6 +350,66 @@ test("an asset that is saved during a build goes to the server as the build read
 });
 
 describe("a remote subpackage", () => {
+  test("cold transfers count each published name once per group and once overall", async () => {
+    const shared = new Uint8Array(40 * 1024).fill(7);
+    await using game = await newGame("shared-download", {
+      subpackages: {
+        cave: { assets: ["cave/**"], remote: true },
+        tower: { assets: ["tower/**"], remote: true },
+      },
+      files: {
+        "assets/local.bin": shared,
+        "assets/cave/same.bin": shared,
+        "assets/cave/alias.bin": shared,
+        "assets/tower/common.bin": shared,
+        "assets/cave/only.bin": new Uint8Array(10 * 1024),
+        "assets/tower/only.bin": new Uint8Array(20 * 1024),
+      },
+    });
+    const first = await game.build();
+    const report = first.budgetReport!;
+    expect(report.remote).toEqual({
+      coldBytes: 70 * 1024,
+      totalFiles: 3,
+      groups: [
+        { package: "cave", coldBytes: 50 * 1024 },
+        { package: "tower", coldBytes: 60 * 1024 },
+      ],
+    });
+    const published = join(game.root, "dist/wechat-remote");
+    const names = await readdir(published);
+    expect(names).toHaveLength(3);
+    const sizes = await Promise.all(
+      names.map(async (name) => (await stat(join(published, name))).size),
+    );
+    expect(sizes.reduce((sum, size) => sum + size, 0)).toBe(report.remote!.coldBytes);
+    expect(report.files.filter((file) => file.bytes === shared.length)).toHaveLength(1);
+    expect(report.sizes.find((row) => row.package === "total")?.used).toBe(
+      first.files.reduce((sum, file) => sum + file.bytes, 0),
+    );
+    const phone = newPhone(game.root);
+    const player = await phone.start();
+    await player.loadSubpackage("cave");
+    await player.loadSubpackage("tower");
+    expect(game.asked.sort()).toEqual(names.sort());
+    const nextBytes = new Uint8Array(21 * 1024).fill(2);
+    await game.write({ "assets/tower/only.bin": nextBytes });
+    const updated = await game.build();
+    expect(updated.budgetReport?.remote?.coldBytes).toBe(71 * 1024);
+    expect(updated.budgetReport?.revision).not.toBe(report.revision);
+    game.asked.length = 0;
+    const updatedPlayer = await phone.start();
+    await updatedPlayer.loadSubpackage("tower");
+    expect(game.asked).toEqual([remoteName(nextBytes, ".bin")]);
+    game.stopServer();
+    const offline = await phone.start();
+    await offline.loadSubpackage("cave");
+    await offline.loadSubpackage("tower");
+    expect(await offline.fetchBytes("tower/only.bin")).toEqual(nextBytes);
+    expect(await offline.fetchBytes("cave/same.bin")).toEqual(shared);
+    expect(await offline.fetchBytes("local.bin")).toEqual(shared);
+  });
+
   test.each([
     ["a phone", "wxfile"],
     ["WeChat's developer tools", "http"],

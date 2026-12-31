@@ -40,6 +40,7 @@ export function toolVersion(name: string): string {
     ? [
         ...new Bun.Glob("src/**/*.ts").scanSync(root),
         ...new Bun.Glob("dist/**/*.js").scanSync(root),
+        ...new Bun.Glob("vendor/**/*.{js,wasm}").scanSync(root),
       ].sort()
     : [];
   const fingerprint = bakeFingerprint(

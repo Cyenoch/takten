@@ -1,8 +1,4 @@
-import type {
-  RawRotation,
-  RawShape,
-  RawVector,
-} from "@dimforge/rapier3d-deterministic/rapier_wasm3d";
+import type { RawRotation, RawShape, RawVector } from "../vendor/rapier_wasm3d_bg.js";
 import { NULL_ENTITY, type EntityId } from "@takten/ecs";
 import type {
   HitBuffer3D,
@@ -13,7 +9,7 @@ import type {
 } from "@takten/physics3d";
 
 import { createHitBuffer3D } from "@takten/physics3d";
-import { Native } from "./native";
+import type { Native } from "./native";
 
 export interface QueryWorkCounters {
   candidates: number;
@@ -40,30 +36,6 @@ export function createQueryWorkCounters(): QueryWorkCounters {
 export const EMPTY_FILTER: QueryFilter3D = Object.freeze({});
 export const DEFAULT_QUERY_SCRATCH_CAPACITY = 256;
 export const MAX_QUERY_SCRATCH_CAPACITY = 65536;
-
-const MAX_CACHED_ROTATIONS = 16;
-const MAX_CACHED_SHAPES = 32;
-
-// Deck, snap, support and overhead clearance in a sixteen-step correction.
-const STATIC_PROBES = 4 * 16;
-const PROBE_HANDLES = 16;
-
-/** Keep only the broad-phase list. Every replay still performs the actual shape casts. */
-class StaticProbe {
-  cx = 0;
-  cy = 0;
-  cz = 0;
-  hx = 0;
-  hy = 0;
-  hz = 0;
-  count = -1;
-  readonly handles = new Float64Array(PROBE_HANDLES);
-}
-
-const SHAPE_SPHERE = 0;
-const SHAPE_BOX = 1;
-const SHAPE_CAPSULE = 2;
-const SHAPE_CYLINDER = 3;
 
 export function finite(field: string, value: number) {
   if (!Number.isFinite(value) || !Number.isFinite(Math.fround(value))) {
@@ -128,7 +100,7 @@ export function validateShape(shape: QueryShape3D): number {
   }
 }
 
-export function validateQuaternion(qx: number, qy: number, qz: number, qw: number) {
+export function validateQuaternion({ qx = 0, qy = 0, qz = 0, qw = 1 }: QueryPose3D) {
   if (!(Math.abs(qx * qx + qy * qy + qz * qz + qw * qw - 1) <= 1e-5)) {
     throw new Error("[physics3d] query pose requires a unit quaternion");
   }
@@ -176,31 +148,12 @@ export class QueryScratch {
   readonly stationary: RawVector;
   readonly identityRotation: RawRotation;
 
-  private readonly rotQx = new Float32Array(MAX_CACHED_ROTATIONS);
-  private readonly rotQy = new Float32Array(MAX_CACHED_ROTATIONS);
-  private readonly rotQz = new Float32Array(MAX_CACHED_ROTATIONS);
-  private readonly rotQw = new Float32Array(MAX_CACHED_ROTATIONS);
-  private readonly rotEntries: (RawRotation | undefined)[] = Array.from({
-    length: MAX_CACHED_ROTATIONS,
-  });
-  private rotCount = 0;
-  private rotCursor = 0;
-
-  private readonly shapeKind = new Uint8Array(MAX_CACHED_SHAPES);
-  private readonly shapeA = new Float32Array(MAX_CACHED_SHAPES);
-  private readonly shapeB = new Float32Array(MAX_CACHED_SHAPES);
-  private readonly shapeC = new Float32Array(MAX_CACHED_SHAPES);
-  private readonly shapeEntries: (RawShape | undefined)[] = Array.from({
-    length: MAX_CACHED_SHAPES,
-  });
-  private shapeCount = 0;
-  private shapeCursor = 0;
-
+  private readonly rotation: RawRotation;
+  private readonly ball: RawShape;
+  private readonly box: RawShape;
+  private readonly capsule: RawShape;
+  private readonly cylinder: RawShape;
   private readonly candidateHandles: Float64Array;
-  private readonly probes: StaticProbe[] | undefined;
-  private probeCursor = 0;
-  private candidateCount = 0;
-  private candidateOverflowed = false;
   private fallbackHandles = new Float64Array(0);
   private fallbackCount = 0;
   activeHandles: Float64Array;
@@ -219,16 +172,9 @@ export class QueryScratch {
   private halfY = 0;
   private halfZ = 0;
 
-  private readonly pushCandidate = (handle: number): boolean => {
-    if (this.candidateCount < this.candidateHandles.length) {
-      this.candidateHandles[this.candidateCount++] = handle;
-      return true;
-    }
-    this.candidateOverflowed = true;
-    return false;
-  };
-
   private readonly pushFallback = (_id: EntityId, handle: number): void => {
+    // Static controllers keep their disabled query capsules outside the tree.
+    if (this.source === "static" && !this.native.colliders.coIsEnabled(handle)) return;
     this.fallbackHandles[this.fallbackCount++] = handle;
   };
 
@@ -240,8 +186,6 @@ export class QueryScratch {
   ) {
     // Allocate JS typed array first so out-of-range capacities fail before acquiring native handles.
     this.candidateHandles = new Float64Array(scratchCapacity);
-    if (source === "static")
-      this.probes = Array.from({ length: STATIC_PROBES }, () => new StaticProbe());
     this.activeHandles = this.candidateHandles;
     const { raw } = native;
     this.aabbCenter = native.own(new raw.RawVector(0, 0, 0));
@@ -250,28 +194,11 @@ export class QueryScratch {
     this.rayDir = native.own(new raw.RawVector(0, 0, 0));
     this.stationary = native.own(new raw.RawVector(0, 0, 0));
     this.identityRotation = native.own(new raw.RawRotation(0, 0, 0, 1));
-    native.onFree(() => this.disposeCaches());
-  }
-
-  private disposeCaches() {
-    for (let i = 0; i < this.rotCount; i++) {
-      const entry = this.rotEntries[i];
-      if (entry) {
-        this.rotEntries[i] = undefined;
-        this.native.releaseResource(entry);
-      }
-    }
-    this.rotCount = 0;
-    this.rotCursor = 0;
-    for (let i = 0; i < this.shapeCount; i++) {
-      const entry = this.shapeEntries[i];
-      if (entry) {
-        this.shapeEntries[i] = undefined;
-        this.native.releaseResource(entry);
-      }
-    }
-    this.shapeCount = 0;
-    this.shapeCursor = 0;
+    this.rotation = native.own(raw.RawRotation.identity());
+    this.ball = native.own(raw.RawShape.ball(1));
+    this.box = native.own(raw.RawShape.cuboid(1, 1, 1));
+    this.capsule = native.own(raw.RawShape.capsule(1, 1));
+    this.cylinder = native.own(raw.RawShape.cylinder(1, 1));
   }
 
   setOrigin(x: number, y: number, z: number) {
@@ -304,111 +231,28 @@ export class QueryScratch {
     }
   }
 
-  acquireRotation(pose: QueryPose3D, ignoreRotation: boolean, charge: boolean): RawRotation {
-    const qx = pose.qx ?? 0;
-    const qy = pose.qy ?? 0;
-    const qz = pose.qz ?? 0;
-    const qw = pose.qw ?? 1;
-    validateQuaternion(qx, qy, qz, qw);
-    if (ignoreRotation || (qx === 0 && qy === 0 && qz === 0 && qw === 1)) {
-      return this.identityRotation;
-    }
-    const fx = Math.fround(qx);
-    const fy = Math.fround(qy);
-    const fz = Math.fround(qz);
-    const fw = Math.fround(qw);
-    for (let i = 0; i < this.rotCount; i++) {
-      if (
-        this.rotQx[i] === fx &&
-        this.rotQy[i] === fy &&
-        this.rotQz[i] === fz &&
-        this.rotQw[i] === fw
-      ) {
-        return this.rotEntries[i]!;
-      }
-    }
-    const created = new this.native.raw.RawRotation(qx, qy, qz, qw);
-    Native.liveResources++;
-    if (charge) {
-      this.work.wasmAllocs++;
-      this.work.jsAllocs++;
-    }
-    const slot = this.rotCount < MAX_CACHED_ROTATIONS ? this.rotCount++ : this.rotCursor;
-    const evicted = this.rotEntries[slot];
-    if (evicted) this.native.releaseResource(evicted);
-    this.rotQx[slot] = fx;
-    this.rotQy[slot] = fy;
-    this.rotQz[slot] = fz;
-    this.rotQw[slot] = fw;
-    this.rotEntries[slot] = created;
-    this.rotCursor = (slot + 1) % MAX_CACHED_ROTATIONS;
-    return created;
+  acquireRotation(pose: QueryPose3D): RawRotation {
+    const { qx = 0, qy = 0, qz = 0, qw = 1 } = pose;
+    if (qx === 0 && qy === 0 && qz === 0 && qw === 1) return this.identityRotation;
+    this.rotation.reset(qx, qy, qz, qw);
+    return this.rotation;
   }
 
-  acquireShape(shape: QueryShape3D, charge: boolean): RawShape {
-    let kind: number;
-    let a = 0;
-    let b = 0;
-    let c = 0;
+  acquireShape(shape: QueryShape3D): RawShape {
     switch (shape.shape) {
       case "sphere":
-        kind = SHAPE_SPHERE;
-        a = shape.radius;
-        break;
+        this.ball.reset(shape.radius, 0, 0);
+        return this.ball;
       case "box":
-        kind = SHAPE_BOX;
-        a = shape.hx;
-        b = shape.hy;
-        c = shape.hz;
-        break;
+        this.box.reset(shape.hx, shape.hy, shape.hz);
+        return this.box;
       case "capsule":
-        kind = SHAPE_CAPSULE;
-        a = shape.halfHeight;
-        b = shape.radius;
-        break;
+        this.capsule.reset(shape.halfHeight, shape.radius, 0);
+        return this.capsule;
       case "cylinder":
-        kind = SHAPE_CYLINDER;
-        a = shape.halfHeight;
-        b = shape.radius;
-        break;
+        this.cylinder.reset(shape.halfHeight, shape.radius, 0);
+        return this.cylinder;
     }
-    const fa = Math.fround(a);
-    const fb = Math.fround(b);
-    const fc = Math.fround(c);
-    for (let i = 0; i < this.shapeCount; i++) {
-      if (
-        this.shapeKind[i] === kind &&
-        this.shapeA[i] === fa &&
-        this.shapeB[i] === fb &&
-        this.shapeC[i] === fc
-      ) {
-        return this.shapeEntries[i]!;
-      }
-    }
-    const { RawShape } = this.native.raw;
-    const created =
-      kind === SHAPE_SPHERE
-        ? RawShape.ball(a)
-        : kind === SHAPE_BOX
-          ? RawShape.cuboid(a, b, c)
-          : kind === SHAPE_CAPSULE
-            ? RawShape.capsule(a, b)
-            : RawShape.cylinder(a, b);
-    Native.liveResources++;
-    if (charge) {
-      this.work.wasmAllocs++;
-      this.work.jsAllocs++;
-    }
-    const slot = this.shapeCount < MAX_CACHED_SHAPES ? this.shapeCount++ : this.shapeCursor;
-    const evicted = this.shapeEntries[slot];
-    if (evicted) this.native.releaseResource(evicted);
-    this.shapeKind[slot] = kind;
-    this.shapeA[slot] = fa;
-    this.shapeB[slot] = fb;
-    this.shapeC[slot] = fc;
-    this.shapeEntries[slot] = created;
-    this.shapeCursor = (slot + 1) % MAX_CACHED_SHAPES;
-    return created;
   }
 
   private fillAllColliders(charge: boolean) {
@@ -450,28 +294,6 @@ export class QueryScratch {
     const hx = Math.abs(dx) + extent;
     const hy = Math.abs(dy) + extent;
     const hz = Math.abs(dz) + extent;
-    // StaticIndex never refits its tree. Exact bounds preserve deck selection and traversal order,
-    // and a hit skips wasm-bindgen's per-candidate callback allocations.
-    const probes = this.probes;
-    if (probes) {
-      for (let i = 0; i < probes.length; i++) {
-        const probe = probes[i]!;
-        if (probe.count < 0) break;
-        if (
-          probe.cx !== cx ||
-          probe.cy !== cy ||
-          probe.cz !== cz ||
-          probe.hx !== hx ||
-          probe.hy !== hy ||
-          probe.hz !== hz
-        )
-          continue;
-        this.activeHandles = probe.handles;
-        this.activeCount = probe.count;
-        if (charge) this.work.candidates += this.activeCount;
-        return;
-      }
-    }
     if (cx !== this.centerX) {
       this.centerX = cx;
       this.aabbCenter.x = cx;
@@ -496,32 +318,17 @@ export class QueryScratch {
       this.halfZ = hz;
       this.aabbHalf.z = hz;
     }
-    this.candidateCount = 0;
-    this.candidateOverflowed = false;
-    // Exit the native callback before borrowing the collider set for pairwise tests.
-    broadPhase.collidersWithAabbIntersectingAabb(
+    const count = broadPhase.candidatesInto(
       narrowPhase,
       bodies,
       colliders,
       this.aabbCenter,
       this.aabbHalf,
-      this.pushCandidate,
+      this.candidateHandles,
     );
-    if (!this.candidateOverflowed) {
+    if (count <= this.candidateHandles.length) {
       this.activeHandles = this.candidateHandles;
-      this.activeCount = this.candidateCount;
-      if (probes && this.activeCount <= PROBE_HANDLES) {
-        const probe = probes[this.probeCursor]!;
-        this.probeCursor = (this.probeCursor + 1) % probes.length;
-        probe.cx = cx;
-        probe.cy = cy;
-        probe.cz = cz;
-        probe.hx = hx;
-        probe.hy = hy;
-        probe.hz = hz;
-        probe.count = this.activeCount;
-        for (let i = 0; i < probe.count; i++) probe.handles[i] = this.activeHandles[i]!;
-      }
+      this.activeCount = count;
     } else {
       if (charge) this.work.scratchFallbacks++;
       this.fillAllColliders(charge);
@@ -566,13 +373,9 @@ class ClearanceAxis {
     const rounding = (Math.abs(center) + half) * 2 ** -23;
     // The pair spans four half sizes. Leave space for both centres to round outwards.
     const span = half + 2 * rounding;
-    if (!Number.isFinite(Math.fround(Math.abs(center) + span))) return -1;
-    let level = 0;
+    if (!Number.isFinite(Math.fround(Math.abs(center) + span))) return false;
     let size = Math.fround(groundTolerance * 0.5);
-    while (size * 2 <= span) {
-      size *= 2;
-      level++;
-    }
+    while (size * 2 <= span) size *= 2;
     this.half = size;
     const offset = Math.max(0, half - size);
     let low = center - offset;
@@ -581,7 +384,7 @@ class ClearanceAxis {
     if (Math.fround(high) < high) high += rounding;
     this.first = negative ? low : high;
     this.last = negative ? high : low;
-    return level;
+    return true;
   }
 }
 
@@ -601,7 +404,7 @@ export class CharacterScratch {
   readonly pathX = new ClearanceAxis();
   readonly pathY = new ClearanceAxis();
   readonly pathZ = new ClearanceAxis();
-  private readonly clearanceBoxes = new Map<number, RawShape>();
+  private readonly clearance: RawShape;
 
   clearanceBox(skin: number) {
     const { basePose, scratchShape, delta, pathX, pathY, pathZ } = this;
@@ -610,15 +413,9 @@ export class CharacterScratch {
     const x = pathX.fit(basePose.x + delta.x * 0.5, padded + Math.abs(delta.x) * 0.5, delta.x < 0);
     const y = pathY.fit(basePose.y + lift, padded + scratchShape.halfHeight - lift, true);
     const z = pathZ.fit(basePose.z + delta.z * 0.5, padded + Math.abs(delta.z) * 0.5, delta.z < 0);
-    if (x < 0 || y < 0 || z < 0) return undefined;
-    // One byte per scale, independent of the exact velocity.
-    const key = (x * 256 + y) * 256 + z;
-    let box = this.clearanceBoxes.get(key);
-    if (!box) {
-      box = this.native.own(this.native.raw.RawShape.cuboid(pathX.half, pathY.half, pathZ.half));
-      this.clearanceBoxes.set(key, box);
-    }
-    return box;
+    if (!x || !y || !z) return undefined;
+    this.clearance.reset(pathX.half, pathY.half, pathZ.half);
+    return this.clearance;
   }
 
   private deckHandles = new Float64Array(16);
@@ -627,7 +424,9 @@ export class CharacterScratch {
 
   readonly basePose = { x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 };
 
-  constructor(private readonly native: Native) {}
+  constructor(private readonly native: Native) {
+    this.clearance = native.own(native.raw.RawShape.cuboid(1, 1, 1));
+  }
   readonly collectDeck = (handle: number, _collider: EntityId, body: EntityId) => {
     const { colliders, bodies, bodyHandles, scratch } = this.native;
     if (!colliders.coHalfExtents(handle, scratch) || bodies.rbIsDynamic(bodyHandles.get(body)!))

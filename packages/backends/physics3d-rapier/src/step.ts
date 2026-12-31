@@ -283,11 +283,15 @@ export function publish(world: World, { results, snaps }: ReturnType<typeof stag
   for (const snap of snaps) snap();
 }
 
+const zeroMotion = Object.freeze({ x: 0, y: 0, z: 0 });
+const noNormals: readonly Vec3[] = Object.freeze([]);
+
 function round(v: Vec3) {
   const x = Math.fround(v.x),
     y = Math.fround(v.y),
     z = Math.fround(v.z);
   if (!Number.isFinite(x + y + z)) throw new Error("[physics3d] nonfinite character motion");
+  if (Object.is(x, 0) && Object.is(y, 0) && Object.is(z, 0)) return zeroMotion;
   return Object.freeze({ x, y, z });
 }
 /** The published values and the next step's support frame have the exact image precision. */
@@ -300,7 +304,7 @@ export function motion(c: CharacterMotion3D): CharacterMotion3D {
     requestedCarry: round(c.requestedCarry),
     carry: round(c.carry),
     achieved: round(c.achieved),
-    normals: Object.freeze(c.normals.map(round)),
+    normals: c.normals.length ? Object.freeze(c.normals.map(round)) : noNormals,
     supportPoint: round(c.supportPoint),
     supportNormal: round(c.supportNormal),
   });

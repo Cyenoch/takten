@@ -9,6 +9,7 @@ export class SmoothCorrection3D {
   private turn = 0;
   private halfLife = 0.04;
   private cut = true;
+  private readonly origin = { x: 0, y: 0, z: 0 };
   snapped = false;
   yawOffset = 0;
 
@@ -35,6 +36,7 @@ export class SmoothCorrection3D {
     const delta = angleDelta(afterYaw, beforeYaw);
     if (Math.abs(delta) >= Math.PI / 720) this.turn = wrapAngle(this.turn + delta);
   }
+  /** The result can reuse the input vector. The clip callback borrows the original pose. */
   sample(
     predicted: Readonly<Vec3>,
     realDt: number,
@@ -46,13 +48,17 @@ export class SmoothCorrection3D {
     const decay = detExp((-0.69314718 * Math.min(1, realDt)) / this.halfLife);
     this.turn *= decay;
     this.yawOffset = this.turn;
-    out.x = predicted.x + this.x * decay;
-    out.y = predicted.y + this.y * decay;
-    out.z = predicted.z + this.z * decay;
-    if (this.x || this.y || this.z) clip?.(predicted, out);
-    this.x = out.x - predicted.x;
-    this.y = out.y - predicted.y;
-    this.z = out.z - predicted.z;
+    const origin = this.origin;
+    origin.x = predicted.x;
+    origin.y = predicted.y;
+    origin.z = predicted.z;
+    out.x = origin.x + this.x * decay;
+    out.y = origin.y + this.y * decay;
+    out.z = origin.z + this.z * decay;
+    if (this.x || this.y || this.z) clip?.(origin, out);
+    this.x = out.x - origin.x;
+    this.y = out.y - origin.y;
+    this.z = out.z - origin.z;
   }
   reset() {
     this.x = this.y = this.z = this.turn = this.yawOffset = 0;

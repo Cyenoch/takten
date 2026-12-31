@@ -52,12 +52,16 @@ export interface PhysicsStats3D {
 
 export interface PhysicsWork3D {
   candidates: number;
+  /** Queries that exhausted candidate storage and scanned the complete collider set. */
+  scratchFallbacks: number;
   narrowTests: number;
   earlyExits: number;
+  /** Authoritative movements that consumed an exact prediction since device creation. */
+  reusedSweeps: number;
   resultWrappers: number;
-  /** Transient JS query allocations (wrapper objects, fallback growth, full-result arrays/hits). */
+  /** Explicit query allocations (wrappers, fallback growth, full results), excluding binding internals. */
   jsAllocs: number;
-  /** Transient or cache-miss WASM query allocations (wrappers, native shapes/rotations). */
+  /** Rust allocator calls made during public queries, including internal temporaries. */
   wasmAllocs: number;
   wasmBytes: number;
   imageBytes: number;
@@ -178,7 +182,15 @@ export interface CharacterMotors3D {
     entity: EntityId,
     supported: boolean,
     dt: number,
-  ): { velocity: Vec3; jump: boolean; halfHeight: number; staticEligible: boolean } | undefined;
+  ):
+    | {
+        velocity: Vec3;
+        jump: boolean;
+        halfHeight: number;
+        staticEligible: boolean;
+        generation: number;
+      }
+    | undefined;
   /** Publish each controller after the backend commits its transforms and contact state. */
   commit(entity: EntityId, motion: CharacterMotion3D, placed: boolean, dt: number): void;
 }

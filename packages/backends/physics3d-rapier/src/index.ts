@@ -1,13 +1,11 @@
-// oxlint-disable-next-line typescript/triple-slash-reference
-/// <reference path="./rapierFiles.d.ts" />
 import { withResourceCapacity } from "@takten/core";
 import { defineRawResource } from "@takten/ecs";
 import type { Physics3DBackend } from "@takten/physics3d";
 import { Platform, WasmError, type DownloadError } from "@takten/platform";
 import { Effect, Semaphore } from "effect";
 import "@takten/platform/wasmTextDecoder";
-import * as raw from "@dimforge/rapier3d-deterministic/rapier_wasm3d_bg.js";
-import path from "@dimforge/rapier3d-deterministic/rapier_wasm3d_bg.wasm";
+import * as raw from "../vendor/rapier_wasm3d_bg.js";
+import path from "../vendor/rapier_wasm3d_bg.wasm";
 import { Device } from "./device";
 import { imageVersion } from "./image";
 import { MAX_QUERY_SCRATCH_CAPACITY } from "./queries";

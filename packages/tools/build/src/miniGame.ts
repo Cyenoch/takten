@@ -17,9 +17,11 @@ import {
   gameEntry,
   MINI_GAME_GLOBALS,
   miniGameSubpackageEntry,
+  scriptEvidence,
   type Bundle,
   type EntryModuleSpec,
   type ReleaseInputs,
+  type ScriptEvidence,
 } from "./bundle";
 import { generatedEntry } from "./engineResolver";
 import { buildMark } from "./output";
@@ -29,32 +31,9 @@ import { miniGameStart } from "./startScreen";
 import { localSubpackages, resolveCodeSubpackages, runtimeSubpackage } from "./subpackages";
 import { mergeBundleImports, type PackagedCode } from "./web";
 import { preloadFields } from "./wechatPreload";
-import {
-  prependUtf8Prelude,
-  shiftSourceMapMappings,
-  UTF8_PRELUDE_END,
-  UTF8_PRELUDE_START,
-} from "./utf8Prelude";
+import { prependUtf8Prelude, UTF8_PRELUDE_END, UTF8_PRELUDE_START } from "./utf8Prelude";
 
 export { parseMiniGameAppid, type ParsedMiniGameAppid };
-
-const WRAPPER_PREFIX = "export default function(exports, module, require) {\n";
-const WRAPPER_PREFIX_LINES = WRAPPER_PREFIX.split("\n").length - 1;
-
-function offsetInlineSourceMapComment(mapComment: string, prependedLines: number): string {
-  if (mapComment === "" || prependedLines <= 0) return mapComment;
-  const match =
-    /^(\s*\/\/# sourceMappingURL=data:application\/json;base64,)([A-Za-z0-9+/=]+)(\s*)$/.exec(
-      mapComment,
-    );
-  if (!match) return mapComment;
-  const [, prefix = "", b64 = "", suffix = ""] = match;
-  const shifted = shiftSourceMapMappings(
-    Buffer.from(b64, "base64").toString("utf8"),
-    prependedLines,
-  );
-  return `${prefix}${Buffer.from(shifted, "utf8").toString("base64")}${suffix}`;
-}
 
 let cachedUtf8PreludePromise: Promise<string> | undefined;
 
@@ -126,6 +105,7 @@ async function miniGameScript(
   return {
     code,
     map,
+    evidence: scriptEvidence(project, bundle, [bundle.entry.path]),
     modules: bundle.modules,
     inputs: bundle.inputs,
     imports: bundle.imports,
@@ -151,9 +131,7 @@ ${miniGameStart(project, target)}
 const __g = globalThis;
 const __m = (__g.__taktenMods = Object.create(null));
 const __c = (__g.__taktenChunks = Object.create(null));
-const __n = (id) => (id.startsWith("./") ? id.slice(2) : id);
-const __r = (raw) => {
-  const id = __n(raw);
+const __r = (id) => {
   const hit = __c[id];
   if (hit) return hit.exports;
   const fn = __m[id];
@@ -190,6 +168,7 @@ async function miniGameSplitScripts(
   batchModules?: ReadonlyMap<string, string>,
 ): Promise<{
   readonly scripts: ReadonlyMap<string, string>;
+  readonly evidence: Map<string, ScriptEvidence>;
   readonly sourceMaps: Readonly<Record<string, string>>;
   readonly modules: readonly string[];
   readonly inputs: readonly string[];
@@ -218,17 +197,18 @@ async function miniGameSplitScripts(
   const sourceMapsByKey = new Map(
     [...multi.sourceMaps].map(([path, artifact]) => [norm(path), artifact]),
   );
-  const metaOutputsByKey = new Map(
-    Object.entries(multi.metafileOutputs).map(([key, value]) => [norm(key), value]),
-  );
 
+  // Bun's temporary filenames include source-map hashes. Give every chunk one
+  // runtime address in entry/import order, shared across all lazy packages.
+  const chunkIds = new Map<string, string>();
   const reachableChunks = (entryKey: string): string[] => {
     const visited = new Set<string>();
     const ordered: string[] = [];
     const visit = (key: string) => {
       if (visited.has(key)) return;
       visited.add(key);
-      const meta = metaOutputsByKey.get(key);
+      if (!chunkIds.has(key)) chunkIds.set(key, "m" + chunkIds.size);
+      const meta = multi.metafileOutputs.get(key);
       if (meta) {
         for (const imp of meta.imports) {
           const depKey = norm(imp.path);
@@ -241,43 +221,62 @@ async function miniGameSplitScripts(
     return ordered;
   };
 
+  const groups = entrySpecs.map(({ key }) => {
+    const entry = norm(multi.entries.get(key)!.path);
+    return { entry, chunks: reachableChunks(entry) };
+  });
   const cwd = process.cwd();
   const warnings: Problem[] = [...multi.warnings];
   const wrappedChunks = new Map<string, string>();
 
-  for (const [key, artifact] of artifactsByKey) {
+  for (const [key, id] of chunkIds) {
+    const artifact = artifactsByKey.get(key)!;
     const esmMap = await sourceMapsByKey.get(key)?.text();
     if (esmMap === undefined) {
       throw new Error(`[build] chunk ${key} was bundled without a source map`);
     }
     const inputMap = Buffer.from(esmMap).toString("base64");
-    const cjs = await transform(
-      `${await artifact.text()}\n//# sourceMappingURL=data:application/json;base64,${inputMap}`,
-      {
-        sourcefile: join(cwd, `__takten_esm_${key}`),
-        sourcemap: "inline",
-        format: "cjs",
-        target: "es2018",
-        supported: { "dynamic-import": false },
-        charset: "utf8",
+    const cjs = await esbuildBuild({
+      stdin: {
+        contents: `${await artifact.text()}\n//# sourceMappingURL=data:application/json;base64,${inputMap}`,
+        sourcefile: join(cwd, `__takten_esm_${id}.js`),
+        resolveDir: cwd,
       },
-    );
+      bundle: true,
+      write: false,
+      // Resolve and shorten import bindings here. Otherwise names derived from
+      // temporary filenames influence the final package's identifier frequencies.
+      minifyIdentifiers: true,
+      logLevel: "silent",
+      banner: { js: "export default function(exports, module, require) {" },
+      footer: { js: "}" },
+      sourcemap: "inline",
+      format: "cjs",
+      target: "es2018",
+      supported: { "dynamic-import": false },
+      charset: "utf8",
+      plugins: [
+        {
+          name: "takten-chunk-references",
+          setup(b) {
+            b.onResolve({ filter: /.*/ }, ({ path }) => {
+              const dep = chunkIds.get(norm(path));
+              if (!dep) throw new Error(`[build] unresolved chunk ${path} in ${key}`);
+              return { path: dep, external: true };
+            });
+          },
+        },
+      ],
+    });
     for (const { text } of cjs.warnings) {
       warnings.push({
         severity: "warning",
         code: "bundle",
         target,
-        message: `${key}: ${text}`,
+        message: `${id}: ${text}`,
       });
     }
-    const mapMatch = /\n\/\/# sourceMappingURL=data:application\/json;base64,[^\n]+\s*$/.exec(
-      cjs.code,
-    );
-    const body = mapMatch ? cjs.code.slice(0, mapMatch.index) : cjs.code;
-    const mapComment = mapMatch
-      ? offsetInlineSourceMapComment(mapMatch[0], WRAPPER_PREFIX_LINES)
-      : "";
-    wrappedChunks.set(key, `${WRAPPER_PREFIX}${body}\n}\n${mapComment}`);
+    wrappedChunks.set(id, cjs.outputFiles[0]!.text);
   }
 
   const linkChunkGroup = async (
@@ -288,16 +287,17 @@ async function miniGameSplitScripts(
     const virtualFiles = new Map<string, string>();
     const importLines: string[] = [];
     const registerLines: string[] = [];
-    chunkKeys.forEach((key, idx) => {
+    chunkKeys.forEach((path, idx) => {
+      const key = chunkIds.get(path)!;
       const vName = `__takten_wrap_${idx}_${key}`;
-      virtualFiles.set(join(cwd, vName), wrappedChunks.get(key) ?? "");
+      virtualFiles.set(join(cwd, vName), wrappedChunks.get(key)!);
       importLines.push(`import __f${idx} from ${JSON.stringify(`./${vName}`)};`);
       registerLines.push(`__m[${JSON.stringify(key)}] = __m[${JSON.stringify(key)}] || __f${idx};`);
     });
     const bootstrap = `${importLines.join("\n")}
 const __m = globalThis.__taktenMods;
 ${registerLines.join("\n")}
-${outFile === runtimeFile ? "globalThis.__taktenBoot = () => " : ""}globalThis.__taktenRequire(${JSON.stringify(entryKey)});
+${outFile === runtimeFile ? "globalThis.__taktenBoot = () => " : ""}globalThis.__taktenRequire(${JSON.stringify(chunkIds.get(entryKey))});
 `;
     const outBase = `__takten_out_${outFile.replaceAll("/", "_")}`;
     const linked = await esbuildBuild({
@@ -351,26 +351,29 @@ ${outFile === runtimeFile ? "globalThis.__taktenBoot = () => " : ""}globalThis._
   };
 
   const scripts = new Map<string, string>();
+  const evidence = new Map<string, ScriptEvidence>();
   const sourceMaps: Record<string, string> = {};
 
-  const mainEntryKey = norm(multi.entries.get("main")!.path);
-  const mainChunks = reachableChunks(mainEntryKey);
-  const mainSet = new Set(mainChunks);
-  const mainLinked = await linkChunkGroup(runtimeFile, mainChunks, mainEntryKey);
+  const main = groups[0]!;
+  const mainSet = new Set(main.chunks);
+  const mainLinked = await linkChunkGroup(runtimeFile, main.chunks, main.entry);
   scripts.set(runtimeFile, mainLinked.code);
+  evidence.set(runtimeFile, scriptEvidence(project, multi, main.chunks));
   sourceMaps[runtimeFile] = mainLinked.map;
 
-  for (const subName of subNames) {
-    const subEntryKey = norm(multi.entries.get(`subpkg:${subName}`)!.path);
-    const subChunks = reachableChunks(subEntryKey).filter((key) => !mainSet.has(key));
+  for (const [index, subName] of subNames.entries()) {
+    const { entry: subEntryKey, chunks } = groups[index + 1]!;
+    const subChunks = chunks.filter((key) => !mainSet.has(key));
     const subFile = `subpackages/${subName}/game.js`;
     const subLinked = await linkChunkGroup(subFile, subChunks, subEntryKey);
     scripts.set(subFile, subLinked.code);
+    evidence.set(subFile, scriptEvidence(project, multi, subChunks));
     sourceMaps[subFile] = subLinked.map;
   }
 
   return {
     scripts,
+    evidence,
     sourceMaps,
     modules: multi.modules,
     inputs: multi.inputs,
@@ -483,6 +486,7 @@ export async function packageMiniGame(
       sourceMaps[file] = script.map;
     }
     for (const module of script.modules) modules.add(module);
+    split.evidence.set(file, script.evidence);
     for (const input of script.inputs) inputs.add(input);
     imports = mergeBundleImports(imports, script.imports);
     warnings.push(...script.warnings);
@@ -537,6 +541,7 @@ export async function packageMiniGame(
   });
   return {
     modules: [...modules],
+    scripts: split.evidence,
     inputs: [...inputs],
     imports,
     warnings,

@@ -16,3 +16,9 @@ The CLI and MCP check operations SHALL use the same selected revision, target-sp
 
 - **WHEN** a caller follows the largest contributors through successive result pages while another client edits the project
 - **THEN** every page either belongs to the same target and pinned revision or requests a fresh audit, and the complete inventory reconciles with the corresponding build
+
+#### Scenario: Locate a large script and a shared download
+
+- **WHEN** CLI and MCP check the same revision with an over-limit local script and two groups referencing one remote file
+- **THEN** both expose the same ranked module evidence, measurement stage, distinct remote total and file owners through the bounded audit results
+- **AND** the failed local budget remains visible even when the remote transfer is larger

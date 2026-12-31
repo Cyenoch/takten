@@ -1,5 +1,6 @@
 import {
   NULL_ENTITY,
+  entitySlot,
   With,
   type AnyScalarFieldDef,
   type AnyDataComponentDef,
@@ -98,7 +99,10 @@ export class Definitions<S extends Fields> {
   }
 
   matches(row: Definition<ComponentSnapshot<S>>) {
-    const slot = this.world.indexOf(row.id, this.def);
+    // collect() already established membership for this pass. Only sparse
+    // components need the slot-to-row lookup after a structural edit.
+    const slot =
+      this.def.storage === "dense" ? entitySlot(row.id) : this.world.indexOf(row.id, this.def);
     if (slot < 0) return false;
     const columns = this.columns;
     for (let i = 0; i < columns.length; i++) if (columns[i]![slot] !== row.values[i]) return false;

@@ -116,7 +116,7 @@ A kinematic capsule SHALL resolve desired displacement against the preceding com
 
 ### Requirement: Queries at a committed step
 
-Ray, overlap, shape sweep and active-pair queries SHALL be read-only and identify the latest completed physics step. Before the first commit they SHALL report an uninitialized scene. Queries SHALL support layer, sensor and self exclusions, use full body and collider identities, and order equal-distance hits by collider identity. Sweeps and rays SHALL report travel in world units and surface normals where defined.
+Ray, overlap, sweep, obstruction and active-pair queries SHALL be read-only. They SHALL use and identify the latest completed physics step. Before the first commit they SHALL report an uninitialized scene. Full and reusable results SHALL share layer, sensor and self exclusions, full body and collider identities, travel in world units, defined surface normals and distance ties ordered by full collider identity.
 
 #### Scenario: Before and after a commit
 
@@ -133,6 +133,18 @@ Ray, overlap, shape sweep and active-pair queries SHALL be read-only and identif
 
 - **WHEN** a solid ray starts inside a shape or a sweep starts in penetration
 - **THEN** travel is zero, the result distinguishes initial overlap from an entry hit, and any undefined normal is explicitly absent
+
+#### Scenario: Reuse a result after penetration and a miss
+
+- **WHEN** a caller uses the same first-hit buffer for a surface hit, an initial overlap and then a miss
+- **THEN** penetration reports zero distance and zero vectors marked as initial overlap, and the miss returns false with empty identities, cleared flags and zero scalar and vector values
+- **AND** the full-result form continues to omit undefined surface witnesses
+
+#### Scenario: Compare nearest and any against all hits
+
+- **WHEN** a seeded run varies non-unit directions, compound children, the highest layer bit, sensors, exclusions, exact ties and recycled slots before and after restore
+- **THEN** first hits match the first eligible full result and obstruction agrees with the presence of an eligible ray hit, including a nearer rejected candidate
+- **AND** edit preview sees the edited scene while game queries see only committed geometry
 
 ### Requirement: Ordered collision transitions
 
@@ -557,3 +569,78 @@ An opted-in static character prediction SHALL accept jump input and reproduce th
 
 - **WHEN** a warmed static profile replays repeated twelve-command sequences containing jumps on its declared qualification device
 - **THEN** p95 cost stays at or below 1 ms and p99 at or below 2 ms, p99 position error stays within one centimetre of the corresponding live motion and all discrete decisions agree
+
+### Requirement: Bounded reusable overlap output
+
+Overlap queries SHALL report the complete required count and write the prefix ordered by full collider ID into caller-owned columns. An insufficient destination SHALL report overflow. Internal candidate limits SHALL preserve the full eligible set. Authoritative consumers SHALL resolve overflow before publishing decisions.
+
+#### Scenario: Supply zero, short and exact buffers
+
+- **WHEN** five eligible colliders arrive in arbitrary order and the caller supplies capacity zero, then two, then five
+- **THEN** the required count is five each time, written counts are zero, two and five, only the last result is complete and each prefix agrees with the ordered full query
+
+#### Scenario: Exhaust candidate scratch
+
+- **WHEN** the broad phase exceeds its scratch capacity and the nearest eligible collider arrives in the final group
+- **THEN** the measured fallback preserves the nearest hit and every matching overlap, and the caller can retry on the same boundary without advancing physics
+
+### Requirement: Query allocation and step evidence
+
+Warmed reusable queries SHALL allocate no transient caller, engine or native query storage for prepared inputs. Reports SHALL count allocations and native result wrappers separately, and distinguish query candidates, exact tests and early exits from synchronization, motor work, solving and image capture. Missing native evidence SHALL block a zero-allocation verdict.
+
+#### Scenario: Exercise hits, misses and cancellation
+
+- **WHEN** each reusable operation runs 10,000 warmed hits and 10,000 misses on prepared inputs, then the App closes
+- **THEN** measured temporary allocation counts on both sides are zero, native live resources return to baseline and a filtered obstruction stops exact tests at the first eligible hit
+- **AND** a flat heap with positive wrapper counts or unavailable native counters fails allocation qualification
+
+#### Scenario: Measure a complete physics step
+
+- **WHEN** five warmed 900-step runs of the 32-unit seed 42 trace include sleeping bodies, commands, contact changes and checkpoint restores
+- **THEN** median run mean physics time is at most 0.70 ms and median run p95 at most 1.10 ms with identical images, poses, ordered transitions and hashes
+- **AND** reducing image capacity one byte below the required size reports the deficit, publishes no partial result and allows recovery from the previous checkpoint
+
+### Requirement: Checkpointed static capsule motion
+
+An opted-in character SHALL be predictable from a committed checkpoint, fixed time step, movement intent and a matching immutable collision revision. Prediction SHALL use the authoritative planar acceleration, braking, gravity, collision filtering, skin, slope, step and ground rules. Placement and grounded status SHALL remain independent.
+
+#### Scenario: Move from the placement checkpoint
+
+- **WHEN** an upright capsule spawns beside cover, commits placement on a floor and predicts its next movement from that checkpoint
+- **THEN** the placement step has no planar travel, the checkpoint can be both placed and grounded, and the next step moves once to the same wall clearance as the authoritative capsule
+
+#### Scenario: Replay varied movement
+
+- **WHEN** a seeded 10,000-step run includes diagonal wall slides, braking, acceleration changes, steps, slopes, falling and landing, with one through sixteen steps replayed from sampled checkpoints
+- **THEN** replay reproduces the phase and ground decisions at every boundary, p99 position error relative to authoritative motion is at most one centimetre and repeated identical predictions have equal outputs without cumulative drift
+
+#### Scenario: Reposition between unrelated predictions
+
+- **WHEN** two starting points on opposite sides of cover are alternated repeatedly using the same prepared character
+- **THEN** each result agrees with an isolated run from that point, including the first ground probe, blocking normal response and acceleration immediately following a dash
+
+### Requirement: Static prediction eligibility and lifetime
+
+Prediction SHALL use only eligible solid fixed geometry from an identified committed scene. It SHALL fail explicitly on missing placement, incompatible geometry, unsupported motion dependencies or invalid state. Predicting SHALL leave the simulation, committed queries, editing preview, event order and saved history intact. Disposal SHALL release all prediction resources.
+
+#### Scenario: Reject changing support and a stale handle
+
+- **WHEN** a profile requires a moving deck or pushable body, a query is requested before its first commit, or a retained predictor is used after teleport rebinding, scene replacement or restore
+- **THEN** the caller receives a located eligibility, readiness or lifetime failure before publishing a predicted step and can reacquire against a compatible committed boundary
+
+#### Scenario: Isolate capsules sharing a fixed scene
+
+- **WHEN** two characters with different capsule dimensions use the same interaction groups and one teleports or leaves
+- **THEN** the other retains its fixed collision revision and agrees with independent authoritative motion, including when the predicted and applied inputs differ
+- **AND** restoring the world invalidates both the predictors and any unpublished sweep
+
+#### Scenario: Keep remote actors outside the solve
+
+- **WHEN** a visual actor, sensor and unrelated dynamic body cross the path while two Apps sharing one backend selection predict independently
+- **THEN** the predicted trajectory matches the fixed-only reference, live bodies receive no impulses and hashes, queries, preview and ordered contacts match runs without prediction
+- **AND** closing one App leaves the other's predictor usable
+
+#### Scenario: Bound the replay workload
+
+- **WHEN** a warmed target device replays twelve inputs repeatedly and cycles through acquisition, failed preparation, restore and disposal
+- **THEN** the twelve-step prediction costs at most 1 ms at p95 and 2 ms at p99 on the declared qualification device, native live resources return to baseline and retained memory stabilizes after warm-up

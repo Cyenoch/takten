@@ -262,7 +262,7 @@ function compileMotion(components: readonly ReplicatedComponent[], motion: Remot
       if (width) return (n & bits) >>> shift;
       if (!b) {
         // A new lifetime or jump needs a second observation before extrapolating.
-        return i > 0 && a.time === latestTick
+        return a.continuing && a.time === latestTick
           ? n + velocity * Math.min(0.1, (tick - a.time) / rate)
           : n;
       }

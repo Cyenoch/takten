@@ -578,7 +578,9 @@ export function refreshScenePresentation(app: App, next: SceneData): "refreshed"
     JSON.stringify([file, entities, fields, ui, dynamicBinding, root, formatVersion]);
   if (game(current) !== game(next)) return "restart";
   const plan = loadPresentation(next, library.options).presentation;
-  library.scenes.set(hashOf(next.file), next);
+  // An embedded definition may share a file name with an independent direct layout.
+  const key = hashOf(next.file);
+  if (library.scenes.get(key) === current) library.scenes.set(key, next);
   registerPresentation(app, active.hash, plan);
   return "refreshed";
 }

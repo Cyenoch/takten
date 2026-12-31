@@ -107,6 +107,10 @@ and fails if one ends differently. Record them again when the game is meant to p
 
 Use `takten check --target native --limit 20 --json` to page through staged files. For multiple targets, select one with `--files-target native`. Pass `result.filesPage.nextCursor` to `--cursor` on the next request for the same revision and target. MCP `check` accepts the matching `targets` array, `filesTarget`, `limit` and `cursor`.
 
+The five largest local files appear in each report under `topFiles`. For a bundled script, `script.inputs` lists up to five source modules by descending contribution in bytes, with paths breaking ties. The `bun` stage measures the chunks included in that script before host wrappers and subsequent transforms. Generated modules use names such as `@project/documents`. An empty list means the measured script had no positive contributions. The `unavailable` stage indicates missing evidence. Package limits always use the staged file's `bytes`.
+
+For remote subpackages, `remote.groups` shows the cold download for each group. `remote.coldBytes` and `remote.totalFiles` count each published name once across the target. A warm cache can reuse those files. Each paged row marked `remote: true` maps a logical `origin` and group (`package`) to its published `path`. Owners of a shared file can appear on different pages. Only local files count toward `totalFiles` and package sizes.
+
 ### Review and publish an effect
 
 Use **Bake** in the effect preview, `takten vfx-bake <request> [dir] --json`, or MCP `vfx.bake`. The CLI reads the same JSON as MCP and accepts `-` for standard input. Keep request files outside the project so preparing approval leaves the reviewed revision intact.

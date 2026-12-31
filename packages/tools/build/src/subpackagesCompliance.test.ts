@@ -143,6 +143,125 @@ async function createProject(
 }
 
 describe("code subpackages", () => {
+  test("the same mini-game release in two checkouts ships byte-identical split scripts", async () => {
+    const config = {
+      name: "portable-game",
+      plugins: [{ use: "@takten/build/subpackages", config: { entries: { play: "src/play.ts" } } }],
+    };
+    const files = {
+      "src/shared.ts": 'export const shared = { value: "portable" };',
+      "src/main.ts": BASE_GAME + 'export { shared } from "./shared";',
+      "src/play.ts":
+        'export { shared } from "./shared"; export const level = () => import("./level");',
+      "src/level.ts": 'export const label = "./chunk-12345678.js";',
+    };
+    const first = await createProject("workspace-a", config, files);
+    const second = await createProject("workspace-b/nested", config, files);
+    for (const target of ["wechat", "douyin"] as const) {
+      const a = await first.build.stage(target, join(temp, target + "-a"));
+      const b = await second.build.stage(target, join(temp, target + "-b"));
+      expect(a.problems).toEqual([]);
+      expect(b.problems).toEqual([]);
+      for (const { warnings } of [a, b])
+        expect(warnings.filter((warning) => warning.message.includes("import.meta"))).toEqual([]);
+      expect(b.buildId).toBe(a.buildId);
+      for (const path of ["game.js", "subpackages/runtime/game.js", "subpackages/play/game.js"]) {
+        const left = await Bun.file(join(a.dir, path)).bytes();
+        const right = await Bun.file(join(b.dir, path)).bytes();
+        expect(Buffer.compare(left, right)).toBe(0);
+        const script = a.budgetReport?.files.find((file) => file.path === path)?.script;
+        expect(script?.stage).toBe("bun");
+        expect(b.budgetReport?.files.find((file) => file.path === path)?.script).toEqual(script);
+      }
+      expect(await Bun.file(join(b.dir, "subpackages/play/game.js")).text()).toContain(
+        "./chunk-12345678.js",
+      );
+    }
+  });
+
+  test("the audit follows actual shared chunks and scene data into each staged package", async () => {
+    const scene = "rooms/arena.scene";
+    const entities = Object.fromEntries(
+      Array.from({ length: 3000 }, (_, i) => ["item" + Bun.hash(String(i)).toString(16), {}]),
+    );
+    const shared = "shared-input".repeat(8500);
+    const files = {
+      [scene]: JSON.stringify({ entities }),
+      "src/main.ts":
+        BASE_GAME +
+        `
+        import { documents } from "@project/documents";
+        import { banner } from "./shared";
+        globalThis.gameData = { documents, banner };`,
+      "src/shared.ts": `export const banner = "${shared}";`,
+      "src/play.ts": 'export { banner } from "./shared"; export { play } from "./arenaOnly";',
+      "src/arenaOnly.ts": 'export const play = () => "deferred encounter";',
+    };
+    const config = {
+      name: "delivery",
+      plugins: [{ use: "@takten/build/subpackages", config: { entries: { play: "src/play.ts" } } }],
+    };
+    const packed = await createProject("inline", config, files);
+    const deferred = await createProject(
+      "deferred",
+      {
+        ...config,
+        subpackages: { play: { scenes: [scene] } },
+      },
+      files,
+    );
+    for (const target of ["web", "wechat", "douyin"] as const) {
+      for (const game of [packed, deferred]) {
+        const dir = join(game.root, "dist", target);
+        const stage = await game.build.stage(target, dir);
+        expect(stage.problems).toEqual([]);
+        const report = stage.budgetReport!;
+        const sizes = await Promise.all(
+          stage.files.map(async ({ path }) => (await Bun.file(join(dir, path)).stat()).size),
+        );
+        expect(report.sizes.find((row) => row.package === "total")?.used).toBe(
+          sizes.reduce((sum, size) => sum + size, 0),
+        );
+        const scriptFor = (input: string) =>
+          report.files
+            .filter(
+              ({ script }) =>
+                script?.stage === "bun" &&
+                script.inputs.some((item) => item.path === input && item.bytes > 0),
+            )
+            .map((file) => file.path);
+        const scripts = report.files.filter((file) => file.path.endsWith(".js"));
+        for (const file of scripts) {
+          if (file.script?.stage !== "bun") throw new Error(file.path);
+          expect(file.script.inputs.length).toBeLessThanOrEqual(5);
+          expect(JSON.stringify(file.script)).not.toContain(game.root);
+        }
+        expect(scriptFor("src/shared.ts")).toHaveLength(1);
+        if (target === "web") {
+          const scriptsWithPlay = [];
+          for (const { path } of scripts) {
+            if ((await Bun.file(join(dir, path)).text()).includes("deferred encounter"))
+              scriptsWithPlay.push(path);
+          }
+          expect(scriptsWithPlay).toHaveLength(1);
+          expect(scriptFor("src/arenaOnly.ts")).toEqual(scriptsWithPlay);
+        } else {
+          expect(scriptFor("src/shared.ts")).toEqual(["subpackages/runtime/game.js"]);
+          expect(scriptFor("src/arenaOnly.ts")).toEqual(["subpackages/play/game.js"]);
+        }
+        const document = report.files.find((file) => file.path.includes("scene-data/rooms/arena."));
+        if (game === packed) {
+          expect(scriptFor("@project/documents")).toHaveLength(1);
+          expect(document).toBeUndefined();
+        } else {
+          expect(scriptFor("@project/documents")).toHaveLength(0);
+          expect(document?.bytes).toBeGreaterThan(0);
+          expect(document?.package).toBe("play");
+        }
+      }
+    }
+  });
+
   test("the shell opens before requesting a distinct runtime and reports download failures", async () => {
     const ctx = await createProject(
       "runtime-collision",
