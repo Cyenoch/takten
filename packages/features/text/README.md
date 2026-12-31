@@ -170,6 +170,7 @@ world.add(npc, Typewriter, { duration: 1.5 });
   );
   ```
 
+- During play, visible labels get the frame's glyph budget first. Background warm-up uses the remainder. Loading another font preserves the cached glyphs of labels whose font, style and fallback chain are unaffected.
 - **Paragraphs of Chinese** need more space between lines than titles: `lineHeight: 1.45` instead of the default 1.25. The editor's preset `text/paragraph` has it.
 - **Scenes:** `await pixiText.warmUpScene(documents[file], zoom)` with `documents` from `@project/documents` does the same for every `Text2D` in a built scene, each with its own font, size, scale, outline and markup, and messages in the player's language. The fonts' subsets contain these characters already.
 - **Characters that only exist at run time**, such as names of players or chat, are in no list. If the font file has them, they are drawn when they first appear, at most 24 per frame, so they can come a few frames late; pass known ones, like the names in a room, to `warmUp`. A subset font only has what the build found: give its rule in `@takten/media` an `input` (`"gb2312"`, or files with the characters). A character that is in no font of the project is drawn with a system font and looks different.

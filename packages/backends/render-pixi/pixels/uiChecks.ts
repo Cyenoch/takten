@@ -1,3 +1,4 @@
+import { systemFont } from "@takten/text";
 import {
   Box,
   Image,
@@ -13,6 +14,7 @@ import {
 } from "@takten/ui";
 import { Effect } from "effect";
 
+import { PixiText } from "../src/text";
 import { withInterface } from "./checks";
 import { check, close, shots } from "./report";
 
@@ -344,7 +346,7 @@ async function retainedHud() {
 }
 
 async function glyphBudget() {
-  const scene = await withInterface();
+  const scene = await withInterface(1, { defaultFont: systemFont("system-ui, sans-serif") });
   const label = (value: string, top: number) =>
     Text(value, {
       position: "absolute",
@@ -362,7 +364,7 @@ async function glyphBudget() {
     .mount(() => [label(busy, 8), label("磁轨炮", 114), label("保留原武器[icon=check]", 197)]);
   async function read(name: string) {
     scene.frame();
-    const pixels = await scene.pixels();
+    const pixels = await scene.pixels("display");
     shots["ui-glyph-" + name] = pixels.png;
     const data = pixels.all();
     const ink = (top: number, count: number) =>
@@ -377,6 +379,7 @@ async function glyphBudget() {
   }
   const visible = (pixels: number) => pixels > 8;
   try {
+    await Effect.runPromise(scene.assets.whenLoaded());
     const initial = await read("cold");
     check(
       "a cold label shows the entire word and its inline icon together",
@@ -391,6 +394,14 @@ async function glyphBudget() {
       "all UI glyphs appear when the atlas catches up",
       !warm.waiting && warm.weapon.every(visible) && warm.button.every(visible),
       warm,
+    );
+    scene.assets.byPath("font", systemFont("Georgia, serif"));
+    await Effect.runPromise(scene.assets.whenLoaded());
+    const loaded = await read("unrelated-font");
+    check(
+      "loading an unrelated font keeps the current HUD visible on the first frame",
+      !loaded.waiting && loaded.weapon.every(visible) && loaded.button.every(visible),
+      loaded,
     );
     scene.render.resize(400, 300, 2);
     const resized = await read("resized");
@@ -410,8 +421,32 @@ async function glyphBudget() {
   }
 }
 
+async function warmUpWithHud() {
+  const scene = await withInterface();
+  try {
+    scene.app.get(UiApi).mount(() => Text("准备 Ready 123", { fontSize: 26, color: 0xffffff }));
+    const warm = Effect.runFork(scene.app.get(PixiText).warmUp("下一关", { font: 0, size: 16 }));
+    scene.frame();
+    const first = (await scene.pixels("display")).all();
+    const pending = scene.render.pending;
+    for (let i = 0; i < 12 && scene.render.pending; i++) scene.frame();
+    const settled = (await scene.pixels("display")).all();
+    const result = warm.pollUnsafe()?._tag;
+    const hasText = settled.some((channel, i) => i % 4 === 0 && channel > 80);
+    const diff = first.findIndex((channel, i) => channel !== settled[i]);
+    check(
+      "background warm-up leaves the first frame's glyph budget to the visible HUD",
+      pending && !scene.render.pending && result === "Success" && hasText && diff === -1,
+      { pending, result, hasText, diff },
+    );
+  } finally {
+    scene.dispose();
+  }
+}
+
 export const UI_SUITES = {
   "ui-glyph-budget": glyphBudget,
+  "ui-glyph-warm-up": warmUpWithHud,
   "ui-hud": retainedHud,
   "ui-clip": clipping,
   "ui-opacity": opacity,

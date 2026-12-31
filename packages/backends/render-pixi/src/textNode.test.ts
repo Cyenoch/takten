@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { assetsPlugin } from "@takten/assets";
+import { Assets, assetsPlugin } from "@takten/assets";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { defineI18n, i18nPlugin } from "@takten/i18n";
@@ -9,7 +9,7 @@ import {
   resolveEffectiveLocales,
 } from "@takten/i18n/compiler";
 import { screenCharacters } from "@takten/media/fonts";
-import { Text, textPlugin, type GlyphFace } from "@takten/text";
+import { systemFont, Text, textPlugin, type GlyphFace } from "@takten/text";
 import { Effect } from "effect";
 import { Texture, type Mesh, type MeshGeometry, type WebGLRenderer } from "pixi.js";
 
@@ -71,7 +71,7 @@ test("a moving zoom draws few sizes, and the exact one once it stands still", ()
   expect(sizes).toHaveLength(length);
 });
 
-test("characters warmed up ahead draw nothing new when their texts are shown", () => {
+test("warmed characters need no new paint or upload even after another font loads", async () => {
   let painted = 0;
   const context = {
     measureText: () => ({ width: 20 }),
@@ -91,7 +91,8 @@ test("characters warmed up ahead draw nothing new when their texts are shown", (
       () => undefined,
       () => PIXEL_RATIO,
     );
-  const text = buildTestApp(createApp().use(assetsPlugin).use(textPlugin())).get(Text);
+  const app = buildTestApp(createApp().use(assetsPlugin).use(textPlugin()));
+  const text = app.get(Text);
   const style = { font: 0, size: 16 };
   const screen = [
     "开始游戏",
@@ -115,6 +116,9 @@ test("characters warmed up ahead draw nothing new when their texts are shown", (
   expect(frames).toBeGreaterThan(1);
   expect(sent).toBe(frames);
   const before = painted;
+  const assets = app.get(Assets);
+  assets.byPath("font", systemFont("Georgia, serif"));
+  await Effect.runPromise(assets.whenLoaded());
   atlas.beginFrame();
   for (const label of screen) {
     node().draw(text.layout(label, style), { color: 0xffffff, outlineWidth: 2 }, 1, 0);
