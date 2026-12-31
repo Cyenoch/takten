@@ -19,5 +19,5 @@ P0 #09 · E1 · REQ-020, REQ-003, PAIN-005. PERF-004 applies to transparent batc
 ## 3. Adopt and verify
 
 - [ ] 3.1 Build a standalone playable 3D emitter example using the public registration and playback path. Trigger both 25-copy groups, cancel during a tail and replay after reset at low tier. Check all 50 visible copies and the reported submissions. (“Play two bursts through the example”)
-- [ ] 3.2 Migrate profile data, retire duplicated pools and copy clamps in adopted sources and regenerate docs. Replay all six existing VFX actions and compare Frostline burst loads, layer costs and unaffected event counts.
+- [ ] 3.2 Migrate profile data, retire duplicated pools and copy clamps in adopted sources and regenerate docs. Replay all six existing VFX actions and compare spatial burst loads, layer costs and unaffected event counts.
 - [ ] 3.3 Check and build the independent example for Web, WeChat and Douyin. Exercise WebGL2 and opt-in browser WebGPU through restore with interaction intact and compare headless hashes. Run `bun run check`, `bun run test` and strict OpenSpec validation.

@@ -8,7 +8,7 @@ Line of sight needs one bit and a projectile often needs one contact. Collecting
 
 - Add first-hit casts, obstruction checks and caller-owned overlap storage to the existing query service. Specify tie order, misses, initial penetration and overflow.
 - Preserve the full-result operations and editor preview. Measure allocations on both sides of the native boundary and separate query work from fixed-step costs.
-- Migrate single-result and boolean consumers, including Frostline, with the same filtering and committed-step behavior.
+- Migrate single-result and boolean consumers with the same filtering and committed-step behavior.
 
 ## Capabilities
 

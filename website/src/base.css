@@ -67,6 +67,9 @@ img {
     linear-gradient(90deg, #030820d9, #030820ad 36%, transparent 66%),
     linear-gradient(#02072299, transparent 24%, transparent 68%, #060a1ae6);
 }
+.view img {
+  image-rendering: pixelated;
+}
 .view img,
 .atmosphere canvas {
   flex: 0 0 100%;

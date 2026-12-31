@@ -20,7 +20,7 @@ Spatial effects can receive an already encoded picture, shifting midtones across
 
 ## Impact
 
-Depends on #04 `retain-spatial-view-resources` for attachment ownership and reporting. Render, the Pixi backend and build tools migrate camera effects, including Frostline weather, and update generated shader declarations and pixel fixtures together.
+Depends on #04 `retain-spatial-view-resources` for attachment ownership and reporting. Render, the Pixi backend and build tools migrate camera effects, including weather effects, and update generated shader declarations and pixel fixtures together.
 
 P0 #05 · B1–B2 · REQ-004, REQ-005, BUG-002, BUG-005, PERF-005. Shared checks cover BUG-001 and BUG-004 with #04. PAIN-006 and PERF-008 cover the layout and writer used here, with wider hot-path adoption in #16.
 

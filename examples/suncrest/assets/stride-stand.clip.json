@@ -1,7 +1,0 @@
-{
-  "model": {
-    "source": "ranger.voxel",
-    "clip": "Stand"
-  },
-  "loop": "loop"
-}

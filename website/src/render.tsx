@@ -8,8 +8,8 @@ for (const zh of [false, true]) {
     ? "Takten · 开源 TypeScript 游戏引擎"
     : "Takten · Open-source TypeScript game engine";
   const description = zh
-    ? "Takten 是开源的 2D 与 3D 游戏引擎。试玩 Suncrest，体验可视化编辑、动画混合与确定性回放。"
-    : "Explore the visual editor, animation blending and deterministic replays in Takten, an open-source 2D and 3D engine. Play Suncrest.";
+    ? "Takten 是开源的 2D 与 3D 游戏引擎。试玩 Cloudstep，体验可视化编辑、动画混合与确定性回放。"
+    : "Explore the visual editor, animation blending and deterministic replays in Takten, an open-source 2D and 3D engine. Play Cloudstep.";
   const html = renderToString(<Site zh={zh} />);
   await Bun.write(
     zh ? "website/dist/zh/index.html" : "website/dist/index.html",
@@ -17,7 +17,7 @@ for (const zh of [false, true]) {
 <html lang="${lang}"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title}</title><meta name="description" content="${description}">
-<meta property="og:title" content="${title}"><meta property="og:image" content="https://takten.dev/${games[0].id}.webp">
+<meta property="og:title" content="${title}"><meta property="og:image" content="https://takten.dev/${games[0].id}-game.png">
 <link rel="alternate" hreflang="en" href="https://takten.dev/">
 <link rel="alternate" hreflang="zh-CN" href="https://takten.dev/zh/">
 <link rel="icon" href="/icon.png"><link rel="stylesheet" href="/site.css">

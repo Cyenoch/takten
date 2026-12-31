@@ -19,4 +19,4 @@ Players need immediate movement against solid cover while an authoritative comma
 
 ## Impact
 
-Multiplayer P0. Extend `@takten/physics3d` and `@takten/physics3d-rapier`. Build on `add-nonallocating-spatial-queries` and exercise Frostline movement through the public service. Dynamic support, push interactions and combat policy stay with the full simulation.
+Multiplayer P0. Extend `@takten/physics3d` and `@takten/physics3d-rapier`. Build on `add-nonallocating-spatial-queries` and exercise controller movement through the public service. Dynamic support, push interactions and combat policy stay with the full simulation.

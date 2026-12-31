@@ -213,7 +213,7 @@ export function Site({ zh }: { zh: boolean }) {
               {games.map(({ id }, i) => (
                 <img
                   key={id}
-                  src={"/" + id + ".webp"}
+                  src={"/" + id + ".png"}
                   alt=""
                   draggable={false}
                   fetchPriority={i === 0 ? "high" : "low"}
@@ -277,7 +277,7 @@ export function Site({ zh }: { zh: boolean }) {
                   {...stylex.props(index === i && styles.selected)}
                   onClick={() => select(i)}
                 >
-                  <img src={"/" + id + ".webp"} alt="" draggable={false} />
+                  <img src={"/" + id + ".png"} alt="" draggable={false} />
                 </button>
               ))}
             </div>
@@ -368,7 +368,7 @@ export function Site({ zh }: { zh: boolean }) {
               >
                 <img
                   loading="lazy"
-                  src={"/" + g.id + "-game.webp"}
+                  src={"/" + g.id + "-game.png"}
                   alt={g.title + (zh ? " 游戏实景" : " gameplay")}
                   width="1280"
                   height="720"

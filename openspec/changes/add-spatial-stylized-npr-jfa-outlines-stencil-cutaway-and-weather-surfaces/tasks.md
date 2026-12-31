@@ -5,7 +5,7 @@
 
 ## 2. Thin Exterior Shadows and Depth-Normal Edge Ink
 
-- [x] 2.3 Render a two-pixel visible silhouette shadow from opaque surface coverage. Compare overlapping parts, opaque obstruction, cutouts, instances, rendering cost and actual Suncrest actors on both browser renderers.
+- [x] 2.3 Render a two-pixel visible silhouette shadow from opaque surface coverage. Compare overlapping parts, opaque obstruction, cutouts, instances, rendering cost and the original animated actor fixture on both browser renderers.
 - [ ] 2.2 Implement opt-in grazing-angle-compensated depth-normal Sobel/Roberts-Cross stylized ink edge detection sharing the unified depth-normal prepass.
 
 ## 3. Stylized Toon PBR & Dynamic Surface Weather (`WeatherSurface3D`)

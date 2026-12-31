@@ -16,6 +16,6 @@
 
 ## 3. Qualify actual game packages
 
-- [ ] 3.1 Audit Frostline startup imports, declared packages and retained navigation data. Remove proven redundant imports and use existing delivery settings for deferred payloads, snow textures and audio. Verify unchanged simulation and equivalent visual and loop behavior.
+- [ ] 3.1 Audit startup imports, declared packages and retained navigation data in maintained examples and build fixtures. Remove proven redundant imports and use existing delivery settings for deferred payloads, textures and audio. Verify unchanged simulation and equivalent visual and loop behavior.
 - [ ] 3.2 Run `takten check` and explicit `takten build` releases for Web, WeChat and Douyin. Reconcile every file, enforce applicable host limits and report distance to the 3.5 MiB main and 0.8 MiB audio targets independently.
 - [ ] 3.3 Exercise device readiness, offline recovery, backgrounding and memory pressure. Record unverified cases by host. Rehearse restoring the previous release and manifest together and run `bun run check`, `bun run test` and strict OpenSpec validation.

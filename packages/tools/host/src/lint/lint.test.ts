@@ -127,7 +127,7 @@ export default defineDatabase({ tables: { factions, units, constants } });
     const repoRoot = resolve(import.meta.dir, "../../../../..");
     const exampleDirs = [
       join(repoRoot, "examples/device-check"),
-      join(repoRoot, "examples/suncrest"),
+      join(repoRoot, "examples/cloudstep"),
     ];
 
     const allDiagnostics = await Effect.runPromise(

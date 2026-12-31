@@ -6,14 +6,14 @@ import { Effect } from "effect";
 
 import { editorDebugPlugin } from "../src/client/play/debug";
 
-/** What the editor's per-frame debug recording costs a frame of Suncrest, against the same game without it. */
-const SUNCREST = resolve(import.meta.dir, "../../../../examples/suncrest");
-const SCENE = "scenes/valley.scene";
+/** What the editor's per-frame debug recording costs a frame of Cloudstep, against the same game without it. */
+const CLOUDSTEP = resolve(import.meta.dir, "../../../../examples/cloudstep");
+const SCENE = "scenes/main.scene";
 
 const configure: NonNullable<TestGameOptions["configure"]> = (options, start) =>
   Effect.gen(function* () {
     // Not before the test game generated the modules that it imports.
-    const game = (yield* Effect.promise(() => import(resolve(SUNCREST, "src/main.ts")))) as {
+    const game = (yield* Effect.promise(() => import(resolve(CLOUDSTEP, "src/main.ts")))) as {
       readonly configure: NonNullable<TestGameOptions["configure"]>;
     };
     const platform = yield* Platform;
@@ -22,14 +22,14 @@ const configure: NonNullable<TestGameOptions["configure"]> = (options, start) =>
   });
 
 async function frameMs(withDebug: boolean): Promise<number> {
-  const game = await createTestGame(SUNCREST, {
+  const game = await createTestGame(CLOUDSTEP, {
     seed: 7,
     scene: SCENE,
     record: false,
     ...(withDebug && { configure }),
   });
   try {
-    // Warm up physics, navigation and JIT.
+    // Warm up physics and JIT.
     for (let i = 0; i < 60; i++) game.frame();
     const start = performance.now();
     for (let i = 0; i < FRAME_HISTORY; i++) game.frame();
@@ -47,6 +47,6 @@ for (let round = 0; round < 5; round++) {
 }
 overheads.sort((a, b) => a - b);
 console.log(
-  `editor debug recording: median ${(overheads[2] as number).toFixed(3)} ms per frame of suncrest ` +
+  `editor debug recording: median ${(overheads[2] as number).toFixed(3)} ms per frame of cloudstep ` +
     `(min ${(overheads[0] as number).toFixed(3)}, max ${(overheads[4] as number).toFixed(3)}; budget 0.2)`,
 );

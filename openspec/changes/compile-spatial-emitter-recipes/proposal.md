@@ -20,7 +20,7 @@ Two simultaneous bursts of 25 simple copies can exhaust a low-tier limit of 32 d
 
 ## Impact
 
-Depends on #04 `retain-spatial-view-resources` and #06 `add-lit-surfaces-and-cutaways`. Query contacts consume #07 `add-nonallocating-spatial-queries`. Migrate particle, spatial output, VFX profile and renderer consumers together. Prove adoption in an independent playable 3D example and use Frostline for load regression.
+Depends on #04 `retain-spatial-view-resources` and #06 `add-lit-surfaces-and-cutaways`. Query contacts consume #07 `add-nonallocating-spatial-queries`. Migrate particle, spatial output, VFX profile and renderer consumers together. Prove adoption in an independent playable 3D example and measure its burst loads.
 
 P0 #09 · E1 · REQ-020, REQ-003, PAIN-005. PERF-004 applies to transparent batch ordering.
 

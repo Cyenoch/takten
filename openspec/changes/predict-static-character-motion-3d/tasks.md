@@ -4,7 +4,7 @@
 
 - [x] 1.1 Extend the Physics3D contract and capability declaration with the committed static profile and immutable checkpoint. Document units, exclusions and lifetime. Reject missing placement, incompatible capsule shape, invalid inputs and collidable moving dependencies with entity and field context.
 - [x] 1.2 Factor planar integration, gravity, braking, landing and ceiling response into the common motion path. Verify placement beside cover, grounded placement, teleport velocity, the next eligible move, dash acceleration and braking against ordinary fixed steps.
-- [x] 1.3 Keep a single movement writer and migrate Frostline's per-actor settings through the public profile. Compare two actors switching between manual and navigation control and verify that one actor's dash cannot change another's acceleration.
+- [x] 1.3 Keep a single movement writer and configure per-actor settings through the public profile. Compare two actors switching between manual and navigation control and verify that one actor's dash cannot change another's acceleration.
 
 ## 2. Isolate provider state
 
