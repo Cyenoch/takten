@@ -1,4 +1,4 @@
-import type { EntityId } from "@takten/ecs";
+import { defineBlueprint, entry, type EntityId } from "@takten/ecs";
 import { Animations, animationPlugin, SkinnedMesh2D, spawnBone } from "@takten/animation";
 import { compileSkin } from "@takten/animation/documents";
 import type { PublishedAssets } from "@takten/build/runtime";
@@ -71,14 +71,14 @@ async function draw(
   return { scene, pixels: shown.all() };
 }
 
-function difference(a: Drawing, b: Drawing) {
+function difference(a: Drawing, b: Drawing, width = 400) {
   let most = 0;
   let where = 0;
   a.forEach((v, i) => {
     const d = Math.abs(v - (b[i] as number));
     if (d > most) [most, where] = [d, i >> 2];
   });
-  return { most, x: where % 400, y: Math.floor(where / 400) };
+  return { most, x: where % width, y: Math.floor(where / width) };
 }
 
 const published = async () =>
@@ -547,6 +547,7 @@ async function outlines() {
   await outlineOfKinds();
   await outlineOfGroup();
   await outlineInAtlas();
+  await outlineVariants();
   await outlineDraws();
 }
 
@@ -606,6 +607,70 @@ async function outlineOfGroup() {
     },
   );
   scene.dispose();
+}
+
+// Twenty vec4s exceed the batched sprite limit, so this sprite draws through MeshNode.
+const LARGE_OUTLINE = defineShader({
+  name: "outlineMesh",
+  uniforms: { uPalette: { type: "vec4[]", length: 20 } },
+  fragment: "vec4 effect(vec2 uv) { return source(uv) + uPalette[19]; }",
+  wgsl: "fn effect(uv: vec2<f32>) -> vec4<f32> { return source(uv) + uPalette[19]; }",
+});
+
+async function outlineVariants() {
+  const atlas = await published();
+  const outline = { color: 0x0000ff, width: 5 };
+  for (const dpr of DPRS) {
+    const capture = async (published?: PublishedAssets) => {
+      const { scene, pixels } = await draw(undefined, { dpr, published }, (s) => {
+        const e = s.sprite("ball.png", 320, 150, 90, 70);
+        s.world.setField(e, Transform2D, "rotation", 0.8);
+        s.world.add(e, Material, { shader: shaderHandle(s.assets, LARGE_OUTLINE) });
+        s.world.add(e, SpriteOutline, outline);
+      });
+      try {
+        const blueprint = defineBlueprint("disc", [
+          entry(Transform2D, { scaleX: 90 / 48, scaleY: 70 / 48, rotation: 0.8 }),
+          entry(Sprite, { texture: scene.assets.texture("ball.png") }),
+          entry(SpriteOutline, outline),
+        ]);
+        const portrait = (scene.render as PixiRender).acquirePrefabPortrait({
+          prefab: {
+            file: "disc.prefab",
+            root: 0,
+            partIds: ["disc"],
+            entities: [{ id: "disc", parent: -1, blueprint, references: [], relations: [] }],
+          },
+          width: 400,
+          height: 300,
+          padding: 90,
+          pixelRatio: dpr,
+          background: 0,
+          backgroundAlpha: 1,
+          // Use the disc's opaque bounds so the two portraits have identical framing.
+          opaqueBounds: () => ({ x: 3, y: 3, width: 42, height: 42 }),
+        });
+        try {
+          const output = scene.pixi.renderer()!.extract.pixels({ target: portrait.texture });
+          return { material: pixels, portrait: new Uint8ClampedArray(output.pixels) };
+        } finally {
+          portrait.release();
+        }
+      } finally {
+        scene.dispose();
+      }
+    };
+    const packed = await capture(atlas);
+    const source = await capture();
+    for (const path of ["material", "portrait"] as const) {
+      const diff = difference(packed[path], source[path], path === "portrait" ? 400 * dpr : 400);
+      const line = source[path].some((value, i) => i % 4 === 2 && value > 200);
+      check(`rotated ${path} outline @${dpr} matches its own file`, diff.most <= 2 && line, {
+        ...diff,
+        line,
+      });
+    }
+  }
 }
 
 async function outlineInAtlas() {

@@ -86,7 +86,7 @@ export function createSpriteSync(context: PixiSyncContext): PixiSync {
       sprite.tint = s.tint;
       sprite.alpha = s.alpha;
       sprite.blendMode = hasMaterial ? (BLENDS[blend.get(e)] ?? "normal") : "normal";
-      if (outlines.any) outlines.sprite(e, sprite, s, m, reach);
+      if (outlines.any) outlines.sprite(e, texture, s, m, reach);
       if (afterImages.any) afterImages.leave(e, sprite, s, m, reach);
     }
     outlines.endFrame();

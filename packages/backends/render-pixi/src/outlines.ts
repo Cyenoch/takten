@@ -3,13 +3,13 @@ import type { App } from "@takten/core";
 import type { Mat2d } from "@takten/math";
 import { Render, type MeshData } from "@takten/render";
 import { createOutlineOf, SpriteOutline, type Outline } from "@takten/sprite";
-import { MeshGeometry, Texture, type Sprite } from "pixi.js";
+import { MeshGeometry, Texture } from "pixi.js";
 
 import { ColorMesh, setFlash, swapBytes } from "./batchNodes";
 import { NodeMap, unitsOfLine } from "./drawn";
 import { Part, type DrawList } from "./drawList";
 
-type Shape = Pick<MeshData, "positions" | "uvs" | "indices">;
+type Shape = Pick<MeshData, "positions" | "uvs" | "indices"> & { readonly spriteOutline?: true };
 /** What the outline has in common with the component it belongs to. */
 type Drawn = Readonly<Record<"layer" | "zIndex" | "alpha", number>>;
 
@@ -48,6 +48,7 @@ export class OutlineNode {
     },
   ): void {
     const { geometry, mesh } = this;
+    mesh.spriteOutline = shape.spriteOutline === true;
     mesh.texture = texture;
     if (this.indices !== shape.indices) this.copyIndices(shape);
     const { positions, uvs } = geometry;
@@ -138,6 +139,59 @@ export class OutlineNode {
 
 const QUAD = new Uint32Array([0, 1, 2, 0, 2, 3]);
 
+function outlineQuad() {
+  return {
+    positions: new Float32Array(8),
+    uvs: new Float32Array(8),
+    indices: QUAD,
+    spriteOutline: true as const,
+  };
+}
+
+export function spriteOutlineQuad(
+  texture: Texture,
+  anchorX: number,
+  anchorY: number,
+  quad = outlineQuad(),
+) {
+  const {
+    orig: { width, height },
+    trim,
+  } = texture;
+  const minX = (trim?.x ?? 0) - anchorX * width;
+  const minY = (trim?.y ?? 0) - anchorY * height;
+  const maxX = minX + (trim?.width ?? width);
+  const maxY = minY + (trim?.height ?? height);
+  let left = minX,
+    right = maxX,
+    top = minY,
+    bottom = maxY;
+  if (trim) {
+    // OutlineNode samples from the first texel centre to the last. Map each cropped
+    // margin back through that original span so trimming never stretches the outline.
+    const pixel = 1 / texture.source.resolution;
+    if (trim.width > pixel) {
+      const scale = pixel / (width - pixel);
+      left += trim.x * scale;
+      right -= (width - trim.x - trim.width) * scale;
+    }
+    if (trim.height > pixel) {
+      const scale = pixel / (height - pixel);
+      top += trim.y * scale;
+      bottom -= (height - trim.y - trim.height) * scale;
+    }
+  }
+  const { positions, uvs } = quad;
+  for (let i = 0; i < 4; i++) {
+    const atLeft = i === 0 || i === 3;
+    positions[2 * i] = atLeft ? left : right;
+    positions[2 * i + 1] = i < 2 ? top : bottom;
+    uvs[2 * i] = (atLeft ? minX : maxX) / width + anchorX;
+    uvs[2 * i + 1] = (i < 2 ? minY : maxY) / height + anchorY;
+  }
+  return quad;
+}
+
 /** Draws the `SpriteOutline`s of what a sync shows. It calls `begin`, then `sprite` or `mesh` after showing a node, then `endFrame`. */
 export class Outlines {
   private readonly nodes = new NodeMap(() => new OutlineNode());
@@ -146,11 +200,7 @@ export class Outlines {
   private readonly outlines;
   private readonly outlineOf: (e: EntityId, out: Outline) => boolean;
   private readonly outline: Outline = { color: 0, alpha: 1, width: 0 };
-  private readonly quad = {
-    positions: new Float32Array(8),
-    uvs: new Float32Array(8),
-    indices: QUAD,
-  };
+  private readonly quad = outlineQuad();
 
   constructor(
     private readonly app: App,
@@ -165,39 +215,15 @@ export class Outlines {
     this.any = this.outlines.count() > 0;
   }
 
-  sprite(e: EntityId, sprite: Sprite, drawn: Drawn, m: Readonly<Mat2d>, reach: number): void {
+  sprite(
+    e: EntityId,
+    texture: Texture,
+    drawn: Drawn & { readonly anchorX: number; readonly anchorY: number },
+    m: Readonly<Mat2d>,
+    reach: number,
+  ): void {
     if (!this.any || !this.outlineOf(e, this.outline)) return;
-    const { texture, anchor } = sprite;
-    const { minX, minY, maxX, maxY } = sprite.visualBounds;
-    const { width, height } = texture.orig;
-    const { trim } = texture;
-    let left = minX,
-      right = maxX,
-      top = minY,
-      bottom = maxY;
-    if (trim) {
-      // OutlineNode samples from the first texel centre to the last. Map each cropped
-      // margin back through that original span so trimming never stretches the outline.
-      const pixel = 1 / texture.source.resolution;
-      if (trim.width > pixel) {
-        const scale = pixel / (width - pixel);
-        left += trim.x * scale;
-        right -= (width - trim.x - trim.width) * scale;
-      }
-      if (trim.height > pixel) {
-        const scale = pixel / (height - pixel);
-        top += trim.y * scale;
-        bottom -= (height - trim.y - trim.height) * scale;
-      }
-    }
-    const { positions, uvs } = this.quad;
-    for (let i = 0; i < 4; i++) {
-      const atLeft = i === 0 || i === 3;
-      positions[2 * i] = atLeft ? left : right;
-      positions[2 * i + 1] = i < 2 ? top : bottom;
-      uvs[2 * i] = (atLeft ? minX : maxX) / width + anchor.x;
-      uvs[2 * i + 1] = (i < 2 ? minY : maxY) / height + anchor.y;
-    }
+    spriteOutlineQuad(texture, drawn.anchorX, drawn.anchorY, this.quad);
     this.show(e, this.quad, texture, drawn, m, reach, e);
   }
 
@@ -237,7 +263,6 @@ export class Outlines {
     const render = this.app.get(Render);
     const units = unitsOfLine(render, layer, width);
     const node = this.nodes.get(entitySlot(e));
-    node.mesh.spriteOutline = shape === this.quad;
     node.update(shape, texture, m, units);
     node.mesh.alpha = alpha * opacity;
     setFlash(node.mesh, swapBytes(((color << 8) | 0xff) >>> 0));

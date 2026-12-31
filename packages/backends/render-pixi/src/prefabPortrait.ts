@@ -1,7 +1,7 @@
 import type { AssetStatus } from "@takten/assets";
 import type { App } from "@takten/core";
 import type { AnyDataComponentDef, ReadonlyFixedArrayView } from "@takten/ecs";
-import { mat2d, WHITE, type Mat2d } from "@takten/math";
+import { mat2d, type Mat2d } from "@takten/math";
 import {
   addPositionsToBounds,
   addRectToBounds,
@@ -82,8 +82,8 @@ import { clearColor } from "./compositor";
 import { isBatchedSpriteShader } from "./customUniforms";
 import { flip, Part, place } from "./drawList";
 import { globalUboOf } from "./globalUbo";
-import { MeshNode } from "./meshNode";
-import { OutlineNode } from "./outlines";
+import { MeshNode, spriteQuad } from "./meshNode";
+import { OutlineNode, spriteOutlineQuad } from "./outlines";
 import { ShadedSprite } from "./shadedSprites";
 import type { TextureFilter } from "./textures";
 
@@ -109,8 +109,6 @@ const SHAPE_DEFS: readonly AnyDataComponentDef[] = [
   Line2D as AnyDataComponentDef,
   Mesh2D as AnyDataComponentDef,
 ];
-const QUAD_UVS = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
-const QUAD_INDICES = new Uint32Array([0, 1, 2, 0, 2, 3]);
 
 export interface PrefabPortraitHandle extends PrefabPortraitBaseHandle {
   readonly texture: RenderTexture;
@@ -147,29 +145,6 @@ interface PixiCacheEntry extends PortraitCacheEntryBase {
   needsRerender: boolean;
   readonly rerenderOptions: NormalizedPortraitOptions;
   readonly rerenderOverrides: PrefabOverrides | undefined;
-}
-
-function spriteQuadMesh(texture: Texture, anchorX: number, anchorY: number): MeshData {
-  const { orig, trim } = texture;
-  const origW = orig.width;
-  const origH = orig.height;
-  const trimX = trim ? trim.x : 0;
-  const trimY = trim ? trim.y : 0;
-  const quadW = trim ? trim.width : origW;
-  const quadH = trim ? trim.height : origH;
-  const x0 = trimX - anchorX * origW;
-  const y0 = trimY - anchorY * origH;
-  const u0 = trim && origW > 0 ? trimX / origW : 0;
-  const v0 = trim && origH > 0 ? trimY / origH : 0;
-  const u1 = trim && origW > 0 ? (trimX + quadW) / origW : 1;
-  const v1 = trim && origH > 0 ? (trimY + quadH) / origH : 1;
-  return {
-    positions: new Float32Array([x0, y0, x0 + quadW, y0, x0 + quadW, y0 + quadH, x0, y0 + quadH]),
-    uvs: trim ? new Float32Array([u0, v0, u1, v0, u1, v1, u0, v1]) : QUAD_UVS,
-    indices: QUAD_INDICES,
-    colors: undefined,
-    color: WHITE,
-  };
 }
 
 function resolveShapeMesh(
@@ -486,7 +461,7 @@ function buildSceneItems(
               );
               const outlineNode = new OutlineNode();
               outlineNode.update(
-                spriteQuadMesh(texture, anchorX, anchorY),
+                spriteOutlineQuad(texture, anchorX, anchorY),
                 texture,
                 mFlip,
                 padOutline,
@@ -529,7 +504,7 @@ function buildSceneItems(
                 });
               } else {
                 const node = new MeshNode();
-                const quad = spriteQuadMesh(texture, anchorX, anchorY);
+                const quad = spriteQuad(texture, anchorX, anchorY);
                 node.update([1], () => quad);
                 node.draw(texture, TextureWrap.Clamp, TextureWrap.Clamp, tint, alpha, customArg);
                 node.mesh.blendMode = blend;
