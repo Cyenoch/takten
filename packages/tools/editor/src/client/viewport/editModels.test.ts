@@ -3,16 +3,98 @@ import { animationPlugin, Animations } from "@takten/animation";
 import { Assets, assetsPlugin, type AssetRegistry } from "@takten/assets";
 import { buildApp, createApp } from "@takten/core";
 import { runTest } from "@takten/core/testing";
+import { Model3D, VisibilityRange3D } from "@takten/graphics3d";
+import { ComponentRegistry, compileScene, decodeDocument, resolveDocument } from "@takten/scene";
 import type { SessionStatus } from "@takten/session/client";
-import { transformPlugin } from "@takten/transform";
+import { Transform3D, transformPlugin } from "@takten/transform";
 import { Effect } from "effect";
 import type { EditorService } from "../editor";
 import { Store } from "../store";
+import { clearDocumentViewFlags, soloEntityVisibility, visibilityGroupOf } from "../tree";
+import { editModelRequests } from "./assetResolver";
 import { EditModels } from "./editModels";
 
 const model = "actor.glb";
 const clip = "wave.clip.json";
 const part = (hash: string) => `${model}.parts/${hash}/0.bin`;
+
+test("a cold group loads a shared model once and defers only excluded display models", async () => {
+  const file = "scenes/shop.scene";
+  const registry = new ComponentRegistry()
+    .register(Transform3D)
+    .register(Model3D, {
+      fields: {
+        source: { asset: "model3d", inSteps: false },
+        skin: { asset: "model3d", inSteps: false },
+      },
+    })
+    .register(VisibilityRange3D, { fields: { base: { asset: "model3d", inSteps: false } } });
+  const member = (chunk: string, source: string) => ({
+    Model3D: { source },
+    VisibilityRange3D: { chunk },
+  });
+  const scene = decodeDocument(
+    {
+      entities: {
+        front: {},
+        back: {},
+        a: member("front", "oak.glb"),
+        b: member("front", "oak.glb"),
+        c: member("back", "oak.glb"),
+        gallery: { domain: "presentation", Transform3D: {} },
+        d: {
+          Transform3D: {},
+          Model3D: { source: "remote.glb" },
+          presentation: { components: { VisibilityRange3D: { chunk: "gallery" } } },
+        },
+        e: {
+          Model3D: { source: "exact.glb" },
+          VisibilityRange3D: { chunk: "back", base: "coarse.glb", deviation: 0.1 },
+        },
+      },
+    },
+    file,
+    registry,
+  );
+  const documents = new Map([[file, scene]]);
+  const resolved = resolveDocument(documents, registry, file);
+  const calls: string[] = [];
+  const editor = {
+    connection: new Store({ data: new Map(), assets: [], status: drafts() }),
+    service: {
+      requestJson: async (_method: string, _path: string, body: { model: string }) => {
+        calls.push(body.model);
+        return response("a", 1);
+      },
+    },
+  };
+  const models = new EditModels(editor as unknown as EditorService, () => {});
+  try {
+    await runTest(
+      Effect.gen(function* () {
+        const app = yield* buildApp(createApp({ maxEntities: 12 }).use(assetsPlugin));
+        const assets = app.get(Assets) as AssetRegistry;
+        assets.setLoader("model3d", { load: (path) => models.text(path)!, unload() {} });
+        const resolve = (kind: string, path: string, deferred?: boolean) =>
+          assets.byPath(kind, path, deferred);
+        soloEntityVisibility(file, resolved, "a", "group");
+        const waiting = new Set<string>();
+        const resolveAsset = editModelRequests(resolved, resolve, waiting);
+        compileScene(file, { documents, registry, mergedPreview: true, resolveAsset });
+        yield* assets.whenLoaded();
+        expect(calls).toEqual(["oak.glb"]);
+        expect(visibilityGroupOf(resolved, "d")).toBe("gallery");
+        soloEntityVisibility(file, resolved, "b", "group");
+        editModelRequests(resolved, resolve, waiting);
+        yield* assets.whenLoaded();
+        expect(calls.sort()).toEqual(["coarse.glb", "oak.glb", "remote.glb"]);
+      }),
+    );
+  } finally {
+    models.dispose();
+    clearDocumentViewFlags(file);
+  }
+});
 
 function drafts(
   sourceDrafts: Record<string, string> = {},

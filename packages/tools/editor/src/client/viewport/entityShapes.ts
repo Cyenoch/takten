@@ -131,6 +131,7 @@ export class EntityShapes {
       readonly outlines: readonly EntityOutline[];
       readonly icons: readonly EntityIcon[];
     },
+    private readonly mode: "edit" | "play" = "edit",
     private readonly canvasView?: View2D,
   ) {}
 
@@ -145,6 +146,7 @@ export class EntityShapes {
       this.instance,
       this.document,
       this.known,
+      this.mode,
       camera,
     );
   }
@@ -445,7 +447,8 @@ export class EntityShapes {
   }
 
   isVisible(id: string): boolean {
-    if (!isViewportVisible(this.currentFile(), this.document(), id)) return false;
+    if (!isViewportVisible(this.currentFile(), this.document(), id, this.mode === "play"))
+      return false;
     if (!this.render.screenLayersHidden) return true;
     const entity = this.entity(id);
     const [part] = entity === undefined ? [] : this.render.drawnPartsOf(entity);
@@ -453,7 +456,7 @@ export class EntityShapes {
   }
 
   isEligible(id: string): boolean {
-    return isViewportEditable(this.currentFile(), this.document(), id);
+    return isViewportEditable(this.currentFile(), this.document(), id, this.mode === "play");
   }
 
   private get render() {

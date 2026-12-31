@@ -18,6 +18,7 @@ import { affine3D } from "@takten/math";
 import { view3D, type SpatialPick, type SpatialRender } from "@takten/render";
 
 import type { EditorService } from "../editor";
+import { clearDocumentViewFlags, soloEntityVisibility } from "../tree";
 import { SpatialSelection } from "./spatialPick";
 
 const view = view3D({
@@ -65,6 +66,41 @@ test("a handle picked while a surface read is pending wins, even with the same s
   expect(other.spawn()).toBe(box);
   await selection.pick(spatial, view, other, 100, 100, false, () => "unrelated");
   expect(calls).toHaveLength(2);
+
+  const file = editor.ui.state.file!;
+  const resolved = {
+    entities: new Map(
+      ["box", "other"].map((id) => [
+        id,
+        {
+          id,
+          parent: null,
+          components: { Primitive3D: {}, VisibilityRange3D: { chunk: id } },
+          inherited: null,
+        },
+      ]),
+    ),
+  };
+  try {
+    const previous = selection.pick(spatial, view, world, 100, 100, false, () => "box");
+    soloEntityVisibility(file, resolved, "other", "group");
+    await previous;
+    expect(calls).toHaveLength(2);
+    const miss = selection.pick(
+      { ...spatial, pick: async () => ({ kind: "miss" }) },
+      view,
+      world,
+      100,
+      100,
+      false,
+      () => undefined,
+    );
+    soloEntityVisibility(file, resolved, "box", "group");
+    await miss;
+    expect(calls).toHaveLength(2);
+  } finally {
+    clearDocumentViewFlags(file);
+  }
 });
 
 test("a displayed light selects the authored part and a delayed hit cannot cross scene visits", async () => {
@@ -123,6 +159,9 @@ test("a displayed light selects the authored part and a delayed hit cannot cross
   expect(sourceOfPresentation(app, entity)).toBeUndefined();
   await pick();
   expect(calls).toEqual([["placed/light"], ["sky"]]);
+  const locked = new SpatialSelection(editor, (id) => id !== "sky");
+  await locked.pick(spatial, view, app.world, 30, 30, false, () => "game", app);
+  expect(calls).toHaveLength(2);
   const delayed = pick();
   enterScene(app, file);
   app.frame(0);
