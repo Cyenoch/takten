@@ -1,7 +1,6 @@
 import { detSin } from "@takten/math";
 import { Application, Sprite, Texture } from "pixi.js";
 
-// The overlay and both covers share the same artwork coordinates and CSS crop.
 export async function atmosphere(host: HTMLElement, signal: AbortSignal) {
   const app = new Application();
   await app.init({

@@ -26,7 +26,7 @@ See `proposal.md` for motivation. Verified bottlenecks in the current codebase:
 
 ### Pooled low-allocation pick staging and instanced ID rendering
 
-- Capture the first displayed picture by default. A game can set `pixiRender({ spatialPicking: false })` to skip display snapshots and implicit selection warmup. Explicit model pass requests still apply. Suncrest enables picking in development builds for the viewport, editor Play and the Web play host.
+- Capture the first displayed picture by default. A game can set `pixiRender({ spatialPicking: false })` to skip display snapshots and implicit selection warmup. Explicit model pass requests still apply. Exercise picking in the viewport, editor Play and the Web play host.
 - Each display can reuse the previous picture's numeric storage after its last reader releases it. Keep world and joint transforms at Three's original precision and instance data at attribute precision. Reuse capacity for a stable view. Resource pins, camera snapshots and publication belong to the picture.
 - **Single-draw instanced picking**:
   - Instead of looping `for (let i = 0; i < count; i++) new Mesh(...)` in `buildSelection()`, attach a single `InstancedBufferAttribute` `tkPickId` (`vec3`, normalized RGB of each instance's 24-bit entity ID) + existing `instanceMatrix` and optional `tkCoverage` onto a pooled `InstancedMesh` proxy using one shared instanced ID material (GLSL `onBeforeCompile` / WGSL TSL node outputting `vTkPickId` directly).

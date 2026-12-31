@@ -1,15 +1,12 @@
 export const games = [
   {
-    id: "suncrest",
-    title: "Suncrest",
-    genre: ["3D battle royale", "3D 体素大逃杀"],
+    id: "cloudstep",
+    title: "Cloudstep",
+    genre: ["2D platformer", "2D 平台跳跃"],
     description: [
-      "Drop into the sunlit Hydro Basin against 31 rivals. Track gunfire, take high ground across terraced waterworks and outlast the closing ring.",
-      "空降阳光明媚的水利盆地，迎战 31 名对手。循枪声辨位，抢占梯田与水利高地，在缩圈前突围。",
+      "Leap between floating islands, slash past the hornet and ride a moving platform to the gate above the clouds.",
+      "跃过浮岛，挥剑击退黄蜂，搭升降台抵达云端大门。",
     ],
-    features: [
-      "Skeletal blending, 3D navigation and spatial audio",
-      "骨骼动画混合、3D 寻路与空间音频",
-    ],
+    features: ["Buffered jumps, moving platforms and checkpoints", "跳跃缓冲、移动平台与存档点"],
   },
 ] as const;

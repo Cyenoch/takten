@@ -8,6 +8,7 @@ const out = "website/dist";
 const styles = editorStyles({ src: import.meta.dir, reset: join(import.meta.dir, "base.css") });
 await rm(out, { recursive: true, force: true });
 await cp("website/covers", out, { recursive: true });
+await cp("examples/cloudstep/assets/horizon.png", out + "/cloudstep.png");
 await Bun.write(join(out, ".assetsignore"), "play/.*.publish.lock\n");
 await cp("docs/images/editor.png", out + "/editor.png");
 await cp("packages/tools/desktop/assets/takten.iconset/icon_128x128.png", out + "/icon.png");

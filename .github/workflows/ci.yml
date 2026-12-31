@@ -10,7 +10,6 @@ permissions:
   contents: read
 
 env:
-  PAIRED_WEB_TEST: examples/suncrest/src/paired.test.ts
   PAIRED_CLI_TEST: packages/tools/cli/tests/roomDev.test.ts
 
 concurrency:
@@ -61,8 +60,12 @@ jobs:
         run: |
           bun packages/backends/physics3d-rapier/bench/window.ts 100
           bun packages/backends/physics3d-rapier/bench/memory.ts
-      - name: Measure spatial profiling overhead without parallel test workers
-        run: NODE_ENV=production bun packages/features/debug/bench/spatial.bench.ts
+      - name: Measure visibility and profiling overhead without parallel test workers
+        env:
+          NODE_ENV: production
+        run: |
+          bun packages/features/camera/bench/visibility.bench.ts
+          bun packages/features/debug/bench/spatial.bench.ts
 
   test-workspace:
     name: Test workspace (${{ matrix.shard }})
@@ -91,7 +94,6 @@ jobs:
       - name: Test workspace shard ${{ matrix.shard }}
         run: >-
           bun scripts/test.ts --partition=workspace --shard=${{ matrix.shard }}
-          --path-ignore-patterns="**/$PAIRED_WEB_TEST"
           --path-ignore-patterns="**/$PAIRED_CLI_TEST"
 
   test-paired-web:
@@ -121,7 +123,7 @@ jobs:
       - name: Run paired rooms on Mesa
         run: |
           export BUN_CHROME_PATH="$PWD/.github/chromium-mesa.sh"
-          xvfb-run -a bun scripts/test.ts --partition=workspace --parallel=1 "./$PAIRED_WEB_TEST" "./$PAIRED_CLI_TEST"
+          xvfb-run -a bun scripts/test.ts --partition=workspace --parallel=1 "./$PAIRED_CLI_TEST"
 
   test-editor:
     name: Test editor & effect-check

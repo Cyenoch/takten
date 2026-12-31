@@ -1,7 +1,0 @@
-{
-  "model": {
-    "source": "ranger.voxel",
-    "clip": "PlateAim"
-  },
-  "loop": "loop"
-}

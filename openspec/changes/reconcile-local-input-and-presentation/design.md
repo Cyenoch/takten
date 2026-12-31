@@ -139,6 +139,6 @@ For each corrected root, at the same display instant set `E = oldShown - newBare
 
 ## Migration Plan
 
-**Subtraction ledger.** Migrate Frostline's input, trigger and grenade preview, camera, actor attachments, audio and HUD to the bound actor. Retire duplicate device sampling, repeated projection math, first-slot shortcuts, double interpolation and simultaneous online ECS and network cue playback. Keep offline events entering the same presentation dispatcher.
+**Subtraction ledger.** Bind local input, trigger and grenade preview, camera, actor attachments, audio and HUD to the bound actor. Retire duplicate device sampling, repeated projection math, first-slot shortcuts, double interpolation and simultaneous online ECS and network cue playback. Keep offline events entering the same presentation dispatcher.
 
 **Revert boundary.** Drain the affected profile, close its subscriptions and restore the matching command and Self layouts, model, game bindings and presentation sampling together. Discard old predictions, clock samples, cues and view history. Reconnect with a fresh baseline.

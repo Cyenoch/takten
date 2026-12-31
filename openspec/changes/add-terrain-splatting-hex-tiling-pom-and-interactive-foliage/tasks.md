@@ -1,7 +1,7 @@
 ## 0. Managed material sampling
 
 - [ ] 0.1 Support an explicit-gradient, linear material layer input in the spatial compiler and both renderer backends. Verify filtering, channel integrity, resource accounting and release with real pixels.
-- [ ] 0.2 Use the managed layers in Suncrest terrain for authored surface normals, weathering and material transitions. Compare near, distant and oblique views on WebGL2 and WebGPU.
+- [ ] 0.2 Use the managed layers in a spatial terrain fixture for authored surface normals, weathering and material transitions. Compare near, distant and oblique views on WebGL2 and WebGPU.
 - [ ] 0.3 Preserve independent sRGB and alpha in spatial maps. Verify low and zero alpha, wrap and filter behaviour, shared mip storage, device recovery and release on both web backends.
 
 ## 1. Multi-Layer Terrain Splatting, Triplanar Cliffs & Contact Blending

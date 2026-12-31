@@ -20,5 +20,5 @@ P0 #05 · B1–B2 · REQ-004, REQ-005, BUG-002, BUG-005, PERF-005. Shared checks
 
 - [ ] 3.1 Implement fixed and adaptive sizing and report the timing source. Verify 8/60 sample thresholds, 30-frame cooldown, pause and focus exclusions, 4.2 MP cap and unchanged logical ray and label bounds. (“High density and adaptation”)
 - [ ] 3.2 Negotiate target samples and depth strategy. Request 4× with two consumers, verify actual samples, a single color resolve when needed, held cadence and transparent edges after device recovery. (“Resolve before reading”)
-- [ ] 3.3 Migrate Frostline weather and remove redundant transfer and planar reconstruction. Refresh generated docs and shader exports. Compare preview, CLI and MCP captures with game output, including planar Lampwright and applicable Eggsplode effects.
+- [ ] 3.3 Exercise weather effects and remove redundant transfer and planar reconstruction. Refresh generated docs and shader exports. Compare preview, CLI and MCP captures with game output, including planar Lampwright and applicable Eggsplode effects.
 - [ ] 3.4 Build Web, WeChat and Douyin, exercise WebGL2 and opt-in browser WebGPU separately, and record high-DPR JS p95 against 7.5 ms on the controlled trace. Compare hashes under scale changes. Run `bun run check`, `bun run test` and strict OpenSpec validation.

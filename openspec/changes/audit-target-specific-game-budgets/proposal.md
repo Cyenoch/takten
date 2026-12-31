@@ -20,7 +20,7 @@ A Web bundle cannot establish whether either mini game fits its package limits. 
 
 ## Impact
 
-P0 Wave 1, change 12, H1 and H2, after change 01. PERF-003 and PAIN-002 drive the audit. REQ-038, PAIN-003 and BUG-004 supply the feature, assembly and texture evidence shared with changes 20 and 04. Build, tools-host, media, CLI, MCP and Frostline use the same inputs.
+P0 Wave 1, change 12, H1 and H2, after change 01. PERF-003 and PAIN-002 drive the audit. REQ-038, PAIN-003 and BUG-004 supply the feature, assembly and texture evidence shared with changes 20 and 04. Build, tools-host, media, CLI, MCP and the examples use the same inputs.
 
 ## Non-Goals
 

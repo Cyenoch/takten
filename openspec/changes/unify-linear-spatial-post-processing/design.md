@@ -98,6 +98,6 @@ Low-end quantization is most visible near black. Compare encoded values with a h
 
 ## Migration Plan
 
-**Subtraction ledger.** Replace the early spatial encode and quality-based reinterpretation with the final graph writer. Replace camera-only custom lookup and Frostline weather's per-frame parameter packing with entry bindings. Remove redundant gamma and ground-plane reconstruction from migrated weather shaders. Keep planar effects on their declared transfer contract. #06 retires the aperture camera.
+**Subtraction ledger.** Replace the early spatial encode and quality-based reinterpretation with the final graph writer. Replace camera-only custom lookup and per-frame weather parameter packing with entry bindings. Remove redundant gamma and ground-plane reconstruction from migrated weather shaders. Keep planar effects on their declared transfer contract. #06 retires the aperture camera.
 
 Version authoring entries, migrate camera documents and post sources in one command transaction, regenerate shader exports, fixtures and docs, and run the renderer, editor, CLI and MCP audit paths. Verify shared planar effects in Lampwright and applicable Eggsplode calls. Revert at the last #04-compatible generation by restoring renderer, source documents, compiled programs, target descriptors and any affected checkpoint baselines together.

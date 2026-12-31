@@ -2,7 +2,7 @@
 
 ## Context
 
-H1 and H2 address PERF-003, PAIN-002, PAIN-003, REQ-038 and BUG-004. The audited Web total was 18,891,846 bytes with 11,187,916 in main. `examples/frostline/takten.json` declares a Web target and separate solver placements for both mini games. `packages/tools/build/src/audit.ts` normally audits Web and declared mini games. Selecting both mini games explicitly is essential for this workload.
+H1 and H2 address PERF-003, PAIN-002, PAIN-003, REQ-038 and BUG-004. The audited Web total was 18,891,846 bytes with 11,187,916 in main. That historical project used a Web target and separate solver placements for both mini games. `packages/tools/build/src/audit.ts` normally audits Web and declared mini games. Selecting both mini games explicitly is essential for this workload.
 
 ## Goals / Non-Goals
 
@@ -94,4 +94,4 @@ An overage can occur in a candidate that never publishes. Retain bounded evidenc
 
 ## Migration Plan
 
-Run normal check and explicit builds for all three Frostline targets. Trim proven unreachable startup imports and move eligible deferred code or assets to existing legal local packages. Exercise reduced snow base textures with tiled detail and configured audio delivery. Require each mini game to meet its applicable limits. Track 3.5 MiB main and 0.8 MiB audio as follow-up optimization targets. Replace duplicated totals and inferred target estimates with staged evidence. Keep handwritten speaker entries until change 20. Revert the accepted release, configuration, tool reports and matching manifests together if startup or identity regresses.
+Run normal check and explicit builds for Web, WeChat and Douyin on maintained examples and the code-splitting fixture. Trim proven unreachable startup imports and move eligible deferred code or assets to existing legal local packages. Exercise reduced base textures with tiled detail and configured audio delivery. Require each mini game to meet its applicable limits. Track 3.5 MiB main and 0.8 MiB audio as follow-up optimization targets. Replace duplicated totals and inferred target estimates with staged evidence. Keep handwritten speaker entries until change 20. Revert the accepted release, configuration, tool reports and matching manifests together if startup or identity regresses.

@@ -62,7 +62,7 @@ A predicted sweep is transferable once, with the same collider definition, origi
 
 ### Qualify the public path
 
-Use an independent committed character as the reference. Frostline's initial test uses radius 0.44 m, half-height 0.38 m, skin 0.016 m, snap 0.12 m, gravity −18 m/s² and 60 Hz. Take the values from the authored profile at runtime. Compare 10,000 steps with seeded 1–16 step suffixes, alternating distant origins and reversing at cover. Require matching discrete decisions, no sustained directional drift, p99 position error at most 1 cm and a warmed 12-step cost of p95 ≤1 ms and p99 ≤2 ms on the documented mid-tier target. Record per-host setup, native bytes, peak temporary use, timings and live counts. These are qualification targets.
+Use an independent committed character as the reference. The initial prediction test uses radius 0.44 m, half-height 0.38 m, skin 0.016 m, snap 0.12 m, gravity −18 m/s² and 60 Hz. Take the values from the authored profile at runtime. Compare 10,000 steps with seeded 1–16 step suffixes, alternating distant origins and reversing at cover. Require matching discrete decisions, no sustained directional drift, p99 position error at most 1 cm and a warmed 12-step cost of p95 ≤1 ms and p99 ≤2 ms on the documented mid-tier target. Record per-host setup, native bytes, peak temporary use, timings and live counts. These are qualification targets.
 
 ## Risks / Trade-offs
 

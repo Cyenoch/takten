@@ -4,7 +4,7 @@
 
 - [x] 1.1 Reuse per-view numeric pick storage after publication and outstanding reads release it. Test 120 frames without picks, held targets, discarded frames and delayed reads.
 - [ ] 1.2 Replace exploded per-instance meshes in `pick.ts#buildSelection()` with single-draw instanced picking using a per-instance `tkPickId` RGB attribute and shared instanced ID material on WebGL2 and WebGPU, and preserve custom `@spatial` shader alpha-cutoff masks during picking. Verify with 500-instance batch picking and custom-shader cutout-hole pixel checks (“Picking inside a 500-instance batch and custom masked surface”).
-- [x] 1.3 Allow games to disable display pick snapshots explicitly. Verify first-frame picking by default, editor selection, overlay exclusion and the Suncrest release path.
+- [x] 1.3 Allow games to disable display pick snapshots explicitly. Verify first-frame picking by default, editor selection, overlay exclusion and a release build with display picking disabled.
 
 ## 2. Opaque textured wall interior occlusion and scratch-pooled culling
 
