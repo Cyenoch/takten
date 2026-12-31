@@ -21,6 +21,7 @@ import { ColorMesh } from "./batchNodes";
 import type { Drawable } from "./device";
 import { Part, place, type DrawList } from "./drawList";
 import { FadingGroup } from "./groupFade";
+import { uploadGeometry } from "./instances";
 import { SURFACE_VERTEX, surfaceFragment } from "./lightShaders";
 import { createGlobalUniformGroup, globalUboOf } from "./globalUbo";
 import { meshUniforms } from "./meshNode";
@@ -76,10 +77,10 @@ function shapeOf(node: Sprite | ColorMesh): Shape {
     corners[6] = minX;
     corners[7] = maxY;
     const { width, height } = texture.orig;
-    for (let i = 0; i < 8; i += 2) {
-      shares[i] = (corners[i] as number) / width + anchor.x;
-      shares[i + 1] = (corners[i + 1] as number) / height + anchor.y;
-    }
+    shares[0] = shares[6] = corners[0]! / width + anchor.x;
+    shares[1] = shares[3] = corners[1]! / height + anchor.y;
+    shares[2] = shares[4] = corners[2]! / width + anchor.x;
+    shares[5] = shares[7] = corners[5]! / height + anchor.y;
     return spriteShape;
   }
   return node.geometry;
@@ -253,8 +254,8 @@ class Run {
   }
 
   end(): void {
-    this.vertices.data = this.data.subarray(0, this.vertexCount * STRIDE);
-    this.triangles.data = this.indices.subarray(0, this.indexCount);
+    uploadGeometry(this.vertices, this.data, this.vertexCount * STRIDE);
+    uploadGeometry(this.triangles, this.indices, this.indexCount);
     setTexture(this.shader, "uTexture", this.texture ?? Texture.EMPTY.source);
     setTexture(this.shader, "uNormalMap", this.normal ?? Texture.EMPTY.source);
   }

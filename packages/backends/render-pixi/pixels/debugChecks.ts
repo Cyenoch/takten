@@ -38,6 +38,49 @@ async function manyShapes() {
   }
   const result = { submitMs: submitMs / frames, drawMs: drawMs / frames };
   check(`${SHAPES} debug shapes take at most 1 ms`, result.submitMs + result.drawMs <= 1, result);
+  const capture = async (color: number) => {
+    s.render.requestFrameDiagnostic();
+    submit();
+    debug.rect(400, 580, 12, 12, { color, fill: true });
+    s.frame();
+    const upload = s.render.consumeFrameDiagnostic()!.stats.uploadBytes;
+    const pixels = await s.pixels("display");
+    return { upload, color: pixels.at(406, 586) };
+  };
+  await capture(0x00ff00);
+  const stable = await capture(0x00ff00);
+  const last = await capture(0x0000ff);
+  style.color = 0xff0000;
+  const changed = await capture(0xff0000);
+  check(
+    "debug shapes upload only the changed range, including the last instance",
+    last.upload === stable.upload + Float32Array.BYTES_PER_ELEMENT &&
+      last.upload < changed.upload &&
+      close(
+        [stable.color, last.color, changed.color],
+        [
+          [0, 255, 0],
+          [0, 0, 255],
+          [255, 0, 0],
+        ],
+      ),
+    { stable, last, changed },
+  );
+  debug.rect(10, 10, 8, 8, { color: 0xffffff, fill: true });
+  s.frame();
+  const hidden = (await s.pixels("display")).at(406, 586);
+  const visible = await capture(0xff0000);
+  check(
+    "a smaller instance count hides the tail and a larger one draws it again",
+    close(
+      [hidden, visible.color],
+      [
+        [0, 0, 0],
+        [255, 0, 0],
+      ],
+    ),
+    { hidden, visible },
+  );
   s.dispose();
 }
 

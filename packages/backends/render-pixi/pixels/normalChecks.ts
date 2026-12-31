@@ -746,7 +746,7 @@ async function perViewNormals() {
         .filter((p) => p.id === "worldGroup0")
         .map((p) => p.vertices);
       const pixels = await s.pixels("display");
-      return { normals, pixels, worldVertices };
+      return { normals, pixels, worldVertices, upload: report.stats.uploadBytes };
     };
     const flat = await capture();
     const baseline = flat.pixels.all();
@@ -762,6 +762,20 @@ async function perViewNormals() {
         baseline.every((value, i) => (i >> 2) % 640 >= 320 || actual[i] === value) &&
         near(pair, [litBy(0, 0), litBy(...slope(0))]),
       { pair, cameras: split.normals.map((p) => p.view) },
+    );
+    const unchanged = await capture();
+    world.setField(actor, SpriteNormal, "strength", 0);
+    const changed = await capture();
+    const changedPixel = changed.pixels.at(456, 90);
+    world.setField(actor, SpriteNormal, "strength", 1);
+    const restored = await capture();
+    check(
+      "a stable normal map reuses its geometry and a changed strength updates its pixels",
+      unchanged.upload < changed.upload &&
+        near([changedPixel], [litBy(0, 0)]) &&
+        unchanged.pixels.png === split.pixels.png &&
+        restored.pixels.png === split.pixels.png,
+      { stable: unchanged.upload, changed: changed.upload, changedPixel },
     );
     check(
       "each split view submits one quad and the mapped view writes one surface",
